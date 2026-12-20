@@ -3,11 +3,13 @@
 //! Phase 0-1 최소 골격이며, 후속 Phase에서 CUDA 구현이 이 계약을 채운다.
 
 pub mod arena;
+pub mod basalt_pack;
 pub mod error;
 pub mod meta;
 pub mod types;
 
 pub use arena::GenerationArena;
+pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
 pub use error::{EngineError, Result};
 pub use meta::PackHeader;
 pub use types::{
