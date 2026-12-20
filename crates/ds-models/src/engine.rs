@@ -10,6 +10,7 @@ use std::time::Instant;
 use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, LegoKvCache, PackHeader, Result,
     Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier, Tokenizer, Utf8StreamDecoder,
+    WeightPack,
 };
 use ds_cuda::{
     ArenaConfig, GenerationArena, MuseExecError, MuseGpuExecutor, MuseLayerPlan, StepMeta,
@@ -33,6 +34,45 @@ pub enum ExecutionBackend {
 impl Default for ExecutionBackend {
     fn default() -> Self {
         Self::CpuSim
+    }
+}
+
+/// 열린 가중치 팩의 요약 메타데이터.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedPackInfo {
+    /// 팩 포맷 이름(`basalt`, `ds86`, `safetensors`).
+    pub format: &'static str,
+    /// 팩 포맷 버전(버전 정보가 없는 포맷은 0).
+    pub format_version: u32,
+    /// 팩에 포함된 텐서 수.
+    pub tensor_count: usize,
+    /// 팩 텐서 데이터 총 바이트 수.
+    pub total_bytes: u64,
+}
+
+impl LoadedPackInfo {
+    /// 열린 `WeightPack`에서 요약 메타데이터를 추출한다.
+    pub fn from_weight_pack(pack: &WeightPack) -> Self {
+        match pack {
+            WeightPack::Ds86(p) => Self {
+                format: "ds86",
+                format_version: p.header().format_version,
+                tensor_count: p.len(),
+                total_bytes: p.tensors().iter().map(|t| t.byte_len).sum(),
+            },
+            WeightPack::Basalt(p) => Self {
+                format: "basalt",
+                format_version: p.header().format_version,
+                tensor_count: p.len(),
+                total_bytes: p.tensors().iter().map(|t| t.byte_len).sum(),
+            },
+            WeightPack::Safetensors(p) => Self {
+                format: "safetensors",
+                format_version: 0,
+                tensor_count: p.len(),
+                total_bytes: p.tensors().map(|t| t.byte_len).sum(),
+            },
+        }
     }
 }
 
@@ -79,6 +119,7 @@ pub struct InferenceEngine {
     weights: LoadedModel,
     runtime: ModelRuntime,
     backend: ExecutionBackend,
+    pack_info: Option<LoadedPackInfo>,
     muse_gpu: Option<MuseGpuExecutor>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
@@ -151,6 +192,7 @@ impl InferenceEngine {
             weights,
             runtime,
             backend,
+            pack_info: None,
             muse_gpu,
             tokenizer,
             template,
@@ -214,9 +256,20 @@ impl InferenceEngine {
         self
     }
 
+    /// 열린 가중치 팩의 요약 메타데이터를 보관한다.
+    pub fn with_pack_info(mut self, info: LoadedPackInfo) -> Self {
+        self.pack_info = Some(info);
+        self
+    }
+
     /// 현재 확정된 실행 백엔드.
     pub fn backend(&self) -> ExecutionBackend {
         self.backend
+    }
+
+    /// 로드된 가중치 팩 요약 메타데이터(팩을 열지 않았으면 `None`).
+    pub fn pack_info(&self) -> Option<&LoadedPackInfo> {
+        self.pack_info.as_ref()
     }
 
     /// 로드된 가중치 핸들(정적 enum).

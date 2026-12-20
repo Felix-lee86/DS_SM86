@@ -18,11 +18,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    ChatMessage, EngineConfig, PackHeader, Role, SamplerConfig, Tokenizer,
+    BasaltPack, ChatMessage, EngineConfig, PackHeader, Role, SamplerConfig, Tokenizer, WeightPack,
 };
 use ds_models::contract::RuntimeConfig;
 use ds_models::models::ModelKind;
-use ds_models::{CompletionStats, InferenceEngine};
+use ds_models::{CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::IntervalStream;
@@ -108,6 +108,8 @@ struct ServerInner {
     model_id: String,
     cfg: EngineConfig,
     lego_on: bool,
+    backend: &'static str,
+    pack_info: Option<LoadedPackInfo>,
 }
 
 #[derive(Clone)]
@@ -122,6 +124,8 @@ impl AppState {
         cfg: EngineConfig,
         lego_on: bool,
     ) -> Self {
+        let backend = backend_label(engine.backend());
+        let pack_info = engine.pack_info().cloned();
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -130,12 +134,30 @@ impl AppState {
                 model_id: model_id_for(model_kind).to_string(),
                 cfg,
                 lego_on,
+                backend,
+                pack_info,
             }),
         }
     }
 
     fn model_id(&self) -> &str {
         &self.inner.model_id
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend
+    }
+
+    fn pack_summary(&self) -> (Option<&'static str>, u32, usize, u64) {
+        match &self.inner.pack_info {
+            Some(info) => (
+                Some(info.format),
+                info.format_version,
+                info.tensor_count,
+                info.total_bytes,
+            ),
+            None => (None, 0, 0, 0),
+        }
     }
 
     fn telemetry(&self) -> Value {
@@ -146,11 +168,19 @@ impl AppState {
         let c = &self.inner.counters;
         let prefill_tps = c.prefill_tps_milli.load(Ordering::Relaxed) as f64 / 1000.0;
         let decode_tps = c.decode_tps_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+        let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
+            self.pack_summary();
         json!({
             "ready": true,
             "stage": STAGE,
             "model": self.inner.model_id,
             "model_kind": self.inner.model_kind.arch_id(),
+            "backend": self.inner.backend,
+            "model_path": self.inner.cfg.model_path,
+            "pack_format": pack_format,
+            "pack_format_version": pack_format_version,
+            "pack_tensors": pack_tensors,
+            "pack_total_bytes": pack_total_bytes,
             "lego_kv": if self.inner.lego_on { "on" } else { "off" },
             "timestamp_ms": now_ms,
             "vram_total_bytes": VRAM_TOTAL_BYTES,
@@ -200,6 +230,20 @@ impl AppState {
     }
 }
 
+fn backend_label(backend: ExecutionBackend) -> &'static str {
+    match backend {
+        ExecutionBackend::CudaSm86 => "cuda_sm86",
+        ExecutionBackend::CpuSim => "cpu_sim",
+    }
+}
+
+fn escape_prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 fn model_id_for(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Muse => "muse-glimmer-1.5",
@@ -233,21 +277,39 @@ async fn index() -> Response {
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
+        state.pack_summary();
     Json(json!({
         "status": "ok",
         "stage": STAGE,
         "ready": true,
         "model": state.model_id(),
         "version": env!("CARGO_PKG_VERSION"),
+        "backend": state.backend_name(),
+        "model_path": state.inner.cfg.model_path,
+        "pack_format": pack_format,
+        "pack_format_version": pack_format_version,
+        "pack_tensors": pack_tensors,
+        "pack_total_bytes": pack_total_bytes,
     }))
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
     let t = state.telemetry();
+    let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
+        state.pack_summary();
+    let model_path = escape_prom_label(state.inner.cfg.model_path.as_deref().unwrap_or(""));
+    let pack_format_label = escape_prom_label(pack_format.unwrap_or("none"));
     let body = format!(
         "# DS_SM86 Phase 1 server metrics\n\
          ds_sm86_up 1\n\
          ds_sm86_ready 1\n\
+         ds_sm86_backend_info{{backend=\"{backend}\"}} 1\n\
+         ds_sm86_model_path_info{{path=\"{model_path}\"}} 1\n\
+         ds_sm86_pack_info{{format=\"{pack_format_label}\",version=\"{pack_format_version}\"}} 1\n\
+         ds_sm86_pack_tensors {pack_tensors}\n\
+         ds_sm86_pack_format_version {pack_format_version}\n\
+         ds_sm86_pack_total_bytes {pack_total_bytes}\n\
          ds_sm86_vram_total_bytes {}\n\
          ds_sm86_vram_used_bytes {}\n\
          ds_sm86_vram_free_bytes {}\n\
@@ -270,6 +332,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
         t["tokens_total"],
         t["prompt_tokens_total"],
         t["cached_tokens_total"],
+        backend = state.backend_name(),
     );
     (
         [(
@@ -570,6 +633,7 @@ struct CliArgs {
     config: Option<String>,
     bind: Option<String>,
     model_kind: Option<String>,
+    model_path: Option<String>,
     lego_kv: Option<String>,
     help: bool,
 }
@@ -594,6 +658,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
             "--config" => out.config = Some(take_value("--config")?),
             "--bind" => out.bind = Some(take_value("--bind")?),
             "--model-kind" => out.model_kind = Some(take_value("--model-kind")?),
+            "--model-path" => out.model_path = Some(take_value("--model-path")?),
             "--lego-kv" => out.lego_kv = Some(take_value("--lego-kv")?),
             other => return Err(format!("알 수 없는 인자: {other}")),
         }
@@ -633,6 +698,9 @@ fn resolve_config(cli: &CliArgs) -> Result<EngineConfig, String> {
     if let Some(bind) = &cli.bind {
         cfg.bind_addr = bind.clone();
     }
+    if let Some(model_path) = &cli.model_path {
+        cfg.model_path = Some(model_path.clone());
+    }
     if let Some(lego) = &cli.lego_kv {
         let on = parse_lego_flag(lego)?;
         cfg.lego_kv_exact = on;
@@ -644,10 +712,68 @@ fn resolve_config(cli: &CliArgs) -> Result<EngineConfig, String> {
     Ok(cfg)
 }
 
-fn load_tokenizer(cfg: &EngineConfig) -> Result<Tokenizer, String> {
+fn is_weight_pack_path(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("basalt") | Some("ds86") | Some("safetensors")
+    )
+}
+
+/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 `tokenizer.json`을 찾아 로드한다.
+fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
+    let bytes = pack
+        .section_bytes("tokenizer/tokenizer.json")
+        .or_else(|| pack.section_bytes("tokenizer.json"))
+        .or_else(|| {
+            pack.sections()
+                .iter()
+                .find(|s| {
+                    s.name.starts_with("tokenizer/") && s.name.ends_with("tokenizer.json")
+                })
+                .and_then(|s| pack.section_bytes(&s.name))
+        });
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let json = std::str::from_utf8(bytes)
+        .map_err(|e| format!("내장 토크나이저 UTF-8 오류: {e}"))?;
+    Tokenizer::from_json_str(json)
+        .map(Some)
+        .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"))
+}
+
+fn load_tokenizer(
+    cfg: &EngineConfig,
+    weight_pack: Option<&WeightPack>,
+) -> Result<Tokenizer, String> {
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
+            if let Some(WeightPack::Basalt(pack)) = weight_pack {
+                if let Some(tokenizer) = embedded_tokenizer(pack)? {
+                    return Ok(tokenizer);
+                }
+            }
+            if weight_pack.is_some() {
+                // 팩은 열었지만 내장 토크나이저가 없으면 인접 tokenizer.json을 시도하고,
+                // 없으면 서버 기동을 위해 최소 내장 토크나이저로 폴백한다.
+                if let Some(parent) = path.parent() {
+                    let sibling = parent.join("tokenizer.json");
+                    if sibling.is_file() {
+                        return Tokenizer::from_file(&sibling).map_err(|e| {
+                            format!("토크나이저 로드 실패({}): {e}", sibling.display())
+                        });
+                    }
+                }
+                return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
+                    .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
+            }
             let tok_path = if path.is_file() {
                 path.to_path_buf()
             } else {
@@ -665,7 +791,14 @@ fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
 ) -> Result<InferenceEngine, String> {
-    let tokenizer = load_tokenizer(cfg)?;
+    let weight_pack = match cfg.model_path.as_deref().map(Path::new) {
+        Some(path) if is_weight_pack_path(path) => Some(
+            WeightPack::open(path)
+                .map_err(|e| format!("가중치 팩 로드 실패({}): {e}", path.display()))?,
+        ),
+        _ => None,
+    };
+    let tokenizer = load_tokenizer(cfg, weight_pack.as_ref())?;
     let pack = PackHeader {
         magic: *b"BASALTMF",
         format_version: 1,
@@ -678,11 +811,15 @@ fn load_engine(
         kv_resident: u32::try_from(cfg.kv_resident)
             .map_err(|_| "kv_resident가 u32 범위를 초과".to_string())?,
     };
-    InferenceEngine::load(kind, &pack, runtime, tokenizer)
-        .map_err(|e| format!("추론 엔진 로드 실패: {e}"))
+    let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
+        .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
+    if let Some(pack) = &weight_pack {
+        engine = engine.with_pack_info(LoadedPackInfo::from_weight_pack(pack));
+    }
+    Ok(engine)
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--lego-kv on|off]";
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--model-path <path>] [--lego-kv on|off]";
 
 #[tokio::main]
 async fn main() {
@@ -952,6 +1089,8 @@ mod tests {
                 "127.0.0.1:9999",
                 "--model-kind",
                 "nano",
+                "--model-path",
+                "models/muse.basalt",
                 "--lego-kv",
                 "off",
             ]
@@ -961,6 +1100,7 @@ mod tests {
         .expect("CLI 파싱");
         assert_eq!(cli.config.as_deref(), Some("ds.toml"));
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(cli.model_path.as_deref(), Some("models/muse.basalt"));
         assert_eq!(parse_model_kind("muse").unwrap(), ModelKind::Muse);
         assert_eq!(
             parse_model_kind("nano").unwrap(),
@@ -991,5 +1131,184 @@ mod tests {
         };
         let ok = resolve_config(&bad).expect("기본 설정");
         ok.validate().expect("유효 설정");
+    }
+
+    #[test]
+    fn resolve_config_cli_model_path_overrides_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "ds_server_cfg_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("ds.toml");
+        std::fs::write(&cfg_path, "model_path = \"toml.basalt\"\n").unwrap();
+        let cli = CliArgs {
+            config: Some(cfg_path.to_string_lossy().into_owned()),
+            model_path: Some("cli.basalt".into()),
+            ..CliArgs::default()
+        };
+        let cfg = resolve_config(&cli).expect("설정 병합");
+        assert_eq!(cfg.model_path.as_deref(), Some("cli.basalt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_v2_basalt(tokenizer_json: &str) -> Vec<u8> {
+        use ds_core::basalt_pack::{
+            FORMAT_VERSION_V2, HEADER_SIZE, MAGIC, V2_ENTRY_SIZE, V2_HEADER_SIZE,
+        };
+        let meta = json!({
+            "format": "basalt",
+            "version": 2,
+            "arch": "Muse",
+            "tensors": {
+                "a.weight": {"type": "BF16", "type_id": 30, "shape": [4, 2], "bytes": 16, "offset": 0},
+                "b.weight": {"type": "F32", "type_id": 0, "shape": [8], "bytes": 32, "offset": 4096}
+            }
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let tok_bytes = tokenizer_json.as_bytes();
+        let align_up = |v: usize, a: usize| (v + a - 1) / a * a;
+        let tok_off = HEADER_SIZE as usize;
+        let gguf_off = align_up(tok_off + tok_bytes.len(), 4096);
+        let gguf_len = 8192usize;
+        let meta_off = align_up(gguf_off + gguf_len, 64);
+        let file_len = meta_off + meta_bytes.len();
+        let mut buf = vec![0u8; file_len];
+        buf[0..8].copy_from_slice(&MAGIC);
+        buf[8..12].copy_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&(file_len as u64).to_le_bytes());
+        buf[24] = 0;
+        buf[25] = 0;
+        let mut write_section = |idx: usize, name: &str, off: usize, len: usize| {
+            let e = V2_HEADER_SIZE + idx * V2_ENTRY_SIZE;
+            let nb = name.as_bytes();
+            buf[e..e + nb.len()].copy_from_slice(nb);
+            buf[e + 64..e + 72].copy_from_slice(&(off as u64).to_le_bytes());
+            buf[e + 72..e + 80].copy_from_slice(&(len as u64).to_le_bytes());
+            buf[e + 112] = 0;
+        };
+        write_section(0, "tokenizer/tokenizer.json", tok_off, tok_bytes.len());
+        write_section(1, "gguf", gguf_off, gguf_len);
+        write_section(2, "meta", meta_off, meta_bytes.len());
+        buf[tok_off..tok_off + tok_bytes.len()].copy_from_slice(tok_bytes);
+        buf[meta_off..].copy_from_slice(&meta_bytes);
+        buf
+    }
+
+    fn temp_model_path(name: &str) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ds_server_model_{}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn load_engine_autoloads_basalt_v2_embedded_tokenizer_and_meta() {
+        let tokenizer_json = BUILTIN_TOKENIZER_JSON
+            .replace("\"unk_token\": \"x\"", "\"unk_token\": \"q\"")
+            .replace("\"x\": 0", "\"q\": 0");
+        let path = temp_model_path("model.basalt");
+        std::fs::write(&path, build_v2_basalt(&tokenizer_json)).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = 128;
+        cfg.kv_resident = 64;
+        cfg.model_path = Some(path.to_string_lossy().into_owned());
+
+        let mut engine = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
+        let info = engine.pack_info().expect("팩 메타");
+        assert_eq!(info.format, "basalt");
+        assert_eq!(info.format_version, 2);
+        assert_eq!(info.tensor_count, 2);
+        assert_eq!(info.total_bytes, 48);
+
+        // 내장 토크나이저를 별도 파일 없이 사용했는지 출력 문자로 확인한다.
+        let stats = engine
+            .with_max_new_tokens(2)
+            .run_completion(
+                &[ChatMessage::user("hi")],
+                SamplerConfig::greedy(),
+                false,
+            )
+            .expect("완료");
+        assert_eq!(stats.output, "qq");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_engine_opens_ds86_and_exposes_pack_meta() {
+        use ds_core::{DType, Ds86PackWriter};
+        let path = temp_model_path("model.ds86");
+        let mut writer = Ds86PackWriter::create(&path, json!({"model_name": "test"})).unwrap();
+        writer
+            .write_tensor("w.weight", DType::Fp32, &[2], &[0u8; 8])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = 128;
+        cfg.kv_resident = 64;
+        cfg.model_path = Some(path.to_string_lossy().into_owned());
+        let engine = load_engine(&cfg, ModelKind::Muse).expect("ds86 엔진 로드");
+        let info = engine.pack_info().expect("팩 메타");
+        assert_eq!(info.format, "ds86");
+        assert_eq!(info.format_version, 1);
+        assert_eq!(info.tensor_count, 1);
+        assert_eq!(info.total_bytes, 8);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_expose_backend_model_path_and_pack_meta() {
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = 128;
+        cfg.kv_resident = 64;
+        cfg.lego_kv_exact = true;
+        cfg.model_path = Some("/models/muse.basalt".into());
+        let engine = test_engine(ModelKind::Muse).with_pack_info(LoadedPackInfo {
+            format: "basalt",
+            format_version: 2,
+            tensor_count: 3,
+            total_bytes: 4096,
+        });
+        let expected_backend = backend_label(engine.backend());
+        let state = AppState::new(engine, ModelKind::Muse, cfg, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("바인딩 실패");
+        let addr = listener.local_addr().expect("주소 조회 실패");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app(state)).await;
+        });
+
+        let health = request(addr, &get_req("/health")).await;
+        assert!(health.contains("\"backend\":\""));
+        assert!(health.contains(expected_backend));
+        assert!(health.contains("\"model_path\":\"/models/muse.basalt\""));
+        assert!(health.contains("\"pack_format\":\"basalt\""));
+        assert!(health.contains("\"pack_format_version\":2"));
+        assert!(health.contains("\"pack_tensors\":3"));
+
+        let metrics = request(addr, &get_req("/metrics")).await;
+        assert!(metrics.contains(&format!(
+            "ds_sm86_backend_info{{backend=\"{expected_backend}\"}} 1"
+        )));
+        assert!(metrics.contains(
+            "ds_sm86_model_path_info{path=\"/models/muse.basalt\"} 1"
+        ));
+        assert!(metrics.contains("ds_sm86_pack_format_version 2"));
+        assert!(metrics.contains("ds_sm86_pack_tensors 3"));
+        assert!(metrics.contains("ds_sm86_pack_total_bytes 4096"));
     }
 }
