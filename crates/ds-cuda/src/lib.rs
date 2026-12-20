@@ -13,6 +13,8 @@
 //!   GDP `cp.async` 스캔 커널 CPU 참조 및 런치 계산기.
 //! - [`nano_gpu_exec`]: Phase 2-2 Nano 95B 40블록 GPU 커널 디스패치 트레이스,
 //!   `FarAccessPolicy::NanoZeroCopy`, CPU 오프로드 전문가 동기화 이벤트 계획.
+//! - [`muse_weights`]: Phase 3 Muse `.basalt` v2 가중치 VRAM 스트리밍 로더,
+//!   순수 텐서 매퍼(`MuseTensorMap`)와 `MuseVramWeights`.
 
 pub mod attn_ref;
 pub mod arena;
@@ -24,6 +26,7 @@ pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
+pub mod muse_weights;
 pub mod nano_gpu_exec;
 pub mod nano_ref;
 pub mod ops_ref;
@@ -110,4 +113,9 @@ pub use muse_gpu_exec::{
     MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS, MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS,
     MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS, MUSE_NUM_SWA_LAYERS, MUSE_PROJECTION_COUNT,
     MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
+};
+pub use muse_weights::{
+    MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
+    MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_VOCAB_SIZE, MUSE_VRAM_ALIGN,
+    MUSE_VRAM_BUDGET_BYTES, MUSE_VRAM_BUDGET_MIB, MUSE_WEIGHT_GROUP_SIZE,
 };
