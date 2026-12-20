@@ -71,24 +71,7 @@ impl Tokenizer {
             return Err(tok_err("model.vocab is empty"));
         }
 
-        let mut vocab = HashMap::with_capacity(vocab_obj.len());
-        let mut id_to_token: Vec<Option<String>> = Vec::new();
-        for (token, id_value) in vocab_obj {
-            let id_u64 = id_value.as_u64().ok_or_else(|| {
-                tok_err(format!("vocab id for '{token}' is not an unsigned integer"))
-            })?;
-            let id = u32::try_from(id_u64)
-                .map_err(|_| tok_err(format!("vocab id {id_u64} exceeds u32")))?;
-            let idx = id as usize;
-            if id_to_token.len() <= idx {
-                id_to_token.resize(idx + 1, None);
-            }
-            if id_to_token[idx].is_some() {
-                return Err(tok_err(format!("duplicate vocab id {id}")));
-            }
-            id_to_token[idx] = Some(token.clone());
-            vocab.insert(token.clone(), id);
-        }
+        let (vocab, mut id_to_token) = collect_vocab(vocab_obj)?;
 
         let mut merge_ranks = HashMap::new();
         if let Some(merges) = model.get("merges") {
@@ -173,6 +156,115 @@ impl Tokenizer {
             byte_encoder,
             byte_decoder,
             unk_token,
+        })
+    }
+
+    /// 분리된 `vocab.json` + `merges.txt`(+ 설정 JSON)에서 BPE 토크나이저를 조립한다.
+    ///
+    /// Muse `.basalt` v2 팩은 HF 전체 `tokenizer.json` 대신 어휘를 별도 섹션으로
+    /// 저장한다. `config_json`은 `model: "gpt2"`/ByteLevel 여부와 `special_ids`를
+    /// 판별하는 데만 사용하며, 없으면 GPT-2 byte-level로 간주한다.
+    pub fn from_vocab_and_merges(
+        vocab_json: &str,
+        merges_txt: &str,
+        config_json: Option<&str>,
+    ) -> Result<Self> {
+        let vocab_value: Value = serde_json::from_str(vocab_json)
+            .map_err(|e| tok_err(format!("invalid vocab.json: {e}")))?;
+        let vocab_obj = vocab_value
+            .as_object()
+            .ok_or_else(|| tok_err("vocab.json must be a JSON object"))?;
+        if vocab_obj.is_empty() {
+            return Err(tok_err("vocab.json is empty"));
+        }
+        let (vocab, id_to_token) = collect_vocab(vocab_obj)?;
+
+        let mut merge_ranks = HashMap::new();
+        for (line_no, line) in merges_txt.lines().enumerate() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (a, b) = line.split_once(' ').ok_or_else(|| {
+                tok_err(format!(
+                    "merges.txt line {} must contain a space",
+                    line_no + 1
+                ))
+            })?;
+            if a.is_empty() || b.is_empty() {
+                return Err(tok_err(format!(
+                    "merges.txt line {} has empty side",
+                    line_no + 1
+                )));
+            }
+            let rank = merge_ranks.len();
+            merge_ranks.entry(format!("{a} {b}")).or_insert(rank);
+        }
+
+        let config = match config_json {
+            Some(text) if !text.trim().is_empty() => Some(
+                serde_json::from_str::<Value>(text.trim())
+                    .map_err(|e| tok_err(format!("invalid tokenizer config json: {e}")))?,
+            ),
+            _ => None,
+        };
+        let byte_level = match &config {
+            Some(cfg) => config_is_byte_level(cfg),
+            None => true,
+        };
+        let (byte_encoder, byte_decoder) = if byte_level {
+            let enc = bytes_to_unicode();
+            let dec = enc
+                .iter()
+                .enumerate()
+                .map(|(b, &ch)| (ch, b as u8))
+                .collect();
+            (enc.to_vec(), dec)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
+
+        let mut added_tokens: Vec<(String, u32)> = Vec::new();
+        let mut special_ids = HashSet::new();
+        let mut literal_ids = HashSet::new();
+        if let Some(specials) = config
+            .as_ref()
+            .and_then(|cfg| cfg.get("special_ids"))
+            .and_then(Value::as_object)
+        {
+            for id_value in specials.values() {
+                let Some(id_u64) = id_value.as_u64() else {
+                    continue;
+                };
+                let Ok(id) = u32::try_from(id_u64) else {
+                    continue;
+                };
+                let Some(content) = id_to_token
+                    .get(id as usize)
+                    .and_then(|t| t.as_ref())
+                    .cloned()
+                else {
+                    continue;
+                };
+                if special_ids.insert(id) {
+                    literal_ids.insert(id);
+                    added_tokens.push((content, id));
+                }
+            }
+        }
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+        Ok(Self {
+            vocab,
+            id_to_token,
+            special_ids,
+            literal_ids,
+            added_tokens,
+            merge_ranks,
+            byte_level,
+            byte_encoder,
+            byte_decoder,
+            unk_token: None,
         })
     }
 
@@ -319,6 +411,45 @@ impl Tokenizer {
     pub fn stream_decoder(&self, skip_special_tokens: bool) -> TokenStreamDecoder<'_> {
         TokenStreamDecoder::new(self, skip_special_tokens)
     }
+}
+
+fn collect_vocab(
+    vocab_obj: &serde_json::Map<String, Value>,
+) -> Result<(HashMap<String, u32>, Vec<Option<String>>)> {
+    let mut vocab = HashMap::with_capacity(vocab_obj.len());
+    let mut id_to_token: Vec<Option<String>> = Vec::new();
+    for (token, id_value) in vocab_obj {
+        let id_u64 = id_value.as_u64().ok_or_else(|| {
+            tok_err(format!("vocab id for '{token}' is not an unsigned integer"))
+        })?;
+        let id = u32::try_from(id_u64)
+            .map_err(|_| tok_err(format!("vocab id {id_u64} exceeds u32")))?;
+        let idx = id as usize;
+        if id_to_token.len() <= idx {
+            id_to_token.resize(idx + 1, None);
+        }
+        if id_to_token[idx].is_some() {
+            return Err(tok_err(format!("duplicate vocab id {id}")));
+        }
+        id_to_token[idx] = Some(token.clone());
+        vocab.insert(token.clone(), id);
+    }
+    Ok((vocab, id_to_token))
+}
+
+/// 분리 섹션용 설정 JSON이 GPT-2/ByteLevel BPE인지 판별한다.
+fn config_is_byte_level(cfg: &Value) -> bool {
+    if cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("gpt2"))
+    {
+        return true;
+    }
+    if cfg.get("pre").and_then(Value::as_str) == Some("museglimmer") {
+        return true;
+    }
+    contains_type(Some(cfg), "ByteLevel")
 }
 
 fn parse_merge_entry(entry: &Value, rank: usize) -> Result<(String, String)> {
@@ -1098,5 +1229,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tok.encode("z").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn from_vocab_and_merges_assembles_gpt2_pack_tokenizer() {
+        let vocab = r#"{"a":0,"b":1,"ab":2,"<|end_of_text|>":3}"#;
+        let merges = "a b\n# comment\n\n";
+        let config = r#"{"model":"gpt2","pre":"museglimmer","special_ids":{"tokenizer.ggml.eos_token_id":3}}"#;
+        let tok = Tokenizer::from_vocab_and_merges(vocab, merges, Some(config)).unwrap();
+        assert_eq!(tok.encode("ab").unwrap(), vec![2]);
+        assert_eq!(tok.decode(&[2], false).unwrap(), "ab");
+
+        // 설정 special_ids는 리터럴 매칭 + skip_special_tokens 대상으로 등록된다.
+        let ids = tok.encode("a<|end_of_text|>").unwrap();
+        assert_eq!(ids, vec![0, 3]);
+        assert_eq!(tok.decode(&ids, true).unwrap(), "a");
+        assert_eq!(tok.decode(&ids, false).unwrap(), "a<|end_of_text|>");
+
+        // 설정이 없으면 GPT-2 byte-level로 간주한다.
+        let tok_none = Tokenizer::from_vocab_and_merges(vocab, merges, None).unwrap();
+        assert_eq!(tok_none.encode("ab").unwrap(), vec![2]);
+
+        assert!(Tokenizer::from_vocab_and_merges(vocab, "nospace", None).is_err());
+        assert!(Tokenizer::from_vocab_and_merges("[]", merges, None).is_err());
+        assert!(Tokenizer::from_vocab_and_merges("{", merges, None).is_err());
+        assert!(Tokenizer::from_vocab_and_merges(vocab, merges, Some("{")).is_err());
     }
 }
