@@ -65,7 +65,7 @@ fn parse_muse_meta_contract() {
 
 #[test]
 fn reject_invalid_meta_contract() {
-    let base = META_TOML;
+    let base = META_TOML.replace("\r\n", "\n");
     let missing_arch = base.replace("arch = \"Muse\"\n", "");
     assert!(matches!(
         MuseMeta::parse(&missing_arch),

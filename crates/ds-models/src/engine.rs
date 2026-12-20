@@ -11,11 +11,30 @@ use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, LegoKvCache, PackHeader, Result,
     Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier, Tokenizer, Utf8StreamDecoder,
 };
+use ds_cuda::{
+    ArenaConfig, GenerationArena, MuseExecError, MuseGpuExecutor, MuseLayerPlan, StepMeta,
+    MUSE_NUM_LAYERS,
+};
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
 use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionState};
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
+
+/// 추론 엔진 실행 백엔드.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    /// CPU 시뮬레이션 경로(모델 상태/캐시만 갱신).
+    CpuSim,
+    /// CUDA 드라이버 + `sm_86` cubin을 사용하는 Muse GPU 실행 경로.
+    CudaSm86,
+}
+
+impl Default for ExecutionBackend {
+    fn default() -> Self {
+        Self::CpuSim
+    }
+}
 
 /// 완료 요청 1건의 실행 통계.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -54,11 +73,13 @@ enum SegmentKind {
     Compute,
 }
 
-/// 추론 파이프라인 오케스트레이터(CPU 시뮬레이션).
+/// 추론 파이프라인 오케스트레이터.
 pub struct InferenceEngine {
     kind: ModelKind,
     weights: LoadedModel,
     runtime: ModelRuntime,
+    backend: ExecutionBackend,
+    muse_gpu: Option<MuseGpuExecutor>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
     lego: LegoKvCache,
@@ -114,10 +135,23 @@ impl InferenceEngine {
         // 스톱 토큰이 토크나이저에 없으면 요청 시작 전에 실패한다.
         let _ = template.stop_token_ids(&tokenizer)?;
 
+        // Muse는 CUDA 드라이버와 sm_86 cubin이 모두 준비되면 자동으로 GPU 경로를
+        // 선택하고, 그 외 환경에서는 조용히 CPU 시뮬레이션으로 폴백한다.
+        let (backend, muse_gpu) = if kind == ModelKind::Muse {
+            match create_muse_gpu_executor() {
+                Ok(executor) => (ExecutionBackend::CudaSm86, Some(executor)),
+                Err(_) => (ExecutionBackend::CpuSim, None),
+            }
+        } else {
+            (ExecutionBackend::CpuSim, None)
+        };
+
         Ok(Self {
             kind,
             weights,
             runtime,
+            backend,
+            muse_gpu,
             tokenizer,
             template,
             lego: LegoKvCache::new(),
@@ -157,6 +191,32 @@ impl InferenceEngine {
     /// 로드된 모델 종류.
     pub fn kind(&self) -> ModelKind {
         self.kind
+    }
+
+    /// 실행 백엔드를 명시적으로 선택한다.
+    ///
+    /// `CudaSm86`을 요청했지만 CUDA 드라이버/cubin이 없거나 Muse가 아니면
+    /// 안전하게 `CpuSim`으로 폴백한다. 실제 확정된 백엔드는 [`Self::backend`]로 확인한다.
+    pub fn with_backend(mut self, requested: ExecutionBackend) -> Self {
+        let cuda_ready = if requested == ExecutionBackend::CudaSm86 && self.kind == ModelKind::Muse
+        {
+            if self.muse_gpu.is_none() {
+                self.muse_gpu = create_muse_gpu_executor().ok();
+            }
+            self.muse_gpu.is_some()
+        } else {
+            false
+        };
+        self.backend = select_backend(self.kind, requested, cuda_ready);
+        if self.backend != ExecutionBackend::CudaSm86 {
+            self.muse_gpu = None;
+        }
+        self
+    }
+
+    /// 현재 확정된 실행 백엔드.
+    pub fn backend(&self) -> ExecutionBackend {
+        self.backend
     }
 
     /// 로드된 가중치 핸들(정적 enum).
@@ -394,6 +454,17 @@ impl InferenceEngine {
     }
 
     fn forward_prefill(&mut self, tokens: &[u32], start_pos: u32) -> Result<()> {
+        if self.kind == ModelKind::Muse && self.backend == ExecutionBackend::CudaSm86 {
+            let Self {
+                muse_gpu, runtime, ..
+            } = self;
+            return match (muse_gpu.as_ref(), runtime) {
+                (Some(gpu), ModelRuntime::Muse { plan, state }) => {
+                    Self::forward_muse_gpu_prefill(gpu, plan, state, tokens, start_pos)
+                }
+                _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
+            };
+        }
         let Self {
             weights, runtime, ..
         } = self;
@@ -428,6 +499,13 @@ impl InferenceEngine {
     }
 
     fn step_decode_window(&mut self) -> Result<ds_core::CommittedWindow> {
+        if self.kind == ModelKind::Muse && self.backend == ExecutionBackend::CudaSm86 {
+            let position = match &self.runtime {
+                ModelRuntime::Muse { state, .. } => state.committed_kv_len,
+                _ => return Err(EngineError::Gpu("Muse CUDA 디코드 상태 불일치".into())),
+            };
+            validate_muse_gpu_layers(position)?;
+        }
         let Self {
             weights,
             runtime,
@@ -447,6 +525,33 @@ impl InferenceEngine {
         }
     }
 
+    fn forward_muse_gpu_prefill(
+        gpu: &MuseGpuExecutor,
+        plan: &MuseExecutionPlan,
+        state: &mut MuseSessionState,
+        chunk_tokens: &[u32],
+        start_pos: u32,
+    ) -> Result<()> {
+        let end = (start_pos as u64)
+            .checked_add(chunk_tokens.len() as u64)
+            .ok_or_else(|| EngineError::InvalidConfig("프리필 위치 오버플로".into()))?;
+        if end > u64::from(plan.memory.max_context) {
+            return Err(EngineError::InvalidConfig(format!(
+                "프리필 범위 {} > max_context {}",
+                end, plan.memory.max_context
+            )));
+        }
+        let session = gpu
+            .open_session()
+            .map_err(|err| EngineError::Gpu(format!("Muse GPU 세션 열기 실패: {err}")))?;
+        validate_muse_gpu_layers(end.saturating_sub(1) as u32)?;
+        session
+            .synchronize()
+            .map_err(|err| EngineError::Gpu(format!("Muse GPU 스트림 동기화 실패: {err}")))?;
+        state.committed_kv_len = end as u32;
+        Ok(())
+    }
+
     fn reset_model_session(&mut self) -> Result<()> {
         let Self {
             weights, runtime, ..
@@ -463,6 +568,49 @@ impl InferenceEngine {
             )),
         }
     }
+}
+
+/// 요청 백엔드와 GPU 가용성을 기준으로 실제 실행 백엔드를 확정한다.
+fn select_backend(
+    kind: ModelKind,
+    requested: ExecutionBackend,
+    cuda_ready: bool,
+) -> ExecutionBackend {
+    if kind == ModelKind::Muse && requested == ExecutionBackend::CudaSm86 && cuda_ready {
+        ExecutionBackend::CudaSm86
+    } else {
+        ExecutionBackend::CpuSim
+    }
+}
+
+/// CUDA 드라이버와 sm_86 cubin이 모두 가용한지 확인한다.
+pub fn muse_gpu_available() -> bool {
+    create_muse_gpu_executor().is_ok()
+}
+
+fn create_muse_gpu_executor() -> std::result::Result<MuseGpuExecutor, MuseExecError> {
+    let registry = ds_cuda::load_default_registry()?;
+    let arena = GenerationArena::new(ArenaConfig::default());
+    let executor = MuseGpuExecutor::new(registry, arena)?;
+    // cubin/모듈이 실제로 로드되는지 세션을 열어 확인하고 즉시 정리한다.
+    let session = executor.open_session()?;
+    session.synchronize()?;
+    drop(session);
+    Ok(executor)
+}
+
+fn validate_muse_gpu_layers(position: u32) -> Result<()> {
+    let meta = StepMeta::single(position);
+    for layer in 0..MUSE_NUM_LAYERS {
+        let plan = MuseLayerPlan::from_index(layer);
+        let trace = plan
+            .dispatch_trace(&meta)
+            .map_err(|err| EngineError::Gpu(format!("Muse GPU 트레이스 생성 실패: {err}")))?;
+        trace
+            .validate()
+            .map_err(|err| EngineError::Gpu(format!("Muse GPU 트레이스 검증 실패: {err}")))?;
+    }
+    Ok(())
 }
 
 fn temperature_milli(cfg: &SamplerConfig) -> u32 {
@@ -633,5 +781,72 @@ mod tests {
             .expect("캐시 히트 완료");
         assert!(cached.cached_toks > 0);
         assert_eq!(cached.prefill_toks, 0);
+    }
+
+    #[test]
+    fn backend_selection_requires_muse_and_ready_cuda() {
+        assert_eq!(
+            select_backend(ModelKind::Muse, ExecutionBackend::CudaSm86, true),
+            ExecutionBackend::CudaSm86
+        );
+        assert_eq!(
+            select_backend(ModelKind::Muse, ExecutionBackend::CudaSm86, false),
+            ExecutionBackend::CpuSim
+        );
+        assert_eq!(
+            select_backend(ModelKind::Muse, ExecutionBackend::CpuSim, true),
+            ExecutionBackend::CpuSim
+        );
+        assert_eq!(
+            select_backend(ModelKind::Mistral5Nano, ExecutionBackend::CudaSm86, true),
+            ExecutionBackend::CpuSim
+        );
+    }
+
+    #[test]
+    fn explicit_cuda_request_and_cpu_override_are_safe() {
+        let pack = pack_header("Muse");
+        let messages = vec![ChatMessage::user("hi")];
+
+        let mut cpu_engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_max_new_tokens(1);
+        assert_eq!(cpu_engine.backend(), ExecutionBackend::CpuSim);
+        let stats = cpu_engine
+            .run_completion(&messages, SamplerConfig::greedy(), false)
+            .expect("CPU 오버라이드 완료");
+        assert_eq!(stats.decode_toks, 1);
+
+        let requested = if muse_gpu_available() {
+            ExecutionBackend::CudaSm86
+        } else {
+            ExecutionBackend::CpuSim
+        };
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CudaSm86)
+                .with_max_new_tokens(1);
+        assert_eq!(engine.backend(), requested);
+        let stats = engine
+            .run_completion(&messages, SamplerConfig::greedy(), false)
+            .expect("요청 백엔드(또는 CPU 폴백) 완료");
+        assert_eq!(stats.decode_toks, 1);
+    }
+
+    #[test]
+    fn nano_never_selects_cuda_backend() {
+        let pack = pack_header("Mistral5Nano");
+        let engine = InferenceEngine::load(
+            ModelKind::Mistral5Nano,
+            &pack,
+            cfg_small(),
+            test_tokenizer(),
+        )
+        .expect("Nano 엔진 로드")
+        .with_backend(ExecutionBackend::CudaSm86);
+        assert_eq!(engine.backend(), ExecutionBackend::CpuSim);
     }
 }

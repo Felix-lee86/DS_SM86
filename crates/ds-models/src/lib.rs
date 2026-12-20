@@ -6,4 +6,4 @@ pub mod contract;
 pub mod engine;
 pub mod models;
 
-pub use engine::{CompletionStats, InferenceEngine};
+pub use engine::{muse_gpu_available, CompletionStats, ExecutionBackend, InferenceEngine};
