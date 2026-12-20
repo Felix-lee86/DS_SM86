@@ -39,10 +39,12 @@ pub enum KernelId {
     KvStageFar2d = 7,
     KvAppendInt8 = 8,
     LegoSwaTailRerope = 9,
+    TokenEmbdLookupBf16 = 10,
+    LmHeadGemvBf16 = 11,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 10;
+pub const KERNEL_COUNT: usize = 12;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -119,6 +121,18 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "kv_stage",
         symbol: "lego_swa_tail_rerope_kernel",
     },
+    KernelSpec {
+        id: KernelId::TokenEmbdLookupBf16,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "token_embd_lookup_bf16_kernel",
+    },
+    KernelSpec {
+        id: KernelId::LmHeadGemvBf16,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "lm_head_gemv_bf16_kernel",
+    },
 ];
 
 impl KernelId {
@@ -134,6 +148,8 @@ impl KernelId {
         KernelId::KvStageFar2d,
         KernelId::KvAppendInt8,
         KernelId::LegoSwaTailRerope,
+        KernelId::TokenEmbdLookupBf16,
+        KernelId::LmHeadGemvBf16,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
