@@ -1,0 +1,15 @@
+//! 공통 타입·에러·팩 메타·`GenerationArena` 인터페이스.
+//!
+//! Phase 0-1 최소 골격이며, 후속 Phase에서 CUDA 구현이 이 계약을 채운다.
+
+pub mod arena;
+pub mod error;
+pub mod meta;
+pub mod types;
+
+pub use arena::GenerationArena;
+pub use error::{EngineError, Result};
+pub use meta::PackHeader;
+pub use types::{
+    ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
+};

@@ -1,0 +1,9 @@
+[package]
+name = "ds-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ds-core.workspace = true
+ds-cuda.workspace = true

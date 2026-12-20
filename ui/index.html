@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DS_SM86 상태 확인</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f1115; color: #e6e6e6; }
+    main { max-width: 720px; margin: 48px auto; padding: 0 20px; }
+    h1 { font-size: 1.4rem; margin-bottom: 4px; }
+    .sub { color: #8b949e; font-size: .9rem; margin-bottom: 24px; }
+    section { background: #171a21; border: 1px solid #2a2f3a; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    dt { color: #8b949e; font-size: .8rem; }
+    dd { margin: 2px 0 12px; font-family: ui-monospace, monospace; font-size: .95rem; }
+    .ok { color: #3fb950; }
+    .warn { color: #d29922; }
+    button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+    .note { font-size: .8rem; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>DS_SM86</h1>
+    <div class="sub">RTX 3090 (sm_86) 전용 Rust+PTX 추론엔진 · 오프라인 상태 플레이스홀더 (Phase 0-1)</div>
+    <section>
+      <dl>
+        <dt>서버 상태</dt>
+        <dd id="status" class="warn">확인 중…</dd>
+        <dt>단계</dt>
+        <dd id="stage">-</dd>
+        <dt>준비 상태</dt>
+        <dd id="ready">-</dd>
+      </dl>
+      <button id="refresh" type="button">새로고침</button>
+      <p class="note">외부 CDN 요청 없음 · 동일 출처(<code>/health</code>)만 호출</p>
+    </section>
+  </main>
+  <script>
+    async function refresh() {
+      const $ = (id) => document.getElementById(id);
+      try {
+        const res = await fetch('/health', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        $('status').textContent = '가동 중';
+        $('status').className = 'ok';
+        $('stage').textContent = data.stage ?? '-';
+        $('ready').textContent = data.ready ? '준비됨' : '미준비(스텁)';
+      } catch (err) {
+        $('status').textContent = '연결 실패: ' + err.message;
+        $('status').className = 'warn';
+      }
+    }
+    document.getElementById('refresh').addEventListener('click', refresh);
+    refresh();
+  </script>
+</body>
+</html>
