@@ -4,6 +4,7 @@
 
 pub mod arena;
 pub mod basalt_pack;
+pub mod ds86_pack;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
@@ -14,6 +15,7 @@ pub mod types;
 
 pub use arena::GenerationArena;
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
+pub use ds86_pack::{Ds86PackHeader, Ds86PackReader, Ds86PackWriter};
 pub use error::{EngineError, Result};
 pub use lego_kv::{
     ChunkMeta, LegoChunk, LegoKvCache, LegoPlan, RestoredChunk, DEFAULT_CHUNK_TOKENS,
