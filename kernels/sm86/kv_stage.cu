@@ -1,0 +1,251 @@
+//! sm_86 Phase 0-11: KV 스트리밍·레고 KV 커널 팩.
+//!
+//! - `kv_stage_far_2d_kernel`: Host Pinned Far KV에서 VRAM Stage 버퍼로
+//!   실제 사용 셀(`needed_cells = min(max_pos + 1, ctx) - far_at`)만 복사한다.
+//!   2D 그리드(`blockIdx.y` = 레이어, `blockIdx.x` = 셀 묶음)와 워프당 1셀
+//!   구조로 64비트 나눗셈/나머지를 사용하지 않으며, 셀 내부는 16바이트
+//!   `uint4` 벡터 로드/스토어로 복사한다.
+//! - `kv_append_int8_kernel`: 새 토큰의 FP16 K/V를 헤드별(`head_dim` 단위)
+//!   동적 대칭 INT8(`scale = absmax / 127`)로 양자화해 Near VRAM 또는
+//!   Far Pinned 버퍼의 해당 셀에 기록한다.
+//! - `lego_swa_tail_rerope_kernel`: 레고 KV SWA 꼬리 행(Pre-RoPE FP16 K)을
+//!   새 절대 위치 기준 NeoX RoPE로 재회전하고 헤드별 INT8 양자화하여
+//!   링버퍼(`slot = pos % ring_cells`)의 K 영역에 복원한다.
+//!
+//! KV 셀 AoS 레이아웃(`cell_bytes`는 16바이트 배수로 패딩):
+//!   [k_scale: f32 * num_heads][v_scale: f32 * num_heads]
+//!   [k_q: i8 * num_heads * head_dim][v_q: i8 * num_heads * head_dim]
+//!
+//! 컴파일: nvcc -O3 -arch=sm_86 -cubin kv_stage.cu -o kv_stage.cubin
+
+#include <cuda_fp16.h>
+#include <math.h>
+#include <stdint.h>
+
+#define KV_WARPS_PER_BLOCK 8
+
+__device__ __forceinline__ float kv_warp_reduce_max(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ int8_t kv_quant_i8(float value, float inv_scale) {
+    int32_t q = __float2int_rn(value * inv_scale);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    return static_cast<int8_t>(q);
+}
+
+// 2D warp-per-cell Far KV 스테이징.
+// 그리드: dim3(ceil(bound_cells / warps_per_block), layers)
+// 블록: 256스레드(워프 8개). 각 워프가 셀 1개를 16B uint4로 복사한다.
+// 스테이지 버퍼는 각 레이어마다 `far_at` 기준 상대 셀 인덱스(0..needed-1)로 쓴다.
+extern "C" __global__ void kv_stage_far_2d_kernel(
+    const uint4* __restrict__ host_far_vec,
+    uint4* __restrict__ vram_stage_vec,
+    int32_t layers,
+    int32_t ctx,
+    int32_t far_at,
+    int32_t max_pos,
+    int32_t stage_cells,
+    int32_t cell_bytes
+) {
+    if (cell_bytes <= 0 || (cell_bytes & 15) != 0) {
+        return;
+    }
+    if (layers <= 0 || ctx < 0 || far_at < 0 || far_at > ctx || stage_cells <= 0) {
+        return;
+    }
+    int64_t end = static_cast<int64_t>(max_pos) + 1;
+    if (end > static_cast<int64_t>(ctx)) {
+        end = static_cast<int64_t>(ctx);
+    }
+    int32_t needed = static_cast<int32_t>(end - static_cast<int64_t>(far_at));
+    if (needed <= 0) {
+        return;
+    }
+    if (needed > stage_cells) {
+        needed = stage_cells;
+    }
+
+    const int32_t layer = static_cast<int32_t>(blockIdx.y);
+    if (layer < 0 || layer >= layers) {
+        return;
+    }
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t warps = static_cast<int32_t>(blockDim.x >> 5);
+    const int32_t cell = static_cast<int32_t>(blockIdx.x) * warps + warp;
+    if (cell >= needed) {
+        return;
+    }
+
+    // 16바이트(=uint4 1개) 단위. 64비트 나눗셈/나머지 없이 곱셈만 사용한다.
+    const int32_t vec_per_cell = cell_bytes >> 4;
+    const int64_t src_base =
+        (static_cast<int64_t>(layer) * ctx + far_at + cell) * vec_per_cell;
+    const int64_t dst_base =
+        (static_cast<int64_t>(layer) * stage_cells + cell) * vec_per_cell;
+    for (int32_t v = lane; v < vec_per_cell; v += 32) {
+        vram_stage_vec[dst_base + v] = host_far_vec[src_base + v];
+    }
+}
+
+// 새 토큰 K/V 헤드별 INT8 양자화 + Near/Far 기록.
+// 그리드: dim3(ceil(num_heads / warps_per_block))
+// 블록: 256스레드(워프 8개), 워프 1개가 헤드 1개의 K와 V를 처리한다.
+extern "C" __global__ void kv_append_int8_kernel(
+    const __half* __restrict__ k_in,
+    const __half* __restrict__ v_in,
+    uint8_t* __restrict__ near_base,
+    uint8_t* __restrict__ far_base,
+    int32_t pos,
+    int32_t far_at,
+    int32_t ctx,
+    int32_t near_cells,
+    int32_t num_heads,
+    int32_t head_dim,
+    int32_t cell_bytes
+) {
+    if (num_heads <= 0 || head_dim <= 0 || cell_bytes <= 0) {
+        return;
+    }
+    if (pos < 0 || pos >= ctx || far_at < 0 || far_at > ctx) {
+        return;
+    }
+
+    uint8_t* dst = nullptr;
+    if (pos < far_at) {
+        if (pos >= near_cells) {
+            return;
+        }
+        dst = near_base + static_cast<int64_t>(pos) * cell_bytes;
+    } else {
+        dst = far_base + static_cast<int64_t>(pos) * cell_bytes;
+    }
+    if (dst == nullptr) {
+        return;
+    }
+
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t warps = static_cast<int32_t>(blockDim.x >> 5);
+    const int32_t head = static_cast<int32_t>(blockIdx.x) * warps + warp;
+    if (head >= num_heads) {
+        return;
+    }
+
+    const int32_t n = num_heads * head_dim;
+    const int32_t scale_bytes = num_heads * 4;
+    float* k_scale = reinterpret_cast<float*>(dst);
+    float* v_scale = reinterpret_cast<float*>(dst + scale_bytes);
+    int8_t* k_q = reinterpret_cast<int8_t*>(dst + 2 * scale_bytes);
+    int8_t* v_q = k_q + n;
+
+    const __half* kh = k_in + static_cast<int64_t>(head) * head_dim;
+    const __half* vh = v_in + static_cast<int64_t>(head) * head_dim;
+    const int32_t qbase = head * head_dim;
+
+    float k_max = 0.0f;
+    float v_max = 0.0f;
+    for (int32_t i = lane; i < head_dim; i += 32) {
+        k_max = fmaxf(k_max, fabsf(__half2float(kh[i])));
+        v_max = fmaxf(v_max, fabsf(__half2float(vh[i])));
+    }
+    k_max = kv_warp_reduce_max(k_max);
+    v_max = kv_warp_reduce_max(v_max);
+
+    const float k_s = k_max / 127.0f;
+    const float v_s = v_max / 127.0f;
+    if (lane == 0) {
+        k_scale[head] = k_s;
+        v_scale[head] = v_s;
+    }
+    const float k_inv = (k_s > 0.0f) ? (1.0f / k_s) : 0.0f;
+    const float v_inv = (v_s > 0.0f) ? (1.0f / v_s) : 0.0f;
+    for (int32_t i = lane; i < head_dim; i += 32) {
+        k_q[qbase + i] = kv_quant_i8(__half2float(kh[i]), k_inv);
+        v_q[qbase + i] = kv_quant_i8(__half2float(vh[i]), v_inv);
+    }
+}
+
+// 레고 KV SWA 꼬리 Pre-RoPE FP16 K 재회전 + INT8 양자화 + 링버퍼 복원.
+// 그리드: dim3(ceil(num_rows / warps_per_block), num_heads)
+// 블록: 256스레드(워프 8개), 동적 공유 메모리 = warps * head_dim * sizeof(float).
+// 위치는 `new_base_pos + row`, 링 슬롯은 `pos % ring_cells`이다.
+// 셀 레이아웃의 K 영역(k_scale, k_q)만 갱신하고 V 영역은 건드리지 않는다.
+extern "C" __global__ void lego_swa_tail_rerope_kernel(
+    const __half* __restrict__ k_pre_rope,
+    uint8_t* __restrict__ ring_base,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t head_dim,
+    int32_t ring_cells,
+    int32_t new_base_pos,
+    int32_t cell_bytes,
+    float theta
+) {
+    if (num_rows <= 0 || num_heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0) {
+        return;
+    }
+    if (ring_cells <= 0 || new_base_pos < 0 || cell_bytes <= 0 || !(theta > 0.0f)) {
+        return;
+    }
+
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t warps = static_cast<int32_t>(blockDim.x >> 5);
+    const int32_t row = static_cast<int32_t>(blockIdx.x) * warps + warp;
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    if (row >= num_rows || head >= num_heads) {
+        return;
+    }
+
+    const int32_t pos = new_base_pos + row;
+    if (pos < 0) {
+        return;
+    }
+    const int32_t slot = pos % ring_cells;
+
+    extern __shared__ float smem[];
+    float* warp_buf = smem + warp * head_dim;
+    const int32_t half_dim = head_dim >> 1;
+    const __half* src =
+        k_pre_rope + (static_cast<int64_t>(row) * num_heads + head) * head_dim;
+
+    const float inv_dim = 1.0f / static_cast<float>(head_dim);
+    for (int32_t i = lane; i < half_dim; i += 32) {
+        const float freq = powf(theta, -2.0f * static_cast<float>(i) * inv_dim);
+        const float angle = static_cast<float>(pos) * freq;
+        float s = 0.0f;
+        float c = 1.0f;
+        sincosf(angle, &s, &c);
+        const float x0 = __half2float(src[i]);
+        const float x1 = __half2float(src[i + half_dim]);
+        warp_buf[i] = x0 * c - x1 * s;
+        warp_buf[i + half_dim] = x1 * c + x0 * s;
+    }
+    __syncwarp();
+
+    float local_max = 0.0f;
+    for (int32_t i = lane; i < head_dim; i += 32) {
+        local_max = fmaxf(local_max, fabsf(warp_buf[i]));
+    }
+    const float absmax = kv_warp_reduce_max(local_max);
+    const float scale = absmax / 127.0f;
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+    uint8_t* dst = ring_base + static_cast<int64_t>(slot) * cell_bytes;
+    const int32_t scale_bytes = num_heads * 4;
+    float* k_scale = reinterpret_cast<float*>(dst);
+    int8_t* k_q = reinterpret_cast<int8_t*>(dst + 2 * scale_bytes);
+    if (lane == 0) {
+        k_scale[head] = scale;
+    }
+    const int32_t qbase = head * head_dim;
+    for (int32_t i = lane; i < head_dim; i += 32) {
+        k_q[qbase + i] = kv_quant_i8(warp_buf[i], inv_scale);
+    }
+}
