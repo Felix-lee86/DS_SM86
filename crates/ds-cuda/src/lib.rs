@@ -8,6 +8,7 @@
 pub mod arena;
 pub mod e4m3;
 pub mod gpu_worker;
+pub mod ops_ref;
 
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
@@ -17,4 +18,10 @@ pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use gpu_worker::{
     GpuCommand, GpuWorkerHandle, GraphBucket, GraphState, GraphStateMachine, GraphStatus, StepMeta,
     MAX_STEP_ROWS,
+};
+pub use ops_ref::{
+    bf16_to_f32, f16_to_f32, f32_to_bf16_rne, f32_to_f16_rne, neox_rope_f16_launch,
+    neox_rope_f16_ref, rmsnorm_bf16_launch, rmsnorm_bf16_ref, rmsnorm_to_i8_launch,
+    rmsnorm_to_i8_ref, KernelError, KernelLaunch, RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES,
+    ROPE_BLOCK_THREADS, ROPE_DEFAULT_THETA,
 };
