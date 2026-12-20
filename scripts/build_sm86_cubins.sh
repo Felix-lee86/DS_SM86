@@ -28,6 +28,10 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
   if command -v docker >/dev/null 2>&1 \
     && docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then
     echo "[build_sm86_cubins] 호스트 nvcc 없음 -> ${DOCKER_IMAGE} 컨테이너로 실행"
+    KERNEL_REL="${KERNEL_DIR#"${ROOT_DIR}"/}"
+    if [[ "${KERNEL_REL}" == "${KERNEL_DIR}" ]]; then
+      KERNEL_REL="kernels/sm86"
+    fi
     OUT_REL="${OUT_DIR#"${ROOT_DIR}"/}"
     if [[ "${OUT_REL}" == "${OUT_DIR}" ]]; then
       OUT_REL="build/sm86-cubins"
@@ -35,7 +39,7 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
     exec docker run --rm \
       -v "${ROOT_DIR}:/work" \
       -w /work \
-      -e "KERNEL_DIR=${KERNEL_DIR}" \
+      -e "KERNEL_DIR=/work/${KERNEL_REL}" \
       -e "OUT_DIR=/work/${OUT_REL}" \
       -e "NVCC=${NVCC}" \
       -e "CUOBJDUMP=${CUOBJDUMP}" \
