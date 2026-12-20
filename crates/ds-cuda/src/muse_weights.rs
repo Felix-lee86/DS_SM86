@@ -772,6 +772,18 @@ impl<'a> MuseVramWeights<'a> {
         Self::load_with_map(driver, context, pack, &map)
     }
 
+    /// 팩 경로 진입점과 동일한 계약의 명시적 별칭.
+    ///
+    /// `--model-path`로 열린 [`WeightPack`]을 그대로 전달해 52층 가중치를
+    /// 고정 VRAM 버퍼로 스트리밍 적재한다.
+    pub fn load_from_pack(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        pack: &WeightPack,
+    ) -> Result<Self, MuseWeightsError> {
+        Self::load(driver, context, pack)
+    }
+
     /// 사전 계산된 [`MuseTensorMap`]으로 VRAM 적재를 수행한다.
     pub fn load_with_map(
         driver: &'a CudaDriver,

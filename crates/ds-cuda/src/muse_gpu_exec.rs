@@ -1173,6 +1173,11 @@ impl MuseGpuExecutor {
         &self.driver
     }
 
+    /// 현 실행기가 보유한 Primary CUDA 컨텍스트 핸들.
+    pub fn context(&self) -> CUcontext {
+        self.context as CUcontext
+    }
+
     /// cubin 레지스트리 참조.
     pub fn registry(&self) -> &CubinRegistry {
         &self.registry
@@ -1304,6 +1309,10 @@ pub struct MuseGpuSession<'a> {
     stream: CudaStream<'a>,
     modules: MuseModules<'a>,
 }
+
+// SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
+// 실행 스레드에 Primary Context를 바인딩한다. 동시 호출은 `&self` 공유 없이 소유 이동으로만 가능하다.
+unsafe impl Send for MuseGpuSession<'_> {}
 
 impl<'a> MuseGpuSession<'a> {
     /// 실행기에서 스트림을 생성하고 커널 모듈을 로드한다.

@@ -793,6 +793,10 @@ pub struct PinnedBuf<'a> {
     bytesize: usize,
 }
 
+// SAFETY: PinnedBuf는 CUDA가 반환한 호스트 포인터의 단일 소유자이며, 해제는 Drop에서
+// 원래 드라이버로 1회 수행된다. 스레드 간 소유 이동은 포인터 값 자체를 공유하지 않는다.
+unsafe impl Send for PinnedBuf<'_> {}
+
 impl<'a> PinnedBuf<'a> {
     /// 원시 호스트 포인터.
     pub fn as_ptr(&self) -> *const c_void {
