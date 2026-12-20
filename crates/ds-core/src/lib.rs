@@ -7,6 +7,7 @@ pub mod config;
 pub mod basalt_pack;
 pub mod ds86_pack;
 pub mod error;
+pub mod gguf_pack;
 pub mod lego_kv;
 pub mod meta;
 pub mod safetensors_pack;
@@ -20,6 +21,7 @@ pub use config::{EngineConfig, DEFAULT_VRAM_LIMIT_MIB, MAX_VRAM_LIMIT_MIB};
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
 pub use ds86_pack::{Ds86PackHeader, Ds86PackReader, Ds86PackWriter};
 pub use error::{EngineError, Result};
+pub use gguf_pack::{GgmlType, GgufPack, GgufTensorMeta, GgufValue};
 pub use lego_kv::{
     ChunkMeta, LegoChunk, LegoKvCache, LegoPlan, RestoredChunk, DEFAULT_CHUNK_TOKENS,
     DEFAULT_LRU_SLOTS, SWA_TAIL_ROWS,
