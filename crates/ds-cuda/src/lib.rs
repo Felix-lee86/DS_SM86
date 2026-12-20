@@ -2,16 +2,23 @@
 //!
 //! - [`gpu_worker`]: 단일 OS 스레드 Primary Context 독점, `StepMeta` ABI,
 //!   CUDA Graph 캡처/재생 상태 머신.
+//! - [`attn_ref`]: Muse SWA 2,048 링 / Global NoPE INT8 KV 어텐션 CPU 참조/검증.
 //! - [`arena`]: `GenerationArena` / `WindowKvScratch` 선할당 오프셋 계산기.
 //! - [`e4m3`]: OCP E4M3 256-entry LUT 호스트 참조/검증.
 //! - [`swiglu_ref`]: Fused SwiGLU 역양자화 + NVFP4→INT8 LUT 호스트 참조/검증.
 
+pub mod attn_ref;
 pub mod arena;
 pub mod e4m3;
 pub mod gpu_worker;
 pub mod ops_ref;
 pub mod swiglu_ref;
 
+pub use attn_ref::{
+    attn_global_nope_i8_launch, attn_global_nope_i8_ref, attn_swa_decode_i8_launch,
+    attn_swa_decode_i8_ref, write_i8_kv_cell, AttnLaunch, GlobalNopeConfig, I8KvCellLayout,
+    SwaDecodeConfig, ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, MUSE_SWA_WINDOW,
+};
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
     HOST_ALIGN, WINDOW_ROWS,
