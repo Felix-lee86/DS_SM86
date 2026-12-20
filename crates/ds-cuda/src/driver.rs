@@ -580,6 +580,35 @@ impl CudaDriver {
         )
     }
 
+    /// `cuMemcpyHtoDAsync_v2` — 원시 디바이스 주소(아레나 서브영역 등)로 비동기 복사.
+    pub fn memcpy_h2d_async_at(
+        &self,
+        dst: CUdeviceptr,
+        src: &[u8],
+        stream: &CudaStream<'_>,
+    ) -> CudaResult<()> {
+        self.ensure_same_driver(stream.driver)?;
+        if dst == 0 {
+            return Err(CudaError::InvalidArgument(
+                "memcpy_h2d_async_at dst가 0입니다".into(),
+            ));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        check(
+            "cuMemcpyHtoDAsync_v2",
+            unsafe {
+                (self.symbols.cu_memcpy_htod_async_v2)(
+                    dst,
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    stream.handle,
+                )
+            },
+        )
+    }
+
     /// `cuMemcpyDtoHAsync_v2` — 디바이스 버퍼 → 호스트 슬라이스 비동기 복사.
     pub fn memcpy_d2h_async(
         &self,

@@ -126,3 +126,173 @@ extern "C" __global__ void lm_head_gemv_bf16_kernel(
         logits[n] = total;
     }
 }
+
+// NVFP4(UE4M3 block scale + E2M1 4-bit weight) 디코더. 외부 cubin 심볼과
+// 분리되도록 파일 내부 전용 이름을 사용한다.
+__device__ __forceinline__ float embed_e4m3_decode_f32(uint32_t b) {
+    const uint32_t sign = (b >> 7) & 1u;
+    const uint32_t e = (b >> 3) & 0x0Fu;
+    const uint32_t m = b & 0x07u;
+    const uint32_t normal_bits = ((e + 120u) << 23) | (m << 20);
+    const uint32_t m_safe = m | 1u;
+    const uint32_t msb = 31u - static_cast<uint32_t>(__clz(static_cast<int>(m_safe)));
+    const uint32_t nz_mask = 0u - static_cast<uint32_t>(m != 0u);
+    const uint32_t sub_bits =
+        (((118u + msb) << 23) | ((m << (23u - msb)) & 0x7FFFFFu)) & nz_mask;
+    const uint32_t sub_mask = 0u - static_cast<uint32_t>(e == 0u);
+    uint32_t mag = (normal_bits & ~sub_mask) | (sub_bits & sub_mask);
+    const uint32_t nan_mask = 0u - static_cast<uint32_t>((e == 15u) && (m == 7u));
+    mag = (mag & ~nan_mask) | (0x7FC00000u & nan_mask);
+    return __uint_as_float((sign << 31) | mag);
+}
+
+__device__ __forceinline__ float embed_e2m1_decode_f32(uint32_t code) {
+    const uint32_t sign = (code >> 3) & 1u;
+    const uint32_t e = (code >> 1) & 0x03u;
+    const uint32_t m = code & 0x01u;
+    const uint32_t normal_bits = ((126u + e) << 23) | (m << 22);
+    const uint32_t sub_bits = 0x3F000000u & (0u - m);
+    const uint32_t sub_mask = 0u - static_cast<uint32_t>(e == 0u);
+    const uint32_t mag = (normal_bits & ~sub_mask) | (sub_bits & sub_mask);
+    return __uint_as_float((sign << 31) | mag);
+}
+
+__device__ __forceinline__ void embed_store_word8_nvfp4(
+    uint32_t word,
+    float scale,
+    __nv_bfloat16* __restrict__ dst
+) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
+        dst[i] = __float2bfloat16_rn(embed_e2m1_decode_f32(code) * scale);
+    }
+}
+
+__device__ __forceinline__ float embed_dot_word8_nvfp4(
+    uint32_t word,
+    const __nv_bfloat16* __restrict__ x,
+    float scale
+) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
+        const float w = embed_e2m1_decode_f32(code) * scale;
+        sum = fmaf(w, __bfloat162float(x[i]), sum);
+    }
+    return sum;
+}
+
+// NVFP4 임베딩 룩업: `token_ids[rows]` → `hidden_out[rows, hidden]`(BF16).
+// 테이블은 `[vocab, hidden/2]` packed + `[vocab, hidden/16]` UE4M3 scales이고
+// 실제 가중치는 `E2M1 * block_scale * tensor_scale`로 복원한다.
+// 그리드: `blockIdx.x = row`, 블록 256스레드(16원소 그룹당 1스레드).
+extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
+    const int32_t* __restrict__ token_ids,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ hidden_out,
+    int32_t rows,
+    int32_t vocab,
+    int32_t hidden,
+    float tensor_scale
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || hidden <= 0 || (hidden & 15) != 0) {
+        return;
+    }
+    __nv_bfloat16* dst = hidden_out + static_cast<int64_t>(row) * hidden;
+    const int32_t token = token_ids[row];
+    if (token < 0 || token >= vocab) {
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f);
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < hidden;
+             i += static_cast<int32_t>(blockDim.x)) {
+            dst[i] = zero;
+        }
+        return;
+    }
+
+    const int32_t groups = hidden >> 4;
+    const int64_t packed_row = static_cast<int64_t>(hidden) >> 1;
+    const uint8_t* wrow = packed + static_cast<int64_t>(token) * packed_row;
+    const uint8_t* srow = scales + static_cast<int64_t>(token) * groups;
+    for (int32_t g = static_cast<int32_t>(threadIdx.x); g < groups;
+         g += static_cast<int32_t>(blockDim.x)) {
+        const float scale =
+            embed_e4m3_decode_f32(static_cast<uint32_t>(srow[g])) * tensor_scale;
+        const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
+        __nv_bfloat16* base = dst + (static_cast<int64_t>(g) << 4);
+        embed_store_word8_nvfp4(v.x, scale, base);
+        embed_store_word8_nvfp4(v.y, scale, base + 8);
+    }
+}
+
+// NVFP4 LM-Head GEMV: BF16 hidden[K] × NVFP4 output_weight[N, K] → FP32 logits[N].
+// 기존 `nvfp4_gemv_m1_lut_kernel`과 동일한 수학이되 샘플러 입력을 위해 FP32
+// 로짓을 그대로 기록한다. 그리드: `blockIdx.x = n`.
+extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ hidden,
+    float* __restrict__ logits,
+    int32_t vocab,
+    int32_t hidden_dim,
+    float tensor_scale
+) {
+    __shared__ float e4m3_lut[256];
+    __shared__ float warp_sums[EMBED_LMHEAD_WARPS];
+
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < 256u;
+         i += static_cast<uint32_t>(blockDim.x)) {
+        e4m3_lut[i] = embed_e4m3_decode_f32(i);
+    }
+    __syncthreads();
+
+    const int32_t n = static_cast<int32_t>(blockIdx.x);
+    if (n >= vocab || hidden_dim <= 0 || (hidden_dim & 31) != 0) {
+        return;
+    }
+
+    const uint32_t uk = static_cast<uint32_t>(hidden_dim);
+    const uint32_t packed_row = uk >> 1;
+    const uint32_t scale_row = uk >> 4;
+    const uint8_t* wrow = packed + static_cast<size_t>(n) * static_cast<size_t>(packed_row);
+    const uint8_t* srow = scales + static_cast<size_t>(n) * static_cast<size_t>(scale_row);
+
+    float acc = 0.0f;
+    const uint32_t stride = static_cast<uint32_t>(blockDim.x) * 32u;
+    for (uint32_t k_off = static_cast<uint32_t>(threadIdx.x) * 32u; k_off < uk; k_off += stride) {
+        const uint4 v = *reinterpret_cast<const uint4*>(wrow + (k_off >> 1));
+        const uint32_t group = k_off >> 4;
+        const float s0 = e4m3_lut[static_cast<uint32_t>(srow[group]) & 0x7Fu];
+        const float s1 = e4m3_lut[static_cast<uint32_t>(srow[group + 1u]) & 0x7Fu];
+        const __nv_bfloat16* xp = hidden + k_off;
+        acc += embed_dot_word8_nvfp4(v.x, xp + 0, s0);
+        acc += embed_dot_word8_nvfp4(v.y, xp + 8, s0);
+        acc += embed_dot_word8_nvfp4(v.z, xp + 16, s1);
+        acc += embed_dot_word8_nvfp4(v.w, xp + 24, s1);
+    }
+
+    float sum = acc;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) {
+        warp_sums[warp] = sum;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < EMBED_LMHEAD_WARPS; ++i) {
+            total += warp_sums[i];
+        }
+        total *= tensor_scale;
+        logits[n] = total;
+    }
+}
