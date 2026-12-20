@@ -230,9 +230,7 @@ impl MuseKernelId {
             Self::NeoXRoPeF16 => Some(KernelId::NeoXRoPeF16),
             Self::KvAppendInt8 => Some(KernelId::KvAppendInt8),
             Self::KvStageFar2d => Some(KernelId::KvStageFar2d),
-            Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => {
-                Some(KernelId::LegoSwaTailRerope)
-            }
+            Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => None,
             Self::SwiGluI8Dequant => Some(KernelId::SwiGluI8Dequant),
         }
     }
@@ -1256,13 +1254,10 @@ fn load_module<'a>(
 ) -> Result<CudaModule<'a>, MuseExecError> {
     let stems = kernel.artifact_stems();
     let bytes = if let Some(id) = kernel.registry_kernel_id() {
-        if let Some(bytes) = registry.bytes(id) {
-            bytes.to_vec()
-        } else {
-            manifest_image(stems).ok_or_else(|| {
-                MuseExecError::MissingCubinImage(stems[0].to_string())
-            })?
-        }
+        registry
+            .bytes(id)
+            .ok_or_else(|| MuseExecError::MissingCubinImage(stems[0].to_string()))?
+            .to_vec()
     } else {
         manifest_image(stems)
             .ok_or_else(|| MuseExecError::MissingCubinImage(stems[0].to_string()))?

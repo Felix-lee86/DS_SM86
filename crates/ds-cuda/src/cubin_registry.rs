@@ -115,8 +115,8 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
     },
     KernelSpec {
         id: KernelId::LegoSwaTailRerope,
-        source_file: "attention.cu",
-        artifact_stem: "attention",
+        source_file: "kv_stage.cu",
+        artifact_stem: "kv_stage",
         symbol: "lego_swa_tail_rerope_kernel",
     },
 ];
