@@ -110,6 +110,8 @@ struct ServerInner {
     lego_on: bool,
     backend: &'static str,
     pack_info: Option<LoadedPackInfo>,
+    weights_loaded: bool,
+    vram_weights_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -126,6 +128,8 @@ impl AppState {
     ) -> Self {
         let backend = backend_label(engine.backend());
         let pack_info = engine.pack_info().cloned();
+        let weights_loaded = engine.weights_loaded();
+        let vram_weights_bytes = engine.vram_weights_bytes();
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -136,6 +140,8 @@ impl AppState {
                 lego_on,
                 backend,
                 pack_info,
+                weights_loaded,
+                vram_weights_bytes,
             }),
         }
     }
@@ -170,6 +176,8 @@ impl AppState {
         let decode_tps = c.decode_tps_milli.load(Ordering::Relaxed) as f64 / 1000.0;
         let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
             self.pack_summary();
+        let vram_weights_bytes = self.inner.vram_weights_bytes;
+        let vram_used_bytes = vram_weights_bytes.min(VRAM_TOTAL_BYTES);
         json!({
             "ready": true,
             "stage": STAGE,
@@ -181,11 +189,13 @@ impl AppState {
             "pack_format_version": pack_format_version,
             "pack_tensors": pack_tensors,
             "pack_total_bytes": pack_total_bytes,
+            "weights_loaded": self.inner.weights_loaded,
+            "vram_weights_bytes": vram_weights_bytes,
             "lego_kv": if self.inner.lego_on { "on" } else { "off" },
             "timestamp_ms": now_ms,
             "vram_total_bytes": VRAM_TOTAL_BYTES,
-            "vram_used_bytes": 0,
-            "vram_free_bytes": VRAM_TOTAL_BYTES,
+            "vram_used_bytes": vram_used_bytes,
+            "vram_free_bytes": VRAM_TOTAL_BYTES - vram_used_bytes,
             "ram_total_bytes": RAM_TOTAL_BYTES,
             "ram_used_bytes": 0,
             "prefill_tps": prefill_tps,
@@ -291,6 +301,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "pack_format_version": pack_format_version,
         "pack_tensors": pack_tensors,
         "pack_total_bytes": pack_total_bytes,
+        "weights_loaded": state.inner.weights_loaded,
+        "vram_weights_bytes": state.inner.vram_weights_bytes,
     }))
 }
 
@@ -310,6 +322,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
          ds_sm86_pack_tensors {pack_tensors}\n\
          ds_sm86_pack_format_version {pack_format_version}\n\
          ds_sm86_pack_total_bytes {pack_total_bytes}\n\
+         ds_sm86_weights_loaded {}\n\
+         ds_sm86_vram_weights_bytes {}\n\
          ds_sm86_vram_total_bytes {}\n\
          ds_sm86_vram_used_bytes {}\n\
          ds_sm86_vram_free_bytes {}\n\
@@ -321,6 +335,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
          ds_sm86_tokens_total {}\n\
          ds_sm86_prompt_tokens_total {}\n\
          ds_sm86_cached_tokens_total {}\n",
+        u64::from(t["weights_loaded"].as_bool().unwrap_or(false)),
+        t["vram_weights_bytes"],
         t["vram_total_bytes"],
         t["vram_used_bytes"],
         t["vram_free_bytes"],
@@ -856,6 +872,41 @@ fn load_engine(
     if let Some(pack) = &weight_pack {
         engine = engine.with_pack_info(LoadedPackInfo::from_weight_pack(pack));
     }
+    if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
+        match weight_pack.as_ref() {
+            Some(pack_ref @ WeightPack::Basalt(basalt))
+                if basalt.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2 =>
+            {
+                match engine.load_muse_vram_weights(pack_ref) {
+                    Ok(()) => eprintln!(
+                        "Muse .basalt v2 가중치 VRAM 업로드 완료: {} B",
+                        engine.vram_weights_bytes()
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "Muse VRAM 가중치 업로드 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
+                        );
+                        engine = engine.with_backend(ExecutionBackend::CpuSim);
+                    }
+                }
+            }
+            Some(WeightPack::Basalt(basalt)) => {
+                eprintln!(
+                    "Muse 가중치 VRAM 업로드 생략: .basalt v{}는 v2가 아닙니다",
+                    basalt.header().format_version
+                );
+            }
+            Some(other) => {
+                eprintln!(
+                    "Muse 가중치 VRAM 업로드 생략: .basalt v2 팩이 아닙니다(format={})",
+                    LoadedPackInfo::from_weight_pack(other).format
+                );
+            }
+            None => {
+                eprintln!("Muse 가중치 VRAM 업로드 생략: --model-path 가중치 팩이 없습니다");
+            }
+        }
+    }
     Ok(engine)
 }
 
@@ -1100,6 +1151,24 @@ mod tests {
         let metrics = request(addr, &get_req("/metrics")).await;
         assert!(metrics.contains("ds_sm86_cached_tokens_total"));
         assert!(!metrics.contains("ds_sm86_cached_tokens_total 0\n"));
+    }
+
+    #[tokio::test]
+    async fn weights_status_exposed_in_health_metrics_and_telemetry() {
+        let addr = spawn_server().await;
+        let health = request(addr, &get_req("/health")).await;
+        assert!(health.contains("\"weights_loaded\":false"));
+        assert!(health.contains("\"vram_weights_bytes\":0"));
+
+        let metrics = request(addr, &get_req("/metrics")).await;
+        assert!(metrics.contains("ds_sm86_weights_loaded 0"));
+        assert!(metrics.contains("ds_sm86_vram_weights_bytes 0"));
+
+        let state = test_state(ModelKind::Muse, true);
+        let t = state.telemetry();
+        assert_eq!(t["weights_loaded"], json!(false));
+        assert_eq!(t["vram_weights_bytes"], json!(0));
+        assert_eq!(t["vram_used_bytes"], json!(0));
     }
 
     #[tokio::test]

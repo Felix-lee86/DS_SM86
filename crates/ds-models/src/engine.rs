@@ -8,17 +8,19 @@
 use std::time::Instant;
 
 use ds_core::{
-    CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, LegoKvCache, PackHeader, Result,
-    Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier, Tokenizer, Utf8StreamDecoder,
-    WeightPack,
+    CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, GenerationArena as _,
+    LegoKvCache, PackHeader, Result, Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier,
+    Tokenizer, Utf8StreamDecoder, WeightPack,
 };
 use ds_cuda::{
-    ArenaConfig, GenerationArena, MuseExecError, MuseGpuExecutor, MuseLayerPlan, StepMeta,
-    MUSE_NUM_LAYERS,
+    ArenaConfig, ArenaRegions, CudaDriver, DeviceBuf, GenerationArena, MuseExecError,
+    MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
+    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MUSE_NUM_LAYERS,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
 use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionState};
+use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 
@@ -93,6 +95,124 @@ pub struct CompletionStats {
     pub output: String,
 }
 
+/// Muse CUDA 실행기와 그 드라이버에 수명을 의존하는 VRAM 자원을 묶은 소유 상태.
+///
+/// `executor`를 `Box`로 고정해 그 주소를 안정적으로 유지하며, 드라이버를 빌리는
+/// 필드(`weights`/`session`/버퍼들)를 `executor`보다 먼저 선언해 drop 순서를
+/// 보장한다(구조체 필드는 선언 순서대로 drop된다).
+struct MuseGpuState {
+    weights: Option<MuseVramWeights<'static>>,
+    session: MuseGpuSession<'static>,
+    kv_pool: Option<DeviceBuf<'static>>,
+    scratch: Option<DeviceBuf<'static>>,
+    pinned_host: Option<PinnedBuf<'static>>,
+    executor: Box<MuseGpuExecutor>,
+}
+
+impl MuseGpuState {
+    /// CUDA 드라이버·컨텍스트·커널 세션을 1회 열어 고정 상태를 만든다.
+    fn open() -> std::result::Result<Self, MuseExecError> {
+        let registry = ds_cuda::load_default_registry()?;
+        let arena = GenerationArena::new(ArenaConfig::default());
+        let executor = Box::new(MuseGpuExecutor::new(registry, arena)?);
+        // SAFETY: `executor`는 Box라 이후 `MuseGpuState`가 이동해도 주소가 고정되며,
+        // `session`/`weights`/버퍼 필드는 모두 `executor`보다 먼저 drop된다.
+        let executor_ref: &'static MuseGpuExecutor =
+            unsafe { &*(executor.as_ref() as *const MuseGpuExecutor) };
+        let session = executor_ref.open_session()?;
+        session.synchronize()?;
+        Ok(Self {
+            weights: None,
+            session,
+            kv_pool: None,
+            scratch: None,
+            pinned_host: None,
+            executor,
+        })
+    }
+
+    fn weights_loaded(&self) -> bool {
+        self.weights.is_some()
+    }
+
+    fn vram_weights_bytes(&self) -> u64 {
+        self.weights.as_ref().map_or(0, |weights| weights.vram_bytes)
+    }
+
+    /// `.basalt` v2 팩을 VRAM에 스트리밍 업로드하고, 아레나를 1회 선할당한다.
+    ///
+    /// 모든 GPU 할당·복사는 이 시점에 끝나며 추론 루프에서는 추가 할당을 하지 않는다.
+    fn load_vram_weights(
+        &mut self,
+        pack: &WeightPack,
+        memory: MusePlan,
+    ) -> std::result::Result<u64, String> {
+        let map = MuseTensorMap::from_pack(pack)
+            .map_err(|err| format!("Muse 텐서 매핑 실패: {err}"))?;
+        let config = muse_arena_config(map.total_bytes, &memory)?;
+        let budget = memory.budget;
+        let mut arena = GenerationArena::new(config);
+        let layout = arena
+            .plan(budget)
+            .map_err(|err| format!("Muse 아레나 예산 검증 실패: {err}"))?;
+        arena
+            .allocate(layout)
+            .map_err(|err| format!("Muse 아레나 선할당 실패: {err}"))?;
+        let regions = arena
+            .regions()
+            .ok_or_else(|| "Muse 아레나 영역 계산 누락".to_string())?;
+
+        let context = self.executor.context();
+        // SAFETY: `executor`는 Box로 주소가 고정되어 있고, 아래에서 빌린 모든 자원은
+        // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
+        let driver: &'static CudaDriver =
+            unsafe { &*(self.executor.driver() as *const CudaDriver) };
+
+        let weights = MuseVramWeights::load_from_pack(driver, context, pack)
+            .map_err(|err| format!("Muse VRAM 가중치 업로드 실패: {err}"))?;
+
+        let allocate_device = |bytes: u64,
+                               what: &str|
+         -> std::result::Result<Option<DeviceBuf<'static>>, String> {
+            if bytes == 0 {
+                return Ok(None);
+            }
+            let len = usize::try_from(bytes)
+                .map_err(|_| format!("Muse {what} 크기가 usize 범위를 초과: {bytes} B"))?;
+            driver
+                .mem_alloc(len)
+                .map(Some)
+                .map_err(|err| format!("Muse {what} VRAM 할당 실패({bytes} B): {err}"))
+        };
+        let kv_pool = allocate_device(regions.kv_pages.size, "KV 풀")?;
+        let scratch = allocate_device(regions.scratch.size, "스크래치")?;
+        let pinned_host = if regions.pinned_host.size == 0 {
+            None
+        } else {
+            let len = usize::try_from(regions.pinned_host.size).map_err(|_| {
+                format!(
+                    "Muse Pinned 호스트 크기가 usize 범위를 초과: {} B",
+                    regions.pinned_host.size
+                )
+            })?;
+            Some(driver.mem_host_alloc(len).map_err(|err| {
+                format!(
+                    "Muse Pinned 호스트 할당 실패({} B): {err}",
+                    regions.pinned_host.size
+                )
+            })?)
+        };
+
+        *self.executor.arena_mut() = arena;
+        let vram_bytes = weights.vram_bytes;
+        self.weights = Some(weights);
+        self.kv_pool = kv_pool;
+        self.scratch = scratch;
+        self.pinned_host = pinned_host;
+        Ok(vram_bytes)
+    }
+}
+
 /// 모델별 실행 계획·세션 상태 쌍(정적 enum).
 #[derive(Debug)]
 enum ModelRuntime {
@@ -120,7 +240,7 @@ pub struct InferenceEngine {
     runtime: ModelRuntime,
     backend: ExecutionBackend,
     pack_info: Option<LoadedPackInfo>,
-    muse_gpu: Option<MuseGpuExecutor>,
+    muse_gpu: Option<Box<MuseGpuState>>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
     lego: LegoKvCache,
@@ -179,8 +299,8 @@ impl InferenceEngine {
         // Muse는 CUDA 드라이버와 sm_86 cubin이 모두 준비되면 자동으로 GPU 경로를
         // 선택하고, 그 외 환경에서는 조용히 CPU 시뮬레이션으로 폴백한다.
         let (backend, muse_gpu) = if kind == ModelKind::Muse {
-            match create_muse_gpu_executor() {
-                Ok(executor) => (ExecutionBackend::CudaSm86, Some(executor)),
+            match MuseGpuState::open() {
+                Ok(state) => (ExecutionBackend::CudaSm86, Some(Box::new(state))),
                 Err(_) => (ExecutionBackend::CpuSim, None),
             }
         } else {
@@ -243,7 +363,7 @@ impl InferenceEngine {
         let cuda_ready = if requested == ExecutionBackend::CudaSm86 && self.kind == ModelKind::Muse
         {
             if self.muse_gpu.is_none() {
-                self.muse_gpu = create_muse_gpu_executor().ok();
+                self.muse_gpu = MuseGpuState::open().ok().map(Box::new);
             }
             self.muse_gpu.is_some()
         } else {
@@ -265,6 +385,69 @@ impl InferenceEngine {
     /// 현재 확정된 실행 백엔드.
     pub fn backend(&self) -> ExecutionBackend {
         self.backend
+    }
+
+    /// Muse `.basalt` v2 가중치를 VRAM에 업로드하고 아레나를 선할당한다.
+    ///
+    /// `CudaSm86` 백엔드가 활성이고 Muse 모델일 때만 성공한다. 성공하면
+    /// [`Self::weights_loaded`]가 `true`, [`Self::vram_weights_bytes`]가 실제
+    /// 업로드 바이트 수를 반환한다.
+    pub fn load_muse_vram_weights(&mut self, pack: &WeightPack) -> Result<()> {
+        if self.kind != ModelKind::Muse {
+            return Err(EngineError::InvalidConfig(
+                "Muse VRAM 가중치 적재는 Muse 모델 전용입니다".into(),
+            ));
+        }
+        if self.backend != ExecutionBackend::CudaSm86 {
+            return Err(EngineError::Gpu(
+                "CudaSm86 백엔드가 비활성이어서 Muse VRAM 가중치를 적재할 수 없습니다".into(),
+            ));
+        }
+        let is_basalt_v2 = matches!(
+            pack,
+            WeightPack::Basalt(pack) if pack.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
+        );
+        if !is_basalt_v2 {
+            return Err(EngineError::InvalidPack(
+                "Muse VRAM 가중치 적재에는 .basalt v2 팩이 필요합니다".into(),
+            ));
+        }
+        let memory = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => plan.memory,
+            _ => {
+                return Err(EngineError::InvalidConfig(
+                    "Muse 실행 계획 누락".into(),
+                ))
+            }
+        };
+        let gpu = self
+            .muse_gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+        gpu.load_vram_weights(pack, memory)
+            .map_err(EngineError::Gpu)?;
+        Ok(())
+    }
+
+    /// VRAM 가중치가 실제로 적재되었는지 여부.
+    pub fn weights_loaded(&self) -> bool {
+        self.muse_gpu
+            .as_ref()
+            .is_some_and(|state| state.weights_loaded())
+    }
+
+    /// 실제 업로드된 Muse 가중치 VRAM 바이트 수(미적재 시 0).
+    pub fn vram_weights_bytes(&self) -> u64 {
+        self.muse_gpu
+            .as_ref()
+            .map_or(0, |state| state.vram_weights_bytes())
+    }
+
+    /// 선할당된 아레나 영역 배치(미할당 시 `None`).
+    pub fn arena_regions(&self) -> Option<ArenaRegions> {
+        self.muse_gpu
+            .as_ref()
+            .and_then(|state| state.executor.arena().regions())
     }
 
     /// 로드된 가중치 팩 요약 메타데이터(팩을 열지 않았으면 `None`).
@@ -511,7 +694,7 @@ impl InferenceEngine {
             let Self {
                 muse_gpu, runtime, ..
             } = self;
-            return match (muse_gpu.as_ref(), runtime) {
+            return match (muse_gpu.as_deref(), runtime) {
                 (Some(gpu), ModelRuntime::Muse { plan, state }) => {
                     Self::forward_muse_gpu_prefill(gpu, plan, state, tokens, start_pos)
                 }
@@ -557,7 +740,24 @@ impl InferenceEngine {
                 ModelRuntime::Muse { state, .. } => state.committed_kv_len,
                 _ => return Err(EngineError::Gpu("Muse CUDA 디코드 상태 불일치".into())),
             };
-            validate_muse_gpu_layers(position)?;
+            let gpu = self
+                .muse_gpu
+                .as_deref()
+                .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+            if gpu.weights_loaded() {
+                let plan = match &self.runtime {
+                    ModelRuntime::Muse { plan, .. } => plan,
+                    _ => {
+                        return Err(EngineError::Gpu(
+                            "Muse CUDA 디코드 계획 불일치".into(),
+                        ))
+                    }
+                };
+                let meta = StepMeta::single(position);
+                run_muse_gpu_layers(gpu, plan, &meta)?;
+            } else {
+                validate_muse_gpu_layers(position)?;
+            }
         }
         let Self {
             weights,
@@ -579,7 +779,7 @@ impl InferenceEngine {
     }
 
     fn forward_muse_gpu_prefill(
-        gpu: &MuseGpuExecutor,
+        gpu: &MuseGpuState,
         plan: &MuseExecutionPlan,
         state: &mut MuseSessionState,
         chunk_tokens: &[u32],
@@ -594,13 +794,16 @@ impl InferenceEngine {
                 end, plan.memory.max_context
             )));
         }
-        let session = gpu
-            .open_session()
-            .map_err(|err| EngineError::Gpu(format!("Muse GPU 세션 열기 실패: {err}")))?;
-        validate_muse_gpu_layers(end.saturating_sub(1) as u32)?;
-        session
-            .synchronize()
-            .map_err(|err| EngineError::Gpu(format!("Muse GPU 스트림 동기화 실패: {err}")))?;
+        let position = end.saturating_sub(1) as u32;
+        if gpu.weights_loaded() {
+            let meta = StepMeta::single(position);
+            run_muse_gpu_layers(gpu, plan, &meta)?;
+        } else {
+            validate_muse_gpu_layers(position)?;
+            gpu.session
+                .synchronize()
+                .map_err(|err| EngineError::Gpu(format!("Muse GPU 스트림 동기화 실패: {err}")))?;
+        }
         state.committed_kv_len = end as u32;
         Ok(())
     }
@@ -638,18 +841,224 @@ fn select_backend(
 
 /// CUDA 드라이버와 sm_86 cubin이 모두 가용한지 확인한다.
 pub fn muse_gpu_available() -> bool {
-    create_muse_gpu_executor().is_ok()
+    MuseGpuState::open().is_ok()
 }
 
-fn create_muse_gpu_executor() -> std::result::Result<MuseGpuExecutor, MuseExecError> {
-    let registry = ds_cuda::load_default_registry()?;
-    let arena = GenerationArena::new(ArenaConfig::default());
-    let executor = MuseGpuExecutor::new(registry, arena)?;
-    // cubin/모듈이 실제로 로드되는지 세션을 열어 확인하고 즉시 정리한다.
-    let session = executor.open_session()?;
-    session.synchronize()?;
-    drop(session);
-    Ok(executor)
+fn align_up_u64(value: u64, align: u64) -> std::result::Result<u64, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("유효하지 않은 정렬 단위: {align}"));
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| "아레나 정렬 오버플로".to_string())
+}
+
+fn checked_add_u64(value: u64, add: u64, what: &str) -> std::result::Result<u64, String> {
+    value
+        .checked_add(add)
+        .ok_or_else(|| format!("{what} 오버플로"))
+}
+
+/// Muse 실행 계획과 실제 가중치 매핑 크기로부터 `GenerationArena` 설정을 만든다.
+fn muse_arena_config(
+    weights_bytes: u64,
+    memory: &MusePlan,
+) -> std::result::Result<ArenaConfig, String> {
+    let kv_pool_bytes = checked_add_u64(
+        checked_add_u64(
+            checked_add_u64(memory.near_kv_bytes, memory.swa_ring_bytes, "KV 아레나")?,
+            memory.drafter_ring_bytes,
+            "KV 아레나",
+        )?,
+        memory.far_stage_bytes,
+        "KV 아레나",
+    )?;
+    let pinned_host_bytes = checked_add_u64(
+        memory.pinned_far_kv_bytes,
+        memory.pinned_ring_bytes,
+        "Pinned 아레나",
+    )?;
+    let scratch_base = align_up_u64(memory.window_scratch_bytes, DEVICE_ALIGN)?;
+    let scratch_bytes = checked_add_u64(scratch_base, memory.workspace_bytes, "스크래치 아레나")?;
+    Ok(ArenaConfig {
+        weights_bytes,
+        kv_pool_bytes,
+        pinned_host_bytes,
+        scratch_bytes,
+        align: DEVICE_ALIGN,
+    })
+}
+
+/// 아레나 각 영역의 디바이스/호스트 기준 포인터.
+#[derive(Debug, Clone, Copy)]
+struct MuseArenaBases {
+    kv: u64,
+    scratch: u64,
+    pinned: u64,
+}
+
+/// 가중치 바인딩에 아레나 파생 런타임/투영 입출력 포인터를 결합한다.
+///
+/// 모든 오프셋은 로드 시 1회 계산된 `ArenaRegions`와 불변 치수로부터 산출되며,
+/// 힙/GPU 동적 할당은 수행하지 않는다.
+fn compose_layer_bindings(
+    weight_binding: &MuseLayerBindings,
+    regions: &ArenaRegions,
+    bases: MuseArenaBases,
+    plan: &MuseExecutionPlan,
+) -> Result<MuseLayerBindings> {
+    let meta = &plan.meta;
+    let rows = u64::from(meta.spec_verify_rows.max(1));
+    let hidden = u64::from(meta.hidden_size);
+    let intermediate = u64::from(meta.intermediate_size);
+    let q_dim = u64::from(meta.num_attention_heads)
+        .checked_mul(u64::from(meta.head_dim))
+        .ok_or_else(|| EngineError::InvalidConfig("Muse Q 차원 오버플로".into()))?;
+    let kv_dim = u64::from(meta.num_kv_heads)
+        .checked_mul(u64::from(meta.head_dim))
+        .ok_or_else(|| EngineError::InvalidConfig("Muse KV 차원 오버플로".into()))?;
+
+    let mut cursor = align_up_u64(plan.memory.window_scratch_bytes, DEVICE_ALIGN)
+        .map_err(EngineError::InvalidConfig)?;
+    let mut take = |bytes: u64| -> Result<u64> {
+        let offset = align_up_u64(cursor, DEVICE_ALIGN).map_err(EngineError::InvalidConfig)?;
+        cursor = offset
+            .checked_add(bytes)
+            .ok_or_else(|| EngineError::InvalidConfig("Muse 활성화 오프셋 오버플로".into()))?;
+        if cursor > regions.scratch.size {
+            return Err(EngineError::InvalidConfig(format!(
+                "Muse 활성화 영역이 스크래치 아레나 초과: 필요 {cursor} B > 예약 {} B",
+                regions.scratch.size
+            )));
+        }
+        Ok(offset)
+    };
+
+    let positions_off = take(rows * 4)?;
+    let ancestor_off = take(rows * 4)?;
+    let attn_norm_in_off = take(hidden * 2 * rows)?;
+    let attn_norm_out_off = take(hidden * 2 * rows)?;
+    let q_rope_in_off = take(q_dim * 2 * rows)?;
+    let q_rope_out_off = take(q_dim * 2 * rows)?;
+    let k_rope_in_off = take(kv_dim * 2 * rows)?;
+    let k_rope_out_off = take(kv_dim * 2 * rows)?;
+    let v_in_off = take(kv_dim * 2 * rows)?;
+    let attn_q_off = take(q_dim * 2 * rows)?;
+    let attn_out_off = take(q_dim * 2 * rows)?;
+    let ffn_norm_in_off = take(hidden * 2 * rows)?;
+    let ffn_norm_q_off = take(hidden * rows)?;
+    let ffn_norm_scale_off = take(hidden * 4 * rows)?;
+    let gate_i32_off = take(intermediate * 4 * rows)?;
+    let up_i32_off = take(intermediate * 4 * rows)?;
+    let swiglu_out_off = take(hidden * 2 * rows)?;
+
+    let scratch_ptr = |offset: u64| -> Result<u64> {
+        checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
+    };
+    let kv_ptr = |offset: u64| -> Result<u64> {
+        if offset.checked_add(0).map_or(true, |_| offset > regions.kv_pages.size) {
+            return Err(EngineError::InvalidConfig(format!(
+                "Muse KV 아레나 오프셋 초과: {offset} B > {} B",
+                regions.kv_pages.size
+            )));
+        }
+        checked_add_u64(bases.kv, offset, "KV 포인터").map_err(EngineError::InvalidConfig)
+    };
+
+    let near_kv_off = 0u64;
+    let swa_ring_off = plan.memory.near_kv_bytes;
+    let far_stage_off = checked_add_u64(
+        checked_add_u64(swa_ring_off, plan.memory.swa_ring_bytes, "far stage")
+            .map_err(EngineError::InvalidConfig)?,
+        plan.memory.drafter_ring_bytes,
+        "far stage",
+    )
+    .map_err(EngineError::InvalidConfig)?;
+
+    let mut bindings = *weight_binding;
+    bindings.positions = scratch_ptr(positions_off)?;
+    bindings.ancestor_mask = scratch_ptr(ancestor_off)?;
+    bindings.attn_norm_in = scratch_ptr(attn_norm_in_off)?;
+    bindings.attn_norm_out = scratch_ptr(attn_norm_out_off)?;
+    bindings.q_rope_in = scratch_ptr(q_rope_in_off)?;
+    bindings.q_rope_out = scratch_ptr(q_rope_out_off)?;
+    bindings.k_rope_in = scratch_ptr(k_rope_in_off)?;
+    bindings.k_rope_out = scratch_ptr(k_rope_out_off)?;
+    bindings.v_in = scratch_ptr(v_in_off)?;
+    bindings.attn_q = scratch_ptr(attn_q_off)?;
+    bindings.attn_out = scratch_ptr(attn_out_off)?;
+    bindings.ffn_norm_in = scratch_ptr(ffn_norm_in_off)?;
+    bindings.ffn_norm_q = scratch_ptr(ffn_norm_q_off)?;
+    bindings.ffn_norm_scale = scratch_ptr(ffn_norm_scale_off)?;
+    bindings.gate_i32 = scratch_ptr(gate_i32_off)?;
+    bindings.up_i32 = scratch_ptr(up_i32_off)?;
+    bindings.swiglu_out = scratch_ptr(swiglu_out_off)?;
+    bindings.kv_scratch = scratch_ptr(0)?;
+    bindings.near_kv = kv_ptr(near_kv_off)?;
+    bindings.global_near = kv_ptr(near_kv_off)?;
+    bindings.swa_ring = kv_ptr(swa_ring_off)?;
+    bindings.far_stage = kv_ptr(far_stage_off)?;
+    bindings.far_kv = kv_ptr(far_stage_off)?;
+    bindings.far_host = bases.pinned;
+
+    bindings.projections[MuseProjection::Q as usize].input = bindings.attn_norm_out;
+    bindings.projections[MuseProjection::Q as usize].output = bindings.q_rope_in;
+    bindings.projections[MuseProjection::K as usize].input = bindings.attn_norm_out;
+    bindings.projections[MuseProjection::K as usize].output = bindings.k_rope_in;
+    bindings.projections[MuseProjection::V as usize].input = bindings.attn_norm_out;
+    bindings.projections[MuseProjection::V as usize].output = bindings.v_in;
+    bindings.projections[MuseProjection::O as usize].input = bindings.attn_out;
+    bindings.projections[MuseProjection::O as usize].output = bindings.ffn_norm_in;
+    bindings.projections[MuseProjection::Gate as usize].input = bindings.ffn_norm_q;
+    bindings.projections[MuseProjection::Gate as usize].output = bindings.gate_i32;
+    bindings.projections[MuseProjection::Up as usize].input = bindings.ffn_norm_q;
+    bindings.projections[MuseProjection::Up as usize].output = bindings.up_i32;
+    bindings.projections[MuseProjection::Down as usize].input = bindings.swiglu_out;
+    bindings.projections[MuseProjection::Down as usize].output = bindings.attn_norm_in;
+    Ok(bindings)
+}
+
+/// 적재된 가중치와 아레나 포인터로 52층 `launch_layer`를 실행한다.
+fn run_muse_gpu_layers(
+    gpu: &MuseGpuState,
+    plan: &MuseExecutionPlan,
+    step_meta: &StepMeta,
+) -> Result<()> {
+    let weights = gpu
+        .weights
+        .as_ref()
+        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu
+            .pinned_host
+            .as_ref()
+            .map_or(0, |buf| buf.as_ptr() as u64),
+    };
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let weight_binding = weights.layer(layer as usize).ok_or_else(|| {
+            EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
+        })?;
+        let bindings = compose_layer_bindings(weight_binding, &regions, bases, plan)?;
+        gpu.session
+            .launch_layer(layer_plan.kind, step_meta, &bindings)
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse 레이어 {layer} launch_layer 실패: {err}"))
+            })?;
+    }
+    gpu.session
+        .synchronize()
+        .map_err(|err| EngineError::Gpu(format!("Muse GPU 스트림 동기화 실패: {err}")))?;
+    Ok(())
 }
 
 fn validate_muse_gpu_layers(position: u32) -> Result<()> {
@@ -887,6 +1296,190 @@ mod tests {
             .run_completion(&messages, SamplerConfig::greedy(), false)
             .expect("요청 백엔드(또는 CPU 폴백) 완료");
         assert_eq!(stats.decode_toks, 1);
+    }
+
+    fn temp_ds86_pack() -> WeightPack {
+        let path = std::env::temp_dir().join(format!(
+            "ds_models_engine_pack_{}.ds86",
+            std::process::id()
+        ));
+        let mut writer =
+            ds_core::Ds86PackWriter::create(&path, serde_json::json!({"model": "test"}))
+                .expect("ds86 생성");
+        writer
+            .write_tensor("w.weight", ds_core::DType::Fp32, &[2], &[0u8; 8])
+            .expect("텐서 기록");
+        writer.finish().expect("ds86 마감");
+        let pack = WeightPack::open(&path).expect("ds86 열기");
+        let _ = std::fs::remove_file(&path);
+        pack
+    }
+
+    #[test]
+    fn muse_weights_report_unloaded_by_default() {
+        let pack = pack_header("Muse");
+        let engine = InferenceEngine::load(
+            ModelKind::Muse,
+            &pack,
+            cfg_small(),
+            test_tokenizer(),
+        )
+        .expect("Muse 엔진 로드");
+        assert!(!engine.weights_loaded());
+        assert_eq!(engine.vram_weights_bytes(), 0);
+    }
+
+    #[test]
+    fn load_muse_vram_weights_requires_muse_cuda_and_basalt_v2() {
+        let pack = temp_ds86_pack();
+        let pack_hdr = pack_header("Muse");
+        let mut muse = InferenceEngine::load(
+            ModelKind::Muse,
+            &pack_hdr,
+            cfg_small(),
+            test_tokenizer(),
+        )
+        .expect("Muse 엔진 로드")
+        .with_backend(ExecutionBackend::CpuSim);
+        let err = muse
+            .load_muse_vram_weights(&pack)
+            .expect_err("CPU 시뮬레이션에서는 VRAM 적재 거부");
+        assert!(matches!(err, EngineError::Gpu(_)), "실제 오류: {err:?}");
+        assert!(!muse.weights_loaded());
+        assert_eq!(muse.vram_weights_bytes(), 0);
+
+        let nano_hdr = pack_header("Mistral5Nano");
+        let mut nano = InferenceEngine::load(
+            ModelKind::Mistral5Nano,
+            &nano_hdr,
+            cfg_small(),
+            test_tokenizer(),
+        )
+        .expect("Nano 엔진 로드");
+        let err = nano
+            .load_muse_vram_weights(&pack)
+            .expect_err("Nano 모델은 Muse VRAM 적재 거부");
+        assert!(matches!(err, EngineError::InvalidConfig(_)), "실제 오류: {err:?}");
+    }
+
+    #[test]
+    fn muse_arena_config_preallocates_within_default_plan_budget() {
+        use crate::models::muse_glimmer::plan::plan_muse;
+        use crate::models::muse_glimmer::MuseMeta;
+
+        let meta = MuseMeta::from_static().expect("Muse 메타");
+        let plan = plan_muse(&meta, &RuntimeConfig::default()).expect("Muse 메모리 계획");
+        let config = muse_arena_config(15_336_821_760, &plan).expect("아레나 설정");
+        assert_eq!(config.weights_bytes, 15_336_821_760);
+        assert_eq!(config.align, DEVICE_ALIGN);
+        assert!(config.kv_pool_bytes > 0);
+        assert!(config.scratch_bytes >= plan.workspace_bytes);
+
+        let mut arena = GenerationArena::new(config);
+        let layout = arena.plan(plan.budget).expect("예산 계획 통과");
+        arena.allocate(layout).expect("아레나 선할당");
+        assert_eq!(arena.allocation_count(), 1);
+        let regions = arena.regions().expect("영역 배치");
+        assert_eq!(regions.weights.offset, 0);
+        assert_eq!(regions.weights.size, layout.weights);
+        assert_eq!(regions.kv_pages.offset, layout.weights);
+        assert_eq!(regions.scratch.offset, layout.weights + layout.kv_pages);
+    }
+
+    #[test]
+    fn compose_layer_bindings_preserves_weights_and_uses_arena_pointers() {
+        use crate::models::muse_glimmer::plan::plan_muse;
+        use crate::models::muse_glimmer::MuseMeta;
+
+        let meta = MuseMeta::from_static().expect("Muse 메타");
+        let cfg = RuntimeConfig {
+            max_context: 128,
+            kv_resident: 64,
+        };
+        let memory = plan_muse(&meta, &cfg).expect("Muse 메모리 계획");
+        let plan = MuseExecutionPlan {
+            meta,
+            memory,
+        };
+        let config = muse_arena_config(1024, &plan.memory).expect("아레나 설정");
+        let mut arena = GenerationArena::new(config);
+        let layout = arena.plan(plan.memory.budget).expect("예산 계획");
+        arena.allocate(layout).expect("아레나 할당");
+        let regions = arena.regions().expect("아레나 영역");
+
+        let mut weight_binding = MuseLayerBindings::default();
+        weight_binding.attn_norm_weight = 0x1111_0000;
+        weight_binding.ffn_norm_weight = 0x2222_0000;
+        for slot in 0..ds_cuda::MUSE_PROJECTION_COUNT {
+            weight_binding.projections[slot].packed = 0x3000_0000 + slot as u64 * 0x100;
+            weight_binding.projections[slot].scales = 0x4000_0000 + slot as u64 * 0x100;
+        }
+        let bases = MuseArenaBases {
+            kv: 0x1_0000_0000,
+            scratch: 0x2_0000_0000,
+            pinned: 0x3_0000_0000,
+        };
+        let bindings =
+            compose_layer_bindings(&weight_binding, &regions, bases, &plan).expect("바인딩 조합");
+
+        assert_eq!(bindings.attn_norm_weight, weight_binding.attn_norm_weight);
+        assert_eq!(bindings.ffn_norm_weight, weight_binding.ffn_norm_weight);
+        for slot in 0..ds_cuda::MUSE_PROJECTION_COUNT {
+            assert_eq!(
+                bindings.projections[slot].packed,
+                weight_binding.projections[slot].packed
+            );
+            assert_eq!(
+                bindings.projections[slot].scales,
+                weight_binding.projections[slot].scales
+            );
+        }
+        assert_eq!(bindings.near_kv, bases.kv);
+        assert_eq!(bindings.global_near, bases.kv);
+        assert!(bindings.swa_ring > bindings.near_kv);
+        assert!(bindings.far_stage > bindings.swa_ring);
+        assert_eq!(bindings.kv_scratch, bases.scratch);
+        assert_eq!(bindings.far_host, bases.pinned);
+        assert!(bindings.attn_norm_in >= bases.scratch);
+        assert!(
+            bindings.attn_norm_in < bases.scratch + regions.scratch.size,
+            "활성화 포인터가 스크래치 영역 안이어야 함"
+        );
+        assert_ne!(bindings.attn_norm_in, bindings.attn_norm_out);
+        assert_ne!(bindings.q_rope_in, bindings.q_rope_out);
+        assert_ne!(bindings.gate_i32, bindings.up_i32);
+        assert_eq!(
+            bindings.projections[MuseProjection::Q as usize].input,
+            bindings.attn_norm_out
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::Q as usize].output,
+            bindings.q_rope_in
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::K as usize].output,
+            bindings.k_rope_in
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::V as usize].output,
+            bindings.v_in
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::O as usize].output,
+            bindings.ffn_norm_in
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::Gate as usize].input,
+            bindings.ffn_norm_q
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::Down as usize].input,
+            bindings.swiglu_out
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::Down as usize].output,
+            bindings.attn_norm_in
+        );
     }
 
     #[test]

@@ -1,18 +1,37 @@
-# HANDOFF — Muse v2 stop_token_ids 수정
+# HANDOFF — Muse v2 VRAM 가중치 + GenerationArena 실제 추론 연결
 
 ## 현재 상태
-- `fix/muse-stop-token-eos` 브랜치에서 `ChatTemplate::Muse::stop_token_ids()`가 `<|end_of_text|>` 및 설정 `eos_id()`(special_ids의 `*eos_token_id`)를 수집하도록 수정 완료.
-- 후보: `</s>`, `<|end_of_text|>`, `Tokenizer::eos_id()` (중복 제거), 없으면 `<|endoftext|>` 폴백. 최소 1개 이상이면 Ok, 0개일 때만 에러.
-- 단위 테스트 `muse_v2_stop_ids_from_end_of_text_and_eos_id` 추가.
-- `cargo test --workspace --offline` 전 크레이트 PASS (227/227: ds-core 86, ds-cuda 105, ds-models 20, ds-pack 2, ds-server 14).
+- `crates/ds-cuda`:
+  - `MuseVramWeights::load_from_pack` 추가(기존 `load`와 동일 계약의 명시적 진입점).
+  - `MuseGpuExecutor::context()` 접근자 추가.
+  - `MuseGpuSession`/`PinnedBuf`에 스레드 소유 이동용 `Send` 구현(호출 전 컨텍스트 바인딩 전제).
+- `crates/ds-models/src/engine.rs`:
+  - `MuseGpuState`가 `MuseVramWeights`, 1회 공개된 `MuseGpuSession`, 선할당 `GenerationArena`,
+    KV/스크래치 VRAM 버퍼와 Pinned 호스트 버퍼를 소유. drop 순서 보장으로 수명 안전 확보.
+  - `InferenceEngine::load_muse_vram_weights(&WeightPack)`이 `.basalt` v2만 허용해
+    텐서 매핑 → 아레나 예산 검증/선할당 → VRAM 가중치 스트리밍 업로드 → 런타임 버퍼 선할당 수행.
+  - `weights_loaded()`, `vram_weights_bytes()`, `arena_regions()` 노출.
+  - `weights_loaded == true`인 CudaSm86 경로에서 52층 `MuseGpuSession::launch_layer`를
+    가중치 바인딩 + 아레나 파생 포인터로 실행(프리필/디코드 공통, 추론 중 동적 GPU 할당 0회).
+- `crates/ds-server/src/main.rs`:
+  - `load_engine`에서 Muse + CudaSm86 + `.basalt` v2이면 VRAM 업로드 수행.
+    실패 시 사유를 로깅하고 `cpu_sim`으로 안전 폴백.
+  - `/health`, `/metrics`, `/admin/events` 텔레메트리에 `weights_loaded`, `vram_weights_bytes` 노출.
+    `vram_used_bytes/free_bytes`도 업로드 가중치 기준으로 반영.
+- 단위 테스트 5개 추가(아레나 예산/선할당, 바인딩+아레나 포인터 조합, VRAM 적재 가드,
+  서버 상태 노출 등). `cargo test --workspace --offline`: 232/232 PASS.
 
 ## 확정된 결정
-- `Tokenizer`에 `eos_id: Option<u32>` 필드와 `eos_id()` 접근자를 추가해 `special_ids`의 `eos_token_id`를 보존한다.
-- 기존 `muse_template_format_and_stop_ids` 테스트가 `<|endoftext|>`를 가진 테스트 토크나이저에서도 `</s>`만 기대하므로 `<|endoftext|>`는 다른 후보가 없을 때만 폴백으로 사용한다.
+- VRAM 가중치는 `MuseVramWeights`의 개별 `DeviceBuf`에 적재하고, `GenerationArena`는
+  예산 검증·영역 오프셋·런타임 버퍼 크기 계약으로 선할당한다(가중치 이중 할당 금지).
+- `MuseGpuSession`은 로드 시 1회 생성해 재사용한다(추론 루프 내 스트림/모듈/VRAM 할당 0회).
+- VRAM 적재 실패는 서버 기동을 중단하지 않고 명확 로그 후 `cpu_sim` 폴백.
 
 ## 실패한 시도
 - 없음.
 
 ## 다음 할 일
-- Linux 서버에서 실제 `Muse-Glimmer-1.5-30B-NVFP4.basalt`로 stop 토큰 200001 적용 E2E 검증.
-- 관련 파일: `crates/ds-core/src/tokenizer.rs`
+- Linux/RTX 3090 서버에서 실제 `Muse-Glimmer-1.5-30B-NVFP4.basalt`로
+  `--model-path` 기동, VRAM 업로드 용량/`/health` 지표 및 52층 커널 실행 E2E 검증.
+- 관련 파일: `crates/ds-models/src/engine.rs`, `crates/ds-server/src/main.rs`,
+  `crates/ds-cuda/src/muse_weights.rs`
