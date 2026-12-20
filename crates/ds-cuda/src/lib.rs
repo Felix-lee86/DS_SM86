@@ -11,6 +11,7 @@
 pub mod arena;
 pub mod cubin_registry;
 pub mod e4m3;
+pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
 pub mod ops_ref;
@@ -27,6 +28,10 @@ pub use arena::{
     HOST_ALIGN, WINDOW_ROWS,
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
+pub use gemv_ref::{
+    nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_verify_m17_lut_f32_ref,
+    nvfp4_verify_m17_lut_ref, NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP, NVFP4_GEMV_MAX_ROWS,
+};
 pub use swiglu_ref::{
     bf16_bits_to_f32, build_e2m1_lut, e2m1_to_f32, f32_to_bf16_bits, nvfp4_dequant_ref,
     nvfp4_to_i8_lut_ref, silu_f32, swiglu_i8_dequant_bf16_ref, swiglu_i8_dequant_ref,
