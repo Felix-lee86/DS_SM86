@@ -15,6 +15,8 @@
 //!   `FarAccessPolicy::NanoZeroCopy`, CPU 오프로드 전문가 동기화 이벤트 계획.
 //! - [`muse_weights`]: Phase 3 Muse `.basalt` v2 가중치 VRAM 스트리밍 로더,
 //!   순수 텐서 매퍼(`MuseTensorMap`)와 `MuseVramWeights`.
+//! - [`embed_ref`]: Phase 3 Muse 임베딩 룩업 + LM-Head BF16 GEMV CPU 참조 및
+//!   런치 파라미터 계산기.
 
 pub mod attn_ref;
 pub mod arena;
@@ -22,6 +24,7 @@ pub mod cublaslt_w8a8;
 pub mod cubin_registry;
 pub mod driver;
 pub mod e4m3;
+pub mod embed_ref;
 pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
@@ -57,6 +60,11 @@ pub use arena::{
     HOST_ALIGN, WINDOW_ROWS,
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
+pub use embed_ref::{
+    lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch, token_embd_lookup_bf16_launch,
+    token_embd_lookup_bf16_ref, EMBED_LOOKUP_BLOCK_THREADS, EMBED_LOOKUP_SHARED_BYTES,
+    LM_HEAD_BLOCK_THREADS, LM_HEAD_SHARED_BYTES, LM_HEAD_VECTOR_WIDTH, LM_HEAD_WARPS,
+};
 pub use gemv_ref::{
     nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_verify_m17_lut_f32_ref,
     nvfp4_verify_m17_lut_ref, NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP, NVFP4_GEMV_MAX_ROWS,
