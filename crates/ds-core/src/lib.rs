@@ -7,6 +7,7 @@ pub mod basalt_pack;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
+pub mod sampler;
 pub mod tokenizer;
 pub mod types;
 
@@ -18,6 +19,9 @@ pub use lego_kv::{
     DEFAULT_LRU_SLOTS, SWA_TAIL_ROWS,
 };
 pub use meta::PackHeader;
+pub use sampler::{
+    sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier, VerifyResult,
+};
 pub use tokenizer::{
     ChatMessage, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
 };
