@@ -6,13 +6,21 @@
 //! - [`e4m3`]: OCP E4M3 256-entry LUT 호스트 참조/검증.
 //! - [`kv_ref`]: `kv_stage.cu` KV 스트리밍·레고 KV 커널 CPU 참조.
 //! - [`swiglu_ref`]: Fused SwiGLU 역양자화 + NVFP4→INT8 LUT 호스트 참조/검증.
+//! - [`cubin_registry`]: 오프라인 `sm_86.cubin` 바이트 매니페스트·심볼 매핑·ELF 검증.
 
 pub mod arena;
+pub mod cubin_registry;
 pub mod e4m3;
 pub mod gpu_worker;
 pub mod kv_ref;
 pub mod ops_ref;
 pub mod swiglu_ref;
+
+pub use cubin_registry::{
+    parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId, KernelSpec,
+    BUILD_MANIFEST, ELFCLASS64, ELFDATA2LSB, ELF_HEADER_MIN_LEN, ELF_MAGIC, EM_CUDA,
+    KERNEL_COUNT, KERNEL_SPECS,
+};
 
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,

@@ -1,0 +1,484 @@
+//! 오프라인 `sm_86.cubin` 레지스트리.
+//!
+//! `kernels/sm86/*.cu`를 `nvcc -O3 -arch=sm_86 -cubin`으로 미리 컴파일한
+//! cubin 바이트를 [`KernelId`] → 커널 심볼명으로 고정 매핑한다.
+//! 런타임에는 `cuModuleLoadData`에 바이트를 그대로 넘기기 전에
+//! [`validate_cubin`]으로 ELF64/EM_CUDA 헤더를 검증한다.
+//!
+//! 빌드 산출물 경로는 `crates/ds-cuda/build.rs`가
+//! `DS_SM86_CUBIN_MANIFEST`(`stem=path;stem=path`) 환경 변수로 전달한다.
+//! 로컬에 `nvcc`가 없는 mock 모드에서는 매니페스트가 비어 있으며,
+//! [`CubinRegistry::load_build_manifest`]는 빈 레지스트리를 반환한다.
+
+use std::fmt;
+
+/// ELF 파일 매직(0x7f 'E' 'L' 'F').
+pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+/// ELF64 헤더 최소 길이.
+pub const ELF_HEADER_MIN_LEN: usize = 64;
+/// ELF `e_machine` 값: NVIDIA CUDA (`EM_CUDA`).
+pub const EM_CUDA: u16 = 190;
+/// ELF64 `EI_CLASS` 값.
+pub const ELFCLASS64: u8 = 2;
+/// ELF `EI_DATA` 값: little-endian.
+pub const ELFDATA2LSB: u8 = 1;
+/// `DS_SM86_CUBIN_MANIFEST` 빌드 매니페스트(로컬 mock 빌드에서는 빈 문자열).
+pub const BUILD_MANIFEST: &str = env!("DS_SM86_CUBIN_MANIFEST");
+
+/// 레지스트리에 등록되는 sm_86 커널 식별자.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KernelId {
+    E4m3LutBuild = 0,
+    E4m3LutRowConvert = 1,
+    RmsNormBf16 = 2,
+    RmsNormToI8 = 3,
+    NeoXRoPeF16 = 4,
+    SwiGluI8Dequant = 5,
+    Nvfp4ToI8Lut = 6,
+    KvStageFar2d = 7,
+    KvAppendInt8 = 8,
+    LegoSwaTailRerope = 9,
+}
+
+/// 레지스트리에 등록된 커널 수.
+pub const KERNEL_COUNT: usize = 10;
+const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
+
+/// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSpec {
+    pub id: KernelId,
+    /// `kernels/sm86/` 아래 소스 파일명.
+    pub source_file: &'static str,
+    /// cubin 산출물 stem(`<stem>.cubin`).
+    pub artifact_stem: &'static str,
+    /// cubin 내 `extern "C"` 디바이스 심볼명.
+    pub symbol: &'static str,
+}
+
+/// `KernelId` → 소스/산출물/심볼 고정 매핑 테이블.
+pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
+    KernelSpec {
+        id: KernelId::E4m3LutBuild,
+        source_file: "e4m3_lut.cu",
+        artifact_stem: "e4m3_lut",
+        symbol: "e4m3_lut_build",
+    },
+    KernelSpec {
+        id: KernelId::E4m3LutRowConvert,
+        source_file: "e4m3_lut.cu",
+        artifact_stem: "e4m3_lut",
+        symbol: "e4m3_lut_row_convert",
+    },
+    KernelSpec {
+        id: KernelId::RmsNormBf16,
+        source_file: "rmsnorm_rope.cu",
+        artifact_stem: "rmsnorm_rope",
+        symbol: "rmsnorm_bf16_kernel",
+    },
+    KernelSpec {
+        id: KernelId::RmsNormToI8,
+        source_file: "rmsnorm_rope.cu",
+        artifact_stem: "rmsnorm_rope",
+        symbol: "rmsnorm_to_i8_kernel",
+    },
+    KernelSpec {
+        id: KernelId::NeoXRoPeF16,
+        source_file: "rmsnorm_rope.cu",
+        artifact_stem: "rmsnorm_rope",
+        symbol: "neox_rope_f16_kernel",
+    },
+    KernelSpec {
+        id: KernelId::SwiGluI8Dequant,
+        source_file: "swiglu_nvfp4.cu",
+        artifact_stem: "swiglu_nvfp4",
+        symbol: "swiglu_i8_dequant_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Nvfp4ToI8Lut,
+        source_file: "swiglu_nvfp4.cu",
+        artifact_stem: "swiglu_nvfp4",
+        symbol: "nvfp4_to_i8_lut_kernel",
+    },
+    KernelSpec {
+        id: KernelId::KvStageFar2d,
+        source_file: "kv_stage.cu",
+        artifact_stem: "kv_stage",
+        symbol: "kv_stage_far2d_kernel",
+    },
+    KernelSpec {
+        id: KernelId::KvAppendInt8,
+        source_file: "kv_stage.cu",
+        artifact_stem: "kv_stage",
+        symbol: "kv_append_int8_kernel",
+    },
+    KernelSpec {
+        id: KernelId::LegoSwaTailRerope,
+        source_file: "attention.cu",
+        artifact_stem: "attention",
+        symbol: "lego_swa_tail_rerope_kernel",
+    },
+];
+
+impl KernelId {
+    /// 전체 커널 목록(디스크립터 순서 고정).
+    pub const ALL: [KernelId; KERNEL_COUNT] = [
+        KernelId::E4m3LutBuild,
+        KernelId::E4m3LutRowConvert,
+        KernelId::RmsNormBf16,
+        KernelId::RmsNormToI8,
+        KernelId::NeoXRoPeF16,
+        KernelId::SwiGluI8Dequant,
+        KernelId::Nvfp4ToI8Lut,
+        KernelId::KvStageFar2d,
+        KernelId::KvAppendInt8,
+        KernelId::LegoSwaTailRerope,
+    ];
+
+    /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// 정적 메타데이터 조회.
+    pub const fn spec(self) -> &'static KernelSpec {
+        &KERNEL_SPECS[self.index()]
+    }
+
+    /// cubin 내 디바이스 심볼명.
+    pub const fn symbol(self) -> &'static str {
+        self.spec().symbol
+    }
+
+    /// cubin 산출물 stem.
+    pub const fn artifact_stem(self) -> &'static str {
+        self.spec().artifact_stem
+    }
+
+    /// 커널 소스 파일명.
+    pub const fn source_file(self) -> &'static str {
+        self.spec().source_file
+    }
+}
+
+/// cubin ELF 검증 오류.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CubinError {
+    /// 바이트가 비어 있음.
+    Empty,
+    /// ELF64 헤더보다 짧음.
+    TooShort { len: usize },
+    /// ELF 매직(`\x7fELF`) 불일치.
+    BadMagic { found: [u8; 4] },
+    /// ELF64가 아닌 클래스.
+    UnsupportedClass { found: u8 },
+    /// 리틀 엔디언이 아닌 데이터 인코딩.
+    UnsupportedEndianness { found: u8 },
+    /// `e_machine`이 `EM_CUDA`(190)가 아님.
+    MachineMismatch { found: u16 },
+    /// 레지스트리에 해당 커널의 cubin 바이트가 없음.
+    MissingArtifact { id: KernelId, stem: &'static str },
+}
+
+impl fmt::Display for CubinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "cubin 바이트가 비어 있음"),
+            Self::TooShort { len } => {
+                write!(f, "cubin ELF 헤더보다 짧음: {len} < {ELF_HEADER_MIN_LEN}")
+            }
+            Self::BadMagic { found } => write!(f, "ELF 매직 불일치: {found:02x?}"),
+            Self::UnsupportedClass { found } => write!(f, "ELF64가 아님: EI_CLASS={found}"),
+            Self::UnsupportedEndianness { found } => {
+                write!(f, "리틀 엔디언이 아님: EI_DATA={found}")
+            }
+            Self::MachineMismatch { found } => {
+                write!(f, "EM_CUDA({EM_CUDA})가 아님: e_machine={found}")
+            }
+            Self::MissingArtifact { id, stem } => {
+                write!(f, "cubin 없음: {id:?} ({stem}.cubin)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CubinError {}
+
+/// 바이트가 오프라인 `sm_86` cubin(ELF64/LE/EM_CUDA) 형식인지 검증한다.
+pub fn validate_cubin(bytes: &[u8]) -> Result<(), CubinError> {
+    if bytes.is_empty() {
+        return Err(CubinError::Empty);
+    }
+    if bytes.len() < ELF_HEADER_MIN_LEN {
+        return Err(CubinError::TooShort { len: bytes.len() });
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(CubinError::BadMagic {
+            found: [bytes[0], bytes[1], bytes[2], bytes[3]],
+        });
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(CubinError::UnsupportedClass { found: bytes[4] });
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(CubinError::UnsupportedEndianness { found: bytes[5] });
+    }
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if machine != EM_CUDA {
+        return Err(CubinError::MachineMismatch { found: machine });
+    }
+    Ok(())
+}
+
+/// `stem=path;stem=path` 빌드 매니페스트에서 `(stem, path)` 목록을 파싱한다.
+pub fn parse_build_manifest(manifest: &str) -> Vec<(&str, &str)> {
+    manifest
+        .split(';')
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let (stem, path) = entry.split_once('=')?;
+            let stem = stem.trim();
+            let path = path.trim();
+            if stem.is_empty() || path.is_empty() {
+                return None;
+            }
+            Some((stem, path))
+        })
+        .collect()
+}
+
+/// 커널별 cubin 바이트를 보관하는 오프라인 레지스트리.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubinRegistry {
+    images: [Option<Vec<u8>>; KERNEL_COUNT],
+}
+
+impl CubinRegistry {
+    /// 빈 레지스트리를 만든다.
+    pub fn new() -> Self {
+        Self {
+            images: std::array::from_fn(|_| None),
+        }
+    }
+
+    /// 커널 바이트를 등록한다(검증은 [`Self::validate_all`]에서 수행).
+    pub fn insert(&mut self, id: KernelId, bytes: impl Into<Vec<u8>>) {
+        self.images[id.index()] = Some(bytes.into());
+    }
+
+    /// 커널 바이트 조회.
+    pub fn bytes(&self, id: KernelId) -> Option<&[u8]> {
+        self.images[id.index()].as_deref()
+    }
+
+    /// 등록된 이미지 수.
+    pub fn len(&self) -> usize {
+        self.images.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// 등록된 이미지가 없으면 `true`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 단일 커널의 존재 여부와 ELF 형식을 검증한다.
+    pub fn validate(&self, id: KernelId) -> Result<(), CubinError> {
+        let bytes = self.images[id.index()].as_deref().ok_or(CubinError::MissingArtifact {
+            id,
+            stem: id.artifact_stem(),
+        })?;
+        validate_cubin(bytes).map_err(|err| match err {
+            CubinError::Empty => CubinError::MissingArtifact {
+                id,
+                stem: id.artifact_stem(),
+            },
+            other => other,
+        })
+    }
+
+    /// 모든 커널을 검증하고 실패 목록을 반환한다.
+    pub fn validate_all(&self) -> Result<(), Vec<(KernelId, CubinError)>> {
+        let failures: Vec<(KernelId, CubinError)> = KernelId::ALL
+            .iter()
+            .filter_map(|&id| self.validate(id).err().map(|err| (id, err)))
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// 빌드 매니페스트(`stem=path;...`)에서 cubin 파일을 읽어 레지스트리를 구성한다.
+    ///
+    /// 같은 `artifact_stem`을 공유하는 커널들은 동일한 바이트를 복제해 등록한다.
+    /// mock 빌드처럼 매니페스트가 비어 있으면 빈 레지스트리를 반환한다.
+    pub fn load_from_manifest(
+        manifest: &str,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut registry = Self::new();
+        let entries = parse_build_manifest(manifest);
+        for &id in &KernelId::ALL {
+            let Some((_, path)) = entries
+                .iter()
+                .find(|&&(stem, _)| stem == id.artifact_stem())
+            else {
+                continue;
+            };
+            let bytes = std::fs::read(path)?;
+            registry.insert(id, bytes);
+        }
+        Ok(registry)
+    }
+
+    /// 현재 빌드의 `DS_SM86_CUBIN_MANIFEST`로 레지스트리를 로드한다.
+    pub fn load_build_manifest(
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::load_from_manifest(BUILD_MANIFEST)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 최소 유효 ELF64/EM_CUDA 헤더를 가진 합성 cubin.
+    fn synthetic_cubin() -> Vec<u8> {
+        let mut bytes = vec![0u8; ELF_HEADER_MIN_LEN];
+        bytes[0..4].copy_from_slice(&ELF_MAGIC);
+        bytes[4] = ELFCLASS64;
+        bytes[5] = ELFDATA2LSB;
+        bytes[18..20].copy_from_slice(&EM_CUDA.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn kernel_table_is_self_consistent() {
+        assert_eq!(KernelId::ALL.len(), KERNEL_COUNT);
+        for (index, spec) in KERNEL_SPECS.iter().enumerate() {
+            assert_eq!(spec.id.index(), index);
+            assert_eq!(KernelId::ALL[index], spec.id);
+            assert_eq!(spec.id.symbol(), spec.symbol);
+            assert_eq!(spec.id.artifact_stem(), spec.artifact_stem);
+            assert_eq!(spec.id.source_file(), spec.source_file);
+            assert!(!spec.symbol.is_empty());
+            assert!(spec.source_file.ends_with(".cu"));
+        }
+        // 심볼명은 유일해야 한다.
+        for (i, a) in KERNEL_SPECS.iter().enumerate() {
+            for b in &KERNEL_SPECS[i + 1..] {
+                assert_ne!(a.symbol, b.symbol, "중복 심볼명: {}", a.symbol);
+            }
+        }
+    }
+
+    #[test]
+    fn validates_synthetic_sm86_cubin() {
+        assert_eq!(validate_cubin(&synthetic_cubin()), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_cubin_headers() {
+        assert_eq!(validate_cubin(&[]), Err(CubinError::Empty));
+        assert_eq!(
+            validate_cubin(&[0u8; 8]),
+            Err(CubinError::TooShort { len: 8 })
+        );
+
+        let mut bad_magic = synthetic_cubin();
+        bad_magic[0] = 0x00;
+        assert_eq!(
+            validate_cubin(&bad_magic),
+            Err(CubinError::BadMagic {
+                found: [0x00, b'E', b'L', b'F']
+            })
+        );
+
+        let mut bad_class = synthetic_cubin();
+        bad_class[4] = 1;
+        assert_eq!(
+            validate_cubin(&bad_class),
+            Err(CubinError::UnsupportedClass { found: 1 })
+        );
+
+        let mut bad_endian = synthetic_cubin();
+        bad_endian[5] = 2;
+        assert_eq!(
+            validate_cubin(&bad_endian),
+            Err(CubinError::UnsupportedEndianness { found: 2 })
+        );
+
+        let mut bad_machine = synthetic_cubin();
+        bad_machine[18..20].copy_from_slice(&0x00b7u16.to_le_bytes());
+        assert_eq!(
+            validate_cubin(&bad_machine),
+            Err(CubinError::MachineMismatch { found: 0x00b7 })
+        );
+    }
+
+    #[test]
+    fn parses_build_manifest() {
+        let entries = parse_build_manifest(
+            "e4m3_lut=/out/e4m3_lut.cubin; rmsnorm_rope=/out/rmsnorm_rope.cubin ;",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                ("e4m3_lut", "/out/e4m3_lut.cubin"),
+                ("rmsnorm_rope", "/out/rmsnorm_rope.cubin"),
+            ]
+        );
+        assert!(parse_build_manifest("").is_empty());
+        assert!(parse_build_manifest("badentry;=path;stem=").is_empty());
+    }
+
+    #[test]
+    fn registry_tracks_and_validates_kernels() {
+        let mut registry = CubinRegistry::new();
+        assert!(registry.is_empty());
+        assert_eq!(
+            registry.validate(KernelId::RmsNormBf16),
+            Err(CubinError::MissingArtifact {
+                id: KernelId::RmsNormBf16,
+                stem: "rmsnorm_rope",
+            })
+        );
+
+        registry.insert(KernelId::E4m3LutBuild, synthetic_cubin());
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_empty());
+        assert!(registry.bytes(KernelId::E4m3LutBuild).is_some());
+        assert_eq!(registry.validate(KernelId::E4m3LutBuild), Ok(()));
+
+        let failures = registry.validate_all().unwrap_err();
+        assert_eq!(failures.len(), KERNEL_COUNT - 1);
+        assert!(failures
+            .iter()
+            .all(|(id, err)| *id != KernelId::E4m3LutBuild
+                && matches!(err, CubinError::MissingArtifact { .. })));
+
+        registry.insert(KernelId::RmsNormBf16, vec![0u8; 4]);
+        assert_eq!(
+            registry.validate(KernelId::RmsNormBf16),
+            Err(CubinError::TooShort { len: 4 })
+        );
+    }
+
+    #[test]
+    fn build_manifest_parses_and_mock_loads_empty() {
+        let entries = parse_build_manifest(BUILD_MANIFEST);
+        assert!(entries
+            .iter()
+            .all(|(stem, path)| !stem.is_empty() && !path.is_empty()));
+        let registry = CubinRegistry::load_build_manifest().expect("빌드 매니페스트 로드");
+        if entries.is_empty() {
+            assert!(registry.is_empty(), "mock 빌드는 빈 레지스트리여야 함");
+        } else {
+            registry.validate_all().expect("컴파일된 cubin 전체 검증");
+        }
+    }
+}
