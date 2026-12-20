@@ -4,6 +4,7 @@
 
 pub mod arena;
 pub mod config;
+pub mod cpu_moe;
 pub mod basalt_pack;
 pub mod ds86_pack;
 pub mod error;
@@ -19,6 +20,13 @@ pub mod weight_pack;
 pub use arena::GenerationArena;
 pub use config::{EngineConfig, DEFAULT_VRAM_LIMIT_MIB, MAX_VRAM_LIMIT_MIB};
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
+pub use cpu_moe::{
+    e8m0_to_f32, has_avx2_fma, mxfp4_dot_row, mxfp4_dot_row_scalar, CpuMoeExecutor,
+    MoeBatchOutput, MoeBatchResult, MoeExpertRequest, Mxfp4Matrix, CPU_MOE_DEFAULT_MAX_THREADS,
+    MXFP4_GROUP_SIZE,
+};
+#[cfg(target_arch = "x86_64")]
+pub use cpu_moe::mxfp4_dot_row_avx2;
 pub use ds86_pack::{Ds86PackHeader, Ds86PackReader, Ds86PackWriter};
 pub use error::{EngineError, Result};
 pub use gguf_pack::{GgmlType, GgufPack, GgufTensorMeta, GgufValue};
