@@ -14,6 +14,7 @@
 
 pub mod attn_ref;
 pub mod arena;
+pub mod cublaslt_w8a8;
 pub mod cubin_registry;
 pub mod driver;
 pub mod e4m3;
@@ -28,6 +29,10 @@ pub use attn_ref::{
     attn_global_nope_i8_launch, attn_global_nope_i8_ref, attn_swa_decode_i8_launch,
     attn_swa_decode_i8_ref, write_i8_kv_cell, AttnLaunch, GlobalNopeConfig, I8KvCellLayout,
     SwaDecodeConfig, ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, MUSE_SWA_WINDOW,
+};
+pub use cublaslt_w8a8::{
+    gemm_tn_i8_ref, CublasLtError, CublasLtW8A8, CUBLASLT_LIB_LINUX, CUBLASLT_LIB_WINDOWS,
+    W8A8_ALIGN,
 };
 pub use cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId, KernelSpec,
