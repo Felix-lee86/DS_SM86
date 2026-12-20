@@ -72,32 +72,55 @@ TOTAL_BSSY=0
 TOTAL_SPILL=0
 FAILED=0
 
-# ptxas 로그에서 숫자 추출(값이 없으면 0).
-ptxas_first() {
-  local pattern="$1" log="$2"
-  local value
-  value="$(grep -Eo "${pattern}" "${log}" | head -n 1 | grep -Eo '[0-9]+' || true)"
-  echo "${value:-0}"
+# ptxas -v 로그를 함수별 맵으로 변환한다.
+# `Compiling entry function '<mangled>'` 블록마다 그 뒤의
+# `Used N registers` / `bytes stack frame` / `bytes spill *`를
+# 해당 함수에만 귀속시켜 `name<TAB>regs<TAB>stack<TAB>spill_stores<TAB>spill_loads`로 쓴다.
+# (첫 발생값 전역 추출 금지: 함수가 여러 개인 cubin에서 전부 첫 함수 값으로 오염됨.)
+parse_ptxas_map() {
+  local log="$1" map_file="$2"
+  awk '
+    function flush() {
+      if (cur != "") printf "%s\t%d\t%d\t%d\t%d\n", cur, regs, stack, ss, sl
+    }
+    /Compiling entry function/ {
+      flush()
+      cur = ""; regs = 0; stack = 0; ss = 0; sl = 0
+      nq = split($0, qparts, sprintf("%c", 39))
+      if (nq >= 3 && qparts[2] != "") {
+        cur = qparts[2]
+      } else if (NF >= 4) {
+        cur = $4
+      }
+      next
+    }
+    cur != "" {
+      if (match($0, /Used [0-9]+ registers/)) regs = substr($0, RSTART + 5, RLENGTH - 5) + 0
+      if (match($0, /[0-9]+ bytes stack frame/)) stack = substr($0, RSTART, RLENGTH) + 0
+      if (match($0, /[0-9]+ bytes spill stores/)) ss = substr($0, RSTART, RLENGTH) + 0
+      if (match($0, /[0-9]+ bytes spill loads/)) sl = substr($0, RSTART, RLENGTH) + 0
+    }
+    END { flush() }
+  ' "${log}" > "${map_file}"
 }
 
 # SASS에서 함수별 지표를 추출해 TSV에 append한다.
-# 인자: cubin 파일명, cubin stem, SASS 파일, ptxas 로그
+# 인자: cubin 파일명, SASS 파일, ptxas 함수별 맵 파일
 audit_sass() {
-  local cubin_name="$1" stem="$2" sass_file="$3" ptxas_log="$4"
-  local ptxas_regs stack_frame spill_stores spill_loads
-  ptxas_regs="$(ptxas_first 'Used [0-9]+ registers' "${ptxas_log}")"
-  stack_frame="$(ptxas_first '[0-9]+ bytes stack frame' "${ptxas_log}")"
-  spill_stores="$(ptxas_first '[0-9]+ bytes spill stores' "${ptxas_log}")"
-  spill_loads="$(ptxas_first '[0-9]+ bytes spill loads' "${ptxas_log}")"
+  local cubin_name="$1" sass_file="$2" ptxas_map="$3"
 
-  awk -v cubin="${cubin_name}" -v ptxas_regs="${ptxas_regs}" \
-      -v stack_frame="${stack_frame}" -v ptxas_spill_stores="${spill_stores}" \
-      -v ptxas_spill_loads="${spill_loads}" '
+  awk -v cubin="${cubin_name}" '
+    FNR == NR {
+      regs[$1] = $2 + 0; stack[$1] = $3 + 0
+      ss[$1] = $4 + 0; sl[$1] = $5 + 0
+      next
+    }
     function flush() {
       if (name == "") return
-      printf "%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n",
-        cubin, name, max_reg + 1, ptxas_regs, stack_frame,
-        ptxas_spill_stores, ptxas_spill_loads, bssy, stl, ldl
+      printf "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+        cubin, name, max_reg + 1,
+        (name in regs ? regs[name] : 0), (name in stack ? stack[name] : 0),
+        (name in ss ? ss[name] : 0), (name in sl ? sl[name] : 0), bssy, stl, ldl
     }
     /^[[:space:]]*Function : / {
       flush()
@@ -122,13 +145,14 @@ audit_sass() {
       }
     }
     END { flush() }
-  ' "${sass_file}" >> "${REPORT}"
+  ' "${ptxas_map}" "${sass_file}" >> "${REPORT}"
 }
 
 for cu in "${CU_FILES[@]}"; do
   stem="$(basename "${cu}" .cu)"
   cubin="${OUT_DIR}/${stem}.cubin"
   ptxas_log="${OUT_DIR}/${stem}.ptxas.log"
+  ptxas_map="${OUT_DIR}/${stem}.ptxas.map"
   sass_file="${OUT_DIR}/${stem}.sass"
 
   echo "[build_sm86_cubins] nvcc ${stem}.cu -> ${stem}.cubin"
@@ -148,7 +172,8 @@ for cu in "${CU_FILES[@]}"; do
     continue
   fi
 
-  audit_sass "${stem}.cubin" "${stem}" "${sass_file}" "${ptxas_log}"
+  parse_ptxas_map "${ptxas_log}" "${ptxas_map}"
+  audit_sass "${stem}.cubin" "${sass_file}" "${ptxas_map}"
 done
 
 if [[ "${FAILED}" -ne 0 ]]; then
