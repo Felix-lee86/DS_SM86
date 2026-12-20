@@ -4,9 +4,11 @@
 
 - 빌드: `crates/ds-cuda/build.rs`가 `*.cu`를 찾아 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
 - `nvcc` 미설치 환경에서는 컴파일을 건너뛰고 경고만 출력한다.
-- Phase 0-1은 자리만 잡은 상태이며, 커널 소스는 Phase 0 이후 순차 추가한다.
+- Phase 0 첫 검증 커널: `e4m3_lut.cu` (256-entry Shared E4M3 LUT 변환 + 호스트 검증 하네스).
 
-## 예정 커널 팩 (DESIGN_SPEC.md 기준)
+## 커널 팩 (DESIGN_SPEC.md 기준)
+
+- `e4m3_lut.cu`: OCP E4M3 256-entry Shared LUT 빌드/행 변환 커널(구현 완료)
 
 - `smoke.cu`: `vecadd`, `bf16_mma_tile`, `argmax` (Phase 0 합성 검증)
 - `quant_gemm.cu`: NVFP4 / MXFP4 / MXFP8 / W8A8 + 256-entry E4M3/E2M1 Shared LUT GEMM
