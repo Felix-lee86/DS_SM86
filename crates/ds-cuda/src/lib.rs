@@ -8,10 +8,12 @@
 //! - [`kv_ref`]: `kv_stage.cu` KV 스트리밍·레고 KV 커널 CPU 참조.
 //! - [`swiglu_ref`]: Fused SwiGLU 역양자화 + NVFP4→INT8 LUT 호스트 참조/검증.
 //! - [`cubin_registry`]: 오프라인 `sm_86.cubin` 바이트 매니페스트·심볼 매핑·ELF 검증.
+//! - [`driver`]: `libloading` 기반 CUDA Driver API 동적 래퍼와 RAII 자원 관리.
 
 pub mod attn_ref;
 pub mod arena;
 pub mod cubin_registry;
+pub mod driver;
 pub mod e4m3;
 pub mod gemv_ref;
 pub mod gpu_worker;
@@ -28,6 +30,12 @@ pub use cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId, KernelSpec,
     BUILD_MANIFEST, ELFCLASS64, ELFDATA2LSB, ELF_HEADER_MIN_LEN, ELF_MAGIC, EM_CUDA,
     KERNEL_COUNT, KERNEL_SPECS,
+};
+pub use driver::{
+    CudaDriver, CudaError, CudaEvent, CudaFunc, CudaGraph, CudaGraphExec, CudaModule,
+    CudaResult, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode, CU_MEMHOSTALLOC_DEVICEMAP,
+    CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_NON_BLOCKING,
+    REQUIRED_SYMBOLS,
 };
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
