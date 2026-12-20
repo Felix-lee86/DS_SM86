@@ -19,7 +19,7 @@ pub mod weight_pack;
 
 pub use arena::GenerationArena;
 pub use config::{EngineConfig, DEFAULT_VRAM_LIMIT_MIB, MAX_VRAM_LIMIT_MIB};
-pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
+pub use basalt_pack::{BasaltHeader, BasaltPack, BasaltSection, DType, TensorMeta};
 pub use cpu_moe::{
     e8m0_to_f32, has_avx2_fma, mxfp4_dot_row, mxfp4_dot_row_scalar, CpuMoeExecutor,
     MoeBatchOutput, MoeBatchResult, MoeExpertRequest, Mxfp4Matrix, CPU_MOE_DEFAULT_MAX_THREADS,

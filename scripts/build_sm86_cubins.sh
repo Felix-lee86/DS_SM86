@@ -19,9 +19,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_DIR="${KERNEL_DIR:-${ROOT_DIR}/kernels/sm86}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/build/sm86-cubins}"
-NVCC="${NVCC:-nvcc}"
-CUOBJDUMP="${CUOBJDUMP:-cuobjdump}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-strata-opt:sm86}"
+
+# 명시 환경변수가 없으면 PATH → /usr/local/cuda/bin 순으로 도구를 자동 탐색한다.
+find_tool() {
+  local explicit="$1" default_name="$2" cuda_path="$3"
+  if [[ -n "${explicit}" ]]; then
+    printf '%s\n' "${explicit}"
+    return 0
+  fi
+  if command -v "${default_name}" >/dev/null 2>&1; then
+    command -v "${default_name}"
+    return 0
+  fi
+  if [[ -x "${cuda_path}" ]]; then
+    printf '%s\n' "${cuda_path}"
+    return 0
+  fi
+  printf '%s\n' "${default_name}"
+}
+
+NVCC="$(find_tool "${NVCC:-}" nvcc /usr/local/cuda/bin/nvcc)"
+CUOBJDUMP="$(find_tool "${CUOBJDUMP:-}" cuobjdump /usr/local/cuda/bin/cuobjdump)"
 
 # 호스트에 nvcc가 없으면 strata-opt:sm86 컨테이너에서 동일 스크립트를 재실행한다.
 if ! command -v "${NVCC}" >/dev/null 2>&1; then
@@ -37,6 +56,7 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
       OUT_REL="build/sm86-cubins"
     fi
     exec docker run --rm \
+      --entrypoint "" \
       -v "${ROOT_DIR}:/work" \
       -w /work \
       -e "KERNEL_DIR=/work/${KERNEL_REL}" \

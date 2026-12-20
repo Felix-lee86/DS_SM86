@@ -84,6 +84,19 @@ fn inspect(path: &Path) -> Result<(), String> {
         WeightPack::Basalt(basalt) => {
             let header = basalt.header();
             println!("format_version: {}", header.format_version);
+            println!("section_count: {}", basalt.sections().len());
+            if let Some(meta) = basalt.metadata() {
+                let mut summary = serde_json::Map::new();
+                for key in ["format", "version", "name", "arch"] {
+                    if let Some(v) = meta.get(key) {
+                        summary.insert(key.to_string(), v.clone());
+                    }
+                }
+                if let Some(tensors) = meta.get("tensors").and_then(|v| v.as_object()) {
+                    summary.insert("tensor_count".into(), json!(tensors.len()));
+                }
+                println!("metadata: {}", serde_json::Value::Object(summary));
+            }
         }
         WeightPack::Safetensors(safetensors) => {
             println!("shard_count: {}", safetensors.shard_count());

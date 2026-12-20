@@ -1,11 +1,11 @@
 //! `.basalt` 모델 팩 읽기 전용 `mmap` 로더 및 텐서 메타데이터 파서.
 //!
-//! 파일 레이아웃(리틀 엔디언, 64 KiB 고정 헤더 영역):
+//! ## v1 레이아웃(리틀 엔디언, 64 KiB 고정 헤더 영역)
 //!
 //! | 위치 | 크기 | 필드 |
 //! |------|------|------|
 //! | 0    | 8    | 매직 `BASALTMF` |
-//! | 8    | 4    | `format_version` (현재 1) |
+//! | 8    | 4    | `format_version` (1) |
 //! | 12   | 4    | `header_size` (65536) |
 //! | 16   | 4    | `tensor_count` |
 //! | 20   | 4    | `table_offset` (텐서 테이블 시작, 8바이트 정렬) |
@@ -21,6 +21,27 @@
 //! `dims` [u64; 4], `offset` u64(파일 절대 오프셋, 256바이트 정렬),
 //! `byte_len` u64.
 //!
+//! ## v2 레이아웃(리틀 엔디언, 64 KiB 헤더 영역)
+//!
+//! | 위치 | 크기 | 필드 |
+//! |------|------|------|
+//! | 0    | 8    | 매직 `BASALTMF` |
+//! | 8    | 4    | `format_version` (2) |
+//! | 12   | 4    | `section_count` |
+//! | 16   | 8    | `file_bytes` |
+//! | 24   | 1    | `part` (0 = 첫 파일) |
+//! | 25   | 1    | `extra_parts` (0 = 단일 파일) |
+//! | 26   | 6    | 예약(0) |
+//! | 32   | 32   | `pack_id` |
+//! | 64   | 128×N | 섹션 테이블 |
+//!
+//! 섹션 엔트리(128바이트): 이름 64바이트(NUL 패딩 UTF-8), `offset` u64,
+//! `bytes` u64, `sha256` 32바이트, `part` u8, 예약 15바이트.
+//!
+//! v2는 `meta` JSON 섹션과 `gguf`(텐서 데이터) · `tokenizer/*` 등 섹션으로
+//! 구성된다. `meta.tensors`의 각 항목(`type_id`, `type`, `shape`, `bytes`,
+//! `offset`, 선택 `section`)을 읽어 텐서 메타데이터를 구성한다.
+//!
 //! 모든 손상 입력은 패닉 없이 [`EngineError::InvalidPack`]으로 반환한다.
 
 use std::collections::{HashMap, HashSet};
@@ -33,10 +54,22 @@ use crate::error::{EngineError, Result};
 
 /// `.basalt` 팩 매직.
 pub const MAGIC: [u8; 8] = *b"BASALTMF";
-/// 현재 지원하는 포맷 버전.
+/// v1 포맷 버전.
 pub const FORMAT_VERSION: u32 = 1;
+/// v2 섹션 테이블 포맷 버전.
+pub const FORMAT_VERSION_V2: u32 = 2;
 /// 고정 헤더 영역 크기(64 KiB).
 pub const HEADER_SIZE: u32 = 64 * 1024;
+/// v2 고정 헤더 크기(매직·버전·섹션 수·파일 크기·파트·pack_id).
+pub const V2_HEADER_SIZE: usize = 64;
+/// v2 섹션 엔트리 1개 크기.
+pub const V2_ENTRY_SIZE: usize = 128;
+/// v2 섹션 이름 필드 크기.
+pub const V2_NAME_BYTES: usize = 64;
+/// v2 `gguf` 섹션 텐서 데이터 정렬 단위.
+pub const V2_TENSOR_ALIGN: u64 = 4096;
+/// v2 헤더에 담을 수 있는 최대 섹션 수.
+pub const V2_MAX_SECTIONS: usize = (HEADER_SIZE as usize - V2_HEADER_SIZE) / V2_ENTRY_SIZE;
 /// 텐서 디스크립터 테이블 기본 오프셋.
 pub const TABLE_OFFSET: u32 = 128;
 /// 텐서 디스크립터 1개 크기.
@@ -114,6 +147,16 @@ pub struct BasaltHeader {
     pub sha256: [u8; 32],
 }
 
+/// v2 섹션 1개 메타데이터.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasaltSection {
+    pub name: String,
+    /// 파일 시작 기준 절대 오프셋.
+    pub offset: u64,
+    pub byte_len: u64,
+    pub sha256: [u8; 32],
+}
+
 /// 텐서 1개 메타데이터.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorMeta {
@@ -135,6 +178,8 @@ impl TensorMeta {
 struct Parsed {
     header: BasaltHeader,
     tensors: Vec<TensorMeta>,
+    sections: Vec<BasaltSection>,
+    metadata: Option<serde_json::Value>,
 }
 
 /// 읽기 전용 `mmap` 기반 `.basalt` 팩.
@@ -144,6 +189,8 @@ pub struct BasaltPack {
     header: BasaltHeader,
     tensors: Vec<TensorMeta>,
     index: HashMap<String, usize>,
+    sections: Vec<BasaltSection>,
+    metadata: Option<serde_json::Value>,
 }
 
 impl BasaltPack {
@@ -169,12 +216,37 @@ impl BasaltPack {
             header: parsed.header,
             tensors: parsed.tensors,
             index,
+            sections: parsed.sections,
+            metadata: parsed.metadata,
         }
     }
 
     /// 헤더 메타데이터.
     pub fn header(&self) -> &BasaltHeader {
         &self.header
+    }
+
+    /// 섹션 메타데이터 목록(v1은 빈 목록).
+    pub fn sections(&self) -> &[BasaltSection] {
+        &self.sections
+    }
+
+    /// 이름으로 섹션 메타데이터 조회.
+    pub fn section(&self, name: &str) -> Option<&BasaltSection> {
+        self.sections.iter().find(|s| s.name == name)
+    }
+
+    /// 이름으로 섹션 바이트 슬라이스 조회.
+    pub fn section_bytes(&self, name: &str) -> Option<&[u8]> {
+        let s = self.section(name)?;
+        let start = usize::try_from(s.offset).ok()?;
+        let end = usize::try_from(s.offset.checked_add(s.byte_len)?).ok()?;
+        self.mmap.get(start..end)
+    }
+
+    /// v2 `meta` JSON 메타데이터(v1은 `None`).
+    pub fn metadata(&self) -> Option<&serde_json::Value> {
+        self.metadata.as_ref()
     }
 
     /// 전체 텐서 메타데이터.
@@ -227,13 +299,9 @@ fn read_u64(buf: &[u8], off: usize) -> Result<u64> {
 }
 
 fn parse_bytes(bytes: &[u8]) -> Result<Parsed> {
-    if bytes.len() < HEADER_SIZE as usize {
-        return Err(invalid(format!(
-            "파일 크기 {} < 헤더 64KiB",
-            bytes.len()
-        )));
+    if bytes.len() < 12 {
+        return Err(invalid("파일이 너무 짧아 헤더를 읽을 수 없음"));
     }
-
     let magic_slice = bytes
         .get(0..8)
         .ok_or_else(|| invalid("매직 필드 누락"))?;
@@ -242,13 +310,25 @@ fn parse_bytes(bytes: &[u8]) -> Result<Parsed> {
     if magic != MAGIC {
         return Err(invalid("매직 불일치(BASALTMF 아님)"));
     }
-
     let format_version = read_u32(bytes, 8)?;
-    if format_version != FORMAT_VERSION {
+    match format_version {
+        FORMAT_VERSION => parse_v1(bytes, magic),
+        FORMAT_VERSION_V2 => parse_v2(bytes, magic),
+        other => Err(invalid(format!(
+            "지원하지 않는 포맷 버전 {other} (지원 {FORMAT_VERSION}, {FORMAT_VERSION_V2})"
+        ))),
+    }
+}
+
+fn parse_v1(bytes: &[u8], magic: [u8; 8]) -> Result<Parsed> {
+    if bytes.len() < HEADER_SIZE as usize {
         return Err(invalid(format!(
-            "지원하지 않는 포맷 버전 {format_version} (기대 {FORMAT_VERSION})"
+            "파일 크기 {} < 헤더 64KiB",
+            bytes.len()
         )));
     }
+
+    let format_version = read_u32(bytes, 8)?;
     let header_size = read_u32(bytes, 12)?;
     if header_size != HEADER_SIZE {
         return Err(invalid(format!(
@@ -394,6 +474,272 @@ fn parse_bytes(bytes: &[u8]) -> Result<Parsed> {
             sha256,
         },
         tensors,
+        sections: Vec::new(),
+        metadata: None,
+    })
+}
+
+/// v2 `meta.tensors[].type_id`/`type` → [`DType`].
+fn dtype_from_v2(type_id: Option<u32>, type_name: Option<&str>) -> Option<DType> {
+    if let Some(tag) = type_id {
+        let mapped = match tag {
+            0 => Some(DType::Fp32),
+            1 => Some(DType::Fp16),
+            24 => Some(DType::Int8),
+            30 => Some(DType::Bf16),
+            39 => Some(DType::MxFp4),
+            45 => Some(DType::NvFp4),
+            46 => Some(DType::MxFp8),
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+    match type_name? {
+        "F32" => Some(DType::Fp32),
+        "F16" => Some(DType::Fp16),
+        "I8" => Some(DType::Int8),
+        "BF16" => Some(DType::Bf16),
+        "MXFP4" => Some(DType::MxFp4),
+        "NVFP4_PLANES" | "NVFP4" => Some(DType::NvFp4),
+        "MXFP8" => Some(DType::MxFp8),
+        _ => None,
+    }
+}
+
+fn parse_v2(bytes: &[u8], magic: [u8; 8]) -> Result<Parsed> {
+    if bytes.len() < V2_HEADER_SIZE {
+        return Err(invalid(format!(
+            "파일 크기 {} < v2 헤더 {V2_HEADER_SIZE}",
+            bytes.len()
+        )));
+    }
+
+    let format_version = read_u32(bytes, 8)?;
+    let section_count = read_u32(bytes, 12)?;
+    let file_bytes = read_u64(bytes, 16)?;
+    let part = bytes[24];
+    let extra_parts = bytes[25];
+    let mut pack_id = [0u8; 32];
+    pack_id.copy_from_slice(&bytes[32..64]);
+
+    if part != 0 {
+        return Err(invalid(format!(
+            "v2 파트 {part}: 파트 1(part=0)만 읽을 수 있음"
+        )));
+    }
+    if extra_parts != 0 {
+        return Err(invalid(format!(
+            "v2 extra_parts {extra_parts}: 다중 파트 팩은 지원하지 않음"
+        )));
+    }
+    if file_bytes > bytes.len() as u64 {
+        return Err(invalid(format!(
+            "v2 파일 잘림(헤더 {file_bytes} bytes > 실제 {} bytes)",
+            bytes.len()
+        )));
+    }
+    let count = usize::try_from(section_count).map_err(|_| invalid("section_count 오버플로"))?;
+    if count > V2_MAX_SECTIONS {
+        return Err(invalid(format!(
+            "v2 섹션 수 {count} > 최대 {V2_MAX_SECTIONS}"
+        )));
+    }
+
+    let mut sections = Vec::with_capacity(count);
+    let mut section_index = HashMap::with_capacity(count);
+    for i in 0..count {
+        let entry_off = V2_HEADER_SIZE + i * V2_ENTRY_SIZE;
+        let entry = bytes
+            .get(entry_off..entry_off + V2_ENTRY_SIZE)
+            .ok_or_else(|| invalid(format!("v2 섹션 엔트리 {i} 잘림")))?;
+        let name_field = &entry[..V2_NAME_BYTES];
+        let name_len = name_field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(V2_NAME_BYTES);
+        let name = std::str::from_utf8(&name_field[..name_len])
+            .map_err(|_| invalid(format!("v2 섹션 {i} 이름 UTF-8 오류")))?
+            .to_string();
+        if name.is_empty() {
+            return Err(invalid(format!("v2 섹션 {i} 이름이 비어 있음")));
+        }
+        if section_index.contains_key(&name) {
+            return Err(invalid(format!("v2 중복 섹션 이름: {name}")));
+        }
+        let offset = read_u64(entry, 64)?;
+        let byte_len = read_u64(entry, 72)?;
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&entry[80..112]);
+        let sec_part = entry[112];
+        if sec_part != 0 {
+            return Err(invalid(format!(
+                "v2 섹션 {name}: 파트 {sec_part}는 지원하지 않음"
+            )));
+        }
+        if offset < V2_HEADER_SIZE as u64 {
+            return Err(invalid(format!(
+                "v2 섹션 {name}: 오프셋 {offset} < 헤더 {V2_HEADER_SIZE}"
+            )));
+        }
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| invalid(format!("v2 섹션 {name}: 끝 오프셋 오버플로")))?;
+        if end > file_bytes || end > bytes.len() as u64 {
+            return Err(invalid(format!(
+                "v2 섹션 {name}: 범위 초과({offset}+{byte_len} > {} bytes)",
+                bytes.len()
+            )));
+        }
+        section_index.insert(name.clone(), sections.len());
+        sections.push(BasaltSection {
+            name,
+            offset,
+            byte_len,
+            sha256,
+        });
+    }
+
+    let meta_idx = *section_index
+        .get("meta")
+        .ok_or_else(|| invalid("v2 팩에 meta 섹션이 없음"))?;
+    let meta_sec = &sections[meta_idx];
+    let meta_start = usize::try_from(meta_sec.offset)
+        .map_err(|_| invalid("meta 오프셋 변환 오버플로"))?;
+    let meta_end = usize::try_from(
+        meta_sec
+            .offset
+            .checked_add(meta_sec.byte_len)
+            .ok_or_else(|| invalid("meta 끝 오프셋 오버플로"))?,
+    )
+    .map_err(|_| invalid("meta 끝 오프셋 변환 오버플로"))?;
+    let meta_bytes = bytes
+        .get(meta_start..meta_end)
+        .ok_or_else(|| invalid("meta 섹션 범위 초과"))?;
+    let metadata: serde_json::Value = serde_json::from_slice(meta_bytes)
+        .map_err(|e| invalid(format!("v2 meta JSON 파싱 실패: {e}")))?;
+    let tensor_map = metadata
+        .get("tensors")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| invalid("v2 meta JSON에 tensors 객체가 없음"))?;
+
+    let mut tensors = Vec::with_capacity(tensor_map.len());
+    for (name, value) in tensor_map {
+        if name.is_empty() {
+            return Err(invalid("v2 텐서 이름이 비어 있음"));
+        }
+        let obj = value
+            .as_object()
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: 메타 항목이 객체가 아님")))?;
+        let section_name = obj
+            .get("section")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gguf");
+        let sec = {
+            let idx = *section_index
+                .get(section_name)
+                .ok_or_else(|| invalid(format!("v2 텐서 {name}: 섹션 {section_name} 없음")))?;
+            &sections[idx]
+        };
+        let type_id = obj
+            .get("type_id")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let type_name = obj.get("type").and_then(|v| v.as_str());
+        let dtype = dtype_from_v2(type_id, type_name).ok_or_else(|| {
+            invalid(format!(
+                "v2 텐서 {name}: 알 수 없는 dtype(type_id={type_id:?}, type={type_name:?})"
+            ))
+        })?;
+        let shape_arr = obj
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: shape 배열 없음")))?;
+        if shape_arr.is_empty() || shape_arr.len() > MAX_RANK {
+            return Err(invalid(format!(
+                "v2 텐서 {name}: 랭크 {} 범위 초과",
+                shape_arr.len()
+            )));
+        }
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        for (d, dim_val) in shape_arr.iter().enumerate() {
+            let dim = dim_val
+                .as_u64()
+                .ok_or_else(|| invalid(format!("v2 텐서 {name}: 차원 {d}가 정수가 아님")))?;
+            if dim == 0 {
+                return Err(invalid(format!("v2 텐서 {name}: 차원 {d}가 0")));
+            }
+            shape.push(dim);
+        }
+        let rel_offset = obj
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: offset 정수 없음")))?;
+        let byte_len = obj
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: bytes 정수 없음")))?;
+        if byte_len == 0 {
+            return Err(invalid(format!("v2 텐서 {name}: bytes가 0")));
+        }
+        if section_name == "gguf" && rel_offset % V2_TENSOR_ALIGN != 0 {
+            return Err(invalid(format!(
+                "v2 텐서 {name}: gguf 오프셋 {rel_offset}이 {V2_TENSOR_ALIGN} 정렬 위반"
+            )));
+        }
+        let rel_end = rel_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: 섹션 내 끝 오프셋 오버플로")))?;
+        if rel_end > sec.byte_len {
+            return Err(invalid(format!(
+                "v2 텐서 {name}: 섹션 {section_name} 범위 초과({rel_end} > {})",
+                sec.byte_len
+            )));
+        }
+        let abs_offset = sec
+            .offset
+            .checked_add(rel_offset)
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: 절대 오프셋 오버플로")))?;
+        let abs_end = abs_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| invalid(format!("v2 텐서 {name}: 절대 끝 오프셋 오버플로")))?;
+        if abs_end > bytes.len() as u64 {
+            return Err(invalid(format!(
+                "v2 텐서 {name}: 파일 범위 초과({abs_end} > {})",
+                bytes.len()
+            )));
+        }
+        tensors.push(TensorMeta {
+            name: name.clone(),
+            dtype,
+            shape,
+            offset: abs_offset,
+            byte_len,
+        });
+    }
+
+    let tensor_count = u32::try_from(tensors.len())
+        .map_err(|_| invalid("v2 tensor_count 오버플로"))?;
+    let data_offset = section_index
+        .get("gguf")
+        .map(|&i| sections[i].offset)
+        .unwrap_or(V2_HEADER_SIZE as u64);
+    Ok(Parsed {
+        header: BasaltHeader {
+            magic,
+            format_version,
+            header_size: HEADER_SIZE,
+            tensor_count,
+            table_offset: V2_HEADER_SIZE as u32,
+            table_entry_size: V2_ENTRY_SIZE as u32,
+            data_offset,
+            flags: 0,
+            sha256: pack_id,
+        },
+        tensors,
+        sections,
+        metadata: Some(metadata),
     })
 }
 
@@ -631,5 +977,189 @@ mod tests {
             assert!(d.bits_per_element() > 0);
         }
         assert_eq!(DType::from_tag(7), None);
+    }
+
+    const V2_TOKEN_OFF: usize = HEADER_SIZE as usize;
+    const V2_GGUF_OFF: usize = V2_TOKEN_OFF + 65536;
+    const V2_GGUF_LEN: usize = 12288;
+    const V2_META_OFF: usize = V2_GGUF_OFF + V2_GGUF_LEN;
+
+    fn v2_meta(tensors: serde_json::Value) -> Vec<u8> {
+        let meta = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "v2 test pack",
+            "arch": "testarch",
+            "tensors": tensors,
+        });
+        serde_json::to_vec(&meta).unwrap()
+    }
+
+    fn write_v2_section(
+        buf: &mut [u8],
+        index: usize,
+        name: &str,
+        offset: u64,
+        byte_len: u64,
+    ) {
+        let entry = V2_HEADER_SIZE + index * V2_ENTRY_SIZE;
+        let name_bytes = name.as_bytes();
+        assert!(name_bytes.len() < V2_NAME_BYTES);
+        buf[entry..entry + name_bytes.len()].copy_from_slice(name_bytes);
+        write_u64(buf, entry + 64, offset);
+        write_u64(buf, entry + 72, byte_len);
+        buf[entry + 80..entry + 112].copy_from_slice(&[0x5A; 32]);
+        buf[entry + 112] = 0;
+    }
+
+    fn build_v2_pack(meta: &[u8]) -> Vec<u8> {
+        let end = V2_META_OFF + meta.len();
+        let mut buf = vec![0u8; end];
+        buf[0..8].copy_from_slice(&MAGIC);
+        write_u32(&mut buf, 8, FORMAT_VERSION_V2);
+        write_u32(&mut buf, 12, 3);
+        write_u64(&mut buf, 16, end as u64);
+        buf[24] = 0;
+        buf[25] = 0;
+        buf[32..64].copy_from_slice(&[0x2A; 32]);
+
+        write_v2_section(&mut buf, 0, "tokenizer/vocab.json", V2_TOKEN_OFF as u64, 7);
+        write_v2_section(&mut buf, 1, "gguf", V2_GGUF_OFF as u64, V2_GGUF_LEN as u64);
+        write_v2_section(&mut buf, 2, "meta", V2_META_OFF as u64, meta.len() as u64);
+
+        buf[V2_TOKEN_OFF..V2_TOKEN_OFF + 7].copy_from_slice(b"{\"a\":1}");
+        let gguf = &mut buf[V2_GGUF_OFF..V2_GGUF_OFF + V2_GGUF_LEN];
+        for (i, b) in gguf.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        buf[V2_META_OFF..].copy_from_slice(meta);
+        buf
+    }
+
+    fn sample_v2_pack() -> Vec<u8> {
+        build_v2_pack(&v2_meta(serde_json::json!({
+            "token_embd.weight": {
+                "type": "BF16", "type_id": 30,
+                "shape": [4, 2], "bytes": 16, "offset": 0,
+            },
+            "blk.0.attn_q.weight": {
+                "type": "NVFP4_PLANES", "type_id": 45,
+                "shape": [64, 32], "bytes": 1152, "offset": 4096,
+            },
+            "blk.0.attn_norm.weight": {
+                "type": "F32", "type_id": 0,
+                "shape": [32], "bytes": 128, "offset": 8192,
+            },
+        })))
+    }
+
+    #[test]
+    fn parse_valid_v2_buffer() {
+        let buf = sample_v2_pack();
+        let parsed = parse_bytes(&buf).expect("v2 정상 팩 파싱");
+        assert_eq!(parsed.header.format_version, FORMAT_VERSION_V2);
+        assert_eq!(parsed.header.tensor_count, 3);
+        assert_eq!(parsed.header.data_offset, V2_GGUF_OFF as u64);
+        assert_eq!(parsed.sections.len(), 3);
+        assert_eq!(parsed.sections[1].name, "gguf");
+        assert_eq!(parsed.tensors.len(), 3);
+        let t = parsed
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .expect("텐서");
+        assert_eq!(t.dtype, DType::Bf16);
+        assert_eq!(t.shape, vec![4, 2]);
+        assert_eq!(t.offset, V2_GGUF_OFF as u64);
+        assert_eq!(t.byte_len, 16);
+        let q = parsed
+            .tensors
+            .iter()
+            .find(|t| t.name == "blk.0.attn_q.weight")
+            .expect("텐서");
+        assert_eq!(q.dtype, DType::NvFp4);
+        assert_eq!(q.offset, V2_GGUF_OFF as u64 + 4096);
+        let meta = parsed.metadata.as_ref().expect("meta");
+        assert_eq!(meta["arch"], "testarch");
+    }
+
+    #[test]
+    fn mmap_open_v2_tensors_sections_and_metadata() {
+        let buf = sample_v2_pack();
+        let path = temp_path("v2");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        drop(f);
+
+        let pack = BasaltPack::open(&path).expect("v2 mmap 오픈");
+        assert_eq!(pack.header().format_version, FORMAT_VERSION_V2);
+        assert_eq!(pack.len(), 3);
+        assert_eq!(pack.sections().len(), 3);
+        assert_eq!(
+            pack.section_bytes("tokenizer/vocab.json"),
+            Some(&b"{\"a\":1}"[..])
+        );
+        assert_eq!(
+            pack.metadata().and_then(|m| m["arch"].as_str()),
+            Some("testarch")
+        );
+        let t = pack.get_tensor("token_embd.weight").expect("조회");
+        assert_eq!(t.dtype, DType::Bf16);
+        assert_eq!(t.shape, vec![4, 2]);
+        let bytes = pack.tensor_bytes("token_embd.weight").expect("바이트");
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[0], buf[V2_GGUF_OFF]);
+        let q = pack.tensor_bytes("blk.0.attn_q.weight").expect("바이트");
+        assert_eq!(q.len(), 1152);
+        drop(pack);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v2_rejects_unknown_dtype() {
+        let buf = build_v2_pack(&v2_meta(serde_json::json!({
+            "bad.weight": {
+                "type": "UNKNOWNTYPE", "type_id": 99,
+                "shape": [4], "bytes": 16, "offset": 0,
+            }
+        })));
+        assert!(matches!(parse_bytes(&buf), Err(EngineError::InvalidPack(_))));
+    }
+
+    #[test]
+    fn v2_rejects_tensor_out_of_section() {
+        let buf = build_v2_pack(&v2_meta(serde_json::json!({
+            "bad.weight": {
+                "type": "BF16", "type_id": 30,
+                "shape": [4], "bytes": 20000, "offset": 0,
+            }
+        })));
+        assert!(matches!(parse_bytes(&buf), Err(EngineError::InvalidPack(_))));
+    }
+
+    #[test]
+    fn v2_rejects_unaligned_gguf_tensor() {
+        let buf = build_v2_pack(&v2_meta(serde_json::json!({
+            "bad.weight": {
+                "type": "BF16", "type_id": 30,
+                "shape": [4], "bytes": 16, "offset": 256,
+            }
+        })));
+        assert!(matches!(parse_bytes(&buf), Err(EngineError::InvalidPack(_))));
+    }
+
+    #[test]
+    fn v2_rejects_missing_meta_section() {
+        let mut buf = sample_v2_pack();
+        let meta_len = (buf.len() - V2_META_OFF) as u64;
+        write_v2_section(&mut buf, 2, "metx", V2_META_OFF as u64, meta_len);
+        assert!(matches!(parse_bytes(&buf), Err(EngineError::InvalidPack(_))));
+    }
+
+    #[test]
+    fn v2_rejects_extra_parts() {
+        let mut buf = sample_v2_pack();
+        buf[25] = 1;
+        assert!(matches!(parse_bytes(&buf), Err(EngineError::InvalidPack(_))));
     }
 }
