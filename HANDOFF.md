@@ -1,22 +1,24 @@
-# HANDOFF — DS_SM86 (Muse 52층 launch_layer 700 원인 감사·수정 완료)
+# HANDOFF — DS_SM86 (Muse 30B 실GPU 입구/출구 실로짓 연결 완료)
 
 ## 현재 상태
-- `fix/muse-launch-layer-illegal-addr` 브랜치에서 실제 RTX 3090 `CUDA_ERROR_ILLEGAL_ADDRESS(700)` 원인 전수 감사·수정 완료.
-- 근본 원인: `q_heads=52`(q_dim 6656) 오설정으로 O-proj가 `k=6656`을 읽어 실제 `attn_output` 행폭(`k=4096`)을 초과해 VRAM 버퍼 밖을 읽음.
-- `MuseExecConfig`/engine Q 차원을 32헤드×128=`MUSE_Q_DIM=4096`으로 정렬하고, 융합 `attn_qgkv [Q|gate|K|V]` 행 오프셋(Q=0, K=2·q_dim, V=2·q_dim+kv_dim)으로 Q/K/V packed/scales 포인터 분리.
-- attention/rope/kv_append 커널 데이터 타입을 GEMV BF16 출력·O-proj BF16 입력과 정합(BF16) 및 레이어 종류별 Q/K 버퍼 선택 수정(Global은 RoPE 미적용 K/V 경로).
-- `launch_layer` 진입 시 필수 포인터 non-null + 아레나 범위(scratch/kv/pinned) + far_at/ctx 검증 가드 추가, compose에서 KV/Pinned 범위 및 far 용량 검증.
-- 단위 테스트 추가: QGKV 융합 오프셋, 가드 null/범위 거부, 커널 인자 ABI 개수.
-- `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 86, ds-cuda 115, ds-models 24, ds-pack 2, ds-server 15).
+- 브랜치 `feat/phase4-muse-real-logits`에서 Muse 30B 실추론 입구/출구를 실제 GPU 경로로 연결 완료.
+- `kernels/sm86/embed_lmhead.cu`에 `token_embd_lookup_nvfp4_kernel`(NVFP4 packed + UE4M3 block scale → BF16 hidden)과 `lm_head_gemv_nvfp4_f32_kernel`(BF16 hidden × NVFP4 output.weight → FP32 logits) 추가.
+- `cubin_registry.rs`에 `TokenEmbdLookupNvfp4`, `LmHeadGemvNvfp4F32` 등록(총 14 커널).
+- `MuseGpuSession`에 `write_step_positions`, `embed_tokens`, `final_norm_and_lm_head`(RMSNorm → LM-head → FP32 logits D2H, 선할당 버퍼) 추가.
+- `engine.rs`: `CudaSm86` + `weights_loaded` 경로의 프리필 토큰별 `embed_tokens → 52층 launch_layer → final_norm_and_lm_head → sampler` 연결. 디코드도 실제 FP32 로짓 샘플링 후 다음 토큰 forward. `weights_loaded == false`/`CpuSim` 시뮬레이션 경로 유지.
+- 추론 루프 내 GPU/호스트 동적 할당 0회: 토큰 ID/로짓 디바이스 버퍼와 호스트 로짓 Vec을 `load_vram_weights`에서 1회 선할당.
+- `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 86, ds-cuda 119, ds-models 24, ds-pack 2, ds-server 15).
 
 ## 확정된 결정
-- 실제 `.basalt` v2 형상: hidden 6656, Q 32헤드×128=4096, KV 2헤드×128=256, `attn_qgkv` rows 8704(Q/gate/K/V), `attn_output` [4096,6656].
-- 커널 ABI 인자 개수/타입(Ptr/I32/F32)은 launch args와 일치 확인(6/7/8/11/14/15/7).
-- `meta.toml`의 stale 값(vocab 131072, heads 52)은 이번 수정 범위 밖이며 후속 정리 대상.
+- NVFP4 가중치 레이아웃은 기존 `nvfp4_gemv`/`gemv_ref` 계약 그대로 `packed [N, K/2]` + `scales [N, K/16]` row-major, block scale 16원소, `.scale` F32 tensor_scale 누산 후 1회 적용.
+- `token_embd.weight`/`output.weight` 실제 형상 `[6656, 202112]`, `output_norm.weight` BF16 `[6656]` 포인터는 `MuseVramWeights`의 `embedding_*`/`lm_head_*`/`output_norm_ptr` 사용.
+- LM-head는 BF16 출력 재사용 대신 FP32 로짓 직접 출력 커널을 둬 샘플러 정밀도 손실을 방지.
+- 샘플링은 패딩 행(202048..202112)을 제외한 논리 어휘 `MUSE_LOGICAL_VOCAB_SIZE=202048` 슬라이스 대상.
 
 ## 실패한 시도
 - 없음.
+- 참고: 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 cubin 컴파일·실 GPU 실행은 mock 테스트로만 검증됨.
 
 ## 다음 할 일
-- Linux RTX 3090에서 실제 `.basalt` v2 4중 격리 업로드 + `/v1/chat/completions` 52층 E2E 정상 응답(코드 700 소멸) 재검증.
-- `meta.toml` 및 `loader.rs` 구 스키마(`attn_q/k/v`, vocab 131072) 정합화 후속 작업.
+- Linux RTX 3090에서 `scripts/build_sm86_cubins.sh`로 sm_86 cubin 재빌드(spill 0 확인) 후 실제 `.basalt` v2로 `/v1/chat/completions` 실토큰 생성 E2E 검증.
+- 실모델 검증 시 SWA 레이어 KV 경로(`kv_append` → `swa_ring`/`kv_scratch`) 및 잔차 연결(post-attention/post-ffw norm)이 현재 커널 바인딩과 정합한지 후속 점검 필요.

@@ -61,9 +61,12 @@ pub use arena::{
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use embed_ref::{
-    lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch, token_embd_lookup_bf16_launch,
-    token_embd_lookup_bf16_ref, EMBED_LOOKUP_BLOCK_THREADS, EMBED_LOOKUP_SHARED_BYTES,
-    LM_HEAD_BLOCK_THREADS, LM_HEAD_SHARED_BYTES, LM_HEAD_VECTOR_WIDTH, LM_HEAD_WARPS,
+    lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch, lm_head_gemv_nvfp4_f32_launch,
+    lm_head_gemv_nvfp4_f32_ref, token_embd_lookup_bf16_launch, token_embd_lookup_bf16_ref,
+    token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref, EMBED_LOOKUP_BLOCK_THREADS,
+    EMBED_LOOKUP_SHARED_BYTES, LM_HEAD_BLOCK_THREADS, LM_HEAD_SHARED_BYTES,
+    LM_HEAD_VECTOR_WIDTH, LM_HEAD_WARPS, NVFP4_EMBED_BLOCK_THREADS, NVFP4_EMBED_SHARED_BYTES,
+    NVFP4_LM_HEAD_BLOCK_THREADS, NVFP4_LM_HEAD_SHARED_BYTES,
 };
 pub use gemv_ref::{
     nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_verify_m17_lut_f32_ref,
@@ -124,6 +127,7 @@ pub use muse_gpu_exec::{
 };
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
-    MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_VOCAB_SIZE, MUSE_VRAM_ALIGN,
-    MUSE_VRAM_BUDGET_BYTES, MUSE_VRAM_BUDGET_MIB, MUSE_WEIGHT_GROUP_SIZE,
+    MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_ATTN_Q_HEADS,
+    MUSE_LOGICAL_VOCAB_SIZE, MUSE_SCALE_TILE_GROUPS, MUSE_SCALE_TILE_ROWS, MUSE_VOCAB_SIZE,
+    MUSE_VRAM_ALIGN, MUSE_VRAM_BUDGET_BYTES, MUSE_VRAM_BUDGET_MIB, MUSE_WEIGHT_GROUP_SIZE,
 };

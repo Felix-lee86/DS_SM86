@@ -27,12 +27,15 @@ use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
 };
 use crate::driver::{
-    CudaDriver, CudaError, CudaModule, CudaResult, CudaStream, CUcontext, CU_STREAM_NON_BLOCKING,
+    CudaDriver, CudaError, CudaModule, CudaResult, CudaStream, DeviceBuf, CUcontext,
+    CU_STREAM_NON_BLOCKING,
 };
+use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch};
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
 use crate::ops_ref::{
     neox_rope_f16_launch, rmsnorm_bf16_launch, rmsnorm_to_i8_launch, KernelError, KernelLaunch,
+    RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES,
 };
 
 /// Muse Glimmer 1.5 숨김 차원.
@@ -204,6 +207,8 @@ pub enum MuseKernelId {
     AttnSwaDecodeI8,
     AttnGlobalNopeI8,
     SwiGluI8Dequant,
+    TokenEmbdLookupNvfp4,
+    LmHeadGemvNvfp4F32,
 }
 
 impl MuseKernelId {
@@ -220,6 +225,8 @@ impl MuseKernelId {
             Self::AttnSwaDecodeI8 => "attn_swa_decode_i8_kernel",
             Self::AttnGlobalNopeI8 => "attn_global_nope_i8_kernel",
             Self::SwiGluI8Dequant => "swiglu_i8_dequant_kernel",
+            Self::TokenEmbdLookupNvfp4 => "token_embd_lookup_nvfp4_kernel",
+            Self::LmHeadGemvNvfp4F32 => "lm_head_gemv_nvfp4_f32_kernel",
         }
     }
 
@@ -234,6 +241,8 @@ impl MuseKernelId {
             Self::KvStageFar2d => Some(KernelId::KvStageFar2d),
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => None,
             Self::SwiGluI8Dequant => Some(KernelId::SwiGluI8Dequant),
+            Self::TokenEmbdLookupNvfp4 => Some(KernelId::TokenEmbdLookupNvfp4),
+            Self::LmHeadGemvNvfp4F32 => Some(KernelId::LmHeadGemvNvfp4F32),
         }
     }
 
@@ -245,6 +254,7 @@ impl MuseKernelId {
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
             Self::SwiGluI8Dequant => &["swiglu_nvfp4"],
+            Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 => &["embed_lmhead"],
         }
     }
 }
@@ -1467,6 +1477,7 @@ struct MuseModules<'a> {
     kv: CudaModule<'a>,
     attention: CudaModule<'a>,
     gemv: CudaModule<'a>,
+    embed_lmhead: CudaModule<'a>,
 }
 
 impl<'a> MuseModules<'a> {
@@ -1480,6 +1491,7 @@ impl<'a> MuseModules<'a> {
             kv: load_module(driver, registry, MuseKernelId::KvAppendInt8)?,
             attention: load_module(driver, registry, MuseKernelId::AttnSwaDecodeI8)?,
             gemv: load_module(driver, registry, MuseKernelId::Nvfp4GemvM1)?,
+            embed_lmhead: load_module(driver, registry, MuseKernelId::TokenEmbdLookupNvfp4)?,
         })
     }
 
@@ -1492,6 +1504,9 @@ impl<'a> MuseModules<'a> {
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
             MuseKernelId::SwiGluI8Dequant => &self.swiglu,
+            MuseKernelId::TokenEmbdLookupNvfp4 | MuseKernelId::LmHeadGemvNvfp4F32 => {
+                &self.embed_lmhead
+            }
         }
     }
 }
@@ -1586,6 +1601,229 @@ impl<'a> MuseGpuSession<'a> {
     pub fn synchronize(&self) -> CudaResult<()> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         self.driver.stream_synchronize(&self.stream)
+    }
+
+    fn launch_symbol(
+        &self,
+        module: &CudaModule<'a>,
+        symbol: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        words: &mut [MuseArgWord; MAX_KERNEL_ARGS],
+        arg_count: usize,
+    ) -> Result<(), MuseExecError> {
+        let mut params = [ptr::null_mut::<c_void>(); MAX_KERNEL_ARGS];
+        for (i, slot) in words.iter_mut().enumerate().take(arg_count) {
+            params[i] = (slot as *mut MuseArgWord).cast::<c_void>();
+        }
+        let func = module.function(symbol)?;
+        // SAFETY: `words`/`params`는 커널 ABI 순서와 타입에 맞게 채워졌고
+        // cuLaunchKernel 호출이 끝날 때까지 스택에 유지된다.
+        unsafe {
+            func.launch_raw(
+                grid,
+                block,
+                shared_mem_bytes,
+                &self.stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 스텝 메타의 위치·조상 비트마스크를 아레나 스크래치로 비동기 H2D 복사한다.
+    pub fn write_step_positions(
+        &self,
+        positions: &[u32],
+        ancestor_mask: &[u32],
+        positions_ptr: u64,
+        ancestor_mask_ptr: u64,
+    ) -> Result<(), MuseExecError> {
+        let rows = positions.len();
+        if rows == 0 || rows > MAX_STEP_ROWS || ancestor_mask.len() != rows {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "positions/ancestor_mask 행 수 오류: {} / {}",
+                positions.len(),
+                ancestor_mask.len()
+            )));
+        }
+        let mut pos_bytes = [0u8; MAX_STEP_ROWS * 4];
+        let mut mask_bytes = [0u8; MAX_STEP_ROWS * 4];
+        for (i, (&p, &m)) in positions.iter().zip(ancestor_mask.iter()).enumerate() {
+            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+            mask_bytes[i * 4..i * 4 + 4].copy_from_slice(&m.to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver
+            .memcpy_h2d_async_at(positions_ptr, &pos_bytes[..rows * 4], &self.stream)?;
+        self.driver.memcpy_h2d_async_at(
+            ancestor_mask_ptr,
+            &mask_bytes[..rows * 4],
+            &self.stream,
+        )?;
+        Ok(())
+    }
+
+    /// NVFP4 `token_embd.weight`에서 `token_ids` 행을 BF16 hidden으로 디코드한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_tokens(
+        &self,
+        token_ids: &[i32],
+        token_ids_dev: &DeviceBuf<'_>,
+        embedding_packed: u64,
+        embedding_scales: u64,
+        hidden_out: u64,
+        vocab: u32,
+        hidden: u32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        let rows = token_ids.len();
+        if rows == 0 || rows > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "임베딩 행 수 오류: {rows}"
+            )));
+        }
+        if token_ids_dev.len() < rows * 4 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "토큰 ID 디바이스 버퍼 부족: {} < {}",
+                token_ids_dev.len(),
+                rows * 4
+            )));
+        }
+        if embedding_packed == 0
+            || embedding_scales == 0
+            || hidden_out == 0
+            || !tensor_scale.is_finite()
+        {
+            return Err(MuseExecError::InvalidConfig(
+                "NVFP4 임베딩 인자 오류".into(),
+            ));
+        }
+        let launch = token_embd_lookup_nvfp4_launch(rows, vocab as usize, hidden as usize)?;
+        let mut id_bytes = [0u8; MAX_STEP_ROWS * 4];
+        for (i, &id) in token_ids.iter().enumerate() {
+            id_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver
+            .memcpy_h2d_async(token_ids_dev, &id_bytes[..rows * 4], &self.stream)?;
+
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, token_ids_dev.as_raw());
+        set_ptr(&mut words, 1, embedding_packed);
+        set_ptr(&mut words, 2, embedding_scales);
+        set_ptr(&mut words, 3, hidden_out);
+        set_i32(&mut words, 4, rows as i32);
+        set_i32(&mut words, 5, vocab as i32);
+        set_i32(&mut words, 6, hidden as i32);
+        set_f32(&mut words, 7, tensor_scale);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            MuseKernelId::TokenEmbdLookupNvfp4.symbol(),
+            [launch.grid_x, 1, 1],
+            [launch.block_x, 1, 1],
+            launch.shared_mem_bytes,
+            &mut words,
+            8,
+        )
+    }
+
+    /// 최종 RMSNorm(`output_norm.weight`) → NVFP4 LM-head GEMV → FP32 logits D2H.
+    ///
+    /// GPU 할당을 수행하지 않으며, 호출자가 선할당한 디바이스 로짓 버퍼와 호스트
+    /// 로짓 슬라이스에 결과를 채운다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_norm_and_lm_head(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        logits_host: &mut [f32],
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        let vocab_usize = vocab as usize;
+        let logits_bytes = vocab_usize.checked_mul(4).ok_or_else(|| {
+            MuseExecError::InvalidConfig("로짓 바이트 크기 오버플로".into())
+        })?;
+        if logits_dev.len() < logits_bytes || logits_host.len() < vocab_usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "로짓 버퍼 부족: dev {} < {}, host {} < {}",
+                logits_dev.len(),
+                logits_bytes,
+                logits_host.len(),
+                vocab_usize
+            )));
+        }
+        if hidden_in == 0
+            || output_norm_weight == 0
+            || norm_out == 0
+            || output_packed == 0
+            || output_scales == 0
+            || !eps.is_finite()
+            || !tensor_scale.is_finite()
+        {
+            return Err(MuseExecError::InvalidConfig(
+                "최종 norm/LM-head 인자 오류".into(),
+            ));
+        }
+        let lm_launch = lm_head_gemv_nvfp4_f32_launch(vocab_usize, hidden_dim as usize)?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+
+        let mut norm_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut norm_words, 0, hidden_in);
+        set_ptr(&mut norm_words, 1, output_norm_weight);
+        set_ptr(&mut norm_words, 2, norm_out);
+        set_i32(&mut norm_words, 3, 1);
+        set_i32(&mut norm_words, 4, hidden_dim as i32);
+        set_f32(&mut norm_words, 5, eps);
+        self.launch_symbol(
+            &self.modules.rmsnorm,
+            MuseKernelId::RmsNormBf16.symbol(),
+            [1, 1, 1],
+            [RMSNORM_BLOCK_THREADS, 1, 1],
+            RMSNORM_SHARED_BYTES,
+            &mut norm_words,
+            6,
+        )?;
+
+        let mut lm_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut lm_words, 0, output_packed);
+        set_ptr(&mut lm_words, 1, output_scales);
+        set_ptr(&mut lm_words, 2, norm_out);
+        set_ptr(&mut lm_words, 3, logits_dev.as_raw());
+        set_i32(&mut lm_words, 4, vocab as i32);
+        set_i32(&mut lm_words, 5, hidden_dim as i32);
+        set_f32(&mut lm_words, 6, tensor_scale);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            MuseKernelId::LmHeadGemvNvfp4F32.symbol(),
+            [lm_launch.grid_x, 1, 1],
+            [lm_launch.block_x, 1, 1],
+            lm_launch.shared_mem_bytes,
+            &mut lm_words,
+            7,
+        )?;
+
+        // SAFETY: logits_host 길이를 vocab 이상으로 위에서 검증했고, f32 배열을
+        // 그대로 바이트 뷰로 넘긴다(호스트는 리틀엔디언).
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                logits_host.as_mut_ptr().cast::<u8>(),
+                logits_bytes,
+            )
+        };
+        self.driver
+            .memcpy_d2h_async(dst_bytes, logits_dev, &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(())
     }
 
     /// 1레이어 커널 디스패치 시퀀스를 실제 `cuLaunchKernel`로 실행한다.
@@ -2215,6 +2453,35 @@ mod tests {
             };
             assert_eq!(step.arg_count as usize, expected, "tag {:?}", step.tag);
         }
+    }
+
+    #[test]
+    fn embed_lmhead_nvfp4_kernels_are_registered() {
+        assert_eq!(
+            MuseKernelId::TokenEmbdLookupNvfp4.registry_kernel_id(),
+            Some(KernelId::TokenEmbdLookupNvfp4)
+        );
+        assert_eq!(
+            MuseKernelId::LmHeadGemvNvfp4F32.registry_kernel_id(),
+            Some(KernelId::LmHeadGemvNvfp4F32)
+        );
+        assert_eq!(
+            MuseKernelId::TokenEmbdLookupNvfp4.symbol(),
+            "token_embd_lookup_nvfp4_kernel"
+        );
+        assert_eq!(
+            MuseKernelId::LmHeadGemvNvfp4F32.symbol(),
+            "lm_head_gemv_nvfp4_f32_kernel"
+        );
+        assert_eq!(
+            MuseKernelId::TokenEmbdLookupNvfp4.artifact_stems(),
+            &["embed_lmhead"]
+        );
+        assert_eq!(KernelId::TokenEmbdLookupNvfp4.source_file(), "embed_lmhead.cu");
+        assert_eq!(
+            KernelId::LmHeadGemvNvfp4F32.symbol(),
+            "lm_head_gemv_nvfp4_f32_kernel"
+        );
     }
 
     fn fixture_bindings() -> MuseLayerBindings {

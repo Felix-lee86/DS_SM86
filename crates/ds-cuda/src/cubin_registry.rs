@@ -41,10 +41,12 @@ pub enum KernelId {
     LegoSwaTailRerope = 9,
     TokenEmbdLookupBf16 = 10,
     LmHeadGemvBf16 = 11,
+    TokenEmbdLookupNvfp4 = 12,
+    LmHeadGemvNvfp4F32 = 13,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 12;
+pub const KERNEL_COUNT: usize = 14;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -133,6 +135,18 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "embed_lmhead",
         symbol: "lm_head_gemv_bf16_kernel",
     },
+    KernelSpec {
+        id: KernelId::TokenEmbdLookupNvfp4,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "token_embd_lookup_nvfp4_kernel",
+    },
+    KernelSpec {
+        id: KernelId::LmHeadGemvNvfp4F32,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "lm_head_gemv_nvfp4_f32_kernel",
+    },
 ];
 
 impl KernelId {
@@ -150,6 +164,8 @@ impl KernelId {
         KernelId::LegoSwaTailRerope,
         KernelId::TokenEmbdLookupBf16,
         KernelId::LmHeadGemvBf16,
+        KernelId::TokenEmbdLookupNvfp4,
+        KernelId::LmHeadGemvNvfp4F32,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
