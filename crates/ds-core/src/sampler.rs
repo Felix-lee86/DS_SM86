@@ -1,0 +1,831 @@
+//! Greedy / Temperature / Top-K / Top-P 샘플러와 결정론적 시드 RNG.
+//!
+//! `docs/DESIGN_SPEC.md` Phase 0-10 공통 코어로, 디코드 루프와 투기적 검증기가
+//! 동일한 분포 변환 규칙을 공유하도록 한다.
+//!
+//! - `temperature <= 0.0`(또는 비유한 값)이면 결정론적 argmax를 사용하며,
+//!   동점은 항상 작은 토큰 ID를 우선한다.
+//! - `temperature > 0.0`이면 온도 스케일링 후 Top-K, Top-P(nucleus)를 적용한다.
+//! - RNG는 SplitMix64로 시드를 확장하고 xorshift64*로 난수를 생성한다.
+//! - `SpeculativeVerifier`는 Greedy 정확 일치 검증과 무손실 Rejection Sampling
+//!   (`min(1, p/q)` 수락 + `norm(max(0, p-q))` 보정)을 제공한다.
+
+use std::cmp::Ordering;
+
+const XORSHIFT_STAR_MUL: u64 = 0x2545_F491_4F6C_DD1D;
+
+/// 샘플러 설정.
+///
+/// - `temperature`: `0.0` 이하이거나 비유한 값이면 Greedy(argmax) 모드.
+/// - `top_k`: `0`이면 비활성, `1` 이상이면 상위 K개 토큰만 유지.
+/// - `top_p`: `(0.0, 1.0)` 구간이면 nucleus 샘플링 적용, 그 외에는 비활성.
+/// - `seed`: `Sampler::new` / `SamplerConfig::rng`가 사용하는 결정론적 시드.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplerConfig {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+impl SamplerConfig {
+    /// Greedy(argmax) 설정을 만든다.
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+        }
+    }
+
+    /// Greedy 모드 여부. 0 이하·NaN·무한대 온도는 Greedy로 간주한다.
+    pub fn is_greedy(&self) -> bool {
+        !(self.temperature.is_finite() && self.temperature > 0.0)
+    }
+
+    /// 설정 시드로부터 결정론적 RNG를 생성한다.
+    pub fn rng(&self) -> SamplerRng {
+        SamplerRng::from_seed(self.seed)
+    }
+}
+
+/// SplitMix64 시드 확장 + xorshift64* 결정론적 RNG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplerRng {
+    state: u64,
+}
+
+impl SamplerRng {
+    /// 시드에서 RNG를 초기화한다. 시드 0도 비영 상태로 변환된다.
+    pub fn from_seed(seed: u64) -> Self {
+        let mut sm_state = seed;
+        let state = splitmix64(&mut sm_state);
+        Self {
+            state: if state == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                state
+            },
+        }
+    }
+
+    /// 다음 64비트 난수(xorshift64* 출력).
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(XORSHIFT_STAR_MUL)
+    }
+
+    /// `[0, 1)` 구간의 f64 난수(상위 53비트 사용).
+    pub fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// `[0, 1)` 구간의 f32 난수(상위 24비트 사용).
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// 설정과 RNG를 함께 보관하는 상태ful 샘플러.
+#[derive(Debug, Clone)]
+pub struct Sampler {
+    pub config: SamplerConfig,
+    pub rng: SamplerRng,
+}
+
+impl Sampler {
+    /// 설정 시드로 RNG를 초기화한 샘플러를 만든다.
+    pub fn new(config: SamplerConfig) -> Self {
+        let rng = SamplerRng::from_seed(config.seed);
+        Self { config, rng }
+    }
+
+    /// 시드를 바꾸고 RNG를 재초기화한다.
+    pub fn reseed(&mut self, seed: u64) {
+        self.config.seed = seed;
+        self.rng = SamplerRng::from_seed(seed);
+    }
+
+    /// 로짓에서 다음 토큰을 샘플링한다.
+    pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+        sample_logits(logits, &self.config, &mut self.rng)
+    }
+}
+
+/// 로짓을 설정에 따라 변환해 다음 토큰 ID를 샘플링한다.
+///
+/// 빈 로짓은 `0`을 반환한다. 입력 로짓 슬라이스는 변경하지 않는다.
+pub fn sample_logits(logits: &mut [f32], config: &SamplerConfig, rng: &mut SamplerRng) -> u32 {
+    sample_logits_ref(logits, config, rng)
+}
+
+fn sample_logits_ref(logits: &[f32], config: &SamplerConfig, rng: &mut SamplerRng) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if config.is_greedy() {
+        return argmax_token(logits);
+    }
+    let probs = filtered_probs(logits, config);
+    sample_from_probs(&probs, rng)
+}
+
+/// 동점 시 작은 토큰 ID를 우선하는 결정론적 argmax.
+fn argmax_token(logits: &[f32]) -> u32 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &raw) in logits.iter().enumerate() {
+        let val = if raw.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            raw
+        };
+        // strict `>`로 동점이면 먼저(작은 ID)를 유지한다.
+        if val > best_val {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    best_idx as u32
+}
+
+fn cmp_score_desc(a_score: f64, a_id: usize, b_score: f64, b_id: usize) -> Ordering {
+    b_score.total_cmp(&a_score).then_with(|| a_id.cmp(&b_id))
+}
+
+/// Temperature + Top-K + Top-P를 적용한 정규화 확률 분포를 만든다.
+fn filtered_probs(logits: &[f32], config: &SamplerConfig) -> Vec<f64> {
+    let n = logits.len();
+    let mut probs = vec![0.0f64; n];
+    if n == 0 {
+        return probs;
+    }
+
+    let temperature = config.temperature as f64;
+    let scores: Vec<f64> = logits
+        .iter()
+        .map(|&raw| {
+            let val = if raw.is_nan() {
+                f64::NEG_INFINITY
+            } else {
+                raw as f64
+            };
+            val / temperature
+        })
+        .collect();
+
+    let mut max_score = f64::NEG_INFINITY;
+    for &score in &scores {
+        if score > max_score {
+            max_score = score;
+        }
+    }
+    if max_score == f64::NEG_INFINITY {
+        return probs;
+    }
+
+    let weight = |score: f64| -> f64 {
+        if max_score == f64::INFINITY {
+            if score == f64::INFINITY {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (score - max_score).exp()
+        }
+    };
+
+    let top_k = if config.top_k == 0 {
+        n
+    } else {
+        (config.top_k as usize).min(n)
+    };
+    let top_p = config.top_p;
+    let apply_top_p = top_p.is_finite() && top_p > 0.0 && top_p < 1.0;
+
+    // 필터가 없으면 정렬·인덱스 벡터 없이 한 패스로 끝낸다.
+    if top_k == n && !apply_top_p {
+        let mut sum = 0.0;
+        for (idx, &score) in scores.iter().enumerate() {
+            let w = weight(score);
+            probs[idx] = w;
+            sum += w;
+        }
+        if sum > 0.0 && sum.is_finite() {
+            for p in &mut probs {
+                *p /= sum;
+            }
+        }
+        return probs;
+    }
+
+    let mut candidates: Vec<usize> = (0..n).collect();
+    if top_k < n {
+        candidates.select_nth_unstable_by(top_k - 1, |&a, &b| {
+            cmp_score_desc(scores[a], a, scores[b], b)
+        });
+        candidates.truncate(top_k);
+    }
+    candidates.sort_unstable_by(|&a, &b| cmp_score_desc(scores[a], a, scores[b], b));
+
+    let mut total = 0.0;
+    for &idx in &candidates {
+        let w = weight(scores[idx]);
+        probs[idx] = w;
+        total += w;
+    }
+    if total <= 0.0 || !total.is_finite() {
+        return probs;
+    }
+
+    let keep = if apply_top_p {
+        let threshold = top_p as f64;
+        let mut cumulative = 0.0;
+        let mut keep = candidates.len();
+        for (pos, &idx) in candidates.iter().enumerate() {
+            cumulative += probs[idx];
+            if cumulative / total >= threshold {
+                keep = pos + 1;
+                break;
+            }
+        }
+        keep
+    } else {
+        candidates.len()
+    };
+
+    for &idx in &candidates[keep..] {
+        probs[idx] = 0.0;
+    }
+    let included_sum: f64 = candidates[..keep].iter().map(|&idx| probs[idx]).sum();
+    if included_sum > 0.0 && included_sum.is_finite() {
+        for &idx in &candidates[..keep] {
+            probs[idx] /= included_sum;
+        }
+    }
+    // `scores`는 더 이상 필요 없다.
+    probs
+}
+
+fn sample_from_probs(probs: &[f64], rng: &mut SamplerRng) -> u32 {
+    if probs.is_empty() {
+        return 0;
+    }
+    let r = rng.next_f64();
+    let mut cumulative = 0.0;
+    for (idx, &p) in probs.iter().enumerate() {
+        if p <= 0.0 {
+            continue;
+        }
+        cumulative += p;
+        if r < cumulative {
+            return idx as u32;
+        }
+    }
+    probs
+        .iter()
+        .rposition(|&p| p > 0.0)
+        .unwrap_or(0) as u32
+}
+
+/// 투기적 검증 결과.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerifyResult {
+    /// 수락된 초안 토큰 목록(접두 순서).
+    pub accepted_tokens: Vec<u32>,
+    /// 수락 토큰 수. 항상 `accepted_tokens.len()`과 같다.
+    pub accepted_len: usize,
+    /// 마지막에 확정할 보너스/교정 토큰.
+    pub bonus_token: u32,
+}
+
+impl VerifyResult {
+    fn new(accepted_tokens: Vec<u32>, bonus_token: u32) -> Self {
+        let accepted_len = accepted_tokens.len();
+        Self {
+            accepted_tokens,
+            accepted_len,
+            bonus_token,
+        }
+    }
+}
+
+/// DFlash2(`spec16`, M=17) / MTP(`spec4`, M=4) 체인 검증기.
+///
+/// Greedy 모드는 타깃 argmax와 초안 토큰의 정확 일치를 확인하고,
+/// 확률적 모드는 `min(1, p/q)` 수락 후 거절 시 `norm(max(0, p-q))`에서
+/// 보정 토큰을 샘플링해 분포 무손실성을 보장한다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeculativeVerifier {
+    pub config: SamplerConfig,
+}
+
+impl SpeculativeVerifier {
+    pub fn new(config: SamplerConfig) -> Self {
+        Self { config }
+    }
+
+    /// 설정에 따라 Greedy 또는 확률적 검증을 수행한다.
+    ///
+    /// `target_logits`는 초안 길이 `n`보다 하나 많은 `n+1` 분포(마지막은 보너스
+    /// 분포)를 가져야 하며, 확률적 모드에서는 `draft_logits`가 최소 `n`개여야 한다.
+    pub fn verify<T, D>(
+        &self,
+        target_logits: &[T],
+        draft_logits: &[D],
+        draft_tokens: &[u32],
+        rng: &mut SamplerRng,
+    ) -> VerifyResult
+    where
+        T: AsRef<[f32]>,
+        D: AsRef<[f32]>,
+    {
+        if self.config.is_greedy() {
+            self.verify_greedy(target_logits, draft_tokens)
+        } else {
+            self.verify_stochastic(target_logits, draft_logits, draft_tokens, rng)
+        }
+    }
+
+    /// Greedy 정확 일치 검증.
+    ///
+    /// 각 위치에서 타깃 argmax와 초안 토큰이 같으면 수락하고, 처음 어긋나는
+    /// 위치의 타깃 argmax를 보너스 토큰으로 반환한다. 모두 일치하면 `n`번째
+    /// 타깃 분포에서 보너스 토큰을 선택한다.
+    pub fn verify_greedy<T>(&self, target_logits: &[T], draft_tokens: &[u32]) -> VerifyResult
+    where
+        T: AsRef<[f32]>,
+    {
+        let n = draft_tokens.len();
+        assert!(
+            target_logits.len() > n,
+            "target_logits must include the bonus distribution (len >= draft_tokens.len() + 1)"
+        );
+
+        let mut accepted = Vec::with_capacity(n);
+        for i in 0..n {
+            let chosen = argmax_token(target_logits[i].as_ref());
+            if draft_tokens[i] == chosen {
+                accepted.push(draft_tokens[i]);
+            } else {
+                return VerifyResult::new(accepted, chosen);
+            }
+        }
+        let bonus = argmax_token(target_logits[n].as_ref());
+        VerifyResult::new(accepted, bonus)
+    }
+
+    /// 확률적 무손실 Rejection Sampling 검증.
+    ///
+    /// 각 위치에서 타깃 분포 `p`와 초안 분포 `q`를 만들고, 초안 토큰을
+    /// `min(1, p[q]/q[q])` 확률로 수락한다. 거절하면 `norm(max(0, p-q))`
+    /// 보정 분포에서 보너스 토큰을 뽑아 즉시 반환한다.
+    pub fn verify_stochastic<T, D>(
+        &self,
+        target_logits: &[T],
+        draft_logits: &[D],
+        draft_tokens: &[u32],
+        rng: &mut SamplerRng,
+    ) -> VerifyResult
+    where
+        T: AsRef<[f32]>,
+        D: AsRef<[f32]>,
+    {
+        if self.config.is_greedy() {
+            return self.verify_greedy(target_logits, draft_tokens);
+        }
+
+        let n = draft_tokens.len();
+        assert!(
+            target_logits.len() > n,
+            "target_logits must include the bonus distribution (len >= draft_tokens.len() + 1)"
+        );
+        assert!(
+            draft_logits.len() >= n,
+            "draft_logits must cover every draft token (len >= draft_tokens.len())"
+        );
+
+        let mut accepted = Vec::with_capacity(n);
+        for i in 0..n {
+            let p_logits = target_logits[i].as_ref();
+            let q_logits = draft_logits[i].as_ref();
+            assert_eq!(
+                p_logits.len(),
+                q_logits.len(),
+                "target/draft vocabulary size mismatch at position {i}"
+            );
+
+            let p = filtered_probs(p_logits, &self.config);
+            let q = filtered_probs(q_logits, &self.config);
+
+            match rejection_step(&p, &q, draft_tokens[i], rng) {
+                RejectionOutcome::Accepted => accepted.push(draft_tokens[i]),
+                RejectionOutcome::Rejected { bonus_token } => {
+                    return VerifyResult::new(accepted, bonus_token);
+                }
+            }
+        }
+
+        let bonus = sample_logits_ref(target_logits[n].as_ref(), &self.config, rng);
+        VerifyResult::new(accepted, bonus)
+    }
+}
+
+enum RejectionOutcome {
+    Accepted,
+    Rejected { bonus_token: u32 },
+}
+
+/// 단일 위치에 대한 수락/거절 판정. 거절 시 보정 분포에서 토큰을 샘플링한다.
+fn rejection_step(p: &[f64], q: &[f64], token: u32, rng: &mut SamplerRng) -> RejectionOutcome {
+    let idx = token as usize;
+    let p_tok = p.get(idx).copied().unwrap_or(0.0);
+    let q_tok = q.get(idx).copied().unwrap_or(0.0);
+    let accept_prob = if q_tok > 0.0 {
+        (p_tok / q_tok).min(1.0)
+    } else {
+        0.0
+    };
+
+    if accept_prob >= 1.0 {
+        return RejectionOutcome::Accepted;
+    }
+    if accept_prob > 0.0 && rng.next_f64() < accept_prob {
+        return RejectionOutcome::Accepted;
+    }
+
+    let residual = residual_distribution(p, q);
+    let bonus_token = sample_from_probs(&residual, rng);
+    RejectionOutcome::Rejected { bonus_token }
+}
+
+/// `norm(max(0, p-q))` 보정 분포. 수치적 폴백으로만 원래 `p`를 사용한다.
+fn residual_distribution(p: &[f64], q: &[f64]) -> Vec<f64> {
+    let n = p.len();
+    let mut residual = vec![0.0f64; n];
+    let mut sum = 0.0;
+    for i in 0..n {
+        let pi = p[i].max(0.0);
+        let qi = q.get(i).copied().unwrap_or(0.0).max(0.0);
+        let diff = (pi - qi).max(0.0);
+        residual[i] = diff;
+        sum += diff;
+    }
+
+    if sum > 0.0 && sum.is_finite() {
+        for value in &mut residual {
+            *value /= sum;
+        }
+        return residual;
+    }
+
+    let p_sum: f64 = p.iter().map(|&v| v.max(0.0)).sum();
+    if p_sum > 0.0 && p_sum.is_finite() {
+        for i in 0..n {
+            residual[i] = p[i].max(0.0) / p_sum;
+        }
+    }
+    residual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stochastic_config(seed: u64) -> SamplerConfig {
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed,
+        }
+    }
+
+    #[test]
+    fn rng_is_deterministic_and_bounded() {
+        let mut a = SamplerRng::from_seed(42);
+        let mut b = SamplerRng::from_seed(42);
+        for _ in 0..64 {
+            assert_eq!(a.next_u64(), b.next_u64());
+            let f = a.next_f64();
+            let g = b.next_f64();
+            assert_eq!(f, g);
+            assert!((0.0..1.0).contains(&f));
+            let f32_val = a.next_f32();
+            let f32_val_b = b.next_f32();
+            assert_eq!(f32_val, f32_val_b);
+            assert!((0.0..1.0).contains(&f32_val));
+        }
+        // 시드 0도 비영 상태로 정상 동작해야 한다.
+        let mut z = SamplerRng::from_seed(0);
+        let mut z2 = SamplerRng::from_seed(0);
+        assert_eq!(z.next_u64(), z2.next_u64());
+    }
+
+    #[test]
+    fn greedy_is_deterministic_and_prefers_low_token_id_on_ties() {
+        let config = SamplerConfig::greedy();
+        let mut rng = SamplerRng::from_seed(1);
+
+        let mut logits = vec![0.5, 1.0, 1.0, 0.2];
+        let expected = logits.clone();
+        for _ in 0..16 {
+            assert_eq!(sample_logits(&mut logits, &config, &mut rng), 1);
+        }
+        assert_eq!(logits, expected);
+
+        let mut tied = vec![1.0, 1.0, 1.0];
+        assert_eq!(sample_logits(&mut tied, &config, &mut rng), 0);
+
+        let mut shifted = vec![0.5, 2.0, 2.0, 0.1];
+        assert_eq!(sample_logits(&mut shifted, &config, &mut rng), 1);
+
+        let mut with_nan = vec![f32::NAN, 1.5, 1.5];
+        assert_eq!(sample_logits(&mut with_nan, &config, &mut rng), 1);
+
+        // 음수/NaN 온도는 Greedy로 처리한다.
+        let mut neg = SamplerConfig::greedy();
+        neg.temperature = -1.0;
+        assert_eq!(sample_logits(&mut logits, &neg, &mut rng), 1);
+    }
+
+    #[test]
+    fn sampling_is_reproducible_for_same_seed() {
+        let config = stochastic_config(12345);
+        let mut rng_a = SamplerRng::from_seed(config.seed);
+        let mut rng_b = SamplerRng::from_seed(config.seed);
+        for _ in 0..100 {
+            let mut logits_a = vec![1.0, 2.0, 0.5, -0.25];
+            let mut logits_b = logits_a.clone();
+            assert_eq!(
+                sample_logits(&mut logits_a, &config, &mut rng_a),
+                sample_logits(&mut logits_b, &config, &mut rng_b)
+            );
+        }
+    }
+
+    #[test]
+    fn top_k_limits_support() {
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 2,
+            top_p: 1.0,
+            seed: 9,
+        };
+        let mut rng = SamplerRng::from_seed(9);
+        let mut logits = vec![3.0, 2.0, 1.0, -5.0];
+        for _ in 0..2000 {
+            let token = sample_logits(&mut logits, &config, &mut rng);
+            assert!(token == 0 || token == 1, "unexpected token {token}");
+        }
+
+        let top1 = SamplerConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 9,
+        };
+        for _ in 0..100 {
+            assert_eq!(sample_logits(&mut logits, &top1, &mut rng), 0);
+        }
+    }
+
+    #[test]
+    fn top_p_limits_support_to_nucleus() {
+        // 1번 토큰이 압도적으로 커서 top_p=0.1이면 사실상 1번만 남는다.
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.1,
+            seed: 3,
+        };
+        let mut rng = SamplerRng::from_seed(3);
+        let mut logits = vec![-10.0, 10.0, -10.0];
+        for _ in 0..500 {
+            assert_eq!(sample_logits(&mut logits, &config, &mut rng), 1);
+        }
+
+        // 보조 검증: nucleus 경계에서 확률 합이 top_p를 넘는 첫 토큰까지 포함한다.
+        let probs = filtered_probs(&logits, &config);
+        assert_eq!(probs[0], 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert!((probs[1] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn temperature_changes_distribution_shape() {
+        let low = SamplerConfig {
+            temperature: 0.01,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 5,
+        };
+        let high = SamplerConfig {
+            temperature: 100.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 5,
+        };
+        let logits = vec![0.0, 1.0, 2.0];
+        let low_probs = filtered_probs(&logits, &low);
+        let high_probs = filtered_probs(&logits, &high);
+        assert!(low_probs[2] > 0.999);
+        assert!((high_probs.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(high_probs[0] > low_probs[0]);
+    }
+
+    #[test]
+    fn greedy_speculative_boundaries() {
+        let verifier = SpeculativeVerifier::new(SamplerConfig::greedy());
+
+        // 전체 수락
+        let target_all = vec![
+            vec![0.0, 0.0, 5.0, 0.0],
+            vec![0.0, 4.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 3.0],
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 9.0],
+        ];
+        let res = verifier.verify_greedy(&target_all, &[2, 1, 3]);
+        assert_eq!(res.accepted_len, 3);
+        assert_eq!(res.accepted_tokens, vec![2, 1, 3]);
+        assert_eq!(res.bonus_token, 5);
+
+        // 0 수락
+        let res = verifier.verify_greedy(&target_all[..1], &[]);
+        assert_eq!(res.accepted_len, 0);
+        assert!(res.accepted_tokens.is_empty());
+        let target_zero = vec![
+            vec![0.0, 0.0, 5.0, 0.0],
+            vec![0.0; 4],
+            vec![0.0; 4],
+            vec![0.0; 4],
+        ];
+        let res = verifier.verify_greedy(&target_zero, &[3, 1, 0]);
+        assert_eq!(res.accepted_len, 0);
+        assert_eq!(res.bonus_token, 2);
+
+        // 부분 수락: 앞 2개 일치, 3번째 불일치
+        let target_partial = vec![
+            vec![0.0, 0.0, 5.0, 0.0],
+            vec![0.0, 4.0, 0.0, 0.0],
+            vec![4.0, 0.0, 0.0, 0.0],
+            vec![0.0; 4],
+        ];
+        let res = verifier.verify_greedy(&target_partial, &[2, 1, 3]);
+        assert_eq!(res.accepted_len, 2);
+        assert_eq!(res.accepted_tokens, vec![2, 1]);
+        assert_eq!(res.bonus_token, 0);
+
+        // 동점 규칙: 타깃 [1,1]의 argmax는 0, 초안 1은 거절되고 보너스는 0.
+        let tied = vec![vec![1.0, 1.0], vec![0.0, 0.0]];
+        let res = verifier.verify_greedy(&tied, &[1]);
+        assert_eq!(res.accepted_len, 0);
+        assert_eq!(res.bonus_token, 0);
+    }
+
+    #[test]
+    fn stochastic_speculative_all_accept_and_bonus() {
+        let config = stochastic_config(7);
+        let verifier = SpeculativeVerifier::new(config);
+        let shared = vec![1.0, 2.0, 3.0, 0.5];
+        let bonus_logits = vec![0.2, 0.1, 0.9, 0.3];
+        let target = vec![shared.clone(), shared.clone(), bonus_logits.clone()];
+        let draft = vec![shared.clone(), shared.clone()];
+
+        let mut rng = SamplerRng::from_seed(7);
+        let res = verifier.verify(&target, &draft, &[2, 1], &mut rng);
+
+        assert_eq!(res.accepted_len, 2);
+        assert_eq!(res.accepted_tokens, vec![2, 1]);
+
+        // 수락 확률이 1이면 RNG를 소비하지 않으므로 보너스는 첫 난수 추출 결과다.
+        let mut expected_rng = SamplerRng::from_seed(7);
+        let mut bonus_buf = bonus_logits.clone();
+        let expected_bonus = sample_logits(&mut bonus_buf, &config, &mut expected_rng);
+        assert_eq!(res.bonus_token, expected_bonus);
+    }
+
+    #[test]
+    fn stochastic_speculative_zero_accept() {
+        // top_k=1: 타깃은 토큰 0만, 초안 분포는 토큰 1만 지지한다.
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 11,
+        };
+        let verifier = SpeculativeVerifier::new(config);
+        let target = vec![vec![5.0, 0.0], vec![0.0, 0.0]];
+        let draft = vec![vec![0.0, 5.0]];
+
+        let mut rng = SamplerRng::from_seed(11);
+        let res = verifier.verify_stochastic(&target, &draft, &[1], &mut rng);
+        assert_eq!(res.accepted_len, 0);
+        assert!(res.accepted_tokens.is_empty());
+        // 거절 보정 분포는 타깃의 토큰 0에만 질량을 가진다.
+        assert_eq!(res.bonus_token, 0);
+    }
+
+    #[test]
+    fn stochastic_speculative_partial_accept() {
+        let config = stochastic_config(13);
+        let verifier = SpeculativeVerifier::new(config);
+        let shared = vec![2.0, 1.0, 0.0];
+        let target = vec![
+            shared.clone(),
+            vec![2.0, f32::NEG_INFINITY, f32::NEG_INFINITY],
+            vec![0.0, 0.0, 0.0],
+        ];
+        let draft = vec![
+            shared,
+            vec![f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY],
+        ];
+
+        let mut rng = SamplerRng::from_seed(13);
+        let res = verifier.verify_stochastic(&target, &draft, &[0, 1], &mut rng);
+        assert_eq!(res.accepted_len, 1);
+        assert_eq!(res.accepted_tokens, vec![0]);
+        // 두 번째 위치는 p[1]=0, q[1]=1이므로 반드시 거절되고 보정은 토큰 0이다.
+        assert_eq!(res.bonus_token, 0);
+    }
+
+    #[test]
+    fn rejection_sampling_is_distribution_lossless() {
+        let p = [0.5f64, 0.3, 0.2];
+        let q = [0.2f64, 0.5, 0.3];
+        let p_logits: Vec<f32> = p.iter().map(|&v| (v.ln()) as f32).collect();
+        let q_logits: Vec<f32> = q.iter().map(|&v| (v.ln()) as f32).collect();
+
+        let config = stochastic_config(2024);
+        let verifier = SpeculativeVerifier::new(config);
+        let target = vec![p_logits.clone(), p_logits.clone()];
+        let draft = vec![q_logits.clone()];
+
+        // 1회 표본을 만들 때마다 초안 토큰을 q에서 샘플링하고 검증한다.
+        let trials = 30_000usize;
+        let mut proposal_rng = SamplerRng::from_seed(99);
+        let mut verify_rng = SamplerRng::from_seed(2024);
+        let mut counts = [0usize; 3];
+        let mut accepted_total = 0usize;
+
+        for _ in 0..trials {
+            let mut q_buf = q_logits.clone();
+            let draft_token = sample_logits(&mut q_buf, &config, &mut proposal_rng);
+            let res = verifier.verify_stochastic(
+                &target,
+                &draft,
+                &[draft_token],
+                &mut verify_rng,
+            );
+            let first_token = if res.accepted_len == 1 {
+                accepted_total += 1;
+                res.accepted_tokens[0]
+            } else {
+                res.bonus_token
+            };
+            assert_eq!(res.accepted_len, res.accepted_tokens.len());
+            counts[first_token as usize] += 1;
+        }
+
+        // 이론 수락률 = sum(min(p_i, q_i)) = 0.2 + 0.3 + 0.2 = 0.7
+        let accepted_rate = accepted_total as f64 / trials as f64;
+        assert!(
+            (accepted_rate - 0.7).abs() < 0.02,
+            "acceptance rate {accepted_rate} deviates from 0.7"
+        );
+
+        // 최종 방출 분포는 타깃 p와 일치해야 한다(무손실).
+        for (i, &expected) in p.iter().enumerate() {
+            let observed = counts[i] as f64 / trials as f64;
+            assert!(
+                (observed - expected).abs() < 0.015,
+                "token {i}: observed {observed}, expected {expected}"
+            );
+        }
+    }
+}
