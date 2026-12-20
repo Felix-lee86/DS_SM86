@@ -7,6 +7,7 @@ pub mod basalt_pack;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
+pub mod tokenizer;
 pub mod types;
 
 pub use arena::GenerationArena;
@@ -17,6 +18,9 @@ pub use lego_kv::{
     DEFAULT_LRU_SLOTS, SWA_TAIL_ROWS,
 };
 pub use meta::PackHeader;
+pub use tokenizer::{
+    ChatMessage, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
+};
 pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
 };
