@@ -12,6 +12,7 @@ pub mod safetensors_pack;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;
+pub mod weight_pack;
 
 pub use arena::GenerationArena;
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
@@ -31,4 +32,7 @@ pub use tokenizer::{
 };
 pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
+};
+pub use weight_pack::{
+    convert_safetensors_to_ds86, WeightPack, WeightTensorMeta,
 };
