@@ -35,6 +35,8 @@ pub struct Tokenizer {
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
     unk_token: Option<u32>,
+    /// 설정(`special_ids`)에 등록된 EOS 토큰 ID.
+    eos_id: Option<u32>,
 }
 
 impl Tokenizer {
@@ -156,6 +158,7 @@ impl Tokenizer {
             byte_encoder,
             byte_decoder,
             unk_token,
+            eos_id: None,
         })
     }
 
@@ -227,12 +230,13 @@ impl Tokenizer {
         let mut added_tokens: Vec<(String, u32)> = Vec::new();
         let mut special_ids = HashSet::new();
         let mut literal_ids = HashSet::new();
+        let mut eos_id = None;
         if let Some(specials) = config
             .as_ref()
             .and_then(|cfg| cfg.get("special_ids"))
             .and_then(Value::as_object)
         {
-            for id_value in specials.values() {
+            for (key, id_value) in specials {
                 let Some(id_u64) = id_value.as_u64() else {
                     continue;
                 };
@@ -246,6 +250,9 @@ impl Tokenizer {
                 else {
                     continue;
                 };
+                if key.ends_with("eos_token_id") {
+                    eos_id = Some(id);
+                }
                 if special_ids.insert(id) {
                     literal_ids.insert(id);
                     added_tokens.push((content, id));
@@ -265,7 +272,13 @@ impl Tokenizer {
             byte_encoder,
             byte_decoder,
             unk_token: None,
+            eos_id,
         })
+    }
+
+    /// 토크나이저 설정에 등록된 EOS 토큰 ID.
+    pub fn eos_id(&self) -> Option<u32> {
+        self.eos_id
     }
 
     /// 토큰 문자열에 해당하는 정수 ID를 찾는다.
@@ -889,9 +902,35 @@ impl ChatTemplate {
 
     /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
     pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
+        if matches!(self, Self::Muse) {
+            // Muse v2는 `</s>` 없이 `<|end_of_text|>`(설정 eos_id)만 가진다.
+            let mut ids = Vec::new();
+            for name in ["</s>", "<|end_of_text|>"] {
+                if let Some(id) = tokenizer.token_id(name) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if let Some(id) = tokenizer.eos_id() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            // 기존 `<|endoftext|>`만 가진 토크나이저는 폴백으로 지원한다.
+            if ids.is_empty() {
+                if let Some(id) = tokenizer.token_id("<|endoftext|>") {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                return Err(tok_err("stop token '</s>' missing from tokenizer"));
+            }
+            return Ok(ids);
+        }
         let (required, optional): (&[&str], &[&str]) = match self {
             Self::ChatML => (&["<|im_end|>"], &["<|endoftext|>"]),
-            Self::Muse => (&["</s>"], &[]),
+            Self::Muse => unreachable!(),
             Self::Mistral => (&["</s>"], &[]),
         };
         let mut ids = Vec::new();
@@ -1145,6 +1184,29 @@ mod tests {
         // 연속 system 메시지는 맨 앞에서만 허용된다.
         let messages = vec![ChatMessage::user("u"), ChatMessage::system("late"), ChatMessage::user("u2")];
         assert!(ChatTemplate::Muse.format(&messages).is_err());
+    }
+
+    #[test]
+    fn muse_v2_stop_ids_from_end_of_text_and_eos_id() {
+        // 실제 Muse v2 토크나이저처럼 `</s>` 없이 `<|end_of_text|>`(ID 200001)만 둔다.
+        let vocab = r#"{"a":0,"<|end_of_text|>":200001}"#;
+        let config =
+            r#"{"model":"gpt2","pre":"museglimmer","special_ids":{"tokenizer.ggml.eos_token_id":200001}}"#;
+        let tok = Tokenizer::from_vocab_and_merges(vocab, "", Some(config)).unwrap();
+        assert_eq!(tok.eos_id(), Some(200001));
+        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![200001]);
+
+        // 설정 없이 리터럴 `<|end_of_text|>`만 존재해도 찾아낸다.
+        let tok = Tokenizer::from_vocab_and_merges(vocab, "", None).unwrap();
+        assert_eq!(tok.eos_id(), None);
+        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![200001]);
+
+        // `<|endoftext|>` 폴백.
+        let tok = Tokenizer::from_json_str(
+            r#"{"model":{"type":"BPE","vocab":{"a":0,"<|endoftext|>":1},"merges":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![1]);
     }
 
     #[test]
