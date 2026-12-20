@@ -4,7 +4,7 @@
 //!   워프 셔플(`__shfl_xor_sync`) 축소로 행당 1블록 처리.
 //! - `rmsnorm_to_i8_kernel`: RMSNorm + 토큰별 동적 대칭 INT8 양자화
 //!   (`scale = absmax / 127.0f`) 단일 패스 융합 커널(W8A8 프리필 입력용).
-//! - `neox_rope_f16_kernel`: NeoX 절반 분할 RoPE(FP16 입출력). 토큰별
+//! - `neox_rope_f16_kernel`: NeoX 절반 분할 RoPE(BF16 입출력, 레거시 심볼명). 토큰별
 //!   절대 위치 배열 + `pos_offset` 오프셋을 더해 Muse SWA 39층·레고 KV
 //!   꼬리 위치 재회전을 지원한다.
 //!
@@ -163,13 +163,14 @@ extern "C" __global__ void rmsnorm_to_i8_kernel(
     }
 }
 
-// NeoX 절반 분할 RoPE(FP16). 각 (token, head, pair i)에 대해
+// NeoX 절반 분할 RoPE(BF16). 각 (token, head, pair i)에 대해
 //   out[i]        = x[i] * cos - x[i + half] * sin
 //   out[i + half] = x[i + half] * cos + x[i] * sin
 // 위치는 `(positions ? positions[token] : token) + pos_offset`이다.
+// 입력/출력은 NVFP4 GEMV의 BF16 출력과 동일한 2바이트 BF16이다.
 extern "C" __global__ void neox_rope_f16_kernel(
-    const __half* __restrict__ x,
-    __half* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
     const int32_t* __restrict__ positions,
     int32_t num_tokens,
     int32_t num_heads,
@@ -203,8 +204,8 @@ extern "C" __global__ void neox_rope_f16_kernel(
     sincosf(angle, &s, &c);
 
     const int64_t base = (token * num_heads + head) * head_dim;
-    const float x0 = __half2float(x[base + i]);
-    const float x1 = __half2float(x[base + i + half_dim]);
-    out[base + i] = __float2half_rn(x0 * c - x1 * s);
-    out[base + i + half_dim] = __float2half_rn(x1 * c + x0 * s);
+    const float x0 = __bfloat162float(x[base + i]);
+    const float x1 = __bfloat162float(x[base + i + half_dim]);
+    out[base + i] = __float2bfloat16_rn(x0 * c - x1 * s);
+    out[base + i + half_dim] = __float2bfloat16_rn(x1 * c + x0 * s);
 }

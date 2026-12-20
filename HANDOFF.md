@@ -1,20 +1,22 @@
-# HANDOFF — DS_SM86 (Muse v2 실제 텐서 스키마 계약 수정 완료)
+# HANDOFF — DS_SM86 (Muse 52층 launch_layer 700 원인 감사·수정 완료)
 
 ## 현재 상태
-- `crates/ds-cuda/src/muse_weights.rs`를 실제 19.27GB `Muse-Glimmer-1.5-30B-NVFP4.basalt` v2 스키마에 맞춰 수정·커밋(`63f88f4`)·푸시 완료.
-- 전역 5개(`token_embd.weight/scale`, `output.weight/scale`, `output_norm.weight`) + 52층×17개 텐서(융합 `attn_qgkv`·`attn_output`, `post_attention_norm`, `post_ffw_norm`, FFN `.scale`/`.input_scale` 포함) = 889개 매핑.
-- GGUF `[ne0, ne1]` 형상 및 256B 정렬 VRAM 총량 `15,670,900,224 B`(14.595 GiB, 23,040 MiB 예산 내) 검증.
-- `MuseLayerBindings`에 융합 QGKV·post norm·F32 scale/input_scale 포인터 바인딩 추가.
-- `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 86, ds-cuda 112, ds-models 24, ds-pack 2, ds-server 15).
+- `fix/muse-launch-layer-illegal-addr` 브랜치에서 실제 RTX 3090 `CUDA_ERROR_ILLEGAL_ADDRESS(700)` 원인 전수 감사·수정 완료.
+- 근본 원인: `q_heads=52`(q_dim 6656) 오설정으로 O-proj가 `k=6656`을 읽어 실제 `attn_output` 행폭(`k=4096`)을 초과해 VRAM 버퍼 밖을 읽음.
+- `MuseExecConfig`/engine Q 차원을 32헤드×128=`MUSE_Q_DIM=4096`으로 정렬하고, 융합 `attn_qgkv [Q|gate|K|V]` 행 오프셋(Q=0, K=2·q_dim, V=2·q_dim+kv_dim)으로 Q/K/V packed/scales 포인터 분리.
+- attention/rope/kv_append 커널 데이터 타입을 GEMV BF16 출력·O-proj BF16 입력과 정합(BF16) 및 레이어 종류별 Q/K 버퍼 선택 수정(Global은 RoPE 미적용 K/V 경로).
+- `launch_layer` 진입 시 필수 포인터 non-null + 아레나 범위(scratch/kv/pinned) + far_at/ctx 검증 가드 추가, compose에서 KV/Pinned 범위 및 far 용량 검증.
+- 단위 테스트 추가: QGKV 융합 오프셋, 가드 null/범위 거부, 커널 인자 ABI 개수.
+- `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 86, ds-cuda 115, ds-models 24, ds-pack 2, ds-server 15).
 
 ## 확정된 결정
-- `MUSE_VOCAB_SIZE=202,112`(논리 202,048을 128행 타일로 0 패딩), Q 헤드 32·head_dim 128 기준 `q_dim=4096`, `qgkv_rows=8704`.
-- NVFP4_PLANES는 `[payload elems/2][scales elems/16]` 연속 배치, scale 타일은 128행×4그룹 전제로 검증.
-- 실제 추론 필수 텐서만 매핑하고 vision/dflash/drafter 텐서는 제외.
+- 실제 `.basalt` v2 형상: hidden 6656, Q 32헤드×128=4096, KV 2헤드×128=256, `attn_qgkv` rows 8704(Q/gate/K/V), `attn_output` [4096,6656].
+- 커널 ABI 인자 개수/타입(Ptr/I32/F32)은 launch args와 일치 확인(6/7/8/11/14/15/7).
+- `meta.toml`의 stale 값(vocab 131072, heads 52)은 이번 수정 범위 밖이며 후속 정리 대상.
 
 ## 실패한 시도
-- 없음. `rustfmt` 전 파일 적용 시 `muse_gpu_exec.rs`의 무관한 라인까지 변경되어 원복 후 해당 블록만 재적용.
+- 없음.
 
 ## 다음 할 일
-- Linux RTX 3090에서 실제 `.basalt` v2 4중 격리 VRAM 스트리밍 업로드 및 52층 실 커널 포워드 E2E 검증.
-- 후속으로 `meta.toml`의 stale 값(vocab 131072, heads 52) 및 커널/엔진의 Q치수(4096)·QGKV 융합 소비 경로 정합화 필요.
+- Linux RTX 3090에서 실제 `.basalt` v2 4중 격리 업로드 + `/v1/chat/completions` 52층 E2E 정상 응답(코드 700 소멸) 재검증.
+- `meta.toml` 및 `loader.rs` 구 스키마(`attn_q/k/v`, vocab 131072) 정합화 후속 작업.
