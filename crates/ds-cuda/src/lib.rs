@@ -20,6 +20,7 @@ pub mod e4m3;
 pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
+pub mod muse_gpu_exec;
 pub mod nano_ref;
 pub mod ops_ref;
 pub mod swiglu_ref;
@@ -78,4 +79,15 @@ pub use ops_ref::{
     neox_rope_f16_ref, rmsnorm_bf16_launch, rmsnorm_bf16_ref, rmsnorm_to_i8_launch,
     rmsnorm_to_i8_ref, KernelError, KernelLaunch, RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES,
     ROPE_BLOCK_THREADS, ROPE_DEFAULT_THETA,
+};
+pub use muse_gpu_exec::{
+    build_layer_dispatch_trace, build_layer_dispatch_trace_with_config, load_default_registry,
+    MuseArgSpec, MuseArgType, MuseExecConfig, MuseExecError, MuseGpuExecutor, MuseGpuSession,
+    MuseKernelId, MuseLayerBindings, MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan,
+    MuseProjBinding, MuseProjection, MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS,
+    MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET, MUSE_GLOBAL_LAYER_STRIDE, MUSE_HEAD_DIM,
+    MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE, MUSE_KV_CELL_BYTES, MUSE_KV_META_BYTES,
+    MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS, MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS,
+    MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS, MUSE_NUM_SWA_LAYERS, MUSE_PROJECTION_COUNT,
+    MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
 };
