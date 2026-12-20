@@ -7,6 +7,7 @@ pub mod basalt_pack;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
+pub mod safetensors_pack;
 pub mod tokenizer;
 pub mod types;
 
@@ -18,6 +19,7 @@ pub use lego_kv::{
     DEFAULT_LRU_SLOTS, SWA_TAIL_ROWS,
 };
 pub use meta::PackHeader;
+pub use safetensors_pack::{SafeTensorDType, SafeTensorMeta, SafetensorsPack};
 pub use tokenizer::{
     ChatMessage, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
 };
