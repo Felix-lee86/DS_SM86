@@ -3,4 +3,7 @@
 //! Phase 0-5: Muse Glimmer 1.5 1폴더 5파일 플러그인 계약 구현.
 
 pub mod contract;
+pub mod engine;
 pub mod models;
+
+pub use engine::{CompletionStats, InferenceEngine};
