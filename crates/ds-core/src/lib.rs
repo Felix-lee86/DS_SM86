@@ -6,12 +6,16 @@ pub mod arena;
 pub mod basalt_pack;
 pub mod error;
 pub mod meta;
+pub mod tokenizer;
 pub mod types;
 
 pub use arena::GenerationArena;
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
 pub use error::{EngineError, Result};
 pub use meta::PackHeader;
+pub use tokenizer::{
+    ChatMessage, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
+};
 pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
 };

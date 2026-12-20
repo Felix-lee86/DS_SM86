@@ -1,0 +1,1102 @@
+//! 토크나이저 래퍼·채팅 템플릿·UTF-8 스트리밍 디코더.
+//!
+//! - HuggingFace `tokenizer.json`(BPE)을 순수 Rust + `serde_json`으로 직접 로드한다.
+//!   (`tokenizers` 크레이트의 네이티브 onig 의존성 없이 Windows에서 빌드 가능)
+//! - ByteLevel BPE(GPT-2/Tekken 계열)와 일반 BPE를 지원한다.
+//! - 특수 토큰은 문자열이 아닌 정수 토큰 ID 테이블로 고정한다.
+//! - 멀티바이트 한국어가 토큰 경계에서 쪼개져도 깨지지 않도록
+//!   `Utf8StreamDecoder`/`TokenStreamDecoder`가 완성된 코드포인트만 방출한다.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::error::{EngineError, Result};
+
+fn tok_err(msg: impl Into<String>) -> EngineError {
+    EngineError::InvalidConfig(format!("tokenizer: {}", msg.into()))
+}
+
+/// `tokenizer.json` 기반 BPE 토크나이저.
+#[derive(Debug, Clone)]
+pub struct Tokenizer {
+    vocab: HashMap<String, u32>,
+    id_to_token: Vec<Option<String>>,
+    /// `special: true`로 등록된 added token ID (디코드 시 스킵 가능).
+    special_ids: HashSet<u32>,
+    /// added token ID (문자열 그대로 디코드).
+    literal_ids: HashSet<u32>,
+    /// 길이 내림차순 정렬된 added token 목록.
+    added_tokens: Vec<(String, u32)>,
+    /// `"a b"` 형태의 병합 규칙 → 우선순위(낮을수록 먼저).
+    merge_ranks: HashMap<String, usize>,
+    byte_level: bool,
+    byte_encoder: Vec<char>,
+    byte_decoder: HashMap<char, u8>,
+    unk_token: Option<u32>,
+}
+
+impl Tokenizer {
+    /// `tokenizer.json` 파일 경로에서 로드한다.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            tok_err(format!("failed to read {}: {e}", path.display()))
+        })?;
+        Self::from_json_str(&text)
+    }
+
+    /// `tokenizer.json` 문자열에서 로드한다.
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        let root: Value = serde_json::from_str(json)
+            .map_err(|e| tok_err(format!("invalid tokenizer.json: {e}")))?;
+        let model = root
+            .get("model")
+            .ok_or_else(|| tok_err("missing 'model' section"))?;
+
+        if let Some(model_type) = model.get("type").and_then(Value::as_str) {
+            if !model_type.eq_ignore_ascii_case("BPE") {
+                return Err(tok_err(format!(
+                    "unsupported model type '{model_type}' (only BPE is supported)"
+                )));
+            }
+        }
+
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(Value::as_object)
+            .ok_or_else(|| tok_err("missing model.vocab object"))?;
+        if vocab_obj.is_empty() {
+            return Err(tok_err("model.vocab is empty"));
+        }
+
+        let mut vocab = HashMap::with_capacity(vocab_obj.len());
+        let mut id_to_token: Vec<Option<String>> = Vec::new();
+        for (token, id_value) in vocab_obj {
+            let id_u64 = id_value.as_u64().ok_or_else(|| {
+                tok_err(format!("vocab id for '{token}' is not an unsigned integer"))
+            })?;
+            let id = u32::try_from(id_u64)
+                .map_err(|_| tok_err(format!("vocab id {id_u64} exceeds u32")))?;
+            let idx = id as usize;
+            if id_to_token.len() <= idx {
+                id_to_token.resize(idx + 1, None);
+            }
+            if id_to_token[idx].is_some() {
+                return Err(tok_err(format!("duplicate vocab id {id}")));
+            }
+            id_to_token[idx] = Some(token.clone());
+            vocab.insert(token.clone(), id);
+        }
+
+        let mut merge_ranks = HashMap::new();
+        if let Some(merges) = model.get("merges") {
+            let arr = merges
+                .as_array()
+                .ok_or_else(|| tok_err("model.merges must be an array"))?;
+            for (rank, entry) in arr.iter().enumerate() {
+                let (a, b) = parse_merge_entry(entry, rank)?;
+                merge_ranks.entry(format!("{a} {b}")).or_insert(rank);
+            }
+        }
+
+        let mut added_tokens = Vec::new();
+        let mut special_ids = HashSet::new();
+        let mut literal_ids = HashSet::new();
+        if let Some(added) = root.get("added_tokens") {
+            let arr = added
+                .as_array()
+                .ok_or_else(|| tok_err("added_tokens must be an array"))?;
+            for entry in arr {
+                let content = entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| tok_err("added_tokens entry missing string 'content'"))?;
+                if content.is_empty() {
+                    return Err(tok_err("added token content must not be empty"));
+                }
+                let id_u64 = entry
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| tok_err(format!("added token '{content}' missing integer 'id'")))?;
+                let id = u32::try_from(id_u64).map_err(|_| {
+                    tok_err(format!("added token id {id_u64} exceeds u32"))
+                })?;
+                let special = entry
+                    .get("special")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let idx = id as usize;
+                if id_to_token.len() <= idx {
+                    id_to_token.resize(idx + 1, None);
+                }
+                // added token은 원문 그대로가 정본이므로 vocab/이전 항목을 덮어쓴다.
+                id_to_token[idx] = Some(content.to_string());
+                literal_ids.insert(id);
+                if special {
+                    special_ids.insert(id);
+                }
+                added_tokens.push((content.to_string(), id));
+            }
+        }
+        // 최장 일치 우선.
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+        let byte_level = contains_type(root.get("decoder"), "ByteLevel")
+            || contains_type(root.get("pre_tokenizer"), "ByteLevel");
+        let (byte_encoder, byte_decoder) = if byte_level {
+            let enc = bytes_to_unicode();
+            let dec = enc
+                .iter()
+                .enumerate()
+                .map(|(b, &ch)| (ch, b as u8))
+                .collect();
+            (enc.to_vec(), dec)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
+
+        let unk_token = model
+            .get("unk_token")
+            .and_then(Value::as_str)
+            .and_then(|t| vocab.get(t).copied());
+
+        Ok(Self {
+            vocab,
+            id_to_token,
+            special_ids,
+            literal_ids,
+            added_tokens,
+            merge_ranks,
+            byte_level,
+            byte_encoder,
+            byte_decoder,
+            unk_token,
+        })
+    }
+
+    /// 토큰 문자열에 해당하는 정수 ID를 찾는다.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.vocab.get(token).copied().or_else(|| {
+            self.added_tokens
+                .iter()
+                .find_map(|(content, id)| (content == token).then_some(*id))
+        })
+    }
+
+    /// 텍스트를 토큰 ID 열로 인코딩한다.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut segment_start = 0usize;
+        let mut i = 0usize;
+        while i < text.len() {
+            if let Some((content, id)) = self.match_added(&text[i..]) {
+                if segment_start < i {
+                    self.encode_segment(&text[segment_start..i], &mut out)?;
+                }
+                out.push(id);
+                i += content.len();
+                segment_start = i;
+            } else {
+                let len = text[i..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                i += len;
+            }
+        }
+        if segment_start < text.len() {
+            self.encode_segment(&text[segment_start..], &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn match_added(&self, rest: &str) -> Option<(&str, u32)> {
+        self.added_tokens
+            .iter()
+            .find(|(content, _)| rest.starts_with(content.as_str()))
+            .map(|(content, id)| (content.as_str(), *id))
+    }
+
+    fn encode_segment(&self, segment: &str, out: &mut Vec<u32>) -> Result<()> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+        if self.byte_level {
+            for piece in pretokenize(segment) {
+                let encoded: String = piece
+                    .as_bytes()
+                    .iter()
+                    .map(|&b| self.byte_encoder[b as usize])
+                    .collect();
+                self.bpe(&encoded, out)?;
+            }
+        } else {
+            for piece in pretokenize(segment) {
+                self.bpe(piece, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bpe(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {
+        if word.is_empty() {
+            return Ok(());
+        }
+        let mut symbols: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+        while symbols.len() > 1 {
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..symbols.len() - 1 {
+                let key = format!("{} {}", symbols[i], symbols[i + 1]);
+                if let Some(&rank) = self.merge_ranks.get(&key) {
+                    if best.map_or(true, |(best_rank, _)| rank < best_rank) {
+                        best = Some((rank, i));
+                    }
+                }
+            }
+            let Some((_, pos)) = best else { break };
+            let merged = format!("{}{}", symbols[pos], symbols[pos + 1]);
+            symbols[pos] = merged;
+            symbols.remove(pos + 1);
+        }
+        for sym in symbols {
+            match self.vocab.get(&sym) {
+                Some(&id) => out.push(id),
+                None => {
+                    if let Some(unk) = self.unk_token {
+                        out.push(unk);
+                    } else {
+                        return Err(tok_err(format!("symbol '{sym}' not found in vocab")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 토큰 ID 열을 문자열로 디코딩한다.
+    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if let Some(chunk) = self.token_bytes(id, skip_special_tokens)? {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// 단일 토큰 ID를 원시 바이트열로 변환한다. 스킵 대상이면 `None`.
+    pub fn token_bytes(&self, id: u32, skip_special_tokens: bool) -> Result<Option<Vec<u8>>> {
+        let idx = id as usize;
+        let content = self
+            .id_to_token
+            .get(idx)
+            .and_then(|t| t.as_ref())
+            .ok_or_else(|| tok_err(format!("unknown token id {id}")))?;
+        if skip_special_tokens && self.special_ids.contains(&id) {
+            return Ok(None);
+        }
+        if self.literal_ids.contains(&id) {
+            return Ok(Some(content.as_bytes().to_vec()));
+        }
+        if self.byte_level {
+            let mut bytes = Vec::with_capacity(content.len());
+            for ch in content.chars() {
+                let b = self.byte_decoder.get(&ch).ok_or_else(|| {
+                    tok_err(format!("token id {id} contains non-byte-level char '{ch}'"))
+                })?;
+                bytes.push(*b);
+            }
+            Ok(Some(bytes))
+        } else {
+            Ok(Some(content.as_bytes().to_vec()))
+        }
+    }
+
+    /// 증분 스트리밍 디코더를 생성한다.
+    pub fn stream_decoder(&self, skip_special_tokens: bool) -> TokenStreamDecoder<'_> {
+        TokenStreamDecoder::new(self, skip_special_tokens)
+    }
+}
+
+fn parse_merge_entry(entry: &Value, rank: usize) -> Result<(String, String)> {
+    match entry {
+        Value::String(s) => {
+            let (a, b) = s
+                .split_once(' ')
+                .ok_or_else(|| tok_err(format!("merge entry #{rank} '{s}' must contain a space")))?;
+            if a.is_empty() || b.is_empty() {
+                return Err(tok_err(format!("merge entry #{rank} '{s}' has empty side")));
+            }
+            Ok((a.to_string(), b.to_string()))
+        }
+        Value::Array(arr) if arr.len() == 2 => {
+            let a = arr[0].as_str().ok_or_else(|| {
+                tok_err(format!("merge entry #{rank}[0] must be a string"))
+            })?;
+            let b = arr[1].as_str().ok_or_else(|| {
+                tok_err(format!("merge entry #{rank}[1] must be a string"))
+            })?;
+            if a.is_empty() || b.is_empty() {
+                return Err(tok_err(format!("merge entry #{rank} has empty side")));
+            }
+            Ok((a.to_string(), b.to_string()))
+        }
+        _ => Err(tok_err(format!(
+            "merge entry #{rank} must be a 'a b' string or [a, b] array"
+        ))),
+    }
+}
+
+/// JSON 트리 어디에든 `"type": target` 객체가 있는지 검사한다.
+fn contains_type(value: Option<&Value>, target: &str) -> bool {
+    match value {
+        Some(Value::Object(map)) => {
+            if map.get("type").and_then(Value::as_str) == Some(target) {
+                return true;
+            }
+            map.values().any(|v| contains_type(Some(v), target))
+        }
+        Some(Value::Array(arr)) => arr.iter().any(|v| contains_type(Some(v), target)),
+        _ => false,
+    }
+}
+
+/// GPT-2/Tekken byte-level 알파벳(바이트 → 유니코드 문자) 테이블.
+/// 인덱스는 원본 바이트 값(0..=255)이다.
+fn bytes_to_unicode() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut used = [false; 256];
+    for b in (b'!'..=b'~').chain(0xA1..=0xAC).chain(0xAE..=0xFF) {
+        table[b as usize] = char::from(b);
+        used[b as usize] = true;
+    }
+    let mut n = 0u32;
+    for b in 0..=255usize {
+        if !used[b] {
+            table[b] = char::from_u32(256 + n).expect("valid unicode scalar");
+            n += 1;
+        }
+    }
+    table
+}
+
+/// GPT-2 스타일 사전 토큰화(문자 범주 기반, 정규식 의존성 없음).
+fn pretokenize(text: &str) -> Vec<&str> {
+    const CONTRACTIONS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let mut matched_contraction = false;
+        for pat in CONTRACTIONS {
+            if rest.starts_with(pat) {
+                out.push(&text[i..i + pat.len()]);
+                i += pat.len();
+                matched_contraction = true;
+                break;
+            }
+        }
+        if matched_contraction {
+            continue;
+        }
+
+        let first = rest.chars().next().expect("non-empty rest");
+        let after_space = if first == ' ' { i + 1 } else { i };
+        if after_space < text.len() && (first == ' ' || !first.is_whitespace()) {
+            let next = text[after_space..].chars().next().expect("in bounds");
+            if next.is_alphabetic() {
+                let end = scan_class(text, after_space, |c| c.is_alphabetic());
+                out.push(&text[i..end]);
+                i = end;
+                continue;
+            }
+            if next.is_numeric() {
+                let end = scan_class(text, after_space, |c| c.is_numeric());
+                out.push(&text[i..end]);
+                i = end;
+                continue;
+            }
+            if !next.is_whitespace() {
+                let end = scan_class(text, after_space, |c| {
+                    !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric()
+                });
+                out.push(&text[i..end]);
+                i = end;
+                continue;
+            }
+        }
+
+        // 공백 실행: 뒤에 비공백이 오면 마지막 공백 1개를 남겨 다음 토큰의 선행 공백으로 쓴다.
+        let ws_end = scan_class(text, i, char::is_whitespace);
+        let ws_count = text[i..ws_end].chars().count();
+        if ws_end < text.len() && ws_count > 1 {
+            let last_start = text[i..ws_end]
+                .char_indices()
+                .last()
+                .map(|(idx, _)| i + idx)
+                .expect("non-empty ws");
+            out.push(&text[i..last_start]);
+            i = last_start;
+        } else {
+            out.push(&text[i..ws_end]);
+            i = ws_end;
+        }
+    }
+    out
+}
+
+fn scan_class<F: Fn(char) -> bool>(text: &str, start: usize, pred: F) -> usize {
+    text[start..]
+        .char_indices()
+        .find(|(_, c)| !pred(*c))
+        .map(|(idx, _)| start + idx)
+        .unwrap_or(text.len())
+}
+
+/// 완성된 UTF-8 코드포인트만 방출하고 미완성 꼬리는 버퍼링하는 스트리밍 디코더.
+#[derive(Debug, Default, Clone)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 바이트 조각을 추가하고 완성된 UTF-8 문자열만 돌려준다.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid]).expect("valid prefix"),
+                        );
+                        self.pending.drain(..valid);
+                    }
+                    match e.error_len() {
+                        None => break, // 미완성 시퀀스: 다음 조각 대기
+                        Some(invalid_len) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            self.pending.drain(..invalid_len);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 버퍼에 남은 미완성/손상 바이트를 정리하고 방출한다.
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// 토큰 ID를 증분 디코딩하는 스트리밍 디코더.
+#[derive(Debug)]
+pub struct TokenStreamDecoder<'a> {
+    tokenizer: &'a Tokenizer,
+    utf8: Utf8StreamDecoder,
+    skip_special_tokens: bool,
+}
+
+impl<'a> TokenStreamDecoder<'a> {
+    pub fn new(tokenizer: &'a Tokenizer, skip_special_tokens: bool) -> Self {
+        Self {
+            tokenizer,
+            utf8: Utf8StreamDecoder::new(),
+            skip_special_tokens,
+        }
+    }
+
+    /// 토큰 1개를 추가하고 새로 완성된 문자열 조각을 돌려준다.
+    pub fn push_token(&mut self, id: u32) -> Result<String> {
+        match self.tokenizer.token_bytes(id, self.skip_special_tokens)? {
+            Some(bytes) => Ok(self.utf8.push(&bytes)),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// 남은 미완성 바이트를 정리한다.
+    pub fn finish(&mut self) -> String {
+        self.utf8.finish()
+    }
+}
+
+/// 채팅 메시지 역할.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = EngineError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "system" => Ok(Self::System),
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            other => Err(tok_err(format!("unknown chat role '{other}'"))),
+        }
+    }
+}
+
+/// 채팅 메시지 1건.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(Role::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(Role::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, content)
+    }
+}
+
+/// 지원 채팅 템플릿.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChatTemplate {
+    /// `<|im_start|>role\ncontent<|im_end|>\n` + assistant 생성 프롬프트.
+    ChatML,
+    /// Muse/Tekken 계열: `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][INST]..[/INST]`.
+    Muse,
+    /// 고전 Mistral: `<s>[INST] {system}\n\n{user} [/INST] ...`.
+    Mistral,
+}
+
+impl ChatTemplate {
+    /// 메시지 배열을 프롬프트 문자열로 변환한다.
+    ///
+    /// - `ChatML`: 마지막에 `<|im_start|>assistant\n` 생성 프롬프트를 항상 붙인다.
+    /// - `Muse`/`Mistral`: 마지막 메시지는 `user`여야 하며, system은 맨 앞에만 허용된다.
+    pub fn format(&self, messages: &[ChatMessage]) -> Result<String> {
+        if messages.is_empty() {
+            return Err(tok_err("chat template: messages must not be empty"));
+        }
+        match self {
+            Self::ChatML => Self::format_chatml(messages),
+            Self::Muse => Self::format_muse(messages),
+            Self::Mistral => Self::format_mistral(messages),
+        }
+    }
+
+    fn format_chatml(messages: &[ChatMessage]) -> Result<String> {
+        let mut out = String::new();
+        for msg in messages {
+            out.push_str("<|im_start|>");
+            out.push_str(msg.role.as_str());
+            out.push('\n');
+            out.push_str(&msg.content);
+            out.push_str("<|im_end|>\n");
+        }
+        out.push_str("<|im_start|>assistant\n");
+        Ok(out)
+    }
+
+    fn format_muse(messages: &[ChatMessage]) -> Result<String> {
+        if messages.last().map(|m| m.role) != Some(Role::User) {
+            return Err(tok_err("chat template (Muse): last message must be user"));
+        }
+        let mut out = String::from("<s>");
+        let mut seen_non_system = false;
+        for msg in messages {
+            match msg.role {
+                Role::System => {
+                    if seen_non_system {
+                        return Err(tok_err(
+                            "chat template (Muse): system message must be first",
+                        ));
+                    }
+                    out.push_str("[SYSTEM_PROMPT]");
+                    out.push_str(&msg.content);
+                    out.push_str("[/SYSTEM_PROMPT]");
+                }
+                Role::User => {
+                    seen_non_system = true;
+                    out.push_str("[INST]");
+                    out.push_str(&msg.content);
+                    out.push_str("[/INST]");
+                }
+                Role::Assistant => {
+                    seen_non_system = true;
+                    out.push_str(&msg.content);
+                    out.push_str("</s>");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_mistral(messages: &[ChatMessage]) -> Result<String> {
+        if messages.last().map(|m| m.role) != Some(Role::User) {
+            return Err(tok_err("chat template (Mistral): last message must be user"));
+        }
+        let mut out = String::from("<s>");
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut seen_non_system = false;
+        for msg in messages {
+            match msg.role {
+                Role::System => {
+                    if seen_non_system {
+                        return Err(tok_err(
+                            "chat template (Mistral): system message must be first",
+                        ));
+                    }
+                    system_parts.push(msg.content.clone());
+                }
+                Role::User => {
+                    seen_non_system = true;
+                    out.push_str("[INST] ");
+                    if !system_parts.is_empty() {
+                        out.push_str(&system_parts.join("\n\n"));
+                        out.push_str("\n\n");
+                        system_parts.clear();
+                    }
+                    out.push_str(&msg.content);
+                    out.push_str(" [/INST]");
+                }
+                Role::Assistant => {
+                    seen_non_system = true;
+                    out.push(' ');
+                    out.push_str(&msg.content);
+                    out.push_str("</s>");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 템플릿이 사용하는 특수 토큰 문자열 목록.
+    pub fn special_tokens(&self) -> &'static [&'static str] {
+        match self {
+            Self::ChatML => &["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
+            Self::Muse => &[
+                "<s>",
+                "</s>",
+                "[SYSTEM_PROMPT]",
+                "[/SYSTEM_PROMPT]",
+                "[INST]",
+                "[/INST]",
+                "[TOOL_CALLS]",
+                "[ARGS]",
+            ],
+            Self::Mistral => &[
+                "<s>",
+                "</s>",
+                "[INST]",
+                "[/INST]",
+                "[TOOL_CALLS]",
+                "[ARGS]",
+            ],
+        }
+    }
+
+    /// 템플릿의 특수 토큰 중 토크나이저에 존재하는 것들의 ID 테이블.
+    pub fn special_token_table(&self, tokenizer: &Tokenizer) -> Vec<(&'static str, u32)> {
+        self.special_tokens()
+            .iter()
+            .filter_map(|&name| tokenizer.token_id(name).map(|id| (name, id)))
+            .collect()
+    }
+
+    /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
+    pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
+        let (required, optional): (&[&str], &[&str]) = match self {
+            Self::ChatML => (&["<|im_end|>"], &["<|endoftext|>"]),
+            Self::Muse => (&["</s>"], &[]),
+            Self::Mistral => (&["</s>"], &[]),
+        };
+        let mut ids = Vec::new();
+        for name in required {
+            let id = tokenizer
+                .token_id(name)
+                .ok_or_else(|| tok_err(format!("stop token '{name}' missing from tokenizer")))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for name in optional {
+            if let Some(id) = tokenizer.token_id(name) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::str::FromStr;
+
+    const SPECIALS: [&str; 12] = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<s>",
+        "</s>",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[INST]",
+        "[/INST]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+        "a",
+    ];
+
+    /// byte-level 단일 바이트 vocab + 특수 토큰 + 선택적 merge를 가진 테스트 토크나이저.
+    fn build_tokenizer_json(extra_merges: &[&str]) -> String {
+        let enc = bytes_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        let mut next_id = 0u32;
+        for b in 0..=255u16 {
+            vocab.insert(enc[b as usize].to_string(), Value::from(next_id));
+            next_id += 1;
+        }
+        let mut added = Vec::new();
+        for name in SPECIALS {
+            // 'a'는 이미 vocab에 있으므로 added로 중복 등록하지 않는다.
+            if name == "a" {
+                continue;
+            }
+            vocab.insert(name.to_string(), Value::from(next_id));
+            added.push(json!({"id": next_id, "content": name, "special": true}));
+            next_id += 1;
+        }
+        let mut merges = Vec::new();
+        for m in extra_merges {
+            let (a, b) = m.split_once(' ').expect("merge format");
+            let merged = format!("{a}{b}");
+            if !vocab.contains_key(&merged) {
+                vocab.insert(merged, Value::from(next_id));
+                next_id += 1;
+            }
+            merges.push(Value::from(*m));
+        }
+        json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+            "pre_tokenizer": {"type": "ByteLevel"},
+            "decoder": {"type": "ByteLevel"},
+            "added_tokens": added,
+        })
+        .to_string()
+    }
+
+    fn test_tokenizer() -> Tokenizer {
+        Tokenizer::from_json_str(&build_tokenizer_json(&[])).expect("valid test tokenizer")
+    }
+
+    #[test]
+    fn byte_level_roundtrip_korean_and_specials() {
+        let tok = test_tokenizer();
+        let text = "안녕하세요, 한국어 토크나이저 테스트! 🙂";
+        let ids = tok.encode(text).expect("encode");
+        assert!(!ids.is_empty());
+        assert_eq!(tok.decode(&ids, false).expect("decode"), text);
+
+        // 특수 토큰은 문자열 매칭이 아닌 고정 정수 ID로 인코딩된다.
+        let im_end = tok.token_id("<|im_end|>").expect("im_end id");
+        let ids = tok.encode("hi<|im_end|>").expect("encode with special");
+        assert_eq!(ids.last().copied(), Some(im_end));
+        assert_eq!(
+            tok.decode(&ids, false).expect("decode with special"),
+            "hi<|im_end|>"
+        );
+
+        let chatml = ChatTemplate::ChatML;
+        let table = chatml.special_token_table(&tok);
+        assert!(table.contains(&("<|im_start|>", tok.token_id("<|im_start|>").unwrap())));
+        assert!(table.contains(&("<|im_end|>", im_end)));
+    }
+
+    #[test]
+    fn bpe_merges_apply() {
+        let tok = Tokenizer::from_json_str(&build_tokenizer_json(&["a b"])).expect("tokenizer");
+        let merged_id = tok.token_id("ab").expect("merged token exists");
+        let a_id = tok.token_id("a").unwrap();
+        let b_id = tok.token_id("b").unwrap();
+        assert_eq!(tok.encode("ab").unwrap(), vec![merged_id]);
+        assert_ne!(merged_id, a_id);
+        assert_ne!(merged_id, b_id);
+        assert_eq!(tok.decode(&[merged_id], false).unwrap(), "ab");
+        // merge가 없는 "ac"는 단일 심볼로 분해된다.
+        let c_id = tok.token_id("c").unwrap();
+        assert_eq!(tok.encode("ac").unwrap(), vec![a_id, c_id]);
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_every_byte_split() {
+        let text = "한글🙂테스트";
+        let bytes = text.as_bytes();
+        for split in 0..=bytes.len() {
+            let mut dec = Utf8StreamDecoder::new();
+            let first = dec.push(&bytes[..split]);
+            assert!(!first.contains(char::REPLACEMENT_CHARACTER));
+            let second = dec.push(&bytes[split..]);
+            assert!(!second.contains(char::REPLACEMENT_CHARACTER));
+            let tail = dec.finish();
+            assert_eq!(format!("{first}{second}{tail}"), text);
+            assert_eq!(dec.pending_len(), 0);
+        }
+    }
+
+    #[test]
+    fn utf8_stream_decoder_buffers_incomplete_tail_and_handles_invalid() {
+        // "한" = ED 95 9C: 앞 2바이트만 넣으면 아직 방출하지 않는다.
+        let mut dec = Utf8StreamDecoder::new();
+        assert_eq!(dec.push(&[0xED, 0x95]), "");
+        assert_eq!(dec.pending_len(), 2);
+        assert_eq!(dec.push(&[0x9C]), "한");
+        assert_eq!(dec.pending_len(), 0);
+
+        // 미완성 꼬리는 finish에서 대체 문자로 정리된다.
+        let mut dec = Utf8StreamDecoder::new();
+        assert_eq!(dec.push(&[0xED, 0x95]), "");
+        assert_eq!(dec.finish(), "\u{FFFD}");
+        assert_eq!(dec.pending_len(), 0);
+
+        // 손상 바이트도 무한 루프 없이 대체 문자로 방출한다.
+        let mut dec = Utf8StreamDecoder::new();
+        assert_eq!(dec.push(&[0xFF, b'o', b'k']), "\u{FFFD}ok");
+    }
+
+    #[test]
+    fn token_stream_decoder_never_emits_broken_korean() {
+        let tok = test_tokenizer();
+        let text = "안녕하세요! 한국어 스트리밍 디코드 테스트 🙂";
+        let ids = tok.encode(text).expect("encode");
+        // 바이트 토큰들이 멀티바이트 경계를 실제로 가로지르는지 확인.
+        assert!(ids.len() > text.chars().count());
+
+        let mut dec = tok.stream_decoder(false);
+        let mut out = String::new();
+        for &id in &ids {
+            let piece = dec.push_token(id).expect("push token");
+            assert!(!piece.contains(char::REPLACEMENT_CHARACTER));
+            out.push_str(&piece);
+        }
+        out.push_str(&dec.finish());
+        assert_eq!(out, text);
+
+        // 특수 토큰 스킵 검증.
+        let im_end = tok.token_id("<|im_end|>").unwrap();
+        let mut dec = tok.stream_decoder(true);
+        let mut out = String::new();
+        let mut ids = tok.encode("끝").unwrap();
+        ids.push(im_end);
+        for id in ids {
+            out.push_str(&dec.push_token(id).unwrap());
+        }
+        out.push_str(&dec.finish());
+        assert_eq!(out, "끝");
+
+        // 잘못된 토큰 ID는 에러.
+        assert!(dec.push_token(99_999).is_err());
+    }
+
+    #[test]
+    fn decode_skip_special_tokens() {
+        let tok = test_tokenizer();
+        let ids = tok.encode("가<|im_end|>나").expect("encode");
+        assert_eq!(tok.decode(&ids, false).unwrap(), "가<|im_end|>나");
+        assert_eq!(tok.decode(&ids, true).unwrap(), "가나");
+    }
+
+    #[test]
+    fn chatml_template_format_and_stop_ids() {
+        let tok = test_tokenizer();
+        let messages = vec![
+            ChatMessage::system("시스템 지침"),
+            ChatMessage::user("안녕"),
+            ChatMessage::assistant("반가워요"),
+            ChatMessage::user("계속"),
+        ];
+        let prompt = ChatTemplate::ChatML.format(&messages).unwrap();
+        let expected = "<|im_start|>system\n시스템 지침<|im_end|>\n\
+<|im_start|>user\n안녕<|im_end|>\n\
+<|im_start|>assistant\n반가워요<|im_end|>\n\
+<|im_start|>user\n계속<|im_end|>\n\
+<|im_start|>assistant\n";
+        assert_eq!(prompt, expected);
+
+        let stops = ChatTemplate::ChatML.stop_token_ids(&tok).unwrap();
+        assert_eq!(
+            stops,
+            vec![
+                tok.token_id("<|im_end|>").unwrap(),
+                tok.token_id("<|endoftext|>").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn muse_template_format_and_stop_ids() {
+        let tok = test_tokenizer();
+        let messages = vec![
+            ChatMessage::system("규칙"),
+            ChatMessage::user("질문1"),
+            ChatMessage::assistant("답변1"),
+            ChatMessage::user("질문2"),
+        ];
+        let prompt = ChatTemplate::Muse.format(&messages).unwrap();
+        assert_eq!(
+            prompt,
+            "<s>[SYSTEM_PROMPT]규칙[/SYSTEM_PROMPT][INST]질문1[/INST]답변1</s>[INST]질문2[/INST]"
+        );
+        assert_eq!(
+            ChatTemplate::Muse.stop_token_ids(&tok).unwrap(),
+            vec![tok.token_id("</s>").unwrap()]
+        );
+        let table = ChatTemplate::Muse.special_token_table(&tok);
+        assert!(table.iter().any(|(name, _)| *name == "[TOOL_CALLS]"));
+        assert!(table.iter().any(|(name, _)| *name == "[ARGS]"));
+
+        // 연속 system 메시지는 맨 앞에서만 허용된다.
+        let messages = vec![ChatMessage::user("u"), ChatMessage::system("late"), ChatMessage::user("u2")];
+        assert!(ChatTemplate::Muse.format(&messages).is_err());
+    }
+
+    #[test]
+    fn mistral_template_format_and_stop_ids() {
+        let tok = test_tokenizer();
+        let messages = vec![
+            ChatMessage::system("규칙"),
+            ChatMessage::user("질문1"),
+            ChatMessage::assistant("답변1"),
+            ChatMessage::user("질문2"),
+        ];
+        let prompt = ChatTemplate::Mistral.format(&messages).unwrap();
+        assert_eq!(
+            prompt,
+            "<s>[INST] 규칙\n\n질문1 [/INST] 답변1</s>[INST] 질문2 [/INST]"
+        );
+        assert_eq!(
+            ChatTemplate::Mistral.stop_token_ids(&tok).unwrap(),
+            vec![tok.token_id("</s>").unwrap()]
+        );
+
+        // system 없는 단일 턴.
+        let prompt = ChatTemplate::Mistral
+            .format(&[ChatMessage::user("안녕")])
+            .unwrap();
+        assert_eq!(prompt, "<s>[INST] 안녕 [/INST]");
+    }
+
+    #[test]
+    fn template_validation_errors() {
+        assert!(ChatTemplate::ChatML.format(&[]).is_err());
+        assert!(ChatTemplate::Mistral.format(&[]).is_err());
+        // Muse/Mistral은 마지막이 user가 아니면 에러.
+        assert!(ChatTemplate::Muse
+            .format(&[ChatMessage::user("u"), ChatMessage::assistant("a")])
+            .is_err());
+        assert!(ChatTemplate::Mistral
+            .format(&[ChatMessage::system("s")])
+            .is_err());
+        assert!(Role::from_str("tool").is_err());
+    }
+
+    #[test]
+    fn load_and_parse_errors() {
+        let missing = std::env::temp_dir().join("ds-core-definitely-missing-tokenizer.json");
+        assert!(Tokenizer::from_file(&missing).is_err());
+        assert!(Tokenizer::from_json_str("not json").is_err());
+        assert!(Tokenizer::from_json_str(r#"{"model":{"type":"WordPiece","vocab":{"a":0}}}"#).is_err());
+        assert!(Tokenizer::from_json_str(r#"{"model":{"type":"BPE","vocab":{}}}"#).is_err());
+        assert!(Tokenizer::from_json_str(r#"{"model":{"type":"BPE","vocab":{"a":-1}}}"#).is_err());
+        assert!(Tokenizer::from_json_str(r#"{"model":{"type":"BPE","vocab":{"a":0,"b":0}}}"#).is_err());
+        assert!(Tokenizer::from_json_str(
+            r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":["nospace"]}}"#
+        )
+        .is_err());
+        assert!(Tokenizer::from_json_str(
+            r#"{"model":{"type":"BPE","vocab":{"a":0}},"added_tokens":[{"id":1,"content":"","special":true}]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn encode_decode_and_stop_errors() {
+        // byte-level이 아닌 최소 토크나이저: 'a'만 존재.
+        let tok = Tokenizer::from_json_str(
+            r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(tok.encode("a").unwrap(), vec![0]);
+        assert_eq!(tok.decode(&[0], false).unwrap(), "a");
+        assert!(tok.encode("z").is_err());
+        assert!(tok.decode(&[42], false).is_err());
+
+        // 필수 stop 토큰이 없으면 템플릿별 에러.
+        assert!(ChatTemplate::ChatML.stop_token_ids(&tok).is_err());
+        assert!(ChatTemplate::Muse.stop_token_ids(&tok).is_err());
+        assert!(ChatTemplate::Mistral.stop_token_ids(&tok).is_err());
+
+        // unk_token 설정 시 미등록 심볼은 unk ID로 대체된다.
+        let tok = Tokenizer::from_json_str(
+            r#"{"model":{"type":"BPE","vocab":{"a":0,"<unk>":1},"merges":[],"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
+        assert_eq!(tok.encode("z").unwrap(), vec![1]);
+    }
+}
