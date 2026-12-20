@@ -187,7 +187,7 @@ fn registry_static_dispatch_monomorphization() {
     assert_eq!(ModelKind::from_arch_id("Muse"), Some(ModelKind::Muse));
     assert_eq!(ModelKind::from_arch_id("Unknown"), None);
     assert_eq!(ModelKind::Muse.arch_id(), "Muse");
-    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer"]);
+    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer", "mistral5_nano"]);
     assert_eq!(MuseGlimmer::ARCH_ID, "Muse");
 
     let pack = pack_header("Muse");
@@ -202,6 +202,7 @@ fn registry_static_dispatch_monomorphization() {
             assert_eq!(weights.far_access_policy, FarAccessPolicy::MuseStageH2D);
             assert!(!weights.tensors.is_empty());
         }
+        other => panic!("예상치 못한 모델 로드: {other:?}"),
     }
 
     let wrong_pack = pack_header("Mistral5");
