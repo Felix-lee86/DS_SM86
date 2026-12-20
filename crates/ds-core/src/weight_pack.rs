@@ -101,6 +101,15 @@ impl WeightPack {
         }
     }
 
+    /// 팩 메타데이터(JSON). `.ds86`/`.basalt` v2에서 제공, 그 외 `None`.
+    pub fn metadata(&self) -> Option<&Value> {
+        match self {
+            Self::Ds86(p) => Some(p.metadata()),
+            Self::Basalt(p) => p.metadata(),
+            Self::Safetensors(_) => None,
+        }
+    }
+
     /// 전체 텐서 이름 목록.
     pub fn tensor_names(&self) -> Vec<&str> {
         match self {
@@ -276,6 +285,70 @@ mod tests {
         assert_eq!(meta.shape(), &[2]);
         assert_eq!(meta.byte_len(), 8);
         assert_eq!(pack.tensor_bytes("fc.weight"), Some(&data[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 최소 `.basalt` v2 팩 버퍼 생성(meta + gguf 섹션, F32 텐서 1개).
+    fn build_basalt_v2(name: &str, shape: &[u64], data: &[u8]) -> Vec<u8> {
+        let gguf_off: usize = 8192;
+        let gguf_len: usize = 4096;
+        let meta_off: usize = gguf_off + gguf_len;
+        let meta = serde_json::to_vec(&json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "weight-pack-v2",
+            "arch": "testarch",
+            "tensors": {
+                name: {
+                    "type": "F32",
+                    "type_id": 0,
+                    "shape": shape,
+                    "bytes": data.len(),
+                    "offset": 0,
+                }
+            }
+        }))
+        .unwrap();
+        let total = meta_off + meta.len();
+        let mut buf = vec![0u8; total];
+        buf[0..8].copy_from_slice(&basalt_pack::MAGIC);
+        buf[8..12].copy_from_slice(&basalt_pack::FORMAT_VERSION_V2.to_le_bytes());
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&(total as u64).to_le_bytes());
+        buf[32..64].copy_from_slice(&[0x11; 32]);
+
+        let write_section = |buf: &mut Vec<u8>, idx: usize, sec: &str, off: u64, len: u64| {
+            let e = basalt_pack::V2_HEADER_SIZE + idx * basalt_pack::V2_ENTRY_SIZE;
+            buf[e..e + sec.len()].copy_from_slice(sec.as_bytes());
+            buf[e + 64..e + 72].copy_from_slice(&off.to_le_bytes());
+            buf[e + 72..e + 80].copy_from_slice(&len.to_le_bytes());
+        };
+        write_section(&mut buf, 0, "gguf", gguf_off as u64, gguf_len as u64);
+        write_section(&mut buf, 1, "meta", meta_off as u64, meta.len() as u64);
+        buf[gguf_off..gguf_off + data.len()].copy_from_slice(data);
+        buf[meta_off..].copy_from_slice(&meta);
+        buf
+    }
+
+    #[test]
+    fn open_autodetects_basalt_v2() {
+        let dir = temp_dir("basalt_v2");
+        let path = dir.join("model-v2.basalt");
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        write_file(&path, &build_basalt_v2("fc.weight", &[4], &data));
+
+        let pack = WeightPack::open(&path).unwrap();
+        assert!(matches!(pack, WeightPack::Basalt(_)));
+        assert_eq!(pack.tensor_names(), vec!["fc.weight"]);
+        let meta = pack.get_tensor("fc.weight").unwrap();
+        assert_eq!(meta.name(), "fc.weight");
+        assert_eq!(meta.shape(), &[4]);
+        assert_eq!(meta.byte_len(), 16);
+        assert_eq!(pack.tensor_bytes("fc.weight"), Some(&data[..]));
+        assert_eq!(
+            pack.metadata().and_then(|m| m["arch"].as_str()),
+            Some("testarch")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
