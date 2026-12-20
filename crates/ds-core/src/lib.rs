@@ -3,6 +3,7 @@
 //! Phase 0-1 최소 골격이며, 후속 Phase에서 CUDA 구현이 이 계약을 채운다.
 
 pub mod arena;
+pub mod config;
 pub mod basalt_pack;
 pub mod ds86_pack;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod types;
 pub mod weight_pack;
 
 pub use arena::GenerationArena;
+pub use config::{EngineConfig, DEFAULT_VRAM_LIMIT_MIB, MAX_VRAM_LIMIT_MIB};
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
 pub use ds86_pack::{Ds86PackHeader, Ds86PackReader, Ds86PackWriter};
 pub use error::{EngineError, Result};
