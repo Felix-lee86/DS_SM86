@@ -11,6 +11,8 @@
 //! - [`driver`]: `libloading` 기반 CUDA Driver API 동적 래퍼와 RAII 자원 관리.
 //! - [`nano_ref`]: Phase 1-4 Nano 95B SDSA Block-Max Top-K / Fused ReLU²+Q8_1 /
 //!   GDP `cp.async` 스캔 커널 CPU 참조 및 런치 계산기.
+//! - [`nano_gpu_exec`]: Phase 2-2 Nano 95B 40블록 GPU 커널 디스패치 트레이스,
+//!   `FarAccessPolicy::NanoZeroCopy`, CPU 오프로드 전문가 동기화 이벤트 계획.
 
 pub mod attn_ref;
 pub mod arena;
@@ -22,6 +24,7 @@ pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
+pub mod nano_gpu_exec;
 pub mod nano_ref;
 pub mod ops_ref;
 pub mod swiglu_ref;
@@ -63,6 +66,18 @@ pub use swiglu_ref::{
 pub use gpu_worker::{
     GpuCommand, GpuWorkerHandle, GraphBucket, GraphState, GraphStateMachine, GraphStatus, StepMeta,
     MAX_STEP_ROWS,
+};
+pub use nano_gpu_exec::{
+    build_nano_dispatch_trace, nano_block_kind_for_layer, nano_indexer_key_vram_bytes,
+    plan_nano_block, FarAccessPolicy, NanoBlockKind, NanoBlockPlan, NanoDispatchOp,
+    NanoDispatchStep, NanoDispatchTrace, NanoExecError, NanoOffloadSyncPlan, NanoStreamRole,
+    NanoSyncEventSpec, NanoSyncRole, NANO_EXPERTS_PER_TOK, NANO_EXPERT_INTERMEDIATE_SIZE,
+    NANO_FAR_ACCESS_POLICY, NANO_GDP_DEFAULT_STREAMS, NANO_HEAD_DIM, NANO_HIDDEN_SIZE,
+    NANO_INDEXER_KEY_CELL_BYTES, NANO_INDEXER_KEY_VRAM_1M_BYTES, NANO_KV_RESIDENT_DEFAULT,
+    NANO_MAX_CONTEXT, NANO_MAX_TRACE_OPS, NANO_NUM_ATTENTION_HEADS, NANO_NUM_EXPERTS,
+    NANO_NUM_GDP_LAYERS, NANO_NUM_LAYERS, NANO_NUM_SDSA_LAYERS, NANO_OFFLOAD_MAX_THREADS,
+    NANO_PINNED_MOE_RING_BYTES, NANO_RELU2_CLAMP, NANO_RMS_EPS, NANO_SDSA_DEFAULT_TOPK,
+    NANO_SDSA_OFFSET, NANO_SDSA_STRIDE, NANO_SYNC_EVENT_SLOTS,
 };
 pub use nano_ref::{
     gdp_scan_prompt_sm86_launch, gdp_scan_prompt_sm86_ref, relu2_clamped_q8_1_launch,
