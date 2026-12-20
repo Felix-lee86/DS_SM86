@@ -1,21 +1,18 @@
-# HANDOFF — DS_SM86 (Basalt v2 분리 토크나이저 섹션 지원)
+# HANDOFF — Muse v2 stop_token_ids 수정
 
 ## 현재 상태
-- Phase 3-2 내장 토크나이저 로더 확장 완료: Muse `.basalt` v2 팩의 `tokenizer/tokenizer.json`이 완전한 HF JSON(`model.vocab` 포함)이면 기존대로 로드.
-- HF JSON이 아니면 `tokenizer/vocab.json` + `tokenizer/merges.txt`(+ 설정 `tokenizer.json`) 섹션으로 `Tokenizer::from_vocab_and_merges`가 조립.
-- 설정 JSON의 `model:"gpt2"`/`pre:"museglimmer"`/ByteLevel로 byte-level 판별, `special_ids`는 리터럴 매칭·skip_special_tokens 대상 등록.
-- 단위 테스트 2건 추가. `cargo test --workspace --offline` 전 크레이트 PASS (226/226: ds-core 85, ds-cuda 105, ds-models 20, ds-pack 2, ds-server 14).
+- `fix/muse-stop-token-eos` 브랜치에서 `ChatTemplate::Muse::stop_token_ids()`가 `<|end_of_text|>` 및 설정 `eos_id()`(special_ids의 `*eos_token_id`)를 수집하도록 수정 완료.
+- 후보: `</s>`, `<|end_of_text|>`, `Tokenizer::eos_id()` (중복 제거), 없으면 `<|endoftext|>` 폴백. 최소 1개 이상이면 Ok, 0개일 때만 에러.
+- 단위 테스트 `muse_v2_stop_ids_from_end_of_text_and_eos_id` 추가.
+- `cargo test --workspace --offline` 전 크레이트 PASS (227/227: ds-core 86, ds-cuda 105, ds-models 20, ds-pack 2, ds-server 14).
 
 ## 확정된 결정
-- 실제 팩 스키마 확인: `tokenizer/vocab.json` 202048개(연속 ID), `merges.txt` 439802줄(각 줄 `a b`), 설정 JSON 703B(`special_ids`: bos 200000/eos 200001/pad 200018).
-- 별도 `token_type.json`은 전달하지 않고 `config_json_opt`의 `special_ids`만 사용(KISS, 기존 시그니처 유지).
-- `config_json_opt`가 없으면 GPT-2 byte-level 기본값으로 조립.
-- 섹션 이름은 `tokenizer/vocab.json`/`tokenizer/merges.txt` 우선, 루트 `vocab.json`/`merges.txt` 폴백.
+- `Tokenizer`에 `eos_id: Option<u32>` 필드와 `eos_id()` 접근자를 추가해 `special_ids`의 `eos_token_id`를 보존한다.
+- 기존 `muse_template_format_and_stop_ids` 테스트가 `<|endoftext|>`를 가진 테스트 토크나이저에서도 `</s>`만 기대하므로 `<|endoftext|>`는 다른 후보가 없을 때만 폴백으로 사용한다.
 
 ## 실패한 시도
-- 테스트 헬퍼에서 클로저로 `buf` 가변 차용 후 본문 복사 시 E0499 발생 → 헤더 기록을 루프 내 인라인으로 변경해 해결.
-- `cargo test --workspace --offline` 첫 빌드가 10초를 초과 → 백그라운드 실행 후 5~8초 간격 폴링으로 확인.
+- 없음.
 
 ## 다음 할 일
-- Linux 서버에서 `Muse-Glimmer-1.5-30B-NVFP4.basalt`(`/projects/models/muse-glimmer-1.5-basalt/`)로 실제 분리 섹션 토크나이저 로드 및 `--model-path` E2E 검증.
-- 관련 파일: `crates/ds-core/src/tokenizer.rs`, `crates/ds-server/src/main.rs`
+- Linux 서버에서 실제 `Muse-Glimmer-1.5-30B-NVFP4.basalt`로 stop 토큰 200001 적용 E2E 검증.
+- 관련 파일: `crates/ds-core/src/tokenizer.rs`
