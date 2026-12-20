@@ -4,17 +4,24 @@
 //!   CUDA Graph 캡처/재생 상태 머신.
 //! - [`arena`]: `GenerationArena` / `WindowKvScratch` 선할당 오프셋 계산기.
 //! - [`e4m3`]: OCP E4M3 256-entry LUT 호스트 참조/검증.
+//! - [`swiglu_ref`]: Fused SwiGLU 역양자화 + NVFP4→INT8 LUT 호스트 참조/검증.
 
 pub mod arena;
 pub mod e4m3;
 pub mod gpu_worker;
 pub mod ops_ref;
+pub mod swiglu_ref;
 
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
     HOST_ALIGN, WINDOW_ROWS,
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
+pub use swiglu_ref::{
+    bf16_bits_to_f32, build_e2m1_lut, e2m1_to_f32, f32_to_bf16_bits, nvfp4_dequant_ref,
+    nvfp4_to_i8_lut_ref, silu_f32, swiglu_i8_dequant_bf16_ref, swiglu_i8_dequant_ref,
+    ue4m3_to_f32, E2M1_LEN, NVFP4_GROUP,
+};
 pub use gpu_worker::{
     GpuCommand, GpuWorkerHandle, GraphBucket, GraphState, GraphStateMachine, GraphStatus, StepMeta,
     MAX_STEP_ROWS,
