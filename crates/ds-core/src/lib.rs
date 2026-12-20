@@ -5,12 +5,17 @@
 pub mod arena;
 pub mod basalt_pack;
 pub mod error;
+pub mod lego_kv;
 pub mod meta;
 pub mod types;
 
 pub use arena::GenerationArena;
 pub use basalt_pack::{BasaltHeader, BasaltPack, DType, TensorMeta};
 pub use error::{EngineError, Result};
+pub use lego_kv::{
+    ChunkMeta, LegoChunk, LegoKvCache, LegoPlan, RestoredChunk, DEFAULT_CHUNK_TOKENS,
+    DEFAULT_LRU_SLOTS, SWA_TAIL_ROWS,
+};
 pub use meta::PackHeader;
 pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
