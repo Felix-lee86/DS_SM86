@@ -4,10 +4,12 @@
 //!   CUDA Graph 캡처/재생 상태 머신.
 //! - [`arena`]: `GenerationArena` / `WindowKvScratch` 선할당 오프셋 계산기.
 //! - [`e4m3`]: OCP E4M3 256-entry LUT 호스트 참조/검증.
+//! - [`kv_ref`]: `kv_stage.cu` KV 스트리밍·레고 KV 커널 CPU 참조.
 
 pub mod arena;
 pub mod e4m3;
 pub mod gpu_worker;
+pub mod kv_ref;
 pub mod ops_ref;
 
 pub use arena::{
@@ -18,6 +20,12 @@ pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use gpu_worker::{
     GpuCommand, GpuWorkerHandle, GraphBucket, GraphState, GraphStateMachine, GraphStatus, StepMeta,
     MAX_STEP_ROWS,
+};
+pub use kv_ref::{
+    kv_append_int8_launch, kv_append_int8_ref, kv_stage_far_2d_launch, kv_stage_far_2d_ref,
+    kv_stage_needed_cells, lego_swa_tail_rerope_launch, lego_swa_tail_rerope_ref, KvCellLayout,
+    KvLaunch, KV_QUANT_MAX_ABS, KV_STAGE_BLOCK_THREADS, KV_STAGE_WARPS_PER_BLOCK,
+    LEGO_SWA_TAIL_ROWS,
 };
 pub use ops_ref::{
     bf16_to_f32, f16_to_f32, f32_to_bf16_rne, f32_to_f16_rne, neox_rope_f16_launch,
