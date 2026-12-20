@@ -18,6 +18,7 @@
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin kv_stage.cu -o kv_stage.cubin
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
@@ -97,8 +98,8 @@ extern "C" __global__ void kv_stage_far_2d_kernel(
 // 그리드: dim3(ceil(num_heads / warps_per_block))
 // 블록: 256스레드(워프 8개), 워프 1개가 헤드 1개의 K와 V를 처리한다.
 extern "C" __global__ void kv_append_int8_kernel(
-    const __half* __restrict__ k_in,
-    const __half* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
     uint8_t* __restrict__ near_base,
     uint8_t* __restrict__ far_base,
     int32_t pos,
@@ -144,15 +145,15 @@ extern "C" __global__ void kv_append_int8_kernel(
     int8_t* k_q = reinterpret_cast<int8_t*>(dst + 2 * scale_bytes);
     int8_t* v_q = k_q + n;
 
-    const __half* kh = k_in + static_cast<int64_t>(head) * head_dim;
-    const __half* vh = v_in + static_cast<int64_t>(head) * head_dim;
+    const __nv_bfloat16* kh = k_in + static_cast<int64_t>(head) * head_dim;
+    const __nv_bfloat16* vh = v_in + static_cast<int64_t>(head) * head_dim;
     const int32_t qbase = head * head_dim;
 
     float k_max = 0.0f;
     float v_max = 0.0f;
     for (int32_t i = lane; i < head_dim; i += 32) {
-        k_max = fmaxf(k_max, fabsf(__half2float(kh[i])));
-        v_max = fmaxf(v_max, fabsf(__half2float(vh[i])));
+        k_max = fmaxf(k_max, fabsf(__bfloat162float(kh[i])));
+        v_max = fmaxf(v_max, fabsf(__bfloat162float(vh[i])));
     }
     k_max = kv_warp_reduce_max(k_max);
     v_max = kv_warp_reduce_max(v_max);
@@ -166,8 +167,8 @@ extern "C" __global__ void kv_append_int8_kernel(
     const float k_inv = (k_s > 0.0f) ? (1.0f / k_s) : 0.0f;
     const float v_inv = (v_s > 0.0f) ? (1.0f / v_s) : 0.0f;
     for (int32_t i = lane; i < head_dim; i += 32) {
-        k_q[qbase + i] = kv_quant_i8(__half2float(kh[i]), k_inv);
-        v_q[qbase + i] = kv_quant_i8(__half2float(vh[i]), v_inv);
+        k_q[qbase + i] = kv_quant_i8(__bfloat162float(kh[i]), k_inv);
+        v_q[qbase + i] = kv_quant_i8(__bfloat162float(vh[i]), v_inv);
     }
 }
 

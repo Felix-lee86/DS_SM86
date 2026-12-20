@@ -13,9 +13,10 @@ use ds_core::{
     Tokenizer, Utf8StreamDecoder, WeightPack,
 };
 use ds_cuda::{
-    ArenaConfig, ArenaRegions, CudaDriver, DeviceBuf, GenerationArena, MuseExecError,
-    MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MUSE_NUM_LAYERS,
+    qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver, DeviceBuf, GenerationArena,
+    MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan,
+    MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN,
+    MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -861,6 +862,11 @@ fn checked_add_u64(value: u64, add: u64, what: &str) -> std::result::Result<u64,
         .ok_or_else(|| format!("{what} 오버플로"))
 }
 
+fn checked_mul_u64(a: u64, b: u64, what: &str) -> std::result::Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("{what} 오버플로"))
+}
+
 /// Muse 실행 계획과 실제 가중치 매핑 크기로부터 `GenerationArena` 설정을 만든다.
 fn muse_arena_config(
     weights_bytes: u64,
@@ -913,7 +919,8 @@ fn compose_layer_bindings(
     let rows = u64::from(meta.spec_verify_rows.max(1));
     let hidden = u64::from(meta.hidden_size);
     let intermediate = u64::from(meta.intermediate_size);
-    let q_dim = u64::from(meta.num_attention_heads)
+    // 실제 `.basalt` v2: Q 헤드 32 × 128 = 4096 (hidden 6656과 별개).
+    let q_dim = u64::from(MUSE_NUM_Q_HEADS)
         .checked_mul(u64::from(meta.head_dim))
         .ok_or_else(|| EngineError::InvalidConfig("Muse Q 차원 오버플로".into()))?;
     let kv_dim = u64::from(meta.num_kv_heads)
@@ -948,7 +955,7 @@ fn compose_layer_bindings(
     let attn_q_off = take(q_dim * 2 * rows)?;
     let attn_out_off = take(q_dim * 2 * rows)?;
     let ffn_norm_in_off = take(hidden * 2 * rows)?;
-    let ffn_norm_q_off = take(hidden * rows)?;
+    let ffn_norm_q_off = take(hidden * 2 * rows)?;
     let ffn_norm_scale_off = take(hidden * 4 * rows)?;
     let gate_i32_off = take(intermediate * 4 * rows)?;
     let up_i32_off = take(intermediate * 4 * rows)?;
@@ -957,15 +964,46 @@ fn compose_layer_bindings(
     let scratch_ptr = |offset: u64| -> Result<u64> {
         checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
     };
-    let kv_ptr = |offset: u64| -> Result<u64> {
-        if offset.checked_add(0).map_or(true, |_| offset > regions.kv_pages.size) {
+    let kv_ptr = |offset: u64, bytes: u64, what: &str| -> Result<u64> {
+        let end = checked_add_u64(offset, bytes, what)
+            .map_err(EngineError::InvalidConfig)?;
+        if end > regions.kv_pages.size {
             return Err(EngineError::InvalidConfig(format!(
-                "Muse KV 아레나 오프셋 초과: {offset} B > {} B",
+                "Muse KV 아레나 범위 초과({what}): {end} B > {} B",
                 regions.kv_pages.size
             )));
         }
         checked_add_u64(bases.kv, offset, "KV 포인터").map_err(EngineError::InvalidConfig)
     };
+    let cell_bytes = plan.memory.kv_cell_bytes;
+    if cell_bytes == 0 {
+        return Err(EngineError::InvalidConfig("Muse KV 셀 바이트 0".into()));
+    }
+    // kv_append far_base는 절대 위치 `pos * cell_bytes`로 쓰므로 스테이지 용량을 검증한다.
+    let far_write_bytes = checked_mul_u64(
+        u64::from(plan.memory.max_context),
+        cell_bytes,
+        "KV far 쓰기",
+    )
+    .map_err(EngineError::InvalidConfig)?;
+    if far_write_bytes > plan.memory.far_stage_bytes {
+        return Err(EngineError::InvalidConfig(format!(
+            "Muse far stage 용량 부족: 필요 {far_write_bytes} B > 예약 {} B",
+            plan.memory.far_stage_bytes
+        )));
+    }
+    let pinned_need = checked_mul_u64(
+        u64::from(plan.memory.max_context),
+        cell_bytes,
+        "Pinned far 범위",
+    )
+    .map_err(EngineError::InvalidConfig)?;
+    if pinned_need > regions.pinned_host.size {
+        return Err(EngineError::InvalidConfig(format!(
+            "Muse Pinned Far 범위 초과: {pinned_need} B > {} B",
+            regions.pinned_host.size
+        )));
+    }
 
     let near_kv_off = 0u64;
     let swa_ring_off = plan.memory.near_kv_bytes;
@@ -978,6 +1016,14 @@ fn compose_layer_bindings(
     .map_err(EngineError::InvalidConfig)?;
 
     let mut bindings = *weight_binding;
+    // 융합 `attn_qgkv` [Q|gate|K|V] 행 스택에서 Q/K/V 투영 포인터를 분리한다.
+    let qgkv = qgkv_projection_bindings(
+        &weight_binding.attn_qgkv,
+        meta.hidden_size,
+        q_dim as u32,
+        kv_dim as u32,
+    )
+    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
     bindings.positions = scratch_ptr(positions_off)?;
     bindings.ancestor_mask = scratch_ptr(ancestor_off)?;
     bindings.attn_norm_in = scratch_ptr(attn_norm_in_off)?;
@@ -996,17 +1042,20 @@ fn compose_layer_bindings(
     bindings.up_i32 = scratch_ptr(up_i32_off)?;
     bindings.swiglu_out = scratch_ptr(swiglu_out_off)?;
     bindings.kv_scratch = scratch_ptr(0)?;
-    bindings.near_kv = kv_ptr(near_kv_off)?;
-    bindings.global_near = kv_ptr(near_kv_off)?;
-    bindings.swa_ring = kv_ptr(swa_ring_off)?;
-    bindings.far_stage = kv_ptr(far_stage_off)?;
-    bindings.far_kv = kv_ptr(far_stage_off)?;
+    bindings.near_kv = kv_ptr(near_kv_off, plan.memory.near_kv_bytes, "near KV")?;
+    bindings.global_near = kv_ptr(near_kv_off, plan.memory.near_kv_bytes, "global near KV")?;
+    bindings.swa_ring = kv_ptr(swa_ring_off, plan.memory.swa_ring_bytes, "SWA ring")?;
+    bindings.far_stage = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
+    bindings.far_kv = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far host->stage")?;
     bindings.far_host = bases.pinned;
 
+    bindings.projections[MuseProjection::Q as usize] = qgkv[0];
     bindings.projections[MuseProjection::Q as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::Q as usize].output = bindings.q_rope_in;
+    bindings.projections[MuseProjection::K as usize] = qgkv[1];
     bindings.projections[MuseProjection::K as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::K as usize].output = bindings.k_rope_in;
+    bindings.projections[MuseProjection::V as usize] = qgkv[2];
     bindings.projections[MuseProjection::V as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::V as usize].output = bindings.v_in;
     bindings.projections[MuseProjection::O as usize].input = bindings.attn_out;
@@ -1017,6 +1066,15 @@ fn compose_layer_bindings(
     bindings.projections[MuseProjection::Up as usize].output = bindings.up_i32;
     bindings.projections[MuseProjection::Down as usize].input = bindings.swiglu_out;
     bindings.projections[MuseProjection::Down as usize].output = bindings.attn_norm_in;
+    bindings.scratch_base = bases.scratch;
+    bindings.scratch_end = checked_add_u64(bases.scratch, regions.scratch.size, "스크래치 끝")
+        .map_err(EngineError::InvalidConfig)?;
+    bindings.kv_base = bases.kv;
+    bindings.kv_end = checked_add_u64(bases.kv, regions.kv_pages.size, "KV 끝")
+        .map_err(EngineError::InvalidConfig)?;
+    bindings.pinned_base = bases.pinned;
+    bindings.pinned_end = checked_add_u64(bases.pinned, regions.pinned_host.size, "Pinned 끝")
+        .map_err(EngineError::InvalidConfig)?;
     Ok(bindings)
 }
 
@@ -1398,7 +1456,7 @@ mod tests {
         };
         let memory = plan_muse(&meta, &cfg).expect("Muse 메모리 계획");
         let plan = MuseExecutionPlan {
-            meta,
+            meta: meta.clone(),
             memory,
         };
         let config = muse_arena_config(1024, &plan.memory).expect("아레나 설정");
@@ -1410,9 +1468,13 @@ mod tests {
         let mut weight_binding = MuseLayerBindings::default();
         weight_binding.attn_norm_weight = 0x1111_0000;
         weight_binding.ffn_norm_weight = 0x2222_0000;
+        weight_binding.attn_qgkv.packed = 0x3000_0000;
+        weight_binding.attn_qgkv.scales = 0x4000_0000;
+        weight_binding.attn_qgkv.tensor_scale = 0.25;
         for slot in 0..ds_cuda::MUSE_PROJECTION_COUNT {
             weight_binding.projections[slot].packed = 0x3000_0000 + slot as u64 * 0x100;
             weight_binding.projections[slot].scales = 0x4000_0000 + slot as u64 * 0x100;
+            weight_binding.projections[slot].tensor_scale = 0.5;
         }
         let bases = MuseArenaBases {
             kv: 0x1_0000_0000,
@@ -1424,7 +1486,24 @@ mod tests {
 
         assert_eq!(bindings.attn_norm_weight, weight_binding.attn_norm_weight);
         assert_eq!(bindings.ffn_norm_weight, weight_binding.ffn_norm_weight);
-        for slot in 0..ds_cuda::MUSE_PROJECTION_COUNT {
+        let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(meta.head_dim);
+        let kv_dim = u64::from(meta.num_kv_heads) * u64::from(meta.head_dim);
+        let hidden = u64::from(meta.hidden_size);
+        let packed_row = hidden / 2;
+        let scale_row = hidden / 16;
+        let q = &bindings.projections[MuseProjection::Q as usize];
+        let k = &bindings.projections[MuseProjection::K as usize];
+        let v = &bindings.projections[MuseProjection::V as usize];
+        assert_eq!(q.packed, 0x3000_0000);
+        assert_eq!(q.scales, 0x4000_0000);
+        assert_eq!(k.packed, 0x3000_0000 + 2 * q_dim * packed_row);
+        assert_eq!(k.scales, 0x4000_0000 + 2 * q_dim * scale_row);
+        assert_eq!(v.packed, 0x3000_0000 + (2 * q_dim + kv_dim) * packed_row);
+        assert_eq!(v.scales, 0x4000_0000 + (2 * q_dim + kv_dim) * scale_row);
+        assert_eq!(q.tensor_scale, 0.25);
+        assert_eq!(k.tensor_scale, 0.25);
+        assert_eq!(v.tensor_scale, 0.25);
+        for slot in 3..ds_cuda::MUSE_PROJECTION_COUNT {
             assert_eq!(
                 bindings.projections[slot].packed,
                 weight_binding.projections[slot].packed
@@ -1433,7 +1512,17 @@ mod tests {
                 bindings.projections[slot].scales,
                 weight_binding.projections[slot].scales
             );
+            assert_eq!(
+                bindings.projections[slot].tensor_scale,
+                weight_binding.projections[slot].tensor_scale
+            );
         }
+        assert_eq!(bindings.scratch_base, bases.scratch);
+        assert_eq!(bindings.kv_base, bases.kv);
+        assert_eq!(bindings.pinned_base, bases.pinned);
+        assert!(bindings.scratch_end > bindings.scratch_base);
+        assert!(bindings.kv_end > bindings.kv_base);
+        assert!(bindings.pinned_end > bindings.pinned_base);
         assert_eq!(bindings.near_kv, bases.kv);
         assert_eq!(bindings.global_near, bases.kv);
         assert!(bindings.swa_ring > bindings.near_kv);

@@ -37,8 +37,9 @@ use crate::driver::{
     CUcontext, CudaDriver, CudaError, CudaStream, DeviceBuf, CU_STREAM_NON_BLOCKING,
 };
 use crate::muse_gpu_exec::{
-    MuseLayerBindings, MuseProjBinding, MuseProjection, MUSE_HEAD_DIM, MUSE_HIDDEN_SIZE,
-    MUSE_INTERMEDIATE_SIZE, MUSE_NUM_KV_HEADS, MUSE_NUM_LAYERS, MUSE_PROJECTION_COUNT,
+    qgkv_projection_bindings, MuseLayerBindings, MuseProjBinding, MuseProjection, MUSE_HEAD_DIM,
+    MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE, MUSE_NUM_KV_HEADS, MUSE_NUM_LAYERS,
+    MUSE_PROJECTION_COUNT,
 };
 
 /// Muse Glimmer 1.5 임베딩/LM-head 행 수(논리 어휘 202,048을 128행 타일로 0 패딩).
@@ -1087,6 +1088,13 @@ impl<'a> MuseVramWeights<'a> {
             )?;
 
             let qgkv_binding = proj_binding(qgkv_ptr, qgkv_scales_ptr, qgkv_scale);
+            let qgkv_projs = qgkv_projection_bindings(
+                &qgkv_binding,
+                MUSE_HIDDEN_SIZE,
+                MUSE_ATTN_Q_HEADS * MUSE_HEAD_DIM,
+                MUSE_NUM_KV_HEADS * MUSE_HEAD_DIM,
+            )
+            .map_err(|err| MuseWeightsError::InvalidSpec(err.to_string()))?;
             let o_binding =
                 proj_binding(attn_output_ptr, attn_output_scales_ptr, attn_output_scale);
             let gate_binding = proj_binding(gate_ptr, gate_scales_ptr, gate_scale);
@@ -1108,9 +1116,9 @@ impl<'a> MuseVramWeights<'a> {
             bindings.ffn_up_input_scale = up_input_scale_ptr;
             bindings.ffn_down_input_scale = down_input_scale_ptr;
             let projections: [MuseProjBinding; MUSE_PROJECTION_COUNT] = [
-                qgkv_binding,
-                qgkv_binding,
-                qgkv_binding,
+                qgkv_projs[0],
+                qgkv_projs[1],
+                qgkv_projs[2],
                 o_binding,
                 gate_binding,
                 up_binding,
