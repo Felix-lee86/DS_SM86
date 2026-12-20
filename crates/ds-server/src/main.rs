@@ -725,7 +725,26 @@ fn is_weight_pack_path(path: &Path) -> bool {
     )
 }
 
-/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 `tokenizer.json`을 찾아 로드한다.
+fn embedded_section_str<'a>(
+    pack: &'a BasaltPack,
+    primary: &str,
+    fallback: &str,
+) -> Result<Option<&'a str>, String> {
+    match pack
+        .section_bytes(primary)
+        .or_else(|| pack.section_bytes(fallback))
+    {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| format!("내장 토크나이저 섹션 {primary} UTF-8 오류: {e}")),
+        None => Ok(None),
+    }
+}
+
+/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 토크나이저를 찾아 로드한다.
+///
+/// `tokenizer.json`이 완전한 HF JSON(`model.vocab` 포함)이면 그대로 쓰고,
+/// 아니면 `vocab.json` + `merges.txt`(+ 설정 `tokenizer.json`)로 조립한다.
 fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
     let bytes = pack
         .section_bytes("tokenizer/tokenizer.json")
@@ -739,13 +758,34 @@ fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
                 .and_then(|s| pack.section_bytes(&s.name))
         });
     let Some(bytes) = bytes else {
-        return Ok(None);
+        return embedded_split_tokenizer(pack, None);
     };
     let json = std::str::from_utf8(bytes)
         .map_err(|e| format!("내장 토크나이저 UTF-8 오류: {e}"))?;
-    Tokenizer::from_json_str(json)
+    let is_hf = serde_json::from_str::<Value>(json)
+        .ok()
+        .is_some_and(|v| v.get("model").and_then(|m| m.get("vocab")).is_some());
+    if is_hf {
+        return Tokenizer::from_json_str(json)
+            .map(Some)
+            .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"));
+    }
+    embedded_split_tokenizer(pack, Some(json))
+}
+
+fn embedded_split_tokenizer(
+    pack: &BasaltPack,
+    config_json: Option<&str>,
+) -> Result<Option<Tokenizer>, String> {
+    let Some(vocab) = embedded_section_str(pack, "tokenizer/vocab.json", "vocab.json")? else {
+        return Ok(None);
+    };
+    let Some(merges) = embedded_section_str(pack, "tokenizer/merges.txt", "merges.txt")? else {
+        return Ok(None);
+    };
+    Tokenizer::from_vocab_and_merges(vocab, merges, config_json)
         .map(Some)
-        .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"))
+        .map_err(|e| format!("내장 토크나이저 조립 실패: {e}"))
 }
 
 fn load_tokenizer(
@@ -1156,6 +1196,10 @@ mod tests {
     }
 
     fn build_v2_basalt(tokenizer_json: &str) -> Vec<u8> {
+        build_v2_basalt_with_sections(&[("tokenizer/tokenizer.json", tokenizer_json.as_bytes())])
+    }
+
+    fn build_v2_basalt_with_sections(sections: &[(&str, &[u8])]) -> Vec<u8> {
         use ds_core::basalt_pack::{
             FORMAT_VERSION_V2, HEADER_SIZE, MAGIC, V2_ENTRY_SIZE, V2_HEADER_SIZE,
         };
@@ -1169,33 +1213,34 @@ mod tests {
             }
         });
         let meta_bytes = serde_json::to_vec(&meta).unwrap();
-        let tok_bytes = tokenizer_json.as_bytes();
+        let gguf = vec![0u8; 8192];
+        let mut all: Vec<(&str, &[u8])> = sections.to_vec();
+        all.push(("gguf", &gguf));
+        all.push(("meta", &meta_bytes));
         let align_up = |v: usize, a: usize| (v + a - 1) / a * a;
-        let tok_off = HEADER_SIZE as usize;
-        let gguf_off = align_up(tok_off + tok_bytes.len(), 4096);
-        let gguf_len = 8192usize;
-        let meta_off = align_up(gguf_off + gguf_len, 64);
-        let file_len = meta_off + meta_bytes.len();
+        let mut offsets = Vec::with_capacity(all.len());
+        let mut cursor = HEADER_SIZE as usize;
+        for (_, data) in &all {
+            offsets.push(cursor);
+            cursor = align_up(cursor + data.len(), 4096);
+        }
+        let file_len = offsets[all.len() - 1] + all[all.len() - 1].1.len();
         let mut buf = vec![0u8; file_len];
         buf[0..8].copy_from_slice(&MAGIC);
         buf[8..12].copy_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
-        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(all.len() as u32).to_le_bytes());
         buf[16..24].copy_from_slice(&(file_len as u64).to_le_bytes());
         buf[24] = 0;
         buf[25] = 0;
-        let mut write_section = |idx: usize, name: &str, off: usize, len: usize| {
+        for (idx, ((name, data), off)) in all.iter().zip(&offsets).enumerate() {
             let e = V2_HEADER_SIZE + idx * V2_ENTRY_SIZE;
             let nb = name.as_bytes();
             buf[e..e + nb.len()].copy_from_slice(nb);
-            buf[e + 64..e + 72].copy_from_slice(&(off as u64).to_le_bytes());
-            buf[e + 72..e + 80].copy_from_slice(&(len as u64).to_le_bytes());
+            buf[e + 64..e + 72].copy_from_slice(&(*off as u64).to_le_bytes());
+            buf[e + 72..e + 80].copy_from_slice(&(data.len() as u64).to_le_bytes());
             buf[e + 112] = 0;
-        };
-        write_section(0, "tokenizer/tokenizer.json", tok_off, tok_bytes.len());
-        write_section(1, "gguf", gguf_off, gguf_len);
-        write_section(2, "meta", meta_off, meta_bytes.len());
-        buf[tok_off..tok_off + tok_bytes.len()].copy_from_slice(tok_bytes);
-        buf[meta_off..].copy_from_slice(&meta_bytes);
+            buf[*off..*off + data.len()].copy_from_slice(data);
+        }
         buf
     }
 
@@ -1243,6 +1288,36 @@ mod tests {
             )
             .expect("완료");
         assert_eq!(stats.output, "qq");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn embedded_tokenizer_assembles_split_vocab_and_merges_sections() {
+        let config = r#"{"model":"gpt2","pre":"museglimmer","vocab_size":4,"merges":1,"special_ids":{"tokenizer.ggml.eos_token_id":3}}"#;
+        let vocab = r#"{"a":0,"b":1,"ab":2,"<|end_of_text|>":3}"#;
+        let merges = "a b\n";
+        let path = temp_model_path("split.basalt");
+        std::fs::write(
+            &path,
+            build_v2_basalt_with_sections(&[
+                ("tokenizer/tokenizer.json", config.as_bytes()),
+                ("tokenizer/vocab.json", vocab.as_bytes()),
+                ("tokenizer/merges.txt", merges.as_bytes()),
+            ]),
+        )
+        .unwrap();
+        let pack = WeightPack::open(&path).expect("v2 팩 열기");
+        let WeightPack::Basalt(pack) = pack else {
+            panic!("basalt 팩이 아닙니다");
+        };
+        let tok = embedded_tokenizer(&pack)
+            .expect("내장 토크나이저 로드")
+            .expect("분리 섹션 토크나이저 존재");
+        assert_eq!(tok.encode("ab").unwrap(), vec![2]);
+        assert_eq!(tok.decode(&[2], false).unwrap(), "ab");
+        let ids = tok.encode("a<|end_of_text|>").unwrap();
+        assert_eq!(ids, vec![0, 3]);
+        assert_eq!(tok.decode(&ids, true).unwrap(), "a");
         let _ = std::fs::remove_file(&path);
     }
 
