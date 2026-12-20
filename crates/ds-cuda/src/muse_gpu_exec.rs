@@ -27,7 +27,7 @@ use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
 };
 use crate::driver::{
-    CudaDriver, CudaError, CudaModule, CudaResult, CudaStream, CU_STREAM_NON_BLOCKING,
+    CudaDriver, CudaError, CudaModule, CudaResult, CudaStream, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
@@ -1129,6 +1129,8 @@ pub struct MuseGpuExecutor {
     registry: CubinRegistry,
     arena: GenerationArena,
     device: i32,
+    // CUDA 컨텍스트 핸들은 스레드 간 전달만 가능하도록 정수 주소로 보관한다.
+    context: usize,
 }
 
 impl MuseGpuExecutor {
@@ -1162,6 +1164,7 @@ impl MuseGpuExecutor {
             registry,
             arena,
             device,
+            context: context as usize,
         })
     }
 
@@ -1186,8 +1189,15 @@ impl MuseGpuExecutor {
     }
 
     /// 새 GPU 세션(스트림 + 로드된 커널 모듈)을 연다.
+    ///
+    /// 호출 스레드의 current context를 보장한 뒤 스트림을 생성한다.
     pub fn open_session(&self) -> Result<MuseGpuSession<'_>, MuseExecError> {
         MuseGpuSession::new(self)
+    }
+
+    /// 현재 스레드에 이 실행기의 CUDA 컨텍스트를 바인딩한다.
+    fn ensure_context(&self) -> CudaResult<()> {
+        self.driver.ctx_set_current(self.context as CUcontext)
     }
 }
 
@@ -1290,6 +1300,7 @@ fn set_f32(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: f32) {
 /// CUDA 스트림 + 로드된 커널 모듈을 보유한 Muse GPU 세션.
 pub struct MuseGpuSession<'a> {
     driver: &'a CudaDriver,
+    context: usize,
     stream: CudaStream<'a>,
     modules: MuseModules<'a>,
 }
@@ -1297,10 +1308,12 @@ pub struct MuseGpuSession<'a> {
 impl<'a> MuseGpuSession<'a> {
     /// 실행기에서 스트림을 생성하고 커널 모듈을 로드한다.
     pub fn new(executor: &'a MuseGpuExecutor) -> Result<Self, MuseExecError> {
+        executor.ensure_context()?;
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         Ok(Self {
             driver: &executor.driver,
+            context: executor.context,
             stream,
             modules,
         })
@@ -1313,6 +1326,7 @@ impl<'a> MuseGpuSession<'a> {
 
     /// 스트림 동기화(`cuStreamSynchronize`).
     pub fn synchronize(&self) -> CudaResult<()> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
         self.driver.stream_synchronize(&self.stream)
     }
 
@@ -1323,6 +1337,7 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
         let trace = build_layer_dispatch_trace(kind, step_meta)?;
         for step in trace.step_list() {
             self.launch_step(step, kind, step_meta, bindings)?;
