@@ -84,7 +84,7 @@ fn parse_nano_meta_contract() {
 
 #[test]
 fn reject_invalid_nano_meta_contract() {
-    let base = META_TOML;
+    let base = META_TOML.replace("\r\n", "\n");
     let missing_arch = base.replace("arch = \"Mistral5Nano\"\n", "");
     assert!(matches!(
         NanoMeta::parse(&missing_arch),
