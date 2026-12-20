@@ -1,7 +1,9 @@
-//! `registry!` 매크로 기반 정적 enum 디스패치 스텁.
+//! `registry!` 매크로 기반 정적 enum 디스패치.
 //!
-//! 런타임 `.so`/`dyn` vtable 없이 `match` 1회로 단형화 루프에 진입한다.
+//! 런타임 `.so`/`dyn` vtable 및 힙 할당 없이 `match` 1회로 단형화 루프에 진입한다.
 //! 신규 모델 등록은 아래 `registry!` 호출에 1줄만 추가한다.
+
+pub mod muse_glimmer;
 
 #[macro_export]
 macro_rules! registry {
@@ -10,6 +12,16 @@ macro_rules! registry {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum ModelKind {
             $( $variant ),*
+        }
+
+        /// 로드된 모델 인스턴스(정적 enum, vtable 0개).
+        #[derive(Debug)]
+        pub enum LoadedModel {
+            $(
+                $variant(
+                    <$crate::models::$module::Plugin as $crate::contract::ModelArch>::Weights
+                ),
+            )*
         }
 
         impl ModelKind {
@@ -30,13 +42,39 @@ macro_rules! registry {
 
             /// 등록된 플러그인 폴더 이름 목록.
             pub const PLUGIN_MODULES: &'static [&'static str] = &[ $( stringify!($module) ),* ];
+
+            /// 정적 단형화 디스패치: 할당 전 메모리 예산 산출.
+            pub fn plan_memory(
+                self,
+                pack: &::ds_core::PackHeader,
+                cfg: &$crate::contract::RuntimeConfig,
+            ) -> ::ds_core::Result<::ds_core::MemoryBudget> {
+                match self {
+                    $(
+                        Self::$variant => <$crate::models::$module::Plugin as $crate::contract::ModelArch>::plan_memory(pack, cfg),
+                    )*
+                }
+            }
+
+            /// 정적 단형화 디스패치: 모델 로드 1회.
+            pub fn load(
+                self,
+                pack: &::ds_core::PackHeader,
+                cfg: &$crate::contract::RuntimeConfig,
+            ) -> ::ds_core::Result<LoadedModel> {
+                match self {
+                    $(
+                        Self::$variant => <$crate::models::$module::Plugin as $crate::contract::ModelArch>::load(pack, cfg)
+                            .map(|(weights, _plan, _state)| LoadedModel::$variant(weights)),
+                    )*
+                }
+            }
         }
     };
 }
 
 crate::registry! {
-    Muse => museglimmer,
-    Mistral5 => mistral5,
+    Muse => muse_glimmer,
 }
 
-// Phase 0-1: 실제 모델 플러그인 폴더(models/<arch>/)는 Phase 1~2에서 추가된다.
+// Phase 2에서 `Mistral5 => mistral5` 1줄만 추가한다.

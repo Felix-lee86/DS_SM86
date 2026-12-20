@@ -1,0 +1,47 @@
+# Muse Glimmer 1.5 30B Dense (NVFP4) 플러그인 메타데이터
+# 설계 명세: 52L = 39 SWA(2048) + 13 Global(NoPE), K=6656, N=19968, DFlash2 spec16
+arch = "Muse"
+model_id = "Muse-Glimmer-1.5-30B-NVFP4"
+chat_template = "tekken-thinking-tool"
+
+hidden_size = 6656
+intermediate_size = 19968
+num_layers = 52
+num_swa_layers = 39
+num_global_layers = 13
+swa_window = 2048
+
+num_attention_heads = 52
+num_kv_heads = 2
+head_dim = 128
+vocab_size = 131072
+bos_token_id = 0
+eos_token_id = 1
+tied_embeddings = true
+
+max_context = 1048576
+kv_resident_default = 32768
+global_layer_stride = 4
+global_layer_offset = 3
+
+weight_dtype = "nvfp4"
+weight_group_size = 16
+kv_dtype = "int8"
+kv_meta_bytes = 32
+far_access_policy = "MuseStageH2D"
+
+swa_rope = "rope"
+global_rope = "nope"
+rope_theta = 1000000.0
+
+draft_kind = "dflash2"
+spec_draft_tokens = 16
+spec_verify_rows = 17
+drafter_layers = 5
+drafter_hidden_size = 2048
+drafter_intermediate_size = 6144
+drafter_weight_dtype = "nvfp4"
+
+lego_chunk_tokens = 20480
+lego_chunk_bytes = 249351424
+lego_cache_chunks = 8
