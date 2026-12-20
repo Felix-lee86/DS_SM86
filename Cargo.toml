@@ -5,6 +5,7 @@ members = [
     "crates/ds-cuda",
     "crates/ds-models",
     "crates/ds-server",
+    "crates/ds-pack",
 ]
 
 [workspace.package]
