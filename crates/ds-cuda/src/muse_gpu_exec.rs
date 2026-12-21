@@ -458,9 +458,18 @@ impl MuseLayerDispatchTrace {
         }
         let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
             || self.contains_kernel(MuseKernelId::W8A8Projection);
-        if self.uses_m17_verify != (self.valid_rows > 1 && !prefill)
-            || (self.uses_m17_verify && self.valid_rows as usize > MAX_STEP_ROWS)
-        {
+        if self.uses_m17_verify {
+            // M17 검증은 이제 느린 verify LUT 대신 m64 커널을 재사용한다.
+            if self.valid_rows <= 1
+                || self.valid_rows as usize > MAX_STEP_ROWS
+                || !self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
+                || self.contains_kernel(MuseKernelId::W8A8Projection)
+            {
+                return Err(MuseExecError::InvalidTrace(
+                    "uses_m17_verify 플래그와 valid_rows 불일치".into(),
+                ));
+            }
+        } else if self.valid_rows > 1 && !prefill {
             return Err(MuseExecError::InvalidTrace(
                 "uses_m17_verify 플래그와 valid_rows 불일치".into(),
             ));
@@ -860,15 +869,15 @@ fn push_projection_step(
     n_rows: u32,
     k: u32,
 ) -> Result<(), MuseExecError> {
+    // M17 검증 창도 프리필과 동일한 m64 Tensor Core GEMM을 사용한다
+    // (느린 verify LUT 커널은 L2 900GB 트래픽 병목).
     let kernel = if rows == 1 {
         MuseKernelId::Nvfp4GemvM1
-    } else if !trace.uses_m17_verify {
+    } else {
         if n_rows % 16 != 0 || k % 32 != 0 {
             return Err(MuseExecError::InvalidConfig("프리필 투영 정렬 오류".into()));
         }
         MuseKernelId::Nvfp4PrefillM64
-    } else {
-        MuseKernelId::Nvfp4VerifyM17
     };
     let args: &[MuseArgSpec] = if rows == 1 {
         &ARGS_GEMV_M1
@@ -882,10 +891,8 @@ fn push_projection_step(
             NVFP4_GEMV_M1_BLOCK_THREADS as u32,
             NVFP4_GEMV_M1_SHARED_BYTES,
         )
-    } else if kernel == MuseKernelId::Nvfp4PrefillM64 {
-        (n_rows / 16, 256, 0)
     } else {
-        (n_rows, NVFP4_BLOCK_THREADS, 0)
+        (n_rows / 16, 256, 0)
     };
     push_step(
         trace,
@@ -2608,6 +2615,11 @@ impl<'a> MuseGpuSession<'a> {
                 "배치 최종 norm/LM-head 인자 오류".into(),
             ));
         }
+        if vocab % 16 != 0 || hidden_dim % 32 != 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "M17 LM-head m64 정렬 오류(vocab%16, hidden%32)".into(),
+            ));
+        }
         self.driver.ctx_set_current(self.context as CUcontext)?;
 
         let mut norm_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -2637,11 +2649,12 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 5, vocab as i32);
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
+        // M17 배치 LM-head도 m64 경로(그리드 vocab/16)와 소프트캡을 사용한다.
         self.launch_symbol(
             &self.modules.gemv,
-            MuseKernelId::Nvfp4VerifyM17.symbol(),
-            [vocab, 1, 1],
-            [NVFP4_BLOCK_THREADS, 1, 1],
+            "nvfp4_lm_head_m64_softcap_kernel",
+            [vocab / 16, 1, 1],
+            [256, 1, 1],
             0,
             &mut lm_words,
             8,
@@ -3286,7 +3299,9 @@ impl<'a> MuseGpuSession<'a> {
         let mut grid = step.grid;
         let kind = trace.layer_kind;
         let rows = trace.valid_rows as i32;
-        let mask = if trace.uses_m17_verify || cfg.head_dim != 128 {
+        // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
+        // 키당 __syncthreads 2회의 attn_consume_cell_i8 대신 fast causal 경로를 탄다.
+        let mask = if cfg.head_dim != 128 {
             bindings.ancestor_mask
         } else {
             0
@@ -3793,7 +3808,7 @@ mod tests {
             let proj_steps: Vec<&MuseStepTrace> = trace
                 .step_list()
                 .iter()
-                .filter(|s| s.kernel == MuseKernelId::Nvfp4VerifyM17)
+                .filter(|s| s.kernel == MuseKernelId::Nvfp4PrefillM64)
                 .collect();
             assert_eq!(proj_steps.len(), 8);
             assert!(proj_steps.iter().all(|s| s.arg_layout().len() == 8));
@@ -3890,11 +3905,13 @@ mod tests {
         let verify_steps: Vec<&MuseStepTrace> = m17
             .step_list()
             .iter()
-            .filter(|s| s.kernel == MuseKernelId::Nvfp4VerifyM17)
+            .filter(|s| s.kernel == MuseKernelId::Nvfp4PrefillM64)
             .collect();
         assert_eq!(verify_steps.len(), 8);
         assert!(verify_steps.iter().all(|s| s.arg_layout().len() == 8));
-        assert_eq!(verify_steps[0].symbol, "nvfp4_verify_m17_lut_kernel");
+        assert_eq!(verify_steps[0].symbol, "nvfp4_prefill_m64_kernel");
+        assert_eq!(verify_steps[0].grid[0], MUSE_Q_DIM / 16);
+        assert_eq!(verify_steps[0].block, [256, 1, 1]);
         let attn = m17.step_by_tag(MuseStepTag::GlobalAttn).unwrap();
         assert_eq!(attn.grid, [17, MUSE_NUM_Q_HEADS, 1]);
         assert_eq!(m17.step_by_tag(MuseStepTag::KvAppend).unwrap().grid[1], 17);

@@ -58,6 +58,11 @@ __device__ __forceinline__ void init_pairs(__nv_bfloat162* pairs, __nv_bfloat162
     __syncthreads();
 }
 
+// LM-head 로짓 소프트캡: `20 * tanh(raw * 0.1961161345 / 20)`.
+__device__ __forceinline__ float lm_head_softcap(float y) {
+    return 20.f * tanhf(y * 0.1961161345f / 20.f);
+}
+
 __device__ __forceinline__ float dot8(unsigned w, uint4 a, __nv_bfloat162 scale,
                                       const __nv_bfloat162* pairs) {
     const unsigned x[] = {a.x, a.y, a.z, a.w};
@@ -113,6 +118,6 @@ __device__ __forceinline__ void nvfp4_dot(
         acc += __shfl_down_sync(0xffffffffu, acc, i);
     if (!lane) {
         const float y = acc * tensor_scale;
-        out[n] = Head ? 20.f * tanhf(y * 0.1961161345243454f * 0.05f) : y;
+        out[n] = Head ? lm_head_softcap(y) : y;
     }
 }

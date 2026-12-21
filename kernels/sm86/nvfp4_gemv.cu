@@ -161,7 +161,9 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
 // 순차 프리필 M<=64. 워프당 W 16행 × X 64행을 FP32 누산한다.
 // 각 4레인이 K 32개를 8개씩 읽고 양쪽 피연산자의 K 순서를 똑같이
 // 바꿔 두 번의 MMA로 소비한다. 마지막 청크의 빈 행은 읽거나 쓰지 않는다.
-extern "C" __global__ void nvfp4_prefill_m64_kernel(
+// `Softcap=true`이면 LM-head용으로 출력에 소프트캡을 적용한다.
+template <bool Softcap>
+__device__ __forceinline__ void prefill_m64_impl(
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
@@ -224,6 +226,25 @@ extern "C" __global__ void nvfp4_prefill_m64_kernel(
         float sum = 0.f;
 #pragma unroll
         for (int w = 0; w < warps; ++w) sum += partial[w][warp][i][lane];
-        out[token*n + row + r + (i >> 1)*8] = sum * tensor_scale;
+        const float y = sum * tensor_scale;
+        out[token*n + row + r + (i >> 1)*8] =
+            Softcap ? lm_head_softcap(y) : y;
     }
+}
+
+extern "C" __global__ void nvfp4_prefill_m64_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    prefill_m64_impl<false>(packed, scales, x, out, m, n, k, tensor_scale);
+}
+
+// M17 배치 LM-head 전용 m64 경로(그리드 `vocab/16`). 동일 ABI에 소프트캡 적용.
+extern "C" __global__ void nvfp4_lm_head_m64_softcap_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    prefill_m64_impl<true>(packed, scales, x, out, m, n, k, tensor_scale);
 }
