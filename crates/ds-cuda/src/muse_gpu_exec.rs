@@ -3008,6 +3008,8 @@ impl<'a> MuseGpuSession<'a> {
             )));
         }
         self.driver.ctx_set_current(self.context as CUcontext)?;
+        // D2H 직전 스트림 동기화: 선행 LM-head/argmax 커널 완료 보장.
+        self.stream.synchronize()?;
         // SAFETY: logits_host 길이를 vocab 이상으로 위에서 검증했고, f32 배열을
         // 그대로 바이트 뷰로 넘긴다(호스트는 리틀엔디언).
         let dst_bytes = unsafe {
@@ -3018,6 +3020,7 @@ impl<'a> MuseGpuSession<'a> {
         };
         self.driver
             .memcpy_d2h_async(dst_bytes, logits_dev, &self.stream)?;
+        // D2H 직후 스트림 동기화: 호스트 버퍼 가시성 보장.
         self.stream.synchronize()?;
         Ok(())
     }
@@ -3277,6 +3280,8 @@ impl<'a> MuseGpuSession<'a> {
             )));
         }
         self.driver.ctx_set_current(self.context as CUcontext)?;
+        // 16행 로짓 D2H 직전·직후 모두 스트림을 동기화해 호스트 가시성을 보장한다.
+        self.stream.synchronize()?;
         // SAFETY: logits_host 길이를 total 이상으로 위에서 검증했다.
         let dst_bytes = unsafe {
             std::slice::from_raw_parts_mut(logits_host.as_mut_ptr().cast::<u8>(), bytes)
@@ -6963,5 +6968,32 @@ mod tests {
         merge_tap_capture_state(&mut r, &mut m, 3, 0b101);
         merge_tap_capture_state(&mut r, &mut m, 1, 0b010);
         assert_eq!((r, m), (3, 0b111));
+    }
+
+    #[test]
+    fn temperature_logits_d2h_syncs_before_and_after_copy() {
+        let src = include_str!("muse_gpu_exec.rs");
+        for sig in [
+            "pub fn copy_logits_d2h_and_sync(",
+            "pub fn copy_logits_rows_d2h_and_sync(",
+        ] {
+            let start = src.find(sig).unwrap_or_else(|| panic!("누락된 함수: {sig}"));
+            let rest = &src[start + sig.len()..];
+            let len = rest.find("\n    pub fn ").unwrap_or(rest.len());
+            let body = &src[start..start + sig.len() + len];
+            let first_sync = body.find("self.stream.synchronize()?;").unwrap_or_else(|| {
+                panic!("{sig}: D2H 전 스트림 동기화 누락")
+            });
+            let copy = body.find("memcpy_d2h_async").unwrap_or_else(|| {
+                panic!("{sig}: D2H 복사 누락")
+            });
+            let last_sync = body.rfind("self.stream.synchronize()?;").unwrap_or_else(|| {
+                panic!("{sig}: D2H 후 스트림 동기화 누락")
+            });
+            assert!(
+                first_sync < copy && copy < last_sync,
+                "{sig}: D2H 직전/직후 동기화 순서가 보장되지 않음"
+            );
+        }
     }
 }

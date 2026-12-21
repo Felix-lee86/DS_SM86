@@ -1,22 +1,18 @@
-# HANDOFF — DS_SM86 (fix/p0-server-safety-guards)
+# DS_SM86 HANDOFF (2026-12-21)
 
-## 현재 상태
-- `ds-server` P0 동시성·안정성 안전장치 4건 구현 완료 (`crates/ds-server`만 수정).
-  1. 전역 추론 직렬화: `tokio::sync::Semaphore(1)`, 대기열 상한 `DS_MAX_QUEUE_DEPTH`(기본 4) 초과 시 HTTP 429 JSON.
-  2. 하드 캡: `DS_MAX_PROMPT_TOKENS`(기본 32768) 초과 시 진입 전 400, `DS_REQUEST_TIMEOUT_SECS`(기본 180) Wall-clock 타임아웃 504.
-  3. 중도 종료 안전 정리: 추론은 `spawn_blocking` 태스크가 permit을 소유하고 실제 추론 종료 후에만 세마포어를 반환(핸들러 취소/타임아웃에도 다음 요청 대기 보장).
-  4. 워밍업 게이트: `AtomicBool` ready 초기 false, `/health` 503 → 짧은 1토큰 추론 워밍업 성공 후 200. `DS_SKIP_WARMUP=1`로 생략 가능. `/metrics ds_sm86_ready`, 텔레메트리 `ready`도 실제 상태 반영.
-- 신규 단위 테스트 5건 추가(워밍업 게이트, 프롬프트 400, 직렬화, 대기열 429, 타임아웃 504/정리).
-- `cargo test --workspace --offline`: 전 크레이트 308/308 PASS, 컴파일 경고 0 (ds-cuda nvcc mock 빌드 스크립트 안내 메시지만 존재).
+## 1. 현재 상태
+- **완료 (Phase 0~6 + P0 실운영 안전장치 8건 통합):**
+  - `ds-server` (`f14eb31`): 전역 추론 `Semaphore(1)` 직렬화, 대기열 상한(`DS_MAX_QUEUE_DEPTH=4`) 429 JSON, `DS_MAX_PROMPT_TOKENS=32768` 400, `DS_REQUEST_TIMEOUT_SECS=180` 504, `spawn_blocking` 취소 안전 permit 반환, 기동 워밍업 후 `/health` 200 개방(`DS_SKIP_WARMUP=1`).
+  - `ds-models`·`ds-cuda` (`807f8a0`): Near KV 경계 가드(`pos + rows <= near_cells`), 취소 안전 `ScopeDropGuard`(`cuStreamSynchronize` + DFlash2/KV 초기화), `temp > 0` D2H 동기화 및 단일 토큰 무손실 폴백, NaN/Inf·동일토큰 64회 반복 Circuit Breaker, 최대 16토큰 순차 Stop-Sequence 및 `Utf8StreamDecoder`.
+- **진행 중:** `main` 통합 테스트 및 Linux RTX 3090 4중 격리 회귀 실측 후 추가 성능 개선(`temp > 0` GPU 샘플링, 1-슬롯 Prefix Caching 등) 착수.
 
-## 확정된 결정
-- `crates/ds-models`/`crates/ds-cuda`는 수정하지 않음. 프롬프트 토큰 수는 `ds-server`에서 엔진과 동일한 ChatTemplate 규칙(`MuseGlimmer`는 ` to=user<|message|>` 접미 포함)과 로드된 `Tokenizer`로 계산.
-- `AppState::new`(테스트 기본)는 내장 토크나이저 사용, 실서버는 `with_tokenizer`로 `load_engine`이 반환한 실제 토크나이저 주입.
-- 대기열 포화는 503 대신 즉시 429로 응답.
+## 2. 확정된 결정
+- 단일 선할당 `GenerationArena` 구조상 서버 진입점을 `Semaphore(1)`로 직렬화하고, 엔진 레벨 `ScopeDropGuard`로 비정상 중단 시 GPU 동기화 후 상태를 반드시 초기화한다.
+- `temp > 0`에서는 GPU 투기적 거절 샘플링 구현 전까지 단일 토큰 경로로 무손실 폴백하여 분포 왜곡을 원천 차단한다.
 
-## 실패한 시도
-- 없음. (Windows Python 기본 cp949 인코딩으로 main.rs 읽기 실패 → `encoding='utf-8'`로 해결)
+## 3. 실패한 시도 (재시도 금지)
+- 4MiB L2 N-타일 W8A8 분할(타일 과분할), FA2 동적 smem 중복 전달(코드 1), `verify_graph` DFlash 호스트 탭 상태 미복원 — 모두 해결됨.
 
-## 다음 할 일
-- 브랜치 `fix/p0-server-safety-guards` 푸시 완료 후 PR 생성·머지 및 실운영 `:8096` 전환 검증.
-- 실서버 기동 시 `DS_SKIP_WARMUP` 미설정 상태에서 `/health`가 워밍업 후 200으로 전환되는지 확인.
+## 4. 다음 할 일
+- Linux RTX 3090에서 통합 `main` 빌드(cubin spill 0) 및 4중 격리 회귀 실측(`:18096`).
+- 추가 성능 개선 1순위(`temp > 0` GPU Top-K/Top-P + 거절 샘플링) 및 4순위(1-슬롯 Prefix Caching) 착수.
