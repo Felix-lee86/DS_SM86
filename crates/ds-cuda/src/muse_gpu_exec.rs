@@ -4831,6 +4831,25 @@ pub struct DflashDraftProposal {
     pub confidences: Vec<f32>,
 }
 
+/// DFlash 탭 캡처 호스트 상태(최대 행 수·완료 탭 비트마스크)를 병합한다.
+///
+/// `capture_tap`은 디바이스 복사와 동시에 이 상태를 갱신하고, CUDA Graph
+/// 재생 경로는 캡처 시점 스냅샷을 재생 직후 복원하기 위해 같은 병합 규칙을 쓴다.
+fn merge_tap_capture_state(
+    captured_rows: &mut usize,
+    capture_mask: &mut u8,
+    rows: usize,
+    mask: u8,
+) {
+    if rows == 0 || mask == 0 {
+        return;
+    }
+    if *captured_rows < rows {
+        *captured_rows = rows;
+    }
+    *capture_mask |= mask;
+}
+
 /// GPU 상주 DFlash2 5층 드래프터 상태.
 ///
 /// - 가중치: [`DflashVramWeights`] (실제 `.basalt` v2 `dflash.*` 125텐서)
@@ -4923,6 +4942,20 @@ impl<'a> DflashGpuState<'a> {
         (self.ring_from, self.ring_end)
     }
 
+    /// 그래프 캡처 시점에 기록된 탭 캡처 상태 스냅샷 `(rows, mask)`.
+    ///
+    /// 캡처된 그래프를 재생하면 D2D 탭 복사는 디바이스에서 다시 수행되지만
+    /// 호스트의 `capture_tap`은 호출되지 않으므로, 재생 후 이 스냅샷을
+    /// [`Self::mark_taps_captured`]로 복원해야 `commit_rows`가 링을 갱신한다.
+    pub fn tap_capture_snapshot(&self) -> (usize, u8) {
+        (self.captured_rows, self.capture_mask)
+    }
+
+    /// CUDA Graph 재생으로 탭 복사가 수행됐음을 호스트 상태에 반영한다.
+    pub fn mark_taps_captured(&mut self, rows: usize, mask: u8) {
+        merge_tap_capture_state(&mut self.captured_rows, &mut self.capture_mask, rows, mask);
+    }
+
     /// 타깃 레이어 실행 직후 은닉 상태(잔차 FP32 `[rows, H]`)를 선할당 캡처
     /// 버퍼의 `tap_idx` 슬롯으로 D2D 복사한다. 17행 초과 프리필 배치는
     /// 레이어별 `fc` 투영을 17행 타일로 즉시 누적해 전체 행의 문맥을 링에 반영한다.
@@ -4957,10 +4990,7 @@ impl<'a> DflashGpuState<'a> {
         session
             .driver
             .memcpy_dtod_async_at(dst, src_residual, bytes_usize, &session.stream)?;
-        if self.captured_rows < rows {
-            self.captured_rows = rows;
-        }
-        self.capture_mask |= 1u8 << tap_idx;
+        merge_tap_capture_state(&mut self.captured_rows, &mut self.capture_mask, rows, 1u8 << tap_idx);
         Ok(())
     }
 
@@ -6911,5 +6941,27 @@ mod tests {
         assert_eq!(min, 0.0);
         assert_eq!(max, 0.0);
         assert_eq!(nonzero, 0);
+    }
+
+    #[test]
+    fn dflash_tap_capture_state_is_restorable_after_graph_replay() {
+        // 캡처: 5개 탭이 16행을 기록한다.
+        let (mut rows, mut mask) = (0usize, 0u8);
+        for tap in 0..5u8 {
+            merge_tap_capture_state(&mut rows, &mut mask, 16, 1u8 << tap);
+        }
+        assert_eq!((rows, mask), (16, 0x1f));
+        // commit_rows가 상태를 0으로 소비한 뒤 그래프 재생을 복원한다.
+        let (mut replay_rows, mut replay_mask) = (0usize, 0u8);
+        merge_tap_capture_state(&mut replay_rows, &mut replay_mask, rows, mask);
+        assert_eq!((replay_rows, replay_mask), (16, 0x1f));
+        // 0 행/0 마스크는 무시하고, 부분 탭은 OR·최대 행으로 병합한다.
+        merge_tap_capture_state(&mut replay_rows, &mut replay_mask, 0, 0xff);
+        merge_tap_capture_state(&mut replay_rows, &mut replay_mask, 16, 0);
+        assert_eq!((replay_rows, replay_mask), (16, 0x1f));
+        let (mut r, mut m) = (0usize, 0u8);
+        merge_tap_capture_state(&mut r, &mut m, 3, 0b101);
+        merge_tap_capture_state(&mut r, &mut m, 1, 0b010);
+        assert_eq!((r, m), (3, 0b111));
     }
 }
