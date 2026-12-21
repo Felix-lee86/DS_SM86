@@ -1811,9 +1811,7 @@ mod tests {
         }
 
         // 실물 타깃 헤더의 config_sha256만 다른 값으로 바꾼 희소 임시 파일로 불일치 실패 확인.
-        let raw = fs::read(&target_path).unwrap_or_default();
         // 16GB 전체를 읽지 않기 위해 프리픽스+헤더만 직접 읽는다.
-        let _ = raw;
         use std::io::{Read, Seek, SeekFrom};
         let mut tf = File::open(&target_path).unwrap();
         let mut prefix = [0u8; 16];
