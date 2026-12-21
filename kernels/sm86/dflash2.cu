@@ -456,20 +456,27 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     if (top_k > 16) top_k = 16;
     const float* src = logits + static_cast<int64_t>(row) * ld;
     const float neg_inf = -INFINITY;
-    float lv[16];
-    int32_t li[16];
+    const int tstride = static_cast<int>(blockDim.x);
+    const int ncand = tstride * 16;
+    if (ncand > 4096) return;
 #pragma unroll
-    for (int k = 0; k < 16; ++k) { lv[k] = neg_inf; li[k] = 0x7fffffff; }
+    for (int k = 0; k < 16; ++k) {
+        cand_v[k * tstride + tid] = neg_inf;
+        cand_i[k * tstride + tid] = 0x7fffffff;
+    }
 #define DF_TOP_INSERT(VV, II) do { \
-        if (dflash_better((VV), (II), lv[15], li[15])) { \
+        if (dflash_better((VV), (II), cand_v[15 * tstride + tid], cand_i[15 * tstride + tid])) { \
             int p_ = 15; \
-            while (p_ > 0 && dflash_better((VV), (II), lv[p_ - 1], li[p_ - 1])) { \
-                lv[p_] = lv[p_ - 1]; li[p_] = li[p_ - 1]; --p_; \
+            while (p_ > 0 && dflash_better((VV), (II), cand_v[(p_ - 1) * tstride + tid], cand_i[(p_ - 1) * tstride + tid])) { \
+                cand_v[p_ * tstride + tid] = cand_v[(p_ - 1) * tstride + tid]; \
+                cand_i[p_ * tstride + tid] = cand_i[(p_ - 1) * tstride + tid]; \
+                --p_; \
             } \
-            lv[p_] = (VV); li[p_] = (II); \
+            cand_v[p_ * tstride + tid] = (VV); \
+            cand_i[p_ * tstride + tid] = (II); \
         } } while (0)
     const int n4 = vocab & ~3;
-    const int stride4 = static_cast<int>(blockDim.x) * 4;
+    const int stride4 = tstride * 4;
     if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
         for (int i = tid * 4; i < n4; i += stride4) {
             const float4 v4 = *reinterpret_cast<const float4*>(src + i);
@@ -480,25 +487,17 @@ extern "C" __global__ void dflash_selector_topk_kernel(
                 DF_TOP_INSERT(vv, i + q);
             }
         }
-        for (int i = n4 + tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+        for (int i = n4 + tid; i < vocab; i += tstride) {
             const float vv = (src[i] != src[i]) ? neg_inf : src[i];
             DF_TOP_INSERT(vv, i);
         }
     } else {
-        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+        for (int i = tid; i < vocab; i += tstride) {
             const float vv = (src[i] != src[i]) ? neg_inf : src[i];
             DF_TOP_INSERT(vv, i);
         }
     }
 #undef DF_TOP_INSERT
-    const int ncand = static_cast<int>(blockDim.x) * 16;
-    if (ncand > 4096) return;
-#pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        const int idx = tid * 16 + k;
-        cand_v[idx] = lv[k];
-        cand_i[idx] = li[k];
-    }
     __syncthreads();
     float bv = neg_inf;
     int32_t bi = 0x7fffffff;
