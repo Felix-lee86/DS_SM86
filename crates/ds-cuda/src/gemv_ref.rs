@@ -23,6 +23,10 @@ pub const NVFP4_GEMV_M1_WARPS_PER_BLOCK: usize = 4;
 /// `nvfp4_gemv_m1_lut_kernel` 계약 블록 스레드 수(128스레드).
 pub const NVFP4_GEMV_M1_BLOCK_THREADS: usize =
     NVFP4_GEMV_M1_WARPS_PER_BLOCK * 32;
+/// `nvfp4_gemv_m1_lut_kernel`이 공유메모리에 캐시하는 BF16 x 타일 원소 수.
+pub const NVFP4_GEMV_M1_X_TILE_ELEMS: u32 = 4096;
+/// `nvfp4_gemv_m1_lut_kernel` 동적 공유 메모리 바이트(x 타일 BF16 4096원소).
+pub const NVFP4_GEMV_M1_SHARED_BYTES: u32 = NVFP4_GEMV_M1_X_TILE_ELEMS * 2;
 /// NVFP4 16원소 블록 스케일 그룹 크기.
 pub const NVFP4_GEMV_GROUP: usize = 16;
 

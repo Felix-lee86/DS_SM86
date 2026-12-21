@@ -2,8 +2,9 @@
 //!
 //! - `nvfp4_gemv_m1_lut_kernel`: `M=1` (`spec0`) 디코드용 GEMV.
 //!   - 워프당 출력 채널 1행을 담당한다(블록당 4워프 = 128스레드,
-//!     `grid.x = ceil(N / 4)`). 공유 메모리와 `__syncthreads()`를 쓰지 않고
-//!     워프 `__shfl_down_sync`만으로 환원한다.
+//!     `grid.x = ceil(N / 4)`). 입력 x는 블록이 4096원소(8KB) 타일 단위로
+//!     협력 로드해 공유메모리(뱅크 충돌 없는 XOR 스위즐)에서 재사용하고,
+//!     가중치는 `__ldg` uint4로 2x 언롤 스트리밍하며 워프 `__shfl_down_sync`로 환원한다.
 //!   - NVFP4(E2M1 4-bit 가중치 + 16원소 UE4M3 블록 스케일)를 분기 없는
 //!     레지스터 비트 연산으로 디코드한다.
 //!   - 가중치 packed 행은 128-bit `uint4`(32원소 = 2그룹), BF16 활성도
@@ -32,6 +33,8 @@
 // M=1 GEMV는 워프당 1행, 블록당 4워프(128스레드)로 공유 메모리/장벽을 제거한다.
 #define NVFP4_GEMV_M1_WARPS_PER_BLOCK 4
 #define NVFP4_GEMV_M1_BLOCK_THREADS (NVFP4_GEMV_M1_WARPS_PER_BLOCK * 32)
+// M=1 GEMV가 블록당 1회 협력 로드해 공유메모리에 캐시하는 x 타일(원소 수).
+#define NVFP4_GEMV_M1_X_TILE_ELEMS 4096
 
 // E4M3 바이트를 분기 없는 비트 연산으로 IEEE f32 비트로 디코드한다.
 // OCP E4M3(FN): 1 sign + 4 exp(bias 7) + 3 mantissa, exp=15/man=7만 NaN.
@@ -85,29 +88,69 @@ __device__ __forceinline__ void init_e4m3_lut(float* lut) {
     __syncthreads();
 }
 
-// packed uint32 한 워드(8원소)와 BF16 x 8원소(uint4)를 FMA 누산한다.
+// 16B(8 BF16) 청크 인덱스를 공유 메모리 뱅크에 균등 배치하는 XOR 스위즐.
+// LDS.128이 8스레드 트랜잭션으로 쪼개질 때 각 스레드의 16B 청크가 서로 다른
+// 뱅크 그룹(0..7)에 놓이도록 하여 128-bit 공유 메모리 로드의 뱅크 충돌을 없앤다.
+__device__ __forceinline__ uint32_t nvfp4_m1_x_swizzle(uint32_t chunk) {
+    return chunk ^ ((chunk >> 2) & 7u);
+}
+
+// packed uint32 한 워드(8원소)와 공유메모리 BF16 x 8원소(uint4)를 FMA 누산한다.
+// E2M1 디코드는 16-entry 공유메모리 LUT(뱅크 충돌 0)로 수행해 비트 동일 값을
+// 얻고, 누산 순서는 기존 레지스터 디코더와 동일하게 유지한다.
 __device__ __forceinline__ float dot_word8_m1_vec(
     uint32_t word,
     uint4 x,
-    float scale
+    float scale,
+    const float* __restrict__ e2m1_lut
 ) {
     const uint32_t xw[4] = {x.x, x.y, x.z, x.w};
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
-        const float w = e2m1_decode_f32_branchless(code) * scale;
+        const float w = e2m1_lut[code] * scale;
         const uint32_t pair = xw[i >> 1];
-        const unsigned short bits = (i & 1) == 0
-            ? static_cast<unsigned short>(pair & 0xFFFFu)
-            : static_cast<unsigned short>(pair >> 16);
-        sum = fmaf(w, __bfloat162float(__ushort_as_bfloat16(bits)), sum);
+        const float xf = (i & 1) == 0
+            ? __uint_as_float(pair << 16)
+            : __uint_as_float(pair & 0xFFFF0000u);
+        sum = fmaf(w, xf, sum);
     }
     return sum;
 }
 
+// M=1 GEMV 한 청크(가중치 32원소)를 누산한다.
+__device__ __forceinline__ void nvfp4_m1_accumulate_chunk(
+    const uint8_t* __restrict__ wrow,
+    const uint8_t* __restrict__ srow,
+    const uint4* __restrict__ sh_x,
+    uint32_t global_k,
+    uint32_t local_k,
+    const float* __restrict__ e2m1_lut,
+    float& acc
+) {
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(wrow + (global_k >> 1)));
+    const uint32_t group = global_k >> 4;
+    const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(srow + group));
+    const float s0 =
+        e4m3_decode_f32_branchless(static_cast<uint32_t>(s2) & 0x7Fu);
+    const float s1 =
+        e4m3_decode_f32_branchless((static_cast<uint32_t>(s2) >> 8) & 0x7Fu);
+    const uint32_t c = local_k >> 3;
+    const uint4 x0 = sh_x[nvfp4_m1_x_swizzle(c + 0u)];
+    const uint4 x1 = sh_x[nvfp4_m1_x_swizzle(c + 1u)];
+    const uint4 x2 = sh_x[nvfp4_m1_x_swizzle(c + 2u)];
+    const uint4 x3 = sh_x[nvfp4_m1_x_swizzle(c + 3u)];
+    acc += dot_word8_m1_vec(v.x, x0, s0, e2m1_lut);
+    acc += dot_word8_m1_vec(v.y, x1, s0, e2m1_lut);
+    acc += dot_word8_m1_vec(v.z, x2, s1, e2m1_lut);
+    acc += dot_word8_m1_vec(v.w, x3, s1, e2m1_lut);
+}
+
 // M=1 (spec0) NVFP4 GEMV: `M=1` BF16 입력 [K] → FP32 출력 [N].
 // 그리드: `grid.x = ceil(N / 4)`, 블록: 128스레드(워프당 1행).
+// 입력 x는 블록이 4096원소(8KB) 타일 단위로 협력 로드해 공유메모리에서
+// 재사용하고, 가중치는 각 워프가 `__ldg` uint4로 2x 언롤 스트리밍한다.
 extern "C" __global__ void nvfp4_gemv_m1_lut_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
@@ -117,54 +160,119 @@ extern "C" __global__ void nvfp4_gemv_m1_lut_kernel(
     int k,
     float tensor_scale
 ) {
+    if (k <= 0 || (k & 31) != 0) {
+        return;
+    }
+    __shared__ float e2m1_lut[16];
+    extern __shared__ uint4 sh_xv[];
+    if (threadIdx.x < 16u) {
+        e2m1_lut[threadIdx.x] = e2m1_decode_f32_branchless(threadIdx.x);
+    }
+
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int n =
         static_cast<int>(blockIdx.x) * NVFP4_GEMV_M1_WARPS_PER_BLOCK + warp;
-    if (n >= n_rows) {
-        return;
-    }
+    const bool valid = n < n_rows;
 
     const uint32_t uk = static_cast<uint32_t>(k);
     const uint32_t packed_row = uk >> 1;
     const uint32_t scale_row = uk >> 4;
-    const uint8_t* wrow = packed + static_cast<size_t>(n) * static_cast<size_t>(packed_row);
-    const uint8_t* srow = scales + static_cast<size_t>(n) * static_cast<size_t>(scale_row);
+    const uint8_t* wrow = valid
+        ? packed + static_cast<size_t>(n) * static_cast<size_t>(packed_row)
+        : packed;
+    const uint8_t* srow = valid
+        ? scales + static_cast<size_t>(n) * static_cast<size_t>(scale_row)
+        : scales;
 
     float acc = 0.0f;
-    const uint32_t stride = 32u * 32u;
-    for (uint32_t k_off = static_cast<uint32_t>(lane) * 32u; k_off < uk; k_off += stride) {
-        // 128-bit 벡터 로드: 16B = 32 E2M1 니블 = 16원소 블록 2개.
-        const uint4 v = *reinterpret_cast<const uint4*>(wrow + (k_off >> 1));
-        const uint32_t group = k_off >> 4;
-        // k가 32의 배수이므로 group은 짝수이고 2바이트 정렬이 보장된다.
-        const uint16_t s2 = *reinterpret_cast<const uint16_t*>(srow + group);
-        const float s0 =
-            e4m3_decode_f32_branchless(static_cast<uint32_t>(s2) & 0x7Fu);
-        const float s1 =
-            e4m3_decode_f32_branchless((static_cast<uint32_t>(s2) >> 8) & 0x7Fu);
+    for (uint32_t tile_base = 0; tile_base < uk;
+         tile_base += NVFP4_GEMV_M1_X_TILE_ELEMS) {
+        uint32_t tile_len = uk - tile_base;
+        if (tile_len > NVFP4_GEMV_M1_X_TILE_ELEMS) {
+            tile_len = NVFP4_GEMV_M1_X_TILE_ELEMS;
+        }
+        const uint32_t tile_chunks = tile_len >> 3;
+        for (uint32_t c = static_cast<uint32_t>(threadIdx.x);
+             c < tile_chunks;
+             c += static_cast<uint32_t>(blockDim.x)) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
+                x + tile_base + (c << 3)));
+            sh_xv[nvfp4_m1_x_swizzle(c)] = xv;
+        }
+        __syncthreads();
 
-        const uint4 x0 = *reinterpret_cast<const uint4*>(x + k_off + 0);
-        const uint4 x1 = *reinterpret_cast<const uint4*>(x + k_off + 8);
-        const uint4 x2 = *reinterpret_cast<const uint4*>(x + k_off + 16);
-        const uint4 x3 = *reinterpret_cast<const uint4*>(x + k_off + 24);
-        acc += dot_word8_m1_vec(v.x, x0, s0);
-        acc += dot_word8_m1_vec(v.y, x1, s0);
-        acc += dot_word8_m1_vec(v.z, x2, s1);
-        acc += dot_word8_m1_vec(v.w, x3, s1);
+        if (valid) {
+            uint32_t k_off = static_cast<uint32_t>(lane) * 32u;
+            for (; k_off + 1024u < tile_len; k_off += 2048u) {
+                // 2x 언롤: 두 청크의 가중치/스케일 로드를 먼저 발행해 지연을
+                // 숨기되, 누산 순서는 기존 k 오름차순과 동일하게 유지한다.
+                const uint32_t gA = tile_base + k_off;
+                const uint32_t gB = gA + 1024u;
+                const uint4 vA = __ldg(reinterpret_cast<const uint4*>(
+                    wrow + (gA >> 1)));
+                const uint16_t s2A = __ldg(reinterpret_cast<const uint16_t*>(
+                    srow + (gA >> 4)));
+                const uint4 vB = __ldg(reinterpret_cast<const uint4*>(
+                    wrow + (gB >> 1)));
+                const uint16_t s2B = __ldg(reinterpret_cast<const uint16_t*>(
+                    srow + (gB >> 4)));
+
+                const float s0A =
+                    e4m3_decode_f32_branchless(static_cast<uint32_t>(s2A) & 0x7Fu);
+                const float s1A =
+                    e4m3_decode_f32_branchless((static_cast<uint32_t>(s2A) >> 8) & 0x7Fu);
+                const uint32_t cA = k_off >> 3;
+                const uint4 xA0 = sh_xv[nvfp4_m1_x_swizzle(cA + 0u)];
+                const uint4 xA1 = sh_xv[nvfp4_m1_x_swizzle(cA + 1u)];
+                const uint4 xA2 = sh_xv[nvfp4_m1_x_swizzle(cA + 2u)];
+                const uint4 xA3 = sh_xv[nvfp4_m1_x_swizzle(cA + 3u)];
+                acc += dot_word8_m1_vec(vA.x, xA0, s0A, e2m1_lut);
+                acc += dot_word8_m1_vec(vA.y, xA1, s0A, e2m1_lut);
+                acc += dot_word8_m1_vec(vA.z, xA2, s1A, e2m1_lut);
+                acc += dot_word8_m1_vec(vA.w, xA3, s1A, e2m1_lut);
+
+                const float s0B =
+                    e4m3_decode_f32_branchless(static_cast<uint32_t>(s2B) & 0x7Fu);
+                const float s1B =
+                    e4m3_decode_f32_branchless((static_cast<uint32_t>(s2B) >> 8) & 0x7Fu);
+                const uint32_t cB = (k_off + 1024u) >> 3;
+                const uint4 xB0 = sh_xv[nvfp4_m1_x_swizzle(cB + 0u)];
+                const uint4 xB1 = sh_xv[nvfp4_m1_x_swizzle(cB + 1u)];
+                const uint4 xB2 = sh_xv[nvfp4_m1_x_swizzle(cB + 2u)];
+                const uint4 xB3 = sh_xv[nvfp4_m1_x_swizzle(cB + 3u)];
+                acc += dot_word8_m1_vec(vB.x, xB0, s0B, e2m1_lut);
+                acc += dot_word8_m1_vec(vB.y, xB1, s0B, e2m1_lut);
+                acc += dot_word8_m1_vec(vB.z, xB2, s1B, e2m1_lut);
+                acc += dot_word8_m1_vec(vB.w, xB3, s1B, e2m1_lut);
+            }
+            if (k_off < tile_len) {
+                nvfp4_m1_accumulate_chunk(
+                    wrow,
+                    srow,
+                    sh_xv,
+                    tile_base + k_off,
+                    k_off,
+                    e2m1_lut,
+                    acc);
+            }
+        }
+        __syncthreads();
     }
 
-    // 워프 내부 합산만 수행한다(공유 메모리/블록 장벽 없음).
-    float sum = acc;
+    if (valid) {
+        // 워프 내부 합산만 수행한다(워프 간 공유 메모리/장벽 없음).
+        float sum = acc;
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-    }
-    if (lane == 0) {
-        // 텐서 스케일은 누산 종료 후 1회만 적용한다.
-        float total = sum;
-        total *= tensor_scale;
-        out[n] = total;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+        }
+        if (lane == 0) {
+            // 텐서 스케일은 누산 종료 후 1회만 적용한다.
+            float total = sum;
+            total *= tensor_scale;
+            out[n] = total;
+        }
     }
 }
 
