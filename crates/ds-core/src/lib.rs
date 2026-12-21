@@ -30,6 +30,10 @@ pub use cpu_moe::{
 #[cfg(target_arch = "x86_64")]
 pub use cpu_moe::mxfp4_dot_row_avx2;
 pub use ds86_pack::{Ds86PackHeader, Ds86PackReader, Ds86PackWriter};
+pub use fitq_pack::{
+    verify_drafter_pairing, FitqCodeType, FitqDrafter, FitqDrafterTarget, FitqFile, FitqHeader,
+    FitqKind, FitqNames, FitqPart, FitqRotation, FitqTensorMeta,
+};
 pub use error::{EngineError, Result};
 pub use gguf_pack::{GgmlType, GgufPack, GgufTensorMeta, GgufValue};
 pub use lego_kv::{

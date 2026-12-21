@@ -27,6 +27,8 @@ pub mod dflash_weights;
 pub mod driver;
 pub mod e4m3;
 pub mod embed_ref;
+pub mod fitq_gpu_exec;
+pub mod fitq_weights;
 pub mod gemv_ref;
 pub mod gpu_worker;
 pub mod kv_ref;
@@ -72,6 +74,11 @@ pub use arena::{
     HOST_ALIGN, WINDOW_ROWS,
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
+pub use fitq_gpu_exec::{FITQ_LOGIT_SCALE, FITQ_LOGIT_SOFTCAP, fitq_drafter_scratch_offsets};
+pub use fitq_weights::{
+    FitqDrafterLayer, FitqDrafterWeights, FitqProjBinding, FitqVramWeights,
+    FITQ_MODE_PLAIN8, FITQ_MODE_T2, FITQ_MODE_T4,
+};
 pub use embed_ref::{
     argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_batch_strided_ref,
     argmax_f32_launch, argmax_f32_ref, lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,

@@ -5,10 +5,10 @@
 //! 실제 GPU 커널은 후속 Phase에서 연결하되, 본 모듈은 CPU 시뮬레이션으로
 //! 프롬프트 포맷 → 레고 캐시 매칭 → 프리필 → 디코드 → 통계 산출 E2E를 보장한다.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
-    CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, GenerationArena as _,
+    CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, FitqFile, GenerationArena as _,
     LegoKvCache, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
     SpeculativeVerifier, Tokenizer, WeightPack,
 };
@@ -17,8 +17,8 @@ use ds_cuda::{
     ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashDraftSampling, DflashGpuState,
     DflashTreeCandidates, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
-    MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
-    StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    FitqVramWeights, MuseLayerBindings, MuseLayerPlan, MuseProjection,
+    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
     MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS, TREE_VERIFY_MAX_ACCEPTED,
@@ -34,6 +34,7 @@ use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionS
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
+use crate::online_collect::{OnlineCollector, VerifyCollectRecord};
 use crate::spec_decode::{
     build_ddtree, committed_spec_tokens, ddtree_enabled, effective_draft_tokens,
     greedy_tree_result, gpu_spec_verify_enabled, gpu_topkp_sampling_supported,
@@ -123,6 +124,10 @@ pub struct CompletionStats {
 /// 보장한다(구조체 필드는 선언 순서대로 drop된다).
 struct MuseGpuState {
     weights: Option<MuseVramWeights<'static>>,
+    fitq: Option<FitqVramWeights<'static>>,
+    fitq_drafter: Option<ds_cuda::FitqDrafterWeights<'static>>,
+    fitq_drafter_vram: u64,
+    fitq_host_embed: bool,
     session: MuseGpuSession<'static>,
     kv_pool: Option<DeviceBuf<'static>>,
     scratch: Option<DeviceBuf<'static>>,
@@ -186,6 +191,10 @@ impl MuseGpuState {
         session.synchronize()?;
         Ok(Self {
             weights: None,
+            fitq: None,
+            fitq_drafter: None,
+            fitq_drafter_vram: 0,
+            fitq_host_embed: false,
             session,
             kv_pool: None,
             scratch: None,
@@ -217,11 +226,42 @@ impl MuseGpuState {
     }
 
     fn weights_loaded(&self) -> bool {
-        self.weights.is_some()
+        self.weights.is_some() || self.fitq.is_some()
     }
 
     fn vram_weights_bytes(&self) -> u64 {
         self.weights.as_ref().map_or(0, |weights| weights.vram_bytes)
+            + self.fitq.as_ref().map_or(0, |f| f.vram_bytes)
+            + self.fitq_drafter_vram
+    }
+
+    /// 임베딩/최종 norm/LM-head 포인터·스케일 추출(FITQ 모드 호환).
+    fn weight_params(
+        &self,
+    ) -> Option<(u64, u64, f32, u64, u64, u64, f32)> {
+        if let Some(w) = &self.weights {
+            return Some((
+                w.embedding_ptr,
+                w.embedding_scales_ptr,
+                w.embedding_tensor_scale,
+                w.output_norm_ptr,
+                w.lm_head_ptr,
+                w.lm_head_scales_ptr,
+                w.lm_head_tensor_scale,
+            ));
+        }
+        if let Some(f) = &self.fitq {
+            return Some((
+                f.embedding_ptr.unwrap_or(1),
+                1,
+                1.0,
+                f.output_norm_ptr,
+                f.lm_head.streams,
+                f.lm_head.s_row,
+                1.0,
+            ));
+        }
+        None
     }
 
     /// `.basalt` v2 팩을 VRAM에 스트리밍 업로드하고, 아레나를 1회 선할당한다.
@@ -397,6 +437,149 @@ impl MuseGpuState {
         self.logits_host = vec![0.0f32; logits_host_len];
         self.precomputed_token = None;
         Ok(vram_bytes)
+    }
+
+    /// `.fitq` 타깃(+선택 드래프터)을 VRAM에 적재하고 아레나를 선할당한다.
+    fn load_fitq_weights(
+        &mut self,
+        target: FitqFile,
+        drafter: Option<FitqFile>,
+        memory: MusePlan,
+        meta: &MuseMeta,
+    ) -> std::result::Result<u64, String> {
+        if let Some(df) = drafter.as_ref() {
+            ds_core::fitq_pack::verify_drafter_pairing(&target, df)
+                .map_err(|err| format!("FITQ 드래프터 페어링 검증 실패: {err}"))?;
+        }
+        // 기존 그래프/드래프터 상태 초기화
+        self.cuda_graph = None;
+        self.decode_graph_taps = None;
+        self.graph = GraphStateMachine::new();
+        self.graph_capture_failed = false;
+        self.session.clear_verify_graph();
+        self.verify_graph_state = GraphStateMachine::new();
+        self.verify_graph_taps = None;
+        self.verify_graph_topkp = None;
+        self.verify_graph_capture_failed = false;
+        self.session.clear_tree_verify_graph();
+        self.tree_verify_graph_state = GraphStateMachine::new();
+        self.tree_verify_graph_taps = None;
+        self.tree_verify_graph_topkp = None;
+        self.tree_verify_graph_capture_failed = false;
+        if let Some(df) = self.dflash.as_mut() {
+            df.clear_draft_graphs();
+        }
+        self.dflash = None;
+        self.w8a8_extra = None;
+        self.w8a8_extra_ptrs = None;
+        self.w8a8_extra_base = 0;
+        self.w8a8_extra_end = 0;
+
+        let context = self.executor.context();
+        // SAFETY: `executor`는 Box로 주소가 고정되어 있으며, 아래에서 빌린 자원은
+        // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
+        let driver: &'static CudaDriver =
+            unsafe { &*(self.executor.driver() as *const CudaDriver) };
+        let embed_on_host = std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+        let fitq = FitqVramWeights::load(driver, context, target, embed_on_host)
+            .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
+        let drafter_weights = match drafter {
+            Some(df) => match ds_cuda::FitqDrafterWeights::load(driver, context, df) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    eprintln!("[dflash-fallback] FITQ 드래프터 적재 실패, 폴백: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let config = muse_arena_config(0, &memory)?;
+        let budget = memory.budget;
+        let mut arena = GenerationArena::new(config);
+        let layout = arena
+            .plan(budget)
+            .map_err(|err| format!("FITQ 아레나 예산 검증 실패: {err}"))?;
+        arena
+            .allocate(layout)
+            .map_err(|err| format!("FITQ 아레나 선할당 실패: {err}"))?;
+        let regions = arena
+            .regions()
+            .ok_or_else(|| "FITQ 아레나 영역 계산 누락".to_string())?;
+
+        let allocate_device = |bytes: u64,
+                               what: &str|
+         -> std::result::Result<Option<DeviceBuf<'static>>, String> {
+            if bytes == 0 {
+                return Ok(None);
+            }
+            let len = usize::try_from(bytes)
+                .map_err(|_| format!("FITQ {what} 크기가 usize 범위를 초과: {bytes} B"))?;
+            driver
+                .mem_alloc(len)
+                .map(Some)
+                .map_err(|err| format!("FITQ {what} VRAM 할당 실패({bytes} B): {err}"))
+        };
+        let kv_pool = allocate_device(regions.kv_pages.size, "KV 풀")?;
+        let scratch = allocate_device(regions.scratch.size, "스크래치")?;
+        let pinned_host = if regions.pinned_host.size == 0 {
+            None
+        } else {
+            let len = usize::try_from(regions.pinned_host.size)
+                .map_err(|_| "FITQ Pinned 크기 usize 초과".to_string())?;
+            Some(
+                driver
+                    .mem_host_alloc(len)
+                    .map_err(|err| format!("FITQ Pinned 할당 실패: {err}"))?,
+            )
+        };
+        let token_ids =
+            allocate_device(u64::from(MUSE_PREFILL_BATCH_ROWS) * 4, "토큰 ID")?;
+        let logits_rows = MAX_STEP_ROWS as u64;
+        let logits_bytes = MUSE_VOCAB_SIZE
+            .checked_mul(logits_rows)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "FITQ 로짓 버퍼 크기 오버플로".to_string())?;
+        let logits_dev = allocate_device(logits_bytes, "로짓")?;
+        let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
+            .map_err(|_| "FITQ 로짓 원소 수 usize 초과".to_string())?;
+
+        *self.executor.arena_mut() = arena;
+        let head = fitq.lm_head;
+        self.session
+            .configure_fitq(head)
+            .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
+        let fitq_vram = fitq.vram_bytes;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let dflash = match drafter_weights {
+            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    eprintln!("[dflash-fallback] FITQ 드래프터 상태 초기화 실패, 폴백: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+        self.fitq = Some(fitq);
+        self.fitq_drafter = None;
+        self.fitq_drafter_vram = drafter_vram;
+        self.fitq_host_embed = embed_on_host;
+        self.weights = None;
+        self.dflash = dflash;
+        self.kv_pool = kv_pool;
+        self.scratch = scratch;
+        self.w8a8_extra = None;
+        self.w8a8_extra_ptrs = None;
+        self.w8a8_extra_base = 0;
+        self.w8a8_extra_end = 0;
+        self.pinned_host = pinned_host;
+        self.token_ids = token_ids;
+        self.logits_dev = logits_dev;
+        self.logits_host = vec![0.0f32; logits_host_len];
+        self.precomputed_token = None;
+        let _ = meta;
+        Ok(fitq_vram + drafter_vram)
     }
 }
 
@@ -602,6 +785,11 @@ pub struct InferenceEngine {
     prefix_cache_enabled: bool,
     /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 ON, `0`이면 비활성).
     adaptive_spec_gate: AdaptiveSpecGate,
+    /// 온라인 검증 표본 수집기(env로 활성).
+    online_collect: OnlineCollector,
+    online_model_type: String,
+    online_config_sha: String,
+    online_step: u64,
 }
 
 impl InferenceEngine {
@@ -687,6 +875,10 @@ impl InferenceEngine {
             prefix_cache: PrefixCacheSlot::default(),
             prefix_cache_enabled: prefix_cache_enabled(),
             adaptive_spec_gate: AdaptiveSpecGate::new(adaptive_spec_enabled()),
+            online_collect: OnlineCollector::from_env(),
+            online_model_type: "muse-glimmer".to_string(),
+            online_config_sha: String::new(),
+            online_step: 0,
         })
     }
 
@@ -861,6 +1053,39 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_vram_weights(pack, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        Ok(())
+    }
+
+    /// Muse FITQ(`.fitq`) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
+    pub fn load_muse_fitq_weights(
+        &mut self,
+        target: FitqFile,
+        drafter: Option<FitqFile>,
+    ) -> Result<()> {
+        if self.kind != ModelKind::Muse {
+            return Err(EngineError::InvalidConfig(
+                "Muse FITQ 적재는 Muse 모델 전용입니다".into(),
+            ));
+        }
+        if self.backend != ExecutionBackend::CudaSm86 {
+            return Err(EngineError::Gpu(
+                "CudaSm86 백엔드가 비활성이어서 FITQ 가중치를 적재할 수 없습니다".into(),
+            ));
+        }
+        let (memory, meta) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
+            _ => return Err(EngineError::InvalidConfig("Muse 실행 계획 누락".into())),
+        };
+        let gpu = self
+            .muse_gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+        gpu.load_fitq_weights(target, drafter, memory, &meta)
+            .map_err(EngineError::Gpu)?;
+        if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
+            self.online_model_type = fitq.model_type.clone();
+            self.online_config_sha = fitq.config_sha256.clone();
+        }
         Ok(())
     }
 
@@ -1386,6 +1611,10 @@ impl InferenceEngine {
                     spec_debug_draft_ms,
                     spec_debug_verify_ms,
                     adaptive_spec_gate,
+                    online_collect,
+                    online_model_type,
+                    online_config_sha,
+                    online_step,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -1559,6 +1788,16 @@ impl InferenceEngine {
                             avg_verify_ms
                         );
                     }
+                    push_online_verify(
+                        online_collect,
+                        online_model_type,
+                        online_config_sha,
+                        online_step,
+                        next_token,
+                        &drafts,
+                        &verified,
+                        sampler.config.temperature,
+                    );
                     state.committed_kv_len = state
                         .committed_kv_len
                         .checked_add(commit_rows)
@@ -2084,19 +2323,32 @@ fn compose_layer_bindings(
 
     let mut bindings = *weight_binding;
     // 융합 `attn_qgkv` [Q|gate|K|V] 행 스택에서 Q/K/V 투영 포인터를 분리한다.
-    let qgkv = qgkv_projection_bindings(
-        &weight_binding.attn_qgkv,
-        meta.hidden_size,
-        q_dim as u32,
-        kv_dim as u32,
-    )
-    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
-    let attn_gate = qgkv_attn_gate_binding(
-        &weight_binding.attn_qgkv,
-        meta.hidden_size,
-        q_dim as u32,
-    )
-    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+    let (qgkv, attn_gate) = if weight_binding.fitq_enabled {
+        // FITQ 모드는 투영 가중치를 fitq_projs에 두므로 입출력 포인터만 사용한다.
+        (
+            [
+                weight_binding.projections[MuseProjection::Q as usize],
+                weight_binding.projections[MuseProjection::K as usize],
+                weight_binding.projections[MuseProjection::V as usize],
+            ],
+            weight_binding.projections[MuseProjection::AttnGate as usize],
+        )
+    } else {
+        let qgkv = qgkv_projection_bindings(
+            &weight_binding.attn_qgkv,
+            meta.hidden_size,
+            q_dim as u32,
+            kv_dim as u32,
+        )
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+        let attn_gate = qgkv_attn_gate_binding(
+            &weight_binding.attn_qgkv,
+            meta.hidden_size,
+            q_dim as u32,
+        )
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+        (qgkv, attn_gate)
+    };
     bindings.positions = scratch_ptr(positions_off)?;
     bindings.ancestor_mask = scratch_ptr(ancestor_off)?;
     bindings.attn_norm_in = scratch_ptr(attn_norm_in_off)?;
@@ -2182,13 +2434,19 @@ fn compose_muse_gpu_layer(
     regions: &ArenaRegions,
     bases: MuseArenaBases,
 ) -> Result<MuseLayerBindings> {
-    let weights = gpu
-        .weights
-        .as_ref()
-        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-    let weight_binding = weights.layer(layer as usize).ok_or_else(|| {
-        EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
-    })?;
+    let weight_binding = if let Some(fitq) = gpu.fitq.as_ref() {
+        fitq.layer(layer as usize).ok_or_else(|| {
+            EngineError::Gpu(format!("FITQ 레이어 {layer} 가중치 바인딩 누락"))
+        })?
+    } else {
+        let weights = gpu
+            .weights
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
+        weights.layer(layer as usize).ok_or_else(|| {
+            EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
+        })?
+    };
     let mut bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
     if let Some((weight_b, scale_b)) = gpu.w8a8_extra_ptrs {
         bindings.w8a8_weight_i8_b = weight_b;
@@ -2278,11 +2536,19 @@ fn gpu_dflash_proposals(
         dflash,
         session,
         weights,
+        fitq,
         ..
     } = gpu;
     let df = dflash.as_mut()?;
-    let weights = weights.as_ref()?;
-    match df.draft(session, weights, anchor, position, max_drafts, sampling) {
+    match df.draft(
+        session,
+        weights.as_ref(),
+        fitq.as_ref(),
+        anchor,
+        position,
+        max_drafts,
+        sampling,
+    ) {
         Ok(proposal) if !proposal.tokens.is_empty() => Some(proposal),
         Ok(_) => None,
         Err(err) => {
@@ -2432,7 +2698,97 @@ pub fn muse_batch_prefill_eligible(remaining_tokens: usize, batch_enabled: bool)
     batch_enabled && remaining_tokens >= MUSE_PREFILL_MIN_BATCH_TOKENS
 }
 
-/// 최대 64행을 한 번에 투영하고 마지막 배치에서만 로짓을 읽는다.
+
+
+fn push_online_verify(
+    collector: &OnlineCollector,
+    model_type: &str,
+    config_sha: &str,
+    step_counter: &mut u64,
+    anchor: u32,
+    drafts: &[u32],
+    verified: &ds_core::VerifyResult,
+    temperature: f32,
+) {
+    if !collector.is_enabled() {
+        return;
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let idx = *step_counter;
+    *step_counter = step_counter.wrapping_add(1);
+    let record = VerifyCollectRecord::new(
+        model_type,
+        config_sha,
+        format!("step-{idx}"),
+        idx,
+        ts_ms,
+        temperature,
+        vec![anchor],
+        drafts.to_vec(),
+        verified.accepted_len as u32,
+        if verified.accepted_len >= drafts.len() {
+            drafts.len() as u32
+        } else {
+            verified.accepted_len as u32
+        },
+        verified.bonus_token,
+    );
+    let _ = collector.try_push(record);
+}
+
+/// 엔진 공용 임베딩 룩업(FITQ 호스트 임베딩 모드 분기 포함).
+fn engine_embed_tokens(
+    gpu: &MuseGpuState,
+    token_ids: &[i32],
+    token_ids_dev: &DeviceBuf<'_>,
+    embed_packed: u64,
+    embed_scales: u64,
+    hidden_out: u64,
+    vocab: u32,
+    hidden: u32,
+    embed_tensor_scale: f32,
+) -> std::result::Result<(), ds_cuda::MuseExecError> {
+    if gpu.fitq_host_embed {
+        if let Some(fitq) = &gpu.fitq {
+            let mut data = vec![0.0f32; token_ids.len() * hidden as usize];
+            for (row, &tok) in token_ids.iter().enumerate() {
+                if tok < 0 || tok >= 202_048 {
+                    continue;
+                }
+                if let Some(bytes) = fitq.embedding_host_row(tok as u32) {
+                    let mut ss = 0.0f32;
+                    for i in 0..hidden as usize {
+                        let b = [bytes[i * 2], bytes[i * 2 + 1]];
+                        let v = u16::from_le_bytes(b);
+                        let x = f32::from_bits((v as u32) << 16);
+                        data[row * hidden as usize + i] = x;
+                        ss = x.mul_add(x, ss);
+                    }
+                    // Muse normed embedding: 가중치 없는 RMSNorm(eps=1e-5).
+                    let inv = 1.0f32 / (ss / hidden as f32 + 1e-5f32).sqrt();
+                    for i in 0..hidden as usize {
+                        data[row * hidden as usize + i] *= inv;
+                    }
+                }
+            }
+            return gpu.session.upload_f32_rows(hidden_out, &data);
+        }
+    }
+    gpu.session.embed_tokens(
+        token_ids,
+        token_ids_dev,
+        embed_packed,
+        embed_scales,
+        hidden_out,
+        vocab,
+        hidden,
+        embed_tensor_scale,
+    )
+}
+
 fn run_muse_gpu_prefill_batch(
     gpu: &mut MuseGpuState,
     plan: &MuseExecutionPlan,
@@ -2495,21 +2851,9 @@ fn run_muse_gpu_prefill_batch(
         lm_head_ptr,
         lm_head_scales_ptr,
         lm_head_tensor_scale,
-    ) = {
-        let weights = gpu
-            .weights
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-        (
-            weights.embedding_ptr,
-            weights.embedding_scales_ptr,
-            weights.embedding_tensor_scale,
-            weights.output_norm_ptr,
-            weights.lm_head_ptr,
-            weights.lm_head_scales_ptr,
-            weights.lm_head_tensor_scale,
-        )
-    };
+    ) = gpu
+        .weight_params()
+        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
 
     let mut token_ids = [0i32; MUSE_PREFILL_BATCH_ROWS as usize];
     for (slot, &token) in token_ids.iter_mut().zip(chunk_tokens.iter()) {
@@ -2520,18 +2864,18 @@ fn run_muse_gpu_prefill_batch(
             .token_ids
             .as_ref()
             .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-        gpu.session
-            .embed_tokens(
-                &token_ids[..rows],
-                token_ids_dev,
-                embed_packed,
-                embed_scales,
-                bindings0.attn_norm_in,
-                vocab,
-                hidden_dim,
-                embed_tensor_scale,
-            )
-            .map_err(|err| EngineError::Gpu(format!("Muse 배치 임베딩 룩업 실패: {err}")))?;
+        engine_embed_tokens(
+            gpu,
+            &token_ids[..rows],
+            token_ids_dev,
+            embed_packed,
+            embed_scales,
+            bindings0.attn_norm_in,
+            vocab,
+            hidden_dim,
+            embed_tensor_scale,
+        )
+        .map_err(|err| EngineError::Gpu(format!("Muse 배치 임베딩 룩업 실패: {err}")))?;
     }
 
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
@@ -2714,26 +3058,15 @@ fn run_muse_gpu_token(
         lm_head_ptr,
         lm_head_scales_ptr,
         lm_head_tensor_scale,
-    ) = {
-        let weights = gpu
-            .weights
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-        (
-            weights.embedding_ptr,
-            weights.embedding_scales_ptr,
-            weights.embedding_tensor_scale,
-            weights.output_norm_ptr,
-            weights.lm_head_ptr,
-            weights.lm_head_scales_ptr,
-            weights.lm_head_tensor_scale,
-        )
-    };
+    ) = gpu
+        .weight_params()
+        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
 
     let near_cells = bindings0.far_at;
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, meta.valid_rows);
     let graph_eligible = !debug_trace
+        && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !gpu.graph_capture_failed
         && muse_decode_graph_eligible(position, near_cells, meta.valid_rows, far_needed);
@@ -2960,18 +3293,18 @@ fn run_muse_gpu_token(
             .token_ids
             .as_ref()
             .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-        gpu.session
-            .embed_tokens(
-                &[token_id as i32],
-                token_ids_dev,
-                embed_packed,
-                embed_scales,
-                bindings0.attn_norm_in,
-                vocab,
-                hidden_dim,
-                embed_tensor_scale,
-            )
-            .map_err(|err| EngineError::Gpu(format!("Muse GPU 임베딩 룩업 실패: {err}")))?;
+        engine_embed_tokens(
+            gpu,
+            &[token_id as i32],
+            token_ids_dev,
+            embed_packed,
+            embed_scales,
+            bindings0.attn_norm_in,
+            vocab,
+            hidden_dim,
+            embed_tensor_scale,
+        )
+        .map_err(|err| EngineError::Gpu(format!("Muse GPU 임베딩 룩업 실패: {err}")))?;
     }
     if debug_trace {
         let stats = gpu
@@ -3187,21 +3520,9 @@ fn run_muse_gpu_spec_window(
         lm_head_ptr,
         lm_head_scales_ptr,
         lm_head_tensor_scale,
-    ) = {
-        let weights = gpu
-            .weights
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-        (
-            weights.embedding_ptr,
-            weights.embedding_scales_ptr,
-            weights.embedding_tensor_scale,
-            weights.output_norm_ptr,
-            weights.lm_head_ptr,
-            weights.lm_head_scales_ptr,
-            weights.lm_head_tensor_scale,
-        )
-    };
+    ) = gpu
+        .weight_params()
+        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
 
     let mut token_ids = [0i32; MAX_STEP_ROWS];
     token_ids[0] = root_token as i32;
@@ -3221,6 +3542,7 @@ fn run_muse_gpu_spec_window(
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, rows);
     let verify_graph_eligible = gpu_verify_fast
+        && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !gpu.verify_graph_capture_failed
         && muse_verify_graph_eligible(position, near_cells, rows, far_needed);
@@ -3460,18 +3782,18 @@ fn run_muse_gpu_spec_window(
                 .token_ids
                 .as_ref()
                 .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-            gpu.session
-                .embed_tokens(
-                    &token_ids[..rows as usize],
-                    token_ids_dev,
-                    embed_packed,
-                    embed_scales,
-                    bindings0.attn_norm_in,
-                    vocab,
-                    hidden_dim,
-                    embed_tensor_scale,
-                )
-                .map_err(|err| EngineError::Gpu(format!("Muse 검증 임베딩 실패: {err}")))?;
+            engine_embed_tokens(
+                gpu,
+                &token_ids[..rows as usize],
+                token_ids_dev,
+                embed_packed,
+                embed_scales,
+                bindings0.attn_norm_in,
+                vocab,
+                hidden_dim,
+                embed_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse 검증 임베딩 실패: {err}")))?;
         }
         for layer in 0..MUSE_NUM_LAYERS {
             let layer_plan = MuseLayerPlan::from_index(layer);
@@ -3748,21 +4070,9 @@ fn run_muse_gpu_tree_window(
         lm_head_ptr,
         lm_head_scales_ptr,
         lm_head_tensor_scale,
-    ) = {
-        let weights = gpu
-            .weights
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-        (
-            weights.embedding_ptr,
-            weights.embedding_scales_ptr,
-            weights.embedding_tensor_scale,
-            weights.output_norm_ptr,
-            weights.lm_head_ptr,
-            weights.lm_head_scales_ptr,
-            weights.lm_head_tensor_scale,
-        )
-    };
+    ) = gpu
+        .weight_params()
+        .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
 
     let mut token_ids = [0i32; MAX_STEP_ROWS];
     for (slot, node) in token_ids.iter_mut().zip(tree.nodes.iter()) {
@@ -3817,6 +4127,7 @@ fn run_muse_gpu_tree_window(
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, span_rows);
     let tree_graph_eligible = rows as u32 == MUSE_TREE_VERIFY_GRAPH_ROWS
+        && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !far_needed
         && !gpu.tree_verify_graph_capture_failed;
@@ -4032,18 +4343,18 @@ fn run_muse_gpu_tree_window(
                 .token_ids
                 .as_ref()
                 .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-            gpu.session
-                .embed_tokens_device(
-                    rows,
-                    token_ids_dev,
-                    embed_packed,
-                    embed_scales,
-                    bindings0.attn_norm_in,
-                    vocab,
-                    hidden_dim,
-                    embed_tensor_scale,
-                )
-                .map_err(|err| EngineError::Gpu(format!("Muse DDTree 임베딩 실패: {err}")))?;
+            engine_embed_tokens(
+                gpu,
+                &token_ids[..rows as usize],
+                token_ids_dev,
+                embed_packed,
+                embed_scales,
+                bindings0.attn_norm_in,
+                vocab,
+                hidden_dim,
+                embed_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse DDTree 임베딩 실패: {err}")))?;
         }
         for layer in 0..MUSE_NUM_LAYERS {
             let layer_plan = MuseLayerPlan::from_index(layer);

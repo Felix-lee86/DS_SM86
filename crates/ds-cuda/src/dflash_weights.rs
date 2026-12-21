@@ -908,6 +908,24 @@ pub struct DflashVramWeights<'a> {
 }
 
 impl<'a> DflashVramWeights<'a> {
+    /// FITQ 드래프터 상태가 NVFP4 필드 자리에 보관하는 빈 자리표시자.
+    pub(crate) fn empty_for_fitq() -> Self {
+        Self {
+            _buffers: Vec::new(),
+            globals: DflashGlobalBindings {
+                fc: [DflashNvFp4Binding::default(); 5],
+                hidden_norm: 0,
+                norm: 0,
+                selector_hidden: 0,
+                selector_pred: 0,
+                selector_succ: 0,
+            },
+            layers: Vec::new(),
+            vram_bytes: 0,
+            shape: DflashShapeSpec::default(),
+        }
+    }
+
     /// `dflash.*`가 없는 팩이면 `Ok(None)`, 있으면 검증·적재한다.
     /// 부분 손상/형상 오류는 `Err`로 반환하며 호출자가 폴백을 결정한다.
     pub fn load_if_present(

@@ -581,3 +581,59 @@ extern "C" __global__ void muse_qk_prep_kernel(
         out[base + j] = y;
     }
 }
+
+// FITQ 임베딩(BF16 exact) → FP32 잔차 변환 헬퍼.
+extern "C" __global__ void bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out, int32_t n
+) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<int64_t>(n)) {
+        out[i] = __bfloat162float(x[i]);
+    }
+}
+
+// FITQ LM-head 로짓 후처리: `out = cap * tanh(x * scale / cap)` (cap<=0이면 scale만).
+extern "C" __global__ void fitq_logit_scale_softcap_kernel(
+    float* __restrict__ x, int32_t n, float scale, float cap
+) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<int64_t>(n)) return;
+    const float y = x[i] * scale;
+    x[i] = (cap > 0.0f) ? cap * tanhf(y / cap) : y;
+}
+
+// FITQ BF16 임베딩 테이블에서 토큰 행을 FP32로 룩업한다(무정규화, DFlash 블록 임베딩용).
+extern "C" __global__ void fitq_bf16_lookup_rows_kernel(
+    const int32_t* __restrict__ token_ids,
+    const __nv_bfloat16* __restrict__ table,
+    float* __restrict__ out,
+    int32_t rows, int32_t vocab, int32_t hidden
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || hidden <= 0) return;
+    const int32_t tok = token_ids[row];
+    float* dst = out + static_cast<int64_t>(row) * hidden;
+    if (tok < 0 || tok >= vocab) {
+        for (int32_t i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = 0.0f;
+        return;
+    }
+    const __nv_bfloat16* src = table + static_cast<int64_t>(tok) * hidden;
+    for (int32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+        dst[i] = __bfloat162float(src[i]);
+    }
+}
+
+// FP32 평면 [rows, cols]를 BF16 목적 행렬의 지정 열 오프셋에 행 간격(dst_stride)으로 기록.
+extern "C" __global__ void fitq_f32_plane_to_bf16_strided_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t rows, int32_t cols, int32_t dst_stride, int32_t dst_col_off
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(rows) * cols;
+    if (idx >= total) return;
+    const int32_t r = static_cast<int32_t>(idx / cols);
+    const int32_t c = static_cast<int32_t>(idx - static_cast<int64_t>(r) * cols);
+    dst[static_cast<int64_t>(r) * dst_stride + dst_col_off + c] =
+        __float2bfloat16_rn(src[idx]);
+}

@@ -1326,6 +1326,7 @@ struct CliArgs {
     bind: Option<String>,
     model_kind: Option<String>,
     model_path: Option<String>,
+    drafter_path: Option<String>,
     lego_kv: Option<String>,
     help: bool,
 }
@@ -1351,6 +1352,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
             "--bind" => out.bind = Some(take_value("--bind")?),
             "--model-kind" => out.model_kind = Some(take_value("--model-kind")?),
             "--model-path" => out.model_path = Some(take_value("--model-path")?),
+            "--drafter-path" => out.drafter_path = Some(take_value("--drafter-path")?),
             "--lego-kv" => out.lego_kv = Some(take_value("--lego-kv")?),
             other => return Err(format!("알 수 없는 인자: {other}")),
         }
@@ -1532,6 +1534,23 @@ fn load_tokenizer(
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("fitq"))
+                .unwrap_or(false)
+            {
+                if let Some(parent) = path.parent() {
+                    let sibling = parent.join("tokenizer.json");
+                    if sibling.is_file() {
+                        return Tokenizer::from_file(&sibling).map_err(|e| {
+                            format!("토크나이저 로드 실패({}): {e}", sibling.display())
+                        });
+                    }
+                }
+                return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
+                    .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
+            }
             if let Some(pack) = weight_pack {
                 let embedded = match pack {
                     WeightPack::Basalt(pack) => embedded_tokenizer(pack)?,
@@ -1582,13 +1601,28 @@ fn is_muse_vram_weights_pack(pack: &WeightPack) -> bool {
 fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
+    drafter_path: Option<&str>,
 ) -> Result<(InferenceEngine, Tokenizer), String> {
-    let weight_pack = match cfg.model_path.as_deref().map(Path::new) {
-        Some(path) if is_weight_pack_path(path) => Some(
-            WeightPack::open(path)
-                .map_err(|e| format!("가중치 팩 로드 실패({}): {e}", path.display()))?,
-        ),
-        _ => None,
+    let fitq_target_path = cfg
+        .model_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("fitq"))
+                .unwrap_or(false)
+        });
+    let weight_pack = if fitq_target_path.is_some() {
+        None
+    } else {
+        match cfg.model_path.as_deref().map(Path::new) {
+            Some(path) if is_weight_pack_path(path) => Some(
+                WeightPack::open(path)
+                    .map_err(|e| format!("가중치 팩 로드 실패({}): {e}", path.display()))?,
+            ),
+            _ => None,
+        }
     };
     let tokenizer = load_tokenizer(cfg, weight_pack.as_ref())?;
     let pack = PackHeader {
@@ -1608,6 +1642,40 @@ fn load_engine(
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
     if let Some(pack) = &weight_pack {
         engine = engine.with_pack_info(LoadedPackInfo::from_weight_pack(pack));
+    }
+    if let Some(target_path) = fitq_target_path {
+        if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
+            let target = ds_core::FitqFile::open(target_path)
+                .map_err(|e| format!("FITQ 타깃 열기 실패({}): {e}", target_path.display()))?;
+            let drafter_path = drafter_path
+                .map(str::to_string)
+                .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
+                .filter(|s| !s.trim().is_empty());
+            let drafter = match drafter_path {
+                Some(dp) => Some(
+                    ds_core::FitqFile::open(&dp)
+                        .map_err(|e| format!("FITQ 드래프터 열기 실패({dp}): {e}"))?,
+                ),
+                None => None,
+            };
+            match engine.load_muse_fitq_weights(target, drafter) {
+                Ok(()) => {
+                    eprintln!(
+                        "FITQ 가중치 VRAM 업로드 완료(.fitq): {} B",
+                        engine.vram_weights_bytes()
+                    );
+                    if let Err(err) = engine.warmup_gpu_decode() {
+                        eprintln!("FITQ GPU 워밍업 경고(무시하고 계속): {err}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "FITQ 가중치 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
+                    );
+                    engine = engine.with_backend(ExecutionBackend::CpuSim);
+                }
+            }
+        }
     }
     if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
         match weight_pack.as_ref() {
@@ -1651,7 +1719,7 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--model-path <path>] [--lego-kv on|off]";
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off]";
 
 #[tokio::main]
 async fn main() {
@@ -1684,7 +1752,12 @@ async fn main() {
         None => ModelKind::Muse,
     };
     let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
-    let (engine, tokenizer) = match load_engine(&cfg, kind) {
+    let drafter_override = cli
+        .drafter_path
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| std::env::var("DS_DRAFTER_PATH").ok());
+    let (engine, tokenizer) = match load_engine(&cfg, kind, drafter_override.as_deref()) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
@@ -2177,7 +2250,7 @@ mod tests {
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
 
-        let (engine, _) = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
+        let (engine, _) = load_engine(&cfg, ModelKind::Muse, None).expect("v2 팩 엔진 로드");
         let info = engine.pack_info().expect("팩 메타");
         assert_eq!(info.format, "basalt");
         assert_eq!(info.format_version, 2);
@@ -2241,7 +2314,7 @@ mod tests {
         cfg.max_context = 128;
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
-        let (engine, _) = load_engine(&cfg, ModelKind::Muse).expect("ds86 엔진 로드");
+        let (engine, _) = load_engine(&cfg, ModelKind::Muse, None).expect("ds86 엔진 로드");
         let info = engine.pack_info().expect("팩 메타");
         assert_eq!(info.format, "ds86");
         assert_eq!(info.format_version, 1);
@@ -2273,7 +2346,7 @@ mod tests {
         cfg.max_context = 128;
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
-        let (_, tokenizer) = load_engine(&cfg, ModelKind::Muse).expect("ds86 토크나이저 로드");
+        let (_, tokenizer) = load_engine(&cfg, ModelKind::Muse, None).expect("ds86 토크나이저 로드");
         let expected = Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON).unwrap();
         assert_eq!(
             tokenizer.encode("hi").unwrap(),

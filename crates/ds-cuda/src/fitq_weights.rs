@@ -1,0 +1,607 @@
+//! FITQ(`.fitq`) 가중치 VRAM 로더.
+//!
+//! - [`FitqVramWeights`]: 52층 본체 + 임베딩(BF16 exact) + LM-head(plain8) +
+//!   회전 부호 벡터를 단일 VRAM 버퍼로 업로드하고 레이어 바인딩을 만든다.
+//! - [`FitqDrafterWeights`]: DFlash2 5층 드래프터(fc/5L/conv_proj/selector)를
+//!   같은 레이아웃으로 적재한다. selector 코드북(plain8 룩업)은 적재 시 BF16으로
+//!   디코드한다.
+//! - [`FitqProjBinding`]: `fitq_sm86.cu` GEMM 1건의 디바이스 포인터/스칼라.
+
+use std::collections::HashMap;
+
+use ds_core::fitq_pack::{FitqCodeType, FitqFile, FitqKind, FitqTensorMeta};
+
+use crate::driver::{CUcontext, CudaDriver, DeviceBuf, CU_STREAM_NON_BLOCKING};
+use crate::muse_gpu_exec::{
+    MuseLayerBindings, MuseProjection, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE,
+    MUSE_NUM_LAYERS, MUSE_PROJECTION_COUNT,
+};
+use crate::muse_weights::MUSE_VOCAB_SIZE;
+
+/// `fitq_sm86.cu` GEMM 코드 모드(0=t4, 1=t2, 2=plain8).
+pub const FITQ_MODE_T4: u8 = 0;
+pub const FITQ_MODE_T2: u8 = 1;
+pub const FITQ_MODE_PLAIN8: u8 = 2;
+
+/// FITQ 선형 1건의 디바이스 바인딩.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitqProjBinding {
+    pub streams: u64,
+    pub s_row: u64,
+    pub out_signs: u64,
+    pub sign_in: u64,
+    pub n: u32,
+    pub k: u32,
+    pub unit: f32,
+    pub mode: u8,
+    pub rot_in: u32,
+    pub rot_out: u32,
+}
+
+impl Default for FitqProjBinding {
+    fn default() -> Self {
+        Self {
+            streams: 0,
+            s_row: 0,
+            out_signs: 0,
+            sign_in: 0,
+            n: 0,
+            k: 0,
+            unit: 1.0,
+            mode: FITQ_MODE_T4,
+            rot_in: 1,
+            rot_out: 1,
+        }
+    }
+}
+
+struct PartPtrs {
+    map: HashMap<(String, String), u64>,
+}
+
+impl PartPtrs {
+    fn part(&self, tensor: &str, part: &str) -> Result<u64, String> {
+        self.map
+            .get(&(tensor.to_string(), part.to_string()))
+            .copied()
+            .ok_or_else(|| format!("FITQ VRAM 파트 누락: {tensor}.{part}"))
+    }
+
+    fn opt(&self, tensor: &str, part: &str) -> u64 {
+        self.map
+            .get(&(tensor.to_string(), part.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+fn align_up(v: u64, a: u64) -> Result<u64, String> {
+    if a == 0 || !a.is_power_of_two() {
+        return Err(format!("정렬 단위 오류: {a}"));
+    }
+    Ok((v.checked_add(a - 1).ok_or("정렬 오버플로")?) & !(a - 1))
+}
+
+/// FitqFile의 모든 파트(또는 skip/헤드 패딩)를 단일 VRAM 버퍼에 업로드한다.
+fn upload_parts<'a>(
+    driver: &'a CudaDriver,
+    context: CUcontext,
+    file: &FitqFile,
+    skip_tensor: Option<&str>,
+    pad_head: bool,
+    adjust_pre_norms: bool,
+) -> Result<(DeviceBuf<'a>, PartPtrs, u64), String> {
+    if context.is_null() {
+        return Err("FITQ 적재 CUDA 컨텍스트 null".into());
+    }
+    driver
+        .ctx_set_current(context)
+        .map_err(|e| format!("FITQ 컨텍스트 설정 실패: {e}"))?;
+    let stream = driver
+        .stream_create(CU_STREAM_NON_BLOCKING)
+        .map_err(|e| format!("FITQ 스트림 생성 실패: {e}"))?;
+    let head_name = file.header().names.as_ref().map(|n| n.head.clone());
+    struct Plan {
+        tensor: String,
+        part: String,
+        src_nbytes: u64,
+        dst_off: u64,
+        dst_nbytes: u64,
+    }
+    let mut plans = Vec::new();
+    let mut cursor = 0u64;
+    for (tname, meta) in file.tensors() {
+        if skip_tensor == Some(tname.as_str()) {
+            continue;
+        }
+        for (pname, part) in &meta.parts {
+            let pad_this = pad_head
+                && head_name.as_deref() == Some(tname.as_str())
+                && matches!(pname.as_str(), "u8" | "s_row");
+            let dst_nbytes = if pad_this {
+                if pname == "u8" {
+                    let k = *meta.shape.get(1).ok_or("FITQ LM-head shape 누락")?;
+                    MUSE_VOCAB_SIZE
+                        .checked_mul(k)
+                        .ok_or("FITQ LM-head 패딩 크기 오버플로")?
+                } else {
+                    MUSE_VOCAB_SIZE.checked_mul(2).ok_or("FITQ LM-head s_row 크기 오버플로")?
+                }
+            } else {
+                part.nbytes
+            };
+            let off = align_up(cursor, 256)?;
+            cursor = off
+                .checked_add(dst_nbytes)
+                .ok_or("FITQ VRAM 오프셋 오버플로")?;
+            plans.push(Plan {
+                tensor: tname.clone(),
+                part: pname.clone(),
+                src_nbytes: part.nbytes,
+                dst_off: off,
+                dst_nbytes,
+            });
+        }
+    }
+    if cursor == 0 {
+        return Err("FITQ 업로드할 파트가 없음".into());
+    }
+    let total = usize::try_from(cursor).map_err(|_| "FITQ VRAM 크기 usize 초과")?;
+    let buf = driver
+        .mem_alloc(total)
+        .map_err(|e| format!("FITQ VRAM {total} B 할당 실패: {e}"))?;
+    let base = buf.as_raw();
+    let mut map = HashMap::with_capacity(plans.len());
+    let zero_pad_max = 1usize << 20;
+    let zeros = vec![0u8; zero_pad_max];
+    for p in plans {
+        let bytes = file
+            .part_bytes(&p.tensor, &p.part)
+            .map_err(|e| format!("FITQ 파트 조회 실패 {}.{}: {e}", p.tensor, p.part))?;
+        if bytes.len() as u64 != p.src_nbytes {
+            return Err(format!(
+                "FITQ 파트 길이 불일치 {}.{}: {} != {}",
+                p.tensor,
+                p.part,
+                bytes.len(),
+                p.src_nbytes
+            ));
+        }
+        let adjusted;
+        let src: &[u8] = if adjust_pre_norms
+            && p.part == "data"
+            && (p.tensor.ends_with("input_layernorm.weight")
+                || p.tensor.ends_with("pre_feedforward_layernorm.weight"))
+        {
+            adjusted = add_one_bf16(bytes);
+            &adjusted
+        } else {
+            bytes
+        };
+        driver
+            .memcpy_h2d_async_at(base + p.dst_off, src, &stream)
+            .map_err(|e| format!("FITQ 파트 H2D 실패 {}.{}: {e}", p.tensor, p.part))?;
+        if p.dst_nbytes > p.src_nbytes {
+            let mut remain = (p.dst_nbytes - p.src_nbytes) as usize;
+            let mut off = p.dst_off + p.src_nbytes;
+            while remain > 0 {
+                let chunk = remain.min(zeros.len());
+                driver
+                    .memcpy_h2d_async_at(base + off, &zeros[..chunk], &stream)
+                    .map_err(|e| format!("FITQ 패딩 H2D 실패: {e}"))?;
+                off += chunk as u64;
+                remain -= chunk;
+            }
+        }
+        map.insert((p.tensor, p.part), base + p.dst_off);
+    }
+    driver
+        .stream_synchronize(&stream)
+        .map_err(|e| format!("FITQ H2D 동기화 실패: {e}"))?;
+    Ok((buf, PartPtrs { map }, cursor))
+}
+
+fn proj_binding(
+    file: &FitqFile,
+    ptrs: &PartPtrs,
+    name: &str,
+) -> Result<FitqProjBinding, String> {
+    let meta: &FitqTensorMeta = file
+        .tensor(name)
+        .ok_or_else(|| format!("FITQ 텐서 누락: {name}"))?;
+    if meta.shape.len() != 2 {
+        return Err(format!("FITQ 선형 shape 랭크 오류: {name}"));
+    }
+    let (mode, unit) = match &meta.kind {
+        FitqKind::Packed { tier } => match tier {
+            FitqCodeType::T4 => (FITQ_MODE_T4, meta.unit.ok_or("FITQ unit 누락")? as f32),
+            FitqCodeType::T2 => (FITQ_MODE_T2, meta.unit.ok_or("FITQ unit 누락")? as f32),
+            other => {
+                return Err(format!(
+                    "FITQ 코드 타입 미지원(커널 t4/t2만): {name} = {}",
+                    other.name()
+                ))
+            }
+        },
+        FitqKind::Plain8 => (FITQ_MODE_PLAIN8, 1.0f32),
+        other => {
+            return Err(format!(
+                "FITQ 선형 kind 오류: {name} = {other:?}"
+            ))
+        }
+    };
+    let primary = if mode == FITQ_MODE_PLAIN8 { "u8" } else { "streams" };
+    let streams = ptrs.part(name, primary)?;
+    let s_row = ptrs.part(name, "s_row")?;
+    let out_signs = ptrs.opt(name, "out_signs");
+    let sign_in = match &meta.sign_ref {
+        Some(sign_name) => ptrs.part(sign_name, "bits")?,
+        None => 0,
+    };
+    let n = u32::try_from(meta.shape[0]).map_err(|_| "FITQ N 범위 초과")?;
+    let k = u32::try_from(meta.shape[1]).map_err(|_| "FITQ K 범위 초과")?;
+    let rot_in = u32::try_from(meta.rot_in).map_err(|_| "FITQ rot_in 범위 초과")?;
+    let rot_out = u32::try_from(meta.rot_out).map_err(|_| "FITQ rot_out 범위 초과")?;
+    if rot_in != 1 && sign_in == 0 {
+        return Err(format!("FITQ {name}: rot_in>1인데 입력 부호 벡터 누락"));
+    }
+    if rot_out > 1 && out_signs == 0 {
+        return Err(format!("FITQ {name}: rot_out>1인데 out_signs 누락"));
+    }
+    Ok(FitqProjBinding {
+        streams,
+        s_row,
+        out_signs,
+        sign_in,
+        n,
+        k,
+        unit,
+        mode,
+        rot_in,
+        rot_out,
+    })
+}
+
+fn exact_ptr(file: &FitqFile, ptrs: &PartPtrs, name: &str) -> Result<u64, String> {
+    let meta = file
+        .tensor(name)
+        .ok_or_else(|| format!("FITQ 텐서 누락: {name}"))?;
+    if !matches!(meta.kind, FitqKind::Exact { .. }) {
+        return Err(format!("FITQ exact 아님: {name}"));
+    }
+    ptrs.part(name, "data")
+}
+
+
+fn add_one_bf16(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for chunk in bytes.chunks_exact(2) {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let v = f32::from_bits((bits as u32) << 16) + 1.0f32;
+        let vb = v.to_bits();
+        let rounding = 0x7fff + ((vb >> 16) & 1);
+        let b = (vb.wrapping_add(rounding) >> 16) as u16;
+        out.extend_from_slice(&b.to_le_bytes());
+    }
+    out
+}
+
+/// FITQ 타깃(52층 본체) VRAM 가중치.
+pub struct FitqVramWeights<'a> {
+    _buf: DeviceBuf<'a>,
+    pub file: FitqFile,
+    pub layers: Vec<MuseLayerBindings>,
+    pub embedding_ptr: Option<u64>,
+    pub output_norm_ptr: u64,
+    pub lm_head: FitqProjBinding,
+    pub vram_bytes: u64,
+    pub model_type: String,
+    pub config_sha256: String,
+}
+
+impl<'a> FitqVramWeights<'a> {
+    /// FITQ 타깃 파일을 검증·업로드한다. `embed_on_host`면 2.5GiB 임베딩을 VRAM에 올리지 않는다.
+    pub fn load(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        file: FitqFile,
+        embed_on_host: bool,
+    ) -> Result<Self, String> {
+        let names = file
+            .header()
+            .names
+            .clone()
+            .ok_or("FITQ meta.names 누락")?;
+        if names.layers.is_empty() || names.embedding.is_empty() || names.head.is_empty() {
+            return Err("FITQ meta.names 빈 값".into());
+        }
+        let embedding_name = names.embedding.clone();
+        let head_name = names.head.clone();
+        let skip = if embed_on_host {
+            Some(embedding_name.as_str())
+        } else {
+            None
+        };
+        let (buf, ptrs, vram_bytes) = upload_parts(driver, context, &file, skip, true, true)?;
+        let embedding_ptr = if embed_on_host {
+            None
+        } else {
+            Some(exact_ptr(&file, &ptrs, &embedding_name)?)
+        };
+        let output_norm_ptr = exact_ptr(&file, &ptrs, "model.language_model.norm.weight")?;
+        let mut lm_head = proj_binding(&file, &ptrs, &head_name)?;
+        lm_head.n = MUSE_VOCAB_SIZE as u32;
+
+        let layer_prefix = names.layers.clone();
+        let mut layers = Vec::with_capacity(MUSE_NUM_LAYERS as usize);
+        for l in 0..MUSE_NUM_LAYERS {
+            let p = format!("{layer_prefix}{l}.");
+            let mut b = MuseLayerBindings::default();
+            b.fitq_enabled = true;
+            b.attn_norm_weight = exact_ptr(&file, &ptrs, &format!("{p}input_layernorm.weight"))?;
+            b.post_attention_norm_weight =
+                exact_ptr(&file, &ptrs, &format!("{p}post_attention_layernorm.weight"))?;
+            b.ffn_norm_weight =
+                exact_ptr(&file, &ptrs, &format!("{p}pre_feedforward_layernorm.weight"))?;
+            b.post_ffw_norm_weight =
+                exact_ptr(&file, &ptrs, &format!("{p}post_feedforward_layernorm.weight"))?;
+            let slots: [(MuseProjection, &str); MUSE_PROJECTION_COUNT] = [
+                (MuseProjection::Q, "self_attn.q_proj.weight"),
+                (MuseProjection::K, "self_attn.k_proj.weight"),
+                (MuseProjection::V, "self_attn.v_proj.weight"),
+                (MuseProjection::O, "self_attn.o_proj.weight"),
+                (MuseProjection::Gate, "mlp.gate_proj.weight"),
+                (MuseProjection::Up, "mlp.up_proj.weight"),
+                (MuseProjection::Down, "mlp.down_proj.weight"),
+                (MuseProjection::AttnGate, "self_attn.gate_proj.weight"),
+            ];
+            for (slot, suffix) in slots {
+                let name = format!("{p}{suffix}");
+                b.fitq_projs[slot as usize] = proj_binding(&file, &ptrs, &name)?;
+            }
+            layers.push(b);
+        }
+        let model_type = file
+            .model_type()
+            .unwrap_or("muse_glimmer")
+            .to_string();
+        let config_sha256 = file
+            .header()
+            .config_sha256
+            .clone()
+            .or_else(|| file.header().model_type.clone())
+            .unwrap_or_default();
+        // LM-head는 plain8, 임베딩은 BF16, 나머지 packed t4 검증.
+        if lm_head.mode != FITQ_MODE_PLAIN8 || lm_head.rot_out != 1 {
+            return Err("FITQ LM-head plain8/rot_out=1 계약 위반".into());
+        }
+        Ok(Self {
+            _buf: buf,
+            file,
+            layers,
+            embedding_ptr,
+            output_norm_ptr,
+            lm_head,
+            vram_bytes,
+            model_type,
+            config_sha256,
+        })
+    }
+
+    pub fn layer(&self, index: usize) -> Option<&MuseLayerBindings> {
+        self.layers.get(index)
+    }
+
+    /// 호스트 임베딩 모드에서 선택 토큰의 BF16 행 바이트 슬라이스.
+    pub fn embedding_host_row(&self, token: u32) -> Option<&[u8]> {
+        let name = self.file.header().names.as_ref()?.embedding.as_str();
+        let meta = self.file.tensor(name)?;
+        let k = *meta.shape.get(1)? as usize;
+        let bytes = self.file.primary_bytes(name).ok()?;
+        let start = token as usize * k * 2;
+        let end = start + k * 2;
+        bytes.get(start..end)
+    }
+}
+
+/// FITQ DFlash2 드래프터 레이어 1개 바인딩.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitqDrafterLayer {
+    pub attn_norm: u64,
+    pub post_attention_norm: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub attn_conv_base: u64,
+    pub attn_conv: FitqProjBinding,
+    pub ffn_conv_base: u64,
+    pub ffn_conv: FitqProjBinding,
+    pub attn_q: FitqProjBinding,
+    pub attn_k: FitqProjBinding,
+    pub attn_v: FitqProjBinding,
+    pub attn_o: FitqProjBinding,
+    pub ffn_gate: FitqProjBinding,
+    pub ffn_up: FitqProjBinding,
+    pub ffn_down: FitqProjBinding,
+}
+
+/// FITQ DFlash2 드래프터 VRAM 가중치.
+pub struct FitqDrafterWeights<'a> {
+    _buf: DeviceBuf<'a>,
+    _codebook_bufs: Vec<DeviceBuf<'a>>,
+    pub file: FitqFile,
+    pub fc: FitqProjBinding,
+    pub hidden_norm: u64,
+    pub norm: u64,
+    pub selector_hidden: FitqProjBinding,
+    pub selector_pred: u64,
+    pub selector_succ: u64,
+    pub layers: Vec<FitqDrafterLayer>,
+    pub vram_bytes: u64,
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x3ff) as u32;
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = 127 - 14;
+            let mut f = frac;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            (sign << 31) | ((e as u32) << 23) | (f << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | 0x7f80_0000 | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        // NaN는 조용한 NaN로 보존
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding = 0x7fff + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding) >> 16) as u16
+}
+
+/// plain8 `[rows, cols]`(u8, s_row fp16)을 BF16 행렬로 CPU 디코드한다.
+fn decode_plain8_to_bf16(meta: &FitqTensorMeta, bytes_u8: &[u8], bytes_s: &[u8]) -> Result<Vec<u8>, String> {
+    if meta.shape.len() != 2 {
+        return Err("검색 plain8 shape 오류".into());
+    }
+    let rows = meta.shape[0] as usize;
+    let cols = meta.shape[1] as usize;
+    if bytes_u8.len() < rows * cols || bytes_s.len() < rows * 2 {
+        return Err("검색 plain8 파트 크기 부족".into());
+    }
+    let mut out = Vec::with_capacity(rows * cols * 2);
+    for r in 0..rows {
+        let sbits = u16::from_le_bytes([bytes_s[r * 2], bytes_s[r * 2 + 1]]);
+        let scale = f16_to_f32(sbits);
+        let row = &bytes_u8[r * cols..(r + 1) * cols];
+        for &u in row {
+            let v = scale * (u as i32 - 128) as f32;
+            out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+impl<'a> FitqDrafterWeights<'a> {
+    pub fn load(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        file: FitqFile,
+    ) -> Result<Self, String> {
+        let names = file.header().names.clone().ok_or("FITQ drafter names 누락")?;
+        let (buf, ptrs, vram_bytes) = upload_parts(driver, context, &file, None, false, false)?;
+        let fc = proj_binding(&file, &ptrs, "fc.weight")?;
+        let hidden_norm = exact_ptr(&file, &ptrs, "hidden_norm.weight")?;
+        let norm = exact_ptr(&file, &ptrs, "norm.weight")?;
+        let selector_hidden =
+            proj_binding(&file, &ptrs, "candidate_selector.hidden_projection.weight")?;
+        let prefix = names.layers.clone();
+        let mut layers = Vec::with_capacity(5);
+        for l in 0..5 {
+            let p = format!("{prefix}{l}.");
+            layers.push(FitqDrafterLayer {
+                attn_norm: exact_ptr(&file, &ptrs, &format!("{p}input_layernorm.weight"))?,
+                post_attention_norm: exact_ptr(
+                    &file,
+                    &ptrs,
+                    &format!("{p}post_attention_layernorm.weight"),
+                )?,
+                q_norm: exact_ptr(&file, &ptrs, &format!("{p}self_attn.q_norm.weight"))?,
+                k_norm: exact_ptr(&file, &ptrs, &format!("{p}self_attn.k_norm.weight"))?,
+                attn_conv_base: exact_ptr(
+                    &file,
+                    &ptrs,
+                    &format!("{p}attention_conv.base_kernel"),
+                )?,
+                attn_conv: proj_binding(
+                    &file,
+                    &ptrs,
+                    &format!("{p}attention_conv.kernel_projection.weight"),
+                )?,
+                ffn_conv_base: exact_ptr(&file, &ptrs, &format!("{p}mlp_conv.base_kernel"))?,
+                ffn_conv: proj_binding(
+                    &file,
+                    &ptrs,
+                    &format!("{p}mlp_conv.kernel_projection.weight"),
+                )?,
+                attn_q: proj_binding(&file, &ptrs, &format!("{p}self_attn.q_proj.weight"))?,
+                attn_k: proj_binding(&file, &ptrs, &format!("{p}self_attn.k_proj.weight"))?,
+                attn_v: proj_binding(&file, &ptrs, &format!("{p}self_attn.v_proj.weight"))?,
+                attn_o: proj_binding(&file, &ptrs, &format!("{p}self_attn.o_proj.weight"))?,
+                ffn_gate: proj_binding(&file, &ptrs, &format!("{p}mlp.gate_proj.weight"))?,
+                ffn_up: proj_binding(&file, &ptrs, &format!("{p}mlp.up_proj.weight"))?,
+                ffn_down: proj_binding(&file, &ptrs, &format!("{p}mlp.down_proj.weight"))?,
+            });
+        }
+        // selector 코드북(pred/succ)은 plain8 룩업 테이블이므로 적재 시 BF16으로 디코드한다.
+        let mut _codebook_bufs = Vec::new();
+        let decode_book = |name: &str,
+                           bufs: &mut Vec<DeviceBuf<'a>>|
+         -> Result<u64, String> {
+            let meta = file
+                .tensor(name)
+                .ok_or_else(|| format!("FITQ 코드북 누락: {name}"))?;
+            let u8 = file
+                .part_bytes(name, "u8")
+                .map_err(|e| format!("FITQ 코드북 u8 조회 실패 {name}: {e}"))?;
+            let sr = file
+                .part_bytes(name, "s_row")
+                .map_err(|e| format!("FITQ 코드북 s_row 조회 실패 {name}: {e}"))?;
+            let decoded = decode_plain8_to_bf16(meta, u8, sr)?;
+            let dev = driver
+                .mem_alloc(decoded.len())
+                .map_err(|e| format!("FITQ 코드북 VRAM 할당 실패 {name}: {e}"))?;
+            let stream = driver
+                .stream_create(CU_STREAM_NON_BLOCKING)
+                .map_err(|e| format!("FITQ 코드북 스트림 실패: {e}"))?;
+            dev.copy_from_host(&decoded, &stream)
+                .map_err(|e| format!("FITQ 코드북 복사 실패 {name}: {e}"))?;
+            stream
+                .synchronize()
+                .map_err(|e| format!("FITQ 코드북 동기화 실패 {name}: {e}"))?;
+            let ptr = dev.as_raw();
+            bufs.push(dev);
+            Ok(ptr)
+        };
+        let selector_pred = decode_book(
+            "candidate_selector.predecessor_codebook",
+            &mut _codebook_bufs,
+        )?;
+        let selector_succ = decode_book(
+            "candidate_selector.successor_codebook",
+            &mut _codebook_bufs,
+        )?;
+        Ok(Self {
+            _buf: buf,
+            _codebook_bufs,
+            file,
+            fc,
+            hidden_norm,
+            norm,
+            selector_hidden,
+            selector_pred,
+            selector_succ,
+            layers,
+            vram_bytes,
+        })
+    }
+}
+
+// MUSE_HIDDEN_SIZE/MUSE_INTERMEDIATE_SIZE가 드래프터 계약과 동일함을 컴파일 타임 확인.
+const _: () = assert!(MUSE_HIDDEN_SIZE == 6656);
+const _: () = assert!(MUSE_INTERMEDIATE_SIZE == 19968);

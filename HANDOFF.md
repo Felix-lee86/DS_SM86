@@ -1,38 +1,48 @@
-# DS_SM86 HANDOFF (FITQ SM86 커널 — `feat/fitq-sm86-kernels`)
+# DS_SM86 HANDOFF (FITQ E2E 배선 — `feat/fitq-e2e-wire`)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq-sm86-kernels` (base `feat/fitq-only` `a2731ec`).
-- 신규 `kernels/sm86/fitq_sm86.cu`:
-  - `fitq_fht_quant_i8_kernel`, `fitq_rmsnorm_fht_quant_i8_kernel`,
-    `fitq_swiglu_fht_quant_i8_kernel` (rot_in=512/4096, 행별 동적 INT8 + amax).
-  - `fitq_packed_t4_mma_kernel`, `fitq_packed_t2_mma_kernel`,
-    `fitq_plain8_mma_kernel` (`mma.sync.m16n8k32.s8`, M=1/16/32,
-    rot_out=128 역-FHT / rot_out=1 패스스루, BN=128).
-  - `fitq_i8_row_sum_kernel` (에필로그 Σa 헬퍼).
-- 신규 `scripts/cuda_tests/test_fitq_sm86.cu`: FORMAT.md 19/19 벡터,
-  FHT/RMSNorm/SwiGLU 양자화, GEMM 18/18 케이스 PASS.
-- 검증: `fitq_sm86.cubin` spill bytes 0 (7개 함수 모두), compute-sanitizer
-  memcheck 0 errors.
-- RTX 3090(GPU0) M=16 실효 대역폭:
-  - t4 q_proj [4096,6656] 49.9 GB/s, gate/up [19968,6656] 227.1 GB/s,
-    down [6656,19968] 83.3 GB/s.
-  - t2 드래프터 fc [6656,33280] 57.2 GB/s, gate/up [19968,6656] 164.9 GB/s,
-    down [6656,19968] 57.1 GB/s, q_proj [4096,6656] 34.3 GB/s.
+- 브랜치 `feat/fitq-e2e-wire` (base `feat/fitq-only` `9f0d7bc`).
+- FITQ E2E 추론 경로 연결 완료:
+  - `crates/ds-cuda/src/fitq_weights.rs`: `.fitq` 타깃/드래프터 VRAM 로더
+    (단일 compact 업로드, lm_head plain8 202112행 패딩, 레이어 pre-norm +1 BF16
+    보정, selector 코드북 plain8→BF16 디코드).
+  - `crates/ds-cuda/src/fitq_gpu_exec.rs`: LM-head logit scale/softcap 상수 및
+    드래프터 스크래치 레이아웃 헬퍼.
+  - `crates/ds-cuda/src/muse_gpu_exec.rs`: `MuseLayerBindings.fitq_enabled`로
+    52L 프로젝션/Norm/SwiGLU 호출을 `fitq_sm86.cu` 7개 커널로 디스패치,
+    기존 SWA/Global/트리 어텐션·KV 경로는 그대로 재사용. `fitq_sm86.cu` 미수정.
+    임베딩(무가중 RMSNorm) 및 LM-head(`output_multiplier`×softcap) 후처리,
+    FITQ DFlash2 드래프터 5L/fc/conv_proj/selector 배선.
+  - `crates/ds-models/src/engine.rs`: `.fitq` 적재, `--drafter-path`/`DS_DRAFTER_PATH`,
+    `DS_EMBED_ON_HOST=1` 호스트 임베딩, `online_collect` verify 훅(try_push).
+  - `crates/ds-server/src/main.rs`: `.fitq` 자동 감지 + sibling tokenizer 로드 +
+    `--drafter-path` CLI.
+- 검증 (Linux 서버 GPU0 RTX 3090):
+  - `cargo test --workspace --offline` 403 PASS, 경고 0.
+  - 실물 `Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq` +
+    `DFlash2-FITQ-t2/drafter.fitq` (VRAM 임베딩) 로드 후 포트 18096에서
+    한국어/JSON/Python T=0 정상 출력, U+FFFD 0.
+  - `DS_EMBED_ON_HOST=1` + `DFlash2-FITQ-t4/drafter.fitq` 조합도 ready/생성 확인.
+  - `DS_ONLINE_COLLECT=1`에서 verify 표본 shard 생성 확인.
+  - `:8096` 운영 서버 원복 완료 (`CUDA_VISIBLE_DEVICES=0 DS_SPEC_DECODE=1`,
+    `/health 200 ready=true`, GPU1 무접촉).
 
 ## 2. 확정된 결정
-- t4는 q∈[0,57]이라 signed int8 그대로 사용(c256=7296); t2/plain8은 `^0x80`
-  변환 후 c256'=-421/0.
-- GEMM CTA는 M16×N128, 256스레드(8워프×2 n8타일). rot_out 역-FHT를
-  CTA 내부 공유메모리에서 처리하도록 N타일 128 고정.
-- 디코딩 스텝은 워프/스레드가 타일 워드를 공유해 L1 브로드캐스트로 읽음.
+- FITQ GEMM/Norm/SwiGLU는 `fitq_sm86.cu` 원 시그니처만 사용(커널 수정 금지).
+- Muse sandwich pre-norm(1+w)은 적재 시 pre-norm 가중치에 +1 BF16 보정으로 맞춤.
+- LM-head는 plain8 `fitq_plain8_mma_kernel` + `fitq_logit_scale_softcap_kernel`.
+- 드래프터 selector 코드북(plain8 룩업)은 적재 시 CPU에서 BF16으로 디코드.
 
 ## 3. 실패한 시도 (재시도 금지)
-- t4/t2 윈도우를 `t>>2`에서 시작하도록 계산 → L=32/kS=8은 `(t-3)&63`이 맞음(19벡터로 확인).
-- GEMM 에필로그에서 s_row를 M행 기준으로 곱함 → s_row는 N열 기준으로 공유메모리 `srow[128]`에 적재해야 함.
-- block reduce에서 warp 수 초과 lane의 미초기화 red[] 읽음 → nwarps 마스크 필요.
+- 호스트 임베딩 경로에서 러프 임베딩만 업로드 → 문맥 붕괴(무가중 RMSNorm 누락).
+  호스트 경로에서도 RMSNorm(eps=1e-5) 적용으로 해결.
+- 트리 eager 경로의 `embed_tokens_device`를 호스트 모드에서 직접 호출 → 주소 1
+  읽기(misaligned). 공용 `engine_embed_tokens`로 통합 후 해결.
+- 드래프터 prefill을 64행으로 두면 탭 캡처 경로(>32행)와 어긋남 →
+  FITQ 세션 배치 프리필 32행 상한으로 조정.
 
 ## 4. 다음 할 일
-- Step 2에서 `crates/ds-core` FITQ 로더/엔진에 위 커널 배선(별도 브랜치/워커).
-- 성능 개선 여지: N타일/스레드 512 또는 split-K로 4096/6656 크기 CTA 수 부족(32~52개) 완화.
-- 참조 파일: `kernels/sm86/fitq_sm86.cu`, `scripts/cuda_tests/test_fitq_sm86.cu`,
-  스펙 `/projects/models/fitq/spec/repo/FORMAT.md`.
+- NVFP4 레거시 경로는 E2E 패리티 확인 후 다음 단계에서 일괄 절단.
+- FITQ decode 성능 최적화(현재 M=1/검증 그래프 경로 스모크 위주).
+- 참조 파일: `crates/ds-cuda/src/fitq_weights.rs`, `fitq_gpu_exec.rs`,
+  `crates/ds-cuda/src/muse_gpu_exec.rs`, `crates/ds-models/src/engine.rs`.
