@@ -16,8 +16,13 @@ use crate::swiglu_ref::{
 
 /// `nvfp4_verify_m17_lut_kernel`이 지원하는 최대 토큰 행 수(DFlash2 `spec16` 검증).
 pub const NVFP4_GEMV_MAX_ROWS: usize = 17;
-/// 두 커널의 권장/계약 블록 스레드 수(워프 8개).
+/// `nvfp4_verify_m17_lut_kernel` 계약 블록 스레드 수(워프 8개).
 pub const NVFP4_GEMV_BLOCK_THREADS: usize = 256;
+/// `nvfp4_gemv_m1_lut_kernel` 블록당 워프 수(워프당 출력 채널 1행).
+pub const NVFP4_GEMV_M1_WARPS_PER_BLOCK: usize = 4;
+/// `nvfp4_gemv_m1_lut_kernel` 계약 블록 스레드 수(128스레드).
+pub const NVFP4_GEMV_M1_BLOCK_THREADS: usize =
+    NVFP4_GEMV_M1_WARPS_PER_BLOCK * 32;
 /// NVFP4 16원소 블록 스케일 그룹 크기.
 pub const NVFP4_GEMV_GROUP: usize = 16;
 
@@ -362,6 +367,9 @@ mod tests {
         assert!(!src.contains("__float2bfloat16_rn"));
         assert!(src.contains("__shfl_down_sync"));
         assert!(src.contains("__syncthreads()"));
+        // M=1 커널: 워프당 1행, 128스레드 블록, 공유 메모리/장벽 없이 워프 환원.
+        assert!(src.contains("NVFP4_GEMV_M1_WARPS_PER_BLOCK 4"));
+        assert!(src.contains("dot_word8_m1_vec"));
         // M=17 커널: 가중치 청크 로드/디코드는 k 루프 안에서 1회, M 루프는 누산에만 사용.
         assert!(src.contains("NVFP4_GEMV_MAX_ROWS 17"));
         assert!(src.contains("accumulate_word8_multi"));

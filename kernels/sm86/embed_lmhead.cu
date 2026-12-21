@@ -18,6 +18,9 @@
 
 #define EMBED_LMHEAD_BLOCK_THREADS 256
 #define EMBED_LMHEAD_WARPS (EMBED_LMHEAD_BLOCK_THREADS / 32)
+// NVFP4 LM-Head GEMV는 워프당 1행, 블록당 4워프(128스레드)로 동작한다.
+#define LM_HEAD_NVFP4_WARPS_PER_BLOCK 4
+#define LM_HEAD_NVFP4_BLOCK_THREADS (LM_HEAD_NVFP4_WARPS_PER_BLOCK * 32)
 
 // 토큰 임베딩 행 복사: 그리드 `blockIdx.x = row`, 블록당 hidden 열을 순회한다.
 extern "C" __global__ void token_embd_lookup_bf16_kernel(
@@ -171,15 +174,18 @@ __device__ __forceinline__ void embed_store_word8_nvfp4(
 
 __device__ __forceinline__ float embed_dot_word8_nvfp4(
     uint32_t word,
-    const __nv_bfloat16* __restrict__ x,
+    uint4 x,
     float scale
 ) {
+    const uint32_t xw[4] = {x.x, x.y, x.z, x.w};
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
         const float w = embed_e2m1_decode_f32(code) * scale;
-        sum = fmaf(w, __bfloat162float(x[i]), sum);
+        const uint32_t pair = xw[i >> 1];
+        const float xf = (i & 1) == 0 ? bf16_word_lo(pair) : bf16_word_hi(pair);
+        sum = fmaf(w, xf, sum);
     }
     return sum;
 }
@@ -247,7 +253,8 @@ extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
 
 
 // NVFP4 LM-Head GEMV: BF16 hidden[K] × NVFP4 output_weight[N, K] → FP32 logits[N].
-// 텐서 스케일 적용 후 출력 배율과 소프트캡을 적용한다. 블록당 한 행이다.
+// 텐서 스케일 적용 후 출력 배율과 소프트캡을 적용한다.
+// 그리드: `grid.x = ceil(vocab / 4)`, 블록: 128스레드(워프당 1행).
 extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
@@ -257,16 +264,10 @@ extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     int32_t hidden_dim,
     float tensor_scale
 ) {
-    __shared__ float e4m3_lut[256];
-    __shared__ float warp_sums[EMBED_LMHEAD_WARPS];
-
-    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < 256u;
-         i += static_cast<uint32_t>(blockDim.x)) {
-        e4m3_lut[i] = embed_e4m3_decode_f32(i);
-    }
-    __syncthreads();
-
-    const int32_t n = static_cast<int32_t>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int32_t n =
+        static_cast<int32_t>(blockIdx.x) * LM_HEAD_NVFP4_WARPS_PER_BLOCK + warp;
     if (n >= vocab || hidden_dim <= 0 || (hidden_dim & 31) != 0) {
         return;
     }
@@ -278,37 +279,34 @@ extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     const uint8_t* srow = scales + static_cast<size_t>(n) * static_cast<size_t>(scale_row);
 
     float acc = 0.0f;
-    const uint32_t stride = static_cast<uint32_t>(blockDim.x) * 32u;
-    for (uint32_t k_off = static_cast<uint32_t>(threadIdx.x) * 32u; k_off < uk; k_off += stride) {
+    const uint32_t stride = 32u * 32u;
+    for (uint32_t k_off = static_cast<uint32_t>(lane) * 32u; k_off < uk; k_off += stride) {
         const uint4 v = *reinterpret_cast<const uint4*>(wrow + (k_off >> 1));
         const uint32_t group = k_off >> 4;
-        const float s0 = e4m3_lut[static_cast<uint32_t>(srow[group]) & 0x7Fu];
-        const float s1 = e4m3_lut[static_cast<uint32_t>(srow[group + 1u]) & 0x7Fu];
-        const __nv_bfloat16* xp = hidden + k_off;
-        acc += embed_dot_word8_nvfp4(v.x, xp + 0, s0);
-        acc += embed_dot_word8_nvfp4(v.y, xp + 8, s0);
-        acc += embed_dot_word8_nvfp4(v.z, xp + 16, s1);
-        acc += embed_dot_word8_nvfp4(v.w, xp + 24, s1);
+        // hidden_dim이 32의 배수이므로 group은 짝수이고 2바이트 정렬이 보장된다.
+        const uint16_t s2 = *reinterpret_cast<const uint16_t*>(srow + group);
+        const float s0 =
+            embed_e4m3_decode_f32(static_cast<uint32_t>(s2) & 0x7Fu);
+        const float s1 =
+            embed_e4m3_decode_f32((static_cast<uint32_t>(s2) >> 8) & 0x7Fu);
+        const uint4 x0 = *reinterpret_cast<const uint4*>(hidden + k_off + 0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(hidden + k_off + 8);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(hidden + k_off + 16);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(hidden + k_off + 24);
+        acc += embed_dot_word8_nvfp4(v.x, x0, s0);
+        acc += embed_dot_word8_nvfp4(v.y, x1, s0);
+        acc += embed_dot_word8_nvfp4(v.z, x2, s1);
+        acc += embed_dot_word8_nvfp4(v.w, x3, s1);
     }
 
+    // 워프 내부 합산만 수행한다(공유 메모리/블록 장벽 없음).
     float sum = acc;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
     }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
     if (lane == 0) {
-        warp_sums[warp] = sum;
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        float total = 0.0f;
-#pragma unroll
-        for (int i = 0; i < EMBED_LMHEAD_WARPS; ++i) {
-            total += warp_sums[i];
-        }
+        float total = sum;
         total *= tensor_scale;
         // Muse 1.5 팩의 output_multiplier와 final_logit_softcapping.
         logits[n] = 20.f * tanhf(total * 0.1961161345243454f * 0.05f);
