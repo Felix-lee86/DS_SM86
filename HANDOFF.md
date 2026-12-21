@@ -1,39 +1,28 @@
-# DS_SM86 HANDOFF (DFlash2 basalt 1:1 패리티 — 16노드 트리 검증)
+# DS_SM86 HANDOFF (드래프터 5ms 압축 — `perf/drafter-5ms-cut`)
 
 ## 1. 현재 상태
-- **완료 (fix/dflash2-basalt-1to1-parity):** 한국어 수락률 저하의 근본 원인을 basalt 대조로 확정하고 수정했다.
-  - 드래프터 순전파/셀렉터·탭·norm·RoPE·mask·conv·링 오프셋은 basalt와 동일(pos 204 초안 8토큰 일치).
-  - 차이는 **검증 구조**: basalt는 단독 창마다 블록 크기(16노드) best-first 트리를 검증하는데,
-    우리는 선형 15토큰(기본) 또는 척추 고정형 32노드 DDTree(M=32, verify ~70ms)를 썼다.
-- 수정 내용:
-  - `spec_decode.rs::build_ddtree`: basalt `candidate_tree_kernel` 1:1(간선 0.6·(lp+dot), 행별 lse 정규화,
-    전역 best-first, 동점=낮은 풀 인덱스). 노드 수 = 블록(후보 행+1=16). `DS_DDTREE` 기본 ON(0이면 선형).
-  - `embed_lmhead.cu::tree_verify_sample_kernel` + CPU `sample_tree_rejection`: basalt `tree_window` 규칙
-    (노드마다 타깃 p에서 직접 추첨→일치 자식이면 하강, 아니면 보너스). 무손실, 수락확률 Σp(자식).
-  - `attn_sm86.cu::tree_attention`: 트리 마스크 검증을 causal_attention과 같은 위치순 워프 분할로 처리
-    (창 위치만 조상 셀로 치환). 셀당 __syncthreads 경로 제거 → 16행 트리 verify 45→32.5ms.
-  - `MUSE_TREE_VERIFY_GRAPH_ROWS` 32→16(트리 검증 CUDA Graph), 16노드 메타 복사 패닉 수정(engine.rs).
-- 검증: cargo test 392 PASS·경고 0, spill 0 B. `:8096` 재기동 완료(main 72cf4a5, `DS_DDTREE=0`, 200). GPU1 무접촉.
+- 완료(커밋 `9062138`, `83dbdc5`, `origin/perf/drafter-5ms-cut` 푸시):
+  - 드래프터 5층 + `draft_lm_head` NVFP4 GEMM을 `nvfp4_mma_m16_n64_bf16_kernel`(split_k+zero)로 전환.
+  - conv 10개 + selector hidden BF16 투영을 cuBLAS BF16 GEMM으로 전환(미가용 시 기존 커널 폴백).
+  - 드래프터 단일 CUDA Graph(`DS_DFLASH_GRAPH`) 기본 활성화(실측 `draft_ms` 5.696→5.571).
+- Linux 검증: `cargo test --workspace --offline` 전 크레이트 PASS(경고 0), `build_sm86_cubins.sh` spill 0 B.
+- RTX 3090 실측(T=0 한국어 산문, max_tokens 256, 안정 창):
+  | 조건 | draft_ms | verify_ms | 1스텝 | 수락률 | decode_tps |
+  |---|---|---:|---:|---:|---:|
+  | main `d4721ae` | 8.396 | 32.391 | 40.787 | 7.47% | 44.75 |
+  | 최종(그래프 기본 ON) | 5.571 | 32.878 | 38.449 | 7.33% | 46.65 |
+  - nsys 드래프터 GPU 분해: nvfp4_n64 3.507(5L 2.315 + lm_head 1.100), selector_topk 0.548, bf16 0.355, attn 0.298, 기타 0.51, 호스트/D2H 0.35.
+- 운영 `:8096`은 main 바이너리로 원복 완료(`ready=true`).
 
-## 2. 실측 (RTX 3090, 팀장 한국어 에세이 프롬프트, max_tokens 256)
-| 조건 | 수정 전 수락률/tok/s | 수정 후 | basalt(동일 토큰열) |
-|---|---|---|---|
-| T=0 | 3.46% / 37.83 | 6.84~7.72% / 44.0~47.2 | 7.67% |
-| C5 | 3.86% / 37.84 | 6.75~7.93% / 43.6~45.3 | 4.79%(min_p 미지원) |
-| C1 | 3.72% / 37.69 | 7.16~7.98% / 44.6~46.2 | 7.10% |
-- 6종(C1) tok/s: 한국어 37.8→46.6, 영어 44.4→53.0, Py 135.6→182.6, Rust 194.3→213.2, JSON 217.7→228.5, Reasoning 166.9→169.9(오류·U+FFFD 0, verify 32~33ms).
-- greedy 동일성: JSON·코드 256토큰 선형/M=1과 비트 동일. 한국어는 근소 동점 1곳(81자)에서 갈림
-  (basalt도 같은 구간에서 선형과 다르게 진행 → 수치 동점, 결함 아님).
+## 2. 확정된 결정
+- `m<=16 && n%64==0 && k%256==0`만 N64 MMA, 그 외는 기존 `m16_n32`/`prefill_m64` 폴백.
+- BF16 투영은 `cublasGemmStridedBatchedEx`(transa=1, A=W[n,k], B=X^T[k,m], C=out[n,m]).
+- 그래프는 기본 ON, `DS_DFLASH_GRAPH=0`/`DS_CUDA_GRAPH=0`으로 폴백.
 
-## 3. 확정된 결정
-- 순전파는 수정하지 않는다(basalt와 동일). 개선은 basalt 트리 검증 1:1 이식으로만 달성.
-- 트리 샘플링은 q 기반 p/q 대신 타깃 직접 추첨-일치(드래프트 분포와 무관한 무손실).
+## 3. 실패한 시도 / 목표 미달 원인
+- 목표 draft 2.8~3.2ms는 HBM 물리 하한과 불일치: NVFP4 가중치 2.07GB(5L 1.31GB + lm_head 0.76GB) → 936GB/s 하한 2.21ms + selector 0.55 + bf16 0.36 + attn/norm/conv ~0.7 + 호스트 0.35 = 실질 하한 ~4.2ms.
+- CUDA Graph는 eager 런치가 GPU 실행 뒤에 숨어 절감 0.10ms(기대 0.81→0.1ms 불가). 과거 기본 OFF 회귀는 그래프 자체가 아닌 미프로파일링 기본 ON이 원인.
 
-## 4. 실패한 시도 (재시도 금지)
-- 순전파 버그 가설(탭 인덱스·norm·RoPE·링 오프셋): 정적·실측 대조 결과 모두 basalt와 일치 → 원인 아님.
-- 32노드 척추 예약 DDTree: 원본 top-1 척추가 반복 토큰이라 수락률↓, M=32 verify 2배 → 폐기.
-- 창 노드를 별도 루프로 읽는 tree_attention: 리덕션 순서 차이로 greedy 코드 출력이 선형과 갈림 → 위치순으로 교체.
-
-## 5. 다음 할 일
-- 운영 반영: main 병합 후 `/projects/DS_SM86` 빌드, `:8096` 기동 명령에서 `DS_DDTREE=0` 제거(기본 ON).
-- 컨텍스트 512+에서 선형 split-KV 대비 트리 verify 비용 확인(트리는 split-KV 미사용).
+## 4. 다음 할 일
+- 34~35ms 도달용 추가 최적화: selector_topk 15블록 분할 병렬(~0.4ms), N64 대역폭 550→700GB/s(~0.6ms), 호스트 트리 구성 GPU 이전(~0.2ms).
+- T>0(topkp) 모드 그래프 캡처 회귀 실측.
