@@ -370,16 +370,6 @@ __device__ __forceinline__ void prefill_n32_impl(
     }
 }
 
-extern "C" __global__ void nvfp4_prefill_m24_n32_kernel(
-    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
-    int m, int n, int k, float tensor_scale
-) {
-    if (m < 1 || m > 24 || (k & 31) || (n & 31)) return;
-    __shared__ PrefillSharedN32<3> sh;
-    prefill_n32_impl<3, false>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
-}
-
 extern "C" __global__ void nvfp4_prefill_m16_n32_kernel(
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
@@ -388,16 +378,6 @@ extern "C" __global__ void nvfp4_prefill_m16_n32_kernel(
     if (m < 1 || m > 16 || (k & 31) || (n & 31)) return;
     __shared__ PrefillSharedN32<2> sh;
     prefill_n32_impl<2, false>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
-}
-
-extern "C" __global__ void nvfp4_lm_head_m24_n32_softcap_kernel(
-    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
-    int m, int n, int k, float tensor_scale
-) {
-    if (m < 1 || m > 24 || (k & 31) || (n & 31)) return;
-    __shared__ PrefillSharedN32<3> sh;
-    prefill_n32_impl<3, true>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 extern "C" __global__ void nvfp4_lm_head_m16_n32_softcap_kernel(
