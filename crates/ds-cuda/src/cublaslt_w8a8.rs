@@ -12,6 +12,8 @@
 //! `CUBLAS_COMPUTE_32I`이다. 안전한 커널 실행을 위해 `M`, `N`, `K`가 모두
 //! 16의 배수(16바이트 정렬)인지 검증한다.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
@@ -282,10 +284,23 @@ impl Drop for PrefGuard<'_> {
 #[repr(C, align(64))]
 struct HeuristicResultBuffer([u8; 256]);
 
+/// 캐시된 cuBLASLt GEMM 디스크립터/알고리즘 계획.
+struct CachedPlan {
+    desc: CublasLtMatmulDesc,
+    a_layout: CublasLtMatrixLayout,
+    b_layout: CublasLtMatrixLayout,
+    c_layout: CublasLtMatrixLayout,
+    d_layout: CublasLtMatrixLayout,
+    heuristic: HeuristicResultBuffer,
+}
+
+type PlanKey = (usize, usize, usize, usize, usize, usize, usize);
+
 /// 동적 로딩된 cuBLASLt W8A8 INT8 GEMM 래퍼.
 pub struct CublasLtW8A8 {
     api: CublasLtApi,
     handle: CublasLtHandle,
+    plans: RefCell<HashMap<PlanKey, CachedPlan>>,
 }
 
 impl CublasLtW8A8 {
@@ -311,7 +326,11 @@ impl CublasLtW8A8 {
         if handle.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtHandle"));
         }
-        Ok(Self { api, handle })
+        Ok(Self {
+            api,
+            handle,
+            plans: RefCell::new(HashMap::new()),
+        })
     }
 
     /// 라이브러리가 로드 가능한지(핸들 생성 가능 여부)만 확인한다.
@@ -390,19 +409,66 @@ impl CublasLtW8A8 {
             });
         }
 
+        let key: PlanKey = (
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            workspace_bytes,
+        );
+        let mut plans = self.plans.borrow_mut();
+        if !plans.contains_key(&key) {
+            let plan = unsafe { self.build_plan(m, n, k, lda, ldb, ldc, workspace_bytes) }?;
+            plans.insert(key, plan);
+        }
+        let plan = plans
+            .get(&key)
+            .ok_or(CublasLtError::HeuristicUnavailable)?;
+
+        check_status(
+            "cublasLtMatmul",
+            (self.api.matmul)(
+                self.handle,
+                plan.desc,
+                &alpha as *const i32 as *const c_void,
+                a as *const c_void,
+                plan.a_layout,
+                b as *const c_void,
+                plan.b_layout,
+                &beta as *const i32 as *const c_void,
+                c_in as *const c_void,
+                plan.c_layout,
+                d_out as *mut c_void,
+                plan.d_layout,
+                plan.heuristic.0.as_ptr() as *const c_void,
+                workspace,
+                workspace_bytes,
+                stream,
+            ),
+        )?;
+        Ok(())
+    }
+
+    unsafe fn build_plan(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        workspace_bytes: usize,
+    ) -> Result<CachedPlan, CublasLtError> {
         let m64 = m as u64;
         let n64 = n as u64;
         let k64 = k as u64;
 
-        // Matmul descriptor: INT8 x INT8 -> INT32, compute type 32I.
         let mut desc: CublasLtMatmulDesc = ptr::null_mut();
         check_status(
             "cublasLtMatmulDescCreate",
-            (self.api.matmul_desc_create)(
-                &mut desc,
-                CUBLAS_COMPUTE_32I,
-                CUDA_R_32I,
-            ),
+            (self.api.matmul_desc_create)(&mut desc, CUBLAS_COMPUTE_32I, CUDA_R_32I),
         )?;
         if desc.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtMatmulDesc"));
@@ -433,17 +499,10 @@ impl CublasLtW8A8 {
             ),
         )?;
 
-        // Matrix layouts (column-major): A[K,M], B[K,N], C/D[M,N].
         let mut a_layout: CublasLtMatrixLayout = ptr::null_mut();
         check_status(
             "cublasLtMatrixLayoutCreate(A)",
-            (self.api.layout_create)(
-                &mut a_layout,
-                CUDA_R_8I,
-                k64,
-                m64,
-                lda as i64,
-            ),
+            (self.api.layout_create)(&mut a_layout, CUDA_R_8I, k64, m64, lda as i64),
         )?;
         if a_layout.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtMatrixLayout(A)"));
@@ -456,13 +515,7 @@ impl CublasLtW8A8 {
         let mut b_layout: CublasLtMatrixLayout = ptr::null_mut();
         check_status(
             "cublasLtMatrixLayoutCreate(B)",
-            (self.api.layout_create)(
-                &mut b_layout,
-                CUDA_R_8I,
-                k64,
-                n64,
-                ldb as i64,
-            ),
+            (self.api.layout_create)(&mut b_layout, CUDA_R_8I, k64, n64, ldb as i64),
         )?;
         if b_layout.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtMatrixLayout(B)"));
@@ -475,13 +528,7 @@ impl CublasLtW8A8 {
         let mut c_layout: CublasLtMatrixLayout = ptr::null_mut();
         check_status(
             "cublasLtMatrixLayoutCreate(C)",
-            (self.api.layout_create)(
-                &mut c_layout,
-                CUDA_R_32I,
-                m64,
-                n64,
-                ldc as i64,
-            ),
+            (self.api.layout_create)(&mut c_layout, CUDA_R_32I, m64, n64, ldc as i64),
         )?;
         if c_layout.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtMatrixLayout(C)"));
@@ -494,13 +541,7 @@ impl CublasLtW8A8 {
         let mut d_layout: CublasLtMatrixLayout = ptr::null_mut();
         check_status(
             "cublasLtMatrixLayoutCreate(D)",
-            (self.api.layout_create)(
-                &mut d_layout,
-                CUDA_R_32I,
-                m64,
-                n64,
-                ldc as i64,
-            ),
+            (self.api.layout_create)(&mut d_layout, CUDA_R_32I, m64, n64, ldc as i64),
         )?;
         if d_layout.is_null() {
             return Err(CublasLtError::NullPointer("cublasLtMatrixLayout(D)"));
@@ -510,7 +551,6 @@ impl CublasLtW8A8 {
             layout: d_layout,
         };
 
-        // Preference: 요청 workspace 상한 설정.
         let mut pref: CublasLtMatmulPreference = ptr::null_mut();
         check_status(
             "cublasLtMatmulPreferenceCreate",
@@ -534,7 +574,6 @@ impl CublasLtW8A8 {
             ),
         )?;
 
-        // Heuristic 1건 조회.
         let mut heuristic = HeuristicResultBuffer([0u8; 256]);
         let mut returned: i32 = 0;
         check_status(
@@ -556,35 +595,39 @@ impl CublasLtW8A8 {
             return Err(CublasLtError::HeuristicUnavailable);
         }
 
-        // HeuristicResult의 첫 필드는 cublasLtMatmulAlgo_t(64바이트)이다.
-        let algo_ptr = heuristic.0.as_ptr() as *const c_void;
-        check_status(
-            "cublasLtMatmul",
-            (self.api.matmul)(
-                self.handle,
-                desc_guard.desc,
-                &alpha as *const i32 as *const c_void,
-                a as *const c_void,
-                a_guard.layout,
-                b as *const c_void,
-                b_guard.layout,
-                &beta as *const i32 as *const c_void,
-                c_in as *const c_void,
-                c_guard.layout,
-                d_out as *mut c_void,
-                d_guard.layout,
-                algo_ptr,
-                workspace,
-                workspace_bytes,
-                stream,
-            ),
-        )?;
-        Ok(())
+        let desc_raw = desc_guard.desc;
+        let a_raw = a_guard.layout;
+        let b_raw = b_guard.layout;
+        let c_raw = c_guard.layout;
+        let d_raw = d_guard.layout;
+        std::mem::forget(desc_guard);
+        std::mem::forget(a_guard);
+        std::mem::forget(b_guard);
+        std::mem::forget(c_guard);
+        std::mem::forget(d_guard);
+        Ok(CachedPlan {
+            desc: desc_raw,
+            a_layout: a_raw,
+            b_layout: b_raw,
+            c_layout: c_raw,
+            d_layout: d_raw,
+            heuristic,
+        })
     }
 }
 
 impl Drop for CublasLtW8A8 {
     fn drop(&mut self) {
+        let plans: Vec<CachedPlan> = self.plans.borrow_mut().drain().map(|(_, p)| p).collect();
+        for plan in plans {
+            unsafe {
+                let _ = (self.api.matmul_desc_destroy)(plan.desc);
+                let _ = (self.api.layout_destroy)(plan.a_layout);
+                let _ = (self.api.layout_destroy)(plan.b_layout);
+                let _ = (self.api.layout_destroy)(plan.c_layout);
+                let _ = (self.api.layout_destroy)(plan.d_layout);
+            }
+        }
         unsafe {
             let _ = (self.api.destroy)(self.handle);
         }
