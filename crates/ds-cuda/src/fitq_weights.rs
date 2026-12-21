@@ -528,8 +528,11 @@ impl<'a> FitqDrafterWeights<'a> {
         }
         let hidden_norm = exact_ptr(&file, &ptrs, "hidden_norm.weight")?;
         let norm = exact_ptr(&file, &ptrs, "norm.weight")?;
-        let selector_hidden =
-            proj_binding(&file, &ptrs, "candidate_selector.hidden_projection.weight")?;
+        // plain8 selector/conv 투영은 타일이 2~13개뿐이라 split-K로 SM을 채운다.
+        let selector_hidden = with_splitws(
+            proj_binding(&file, &ptrs, "candidate_selector.hidden_projection.weight")?,
+            13,
+        );
         let prefix = names.layers.clone();
         let mut layers = Vec::with_capacity(5);
         for l in 0..5 {
@@ -557,17 +560,15 @@ impl<'a> FitqDrafterWeights<'a> {
                     &ptrs,
                     &format!("{p}attention_conv.base_kernel"),
                 )?,
-                attn_conv: proj_binding(
-                    &file,
-                    &ptrs,
-                    &format!("{p}attention_conv.kernel_projection.weight"),
-                )?,
+                attn_conv: with_splitws(
+                    proj_binding(&file, &ptrs, &format!("{p}attention_conv.kernel_projection.weight"))?,
+                    6,
+                ),
                 ffn_conv_base: exact_ptr(&file, &ptrs, &format!("{p}mlp_conv.base_kernel"))?,
-                ffn_conv: proj_binding(
-                    &file,
-                    &ptrs,
-                    &format!("{p}mlp_conv.kernel_projection.weight"),
-                )?,
+                ffn_conv: with_splitws(
+                    proj_binding(&file, &ptrs, &format!("{p}mlp_conv.kernel_projection.weight"))?,
+                    6,
+                ),
                 attn_q,
                 attn_k: with_splitws(
                     proj_binding(&file, &ptrs, &format!("{p}self_attn.k_proj.weight"))?,
@@ -641,10 +642,8 @@ impl<'a> FitqDrafterWeights<'a> {
 const _: () = assert!(MUSE_HIDDEN_SIZE == 6656);
 const _: () = assert!(MUSE_INTERMEDIATE_SIZE == 19968);
 
-/// plain8이 아닌 투영에 split-K 분할 수를 지정한다(plain8은 split-K 미지원).
+/// 투영에 split-K 분할 수를 지정한다(T4/T2/plain8 모두 K%128==0일 때 split-K 지원).
 fn with_splitws(mut fb: FitqProjBinding, splits: u32) -> FitqProjBinding {
-    if fb.mode != FITQ_MODE_PLAIN8 {
-        fb.splitws = splits;
-    }
+    fb.splitws = splits;
     fb
 }

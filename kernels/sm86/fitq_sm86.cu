@@ -659,6 +659,7 @@ struct FitqPlain128Smem {
     float srow[128];
     float scale[16];
     int32_t suma[16];
+    int is_last;
 };
 
 __device__ __forceinline__ uint32_t fitq_dec_t4_chunk(uint32_t x, uint32_t wf, int c) {
@@ -1333,12 +1334,14 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
                          M, N, m0, n0, c256_eff, rot_out, ltid, true);
 }
 
+template <bool WSPLIT>
 __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
     FitqPlain128Smem& sm,
     const int8_t* __restrict__ a, const float* __restrict__ amax,
     const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
     const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
-    float* __restrict__ out, int M, int N, int K, int rot_out
+    float* __restrict__ out, int M, int N, int K, int rot_out,
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
 ) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1347,7 +1350,15 @@ __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
     const int t = lane & 3;
     const int n0 = blockIdx.x * 128;
     const int m0 = blockIdx.y * 16;
-    const int num = K >> 7;
+    int stage_begin = 0;
+    int num = K >> 7;
+    if (WSPLIT) {
+        const int total_stages = K >> 7;
+        const int splits = gridDim.z;
+        stage_begin = (int)(((long long)total_stages * blockIdx.z) / splits);
+        const int stage_end = (int)(((long long)total_stages * (blockIdx.z + 1)) / splits);
+        num = stage_end - stage_begin;
+    }
 
     if (tid < 16) {
         const int r = m0 + tid;
@@ -1375,10 +1386,11 @@ __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
     bool bvalid1 = (n0 + brow0 + 4 < N);
     bool bvalid2 = (n0 + brow0 + 8 < N);
     bool bvalid3 = (n0 + brow0 + 12 < N);
-    if (bvalid0) bsrc0 = u8 + (size_t)(n0 + brow0) * K + (chunk << 4);
-    if (bvalid1) bsrc1 = u8 + (size_t)(n0 + brow0 + 4) * K + (chunk << 4);
-    if (bvalid2) bsrc2 = u8 + (size_t)(n0 + brow0 + 8) * K + (chunk << 4);
-    if (bvalid3) bsrc3 = u8 + (size_t)(n0 + brow0 + 12) * K + (chunk << 4);
+    const size_t kofs = (size_t)stage_begin * 128;
+    if (bvalid0) bsrc0 = u8 + (size_t)(n0 + brow0) * K + (chunk << 4) + kofs;
+    if (bvalid1) bsrc1 = u8 + (size_t)(n0 + brow0 + 4) * K + (chunk << 4) + kofs;
+    if (bvalid2) bsrc2 = u8 + (size_t)(n0 + brow0 + 8) * K + (chunk << 4) + kofs;
+    if (bvalid3) bsrc3 = u8 + (size_t)(n0 + brow0 + 12) * K + (chunk << 4) + kofs;
     const uint32_t bdst0 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 0) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
     const uint32_t bdst1 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 4) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
     const uint32_t bdst2 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 8) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
@@ -1389,7 +1401,7 @@ __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
     const int achunk = tid & 7;
     const bool a_tile_ok = a_active && (m0 + arow < M);
     const int8_t* a_src = a_tile_ok
-        ? a + (size_t)(m0 + arow) * K + (achunk << 4) : a;
+        ? a + (size_t)(m0 + arow) * K + (achunk << 4) + kofs : a;
     const uint32_t a_dst_base = fitq_smem_u32(&sm.u.p.A[0][0]) +
         (uint32_t)(arow * FitqPlain128Smem::A_ROW_BYTES +
                    (achunk >> 1) * FitqPlain128Smem::A_SEG_BYTES +
@@ -1448,6 +1460,35 @@ __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
 #pragma unroll
         for (int seg = 0; seg < 4; ++seg)
             fitq_mma_k32_k128(acc, Ap, Bp, seg, warp, g, t);
+    }
+    if (WSPLIT) {
+        // split-K: 패킹 경로와 같은 워크스페이스 규약(타일당 splits×2048 int32).
+        int32_t* accf = reinterpret_cast<int32_t*>(acc);
+        const int tile_id = blockIdx.y * gridDim.x + blockIdx.x;
+        const int splits = gridDim.z;
+        int32_t* ws_tile = workspace + (size_t)tile_id * ((size_t)splits * 2048);
+        int4* ws4 = reinterpret_cast<int4*>(ws_tile + (size_t)blockIdx.z * 2048);
+        ws4[tid] = make_int4(accf[0], accf[1], accf[2], accf[3]);
+        ws4[256 + tid] = make_int4(accf[4], accf[5], accf[6], accf[7]);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t old = atomicAdd(&counters[tile_id], 1u);
+            sm.is_last = (old == (uint32_t)(splits - 1)) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!sm.is_last) return;
+        if (tid == 0) counters[tile_id] = 0u;
+        int4 sum0 = make_int4(0, 0, 0, 0), sum1 = make_int4(0, 0, 0, 0);
+        for (int sp = 0; sp < splits; ++sp) {
+            const int4* s4 = reinterpret_cast<const int4*>(ws_tile + (size_t)sp * 2048);
+            const int4 x = __ldcg(&s4[tid]);
+            const int4 y = __ldcg(&s4[256 + tid]);
+            sum0.x += x.x; sum0.y += x.y; sum0.z += x.z; sum0.w += x.w;
+            sum1.x += y.x; sum1.y += y.y; sum1.z += y.z; sum1.w += y.w;
+        }
+        accf[0] = sum0.x; accf[1] = sum0.y; accf[2] = sum0.z; accf[3] = sum0.w;
+        accf[4] = sum1.x; accf[5] = sum1.y; accf[6] = sum1.z; accf[7] = sum1.w;
     }
     __syncthreads();
     fitq_epilogue(acc, sm.u.C, sm.scale, sm.suma, sm.srow, out_signs, out,
@@ -1579,13 +1620,27 @@ extern "C" __global__ void fitq_plain8_mma_kernel(
     };
     __shared__ PlainAnySmem sm;
     if ((K & 127) == 0)
-        fitq_plain8_gemm_main_k128(sm.k128, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out);
+        fitq_plain8_gemm_main_k128<false>(sm.k128, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out,
+                                          nullptr, nullptr);
     else if ((K & 31) == 0)
         fitq_plain8_gemm_main<true>(sm.k32, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out);
     else
         fitq_plain8_gemm_main<false>(sm.k32, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out);
 }
 
+
+// plain8 split-K(K%128==0 전용): 타일 수가 적은 드래프터 conv 투영(N=1664 → 13블록)용.
+extern "C" __global__ void fitq_plain8_mma_splitws_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, int rot_out,
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
+) {
+    __shared__ FitqPlain128Smem sm;
+    fitq_plain8_gemm_main_k128<true>(sm, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out,
+                                     workspace, counters);
+}
 
 // FITQ 경로에서 쓰는 BF16 SwiGLU 및 gated-attention 출력 게이트 커널.
 extern "C" __global__ void swiglu_bf16_kernel(

@@ -2574,6 +2574,7 @@ impl<'a> MuseModules<'a> {
             "fitq_packed_t4_group_kernel",
             "fitq_packed_t4_group_splitws_kernel",
             "fitq_plain8_mma_kernel",
+            "fitq_plain8_mma_splitws_kernel",
             "fitq_i8_row_sum_kernel",
             "fitq_fast_quant_i8_kernel",
             "fitq_fast_rmsnorm_quant_i8_kernel",
@@ -5404,7 +5405,6 @@ impl<'a> MuseGpuSession<'a> {
         let gy = rows.div_ceil(16);
         let tiles = gx as usize * gy as usize;
         let split_ok = proj.splitws > 1
-            && proj.mode != 2
             && proj.k % 128 == 0
             && proj.n % 128 == 0
             && self.fitq_splitws_ws.is_some()
@@ -5427,6 +5427,23 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut w, 9, proj.k as i32);
         if proj.mode == 2 {
             set_i32(&mut w, 10, proj.rot_out as i32);
+            if split_ok {
+                set_ptr(&mut w, 11, self.fitq_splitws_ws.as_ref().map_or(0, |b| b.as_raw()));
+                set_ptr(
+                    &mut w,
+                    12,
+                    self.fitq_splitws_counters.as_ref().map_or(0, |b| b.as_raw()),
+                );
+                return self.launch_symbol(
+                    &self.modules.fitq,
+                    "fitq_plain8_mma_splitws_kernel",
+                    grid,
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    13,
+                );
+            }
             self.launch_symbol(
                 &self.modules.fitq,
                 "fitq_plain8_mma_kernel",
@@ -7430,6 +7447,7 @@ mod tests {
         let cu = include_str!("../../../kernels/sm86/fitq_sm86.cu");
         assert!(cu.contains("fitq_packed_t4_group_kernel(const FitqGroupArgs p)"));
         assert!(cu.contains("fitq_packed_t4_group_splitws_kernel(const FitqGroupArgs p)"));
+        assert!(cu.contains("extern \"C\" __global__ void fitq_plain8_mma_splitws_kernel("));
     }
 
     fn full_meta(rows: u32, base_pos: u32) -> StepMeta {
