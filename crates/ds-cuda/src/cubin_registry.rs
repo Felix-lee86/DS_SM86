@@ -43,10 +43,11 @@ pub enum KernelId {
     LmHeadGemvBf16 = 11,
     TokenEmbdLookupNvfp4 = 12,
     LmHeadGemvNvfp4F32 = 13,
+    ArgmaxF32 = 14,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 14;
+pub const KERNEL_COUNT: usize = 15;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -147,6 +148,12 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "embed_lmhead",
         symbol: "lm_head_gemv_nvfp4_f32_kernel",
     },
+    KernelSpec {
+        id: KernelId::ArgmaxF32,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "argmax_f32_kernel",
+    },
 ];
 
 impl KernelId {
@@ -166,6 +173,7 @@ impl KernelId {
         KernelId::LmHeadGemvBf16,
         KernelId::TokenEmbdLookupNvfp4,
         KernelId::LmHeadGemvNvfp4F32,
+        KernelId::ArgmaxF32,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).

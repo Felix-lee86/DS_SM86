@@ -31,9 +31,11 @@ use crate::cubin_registry::{
 };
 use crate::driver::{
     CudaDriver, CudaError, CudaGraphExec, CudaModule, CudaResult, CudaStream, DeviceBuf,
-    StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
+    PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
-use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch};
+use crate::embed_ref::{
+    argmax_f32_launch, lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch,
+};
 use crate::gemv_ref::{
     NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
 };
@@ -263,6 +265,7 @@ pub enum MuseKernelId {
     SwiGluI8Dequant,
     TokenEmbdLookupNvfp4,
     LmHeadGemvNvfp4F32,
+    ArgmaxF32,
     RmsNormBf16Centered,
     ResidualAddRmsNormBf16,
     SwiGluBf16,
@@ -290,6 +293,7 @@ impl MuseKernelId {
             Self::SwiGluI8Dequant => "swiglu_i8_dequant_kernel",
             Self::TokenEmbdLookupNvfp4 => "token_embd_lookup_nvfp4_kernel",
             Self::LmHeadGemvNvfp4F32 => "lm_head_gemv_nvfp4_f32_kernel",
+            Self::ArgmaxF32 => "argmax_f32_kernel",
             Self::RmsNormBf16Centered => "rmsnorm_bf16_centered_kernel",
             Self::ResidualAddRmsNormBf16 => "residual_add_rmsnorm_centered_bf16_kernel",
             Self::SwiGluBf16 => "swiglu_bf16_kernel",
@@ -314,6 +318,7 @@ impl MuseKernelId {
             Self::SwiGluI8Dequant => Some(KernelId::SwiGluI8Dequant),
             Self::TokenEmbdLookupNvfp4 => Some(KernelId::TokenEmbdLookupNvfp4),
             Self::LmHeadGemvNvfp4F32 => Some(KernelId::LmHeadGemvNvfp4F32),
+            Self::ArgmaxF32 => Some(KernelId::ArgmaxF32),
             Self::RmsNormBf16Centered
             | Self::ResidualAddRmsNormBf16
             | Self::SwiGluBf16
@@ -336,7 +341,9 @@ impl MuseKernelId {
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
             Self::SwiGluI8Dequant | Self::SwiGluI8DequantRowwise => &["swiglu_nvfp4"],
-            Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 => &["embed_lmhead"],
+            Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 | Self::ArgmaxF32 => {
+                &["embed_lmhead"]
+            }
             Self::RmsNormBf16Centered | Self::ResidualAddRmsNormBf16 => &["rmsnorm_rope"],
             Self::SwiGluBf16 | Self::AttnGateBf16 => &["swiglu_nvfp4"],
         }
@@ -2015,9 +2022,9 @@ impl<'a> MuseModules<'a> {
             | MuseKernelId::SwiGluI8DequantRowwise
             | MuseKernelId::SwiGluBf16
             | MuseKernelId::AttnGateBf16 => &self.swiglu,
-            MuseKernelId::TokenEmbdLookupNvfp4 | MuseKernelId::LmHeadGemvNvfp4F32 => {
-                &self.embed_lmhead
-            }
+            MuseKernelId::TokenEmbdLookupNvfp4
+            | MuseKernelId::LmHeadGemvNvfp4F32
+            | MuseKernelId::ArgmaxF32 => &self.embed_lmhead,
         }
     }
 }
@@ -2062,6 +2069,7 @@ fn load_module<'a>(
 union MuseArgWord {
     ptr: u64,
     i32: i32,
+    u32: u32,
     f32: f32,
 }
 
@@ -2071,6 +2079,10 @@ fn set_ptr(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: u64) {
 
 fn set_i32(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: i32) {
     words[idx] = MuseArgWord { i32: value };
+}
+
+fn set_u32(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: u32) {
+    words[idx] = MuseArgWord { u32: value };
 }
 
 fn set_f32(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: f32) {
@@ -2135,6 +2147,10 @@ pub struct MuseGpuSession<'a> {
     /// cuBLASLt W8A8 INT8 GEMM 래퍼(라이브러리 미가용 환경에서는 `None`).
     /// 배치 프리필 가속 가능 여부를 판정하는 기반이며, 미가용 시 M=1 폴백한다.
     w8a8: Option<CublasLtW8A8>,
+    /// greedy argmax 결과 토큰 ID 1개를 담는 선할당 4B 디바이스 버퍼.
+    argmax_dev: DeviceBuf<'a>,
+    /// argmax 토큰 ID D2H(4B)용 선할당 Pinned 호스트 버퍼.
+    argmax_pinned: PinnedBuf<'a>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -2148,12 +2164,16 @@ impl<'a> MuseGpuSession<'a> {
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let w8a8 = CublasLtW8A8::load().ok();
+        let argmax_dev = executor.driver.mem_alloc(4)?;
+        let argmax_pinned = executor.driver.mem_host_alloc(4)?;
         Ok(Self {
             driver: &executor.driver,
             context: executor.context,
             stream,
             modules,
             w8a8,
+            argmax_dev,
+            argmax_pinned,
         })
     }
 
@@ -2566,6 +2586,94 @@ impl<'a> MuseGpuSession<'a> {
             .memcpy_d2h_async(dst_bytes, logits_dev, &self.stream)?;
         self.stream.synchronize()?;
         Ok(())
+    }
+
+    /// 디바이스 FP32 로짓 `[vocab]`의 argmax 커널을 세션 스트림에 제출한다.
+    ///
+    /// 결과 토큰 ID 1개는 세션 선할당 `argmax_dev`(4B)에 기록되며 D2H/동기화는
+    /// 하지 않는다. 동점은 낮은 토큰 ID를 우선해 CPU greedy 계약과 일치한다.
+    pub fn enqueue_argmax_f32_kernel(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let vocab_usize = vocab as usize;
+        if vocab_usize == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "argmax vocab은 1 이상이어야 합니다".into(),
+            ));
+        }
+        let logits_bytes = vocab_usize.checked_mul(4).ok_or_else(|| {
+            MuseExecError::InvalidConfig("argmax 로짓 바이트 크기 오버플로".into())
+        })?;
+        if logits_dev.len() < logits_bytes {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "argmax 로짓 디바이스 버퍼 부족: {} < {logits_bytes}",
+                logits_dev.len()
+            )));
+        }
+        let launch = argmax_f32_launch(vocab_usize)?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, logits_dev.as_raw());
+        set_u32(&mut words, 1, vocab);
+        set_ptr(&mut words, 2, self.argmax_dev.as_raw());
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            MuseKernelId::ArgmaxF32.symbol(),
+            [launch.grid_x, 1, 1],
+            [launch.block_x, 1, 1],
+            launch.shared_mem_bytes,
+            &mut words,
+            3,
+        )
+    }
+
+    /// 선할당 `argmax_dev`의 4B 토큰 ID를 Pinned 호스트로 D2H 후 동기화해 반환한다.
+    pub fn read_argmax_token_and_sync(&mut self) -> Result<u32, MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let dst = self.argmax_pinned.as_mut_slice();
+        self.driver
+            .memcpy_d2h_async_at(dst, self.argmax_dev.as_raw(), &self.stream)?;
+        self.stream.synchronize()?;
+        let bytes = self.argmax_pinned.as_slice();
+        let raw: [u8; 4] = bytes[..4]
+            .try_into()
+            .map_err(|_| MuseExecError::InvalidConfig("argmax Pinned 버퍼 4B 미만".into()))?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    /// 최종 RMSNorm → NVFP4 LM-head GEMV → GPU argmax → 4B Pinned D2H.
+    ///
+    /// greedy 경로에서 808KB 전체 로짓 D2H를 대체한다. `logits_host`는 사용하지 않는다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_norm_and_lm_head_argmax(
+        &mut self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+    ) -> Result<u32, MuseExecError> {
+        self.enqueue_final_norm_and_lm_head_kernels(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            output_packed,
+            output_scales,
+            logits_dev,
+            hidden_dim,
+            vocab,
+            eps,
+            tensor_scale,
+        )?;
+        self.enqueue_argmax_f32_kernel(logits_dev, vocab)?;
+        self.read_argmax_token_and_sync()
     }
 
     /// 투기적 검증 창(`rows=M=K+1 <= 17`)의 최종 RMSNorm → NVFP4 LM-head
@@ -4105,6 +4213,16 @@ mod tests {
             "lm_head_gemv_nvfp4_f32_kernel"
         );
         assert_eq!(
+            MuseKernelId::ArgmaxF32.registry_kernel_id(),
+            Some(KernelId::ArgmaxF32)
+        );
+        assert_eq!(MuseKernelId::ArgmaxF32.symbol(), "argmax_f32_kernel");
+        assert_eq!(
+            MuseKernelId::ArgmaxF32.artifact_stems(),
+            &["embed_lmhead"]
+        );
+        assert_eq!(KernelId::ArgmaxF32.source_file(), "embed_lmhead.cu");
+        assert_eq!(
             MuseKernelId::TokenEmbdLookupNvfp4.artifact_stems(),
             &["embed_lmhead"]
         );
@@ -4137,6 +4255,7 @@ mod tests {
         assert!(sw.contains("extern \"C\" __global__ void attn_gate_bf16_kernel"));
         let embed = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(embed.contains("srow[g]) & 0x7Fu"));
+        assert!(embed.contains("extern \"C\" __global__ void argmax_f32_kernel"));
         let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
         assert!(kv.contains("extern \"C\" __global__ void kv_commit_batch_kernel"));
     }
