@@ -13,7 +13,7 @@
 //! GPU 커널과 동일한 순서(커밋 시퀀스 → 스크래치 행)와 수학 규칙을 사용해
 //! 경계·링 래핑·GQA·인과 마스크를 로컬 CPU에서 검증한다.
 
-use crate::ops_ref::KernelError;
+use crate::ops_ref::{f16_to_f32, f32_to_bf16_rne, KernelError};
 
 /// Muse SWA 링버퍼/창 길이.
 pub const MUSE_SWA_WINDOW: usize = 2_048;
@@ -602,6 +602,395 @@ pub fn attn_global_nope_i8_launch(cfg: &GlobalNopeConfig) -> Result<AttnLaunch, 
     make_launch(cfg.rows, cfg.num_q_heads, cfg.head_dim)
 }
 
+// ===== Phase 6-2: FlashAttention-2 BF16 프리필 커널 참조/런치 =====
+
+/// FlashAttention-2 프리필 커널의 헤드 차원.
+pub const FLASH_ATTN2_HEAD_DIM: usize = 128;
+/// 워프당 쿼리 타일 행 수.
+pub const FLASH_ATTN2_BR: usize = 16;
+/// 키 타일 열 수(온라인 소프트맥스 단위).
+pub const FLASH_ATTN2_BC: usize = 32;
+/// 블록 내 워프 수(GQA 그룹 내 Q 헤드 4개 공유).
+pub const FLASH_ATTN2_WARPS: usize = 4;
+/// 커널 블록 스레드 수.
+pub const FLASH_ATTN2_BLOCK_THREADS: u32 = 128;
+/// 커널 정적 공유메모리 크기(패딩 포함 Q/K/V/P 타일).
+pub const FLASH_ATTN2_SHARED_BYTES: u32 = 39_168;
+
+/// FlashAttention-2 프리필 커널 설정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashAttn2PrefillConfig {
+    pub rows: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub start_pos: usize,
+    pub committed: usize,
+    pub ring_cells: usize,
+    pub near_cells: usize,
+    pub is_swa: bool,
+    pub swa_window: usize,
+    pub cell_bytes: usize,
+}
+
+/// FlashAttention-2 프리필 커널 런치 파라미터.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashAttn2Launch {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_mem_bytes: u32,
+}
+
+fn fa2_err(message: impl Into<String>) -> KernelError {
+    KernelError {
+        message: message.into(),
+    }
+}
+
+fn fa2_i32(value: usize, name: &str) -> Result<i32, KernelError> {
+    i32::try_from(value)
+        .map_err(|_| fa2_err(format!("{name}가 int32 범위를 초과했습니다")))
+}
+
+fn validate_flash_attn2(cfg: &FlashAttn2PrefillConfig) -> Result<(), KernelError> {
+    if cfg.rows == 0 {
+        return Err(fa2_err("rows는 1 이상이어야 합니다"));
+    }
+    if cfg.num_q_heads == 0 || cfg.num_kv_heads == 0 {
+        return Err(fa2_err("Q/KV 헤드 수는 1 이상이어야 합니다"));
+    }
+    if cfg.num_q_heads % cfg.num_kv_heads != 0 {
+        return Err(fa2_err("num_q_heads가 num_kv_heads의 배수가 아닙니다"));
+    }
+    if cfg.head_dim != FLASH_ATTN2_HEAD_DIM {
+        return Err(fa2_err(format!(
+            "head_dim({})은 {FLASH_ATTN2_HEAD_DIM}이어야 합니다",
+            cfg.head_dim
+        )));
+    }
+    if cfg.cell_bytes == 0 || cfg.cell_bytes % 4 != 0 {
+        return Err(fa2_err("cell_bytes는 4의 양수 배수여야 합니다"));
+    }
+    let min_cell = 8 * cfg.num_kv_heads + 2 * cfg.num_kv_heads * cfg.head_dim;
+    if cfg.cell_bytes < min_cell {
+        return Err(fa2_err(format!(
+            "cell_bytes({})가 최소 KV 레이아웃({min_cell})보다 작습니다",
+            cfg.cell_bytes
+        )));
+    }
+    if cfg.is_swa {
+        if cfg.swa_window == 0 {
+            return Err(fa2_err("SWA swa_window는 1 이상이어야 합니다"));
+        }
+        if cfg.ring_cells == 0 {
+            return Err(fa2_err("SWA ring_cells는 1 이상이어야 합니다"));
+        }
+    }
+    fa2_i32(cfg.rows, "rows")?;
+    fa2_i32(cfg.num_q_heads, "num_q_heads")?;
+    fa2_i32(cfg.num_kv_heads, "num_kv_heads")?;
+    fa2_i32(cfg.start_pos, "start_pos")?;
+    fa2_i32(cfg.committed, "committed")?;
+    fa2_i32(cfg.ring_cells, "ring_cells")?;
+    fa2_i32(cfg.near_cells, "near_cells")?;
+    fa2_i32(cfg.swa_window, "swa_window")?;
+    fa2_i32(cfg.cell_bytes, "cell_bytes")?;
+    Ok(())
+}
+
+/// FlashAttention-2 프리필 커널 런치 파라미터를 계산한다.
+pub fn flash_attn2_prefill_bf16_launch(
+    cfg: &FlashAttn2PrefillConfig,
+) -> Result<FlashAttn2Launch, KernelError> {
+    validate_flash_attn2(cfg)?;
+    let grid_x = u32::try_from((cfg.rows + FLASH_ATTN2_BR - 1) / FLASH_ATTN2_BR)
+        .map_err(|_| fa2_err("grid.x 오버플로"))?;
+    let grid_y = u32::try_from(cfg.num_kv_heads).map_err(|_| fa2_err("grid.y 오버플로"))?;
+    let group = cfg.num_q_heads / cfg.num_kv_heads;
+    let grid_z = u32::try_from((group + FLASH_ATTN2_WARPS - 1) / FLASH_ATTN2_WARPS)
+        .map_err(|_| fa2_err("grid.z 오버플로"))?;
+    Ok(FlashAttn2Launch {
+        grid: [grid_x, grid_y, grid_z],
+        block: [FLASH_ATTN2_BLOCK_THREADS, 1, 1],
+        shared_mem_bytes: FLASH_ATTN2_SHARED_BYTES,
+    })
+}
+
+/// 쿼리 타일 `row_base`가 실제로 로드할 키 타일 범위(포함 구간).
+///
+/// SWA에서는 창 `[min_pos + 1 - window, max_pos]`와 겹치지 않는 타일을
+/// 아예 순회하지 않는다(조기 스킵).
+pub fn flash_attn2_key_tile_range(
+    cfg: &FlashAttn2PrefillConfig,
+    row_base: usize,
+) -> Option<(i32, i32)> {
+    if row_base >= cfg.rows {
+        return None;
+    }
+    let last_row = (row_base + FLASH_ATTN2_BR - 1).min(cfg.rows - 1);
+    let min_qpos = cfg.start_pos as i64 + row_base as i64;
+    let max_qpos = cfg.start_pos as i64 + last_row as i64;
+    let avail_end = cfg.committed as i64 + cfg.rows as i64;
+    let key_hi = max_qpos.min(avail_end - 1);
+    let key_lo = if cfg.is_swa {
+        (min_qpos + 1 - cfg.swa_window as i64).max(0)
+    } else {
+        0
+    };
+    if key_hi < 0 || key_lo > key_hi {
+        return None;
+    }
+    Some((
+        (key_lo / FLASH_ATTN2_BC as i64) as i32,
+        (key_hi / FLASH_ATTN2_BC as i64) as i32,
+    ))
+}
+
+fn fa2_bf16_round(value: f32) -> f32 {
+    f32::from_bits((f32_to_bf16_rne(value) as u32) << 16)
+}
+
+fn fa2_read_half_f32(buf: &[u8], offset: usize) -> f32 {
+    let bits = u16::from_le_bytes([buf[offset], buf[offset + 1]]);
+    f16_to_f32(bits)
+}
+
+fn fa2_read_i8(buf: &[u8], offset: usize) -> i8 {
+    buf[offset] as i8
+}
+
+fn fa2_cell_slice<'a>(
+    cfg: &FlashAttn2PrefillConfig,
+    hist: &'a [u8],
+    _far: &'a [u8],
+    scratch: &'a [u8],
+    abs_k: i64,
+) -> Result<Option<&'a [u8]>, KernelError> {
+    if abs_k < 0 {
+        return Ok(None);
+    }
+    let cell_bytes = cfg.cell_bytes;
+    if abs_k >= cfg.committed as i64 {
+        let rel = (abs_k - cfg.committed as i64) as usize;
+        if rel >= cfg.rows {
+            return Ok(None);
+        }
+        let start = rel.checked_mul(cell_bytes).ok_or_else(|| fa2_err("scratch 오프셋 오버플로"))?;
+        let end = start + cell_bytes;
+        if end > scratch.len() {
+            return Err(fa2_err(format!(
+                "scratch 셀 범위 초과: end={end} len={}",
+                scratch.len()
+            )));
+        }
+        return Ok(Some(&scratch[start..end]));
+    }
+    let cell_index = if cfg.is_swa {
+        (abs_k as usize) % cfg.ring_cells
+    } else if (abs_k as usize) < cfg.near_cells {
+        abs_k as usize
+    } else {
+        return Err(fa2_err("내부 오류: far 셀은 fa2_locate_cell에서 처리해야 합니다"));
+    };
+    let start = cell_index
+        .checked_mul(cell_bytes)
+        .ok_or_else(|| fa2_err("hist 오프셋 오버플로"))?;
+    let end = start + cell_bytes;
+    if end > hist.len() {
+        return Err(fa2_err(format!(
+            "hist 셀 범위 초과: end={end} len={}",
+            hist.len()
+        )));
+    }
+    Ok(Some(&hist[start..end]))
+}
+
+fn fa2_locate_cell<'a>(
+    cfg: &FlashAttn2PrefillConfig,
+    hist: &'a [u8],
+    far: &'a [u8],
+    scratch: &'a [u8],
+    abs_k: i64,
+) -> Result<Option<&'a [u8]>, KernelError> {
+    if abs_k < 0 {
+        return Ok(None);
+    }
+    if abs_k >= cfg.committed as i64 {
+        return fa2_cell_slice(cfg, hist, far, scratch, abs_k);
+    }
+    if cfg.is_swa {
+        return fa2_cell_slice(cfg, hist, far, scratch, abs_k);
+    }
+    if (abs_k as usize) < cfg.near_cells {
+        return fa2_cell_slice(cfg, hist, far, scratch, abs_k);
+    }
+    let rel = (abs_k as usize) - cfg.near_cells;
+    let start = rel
+        .checked_mul(cfg.cell_bytes)
+        .ok_or_else(|| fa2_err("far 오프셋 오버플로"))?;
+    let end = start + cfg.cell_bytes;
+    if end > far.len() {
+        return Err(fa2_err(format!(
+            "far 셀 범위 초과: end={end} len={}",
+            far.len()
+        )));
+    }
+    Ok(Some(&far[start..end]))
+}
+
+fn fa2_decode_cell_kv(
+    cell: &[u8],
+    cfg: &FlashAttn2PrefillConfig,
+    kv_head: usize,
+    d: usize,
+) -> (f32, f32) {
+    let group = d >> 6;
+    let ks = fa2_read_half_f32(cell, (kv_head * 2 + group) * 2);
+    let vs = fa2_read_half_f32(cell, (2 * cfg.num_kv_heads + kv_head * 2 + group) * 2);
+    let base = 8 * cfg.num_kv_heads;
+    let kd = base + kv_head * FLASH_ATTN2_HEAD_DIM + d;
+    let vd = base + cfg.num_kv_heads * FLASH_ATTN2_HEAD_DIM + kv_head * FLASH_ATTN2_HEAD_DIM + d;
+    (
+        fa2_bf16_round(fa2_read_i8(cell, kd) as f32 * ks),
+        fa2_bf16_round(fa2_read_i8(cell, vd) as f32 * vs),
+    )
+}
+
+/// FlashAttention-2 프리필 커널의 CPU 참조 구현(타일 순회·온라인 소프트맥스·마스크 동일).
+///
+/// `q`는 `[rows, num_q_heads, 128]` FP32, KV 셀은 GPU 커널과 같은 half 스케일
+/// + INT8 코드 레이아웃이다. BF16 반올림(Q/K/V/P)과 온라인 소프트맥스 갱신 순서를
+/// 커널과 맞춘다.
+pub fn flash_attn2_prefill_bf16_ref(
+    q: &[f32],
+    hist: &[u8],
+    far: &[u8],
+    scratch: &[u8],
+    cfg: &FlashAttn2PrefillConfig,
+) -> Result<Vec<f32>, KernelError> {
+    validate_flash_attn2(cfg)?;
+    let q_len = cfg
+        .rows
+        .checked_mul(cfg.num_q_heads)
+        .and_then(|v| v.checked_mul(cfg.head_dim))
+        .ok_or_else(|| fa2_err("q 길이 오버플로"))?;
+    if q.len() != q_len {
+        return Err(fa2_err(format!(
+            "q 길이({})가 기대값({q_len})과 다릅니다",
+            q.len()
+        )));
+    }
+    let scratch_len = cfg
+        .rows
+        .checked_mul(cfg.cell_bytes)
+        .ok_or_else(|| fa2_err("scratch 길이 오버플로"))?;
+    if scratch.len() < scratch_len {
+        return Err(fa2_err(format!(
+            "scratch 길이({})가 필요 크기({scratch_len})보다 작습니다",
+            scratch.len()
+        )));
+    }
+    let group = cfg.num_q_heads / cfg.num_kv_heads;
+    let avail_end = (cfg.committed + cfg.rows) as i64;
+    let mut out = vec![0.0f32; q_len];
+
+    for row_base in (0..cfg.rows).step_by(FLASH_ATTN2_BR) {
+        let nr = (cfg.rows - row_base).min(FLASH_ATTN2_BR);
+        let tile_range = flash_attn2_key_tile_range(cfg, row_base);
+        for q_head in 0..cfg.num_q_heads {
+            let kv_head = q_head / group;
+            let mut m = vec![f32::NEG_INFINITY; nr];
+            let mut l = vec![0.0f32; nr];
+            let mut acc = vec![[0.0f32; FLASH_ATTN2_HEAD_DIM]; nr];
+            let mut q_bf16 = vec![[0.0f32; FLASH_ATTN2_HEAD_DIM]; nr];
+            for r in 0..nr {
+                let qrow = row_base + r;
+                for d in 0..FLASH_ATTN2_HEAD_DIM {
+                    let idx = (qrow * cfg.num_q_heads + q_head) * FLASH_ATTN2_HEAD_DIM + d;
+                    q_bf16[r][d] = fa2_bf16_round(q[idx]);
+                }
+            }
+            if let Some((first_tile, last_tile)) = tile_range {
+                for tile in first_tile..=last_tile {
+                    let tile_start = tile as i64 * FLASH_ATTN2_BC as i64;
+                    let mut k_tile = [[0.0f32; FLASH_ATTN2_HEAD_DIM]; FLASH_ATTN2_BC];
+                    let mut v_tile = [[0.0f32; FLASH_ATTN2_HEAD_DIM]; FLASH_ATTN2_BC];
+                    for n in 0..FLASH_ATTN2_BC {
+                        let abs_k = tile_start + n as i64;
+                        if let Some(cell) = fa2_locate_cell(cfg, hist, far, scratch, abs_k)? {
+                            for d in 0..FLASH_ATTN2_HEAD_DIM {
+                                let (kv, vv) = fa2_decode_cell_kv(cell, cfg, kv_head, d);
+                                k_tile[n][d] = kv;
+                                v_tile[n][d] = vv;
+                            }
+                        }
+                    }
+                    for r in 0..nr {
+                        let qrow = row_base + r;
+                        let qpos = cfg.start_pos as i64 + qrow as i64;
+                        let mut scores = [f32::NEG_INFINITY; FLASH_ATTN2_BC];
+                        for n in 0..FLASH_ATTN2_BC {
+                            let abs_k = tile_start + n as i64;
+                            let valid = abs_k >= 0
+                                && abs_k < avail_end
+                                && abs_k <= qpos
+                                && (!cfg.is_swa
+                                    || abs_k >= qpos + 1 - cfg.swa_window as i64);
+                            if !valid {
+                                continue;
+                            }
+                            let mut score = 0.0f32;
+                            for d in 0..FLASH_ATTN2_HEAD_DIM {
+                                score = q_bf16[r][d].mul_add(k_tile[n][d], score);
+                            }
+                            scores[n] = score;
+                        }
+                        let local_max = scores
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let new_m = m[r].max(local_max);
+                        let alpha = if m[r] == f32::NEG_INFINITY {
+                            0.0
+                        } else {
+                            (m[r] - new_m).exp()
+                        };
+                        for d in 0..FLASH_ATTN2_HEAD_DIM {
+                            acc[r][d] *= alpha;
+                        }
+                        let mut sum = 0.0f32;
+                        for n in 0..FLASH_ATTN2_BC {
+                            let p = if scores[n] == f32::NEG_INFINITY {
+                                0.0
+                            } else {
+                                (scores[n] - new_m).exp()
+                            };
+                            sum += p;
+                            if p != 0.0 {
+                                let pb = fa2_bf16_round(p);
+                                for d in 0..FLASH_ATTN2_HEAD_DIM {
+                                    acc[r][d] = pb.mul_add(v_tile[n][d], acc[r][d]);
+                                }
+                            }
+                        }
+                        l[r] = l[r] * alpha + sum;
+                        m[r] = new_m;
+                    }
+                }
+            }
+            for r in 0..nr {
+                let qrow = row_base + r;
+                let inv = if l[r] > 0.0 { 1.0 / l[r] } else { 0.0 };
+                let base = (qrow * cfg.num_q_heads + q_head) * FLASH_ATTN2_HEAD_DIM;
+                for d in 0..FLASH_ATTN2_HEAD_DIM {
+                    out[base + d] = acc[r][d] * inv;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1573,368 @@ mod tests {
         assert!(src.contains("kv_far_staged"));
         assert!(src.contains("kv_scratch"));
         assert!(src.contains("committed_len"));
+    }
+
+    // ===== Phase 6-2 FlashAttention-2 프리필 검증 =====
+
+    fn test_cell_bytes(num_kv_heads: usize) -> usize {
+        let raw = 8 * num_kv_heads + 2 * num_kv_heads * FLASH_ATTN2_HEAD_DIM;
+        (raw + 15) & !15
+    }
+
+    fn write_test_cell(
+        cell: &mut [u8],
+        num_kv_heads: usize,
+        kv_head: usize,
+        k_scale: f32,
+        v_scale: f32,
+        k_codes: &[i8],
+        v_codes: &[i8],
+    ) {
+        for buf in cell.iter_mut() {
+            *buf = 0;
+        }
+        let ks = crate::ops_ref::f32_to_f16_rne(k_scale).to_le_bytes();
+        let vs = crate::ops_ref::f32_to_f16_rne(v_scale).to_le_bytes();
+        for group in 0..2usize {
+            let ko = (kv_head * 2 + group) * 2;
+            cell[ko..ko + 2].copy_from_slice(&ks);
+            let vo = (2 * num_kv_heads + kv_head * 2 + group) * 2;
+            cell[vo..vo + 2].copy_from_slice(&vs);
+        }
+        let base = 8 * num_kv_heads;
+        let k_off = base + kv_head * FLASH_ATTN2_HEAD_DIM;
+        let v_off = base
+            + num_kv_heads * FLASH_ATTN2_HEAD_DIM
+            + kv_head * FLASH_ATTN2_HEAD_DIM;
+        for d in 0..FLASH_ATTN2_HEAD_DIM {
+            cell[k_off + d] = k_codes[d] as u8;
+            cell[v_off + d] = v_codes[d] as u8;
+        }
+    }
+
+    fn deterministic_codes(seed: i32, head: usize, len: usize) -> Vec<i8> {
+        (0..len)
+            .map(|d| {
+                let v = (seed * 13 + head as i32 * 29 + d as i32 * 7) % 15 - 7;
+                v as i8
+            })
+            .collect()
+    }
+
+    fn fill_test_cell(
+        buf: &mut [u8],
+        cell_slot: usize,
+        num_kv_heads: usize,
+        cell_bytes: usize,
+        kv_head: usize,
+        seed: i32,
+    ) {
+        let kc = deterministic_codes(seed, kv_head, FLASH_ATTN2_HEAD_DIM);
+        let vc = deterministic_codes(seed + 101, kv_head, FLASH_ATTN2_HEAD_DIM);
+        let start = cell_slot * cell_bytes;
+        write_test_cell(
+            &mut buf[start..start + cell_bytes],
+            num_kv_heads,
+            kv_head,
+            0.25,
+            0.5,
+            &kc,
+            &vc,
+        );
+    }
+
+    fn deterministic_q(len: usize, seed: i32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let v = (i as i32 * 37 + seed * 11) % 101;
+                (v as f32 - 50.0) / 100.0
+            })
+            .collect()
+    }
+
+    fn naive_flash_golden(
+        q: &[f32],
+        hist: &[u8],
+        far: &[u8],
+        scratch: &[u8],
+        cfg: &FlashAttn2PrefillConfig,
+    ) -> Vec<f32> {
+        let group = cfg.num_q_heads / cfg.num_kv_heads;
+        let avail_end = (cfg.committed + cfg.rows) as i64;
+        let mut out = vec![0.0f32; q.len()];
+        for row in 0..cfg.rows {
+            let qpos = cfg.start_pos as i64 + row as i64;
+            for q_head in 0..cfg.num_q_heads {
+                let kv_head = q_head / group;
+                let q_base = (row * cfg.num_q_heads + q_head) * FLASH_ATTN2_HEAD_DIM;
+                let q_b: Vec<f32> = (0..FLASH_ATTN2_HEAD_DIM)
+                    .map(|d| fa2_bf16_round(q[q_base + d]))
+                    .collect();
+                let mut scores = Vec::new();
+                let mut values = Vec::new();
+                for abs_k in 0..avail_end {
+                    if abs_k > qpos {
+                        continue;
+                    }
+                    if cfg.is_swa && abs_k < qpos + 1 - cfg.swa_window as i64 {
+                        continue;
+                    }
+                    let cell = fa2_locate_cell(cfg, hist, far, scratch, abs_k)
+                        .unwrap()
+                        .expect("키 셀 존재");
+                    let mut kvec = [0.0f32; FLASH_ATTN2_HEAD_DIM];
+                    let mut vvec = [0.0f32; FLASH_ATTN2_HEAD_DIM];
+                    for d in 0..FLASH_ATTN2_HEAD_DIM {
+                        let (kv, vv) = fa2_decode_cell_kv(cell, cfg, kv_head, d);
+                        kvec[d] = kv;
+                        vvec[d] = vv;
+                    }
+                    let mut score = 0.0f32;
+                    for d in 0..FLASH_ATTN2_HEAD_DIM {
+                        score += q_b[d] * kvec[d];
+                    }
+                    scores.push(score);
+                    values.push(vvec);
+                }
+                if scores.is_empty() {
+                    continue;
+                }
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                let denom: f32 = exps.iter().sum();
+                let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                for (e, v) in exps.iter().zip(values.iter()) {
+                    let pb = fa2_bf16_round(*e);
+                    for d in 0..FLASH_ATTN2_HEAD_DIM {
+                        out[q_base + d] += pb * v[d] * inv;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_vec_close(actual: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(actual.len(), expected.len());
+        let mut max_abs = 0.0f32;
+        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            let diff = (a - e).abs();
+            if diff > max_abs {
+                max_abs = diff;
+            }
+            assert!(
+                diff <= tol,
+                "index {i}: actual={a} expected={e} diff={diff} tol={tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn flash_attn2_launch_and_tile_range_early_skip() {
+        let cfg = FlashAttn2PrefillConfig {
+            rows: 2048,
+            num_q_heads: 32,
+            num_kv_heads: 2,
+            head_dim: 128,
+            start_pos: 6144,
+            committed: 6144,
+            ring_cells: 2048,
+            near_cells: 32768,
+            is_swa: true,
+            swa_window: 2048,
+            cell_bytes: 544,
+        };
+        let launch = flash_attn2_prefill_bf16_launch(&cfg).unwrap();
+        assert_eq!(launch.grid, [128, 2, 4]);
+        assert_eq!(launch.block, [128, 1, 1]);
+        assert_eq!(launch.shared_mem_bytes, FLASH_ATTN2_SHARED_BYTES);
+
+        // 첫 쿼리 타일(pos 6144..6159)의 유효 창은 4097..6159.
+        let (first, last) = flash_attn2_key_tile_range(&cfg, 0).unwrap();
+        assert_eq!(first, 4097 / 32);
+        assert_eq!(last, 6159 / 32);
+        assert!(first > 0, "창 앞 타일은 조기 스킵되어야 함");
+        // 창 밖(타일 0..127)은 어느 타일도 로드하지 않는다.
+        let window_tiles = (last - first + 1) as usize;
+        assert_eq!(window_tiles, 65);
+        assert_eq!((first * 32) as usize, 4096);
+        assert_eq!((first, last), (128, 192));
+        assert!((((first - 1) * 32 + 31) as usize) < 4097);
+
+        // Global은 창 제한 없이 0번 타일부터 인과 상한까지.
+        let mut global = cfg;
+        global.is_swa = false;
+        let (g_first, g_last) = flash_attn2_key_tile_range(&global, 0).unwrap();
+        assert_eq!(g_first, 0);
+        assert_eq!(g_last, 6159 / 32);
+
+        // 윈도우 2,048의 마지막 청크(16,384 컨텍스트)에서도 동일하게 65타일만.
+        let mut tail = cfg;
+        tail.start_pos = 14336;
+        tail.committed = 14336;
+        let (t_first, t_last) = flash_attn2_key_tile_range(&tail, 0).unwrap();
+        assert_eq!(t_first, (14336 + 1 - 2048) / 32);
+        assert_eq!(t_last, 14351 / 32);
+        assert_eq!(t_last - t_first + 1, 65);
+    }
+
+    #[test]
+    fn flash_attn2_ref_small_causal_matches_golden() {
+        let cfg = FlashAttn2PrefillConfig {
+            rows: 3,
+            num_q_heads: 4,
+            num_kv_heads: 1,
+            head_dim: 128,
+            start_pos: 0,
+            committed: 0,
+            ring_cells: 64,
+            near_cells: 64,
+            is_swa: false,
+            swa_window: 0,
+            cell_bytes: test_cell_bytes(1),
+        };
+        let mut scratch = vec![0u8; cfg.rows * cfg.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_test_cell(&mut scratch, r, 1, cfg.cell_bytes, 0, r as i32 + 1);
+        }
+        let q = deterministic_q(
+            cfg.rows * cfg.num_q_heads * cfg.head_dim,
+            3,
+        );
+        let got = flash_attn2_prefill_bf16_ref(&q, &[], &[], &scratch, &cfg).unwrap();
+        let want = naive_flash_golden(&q, &[], &[], &scratch, &cfg);
+        assert_vec_close(&got, &want, 2e-2);
+    }
+
+    #[test]
+    fn flash_attn2_ref_swa_window_wrap_and_ring() {
+        // 창 16, 링 16, committed 100, start_pos 100(위치 84..99가 링 슬롯).
+        // 1) 쿼리 pos 100..103, 2) 창 경계 밖 키는 무시된다.
+        let cfg = FlashAttn2PrefillConfig {
+            rows: 4,
+            num_q_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 128,
+            start_pos: 100,
+            committed: 100,
+            ring_cells: 16,
+            near_cells: 0,
+            is_swa: true,
+            swa_window: 16,
+            cell_bytes: test_cell_bytes(1),
+        };
+        let mut hist = vec![0u8; cfg.ring_cells * cfg.cell_bytes];
+        for pos in 0..cfg.committed {
+            let slot = pos % cfg.ring_cells;
+            fill_test_cell(&mut hist, slot, 1, cfg.cell_bytes, 0, pos as i32);
+        }
+        let mut scratch = vec![0u8; cfg.rows * cfg.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_test_cell(&mut scratch, r, 1, cfg.cell_bytes, 0, 400 + r as i32);
+        }
+        let q = deterministic_q(cfg.rows * cfg.num_q_heads * cfg.head_dim, 7);
+        let got = flash_attn2_prefill_bf16_ref(&q, &hist, &[], &scratch, &cfg).unwrap();
+        let want = naive_flash_golden(&q, &hist, &[], &scratch, &cfg);
+        assert_vec_close(&got, &want, 2e-2);
+
+        // 창보다 오래된 타일은 로드 대상에서 제외된다.
+        let (first, _) = flash_attn2_key_tile_range(&cfg, 0).unwrap();
+        let min_key = cfg.start_pos as i64 + 1 - cfg.swa_window as i64;
+        assert!(first as i64 == min_key / 32);
+        assert!(first > 0);
+    }
+
+    #[test]
+    fn flash_attn2_ref_swa_2048_boundary_tiles() {
+        // 실제 2,048 창/링 경계에서 타일 0..가 조기 스킵되는지 확인한다.
+        let cfg = FlashAttn2PrefillConfig {
+            rows: 16,
+            num_q_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 128,
+            start_pos: 4096,
+            committed: 4096,
+            ring_cells: 2048,
+            near_cells: 0,
+            is_swa: true,
+            swa_window: 2048,
+            cell_bytes: test_cell_bytes(1),
+        };
+        let (first, last) = flash_attn2_key_tile_range(&cfg, 0).unwrap();
+        assert_eq!(first, 2049 / 32);
+        assert_eq!(last, 4111 / 32);
+        let loads = (last - first + 1) as usize;
+        assert_eq!(loads, 65);
+        assert!(loads * 32 < 4096 + 16);
+        // 경계 타일은 창 시작을 포함하고 그 이전 타일은 0회.
+        assert!(first * 32 <= 2049 && first * 32 + 31 >= 2049);
+        assert!((first - 1) * 32 + 31 < 2049);
+    }
+
+    #[test]
+    fn flash_attn2_ref_global_near_far_and_online_rescale() {
+        // near 8셀 + far 16셀 + scratch 2셀(총 26키). 타일 0(키0..31) 하나뿐이라
+        // 타일 경계를 넘기는 경우를 만들기 위해 near 32 + far 8 = 40키.
+        let cfg = FlashAttn2PrefillConfig {
+            rows: 2,
+            num_q_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 128,
+            start_pos: 40,
+            committed: 40,
+            ring_cells: 0,
+            near_cells: 32,
+            is_swa: false,
+            swa_window: 0,
+            cell_bytes: test_cell_bytes(1),
+        };
+        let mut near = vec![0u8; cfg.near_cells * cfg.cell_bytes];
+        for pos in 0..cfg.near_cells {
+            fill_test_cell(&mut near, pos, 1, cfg.cell_bytes, 0, pos as i32);
+        }
+        let mut far = vec![0u8; (cfg.committed - cfg.near_cells) * cfg.cell_bytes];
+        for rel in 0..(cfg.committed - cfg.near_cells) {
+            // 뒤쪽 타일(키32..39)에 큰 가중치가 몰리도록 코드/스케일을 크게.
+            let kc: Vec<i8> = (0..FLASH_ATTN2_HEAD_DIM)
+                .map(|d| if d % 2 == 0 { 7 } else { -7 })
+                .collect();
+            let vc: Vec<i8> = (0..FLASH_ATTN2_HEAD_DIM)
+                .map(|d| (((rel * 5 + d) % 11) as i32 - 5) as i8)
+                .collect();
+            write_test_cell(
+                &mut far[rel * cfg.cell_bytes..(rel + 1) * cfg.cell_bytes],
+                1,
+                0,
+                0.5,
+                0.5,
+                &kc,
+                &vc,
+            );
+        }
+        let mut scratch = vec![0u8; cfg.rows * cfg.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_test_cell(&mut scratch, r, 1, cfg.cell_bytes, 0, 900 + r as i32);
+        }
+        let q = deterministic_q(cfg.rows * cfg.num_q_heads * cfg.head_dim, 11);
+        let got = flash_attn2_prefill_bf16_ref(&q, &near, &far, &scratch, &cfg).unwrap();
+        let want = naive_flash_golden(&q, &near, &far, &scratch, &cfg);
+        assert_vec_close(&got, &want, 2e-2);
+        let (first, last) = flash_attn2_key_tile_range(&cfg, 0).unwrap();
+        assert_eq!((first, last), (0, 1));
+    }
+
+    #[test]
+    fn flash_attn2_source_contract_present() {
+        let src = include_str!("../../../kernels/sm86/flash_attn2_sm86.cu");
+        assert!(src.contains("extern \"C\" __global__"));
+        assert!(src.contains("flash_attn2_prefill_bf16_kernel"));
+        assert!(src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+        assert!(src.contains("__shfl_xor_sync"));
+        assert!(src.contains("__expf(m0 - new_m0)"));
+        assert!(src.contains("fa2_key_lo") || src.contains("key_lo"));
+        assert!(src.contains("first_tile") && src.contains("last_tile"));
+        assert!(src.contains("kv_scratch") || src.contains("scratch"));
+        assert!(src.contains("FLASH_ATTN2") || src.contains("flash_attn2"));
     }
 }

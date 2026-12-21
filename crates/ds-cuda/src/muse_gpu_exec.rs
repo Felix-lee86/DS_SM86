@@ -24,8 +24,8 @@ use crate::arena::GenerationArena;
 use crate::cublas_bf16::CublasBf16;
 use crate::cublaslt_w8a8::CublasLtW8A8;
 use crate::attn_ref::{
-    attn_global_nope_i8_launch, attn_swa_decode_i8_launch, GlobalNopeConfig, SwaDecodeConfig,
-    ATTN_MAX_HEAD_DIM,
+    attn_global_nope_i8_launch, attn_swa_decode_i8_launch, flash_attn2_prefill_bf16_launch,
+    FlashAttn2PrefillConfig, GlobalNopeConfig, SwaDecodeConfig, ATTN_MAX_HEAD_DIM,
 };
 use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
@@ -134,6 +134,14 @@ pub const MUSE_ATTN_BF16_SCRATCH_BYTES: u64 =
 /// `DS_PREFILL_W8A8=0`이 아니면 W8A8 프리필이 기본 활성화된다.
 pub fn muse_prefill_w8a8_enabled() -> bool {
     std::env::var("DS_PREFILL_W8A8").ok().as_deref() != Some("0")
+}
+
+/// `DS_FLASH_ATTN2=0`이 아니면 FlashAttention-2 프리필이 기본 활성화된다.
+///
+/// 활성 시 `rows > 1` 프리필에서 기존 cuBLAS Strided-Batched/SIMT 대신
+/// SRAM `flash_attn2_prefill_bf16_kernel`을 사용한다(실패 시 안전 폴백).
+pub fn muse_flash_attn2_enabled() -> bool {
+    std::env::var("DS_FLASH_ATTN2").ok().as_deref() != Some("0")
 }
 
 /// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성).
@@ -294,6 +302,7 @@ pub enum MuseKernelId {
     KvStageFar2d,
     AttnSwaDecodeI8,
     AttnGlobalNopeI8,
+    FlashAttn2PrefillBf16,
     SwiGluI8Dequant,
     TokenEmbdLookupNvfp4,
     LmHeadGemvNvfp4F32,
@@ -335,6 +344,7 @@ impl MuseKernelId {
             Self::KvStageFar2d => "kv_stage_far_2d_kernel",
             Self::AttnSwaDecodeI8 => "attn_swa_decode_i8_kernel",
             Self::AttnGlobalNopeI8 => "attn_global_nope_i8_kernel",
+            Self::FlashAttn2PrefillBf16 => "flash_attn2_prefill_bf16_kernel",
             Self::SwiGluI8Dequant => "swiglu_i8_dequant_kernel",
             Self::TokenEmbdLookupNvfp4 => "token_embd_lookup_nvfp4_kernel",
             Self::LmHeadGemvNvfp4F32 => "lm_head_gemv_nvfp4_f32_kernel",
@@ -373,6 +383,7 @@ impl MuseKernelId {
             Self::KvAppendInt8 => Some(KernelId::KvAppendInt8),
             Self::KvStageFar2d => Some(KernelId::KvStageFar2d),
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => None,
+            Self::FlashAttn2PrefillBf16 => Some(KernelId::FlashAttn2PrefillBf16),
             Self::SwiGluI8Dequant => Some(KernelId::SwiGluI8Dequant),
             Self::TokenEmbdLookupNvfp4 => Some(KernelId::TokenEmbdLookupNvfp4),
             Self::LmHeadGemvNvfp4F32 => Some(KernelId::LmHeadGemvNvfp4F32),
@@ -411,6 +422,7 @@ impl MuseKernelId {
             | Self::W8A8Projection => &["nvfp4_gemv"],
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
+            Self::FlashAttn2PrefillBf16 => &["flash_attn2_sm86"],
             Self::SwiGluI8Dequant | Self::SwiGluI8DequantRowwise => &["swiglu_nvfp4"],
             Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 | Self::ArgmaxF32 => {
                 &["embed_lmhead"]
@@ -2129,6 +2141,7 @@ struct MuseModules<'a> {
     swiglu: CudaModule<'a>,
     kv: CudaModule<'a>,
     attention: CudaModule<'a>,
+    flash_attn2: CudaModule<'a>,
     gemv: CudaModule<'a>,
     embed_lmhead: CudaModule<'a>,
     dflash: CudaModule<'a>,
@@ -2144,6 +2157,7 @@ impl<'a> MuseModules<'a> {
             swiglu: load_module(driver, registry, MuseKernelId::SwiGluI8Dequant)?,
             kv: load_module(driver, registry, MuseKernelId::KvAppendInt8)?,
             attention: load_module(driver, registry, MuseKernelId::AttnSwaDecodeI8)?,
+            flash_attn2: load_module(driver, registry, MuseKernelId::FlashAttn2PrefillBf16)?,
             gemv: load_module(driver, registry, MuseKernelId::Nvfp4GemvM1)?,
             embed_lmhead: load_module(driver, registry, MuseKernelId::TokenEmbdLookupNvfp4)?,
             dflash: load_module(driver, registry, MuseKernelId::DflashRmsNorm)?,
@@ -2167,6 +2181,7 @@ impl<'a> MuseModules<'a> {
             | MuseKernelId::W8A8Projection => &self.gemv,
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
+            MuseKernelId::FlashAttn2PrefillBf16 => &self.flash_attn2,
             MuseKernelId::SwiGluI8Dequant
             | MuseKernelId::SwiGluI8DequantRowwise
             | MuseKernelId::SwiGluBf16
@@ -3675,6 +3690,98 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// SRAM 기반 FlashAttention-2 프리필 어텐션(`rows > 1`).
+    ///
+    /// 성공 시 cuBLAS/Strided-Batched나 SIMT 경로를 대체해 `attn_out`을 직접
+    /// 기록하고 `Ok(true)`를 반환한다. 형상 미적격·cubin 미가용 시 `Ok(false)`로
+    /// 기존 경로에 안전 폴백한다.
+    fn try_launch_flash_attn2(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> Result<bool, MuseExecError> {
+        let rows = trace.valid_rows as usize;
+        if rows <= 1 || trace.uses_m17_verify || cfg.head_dim != 128 {
+            return Ok(false);
+        }
+        let q_heads = cfg.num_q_heads as usize;
+        let kv_heads = cfg.num_kv_heads as usize;
+        if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+            return Ok(false);
+        }
+        let (is_swa, window) = match kind {
+            MuseLayerKind::Swa { window } => (true, window as usize),
+            MuseLayerKind::GlobalNoPe => (false, 0),
+        };
+        let committed = start_pos as usize;
+        let ring_cells = if is_swa { window } else { 0 };
+        let near_cells = if is_swa { 0 } else { cfg.near_cells as usize };
+        let cell_bytes = cfg.kv_cell_bytes()? as usize;
+        let fa_cfg = FlashAttn2PrefillConfig {
+            rows,
+            num_q_heads: q_heads,
+            num_kv_heads: kv_heads,
+            head_dim: cfg.head_dim as usize,
+            start_pos: committed,
+            committed,
+            ring_cells,
+            near_cells,
+            is_swa,
+            swa_window: window,
+            cell_bytes,
+        };
+        let launch = match flash_attn2_prefill_bf16_launch(&fa_cfg) {
+            Ok(launch) => launch,
+            Err(_) => return Ok(false),
+        };
+        let hist0 = if is_swa {
+            bindings.swa_ring
+        } else {
+            bindings.global_near
+        };
+        let far = if is_swa { 0 } else { bindings.far_stage };
+        if bindings.q_rope_out == 0
+            || bindings.attn_out == 0
+            || bindings.kv_scratch == 0
+            || hist0 == 0
+            || (!is_swa && committed + rows > near_cells && far == 0)
+        {
+            return Ok(false);
+        }
+        let committed_i32 = i32::try_from(committed)
+            .map_err(|_| MuseExecError::InvalidConfig("start_pos i32 오버플로".into()))?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, bindings.q_rope_out);
+        set_ptr(&mut words, 1, bindings.attn_out);
+        set_ptr(&mut words, 2, hist0);
+        set_ptr(&mut words, 3, far);
+        set_ptr(&mut words, 4, bindings.kv_scratch);
+        set_i32(&mut words, 5, rows as i32);
+        set_i32(&mut words, 6, q_heads as i32);
+        set_i32(&mut words, 7, kv_heads as i32);
+        set_i32(&mut words, 8, committed_i32);
+        set_i32(&mut words, 9, committed_i32);
+        set_i32(&mut words, 10, ring_cells as i32);
+        set_i32(&mut words, 11, near_cells as i32);
+        set_i32(&mut words, 12, if is_swa { 1 } else { 0 });
+        set_i32(&mut words, 13, window as i32);
+        set_i32(&mut words, 14, cell_bytes as i32);
+        self.launch_symbol(
+            &self.modules.flash_attn2,
+            MuseKernelId::FlashAttn2PrefillBf16.symbol(),
+            launch.grid,
+            launch.block,
+            launch.shared_mem_bytes,
+            &mut words,
+            15,
+        )?;
+        Ok(true)
+    }
+
     /// BF16 Tensor Core 프리필 어텐션(QKᵀ→마스크드 소프트맥스→PV).
     /// 조건 미충족/라이브러리 미가용/컨텍스트 초과 시 `Ok(false)`로 SIMT 폴백한다.
     fn try_launch_bf16_attention(
@@ -4095,6 +4202,16 @@ impl<'a> MuseGpuSession<'a> {
             }
             MuseStepTag::SwaAttn => {
                 if trace.valid_rows > 1 {
+                    if muse_flash_attn2_enabled() {
+                        match self.try_launch_flash_attn2(kind, trace, start_pos, bindings, cfg) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(err) => eprintln!(
+                                "[attn-fa2-fallback] layer={kind:?} rows={} : {err}",
+                                trace.valid_rows
+                            ),
+                        }
+                    }
                     match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
@@ -4125,6 +4242,16 @@ impl<'a> MuseGpuSession<'a> {
             }
             MuseStepTag::GlobalAttn => {
                 if trace.valid_rows > 1 {
+                    if muse_flash_attn2_enabled() {
+                        match self.try_launch_flash_attn2(kind, trace, start_pos, bindings, cfg) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(err) => eprintln!(
+                                "[attn-fa2-fallback] layer={kind:?} rows={} : {err}",
+                                trace.valid_rows
+                            ),
+                        }
+                    }
                     match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
@@ -5724,6 +5851,30 @@ mod tests {
             };
             assert_eq!(step.arg_count as usize, expected, "tag {:?}", step.tag);
         }
+    }
+
+    #[test]
+    fn flash_attn2_kernel_is_registered() {
+        assert_eq!(
+            MuseKernelId::FlashAttn2PrefillBf16.registry_kernel_id(),
+            Some(KernelId::FlashAttn2PrefillBf16)
+        );
+        assert_eq!(
+            MuseKernelId::FlashAttn2PrefillBf16.symbol(),
+            "flash_attn2_prefill_bf16_kernel"
+        );
+        assert_eq!(
+            MuseKernelId::FlashAttn2PrefillBf16.artifact_stems(),
+            &["flash_attn2_sm86"]
+        );
+        assert_eq!(
+            KernelId::FlashAttn2PrefillBf16.source_file(),
+            "flash_attn2_sm86.cu"
+        );
+        let src = include_str!("../../../kernels/sm86/flash_attn2_sm86.cu");
+        assert!(src.contains("extern \"C\" __global__"));
+        assert!(src.contains("flash_attn2_prefill_bf16_kernel"));
+        assert!(src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
     }
 
     #[test]

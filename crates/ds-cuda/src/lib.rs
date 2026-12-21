@@ -39,8 +39,12 @@ pub mod swiglu_ref;
 
 pub use attn_ref::{
     attn_global_nope_i8_launch, attn_global_nope_i8_ref, attn_swa_decode_i8_launch,
-    attn_swa_decode_i8_ref, write_i8_kv_cell, AttnLaunch, GlobalNopeConfig, I8KvCellLayout,
-    SwaDecodeConfig, ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, MUSE_SWA_WINDOW,
+    attn_swa_decode_i8_ref, flash_attn2_key_tile_range, flash_attn2_prefill_bf16_launch,
+    flash_attn2_prefill_bf16_ref, write_i8_kv_cell, AttnLaunch, FlashAttn2Launch,
+    FlashAttn2PrefillConfig, GlobalNopeConfig, I8KvCellLayout, SwaDecodeConfig,
+    ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, FLASH_ATTN2_BC, FLASH_ATTN2_BLOCK_THREADS,
+    FLASH_ATTN2_BR, FLASH_ATTN2_HEAD_DIM, FLASH_ATTN2_SHARED_BYTES, FLASH_ATTN2_WARPS,
+    MUSE_SWA_WINDOW,
 };
 pub use cublaslt_w8a8::{
     gemm_tn_i8_ref, CublasLtError, CublasLtW8A8, CUBLASLT_LIB_LINUX, CUBLASLT_LIB_WINDOWS,
@@ -127,7 +131,8 @@ pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config,
     dflash_tap_index_for_layer,
     DflashDraftProposal, DflashGpuState,
-    build_w8a8_prefill_trace, load_default_registry, muse_prefill_w8a8_enabled,
+    build_w8a8_prefill_trace, load_default_registry, muse_flash_attn2_enabled,
+    muse_prefill_w8a8_enabled,
     muse_w8a8_prefill_eligible, qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
     MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
     MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan, MuseProjBinding, MuseProjection,
