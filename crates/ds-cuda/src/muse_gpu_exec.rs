@@ -6391,6 +6391,35 @@ impl<'a> DflashGpuState<'a> {
         set_i32(&mut words, 5, n as i32);
         set_i32(&mut words, 6, k as i32);
         set_f32(&mut words, 7, binding.tensor_scale);
+        // Phase 8-1 검증 경로(N64 cp.async MMA)로 m<=16 NVFP4 GEMM을 처리한다.
+        // 조건 미충족(작은/비정렬 형상)은 기존 m16_n32/prefill_m64 폴백을 유지한다.
+        if m <= 16 && n % 64 == 0 && k % 256 == 0 {
+            let split_k = n64_split_k_for(n as u32, k as u32);
+            if split_k > 1 {
+                let count = m * n;
+                let mut zero = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut zero, 0, out);
+                set_i32(&mut zero, 1, count as i32);
+                session.launch_symbol(
+                    &session.modules.gemv,
+                    "nvfp4_zero_f32_kernel",
+                    [(count as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut zero,
+                    2,
+                )?;
+            }
+            return session.launch_symbol(
+                &session.modules.gemv,
+                "nvfp4_mma_m16_n64_bf16_kernel",
+                [(n / 64) as u32, split_k, 1],
+                [256, 1, 1],
+                0,
+                &mut words,
+                8,
+            );
+        }
         let (symbol, grid_x) = if m <= 16 && n % 32 == 0 {
             ("nvfp4_prefill_m16_n32_kernel", (n / 32) as u32)
         } else {
@@ -6404,6 +6433,68 @@ impl<'a> DflashGpuState<'a> {
             0,
             &mut words,
             8,
+        )
+    }
+
+    /// BF16 투영 `out[m,n] = x[m,k] * w[n,k]^T`를 cuBLAS Tensor Core로 실행한다.
+    /// cuBLAS 미가용 시 기존 dflash BF16 SIMT 커널로 폴백한다.
+    fn bf16_gemm(
+        session: &MuseGpuSession<'_>,
+        x: u64,
+        w: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), MuseExecError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if let Some(cublas) = session.cublas_bf16.as_ref() {
+            // out[m,n] row-major == C[n,m] col-major: C = W * X^T.
+            // W row-major [n,k]는 col-major [k,n]이므로 transa=1로 W[n,k]를 얻는다.
+            unsafe {
+                cublas
+                    .gemm_strided_batched(
+                        1,
+                        0,
+                        n,
+                        m,
+                        k,
+                        1.0,
+                        w as *const u8,
+                        k,
+                        0,
+                        x as *const u8,
+                        k,
+                        0,
+                        0.0,
+                        out as *mut f32,
+                        n,
+                        0,
+                        1,
+                        session.stream.handle(),
+                    )
+                    .map_err(|err| {
+                        MuseExecError::InvalidConfig(format!("DFlash BF16 GEMM: {err}"))
+                    })?;
+            }
+            return Ok(());
+        }
+        let mut args = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut args, 0, x);
+        set_ptr(&mut args, 1, w);
+        set_ptr(&mut args, 2, out);
+        set_i32(&mut args, 3, m as i32);
+        set_i32(&mut args, 4, n as i32);
+        set_i32(&mut args, 5, k as i32);
+        Self::launch_dflash(
+            session,
+            MuseKernelId::DflashBf16Gemm,
+            [(n as u32).div_ceil(2), 1, 1],
+            [512, 1, 1],
+            &mut args,
+            6,
         )
     }
 
@@ -7134,23 +7225,15 @@ impl<'a> DflashGpuState<'a> {
                 )?;
             }
             // ConvA: act_bf16 [B,H] x [dyn,H]^T -> dyn [B,dyn]
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.act_bf16));
-                set_ptr(&mut w, 1, layer.attn_conv_weight);
-                set_ptr(&mut w, 2, ptr(layout.dyn_buf));
-                set_i32(&mut w, 3, b as i32);
-                set_i32(&mut w, 4, dyn_dim as i32);
-                set_i32(&mut w, 5, hidden as i32);
-                Self::launch_dflash(
-                    session,
-                    MuseKernelId::DflashBf16Gemm,
-                    [(dyn_dim as u32).div_ceil(2), 1, 1],
-                    [512, 1, 1],
-                    &mut w,
-                    6,
-                )?;
-            }
+            Self::bf16_gemm(
+                session,
+                ptr(layout.act_bf16),
+                layer.attn_conv_weight,
+                ptr(layout.dyn_buf),
+                b,
+                dyn_dim,
+                hidden,
+            )?;
             // prepare dynamic conv: xn -> bh
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -7365,23 +7448,15 @@ impl<'a> DflashGpuState<'a> {
                 )?;
             }
             // ConvF projection -> dyn
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.act_bf16));
-                set_ptr(&mut w, 1, layer.ffn_conv_weight);
-                set_ptr(&mut w, 2, ptr(layout.dyn_buf));
-                set_i32(&mut w, 3, b as i32);
-                set_i32(&mut w, 4, dyn_dim as i32);
-                set_i32(&mut w, 5, hidden as i32);
-                Self::launch_dflash(
-                    session,
-                    MuseKernelId::DflashBf16Gemm,
-                    [(dyn_dim as u32).div_ceil(2), 1, 1],
-                    [512, 1, 1],
-                    &mut w,
-                    6,
-                )?;
-            }
+            Self::bf16_gemm(
+                session,
+                ptr(layout.act_bf16),
+                layer.ffn_conv_weight,
+                ptr(layout.dyn_buf),
+                b,
+                dyn_dim,
+                hidden,
+            )?;
             // prepare FFN conv -> bh
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -7535,23 +7610,15 @@ impl<'a> DflashGpuState<'a> {
             hidden,
         )?;
         // selector.hidden BF16 GEMM [rh, rank] (greedy/topkp 공통)
-        {
-            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, ptr(layout.normed_bf16));
-            set_ptr(&mut w, 1, self.weights.globals.selector_hidden);
-            set_ptr(&mut w, 2, ptr(layout.sel_f32));
-            set_i32(&mut w, 3, rh as i32);
-            set_i32(&mut w, 4, rank as i32);
-            set_i32(&mut w, 5, hidden as i32);
-            Self::launch_dflash(
-                session,
-                MuseKernelId::DflashBf16Gemm,
-                [(rank as u32).div_ceil(2), 1, 1],
-                [512, 1, 1],
-                &mut w,
-                6,
-            )?;
-        }
+        Self::bf16_gemm(
+            session,
+            ptr(layout.normed_bf16),
+            self.weights.globals.selector_hidden,
+            ptr(layout.sel_f32),
+            rh,
+            rank,
+            hidden,
+        )?;
         // top-k logprobs (깊이별 후보 확률; greedy/topkp 공통)
         {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
