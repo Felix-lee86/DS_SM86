@@ -18,8 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    BasaltPack, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
-    PackHeader, ReasoningEffort, Role, SamplerConfig, Tokenizer, WeightPack,
+    ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
+    PackHeader, ReasoningEffort, Role, SamplerConfig, Tokenizer,
 };
 use ds_models::contract::RuntimeConfig;
 use ds_models::models::ModelKind;
@@ -616,7 +616,6 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
             ds_core::ChatTemplate::MuseGlimmer
         }
         ModelKind::Muse => ds_core::ChatTemplate::Muse,
-        ModelKind::Mistral5Nano => ds_core::ChatTemplate::Mistral,
     }
 }
 
@@ -653,7 +652,6 @@ fn escape_prom_label(value: &str) -> String {
 fn model_id_for(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Muse => "muse-glimmer-1.5",
-        ModelKind::Mistral5Nano => "mistral-5-nano-95b-a7b",
     }
 }
 
@@ -1363,10 +1361,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
 fn parse_model_kind(raw: &str) -> Result<ModelKind, String> {
     match raw.to_ascii_lowercase().as_str() {
         "muse" | "muse-glimmer" => Ok(ModelKind::Muse),
-        "nano" | "mistral5-nano" | "mistral5nano" => Ok(ModelKind::Mistral5Nano),
-        other => Err(format!(
-            "지원하지 않는 --model-kind: {other} (muse|nano)"
-        )),
+        other => Err(format!("지원하지 않는 --model-kind: {other} (muse)")),
     }
 }
 
@@ -1406,131 +1401,7 @@ fn resolve_config(cli: &CliArgs) -> Result<EngineConfig, String> {
     Ok(cfg)
 }
 
-fn is_weight_pack_path(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("basalt") | Some("ds86") | Some("safetensors")
-    )
-}
-
-fn embedded_section_str<'a>(
-    pack: &'a BasaltPack,
-    primary: &str,
-    fallback: &str,
-) -> Result<Option<&'a str>, String> {
-    match pack
-        .section_bytes(primary)
-        .or_else(|| pack.section_bytes(fallback))
-    {
-        Some(bytes) => std::str::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| format!("내장 토크나이저 섹션 {primary} UTF-8 오류: {e}")),
-        None => Ok(None),
-    }
-}
-
-/// 내장 토크나이저 조각(`tokenizer.json`/`vocab.json`/`merges.txt`)을 해석한다.
-///
-/// `tokenizer.json`이 완전한 HF JSON(`model.vocab` 포함)이면 그대로 쓰고,
-/// 아니면 `vocab.json` + `merges.txt`(+ 설정 `tokenizer.json`)로 조립한다.
-fn parse_embedded_tokenizer(
-    tokenizer_json: Option<&str>,
-    vocab: Option<&str>,
-    merges: Option<&str>,
-) -> Result<Option<Tokenizer>, String> {
-    let Some(json) = tokenizer_json else {
-        return assemble_split_tokenizer(vocab, merges, None);
-    };
-    let is_hf = serde_json::from_str::<Value>(json)
-        .ok()
-        .is_some_and(|v| v.get("model").and_then(|m| m.get("vocab")).is_some());
-    if is_hf {
-        return Tokenizer::from_json_str(json)
-            .map(Some)
-            .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"));
-    }
-    assemble_split_tokenizer(vocab, merges, Some(json))
-}
-
-fn assemble_split_tokenizer(
-    vocab: Option<&str>,
-    merges: Option<&str>,
-    config_json: Option<&str>,
-) -> Result<Option<Tokenizer>, String> {
-    let (Some(vocab), Some(merges)) = (vocab, merges) else {
-        return Ok(None);
-    };
-    Tokenizer::from_vocab_and_merges(vocab, merges, config_json)
-        .map(Some)
-        .map_err(|e| format!("내장 토크나이저 조립 실패: {e}"))
-}
-
-/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 토크나이저를 찾아 로드한다.
-fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
-    let bytes = pack
-        .section_bytes("tokenizer/tokenizer.json")
-        .or_else(|| pack.section_bytes("tokenizer.json"))
-        .or_else(|| {
-            pack.sections()
-                .iter()
-                .find(|s| {
-                    s.name.starts_with("tokenizer/") && s.name.ends_with("tokenizer.json")
-                })
-                .and_then(|s| pack.section_bytes(&s.name))
-        });
-    let json = match bytes {
-        Some(bytes) => Some(
-            std::str::from_utf8(bytes)
-                .map_err(|e| format!("내장 토크나이저 UTF-8 오류: {e}"))?,
-        ),
-        None => None,
-    };
-    let vocab = embedded_section_str(pack, "tokenizer/vocab.json", "vocab.json")?;
-    let merges = embedded_section_str(pack, "tokenizer/merges.txt", "merges.txt")?;
-    parse_embedded_tokenizer(json, vocab, merges)
-}
-
-/// `.ds86` 메타데이터의 `tokenizer_sections` 객체에서 내장 토크나이저를 로드한다.
-fn embedded_ds86_tokenizer(
-    reader: &ds_core::Ds86PackReader,
-) -> Result<Option<Tokenizer>, String> {
-    let Some(sections) = reader
-        .metadata()
-        .get("tokenizer_sections")
-        .and_then(|v| v.as_object())
-    else {
-        return Ok(None);
-    };
-    let get = |name: &str| -> Option<&str> {
-        sections.get(name).and_then(|v| v.as_str())
-    };
-    let json = get("tokenizer/tokenizer.json")
-        .or_else(|| get("tokenizer.json"))
-        .or_else(|| {
-            sections
-                .iter()
-                .find(|(name, value)| {
-                    name.starts_with("tokenizer/")
-                        && name.ends_with("tokenizer.json")
-                        && value.is_string()
-                })
-                .and_then(|(_, value)| value.as_str())
-        });
-    let vocab = get("tokenizer/vocab.json").or_else(|| get("vocab.json"));
-    let merges = get("tokenizer/merges.txt").or_else(|| get("merges.txt"));
-    parse_embedded_tokenizer(json, vocab, merges)
-}
-
-fn load_tokenizer(
-    cfg: &EngineConfig,
-    weight_pack: Option<&WeightPack>,
-) -> Result<Tokenizer, String> {
+fn load_tokenizer(cfg: &EngineConfig) -> Result<Tokenizer, String> {
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
@@ -1540,30 +1411,6 @@ fn load_tokenizer(
                 .map(|e| e.eq_ignore_ascii_case("fitq"))
                 .unwrap_or(false)
             {
-                if let Some(parent) = path.parent() {
-                    let sibling = parent.join("tokenizer.json");
-                    if sibling.is_file() {
-                        return Tokenizer::from_file(&sibling).map_err(|e| {
-                            format!("토크나이저 로드 실패({}): {e}", sibling.display())
-                        });
-                    }
-                }
-                return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
-                    .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
-            }
-            if let Some(pack) = weight_pack {
-                let embedded = match pack {
-                    WeightPack::Basalt(pack) => embedded_tokenizer(pack)?,
-                    WeightPack::Ds86(reader) => embedded_ds86_tokenizer(reader)?,
-                    WeightPack::Safetensors(_) => None,
-                };
-                if let Some(tokenizer) = embedded {
-                    return Ok(tokenizer);
-                }
-            }
-            if weight_pack.is_some() {
-                // 팩은 열었지만 내장 토크나이저가 없으면 인접 tokenizer.json을 시도하고,
-                // 없으면 서버 기동을 위해 최소 내장 토크나이저로 폴백한다.
                 if let Some(parent) = path.parent() {
                     let sibling = parent.join("tokenizer.json");
                     if sibling.is_file() {
@@ -1588,16 +1435,6 @@ fn load_tokenizer(
     }
 }
 
-fn is_muse_vram_weights_pack(pack: &WeightPack) -> bool {
-    match pack {
-        WeightPack::Basalt(basalt) => {
-            basalt.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
-        }
-        WeightPack::Ds86(_) => true,
-        WeightPack::Safetensors(_) => false,
-    }
-}
-
 fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
@@ -1613,20 +1450,9 @@ fn load_engine(
                 .map(|e| e.eq_ignore_ascii_case("fitq"))
                 .unwrap_or(false)
         });
-    let weight_pack = if fitq_target_path.is_some() {
-        None
-    } else {
-        match cfg.model_path.as_deref().map(Path::new) {
-            Some(path) if is_weight_pack_path(path) => Some(
-                WeightPack::open(path)
-                    .map_err(|e| format!("가중치 팩 로드 실패({}): {e}", path.display()))?,
-            ),
-            _ => None,
-        }
-    };
-    let tokenizer = load_tokenizer(cfg, weight_pack.as_ref())?;
+    let tokenizer = load_tokenizer(cfg)?;
     let pack = PackHeader {
-        magic: *b"BASALTMF",
+        magic: *b"FITQFILE",
         format_version: 1,
         arch: kind.arch_id().to_string(),
         sha256: [0u8; 32],
@@ -1640,13 +1466,11 @@ fn load_engine(
     let engine_tokenizer = tokenizer.clone();
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
-    if let Some(pack) = &weight_pack {
-        engine = engine.with_pack_info(LoadedPackInfo::from_weight_pack(pack));
-    }
     if let Some(target_path) = fitq_target_path {
         if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
             let target = ds_core::FitqFile::open(target_path)
                 .map_err(|e| format!("FITQ 타깃 열기 실패({}): {e}", target_path.display()))?;
+            engine = engine.with_pack_info(LoadedPackInfo::from_fitq(&target));
             let drafter_path = drafter_path
                 .map(str::to_string)
                 .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
@@ -1677,49 +1501,10 @@ fn load_engine(
             }
         }
     }
-    if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
-        match weight_pack.as_ref() {
-            Some(pack_ref) if is_muse_vram_weights_pack(pack_ref) => {
-                match engine.load_muse_vram_weights(pack_ref) {
-                    Ok(()) => {
-                        eprintln!(
-                            "Muse 가중치 VRAM 업로드 완료({}): {} B",
-                            LoadedPackInfo::from_weight_pack(pack_ref).format,
-                            engine.vram_weights_bytes()
-                        );
-                        if let Err(err) = engine.warmup_gpu_decode() {
-                            eprintln!("Muse GPU 워밍업 경고(무시하고 계속): {err}");
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "Muse VRAM 가중치 업로드 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
-                        );
-                        engine = engine.with_backend(ExecutionBackend::CpuSim);
-                    }
-                }
-            }
-            Some(WeightPack::Basalt(basalt)) => {
-                eprintln!(
-                    "Muse 가중치 VRAM 업로드 생략: .basalt v{}는 v2가 아닙니다",
-                    basalt.header().format_version
-                );
-            }
-            Some(other) => {
-                eprintln!(
-                    "Muse 가중치 VRAM 업로드 생략: .basalt v2 또는 .ds86 팩이 아닙니다(format={})",
-                    LoadedPackInfo::from_weight_pack(other).format
-                );
-            }
-            None => {
-                eprintln!("Muse 가중치 VRAM 업로드 생략: --model-path 가중치 팩이 없습니다");
-            }
-        }
-    }
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off]";
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off]";
 
 #[tokio::main]
 async fn main() {
@@ -2046,11 +1831,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nano_mode_chat_sse_messages_metrics_ui() {
-        assert_chat_and_messages(ModelKind::Mistral5Nano, "mistral-5-nano-95b-a7b").await;
-    }
-
-    #[tokio::test]
     async fn exact_cache_hit_reflected_in_second_response() {
         let addr = spawn_server().await;
         let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
@@ -2121,10 +1901,6 @@ mod tests {
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:9999"));
         assert_eq!(cli.model_path.as_deref(), Some("models/muse.basalt"));
         assert_eq!(parse_model_kind("muse").unwrap(), ModelKind::Muse);
-        assert_eq!(
-            parse_model_kind("nano").unwrap(),
-            ModelKind::Mistral5Nano
-        );
         assert!(parse_model_kind("other").is_err());
         assert!(!parse_lego_flag("off").unwrap());
         assert!(parse_lego_flag("maybe").is_err());
@@ -2172,188 +1948,6 @@ mod tests {
         let cfg = resolve_config(&cli).expect("설정 병합");
         assert_eq!(cfg.model_path.as_deref(), Some("cli.basalt"));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn build_v2_basalt(tokenizer_json: &str) -> Vec<u8> {
-        build_v2_basalt_with_sections(&[("tokenizer/tokenizer.json", tokenizer_json.as_bytes())])
-    }
-
-    fn build_v2_basalt_with_sections(sections: &[(&str, &[u8])]) -> Vec<u8> {
-        use ds_core::basalt_pack::{
-            FORMAT_VERSION_V2, HEADER_SIZE, MAGIC, V2_ENTRY_SIZE, V2_HEADER_SIZE,
-        };
-        let meta = json!({
-            "format": "basalt",
-            "version": 2,
-            "arch": "Muse",
-            "tensors": {
-                "a.weight": {"type": "BF16", "type_id": 30, "shape": [4, 2], "bytes": 16, "offset": 0},
-                "b.weight": {"type": "F32", "type_id": 0, "shape": [8], "bytes": 32, "offset": 4096}
-            }
-        });
-        let meta_bytes = serde_json::to_vec(&meta).unwrap();
-        let gguf = vec![0u8; 8192];
-        let mut all: Vec<(&str, &[u8])> = sections.to_vec();
-        all.push(("gguf", &gguf));
-        all.push(("meta", &meta_bytes));
-        let align_up = |v: usize, a: usize| (v + a - 1) / a * a;
-        let mut offsets = Vec::with_capacity(all.len());
-        let mut cursor = HEADER_SIZE as usize;
-        for (_, data) in &all {
-            offsets.push(cursor);
-            cursor = align_up(cursor + data.len(), 4096);
-        }
-        let file_len = offsets[all.len() - 1] + all[all.len() - 1].1.len();
-        let mut buf = vec![0u8; file_len];
-        buf[0..8].copy_from_slice(&MAGIC);
-        buf[8..12].copy_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
-        buf[12..16].copy_from_slice(&(all.len() as u32).to_le_bytes());
-        buf[16..24].copy_from_slice(&(file_len as u64).to_le_bytes());
-        buf[24] = 0;
-        buf[25] = 0;
-        for (idx, ((name, data), off)) in all.iter().zip(&offsets).enumerate() {
-            let e = V2_HEADER_SIZE + idx * V2_ENTRY_SIZE;
-            let nb = name.as_bytes();
-            buf[e..e + nb.len()].copy_from_slice(nb);
-            buf[e + 64..e + 72].copy_from_slice(&(*off as u64).to_le_bytes());
-            buf[e + 72..e + 80].copy_from_slice(&(data.len() as u64).to_le_bytes());
-            buf[e + 112] = 0;
-            buf[*off..*off + data.len()].copy_from_slice(data);
-        }
-        buf
-    }
-
-    fn temp_model_path(name: &str) -> std::path::PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ds_server_model_{}_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
-    }
-
-    #[test]
-    fn load_engine_autoloads_basalt_v2_embedded_tokenizer_and_meta() {
-        let tokenizer_json = BUILTIN_TOKENIZER_JSON
-            .replace("\"unk_token\": \"x\"", "\"unk_token\": \"q\"")
-            .replace("\"x\": 0", "\"q\": 0");
-        let path = temp_model_path("model.basalt");
-        std::fs::write(&path, build_v2_basalt(&tokenizer_json)).unwrap();
-        let mut cfg = EngineConfig::default();
-        cfg.max_context = 128;
-        cfg.kv_resident = 64;
-        cfg.model_path = Some(path.to_string_lossy().into_owned());
-
-        let (engine, _) = load_engine(&cfg, ModelKind::Muse, None).expect("v2 팩 엔진 로드");
-        let info = engine.pack_info().expect("팩 메타");
-        assert_eq!(info.format, "basalt");
-        assert_eq!(info.format_version, 2);
-        assert_eq!(info.tensor_count, 2);
-        assert_eq!(info.total_bytes, 48);
-
-        // 내장 토크나이저를 별도 파일 없이 사용했는지 출력 문자로 확인한다.
-        let stats = engine
-            .with_max_new_tokens(2)
-            .run_completion(
-                &[ChatMessage::user("hi")],
-                SamplerConfig::greedy(),
-                false,
-            )
-            .expect("완료");
-        assert_eq!(stats.output, "qq");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn embedded_tokenizer_assembles_split_vocab_and_merges_sections() {
-        let config = r#"{"model":"gpt2","pre":"museglimmer","vocab_size":4,"merges":1,"special_ids":{"tokenizer.ggml.eos_token_id":3}}"#;
-        let vocab = r#"{"a":0,"b":1,"ab":2,"<|end_of_text|>":3}"#;
-        let merges = "a b\n";
-        let path = temp_model_path("split.basalt");
-        std::fs::write(
-            &path,
-            build_v2_basalt_with_sections(&[
-                ("tokenizer/tokenizer.json", config.as_bytes()),
-                ("tokenizer/vocab.json", vocab.as_bytes()),
-                ("tokenizer/merges.txt", merges.as_bytes()),
-            ]),
-        )
-        .unwrap();
-        let pack = WeightPack::open(&path).expect("v2 팩 열기");
-        let WeightPack::Basalt(pack) = pack else {
-            panic!("basalt 팩이 아닙니다");
-        };
-        let tok = embedded_tokenizer(&pack)
-            .expect("내장 토크나이저 로드")
-            .expect("분리 섹션 토크나이저 존재");
-        assert_eq!(tok.encode("ab").unwrap(), vec![2]);
-        assert_eq!(tok.decode(&[2], false).unwrap(), "ab");
-        let ids = tok.encode("a<|end_of_text|>").unwrap();
-        assert_eq!(ids, vec![0, 3]);
-        assert_eq!(tok.decode(&ids, true).unwrap(), "a");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn load_engine_opens_ds86_and_exposes_pack_meta() {
-        use ds_core::{DType, Ds86PackWriter};
-        let path = temp_model_path("model.ds86");
-        let mut writer = Ds86PackWriter::create(&path, json!({"model_name": "test"})).unwrap();
-        writer
-            .write_tensor("w.weight", DType::Fp32, &[2], &[0u8; 8])
-            .unwrap();
-        writer.finish().unwrap();
-
-        let mut cfg = EngineConfig::default();
-        cfg.max_context = 128;
-        cfg.kv_resident = 64;
-        cfg.model_path = Some(path.to_string_lossy().into_owned());
-        let (engine, _) = load_engine(&cfg, ModelKind::Muse, None).expect("ds86 엔진 로드");
-        let info = engine.pack_info().expect("팩 메타");
-        assert_eq!(info.format, "ds86");
-        assert_eq!(info.format_version, 1);
-        assert_eq!(info.tensor_count, 1);
-        assert_eq!(info.total_bytes, 8);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn load_engine_ds86_autoloads_embedded_tokenizer_sections() {
-        use ds_core::{DType, Ds86PackWriter};
-        let path = temp_model_path("model-tok.ds86");
-        let mut writer = Ds86PackWriter::create(
-            &path,
-            json!({
-                "model": "test",
-                "tokenizer_sections": {
-                    "tokenizer/tokenizer.json": BUILTIN_TOKENIZER_JSON,
-                },
-            }),
-        )
-        .unwrap();
-        writer
-            .write_tensor("w.weight", DType::Fp32, &[2], &[0u8; 8])
-            .unwrap();
-        writer.finish().unwrap();
-
-        let mut cfg = EngineConfig::default();
-        cfg.max_context = 128;
-        cfg.kv_resident = 64;
-        cfg.model_path = Some(path.to_string_lossy().into_owned());
-        let (_, tokenizer) = load_engine(&cfg, ModelKind::Muse, None).expect("ds86 토크나이저 로드");
-        let expected = Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON).unwrap();
-        assert_eq!(
-            tokenizer.encode("hi").unwrap(),
-            expected.encode("hi").unwrap()
-        );
-        assert_eq!(tokenizer.token_id("<|im_end|>"), Some(8));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -2687,8 +2281,8 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_messages_stream_emits_protocol_events_and_done() {
-        let addr = spawn_server_with_state(test_state(ModelKind::Mistral5Nano, true)).await;
-        let body = r#"{"model":"mistral-5-nano-95b-a7b","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
         let res = request(addr, &post_req("/v1/messages", body)).await;
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         assert!(res.contains("text/event-stream"));

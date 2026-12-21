@@ -22,7 +22,6 @@
 
 #define EMBED_LMHEAD_BLOCK_THREADS 256
 #define EMBED_LMHEAD_WARPS (EMBED_LMHEAD_BLOCK_THREADS / 32)
-#include "nvfp4_dot.cuh"
 
 // 토큰 임베딩 행 복사: 그리드 `blockIdx.x = row`, 블록당 hidden 열을 순회한다.
 extern "C" __global__ void token_embd_lookup_bf16_kernel(
@@ -130,90 +129,6 @@ extern "C" __global__ void lm_head_gemv_bf16_kernel(
         }
         logits[n] = total;
     }
-}
-
-__device__ __forceinline__ void embed_store_word8_nvfp4(
-    uint32_t word,
-    float scale,
-    float* __restrict__ dst
-) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
-        dst[i] = e2m1_decode_f32_branchless(code) * scale;
-    }
-}
-
-// NVFP4 임베딩 룩업: `token_ids[rows]` → `hidden_out[rows, hidden]`(FP32).
-// 테이블은 `[vocab, hidden/2]` packed + `[vocab, hidden/16]` UE4M3 scales이고
-// 실제 가중치는 `E2M1 * block_scale * tensor_scale`로 복원한다.
-// `.basalt` v2의 128행×4그룹 scale 타일은 VRAM 적재 시 1회 row-major로
-// 선형화되므로(`muse_weights.rs`) 커널은 선형 `[vocab, hidden/16]`을 읽는다.
-// 그리드: `blockIdx.x = row`, 블록 256스레드(16원소 그룹당 1스레드).
-extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
-    const int32_t* __restrict__ token_ids,
-    const uint8_t* __restrict__ packed,
-    const uint8_t* __restrict__ scales,
-    float* __restrict__ hidden_out,
-    int32_t rows,
-    int32_t vocab,
-    int32_t hidden,
-    float tensor_scale
-) {
-    const int32_t row = static_cast<int32_t>(blockIdx.x);
-    if (row >= rows || hidden <= 0 || (hidden & 15) != 0) {
-        return;
-    }
-    float* dst = hidden_out + static_cast<int64_t>(row) * hidden;
-    const int32_t token = token_ids[row];
-    if (token < 0 || token >= vocab) {
-        const float zero = 0.0f;
-        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < hidden;
-             i += static_cast<int32_t>(blockDim.x)) {
-            dst[i] = zero;
-        }
-        return;
-    }
-
-    const int32_t groups = hidden >> 4;
-    const int64_t packed_row = static_cast<int64_t>(hidden) >> 1;
-    const uint8_t* wrow = packed + static_cast<int64_t>(token) * packed_row;
-    const uint8_t* srow = scales + static_cast<int64_t>(token) * groups;
-    for (int32_t g = static_cast<int32_t>(threadIdx.x); g < groups;
-         g += static_cast<int32_t>(blockDim.x)) {
-        const float scale =
-            e4m3_decode_f32_branchless(static_cast<uint32_t>(srow[g]) & 0x7Fu) * tensor_scale;
-        const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
-        float* base = dst + (static_cast<int64_t>(g) << 4);
-        embed_store_word8_nvfp4(v.x, scale, base);
-        embed_store_word8_nvfp4(v.y, scale, base + 8);
-    }
-    // 임베딩은 스칼라 배율 대신 가중치 없는 RMSNorm을 거친다.
-    __syncthreads();
-    __shared__ float sums[EMBED_LMHEAD_WARPS];
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
-        ss = fmaf(dst[i], dst[i], ss);
-    for (int d = 16; d; d >>= 1)
-        ss += __shfl_xor_sync(0xffffffffu, ss, d);
-    if (!(threadIdx.x & 31)) sums[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    float total = 0.f;
-    for (int w = 0; w < blockDim.x / 32; ++w) total += sums[w];
-    const float inv = 1.f / sqrtf(total / hidden + 1.e-5f);
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] *= inv;
-}
-
-extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
-    const uint8_t* __restrict__ packed,
-    const uint8_t* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ hidden,
-    float* __restrict__ logits,
-    int32_t vocab,
-    int32_t hidden_dim,
-    float tensor_scale
-) {
-    nvfp4_dot<true>(packed, scales, hidden, logits, vocab, hidden_dim, tensor_scale);
 }
 
 // FP32 로짓 행렬 `logits[rows, ld]`의 각 행 앞 `vocab`열만 스캔해 argmax 토큰

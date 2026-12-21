@@ -29,30 +29,23 @@ pub const BUILD_MANIFEST: &str = env!("DS_SM86_CUBIN_MANIFEST");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KernelId {
-    E4m3LutBuild = 0,
-    E4m3LutRowConvert = 1,
-    RmsNormBf16 = 2,
-    RmsNormToI8 = 3,
-    NeoXRoPeF16 = 4,
-    SwiGluI8Dequant = 5,
-    Nvfp4ToI8Lut = 6,
-    KvStageFar2d = 7,
-    KvAppendInt8 = 8,
-    LegoSwaTailRerope = 9,
-    TokenEmbdLookupBf16 = 10,
-    LmHeadGemvBf16 = 11,
-    TokenEmbdLookupNvfp4 = 12,
-    LmHeadGemvNvfp4F32 = 13,
-    ArgmaxF32 = 14,
-    Nvfp4MmaM16Bf16 = 15,
-    Nvfp4MmaM16Bf16Softcap = 16,
-    FlashAttn2PrefillBf16 = 17,
-    LmHeadSampleTopkpF32 = 18,
-    LmHeadTopkpFinalize = 19,
+    RmsNormBf16 = 0,
+    RmsNormToI8 = 1,
+    NeoXRoPeF16 = 2,
+    SwiGluBf16 = 3,
+    KvStageFar2d = 4,
+    KvAppendInt8 = 5,
+    LegoSwaTailRerope = 6,
+    TokenEmbdLookupBf16 = 7,
+    LmHeadGemvBf16 = 8,
+    ArgmaxF32 = 9,
+    FlashAttn2PrefillBf16 = 10,
+    LmHeadSampleTopkpF32 = 11,
+    LmHeadTopkpFinalize = 12,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 20;
+pub const KERNEL_COUNT: usize = 13;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -69,18 +62,6 @@ pub struct KernelSpec {
 
 /// `KernelId` → 소스/산출물/심볼 고정 매핑 테이블.
 pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
-    KernelSpec {
-        id: KernelId::E4m3LutBuild,
-        source_file: "e4m3_lut.cu",
-        artifact_stem: "e4m3_lut",
-        symbol: "e4m3_lut_build",
-    },
-    KernelSpec {
-        id: KernelId::E4m3LutRowConvert,
-        source_file: "e4m3_lut.cu",
-        artifact_stem: "e4m3_lut",
-        symbol: "e4m3_lut_row_convert",
-    },
     KernelSpec {
         id: KernelId::RmsNormBf16,
         source_file: "rmsnorm_rope.cu",
@@ -100,16 +81,10 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         symbol: "neox_rope_f16_kernel",
     },
     KernelSpec {
-        id: KernelId::SwiGluI8Dequant,
-        source_file: "swiglu_nvfp4.cu",
-        artifact_stem: "swiglu_nvfp4",
-        symbol: "swiglu_i8_dequant_kernel",
-    },
-    KernelSpec {
-        id: KernelId::Nvfp4ToI8Lut,
-        source_file: "swiglu_nvfp4.cu",
-        artifact_stem: "swiglu_nvfp4",
-        symbol: "nvfp4_to_i8_lut_kernel",
+        id: KernelId::SwiGluBf16,
+        source_file: "fitq_sm86.cu",
+        artifact_stem: "fitq_sm86",
+        symbol: "swiglu_bf16_kernel",
     },
     KernelSpec {
         id: KernelId::KvStageFar2d,
@@ -142,34 +117,10 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         symbol: "lm_head_gemv_bf16_kernel",
     },
     KernelSpec {
-        id: KernelId::TokenEmbdLookupNvfp4,
-        source_file: "embed_lmhead.cu",
-        artifact_stem: "embed_lmhead",
-        symbol: "token_embd_lookup_nvfp4_kernel",
-    },
-    KernelSpec {
-        id: KernelId::LmHeadGemvNvfp4F32,
-        source_file: "embed_lmhead.cu",
-        artifact_stem: "embed_lmhead",
-        symbol: "lm_head_gemv_nvfp4_f32_kernel",
-    },
-    KernelSpec {
         id: KernelId::ArgmaxF32,
         source_file: "embed_lmhead.cu",
         artifact_stem: "embed_lmhead",
         symbol: "argmax_f32_kernel",
-    },
-    KernelSpec {
-        id: KernelId::Nvfp4MmaM16Bf16,
-        source_file: "nvfp4_gemv.cu",
-        artifact_stem: "nvfp4_gemv",
-        symbol: "nvfp4_mma_m16_bf16_kernel",
-    },
-    KernelSpec {
-        id: KernelId::Nvfp4MmaM16Bf16Softcap,
-        source_file: "nvfp4_gemv.cu",
-        artifact_stem: "nvfp4_gemv",
-        symbol: "nvfp4_mma_m16_bf16_softcap_kernel",
     },
     KernelSpec {
         id: KernelId::FlashAttn2PrefillBf16,
@@ -194,23 +145,16 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
 impl KernelId {
     /// 전체 커널 목록(디스크립터 순서 고정).
     pub const ALL: [KernelId; KERNEL_COUNT] = [
-        KernelId::E4m3LutBuild,
-        KernelId::E4m3LutRowConvert,
         KernelId::RmsNormBf16,
         KernelId::RmsNormToI8,
         KernelId::NeoXRoPeF16,
-        KernelId::SwiGluI8Dequant,
-        KernelId::Nvfp4ToI8Lut,
+        KernelId::SwiGluBf16,
         KernelId::KvStageFar2d,
         KernelId::KvAppendInt8,
         KernelId::LegoSwaTailRerope,
         KernelId::TokenEmbdLookupBf16,
         KernelId::LmHeadGemvBf16,
-        KernelId::TokenEmbdLookupNvfp4,
-        KernelId::LmHeadGemvNvfp4F32,
         KernelId::ArgmaxF32,
-        KernelId::Nvfp4MmaM16Bf16,
-        KernelId::Nvfp4MmaM16Bf16Softcap,
         KernelId::FlashAttn2PrefillBf16,
         KernelId::LmHeadSampleTopkpF32,
         KernelId::LmHeadTopkpFinalize,
@@ -503,12 +447,12 @@ mod tests {
     #[test]
     fn parses_build_manifest() {
         let entries = parse_build_manifest(
-            "e4m3_lut=/out/e4m3_lut.cubin; rmsnorm_rope=/out/rmsnorm_rope.cubin ;",
+            "fitq_sm86=/out/fitq_sm86.cubin; rmsnorm_rope=/out/rmsnorm_rope.cubin ;",
         );
         assert_eq!(
             entries,
             vec![
-                ("e4m3_lut", "/out/e4m3_lut.cubin"),
+                ("fitq_sm86", "/out/fitq_sm86.cubin"),
                 ("rmsnorm_rope", "/out/rmsnorm_rope.cubin"),
             ]
         );
@@ -528,17 +472,17 @@ mod tests {
             })
         );
 
-        registry.insert(KernelId::E4m3LutBuild, synthetic_cubin());
+        registry.insert(KernelId::RmsNormBf16, synthetic_cubin());
         assert_eq!(registry.len(), 1);
         assert!(!registry.is_empty());
-        assert!(registry.bytes(KernelId::E4m3LutBuild).is_some());
-        assert_eq!(registry.validate(KernelId::E4m3LutBuild), Ok(()));
+        assert!(registry.bytes(KernelId::RmsNormBf16).is_some());
+        assert_eq!(registry.validate(KernelId::RmsNormBf16), Ok(()));
 
         let failures = registry.validate_all().unwrap_err();
         assert_eq!(failures.len(), KERNEL_COUNT - 1);
         assert!(failures
             .iter()
-            .all(|(id, err)| *id != KernelId::E4m3LutBuild
+            .all(|(id, err)| *id != KernelId::RmsNormBf16
                 && matches!(err, CubinError::MissingArtifact { .. })));
 
         registry.insert(KernelId::RmsNormBf16, vec![0u8; 4]);

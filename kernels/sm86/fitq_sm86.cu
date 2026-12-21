@@ -1528,3 +1528,33 @@ extern "C" __global__ void fitq_plain8_mma_kernel(
     else
         fitq_plain8_gemm_main<false>(sm.k32, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out);
 }
+
+
+// FITQ 경로에서 쓰는 BF16 SwiGLU 및 gated-attention 출력 게이트 커널.
+extern "C" __global__ void swiglu_bf16_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<int64_t>(n)) return;
+    const float g = gate[idx];
+    const float u = up[idx];
+    const float silu = g / (1.0f + expf(-g));
+    out[idx] = __float2bfloat16_rn(silu * u);
+}
+
+extern "C" __global__ void attn_gate_bf16_kernel(
+    const float* __restrict__ attn,
+    const float* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<int64_t>(n)) return;
+    const float a = attn[idx];
+    const float g = gate[idx];
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out[idx] = __float2bfloat16_rn(a * sig);
+}

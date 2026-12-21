@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, FitqFile, GenerationArena as _,
     LegoKvCache, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
-    SpeculativeVerifier, Tokenizer, WeightPack,
+    SpeculativeVerifier, Tokenizer,
 };
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
@@ -18,7 +18,7 @@ use ds_cuda::{
     DflashTreeCandidates, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     FitqVramWeights, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
     MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS, TREE_VERIFY_MAX_ACCEPTED,
@@ -30,7 +30,6 @@ use crate::guards::{
     max_repeat_token_limit, reject_non_finite_logits, DecodeOutputFilter, ScopeDropGuard,
     StopReason, TokenFlow,
 };
-use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionState};
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
@@ -57,12 +56,12 @@ impl Default for ExecutionBackend {
     }
 }
 
-/// 열린 가중치 팩의 요약 메타데이터.
+/// 열린 FITQ 가중치 팩의 요약 메타데이터.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPackInfo {
-    /// 팩 포맷 이름(`basalt`, `ds86`, `safetensors`).
+    /// 팩 포맷 이름(`fitq`).
     pub format: &'static str,
-    /// 팩 포맷 버전(버전 정보가 없는 포맷은 0).
+    /// 팩 포맷 버전.
     pub format_version: u32,
     /// 팩에 포함된 텐서 수.
     pub tensor_count: usize,
@@ -71,27 +70,13 @@ pub struct LoadedPackInfo {
 }
 
 impl LoadedPackInfo {
-    /// 열린 `WeightPack`에서 요약 메타데이터를 추출한다.
-    pub fn from_weight_pack(pack: &WeightPack) -> Self {
-        match pack {
-            WeightPack::Ds86(p) => Self {
-                format: "ds86",
-                format_version: p.header().format_version,
-                tensor_count: p.len(),
-                total_bytes: p.tensors().iter().map(|t| t.byte_len).sum(),
-            },
-            WeightPack::Basalt(p) => Self {
-                format: "basalt",
-                format_version: p.header().format_version,
-                tensor_count: p.len(),
-                total_bytes: p.tensors().iter().map(|t| t.byte_len).sum(),
-            },
-            WeightPack::Safetensors(p) => Self {
-                format: "safetensors",
-                format_version: 0,
-                tensor_count: p.len(),
-                total_bytes: p.tensors().map(|t| t.byte_len).sum(),
-            },
+    /// FITQ 파일에서 요약 메타데이터를 추출한다.
+    pub fn from_fitq(file: &FitqFile) -> Self {
+        Self {
+            format: "fitq",
+            format_version: u32::try_from(file.header().version).unwrap_or(u32::MAX),
+            tensor_count: file.tensor_count(),
+            total_bytes: file.file_len(),
         }
     }
 }
@@ -123,7 +108,6 @@ pub struct CompletionStats {
 /// 필드(`weights`/`session`/버퍼들)를 `executor`보다 먼저 선언해 drop 순서를
 /// 보장한다(구조체 필드는 선언 순서대로 drop된다).
 struct MuseGpuState {
-    weights: Option<MuseVramWeights<'static>>,
     fitq: Option<FitqVramWeights<'static>>,
     fitq_drafter: Option<ds_cuda::FitqDrafterWeights<'static>>,
     fitq_drafter_vram: u64,
@@ -131,12 +115,6 @@ struct MuseGpuState {
     session: MuseGpuSession<'static>,
     kv_pool: Option<DeviceBuf<'static>>,
     scratch: Option<DeviceBuf<'static>>,
-    /// W8A8 2-Stream 더블 버퍼(가드 통과 시에만 추가 할당, 미사용 시 None).
-    w8a8_extra: Option<DeviceBuf<'static>>,
-    /// `(w8a8_weight_i8_b, w8a8_weight_scale_b)` 디바이스 포인터.
-    w8a8_extra_ptrs: Option<(u64, u64)>,
-    w8a8_extra_base: u64,
-    w8a8_extra_end: u64,
     pinned_host: Option<PinnedBuf<'static>>,
     /// 스텝 토큰 ID H2D용 고정 디바이스 버퍼(추론 중 재할당 0회).
     token_ids: Option<DeviceBuf<'static>>,
@@ -190,7 +168,6 @@ impl MuseGpuState {
         let session = executor_ref.open_session()?;
         session.synchronize()?;
         Ok(Self {
-            weights: None,
             fitq: None,
             fitq_drafter: None,
             fitq_drafter_vram: 0,
@@ -198,10 +175,6 @@ impl MuseGpuState {
             session,
             kv_pool: None,
             scratch: None,
-            w8a8_extra: None,
-            w8a8_extra_ptrs: None,
-            w8a8_extra_base: 0,
-            w8a8_extra_end: 0,
             pinned_host: None,
             token_ids: None,
             logits_dev: None,
@@ -226,30 +199,17 @@ impl MuseGpuState {
     }
 
     fn weights_loaded(&self) -> bool {
-        self.weights.is_some() || self.fitq.is_some()
+        self.fitq.is_some()
     }
 
     fn vram_weights_bytes(&self) -> u64 {
-        self.weights.as_ref().map_or(0, |weights| weights.vram_bytes)
-            + self.fitq.as_ref().map_or(0, |f| f.vram_bytes)
-            + self.fitq_drafter_vram
+        self.fitq.as_ref().map_or(0, |f| f.vram_bytes) + self.fitq_drafter_vram
     }
 
     /// 임베딩/최종 norm/LM-head 포인터·스케일 추출(FITQ 모드 호환).
     fn weight_params(
         &self,
     ) -> Option<(u64, u64, f32, u64, u64, u64, f32)> {
-        if let Some(w) = &self.weights {
-            return Some((
-                w.embedding_ptr,
-                w.embedding_scales_ptr,
-                w.embedding_tensor_scale,
-                w.output_norm_ptr,
-                w.lm_head_ptr,
-                w.lm_head_scales_ptr,
-                w.lm_head_tensor_scale,
-            ));
-        }
         if let Some(f) = &self.fitq {
             return Some((
                 f.embedding_ptr.unwrap_or(1),
@@ -262,181 +222,6 @@ impl MuseGpuState {
             ));
         }
         None
-    }
-
-    /// `.basalt` v2 팩을 VRAM에 스트리밍 업로드하고, 아레나를 1회 선할당한다.
-    ///
-    /// 모든 GPU 할당·복사는 이 시점에 끝나며 추론 루프에서는 추가 할당을 하지 않는다.
-    fn load_vram_weights(
-        &mut self,
-        pack: &WeightPack,
-        memory: MusePlan,
-        meta: &MuseMeta,
-    ) -> std::result::Result<u64, String> {
-        // 아레나 주소가 바뀌므로 기존 그래프를 폐기하고 새 세대에서 재캡처한다.
-        self.cuda_graph = None;
-        self.decode_graph_taps = None;
-        self.graph = GraphStateMachine::new();
-        self.graph_capture_failed = false;
-        self.session.clear_verify_graph();
-        self.verify_graph_state = GraphStateMachine::new();
-        self.verify_graph_taps = None;
-        self.verify_graph_topkp = None;
-        self.verify_graph_capture_failed = false;
-        self.session.clear_tree_verify_graph();
-        self.tree_verify_graph_state = GraphStateMachine::new();
-        self.tree_verify_graph_taps = None;
-        self.tree_verify_graph_topkp = None;
-        self.tree_verify_graph_capture_failed = false;
-        // 드래프터 그래프는 가중치 재적재 시에만 해제한다(세션 리셋에서는 유지).
-        if let Some(df) = self.dflash.as_mut() {
-            df.clear_draft_graphs();
-        }
-        self.dflash = None;
-        self.w8a8_extra = None;
-        self.w8a8_extra_ptrs = None;
-        self.w8a8_extra_base = 0;
-        self.w8a8_extra_end = 0;
-        let map = MuseTensorMap::from_pack(pack)
-            .map_err(|err| format!("Muse 텐서 매핑 실패: {err}"))?;
-        let config = muse_arena_config(map.total_bytes, &memory)?;
-        let budget = memory.budget;
-        let mut arena = GenerationArena::new(config);
-        let layout = arena
-            .plan(budget)
-            .map_err(|err| format!("Muse 아레나 예산 검증 실패: {err}"))?;
-        arena
-            .allocate(layout)
-            .map_err(|err| format!("Muse 아레나 선할당 실패: {err}"))?;
-        let regions = arena
-            .regions()
-            .ok_or_else(|| "Muse 아레나 영역 계산 누락".to_string())?;
-
-        let context = self.executor.context();
-        // SAFETY: `executor`는 Box로 주소가 고정되어 있고, 아래에서 빌린 모든 자원은
-        // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
-        let driver: &'static CudaDriver =
-            unsafe { &*(self.executor.driver() as *const CudaDriver) };
-
-        let weights = MuseVramWeights::load_from_pack(driver, context, pack)
-            .map_err(|err| format!("Muse VRAM 가중치 업로드 실패: {err}"))?;
-        let dflash = match DflashGpuState::load(driver, context, pack) {
-            Ok(state) => state,
-            Err(err) => {
-                eprintln!("[dflash-fallback] DFlash2 드래프터 적재 실패, 안전 폴백: {err}");
-                None
-            }
-        };
-
-        let allocate_device = |bytes: u64,
-                               what: &str|
-         -> std::result::Result<Option<DeviceBuf<'static>>, String> {
-            if bytes == 0 {
-                return Ok(None);
-            }
-            let len = usize::try_from(bytes)
-                .map_err(|_| format!("Muse {what} 크기가 usize 범위를 초과: {bytes} B"))?;
-            driver
-                .mem_alloc(len)
-                .map(Some)
-                .map_err(|err| format!("Muse {what} VRAM 할당 실패({bytes} B): {err}"))
-        };
-        let kv_pool = allocate_device(regions.kv_pages.size, "KV 풀")?;
-        let scratch = allocate_device(regions.scratch.size, "스크래치")?;
-        let pinned_host = if regions.pinned_host.size == 0 {
-            None
-        } else {
-            let len = usize::try_from(regions.pinned_host.size).map_err(|_| {
-                format!(
-                    "Muse Pinned 호스트 크기가 usize 범위를 초과: {} B",
-                    regions.pinned_host.size
-                )
-            })?;
-            Some(driver.mem_host_alloc(len).map_err(|err| {
-                format!(
-                    "Muse Pinned 호스트 할당 실패({} B): {err}",
-                    regions.pinned_host.size
-                )
-            })?)
-        };
-        // 추론 루프 내 GPU/호스트 동적 할당 0회: 토큰 ID와 로짓 버퍼를 여기서 1회 선할당.
-        // 로짓 버퍼는 M=1 1행과 투기적 검증 M=K+1(<=17)행을 모두 수용한다.
-        let token_ids = allocate_device(u64::from(MUSE_PREFILL_BATCH_ROWS) * 4, "토큰 ID")?;
-        let logits_rows = MAX_STEP_ROWS as u64;
-        let logits_bytes = MUSE_VOCAB_SIZE
-            .checked_mul(logits_rows)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| "Muse 로짓 버퍼 크기 오버플로".to_string())?;
-        let logits_dev = allocate_device(logits_bytes, "로짓")?;
-        let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
-            .map_err(|_| "Muse 로짓 원소 수가 usize 범위를 초과".to_string())?;
-
-        // W8A8 2-Stream 더블 버퍼: 132.9MB 추가 버퍼가 23,040 MiB 한도를 넘지 않을 때만
-        // 할당한다. 예산·가용 VRAM 부족 시 None으로 두고 기존 1-버퍼 직렬 경로로 폴백한다.
-        let mut w8a8_extra = None;
-        let mut w8a8_extra_ptrs = None;
-        let mut w8a8_extra_base = 0u64;
-        let mut w8a8_extra_end = 0u64;
-        if ds_cuda::muse_w8a8_two_stream_enabled() {
-            match muse_w8a8_extra_layout(meta) {
-                Ok((_weight_bytes, scale_off, extra_bytes)) => {
-                    let extra_len = usize::try_from(extra_bytes).map_err(|_| {
-                        format!("Muse W8A8 2-Stream 버퍼 크기 초과: {extra_bytes} B")
-                    })?;
-                    match driver.mem_get_info() {
-                        Ok((free, total))
-                            if ds_cuda::muse_w8a8_two_stream_budget_ok(
-                                free,
-                                total,
-                                extra_bytes,
-                            ) =>
-                        {
-                            match driver.mem_alloc(extra_len) {
-                                Ok(buf) => {
-                                    let base = buf.as_raw();
-                                    w8a8_extra_ptrs = Some((base, base + scale_off));
-                                    w8a8_extra_base = base;
-                                    w8a8_extra_end = base + extra_bytes;
-                                    w8a8_extra = Some(buf);
-                                }
-                                Err(err) => eprintln!(
-                                    "[w8a8-2stream-fallback] 더블 버퍼 할당 실패({extra_bytes} B): {err}"
-                                ),
-                            }
-                        }
-                        Ok((free, total)) => eprintln!(
-                            "[w8a8-2stream-fallback] VRAM 예산 가드: 사용 {} MiB + 추가 {} MiB > 한도 23,040 MiB (free {} MiB)",
-                            total.saturating_sub(free) / (1024 * 1024),
-                            extra_bytes / (1024 * 1024),
-                            free / (1024 * 1024)
-                        ),
-                        Err(err) => eprintln!(
-                            "[w8a8-2stream-fallback] cuMemGetInfo 실패, 직렬 경로 유지: {err}"
-                        ),
-                    }
-                }
-                Err(err) => eprintln!(
-                    "[w8a8-2stream-fallback] 더블 버퍼 레이아웃 계산 실패: {err}"
-                ),
-            }
-        }
-
-        *self.executor.arena_mut() = arena;
-        let vram_bytes = weights.vram_bytes;
-        self.weights = Some(weights);
-        self.dflash = dflash;
-        self.kv_pool = kv_pool;
-        self.scratch = scratch;
-        self.w8a8_extra = w8a8_extra;
-        self.w8a8_extra_ptrs = w8a8_extra_ptrs;
-        self.w8a8_extra_base = w8a8_extra_base;
-        self.w8a8_extra_end = w8a8_extra_end;
-        self.pinned_host = pinned_host;
-        self.token_ids = token_ids;
-        self.logits_dev = logits_dev;
-        self.logits_host = vec![0.0f32; logits_host_len];
-        self.precomputed_token = None;
-        Ok(vram_bytes)
     }
 
     /// `.fitq` 타깃(+선택 드래프터)을 VRAM에 적재하고 아레나를 선할당한다.
@@ -470,10 +255,6 @@ impl MuseGpuState {
             df.clear_draft_graphs();
         }
         self.dflash = None;
-        self.w8a8_extra = None;
-        self.w8a8_extra_ptrs = None;
-        self.w8a8_extra_base = 0;
-        self.w8a8_extra_end = 0;
 
         let context = self.executor.context();
         // SAFETY: `executor`는 Box로 주소가 고정되어 있으며, 아래에서 빌린 자원은
@@ -565,14 +346,9 @@ impl MuseGpuState {
         self.fitq_drafter = None;
         self.fitq_drafter_vram = drafter_vram;
         self.fitq_host_embed = embed_on_host;
-        self.weights = None;
         self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
-        self.w8a8_extra = None;
-        self.w8a8_extra_ptrs = None;
-        self.w8a8_extra_base = 0;
-        self.w8a8_extra_end = 0;
         self.pinned_host = pinned_host;
         self.token_ids = token_ids;
         self.logits_dev = logits_dev;
@@ -589,10 +365,6 @@ enum ModelRuntime {
     Muse {
         plan: MuseExecutionPlan,
         state: MuseSessionState,
-    },
-    Mistral5Nano {
-        plan: NanoExecutionPlan,
-        state: NanoSessionState,
     },
 }
 
@@ -805,7 +577,6 @@ impl InferenceEngine {
         let template = match kind {
             ModelKind::Muse if tokenizer.token_id("<|message|>").is_some() => ChatTemplate::MuseGlimmer,
             ModelKind::Muse => ChatTemplate::Muse,
-            ModelKind::Mistral5Nano => ChatTemplate::Mistral,
         };
         Self::load_with_template(kind, pack, cfg, tokenizer, template)
     }
@@ -824,13 +595,6 @@ impl InferenceEngine {
                 (
                     LoadedModel::Muse(weights),
                     ModelRuntime::Muse { plan, state },
-                )
-            }
-            ModelKind::Mistral5Nano => {
-                let (weights, plan, state) = <Mistral5Nano as ModelArch>::load(pack, &cfg)?;
-                (
-                    LoadedModel::Mistral5Nano(weights),
-                    ModelRuntime::Mistral5Nano { plan, state },
                 )
             }
         };
@@ -1011,51 +775,6 @@ impl InferenceEngine {
         self.backend
     }
 
-    /// Muse `.basalt` v2 가중치를 VRAM에 업로드하고 아레나를 선할당한다.
-    ///
-    /// `CudaSm86` 백엔드가 활성이고 Muse 모델일 때만 성공한다. 성공하면
-    /// [`Self::weights_loaded`]가 `true`, [`Self::vram_weights_bytes`]가 실제
-    /// 업로드 바이트 수를 반환한다.
-    pub fn load_muse_vram_weights(&mut self, pack: &WeightPack) -> Result<()> {
-        if self.kind != ModelKind::Muse {
-            return Err(EngineError::InvalidConfig(
-                "Muse VRAM 가중치 적재는 Muse 모델 전용입니다".into(),
-            ));
-        }
-        if self.backend != ExecutionBackend::CudaSm86 {
-            return Err(EngineError::Gpu(
-                "CudaSm86 백엔드가 비활성이어서 Muse VRAM 가중치를 적재할 수 없습니다".into(),
-            ));
-        }
-        let is_supported_pack = match pack {
-            WeightPack::Basalt(pack) => {
-                pack.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
-            }
-            WeightPack::Ds86(_) => true,
-            WeightPack::Safetensors(_) => false,
-        };
-        if !is_supported_pack {
-            return Err(EngineError::InvalidPack(
-                "Muse VRAM 가중치 적재에는 .basalt v2 또는 .ds86 팩이 필요합니다".into(),
-            ));
-        }
-        let (memory, meta) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
-            _ => {
-                return Err(EngineError::InvalidConfig(
-                    "Muse 실행 계획 누락".into(),
-                ))
-            }
-        };
-        let gpu = self
-            .muse_gpu
-            .as_mut()
-            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-        gpu.load_vram_weights(pack, memory, &meta)
-            .map_err(EngineError::Gpu)?;
-        Ok(())
-    }
-
     /// Muse FITQ(`.fitq`) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
     pub fn load_muse_fitq_weights(
         &mut self,
@@ -1072,10 +791,8 @@ impl InferenceEngine {
                 "CudaSm86 백엔드가 비활성이어서 FITQ 가중치를 적재할 수 없습니다".into(),
             ));
         }
-        let (memory, meta) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
-            _ => return Err(EngineError::InvalidConfig("Muse 실행 계획 누락".into())),
-        };
+        let ModelRuntime::Muse { plan, .. } = &self.runtime;
+        let (memory, meta) = (plan.memory, plan.meta.clone());
         let gpu = self
             .muse_gpu
             .as_mut()
@@ -1114,9 +831,7 @@ impl InferenceEngine {
             if !gpu.weights_loaded() {
                 return Ok(());
             }
-            let ModelRuntime::Muse { plan, state: _ } = runtime else {
-                return Ok(());
-            };
+            let ModelRuntime::Muse { plan, state: _ } = runtime;
             let root = 0u32;
             let fallback_drafts = [0u32; 15];
             // 드래프터 순전파 → M=17 타깃 검증/LM-head/커밋 경로를 한 번 실행.
@@ -1518,16 +1233,12 @@ impl InferenceEngine {
     fn max_context(&self) -> usize {
         match &self.runtime {
             ModelRuntime::Muse { plan, .. } => plan.memory.max_context as usize,
-            ModelRuntime::Mistral5Nano { plan, .. } => plan.memory.max_context as usize,
         }
     }
 
     fn remaining_context(&self) -> usize {
         let (committed, max_context) = match &self.runtime {
             ModelRuntime::Muse { plan, state } => (state.committed_kv_len, plan.memory.max_context),
-            ModelRuntime::Mistral5Nano { plan, state } => {
-                (state.committed_kv_len, plan.memory.max_context)
-            }
         };
         max_context.saturating_sub(committed) as usize
     }
@@ -1554,45 +1265,19 @@ impl InferenceEngine {
                 _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
             };
         }
-        let Self {
-            weights, runtime, ..
-        } = self;
-        match (weights, runtime) {
-            (LoadedModel::Muse(_), ModelRuntime::Muse { plan, state }) => {
-                <MuseGlimmer as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
-            }
-            (LoadedModel::Mistral5Nano(_), ModelRuntime::Mistral5Nano { plan, state }) => {
-                <Mistral5Nano as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
-            }
-            _ => Err(EngineError::InvalidConfig(
-                "모델 가중치와 실행 계획 불일치".into(),
-            )),
-        }
+        let ModelRuntime::Muse { plan, state } = &mut self.runtime;
+        <MuseGlimmer as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
     }
 
     fn restore_cache_tokens(&mut self, tokens: &[u32], mode: CacheRestoreMode) -> Result<usize> {
-        let Self {
-            weights, runtime, ..
-        } = self;
-        match (weights, runtime) {
-            (LoadedModel::Muse(_), ModelRuntime::Muse { state, .. }) => {
-                <MuseGlimmer as ModelArch>::try_restore_cache(tokens, mode, state)
-            }
-            (LoadedModel::Mistral5Nano(_), ModelRuntime::Mistral5Nano { state, .. }) => {
-                <Mistral5Nano as ModelArch>::try_restore_cache(tokens, mode, state)
-            }
-            _ => Err(EngineError::InvalidConfig(
-                "모델 가중치와 실행 계획 불일치".into(),
-            )),
-        }
+        let ModelRuntime::Muse { state, .. } = &mut self.runtime;
+        <MuseGlimmer as ModelArch>::try_restore_cache(tokens, mode, state)
     }
 
     fn step_decode_window(&mut self) -> Result<ds_core::CommittedWindow> {
         if self.kind == ModelKind::Muse && self.backend == ExecutionBackend::CudaSm86 {
-            let position = match &self.runtime {
-                ModelRuntime::Muse { state, .. } => state.committed_kv_len,
-                _ => return Err(EngineError::Gpu("Muse CUDA 디코드 상태 불일치".into())),
-            };
+            let ModelRuntime::Muse { state, .. } = &self.runtime;
+            let position = state.committed_kv_len;
             let loaded = self
                 .muse_gpu
                 .as_ref()
@@ -1620,9 +1305,7 @@ impl InferenceEngine {
                 let gpu = muse_gpu
                     .as_deref_mut()
                     .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-                let ModelRuntime::Muse { plan, state } = runtime else {
-                    return Err(EngineError::Gpu("Muse CUDA 디코드 계획 불일치".into()));
-                };
+                let ModelRuntime::Muse { plan, state } = runtime;
                 let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(gpu.logits_host.len());
                 if sample_len == 0 {
                     return Err(EngineError::Gpu(
@@ -1833,23 +1516,8 @@ impl InferenceEngine {
             }
             validate_muse_gpu_layers(position)?;
         }
-        let Self {
-            weights,
-            runtime,
-            model_sampler,
-            ..
-        } = self;
-        match (weights, runtime) {
-            (LoadedModel::Muse(_), ModelRuntime::Muse { plan, state }) => {
-                <MuseGlimmer as ModelArch>::step_decode_window(plan, state, model_sampler)
-            }
-            (LoadedModel::Mistral5Nano(_), ModelRuntime::Mistral5Nano { plan, state }) => {
-                <Mistral5Nano as ModelArch>::step_decode_window(plan, state, model_sampler)
-            }
-            _ => Err(EngineError::InvalidConfig(
-                "모델 가중치와 실행 계획 불일치".into(),
-            )),
-        }
+        let ModelRuntime::Muse { plan, state } = &mut self.runtime;
+        <MuseGlimmer as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
     }
 
     fn forward_muse_gpu_prefill(
@@ -1929,7 +1597,6 @@ impl InferenceEngine {
     fn committed_kv_len(&self) -> u32 {
         match &self.runtime {
             ModelRuntime::Muse { state, .. } => state.committed_kv_len,
-            ModelRuntime::Mistral5Nano { state, .. } => state.committed_kv_len,
         }
     }
 
@@ -1937,7 +1604,6 @@ impl InferenceEngine {
     fn prefix_reuse_len(&self, prompt_tokens: &[u32]) -> usize {
         let near_cells = match &self.runtime {
             ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
-            ModelRuntime::Mistral5Nano { plan, .. } => plan.memory.near_cells,
         };
         let dflash_ring = self
             .muse_gpu
@@ -1980,7 +1646,6 @@ impl InferenceEngine {
         }
         match &mut self.runtime {
             ModelRuntime::Muse { state, .. } => state.committed_kv_len = position_u32,
-            ModelRuntime::Mistral5Nano { state, .. } => state.committed_kv_len = position_u32,
         }
         Ok(())
     }
@@ -2012,20 +1677,8 @@ impl InferenceEngine {
                 df.reset_session();
             }
         }
-        let Self {
-            weights, runtime, ..
-        } = self;
-        match (weights, runtime) {
-            (LoadedModel::Muse(_), ModelRuntime::Muse { state, .. }) => {
-                <MuseGlimmer as ModelArch>::reset_session(state)
-            }
-            (LoadedModel::Mistral5Nano(_), ModelRuntime::Mistral5Nano { state, .. }) => {
-                <Mistral5Nano as ModelArch>::reset_session(state)
-            }
-            _ => Err(EngineError::InvalidConfig(
-                "모델 가중치와 실행 계획 불일치".into(),
-            )),
-        }
+        let ModelRuntime::Muse { state, .. } = &mut self.runtime;
+        <MuseGlimmer as ModelArch>::reset_session(state)
     }
 
     /// 요청/세션 종료 시 스트림을 완전히 드레인한 뒤 KV 확정 길이와
@@ -2048,11 +1701,6 @@ impl InferenceEngine {
             ModelRuntime::Muse { state, .. } => {
                 if let Err(err) = <MuseGlimmer as ModelArch>::reset_session(state) {
                     eprintln!("[cancel-safe] Muse KV 세션 초기화 실패: {err}");
-                }
-            }
-            ModelRuntime::Mistral5Nano { state, .. } => {
-                if let Err(err) = <Mistral5Nano as ModelArch>::reset_session(state) {
-                    eprintln!("[cancel-safe] Nano KV 세션 초기화 실패: {err}");
                 }
             }
         }
@@ -2127,45 +1775,6 @@ fn muse_arena_config(
         scratch_bytes,
         align: DEVICE_ALIGN,
     })
-}
-
-/// W8A8 2-Stream 더블 버퍼 레이아웃 `(weight_bytes, scale_offset, total_bytes)`.
-fn muse_w8a8_extra_layout(meta: &MuseMeta) -> Result<(u64, u64, u64)> {
-    let q_dim = u64::from(MUSE_NUM_Q_HEADS)
-        .checked_mul(u64::from(meta.head_dim))
-        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 Q 차원 오버플로".into()))?;
-    let kv_dim = u64::from(meta.num_kv_heads)
-        .checked_mul(u64::from(meta.head_dim))
-        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 KV 차원 오버플로".into()))?;
-    let hidden = u64::from(meta.hidden_size);
-    let inter = u64::from(meta.intermediate_size);
-    let qgkv_rows = 2 * q_dim + 2 * kv_dim;
-    let max_n = inter.max(qgkv_rows).max(hidden);
-    let mut weight_bytes = qgkv_rows.checked_mul(hidden).ok_or_else(|| {
-        EngineError::InvalidConfig("Muse W8A8 QGKV 가중치 크기 오버플로".into())
-    })?;
-    for (label, elems) in [
-        ("O", hidden.checked_mul(q_dim)),
-        ("Gate/Up", inter.checked_mul(hidden)),
-        ("Down", hidden.checked_mul(inter)),
-    ] {
-        let elems = elems.ok_or_else(|| {
-            EngineError::InvalidConfig(format!("Muse W8A8 {label} 가중치 크기 오버플로"))
-        })?;
-        weight_bytes = weight_bytes.max(elems);
-    }
-    let scale_off = align_up_u64(weight_bytes, DEVICE_ALIGN).map_err(EngineError::InvalidConfig)?;
-    let scale_bytes = max_n
-        .checked_mul(4)
-        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 스케일 크기 오버플로".into()))?;
-    let total = align_up_u64(
-        scale_off
-            .checked_add(scale_bytes)
-            .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 2-Stream 크기 오버플로".into()))?,
-        DEVICE_ALIGN,
-    )
-    .map_err(EngineError::InvalidConfig)?;
-    Ok((weight_bytes, scale_off, total))
 }
 
 /// 아레나 각 영역의 디바이스/호스트 기준 포인터.
@@ -2435,26 +2044,12 @@ fn compose_muse_gpu_layer(
     regions: &ArenaRegions,
     bases: MuseArenaBases,
 ) -> Result<MuseLayerBindings> {
-    let weight_binding = if let Some(fitq) = gpu.fitq.as_ref() {
-        fitq.layer(layer as usize).ok_or_else(|| {
-            EngineError::Gpu(format!("FITQ 레이어 {layer} 가중치 바인딩 누락"))
-        })?
-    } else {
-        let weights = gpu
-            .weights
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
-        weights.layer(layer as usize).ok_or_else(|| {
-            EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
-        })?
-    };
-    let mut bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
-    if let Some((weight_b, scale_b)) = gpu.w8a8_extra_ptrs {
-        bindings.w8a8_weight_i8_b = weight_b;
-        bindings.w8a8_weight_scale_b = scale_b;
-        bindings.w8a8_extra_base = gpu.w8a8_extra_base;
-        bindings.w8a8_extra_end = gpu.w8a8_extra_end;
-    }
+    let weight_binding = gpu
+        .fitq
+        .as_ref()
+        .and_then(|fitq| fitq.layer(layer as usize))
+        .ok_or_else(|| EngineError::Gpu(format!("FITQ 레이어 {layer} 가중치 바인딩 누락")))?;
+    let bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
     Ok(bindings)
 }
 
@@ -2536,14 +2131,12 @@ fn gpu_dflash_proposals(
     let MuseGpuState {
         dflash,
         session,
-        weights,
         fitq,
         ..
     } = gpu;
     let df = dflash.as_mut()?;
     match df.draft(
         session,
-        weights.as_ref(),
         fitq.as_ref(),
         anchor,
         position,
@@ -5004,56 +4597,6 @@ mod tests {
             assert!(off.should_speculate());
         }
     }
-
-    #[test]
-    fn nano_e2e_static_dispatch_and_exact_cache_hit() {
-        let pack = pack_header("Mistral5Nano");
-        let mut engine = InferenceEngine::load(
-            ModelKind::Mistral5Nano,
-            &pack,
-            cfg_small(),
-            test_tokenizer(),
-        )
-        .expect("Nano 엔진 로드")
-        .with_max_new_tokens(3)
-        .with_prefill_chunk_tokens(2);
-        assert!(matches!(engine.weights(), LoadedModel::Mistral5Nano(_)));
-        assert_eq!(engine.kind(), ModelKind::Mistral5Nano);
-
-        let messages = vec![ChatMessage::user("hi")];
-        let cfg = SamplerConfig {
-            temperature: 0.7,
-            top_k: 16,
-            top_p: 0.9,
-            min_p: 0.0,
-            seed: 42,
-        };
-
-        let mut streamed = String::new();
-        let first = engine
-            .run_completion_streaming(&messages, cfg, false, |piece| {
-                streamed.push_str(piece);
-                true
-            })
-            .expect("1회차 완료");
-        assert!(first.prefill_toks > 0);
-        assert_eq!(first.cached_toks, 0);
-        assert_eq!(first.decode_toks, 3);
-        assert_eq!(first.output, "xxx");
-        assert_eq!(streamed, first.output);
-        assert_eq!(engine.sampler().config, cfg);
-        assert_eq!(engine.verifier().config, cfg);
-
-        let second = engine
-            .run_completion(&messages, cfg, false)
-            .expect("2회차 완료");
-        assert!(second.cached_toks > 0);
-        assert_eq!(second.cached_toks, first.prefill_toks);
-        assert_eq!(second.prefill_toks, 0);
-        assert_eq!(second.decode_toks, 3);
-        assert_eq!(second.output, "xxx");
-    }
-
     #[test]
     fn max_new_tokens_zero_skips_decode_and_still_stores_prompt() {
         let pack = pack_header("Muse");
@@ -5262,10 +4805,6 @@ mod tests {
             select_backend(ModelKind::Muse, ExecutionBackend::CpuSim, true),
             ExecutionBackend::CpuSim
         );
-        assert_eq!(
-            select_backend(ModelKind::Mistral5Nano, ExecutionBackend::CudaSm86, true),
-            ExecutionBackend::CpuSim
-        );
     }
 
     #[test]
@@ -5301,23 +4840,6 @@ mod tests {
         assert_eq!(stats.decode_toks, 1);
     }
 
-    fn temp_ds86_pack() -> WeightPack {
-        let path = std::env::temp_dir().join(format!(
-            "ds_models_engine_pack_{}.ds86",
-            std::process::id()
-        ));
-        let mut writer =
-            ds_core::Ds86PackWriter::create(&path, serde_json::json!({"model": "test"}))
-                .expect("ds86 생성");
-        writer
-            .write_tensor("w.weight", ds_core::DType::Fp32, &[2], &[0u8; 8])
-            .expect("텐서 기록");
-        writer.finish().expect("ds86 마감");
-        let pack = WeightPack::open(&path).expect("ds86 열기");
-        let _ = std::fs::remove_file(&path);
-        pack
-    }
-
     #[test]
     fn muse_weights_report_unloaded_by_default() {
         let pack = pack_header("Muse");
@@ -5331,54 +4853,6 @@ mod tests {
         assert!(!engine.weights_loaded());
         assert_eq!(engine.vram_weights_bytes(), 0);
     }
-
-    #[test]
-    fn load_muse_vram_weights_requires_muse_cuda_and_basalt_v2() {
-        let pack = temp_ds86_pack();
-        let pack_hdr = pack_header("Muse");
-        let mut muse = InferenceEngine::load(
-            ModelKind::Muse,
-            &pack_hdr,
-            cfg_small(),
-            test_tokenizer(),
-        )
-        .expect("Muse 엔진 로드")
-        .with_backend(ExecutionBackend::CpuSim);
-        let err = muse
-            .load_muse_vram_weights(&pack)
-            .expect_err("CPU 시뮬레이션에서는 VRAM 적재 거부");
-        assert!(matches!(err, EngineError::Gpu(_)), "실제 오류: {err:?}");
-        assert!(!muse.weights_loaded());
-        assert_eq!(muse.vram_weights_bytes(), 0);
-
-        let nano_hdr = pack_header("Mistral5Nano");
-        let mut nano = InferenceEngine::load(
-            ModelKind::Mistral5Nano,
-            &nano_hdr,
-            cfg_small(),
-            test_tokenizer(),
-        )
-        .expect("Nano 엔진 로드");
-        let err = nano
-            .load_muse_vram_weights(&pack)
-            .expect_err("Nano 모델은 Muse VRAM 적재 거부");
-        assert!(matches!(err, EngineError::InvalidConfig(_)), "실제 오류: {err:?}");
-    }
-
-    #[test]
-    fn muse_w8a8_extra_layout_matches_max_weight_and_alignment() {
-        let meta = MuseMeta::from_static().expect("Muse 메타");
-        let (weight_bytes, scale_off, total) =
-            muse_w8a8_extra_layout(&meta).expect("W8A8 추가 버퍼 레이아웃");
-        assert_eq!(weight_bytes as usize, ds_cuda::MUSE_W8A8_MAX_WEIGHT_BYTES);
-        assert_eq!(scale_off % DEVICE_ALIGN, 0);
-        assert_eq!(total % DEVICE_ALIGN, 0);
-        assert!(scale_off >= weight_bytes);
-        assert!(total > scale_off);
-        // 최대 투영 132,907,008 B + 스케일 79,872 B 수준(정렬 포함 ~133 MB).
-        assert!(total - weight_bytes < 200_000);
-    }
-
     #[test]
     fn muse_arena_config_preallocates_within_default_plan_budget() {
         use crate::models::muse_glimmer::plan::plan_muse;
@@ -5763,19 +5237,6 @@ mod tests {
         assert!(!reset_body.contains("clear_draft_graphs"));
     }
 
-    #[test]
-    fn nano_never_selects_cuda_backend() {
-        let pack = pack_header("Mistral5Nano");
-        let engine = InferenceEngine::load(
-            ModelKind::Mistral5Nano,
-            &pack,
-            cfg_small(),
-            test_tokenizer(),
-        )
-        .expect("Nano 엔진 로드")
-        .with_backend(ExecutionBackend::CudaSm86);
-        assert_eq!(engine.backend(), ExecutionBackend::CpuSim);
-    }
     #[test]
     fn m32_tree_window_uses_gpu_topk_gpu_sampling_and_single_graph() {
         let src = include_str!("engine.rs");

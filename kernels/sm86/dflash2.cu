@@ -21,8 +21,6 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "nvfp4_dot.cuh"
-
 __device__ __forceinline__ float dflash_warp_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -101,49 +99,6 @@ extern "C" __global__ void dflash_rmsnorm_kernel(
         }
         if (out_bf16 != nullptr) {
             out_bf16[static_cast<int64_t>(row) * cols + i] = __float2bfloat16_rn(y);
-        }
-    }
-}
-
-// ------------------------------------------------------------------ 임베딩(무정규화)
-
-extern "C" __global__ void dflash_embed_rows_kernel(
-    const int32_t* __restrict__ token_ids,
-    const uint8_t* __restrict__ packed,
-    const uint8_t* __restrict__ scales,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t vocab,
-    int32_t hidden,
-    float tensor_scale
-) {
-    const int32_t row = static_cast<int32_t>(blockIdx.x);
-    if (row >= rows || hidden <= 0 || (hidden & 15) != 0) return;
-    float* dst = out + static_cast<int64_t>(row) * hidden;
-    const int32_t token = token_ids[row];
-    if (token < 0 || token >= vocab) {
-        for (int i = static_cast<int>(threadIdx.x); i < hidden; i += static_cast<int>(blockDim.x)) {
-            dst[i] = 0.0f;
-        }
-        return;
-    }
-    const int32_t groups = hidden >> 4;
-    const uint8_t* wrow = packed + static_cast<int64_t>(token) * (hidden >> 1);
-    const uint8_t* srow = scales + static_cast<int64_t>(token) * groups;
-    for (int32_t g = static_cast<int32_t>(threadIdx.x); g < groups;
-         g += static_cast<int32_t>(blockDim.x)) {
-        const float scale = e4m3_decode_f32_branchless(static_cast<uint32_t>(srow[g]) & 0x7Fu) * tensor_scale;
-        const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
-        float* base = dst + (static_cast<int64_t>(g) << 4);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t code = (v.x >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
-            base[i] = e2m1_decode_f32_branchless(code) * scale;
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t code = (v.y >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
-            base[8 + i] = e2m1_decode_f32_branchless(code) * scale;
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::muse_gpu_exec::{
     MuseLayerBindings, MuseProjection, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE,
     MUSE_NUM_LAYERS, MUSE_PROJECTION_COUNT,
 };
-use crate::muse_weights::MUSE_VOCAB_SIZE;
+use crate::muse_gpu_exec::MUSE_VOCAB_SIZE;
 
 /// `fitq_sm86.cu` GEMM 코드 모드(0=t4, 1=t2, 2=plain8).
 pub const FITQ_MODE_T4: u8 = 0;

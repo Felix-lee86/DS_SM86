@@ -17,7 +17,7 @@ use ds_core::{
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler};
 
-use loader::{build_tensor_table, far_access_policy, FarAccessPolicy, TensorBinding};
+use loader::{far_access_policy, FarAccessPolicy};
 use plan::{plan_muse, MusePlan};
 
 pub const META_TOML: &str = include_str!("meta.toml");
@@ -346,7 +346,6 @@ impl MuseMeta {
 /// 상주 가중치 핸들(텐서 매핑 테이블 + Far 정책).
 #[derive(Debug, Clone)]
 pub struct MuseWeights {
-    pub tensors: Vec<TensorBinding>,
     pub far_access_policy: FarAccessPolicy,
 }
 
@@ -427,10 +426,8 @@ impl ModelArch for MuseGlimmer {
         }
         let meta = parse_meta_cached()?.clone();
         let memory = plan_muse(&meta, cfg)?;
-        let tensors = build_tensor_table(&meta)?;
         let far_access = far_access_policy(&meta)?;
         let weights = MuseWeights {
-            tensors,
             far_access_policy: far_access,
         };
         let plan = MuseExecutionPlan { meta, memory };

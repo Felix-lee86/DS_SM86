@@ -5,7 +5,7 @@
 
 use ds_core::{CacheRestoreMode, EngineError, PackHeader};
 
-use super::loader::{far_access_policy, FarAccessPolicy, MUSE_FAR_ACCESS_POLICY};
+use super::loader::FarAccessPolicy;
 use super::plan::{
     plan_muse, validate_secondary_gpu_budget, DEVICE_3090_BYTES, DEVICE_3090_GATE_BYTES,
     PINNED_HOST_GATE_BYTES, SECONDARY_GPU_BUDGET_BYTES,
@@ -90,31 +90,6 @@ fn reject_invalid_meta_contract() {
         Err(EngineError::InvalidConfig(_))
     ));
 }
-
-#[test]
-fn loader_tensor_table_and_far_policy() {
-    let meta = MuseMeta::from_static().unwrap();
-    let table = build_tensor_table(&meta).expect("텐서 테이블 생성");
-    // 2(임베딩/출력 norm) + 52*9 + 5*8 = 2 + 468 + 40 = 510
-    assert_eq!(table.len(), 2 + 52 * 9 + 5 * 8);
-    let mut names = std::collections::HashSet::new();
-    for t in &table {
-        assert!(names.insert(t.name.clone()), "중복 텐서 이름: {}", t.name);
-        assert!(t.expected_bytes > 0);
-    }
-    let global = table
-        .iter()
-        .filter(|t| t.far_access == Some(FarAccessPolicy::MuseStageH2D))
-        .count();
-    assert_eq!(global, 13 * 9, "Global 13층만 MuseStageH2D 정책");
-    assert_eq!(far_access_policy(&meta).unwrap(), FarAccessPolicy::MuseStageH2D);
-    assert_eq!(MUSE_FAR_ACCESS_POLICY, FarAccessPolicy::MuseStageH2D);
-    assert_eq!(
-        MUSE_FAR_ACCESS_POLICY.to_core(),
-        ds_core::FarAccessPolicy::DenseStaged
-    );
-}
-
 #[test]
 fn memory_plan_1m_32768_fits_3090_and_pinned_gate() {
     let meta = MuseMeta::from_static().unwrap();
@@ -187,7 +162,7 @@ fn registry_static_dispatch_monomorphization() {
     assert_eq!(ModelKind::from_arch_id("Muse"), Some(ModelKind::Muse));
     assert_eq!(ModelKind::from_arch_id("Unknown"), None);
     assert_eq!(ModelKind::Muse.arch_id(), "Muse");
-    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer", "mistral5_nano"]);
+    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer"]);
     assert_eq!(MuseGlimmer::ARCH_ID, "Muse");
 
     let pack = pack_header("Muse");
@@ -200,9 +175,7 @@ fn registry_static_dispatch_monomorphization() {
     match loaded {
         LoadedModel::Muse(weights) => {
             assert_eq!(weights.far_access_policy, FarAccessPolicy::MuseStageH2D);
-            assert!(!weights.tensors.is_empty());
         }
-        other => panic!("예상치 못한 모델 로드: {other:?}"),
     }
 
     let wrong_pack = pack_header("Mistral5");
