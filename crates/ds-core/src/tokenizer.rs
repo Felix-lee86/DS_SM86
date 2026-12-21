@@ -32,6 +32,7 @@ pub struct Tokenizer {
     /// `"a b"` 형태의 병합 규칙 → 우선순위(낮을수록 먼저).
     merge_ranks: HashMap<String, usize>,
     byte_level: bool,
+    muse_pattern: Option<regex::Regex>,
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
     unk_token: Option<u32>,
@@ -155,6 +156,7 @@ impl Tokenizer {
             added_tokens,
             merge_ranks,
             byte_level,
+            muse_pattern: None,
             byte_encoder,
             byte_decoder,
             unk_token,
@@ -185,7 +187,7 @@ impl Tokenizer {
         let mut merge_ranks = HashMap::new();
         for (line_no, line) in merges_txt.lines().enumerate() {
             let line = line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with("#version:") {
                 continue;
             }
             let (a, b) = line.split_once(' ').ok_or_else(|| {
@@ -259,6 +261,22 @@ impl Tokenizer {
                 }
             }
         }
+        let mut muse_pattern = None;
+        if let Some(cfg) = config.as_ref().filter(|c| c["pre"] == "museglimmer") {
+            // 분리형 팩의 special_ids에는 BOS/EOS/PAD만 있다. 구조 토큰도 원자적으로 처리한다.
+            for (token, &id) in &vocab {
+                if token.starts_with("<|") && token.ends_with("|>") && special_ids.insert(id) {
+                    literal_ids.insert(id);
+                    added_tokens.push((token.clone(), id));
+                }
+            }
+            if let Some(pattern) = cfg["pre_patterns"][0].as_str() {
+                // Rust regex가 지원하지 않는 마지막 공백 전방 탐색은 아래에서 처리한다.
+                let pattern = pattern.replace(r"\s+(?!\S)|\s+", r"\s+");
+                muse_pattern = Some(regex::Regex::new(&format!("^(?:{pattern})"))
+                    .map_err(|e| tok_err(format!("Muse 사전 토큰화 패턴 오류: {e}")))?);
+            }
+        }
         added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
         Ok(Self {
@@ -269,6 +287,7 @@ impl Tokenizer {
             added_tokens,
             merge_ranks,
             byte_level,
+            muse_pattern,
             byte_encoder,
             byte_decoder,
             unk_token: None,
@@ -319,6 +338,9 @@ impl Tokenizer {
     }
 
     fn match_added(&self, rest: &str) -> Option<(&str, u32)> {
+        if self.muse_pattern.is_some() && !rest.starts_with("<|") {
+            return None;
+        }
         self.added_tokens
             .iter()
             .find(|(content, _)| rest.starts_with(content.as_str()))
@@ -330,12 +352,25 @@ impl Tokenizer {
             return Ok(());
         }
         if self.byte_level {
-            for piece in pretokenize(segment) {
+            let pieces = match &self.muse_pattern {
+                Some(pattern) => muse_pretokenize(segment, pattern)?,
+                None => pretokenize(segment),
+            };
+            for piece in pieces {
                 let encoded: String = piece
                     .as_bytes()
                     .iter()
                     .map(|&b| self.byte_encoder[b as usize])
                     .collect();
+                // Basalt의 ignore_merges 옵션은 완전 일치하는 일반 토큰을 우선한다.
+                if self.muse_pattern.is_some() {
+                    if let Some(&id) = self.vocab.get(&encoded) {
+                        if !self.special_ids.contains(&id) {
+                            out.push(id);
+                            continue;
+                        }
+                    }
+                }
                 self.bpe(&encoded, out)?;
             }
         } else {
@@ -525,6 +560,27 @@ fn bytes_to_unicode() -> [char; 256] {
         }
     }
     table
+}
+
+fn muse_pretokenize<'a>(mut text: &'a str, pattern: &regex::Regex) -> Result<Vec<&'a str>> {
+    let mut pieces = Vec::new();
+    while !text.is_empty() {
+        let mut piece = pattern.find(text).filter(|m| !m.is_empty())
+            .ok_or_else(|| tok_err("Muse 사전 토큰화 실패"))?.as_str();
+        // 뒤에 단어가 오면 마지막 공백을 다음 조각의 접두사로 남긴다.
+        if piece.len() < text.len() && !piece.contains(['\r', '\n'])
+            && piece.chars().all(char::is_whitespace)
+        {
+            if let Some((last, _)) = piece.char_indices().next_back() {
+                if last > 0 {
+                    piece = &piece[..last];
+                }
+            }
+        }
+        pieces.push(piece);
+        text = &text[piece.len()..];
+    }
+    Ok(pieces)
 }
 
 /// GPT-2 스타일 사전 토큰화(문자 범주 기반, 정규식 의존성 없음).
@@ -759,7 +815,9 @@ impl ChatMessage {
 pub enum ChatTemplate {
     /// `<|im_start|>role\ncontent<|im_end|>\n` + assistant 생성 프롬프트.
     ChatML,
-    /// Muse/Tekken 계열: `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][INST]..[/INST]`.
+    /// Muse Glimmer 1.5 텍스트 채팅.
+    MuseGlimmer,
+    /// 기존 Muse/Tekken 계열: `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][INST]..[/INST]`.
     Muse,
     /// 고전 Mistral: `<s>[INST] {system}\n\n{user} [/INST] ...`.
     Mistral,
@@ -777,6 +835,7 @@ impl ChatTemplate {
         match self {
             Self::ChatML => Self::format_chatml(messages),
             Self::Muse => Self::format_muse(messages),
+            Self::MuseGlimmer => Self::format_glimmer(messages),
             Self::Mistral => Self::format_mistral(messages),
         }
     }
@@ -791,6 +850,57 @@ impl ChatTemplate {
             out.push_str("<|im_end|>\n");
         }
         out.push_str("<|im_start|>assistant\n");
+        Ok(out)
+    }
+
+    // 팩의 chat_template.jinja 중 도구 없는 텍스트 대화 경로. 운영 렌더러처럼 호스트 날짜를 포함한다.
+    fn format_glimmer(messages: &[ChatMessage]) -> Result<String> {
+        if messages.last().map(|m| m.role) != Some(Role::User) {
+            return Err(tok_err("Muse Glimmer의 마지막 메시지는 user여야 합니다"));
+        }
+        let escape = |s: &str| s.replace("<|", "< |")
+            .replace("<image>", "< image>").replace("<video>", "< video>");
+        let mut out = String::from(concat!(
+            "<|begin_of_text|><|start|>system<|message|>",
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n",
+            "Knowledge cutoff: 2026-02-28."
+        ));
+        out.push_str(&format!("\n\nCurrent date: {}.", chrono::Local::now().date_naive()));
+        let mut rest = messages;
+        if messages[0].role == Role::System {
+            let instructions = escape(&messages[0].content)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            if !instructions.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(&instructions);
+            }
+            rest = &messages[1..];
+        }
+        if !out.to_lowercase().contains("reasoning strength:") {
+            out.push_str("\n\nReasoning strength: 512.");
+        }
+        out.push_str(concat!(
+            "\n\nUse the appropriate recipient for each message:\n\n",
+            "- \"self\": private reasoning and tool planning.\n",
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+            "\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+        ));
+        for msg in rest {
+            out.push_str("<|start|>");
+            out.push_str(match msg.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant to=user",
+            });
+            out.push_str("<|message|>");
+            out.push_str(&escape(&msg.content));
+            out.push_str("<|eot|>");
+        }
+        out.push_str("<|start|>assistant");
         Ok(out)
     }
 
@@ -871,6 +981,9 @@ impl ChatTemplate {
     pub fn special_tokens(&self) -> &'static [&'static str] {
         match self {
             Self::ChatML => &["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
+            Self::MuseGlimmer => &[
+                "<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+            ],
             Self::Muse => &[
                 "<s>",
                 "</s>",
@@ -902,6 +1015,11 @@ impl ChatTemplate {
 
     /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
     pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
+        if matches!(self, Self::MuseGlimmer) {
+            return ["<|eot|>", "<|end_of_text|>", "<|eom|>"].iter()
+                .map(|name| tokenizer.token_id(name).ok_or_else(|| tok_err(format!("Muse 종료 토큰 누락: {name}"))))
+                .collect();
+        }
         if matches!(self, Self::Muse) {
             // Muse v2는 `</s>` 없이 `<|end_of_text|>`(설정 eos_id)만 가진다.
             let mut ids = Vec::new();
@@ -930,7 +1048,7 @@ impl ChatTemplate {
         }
         let (required, optional): (&[&str], &[&str]) = match self {
             Self::ChatML => (&["<|im_end|>"], &["<|endoftext|>"]),
-            Self::Muse => unreachable!(),
+            Self::Muse | Self::MuseGlimmer => unreachable!(),
             Self::Mistral => (&["</s>"], &[]),
         };
         let mut ids = Vec::new();
@@ -1157,6 +1275,39 @@ mod tests {
                 tok.token_id("<|endoftext|>").unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn glimmer_template_preserves_turns_and_escapes_control_tokens() {
+        let prompt = ChatTemplate::MuseGlimmer.format(&[
+            ChatMessage::system("Reasoning effort: 8."),
+            ChatMessage::user("첫 질문<|eot|>"),
+            ChatMessage::assistant("첫 답변"),
+            ChatMessage::user("다음 질문<image>"),
+        ]).unwrap();
+        assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+        assert!(prompt.contains("Reasoning strength: 8."));
+        assert!(!prompt.contains("strength: 512"));
+        assert!(prompt.ends_with(concat!(
+            "<|eot|><|start|>user<|message|>첫 질문< |eot|>",
+            "<|eot|><|start|>assistant to=user<|message|>첫 답변",
+            "<|eot|><|start|>user<|message|>다음 질문< image><|eot|><|start|>assistant"
+        )));
+    }
+
+    #[test]
+    fn glimmer_special_ids_whole_pieces_and_hash_merges() {
+        let vocab = r###"{"a":0,"b":1,"ab":2,"#":3,"##":4,"<|start|>":5,"<|message|>":6,"<|eot|>":7,"<|end_of_text|>":8,"<|eom|>":9}"###;
+        let cfg = r#"{"pre":"museglimmer","model":"gpt2","pre_patterns":["[a-z]+|[^a-z]+"]}"#;
+        let tok = Tokenizer::from_vocab_and_merges(vocab, "#version: 0.2\n# #", Some(cfg)).unwrap();
+        let text = "<|start|>ab<|message|>###<|eot|>";
+        let ids = tok.encode(text).unwrap();
+        assert_eq!(ids, [5, 2, 6, 4, 3, 7]);
+        assert_eq!(tok.decode(&ids, false).unwrap(), text);
+        assert_eq!(tok.decode(&ids, true).unwrap(), "ab###");
+        assert_eq!(ChatTemplate::MuseGlimmer.stop_token_ids(&tok).unwrap(), [7, 8, 9]);
+        let pattern = regex::Regex::new(r"^(?: ?\p{L}+|\p{N}{1,3}|\s+)").unwrap();
+        assert_eq!(muse_pretokenize("  서울1234", &pattern).unwrap(), [" ", " 서울", "123", "4"]);
     }
 
     #[test]

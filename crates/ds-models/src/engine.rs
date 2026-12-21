@@ -286,6 +286,7 @@ impl InferenceEngine {
         tokenizer: Tokenizer,
     ) -> Result<Self> {
         let template = match kind {
+            ModelKind::Muse if tokenizer.token_id("<|message|>").is_some() => ChatTemplate::MuseGlimmer,
             ModelKind::Muse => ChatTemplate::Muse,
             ModelKind::Mistral5Nano => ChatTemplate::Mistral,
         };
@@ -538,7 +539,11 @@ impl InferenceEngine {
     {
         self.debug_logits_logged = false;
         // 1) 채팅 템플릿 포맷 → 토큰화.
-        let prompt = self.template.format(messages)?;
+        let mut prompt = self.template.format(messages)?;
+        if self.template == ChatTemplate::MuseGlimmer {
+            // 텍스트 전용 API는 수신자 헤더까지 프리필한다. 답변 본문은 모델이 생성한다.
+            prompt.push_str(" to=user<|message|>");
+        }
         let prompt_tokens = self.tokenizer.encode(&prompt)?;
         if prompt_tokens.is_empty() {
             return Err(EngineError::InvalidConfig("빈 프롬프트".into()));
@@ -998,6 +1003,7 @@ struct MuseArenaBases {
 /// 모든 오프셋은 로드 시 1회 계산된 `ArenaRegions`와 불변 치수로부터 산출되며,
 /// 힙/GPU 동적 할당은 수행하지 않는다.
 fn compose_layer_bindings(
+    layer: u32,
     weight_binding: &MuseLayerBindings,
     regions: &ArenaRegions,
     bases: MuseArenaBases,
@@ -1033,19 +1039,19 @@ fn compose_layer_bindings(
 
     let positions_off = take(rows * 4)?;
     let ancestor_off = take(rows * 4)?;
-    let attn_norm_in_off = take(hidden * 2 * rows)?;
+    let attn_norm_in_off = take(hidden * 4 * rows)?;
     let attn_norm_out_off = take(hidden * 2 * rows)?;
-    let q_rope_in_off = take(q_dim * 2 * rows)?;
-    let q_rope_out_off = take(q_dim * 2 * rows)?;
-    let k_rope_in_off = take(kv_dim * 2 * rows)?;
-    let k_rope_out_off = take(kv_dim * 2 * rows)?;
-    let v_in_off = take(kv_dim * 2 * rows)?;
-    let attn_gate_out_off = take(q_dim * 2 * rows)?;
-    let attn_out_off = take(q_dim * 2 * rows)?;
-    let ffn_norm_in_off = take(hidden * 2 * rows)?;
+    let q_rope_in_off = take(q_dim * 4 * rows)?;
+    let q_rope_out_off = take(q_dim * 4 * rows)?;
+    let k_rope_in_off = take(kv_dim * 4 * rows)?;
+    let k_rope_out_off = take(kv_dim * 4 * rows)?;
+    let v_in_off = take(kv_dim * 4 * rows)?;
+    let attn_gate_out_off = take(q_dim * 4 * rows)?;
+    let attn_out_off = take(q_dim * 4 * rows)?;
+    let ffn_norm_in_off = take(hidden * 4 * rows)?;
     let ffn_norm_q_off = take(hidden * 2 * rows)?;
     let ffn_norm_scale_off = take(hidden * 4 * rows)?;
-    // gate/up GEMV는 BF16 출력이며(필요 2B/원소) 기존 4B 슬롯을 재사용한다.
+    // 투영과 잔차는 FP32, GEMV 입력 활성화는 BF16이다.
     let gate_i32_off = take(intermediate * 4 * rows)?;
     let up_i32_off = take(intermediate * 4 * rows)?;
     // SwiGLU 출력은 intermediate 폭의 BF16이다(기존 hidden 크기는 underflow 원인).
@@ -1069,36 +1075,26 @@ fn compose_layer_bindings(
     if cell_bytes == 0 {
         return Err(EngineError::InvalidConfig("Muse KV 셀 바이트 0".into()));
     }
-    // kv_append far_base는 절대 위치 `pos * cell_bytes`로 쓰므로 스테이지 용량을 검증한다.
-    let far_write_bytes = checked_mul_u64(
-        u64::from(plan.memory.max_context),
-        cell_bytes,
-        "KV far 쓰기",
-    )
-    .map_err(EngineError::InvalidConfig)?;
-    if far_write_bytes > plan.memory.far_stage_bytes {
-        return Err(EngineError::InvalidConfig(format!(
-            "Muse far stage 용량 부족: 필요 {far_write_bytes} B > 예약 {} B",
-            plan.memory.far_stage_bytes
-        )));
+    // 3 SWA + 1 Global 패턴에서 각 종류별로 독립된 KV 이력을 유지한다.
+    if layer >= MUSE_NUM_LAYERS {
+        return Err(EngineError::InvalidConfig("Muse 레이어 범위 초과".into()));
     }
-    let pinned_need = checked_mul_u64(
-        u64::from(plan.memory.max_context),
-        cell_bytes,
-        "Pinned far 범위",
-    )
-    .map_err(EngineError::InvalidConfig)?;
-    if pinned_need > regions.pinned_host.size {
-        return Err(EngineError::InvalidConfig(format!(
-            "Muse Pinned Far 범위 초과: {pinned_need} B > {} B",
-            regions.pinned_host.size
-        )));
+    let global = matches!(MuseLayerPlan::from_index(layer).kind, ds_cuda::MuseLayerKind::GlobalNoPe);
+    let global_idx = if global { u64::from(layer / 4) } else { 0 };
+    let swa_idx = if global { 0 } else { u64::from(layer - layer / 4) };
+    let near_bytes = u64::from(plan.memory.near_cells) * cell_bytes;
+    let ring_bytes = u64::from(meta.swa_window) * cell_bytes;
+    let far_bytes = checked_mul_u64(u64::from(plan.memory.far_cells), cell_bytes, "Far KV")
+        .map_err(EngineError::InvalidConfig)?;
+    let near_kv_off = global_idx * near_bytes;
+    let ring_base = plan.memory.near_kv_bytes;
+    let swa_ring_off = ring_base + swa_idx * ring_bytes;
+    let far_off = global_idx * far_bytes;
+    if far_off + far_bytes > regions.pinned_host.size || far_bytes > plan.memory.far_stage_bytes {
+        return Err(EngineError::InvalidConfig("Muse Far KV 범위 초과".into()));
     }
-
-    let near_kv_off = 0u64;
-    let swa_ring_off = plan.memory.near_kv_bytes;
     let far_stage_off = checked_add_u64(
-        checked_add_u64(swa_ring_off, plan.memory.swa_ring_bytes, "far stage")
+        checked_add_u64(ring_base, plan.memory.swa_ring_bytes, "far stage")
             .map_err(EngineError::InvalidConfig)?,
         plan.memory.drafter_ring_bytes,
         "far stage",
@@ -1137,13 +1133,15 @@ fn compose_layer_bindings(
     bindings.gate_i32 = scratch_ptr(gate_i32_off)?;
     bindings.up_i32 = scratch_ptr(up_i32_off)?;
     bindings.swiglu_out = scratch_ptr(swiglu_out_off)?;
-    bindings.kv_scratch = scratch_ptr(0)?;
-    bindings.near_kv = kv_ptr(near_kv_off, plan.memory.near_kv_bytes, "near KV")?;
-    bindings.global_near = kv_ptr(near_kv_off, plan.memory.near_kv_bytes, "global near KV")?;
-    bindings.swa_ring = kv_ptr(swa_ring_off, plan.memory.swa_ring_bytes, "SWA ring")?;
+    bindings.ctx = plan.memory.max_context;
+    bindings.far_at = plan.memory.near_cells;
+    bindings.kv_scratch = scratch_ptr(u64::from(layer) * rows * cell_bytes)?;
+    bindings.near_kv = kv_ptr(near_kv_off, near_bytes, "near KV")?;
+    bindings.global_near = kv_ptr(near_kv_off, near_bytes, "global near KV")?;
+    bindings.swa_ring = kv_ptr(swa_ring_off, ring_bytes, "SWA ring")?;
     bindings.far_stage = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
     bindings.far_kv = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far host->stage")?;
-    bindings.far_host = bases.pinned;
+    bindings.far_host = bases.pinned + far_off;
 
     bindings.projections[MuseProjection::Q as usize] = qgkv[0];
     bindings.projections[MuseProjection::Q as usize].input = bindings.attn_norm_out;
@@ -1157,7 +1155,8 @@ fn compose_layer_bindings(
     bindings.projections[MuseProjection::AttnGate as usize] = attn_gate;
     bindings.projections[MuseProjection::AttnGate as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::AttnGate as usize].output = bindings.attn_gate_out;
-    bindings.projections[MuseProjection::O as usize].input = bindings.attn_out;
+    // Q 원본은 정규화 후 더 이상 읽지 않으므로 게이트의 BF16 출력으로 재사용한다.
+    bindings.projections[MuseProjection::O as usize].input = bindings.q_rope_in;
     bindings.projections[MuseProjection::O as usize].output = bindings.ffn_norm_in;
     bindings.projections[MuseProjection::Gate as usize].input = bindings.ffn_norm_q;
     bindings.projections[MuseProjection::Gate as usize].output = bindings.gate_i32;
@@ -1192,7 +1191,7 @@ fn compose_muse_gpu_layer(
     let weight_binding = weights.layer(layer as usize).ok_or_else(|| {
         EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
     })?;
-    compose_layer_bindings(weight_binding, regions, bases, plan)
+    compose_layer_bindings(layer, weight_binding, regions, bases, plan)
 }
 
 /// 1토큰 전체 실제 GPU 경로: 임베딩 룩업 → 52층 `launch_layer` → 최종 RMSNorm
@@ -1279,7 +1278,7 @@ fn run_muse_gpu_token(
     if debug_trace {
         let stats = gpu
             .session
-            .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+            .debug_activation_stats(true, bindings0.attn_norm_in, hidden_dim)
             .map_err(|err| EngineError::Gpu(format!("Muse 디버그 임베딩 통계 실패: {err}")))?;
         eprintln!("{}", stats.format_line("after_embed"));
     }
@@ -1299,7 +1298,7 @@ fn run_muse_gpu_token(
         if debug_trace && layer == 0 {
             let stats = gpu
                 .session
-                .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+                .debug_activation_stats(true, bindings0.attn_norm_in, hidden_dim)
                 .map_err(|err| {
                     EngineError::Gpu(format!("Muse 디버그 레이어0 통계 실패: {err}"))
                 })?;
@@ -1309,7 +1308,7 @@ fn run_muse_gpu_token(
     if debug_trace {
         let stats = gpu
             .session
-            .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+            .debug_activation_stats(true, bindings0.attn_norm_in, hidden_dim)
             .map_err(|err| EngineError::Gpu(format!("Muse 디버그 레이어51 통계 실패: {err}")))?;
         eprintln!("{}", stats.format_line("after_layer51"));
     }
@@ -1345,7 +1344,7 @@ fn run_muse_gpu_token(
     if debug_trace {
         let stats = gpu
             .session
-            .debug_bf16_stats(bindings0.attn_norm_out, hidden_dim)
+            .debug_activation_stats(false, bindings0.attn_norm_out, hidden_dim)
             .map_err(|err| EngineError::Gpu(format!("Muse 디버그 최종 norm 통계 실패: {err}")))?;
         eprintln!("{}", stats.format_line("after_final_norm"));
     }
@@ -1764,7 +1763,29 @@ mod tests {
             pinned: 0x3_0000_0000,
         };
         let bindings =
-            compose_layer_bindings(&weight_binding, &regions, bases, &plan).expect("바인딩 조합");
+            compose_layer_bindings(0, &weight_binding, &regions, bases, &plan).expect("바인딩 조합");
+
+        let mut rings = std::collections::HashSet::new();
+        let mut near = std::collections::HashSet::new();
+        let mut far = std::collections::HashSet::new();
+        let mut scratch = std::collections::HashSet::new();
+        for layer in 0..MUSE_NUM_LAYERS {
+            let b = compose_layer_bindings(layer, &weight_binding, &regions, bases, &plan).unwrap();
+            assert_eq!((b.far_at, b.ctx), (64, 128));
+            assert!(scratch.insert(b.kv_scratch));
+            if layer % 4 == 3 {
+                assert!(near.insert(b.global_near));
+                assert!(far.insert(b.far_host));
+                assert!(b.global_near + 64 * plan.memory.kv_cell_bytes <= bases.kv + plan.memory.near_kv_bytes);
+                assert!(b.far_host + 64 * plan.memory.kv_cell_bytes <= bases.pinned + plan.memory.pinned_far_kv_bytes);
+            } else {
+                assert!(rings.insert(b.swa_ring));
+                assert!(b.swa_ring + u64::from(meta.swa_window) * plan.memory.kv_cell_bytes <= b.far_stage);
+            }
+        }
+        assert_eq!((rings.len(), near.len(), far.len()), (39, 13, 13));
+        assert_ne!(bindings.attn_out, bindings.projections[MuseProjection::O as usize].input);
+        assert!(bindings.attn_norm_out - bindings.attn_norm_in >= u64::from(meta.hidden_size) * 4 * u64::from(meta.spec_verify_rows));
 
         assert_eq!(bindings.attn_norm_weight, weight_binding.attn_norm_weight);
         assert_eq!(

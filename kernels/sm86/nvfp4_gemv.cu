@@ -4,7 +4,7 @@
 //!   - NVFP4(E2M1 4-bit 가중치 + 16원소 UE4M3 블록 스케일)를 256-entry Shared
 //!     E4M3 LUT에서 분기 없이 디코드한다.
 //!   - 가중치 packed 행은 128-bit `uint4` 단위로 벡터 로드한다(32원소 = 2그룹).
-//!   - FP32 누산 후 텐서 스케일을 누산 종료 시 1회 적용하고 BF16으로 출력한다.
+//!   - FP32 누산 후 텐서 스케일을 누산 종료 시 1회 적용하고 FP32로 출력한다.
 //! - `nvfp4_verify_m17_lut_kernel`: `M=1..17` (DFlash2 `spec16` 검증)용 GEMM.
 //!   - 블록이 출력 채널 `n` 하나를 담당하며, 가중치 128-bit 청크를 **1회만
 //!     디코드**해 `M`개 토큰 누산기에 공유한다(중복 디퀀트 0).
@@ -14,7 +14,7 @@
 //! - `packed`: `[N, K/2]` E2M1 니블(짝수 k는 하위 4bit, 홀수 k는 상위 4bit).
 //! - `scales`: `[N, K/16]` UE4M3 바이트(16원소 블록당 1개, sign bit 무시).
 //! - `x`: `[M, K]` BF16 활성. `K`는 32의 배수여야 한다(uint4 16B 정렬).
-//! - `out`: `[M, N]` BF16.
+//! - `out`: `[M, N]` FP32.
 //! - `tensor_scale`: 텐서 스케일(누산 후 1회 적용).
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin nvfp4_gemv.cu -o nvfp4_gemv.cubin
@@ -94,13 +94,13 @@ __device__ __forceinline__ float dot_word8_m1(
     return sum;
 }
 
-// M=1 (spec0) NVFP4 GEMV: `M=1` BF16 입력 [K] → BF16 출력 [N].
+// M=1 (spec0) NVFP4 GEMV: `M=1` BF16 입력 [K] → FP32 출력 [N].
 // 그리드: `blockIdx.x = n` (출력 채널 1개/블록).
 extern "C" __global__ void nvfp4_gemv_m1_lut_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x,
-    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ out,
     int n_rows,
     int k,
     float tensor_scale
@@ -158,7 +158,7 @@ extern "C" __global__ void nvfp4_gemv_m1_lut_kernel(
         }
         // 텐서 스케일은 누산 종료 후 1회만 적용한다.
         total *= tensor_scale;
-        out[n] = __float2bfloat16_rn(total);
+        out[n] = total;
     }
 }
 
@@ -193,13 +193,13 @@ __device__ __forceinline__ void accumulate_word8_multi(
     }
 }
 
-// M=1..17 (DFlash2 spec16 검증) NVFP4 GEMM: BF16 입력 [M, K] → BF16 출력 [M, N].
+// M=1..17 (DFlash2 spec16 검증) NVFP4 GEMM: BF16 입력 [M, K] → FP32 출력 [M, N].
 // 그리드: `blockIdx.x = n` (출력 채널 1개/블록). 가중치 타일은 1회만 디코드한다.
 extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x,
-    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ out,
     int m_rows,
     int n_rows,
     int k,
@@ -261,7 +261,7 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
     }
     __syncthreads();
 
-    // 스레드 m이 토큰 행 m의 블록 합산 + 텐서 스케일 1회 적용 + BF16 출력을 담당.
+    // 스레드 m이 토큰 행 m의 블록 합산 + 텐서 스케일 1회 적용 + FP32 출력을 담당.
     if (threadIdx.x < static_cast<uint32_t>(m_count)) {
         const int m = static_cast<int>(threadIdx.x);
         float total = 0.0f;
@@ -271,6 +271,6 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
         }
         total *= tensor_scale;
         out[static_cast<size_t>(m) * static_cast<size_t>(n_rows) + static_cast<size_t>(n)] =
-            __float2bfloat16_rn(total);
+            total;
     }
 }

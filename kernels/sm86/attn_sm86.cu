@@ -13,16 +13,16 @@
 //!   공유메모리 워프 축소 버퍼(`red[32]`)만 사용하는 STACK 0 지향 설계다.
 //!
 //! INT8 KV 셀 AoS 레이아웃(`cell_bytes`는 16바이트 배수):
-//!   `[k_scale: f32 * num_kv_heads][v_scale: f32 * num_kv_heads]`
+//!   `[k_scale: half2 * num_kv_heads][v_scale: half2 * num_kv_heads]`
 //!   `[k_q: i8 * num_kv_heads * head_dim][v_q: i8 * num_kv_heads * head_dim]`
-//!   `score = dot(q, k_q) * k_scale`, `v = v_q * v_scale`.
+//!   `score = dot(q, k_q * k_scale)`, `v = v_q * v_scale`.
 //!
 //! 런치 규약: `blockDim.x = align_up(head_dim, 32)` (head_dim 이상, 최대 1024).
 //! 각 스레드 `tid < head_dim`이 차원 1개를 레지스터로 소유한다.
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin attn_sm86.cu -o attn_sm86.cubin
 
-#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -78,9 +78,10 @@ __device__ __forceinline__ void attn_consume_cell_i8(
     float& acc
 ) {
     const int32_t scale_count = num_kv_heads;
-    const float* scales = reinterpret_cast<const float*>(cell);
-    const float k_scale = scales[kv_head];
-    const float v_scale = scales[kv_head + scale_count];
+    const __half* scales = reinterpret_cast<const __half*>(cell);
+    const int group = 2 * kv_head + (dim_valid ? tid / 64 : 0);
+    const float k_scale = __half2float(scales[group]);
+    const float v_scale = __half2float(scales[2 * scale_count + group]);
     const int8_t* k_q =
         reinterpret_cast<const int8_t*>(cell + 2 * scale_count * static_cast<int32_t>(sizeof(float)));
     const int8_t* v_q = k_q + num_kv_heads * head_dim;
@@ -88,11 +89,11 @@ __device__ __forceinline__ void attn_consume_cell_i8(
     float partial = 0.0f;
     if (dim_valid != 0) {
         const int32_t idx = kv_head * head_dim + tid;
-        partial = q_val * static_cast<float>(k_q[idx]);
+        partial = q_val * (static_cast<float>(k_q[idx]) * k_scale);
     }
 
     const float total = attn_block_reduce_sum(partial, red, lane, wid, nwarps);
-    const float score = total * k_scale;
+    const float score = total;
     const float new_m = fmaxf(m, score);
     const float alpha = (m == -INFINITY) ? 0.0f : expf(m - new_m);
     const float p = expf(score - new_m);
@@ -109,8 +110,8 @@ __device__ __forceinline__ void attn_consume_cell_i8(
 // Muse SWA 39층용 2,048 링버퍼 INT8 KV 디코드/검증(`M=1..17`).
 // 그리드: dim3(rows, num_q_heads, 1), 블록: align_up(head_dim, 32).
 extern "C" __global__ void attn_swa_decode_i8_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ q,
+    float* __restrict__ out,
     const uint8_t* __restrict__ kv_ring,
     const uint8_t* __restrict__ kv_scratch,
     const int32_t* __restrict__ positions,
@@ -166,7 +167,7 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
     const int64_t q_base =
         (static_cast<int64_t>(row) * num_q_heads + q_head) * head_dim;
     const int64_t q_idx = q_base + tid;
-    const float q_val = (dim_valid != 0) ? __bfloat162float(q[q_idx]) : 0.0f;
+    const float q_val = (dim_valid != 0) ? q[q_idx] : 0.0f;
     const int32_t pos = positions[row];
     if (pos < 0) {
         return;
@@ -232,15 +233,15 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
 
     if (dim_valid != 0) {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        out[q_idx] = __float2bfloat16_rn(acc * inv_l);
+        out[q_idx] = acc * inv_l;
     }
 }
 
 // Muse Global 13층용 NoPE INT8 KV 어텐션(near VRAM + far_staged VRAM 통합 스캔).
 // 그리드: dim3(rows, num_q_heads, 1), 블록: align_up(head_dim, 32).
 extern "C" __global__ void attn_global_nope_i8_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ q,
+    float* __restrict__ out,
     const uint8_t* __restrict__ kv_near,
     const uint8_t* __restrict__ kv_far_staged,
     const uint8_t* __restrict__ kv_scratch,
@@ -300,7 +301,7 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
     const int64_t q_base =
         (static_cast<int64_t>(row) * num_q_heads + q_head) * head_dim;
     const int64_t q_idx = q_base + tid;
-    const float q_val = (dim_valid != 0) ? __bfloat162float(q[q_idx]) : 0.0f;
+    const float q_val = (dim_valid != 0) ? q[q_idx] : 0.0f;
     const int32_t pos = positions[row];
     if (pos < 0) {
         return;
@@ -363,6 +364,6 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
 
     if (dim_valid != 0) {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        out[q_idx] = __float2bfloat16_rn(acc * inv_l);
+        out[q_idx] = acc * inv_l;
     }
 }
