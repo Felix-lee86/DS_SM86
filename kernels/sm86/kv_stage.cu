@@ -186,6 +186,61 @@ extern "C" __global__ void kv_append_int8_kernel(
                   scales + 2 * (num_heads + head), lane);
 }
 
+// 순차 프리필 배치의 WindowKvScratch를 확정 KV 저장소로 커밋한다.
+// - SWA(is_swa=1): `slot = pos % ring_cells` 링 슬롯에 쓴다.
+// - Global(is_swa=0): `pos < near_cells`면 Near VRAM, 아니면 Far Pinned 호스트에 쓴다.
+// 그리드: dim3(rows, 1, 1), 블록: 256스레드(셀당 uint4 병렬 복사).
+extern "C" __global__ void kv_commit_batch_kernel(
+    const uint8_t* __restrict__ kv_scratch,
+    uint8_t* __restrict__ near_dst,
+    uint8_t* __restrict__ far_dst,
+    int32_t rows,
+    int32_t start_pos,
+    int32_t near_cells,
+    int32_t ring_cells,
+    int32_t is_swa,
+    int32_t cell_bytes
+) {
+    if (rows <= 0 || start_pos < 0 || cell_bytes <= 0 || (cell_bytes & 15) != 0) {
+        return;
+    }
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int32_t pos = start_pos + row;
+    const uint8_t* src =
+        kv_scratch + static_cast<int64_t>(row) * static_cast<int64_t>(cell_bytes);
+    uint4* dst = nullptr;
+    if (is_swa != 0) {
+        if (near_dst == nullptr || ring_cells <= 0) {
+            return;
+        }
+        const int32_t slot = pos % ring_cells;
+        dst = reinterpret_cast<uint4*>(
+            near_dst + static_cast<int64_t>(slot) * static_cast<int64_t>(cell_bytes));
+    } else if (pos < near_cells) {
+        if (near_dst == nullptr) {
+            return;
+        }
+        dst = reinterpret_cast<uint4*>(
+            near_dst + static_cast<int64_t>(pos) * static_cast<int64_t>(cell_bytes));
+    } else {
+        if (far_dst == nullptr) {
+            return;
+        }
+        dst = reinterpret_cast<uint4*>(
+            far_dst + static_cast<int64_t>(pos - near_cells) *
+                          static_cast<int64_t>(cell_bytes));
+    }
+    const uint4* src_vec = reinterpret_cast<const uint4*>(src);
+    const int32_t vec_per_cell = cell_bytes >> 4;
+    for (int32_t v = static_cast<int32_t>(threadIdx.x); v < vec_per_cell;
+         v += static_cast<int32_t>(blockDim.x)) {
+        dst[v] = src_vec[v];
+    }
+}
+
 // 레고 KV SWA 꼬리 Pre-RoPE FP16 K 재회전 + INT8 양자화 + 링버퍼 복원.
 // 그리드: dim3(ceil(num_rows / warps_per_block), num_heads)
 // 블록: 256스레드(워프 8개), 동적 공유 메모리 = warps * head_dim * sizeof(float).

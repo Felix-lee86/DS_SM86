@@ -21,6 +21,7 @@ use std::fmt;
 use std::ptr;
 
 use crate::arena::GenerationArena;
+use crate::cublaslt_w8a8::CublasLtW8A8;
 use crate::attn_ref::{
     attn_global_nope_i8_launch, attn_swa_decode_i8_launch, GlobalNopeConfig, SwaDecodeConfig,
     ATTN_MAX_HEAD_DIM,
@@ -86,6 +87,10 @@ pub const MUSE_KV_CELL_BYTES: u32 = 544;
 pub const NVFP4_BLOCK_THREADS: u32 = 256;
 /// SwiGLU 2D 블록의 x 차원 스레드 수.
 pub const SWIGLU_BLOCK_X: u32 = 256;
+/// 배치 프리필 청크 행 수(16토큰 = cuBLASLt 정렬 16, StepMeta 상한 17 이내).
+pub const MUSE_PREFILL_BATCH_ROWS: u32 = 16;
+/// 배치 프리필을 시작하는 최소 프롬프트 토큰 수.
+pub const MUSE_PREFILL_MIN_BATCH_TOKENS: usize = MUSE_PREFILL_BATCH_ROWS as usize;
 /// 트레이스에 담을 수 있는 최대 커널 스텝 수.
 pub const MAX_LAYER_STEPS: usize = 20;
 /// 한 커널의 최대 인자 수(`attn_global_nope_i8_kernel` 15개 + 여유).
@@ -1770,6 +1775,9 @@ pub struct MuseGpuSession<'a> {
     context: usize,
     stream: CudaStream<'a>,
     modules: MuseModules<'a>,
+    /// cuBLASLt W8A8 INT8 GEMM 래퍼(라이브러리 미가용 환경에서는 `None`).
+    /// 배치 프리필 가속 가능 여부를 판정하는 기반이며, 미가용 시 M=1 폴백한다.
+    w8a8: Option<CublasLtW8A8>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -1782,17 +1790,36 @@ impl<'a> MuseGpuSession<'a> {
         executor.ensure_context()?;
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
+        let w8a8 = CublasLtW8A8::load().ok();
         Ok(Self {
             driver: &executor.driver,
             context: executor.context,
             stream,
             modules,
+            w8a8,
         })
     }
 
     /// 세션 스트림 핸들.
     pub fn stream(&self) -> &CudaStream<'a> {
         &self.stream
+    }
+
+    /// cuBLASLt W8A8 라이브러리가 로드되어 배치 프리필 가속 기반이 준비됐는지.
+    pub fn w8a8_available(&self) -> bool {
+        self.w8a8.is_some()
+    }
+
+    /// 주어진 행 수로 배치 프리필을 실행할 수 있는지 판정한다.
+    ///
+    /// cuBLASLt 미가용, `DS_PREFILL_BATCH=0`, 또는 16행 미만/17행 초과이면
+    /// `false`를 반환해 호출자가 기존 M=1 경로로 100% 폴백하게 한다.
+    pub fn batch_prefill_capable(&self, rows: usize) -> bool {
+        let env_enabled = std::env::var("DS_PREFILL_BATCH").ok().as_deref() != Some("0");
+        env_enabled
+            && self.w8a8.is_some()
+            && (MUSE_PREFILL_MIN_BATCH_TOKENS..=MAX_STEP_ROWS).contains(&rows)
+            && rows % 16 == 0
     }
 
     /// 스트림 동기화(`cuStreamSynchronize`).
@@ -2187,6 +2214,118 @@ impl<'a> MuseGpuSession<'a> {
             tensor_scale,
         )?;
         self.copy_logits_d2h_and_sync(logits_dev, logits_host, vocab)
+    }
+
+    /// 순차 프리필 배치의 WindowKvScratch(`rows`행)를 확정 KV 저장소로 커밋한다.
+    ///
+    /// SWA 레이어는 `pos % ring_cells` 링에, Global 레이어는 `near_cells` 경계로
+    /// Near VRAM 또는 Far Pinned 버퍼에 `kv_commit_batch_kernel`을 1회 런치해
+    /// 복사한다. 배치 프리필이 끝난 뒤 디코드/다음 청크가 확정 이력을 보게 한다.
+    pub fn commit_batch_kv_rows(
+        &self,
+        kind: MuseLayerKind,
+        start_pos: u32,
+        rows: u32,
+        cell_bytes: u32,
+        bindings: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0 || rows as usize > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "배치 KV 커밋 행 수 오류: {rows}"
+            )));
+        }
+        if cell_bytes == 0 || cell_bytes % 16 != 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "배치 KV 셀 바이트 오류: {cell_bytes}"
+            )));
+        }
+        let end = u64::from(start_pos)
+            .checked_add(u64::from(rows))
+            .ok_or_else(|| MuseExecError::InvalidConfig("배치 KV 위치 오버플로".into()))?;
+        if bindings.ctx > 0 && end > u64::from(bindings.ctx) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "배치 KV 위치 범위 초과: {end} > {}",
+                bindings.ctx
+            )));
+        }
+        if bindings.kv_scratch == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "배치 KV 커밋 스크래치 포인터 null".into(),
+            ));
+        }
+        let (near_dst, far_dst, near_cells, ring_cells, is_swa) = match kind {
+            MuseLayerKind::Swa { window } => {
+                if bindings.swa_ring == 0 || window == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "배치 KV SWA 링 바인딩 오류".into(),
+                    ));
+                }
+                (bindings.swa_ring, 0u64, 0i32, window as i32, 1i32)
+            }
+            MuseLayerKind::GlobalNoPe => {
+                if bindings.global_near == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "배치 KV Global near 바인딩 오류".into(),
+                    ));
+                }
+                let needs_far = u64::from(start_pos).saturating_add(u64::from(rows))
+                    > u64::from(bindings.far_at);
+                if needs_far && bindings.far_host == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "배치 KV Global far_host 바인딩 오류".into(),
+                    ));
+                }
+                (
+                    bindings.global_near,
+                    bindings.far_host,
+                    bindings.far_at as i32,
+                    0i32,
+                    0i32,
+                )
+            }
+        };
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, bindings.kv_scratch);
+        set_ptr(&mut words, 1, near_dst);
+        set_ptr(&mut words, 2, far_dst);
+        set_i32(&mut words, 3, rows as i32);
+        set_i32(&mut words, 4, start_pos as i32);
+        set_i32(&mut words, 5, near_cells);
+        set_i32(&mut words, 6, ring_cells);
+        set_i32(&mut words, 7, is_swa);
+        set_i32(&mut words, 8, cell_bytes as i32);
+        self.launch_symbol(
+            &self.modules.kv,
+            "kv_commit_batch_kernel",
+            [rows, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            9,
+        )
+    }
+
+    /// 순차 프리필 배치 레이어 1개 실행: 레이어 커널 시퀀스 + KV 커밋.
+    pub fn launch_prefill_layer_batch(
+        &self,
+        kind: MuseLayerKind,
+        step_meta: &StepMeta,
+        bindings: &MuseLayerBindings,
+        cell_bytes: u32,
+    ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        if step_meta.valid_rows <= 1 {
+            return self.launch_layer(kind, step_meta, bindings);
+        }
+        let trace = self.launch_layer(kind, step_meta, bindings)?;
+        self.commit_batch_kv_rows(
+            kind,
+            step_meta.pos[0],
+            step_meta.valid_rows,
+            cell_bytes,
+            bindings,
+        )?;
+        Ok(trace)
     }
 
     /// 1레이어 커널 디스패치 시퀀스를 실제 `cuLaunchKernel`로 실행한다.
@@ -2712,6 +2851,46 @@ mod tests {
     }
 
     #[test]
+    fn batch_prefill_rows16_uses_m17_batch_gemv_and_causal_masks() {
+        let meta = StepMeta::sequential(100, 16);
+        meta.validate().unwrap();
+        assert_eq!(meta.valid_rows, 16);
+        assert_eq!(meta.max_pos, 115);
+        assert_eq!(meta.pos[15], 115);
+        assert_eq!(meta.tree_mask[0], 0b1);
+        assert_eq!(meta.tree_mask[15], 0xFFFF);
+        for kind in [
+            MuseLayerKind::Swa {
+                window: MUSE_SWA_WINDOW,
+            },
+            MuseLayerKind::GlobalNoPe,
+        ] {
+            let trace = build_layer_dispatch_trace(kind, &meta).unwrap();
+            trace.validate().unwrap();
+            assert_eq!(trace.valid_rows, 16);
+            assert!(trace.uses_m17_verify);
+            let proj_steps: Vec<&MuseStepTrace> = trace
+                .step_list()
+                .iter()
+                .filter(|s| s.kernel == MuseKernelId::Nvfp4VerifyM17)
+                .collect();
+            assert_eq!(proj_steps.len(), 8);
+            assert!(proj_steps.iter().all(|s| s.arg_layout().len() == 8));
+            let attn = trace
+                .step_by_tag(if matches!(kind, MuseLayerKind::Swa { .. }) {
+                    MuseStepTag::SwaAttn
+                } else {
+                    MuseStepTag::GlobalAttn
+                })
+                .unwrap();
+            assert_eq!(attn.grid[0], 16);
+            assert_eq!(trace.step_by_tag(MuseStepTag::KvAppend).unwrap().grid[1], 16);
+            let prep_q = trace.step_by_tag(MuseStepTag::PrepQ).unwrap();
+            assert_eq!(prep_q.grid[0], 16 * 32);
+        }
+    }
+
+    #[test]
     fn m1_vs_m17_verify_dispatch() {
         let m1 = build_layer_dispatch_trace(MuseLayerKind::GlobalNoPe, &StepMeta::single(10)).unwrap();
         assert!(!m1.uses_m17_verify);
@@ -2977,6 +3156,8 @@ mod tests {
         assert!(sw.contains("extern \"C\" __global__ void attn_gate_bf16_kernel"));
         let embed = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(embed.contains("srow[g]) & 0x7Fu"));
+        let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
+        assert!(kv.contains("extern \"C\" __global__ void kv_commit_batch_kernel"));
     }
 
     fn fixture_bindings() -> MuseLayerBindings {
