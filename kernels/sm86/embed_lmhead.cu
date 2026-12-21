@@ -303,7 +303,7 @@ extern "C" __global__ void argmax_f32_kernel(
 //     샘플링 설정(16B: top_k u32 + temperature f32 비트 + top_p f32 비트 + reserve).
 //   - 각 블록(grid.x = row, block = 256)은 그리드 행을 독립적으로 처리한다.
 //     1) temperature 스케일 → NaN은 -inf.
-//     2) 반복 배치 argmax + 선택 비트셋으로 정확한 Top-K(1..=64)를 고른다.
+//     2) 스레드별 후보 캐시 + 선택 비트셋으로 정확한 Top-K(1..=64)를 고른다.
 //     3) Top-K 후보에 Softmax → Top-P(nucleus) 절단/정규화.
 //     4) SplitMix64(seed ^ step ^ row) RNG로 결정론적 균등 난수를 만든다.
 //     5) 드래프터 초안은 점질량(point-mass) 제안이므로 p(draft_id) 확률로
@@ -420,6 +420,104 @@ __device__ __forceinline__ float sample_q_lookup(
     return 0.0f;
 }
 
+// 각 스레드의 상위 4개를 레지스터에 보관하고 매번 최댓값만 블록에서 비교한다.
+// 같은 스레드가 네 번 이기면 해당 스레드만 미선택 점수를 다시 읽는다.
+// 순회가 ID 오름차순이므로 동점은 앞선 후보 우선(빈 슬롯은 -inf도 허용).
+__device__ __forceinline__ void sample_select_topk(
+    const float* row_logits, uint32_t vocab, uint32_t k, float inv_temp,
+    uint32_t* sel_bits, float* sel_val, uint32_t* sel_id
+) {
+    __shared__ float warp_val[EMBED_LMHEAD_WARPS];
+    __shared__ uint32_t warp_idx[EMBED_LMHEAD_WARPS];
+    const uint32_t tid = threadIdx.x;
+    const float neg_inf = __int_as_float(0xff800000);
+    const uint32_t bit_words = (static_cast<uint32_t>(vocab) + 31u) >> 5;
+    for (uint32_t w = tid; w < bit_words; w += blockDim.x) {
+        sel_bits[w] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t warps = (blockDim.x + 31u) >> 5;
+
+    constexpr int slots = 4;
+    float val[slots];
+    uint32_t id[slots];
+    bool refill = true;
+    for (uint32_t t = 0u; t < k; ++t) {
+        if (refill) {
+#pragma unroll
+            for (int j = 0; j < slots; ++j) {
+                val[j] = neg_inf;
+                id[j] = 0xffffffffu;
+            }
+            for (uint32_t i = tid; i < vocab; i += blockDim.x) {
+                if (t && (sel_bits[i >> 5] & (1u << (i & 31u)))) continue;
+                float score = row_logits[i] * inv_temp;
+                if (isnan(score)) score = neg_inf;
+                uint32_t idx = i;
+                if (score <= val[slots - 1] && id[slots - 1] != 0xffffffffu) continue;
+#pragma unroll
+                for (int j = 0; j < slots; ++j) {
+                    if (score > val[j] || (score == val[j] && idx < id[j])) {
+                        const float v = val[j];
+                        const uint32_t x = id[j];
+                        val[j] = score;
+                        id[j] = idx;
+                        score = v;
+                        idx = x;
+                    }
+                }
+            }
+            refill = false;
+        }
+        float best_val = val[0];
+        uint32_t best_idx = id[0];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_val = __shfl_down_sync(0xffffffffu, best_val, offset);
+            const uint32_t other_idx = __shfl_down_sync(0xffffffffu, best_idx, offset);
+            sample_take_better(&best_val, &best_idx, other_val, other_idx);
+        }
+        if (lane == 0u) {
+            warp_val[warp] = best_val;
+            warp_idx[warp] = best_idx;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float block_val = (lane < warps) ? warp_val[lane] : neg_inf;
+            uint32_t block_idx = (lane < warps) ? warp_idx[lane] : 0xFFFFFFFFu;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float other_val =
+                    __shfl_down_sync(0xffffffffu, block_val, offset);
+                const uint32_t other_idx =
+                    __shfl_down_sync(0xffffffffu, block_idx, offset);
+                sample_take_better(&block_val, &block_idx, other_val, other_idx);
+            }
+            if (lane == 0u) {
+                sel_val[t] = block_val;
+                sel_id[t] = block_idx;
+                if (block_idx != 0xFFFFFFFFu) {
+                    sel_bits[block_idx >> 5] |= (1u << (block_idx & 31u));
+                }
+            }
+        }
+        __syncthreads();
+        if (sel_id[t] == id[0]) {
+#pragma unroll
+            for (int j = 1; j < slots; ++j) {
+                val[j - 1] = val[j];
+                id[j - 1] = id[j];
+            }
+            val[slots - 1] = neg_inf;
+            id[slots - 1] = 0xffffffffu;
+            refill = id[0] == 0xffffffffu;
+        }
+    }
+}
+
 extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ draft_ids,
@@ -435,8 +533,6 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     __shared__ uint32_t sel_id[SAMPLE_TOPK_MAX_K];
     __shared__ float probs[SAMPLE_TOPK_MAX_K];
     __shared__ float residual[SAMPLE_TOPK_MAX_K];
-    __shared__ float warp_val[EMBED_LMHEAD_WARPS];
-    __shared__ uint32_t warp_idx[EMBED_LMHEAD_WARPS];
     __shared__ uint32_t keep_count;
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -475,66 +571,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
         k = static_cast<uint32_t>(vocab);
     }
 
-    const uint32_t bit_words = (static_cast<uint32_t>(vocab) + 31u) >> 5;
-    for (uint32_t w = tid; w < bit_words; w += blockDim.x) {
-        sel_bits[w] = 0u;
-    }
-    __syncthreads();
-
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
-    const uint32_t warps = (blockDim.x + 31u) >> 5;
-
-    for (uint32_t t = 0u; t < k; ++t) {
-        float best_val = neg_inf;
-        uint32_t best_idx = 0xFFFFFFFFu;
-        for (uint64_t i = tid; i < static_cast<uint64_t>(vocab);
-             i += blockDim.x) {
-            const uint32_t idx = static_cast<uint32_t>(i);
-            if ((sel_bits[idx >> 5] & (1u << (idx & 31u))) != 0u) {
-                continue;
-            }
-            const float raw = row_logits[i];
-            const float score = (raw != raw) ? neg_inf : (raw * inv_temp);
-            if (score > best_val ||
-                (score == best_val && idx < best_idx)) {
-                best_val = score;
-                best_idx = idx;
-            }
-        }
-
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float other_val = __shfl_down_sync(0xffffffffu, best_val, offset);
-            const uint32_t other_idx = __shfl_down_sync(0xffffffffu, best_idx, offset);
-            sample_take_better(&best_val, &best_idx, other_val, other_idx);
-        }
-        if (lane == 0u) {
-            warp_val[warp] = best_val;
-            warp_idx[warp] = best_idx;
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            float block_val = (lane < warps) ? warp_val[lane] : neg_inf;
-            uint32_t block_idx = (lane < warps) ? warp_idx[lane] : 0xFFFFFFFFu;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                const float other_val =
-                    __shfl_down_sync(0xffffffffu, block_val, offset);
-                const uint32_t other_idx =
-                    __shfl_down_sync(0xffffffffu, block_idx, offset);
-                sample_take_better(&block_val, &block_idx, other_val, other_idx);
-            }
-            if (lane == 0u) {
-                sel_val[t] = block_val;
-                sel_id[t] = block_idx;
-                if (block_idx != 0xFFFFFFFFu) {
-                    sel_bits[block_idx >> 5] |= (1u << (block_idx & 31u));
-                }
-            }
-        }
-        __syncthreads();
-    }
+    sample_select_topk(row_logits, vocab, k, inv_temp, sel_bits, sel_val, sel_id);
 
     if (tid == 0u) {
         uint32_t keep = 0u;
@@ -703,8 +740,6 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
     __shared__ float sel_val[SAMPLE_TOPK_MAX_K];
     __shared__ uint32_t sel_id[SAMPLE_TOPK_MAX_K];
     __shared__ float probs[SAMPLE_TOPK_MAX_K];
-    __shared__ float warp_val[EMBED_LMHEAD_WARPS];
-    __shared__ uint32_t warp_idx[EMBED_LMHEAD_WARPS];
     __shared__ uint32_t keep_count;
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -743,66 +778,7 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
         k = static_cast<uint32_t>(vocab);
     }
 
-    const uint32_t bit_words = (static_cast<uint32_t>(vocab) + 31u) >> 5;
-    for (uint32_t w = tid; w < bit_words; w += blockDim.x) {
-        sel_bits[w] = 0u;
-    }
-    __syncthreads();
-
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
-    const uint32_t warps = (blockDim.x + 31u) >> 5;
-
-    for (uint32_t t = 0u; t < k; ++t) {
-        float best_val = neg_inf;
-        uint32_t best_idx = 0xFFFFFFFFu;
-        for (uint64_t i = tid; i < static_cast<uint64_t>(vocab);
-             i += blockDim.x) {
-            const uint32_t idx = static_cast<uint32_t>(i);
-            if ((sel_bits[idx >> 5] & (1u << (idx & 31u))) != 0u) {
-                continue;
-            }
-            const float raw = row_logits[i];
-            const float score = (raw != raw) ? neg_inf : (raw * inv_temp);
-            if (score > best_val ||
-                (score == best_val && idx < best_idx)) {
-                best_val = score;
-                best_idx = idx;
-            }
-        }
-
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float other_val = __shfl_down_sync(0xffffffffu, best_val, offset);
-            const uint32_t other_idx = __shfl_down_sync(0xffffffffu, best_idx, offset);
-            sample_take_better(&best_val, &best_idx, other_val, other_idx);
-        }
-        if (lane == 0u) {
-            warp_val[warp] = best_val;
-            warp_idx[warp] = best_idx;
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            float block_val = (lane < warps) ? warp_val[lane] : neg_inf;
-            uint32_t block_idx = (lane < warps) ? warp_idx[lane] : 0xFFFFFFFFu;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                const float other_val =
-                    __shfl_down_sync(0xffffffffu, block_val, offset);
-                const uint32_t other_idx =
-                    __shfl_down_sync(0xffffffffu, block_idx, offset);
-                sample_take_better(&block_val, &block_idx, other_val, other_idx);
-            }
-            if (lane == 0u) {
-                sel_val[t] = block_val;
-                sel_id[t] = block_idx;
-                if (block_idx != 0xFFFFFFFFu) {
-                    sel_bits[block_idx >> 5] |= (1u << (block_idx & 31u));
-                }
-            }
-        }
-        __syncthreads();
-    }
+    sample_select_topk(row_logits, vocab, k, inv_temp, sel_bits, sel_val, sel_id);
 
     if (tid == 0u) {
         uint32_t keep = 0u;

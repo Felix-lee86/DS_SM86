@@ -126,12 +126,7 @@ __device__ __forceinline__ void causal_attention(
     const int start = Ring ? max(0, pos + 1 - window) : 0;
     const int group = h*2 + (lane >> 4);
     const int offset = 8*kv_heads + h*128 + 4*lane;
-    for (int j = start + warp; j <= pos; j += warps) {
-        const uint8_t* cell;
-        if (scratch && j >= committed) cell = scratch + (j - committed)*stride;
-        else if (Ring) cell = near + (j % capacity)*stride;
-        else if (j < capacity) cell = near + j*stride;
-        else cell = far + (j - capacity)*stride;
+    auto consume = [&](const uint8_t* cell) {
         const __half* scales = reinterpret_cast<const __half*>(cell);
         const float sk = __half2float(scales[group]);
         const float sv = __half2float(scales[2*kv_heads + group]);
@@ -148,6 +143,29 @@ __device__ __forceinline__ void causal_attention(
         v.z = v.z*alpha + beta*value.z;
         v.w = v.w*alpha + beta*value.w;
         m = next;
+    };
+    // 연속된 Near 및 2의 거듭제곱 링은 주소 분기를 타일 바깥으로 옮긴다.
+    // 타일 내 KV 로드를 겹치고 워프별 누산 순서는 보존한다.
+    int j = start + warp;
+    const int stop = min(pos + 1, scratch ? committed : pos + 1);
+    const int end = Ring ? stop : min(stop, capacity);
+    if (!Ring || (capacity & (capacity - 1)) == 0) {
+        for (; j + 7 * warps < end; j += 8 * warps) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = j + i * warps;
+                const int slot = Ring ? key & (capacity - 1) : key;
+                consume(near + slot * stride);
+            }
+        }
+    }
+    for (; j <= pos; j += warps) {
+        const uint8_t* cell;
+        if (scratch && j >= committed) cell = scratch + (j - committed)*stride;
+        else if (Ring) cell = near + (j % capacity)*stride;
+        else if (j < capacity) cell = near + j*stride;
+        else cell = far + (j - capacity)*stride;
+        consume(cell);
     }
     __shared__ float4 partial[16][32];
     __shared__ float2 stats[16];

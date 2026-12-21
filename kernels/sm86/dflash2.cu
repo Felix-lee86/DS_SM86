@@ -317,9 +317,8 @@ extern "C" __global__ void dflash_attn_kernel(
     float m = -INFINITY;
     float l = 0.0f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int64_t p = lo; p < hi; ++p) {
-        const int64_t cell = p % cells;
-        const int64_t off = (cell * n_kv + kv_head) * head_dim + d0;
+    auto consume = [&](int cell) {
+        const int64_t off = (static_cast<int64_t>(cell) * n_kv + kv_head) * head_dim + d0;
         float k0, k1, k2, k3, v0, v1, v2, v3;
         const __half2 kh0 = *reinterpret_cast<const __half2*>(k_ring + off);
         const __half2 kh1 = *reinterpret_cast<const __half2*>(k_ring + off + 2);
@@ -344,6 +343,19 @@ extern "C" __global__ void dflash_attn_kernel(
         acc[2] = acc[2] * alpha + pweight * v2;
         acc[3] = acc[3] * alpha + pweight * v3;
         m = next;
+    };
+    // 링 경계에서만 구간을 나누고 연속 구간의 독립적인 KV 로드를 겹친다.
+    int cell = static_cast<int>(lo % cells);
+    while (lo < hi) {
+        const int count = static_cast<int>(min(hi - lo, static_cast<int64_t>(cells - cell)));
+        const int end = cell + count;
+        for (; cell + 7 < end; cell += 8) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) consume(cell + i);
+        }
+        for (; cell < end; ++cell) consume(cell);
+        lo += count;
+        cell = 0;
     }
     const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
     const int64_t obase = (static_cast<int64_t>(t) * n_head + q_head) * head_dim + d0;
