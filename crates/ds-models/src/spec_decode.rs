@@ -33,11 +33,11 @@ pub const MAX_TREE_NODES: usize = 32;
 /// DDTree 최대 깊이(루트 깊이 0 기준, RoPE 위치 `p0 + depth`).
 pub const MAX_TREE_DEPTH: u32 = 16;
 
-/// `DS_DDTREE=0`이 아니면 동적 `M=32` DDTree 검증이 기본 활성화된다.
+/// `DS_DDTREE=1`일 때만 동적 `M=32` DDTree 검증을 활성화한다(기본 OFF: GPU 트리 샘플링·CUDA Graph 완료 전까지 opt-in).
 pub fn ddtree_enabled_from(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim),
-        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
     )
 }
 
@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn ddtree_env_toggle_defaults_on_and_zero_falls_back_to_chain() {
-        assert!(ddtree_enabled_from(None));
+        assert!(!ddtree_enabled_from(None));
         assert!(ddtree_enabled_from(Some("1")));
         assert!(ddtree_enabled_from(Some("on")));
         assert!(!ddtree_enabled_from(Some("0")));
