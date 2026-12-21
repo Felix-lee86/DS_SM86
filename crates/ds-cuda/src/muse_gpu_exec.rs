@@ -41,8 +41,9 @@ use crate::driver::{
     DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{
-    argmax_f32_batch_launch, lm_head_gemv_nvfp4_f32_launch,
-    token_embd_lookup_nvfp4_launch,
+    argmax_f32_batch_launch, lm_head_gemv_nvfp4_f32_launch, sample_topkp_verify_launch,
+    token_embd_lookup_nvfp4_launch, topkp_finalize_launch, SAMPLE_ACCEPTED_COUNT_SLOT,
+    SAMPLE_OUTPUT_BYTES, SAMPLE_TOPK_MAX_K, SAMPLE_TOPK_MAX_ROWS,
 };
 use crate::gemv_ref::{
     NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
@@ -341,6 +342,8 @@ pub enum MuseKernelId {
     TokenEmbdLookupNvfp4,
     LmHeadGemvNvfp4F32,
     ArgmaxF32,
+    SampleTopkpF32,
+    TopkpFinalize,
     RmsNormBf16Centered,
     ResidualAddRmsNormBf16,
     SwiGluBf16,
@@ -383,6 +386,8 @@ impl MuseKernelId {
             Self::TokenEmbdLookupNvfp4 => "token_embd_lookup_nvfp4_kernel",
             Self::LmHeadGemvNvfp4F32 => "lm_head_gemv_nvfp4_f32_kernel",
             Self::ArgmaxF32 => "argmax_f32_kernel",
+            Self::SampleTopkpF32 => "lm_head_sample_topkp_f32_kernel",
+            Self::TopkpFinalize => "lm_head_topkp_finalize_kernel",
             Self::RmsNormBf16Centered => "rmsnorm_bf16_centered_kernel",
             Self::ResidualAddRmsNormBf16 => "residual_add_rmsnorm_centered_bf16_kernel",
             Self::SwiGluBf16 => "swiglu_bf16_kernel",
@@ -422,6 +427,8 @@ impl MuseKernelId {
             Self::TokenEmbdLookupNvfp4 => Some(KernelId::TokenEmbdLookupNvfp4),
             Self::LmHeadGemvNvfp4F32 => Some(KernelId::LmHeadGemvNvfp4F32),
             Self::ArgmaxF32 => Some(KernelId::ArgmaxF32),
+            Self::SampleTopkpF32 => Some(KernelId::LmHeadSampleTopkpF32),
+            Self::TopkpFinalize => Some(KernelId::LmHeadTopkpFinalize),
             Self::RmsNormBf16Centered
             | Self::ResidualAddRmsNormBf16
             | Self::SwiGluBf16
@@ -458,9 +465,11 @@ impl MuseKernelId {
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
             Self::FlashAttn2PrefillBf16 => &["flash_attn2_sm86"],
             Self::SwiGluI8Dequant | Self::SwiGluI8DequantRowwise => &["swiglu_nvfp4"],
-            Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 | Self::ArgmaxF32 => {
-                &["embed_lmhead"]
-            }
+            Self::TokenEmbdLookupNvfp4
+            | Self::LmHeadGemvNvfp4F32
+            | Self::ArgmaxF32
+            | Self::SampleTopkpF32
+            | Self::TopkpFinalize => &["embed_lmhead"],
             Self::RmsNormBf16Centered | Self::ResidualAddRmsNormBf16 => &["rmsnorm_rope"],
             Self::SwiGluBf16 | Self::AttnGateBf16 => &["swiglu_nvfp4"],
             Self::DflashRmsNorm
@@ -2279,6 +2288,8 @@ impl<'a> MuseModules<'a> {
             "token_embd_lookup_nvfp4_kernel",
             "lm_head_gemv_nvfp4_f32_kernel",
             "argmax_f32_kernel",
+            "lm_head_sample_topkp_f32_kernel",
+            "lm_head_topkp_finalize_kernel",
         ] {
             let _ = self.embed_lmhead.function(sym)?;
         }
@@ -2324,7 +2335,9 @@ impl<'a> MuseModules<'a> {
             | MuseKernelId::AttnGateBf16 => &self.swiglu,
             MuseKernelId::TokenEmbdLookupNvfp4
             | MuseKernelId::LmHeadGemvNvfp4F32
-            | MuseKernelId::ArgmaxF32 => &self.embed_lmhead,
+            | MuseKernelId::ArgmaxF32
+            | MuseKernelId::SampleTopkpF32
+            | MuseKernelId::TopkpFinalize => &self.embed_lmhead,
             MuseKernelId::DflashRmsNorm
             | MuseKernelId::DflashF32ToBf16
             | MuseKernelId::DflashAddF32
@@ -2510,6 +2523,10 @@ pub struct MuseGpuSession<'a> {
     argmax_dev: DeviceBuf<'a>,
     /// argmax 토큰 ID D2H(행별 4B, 최대 `MAX_STEP_ROWS * 4`)용 선할당 Pinned 호스트 버퍼.
     argmax_pinned: PinnedBuf<'a>,
+    /// RNG 파라미터(16B: seed u64 + step u32 + reserve u32) 선할당 디바이스 버퍼.
+    sample_rng_dev: DeviceBuf<'a>,
+    /// 샘플링 설정(16B: top_k u32 + temperature f32 + top_p f32 + reserve) 디바이스 버퍼.
+    sample_cfg_dev: DeviceBuf<'a>,
     /// Near KV M=16 검증창 전용 CUDA Graph 실행 핸들(가중치/아레나 세대 고정).
     verify_graph: Option<CudaGraphExec<'a>>,
     /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
@@ -2533,6 +2550,8 @@ impl<'a> MuseGpuSession<'a> {
         let argmax_bytes = MAX_STEP_ROWS * 4;
         let argmax_dev = executor.driver.mem_alloc(argmax_bytes)?;
         let argmax_pinned = executor.driver.mem_host_alloc(argmax_bytes)?;
+        let sample_rng_dev = executor.driver.mem_alloc(16)?;
+        let sample_cfg_dev = executor.driver.mem_alloc(16)?;
         let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
@@ -2544,6 +2563,8 @@ impl<'a> MuseGpuSession<'a> {
             w8a8,
             argmax_dev,
             argmax_pinned,
+            sample_rng_dev,
+            sample_cfg_dev,
             verify_graph: None,
             cublas_bf16,
         })
@@ -3134,6 +3155,223 @@ impl<'a> MuseGpuSession<'a> {
             tokens.push(u32::from_le_bytes(raw));
         }
         Ok(tokens)
+    }
+
+    /// GPU 샘플링 RNG/설정 파라미터를 선할당 16B×2 디바이스 버퍼로 H2D 갱신한다.
+    ///
+    /// - `sample_rng_dev`: `[u64 seed][u32 step][u32 reserve]`
+    /// - `sample_cfg_dev`: `[u32 top_k][f32 temperature][f32 top_p][u32 reserve]`
+    ///
+    /// 스트림 순서상 후속 커널보다 먼저 복사되므로 `verify_graph` 재캡처 없이
+    /// 그래프를 재생할 수 있다.
+    pub fn upload_sample_params(
+        &self,
+        seed: u64,
+        step: u32,
+        top_k: u32,
+        temperature: f32,
+        top_p: f32,
+    ) -> Result<(), MuseExecError> {
+        if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU top_k는 1..={SAMPLE_TOPK_MAX_K}여야 합니다: {top_k}"
+            )));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU temperature는 0보다 큰 유한값이어야 합니다: {temperature}"
+            )));
+        }
+        if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU top_p는 (0, 1] 구간이어야 합니다: {top_p}"
+            )));
+        }
+        let mut rng_bytes = [0u8; 16];
+        rng_bytes[0..8].copy_from_slice(&seed.to_le_bytes());
+        rng_bytes[8..12].copy_from_slice(&step.to_le_bytes());
+        let mut cfg_bytes = [0u8; 16];
+        cfg_bytes[0..4].copy_from_slice(&top_k.to_le_bytes());
+        cfg_bytes[4..8].copy_from_slice(&temperature.to_bits().to_le_bytes());
+        cfg_bytes[8..12].copy_from_slice(&top_p.to_bits().to_le_bytes());
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver
+            .memcpy_h2d_async_at(self.sample_rng_dev.as_raw(), &rng_bytes, &self.stream)?;
+        self.driver
+            .memcpy_h2d_async_at(self.sample_cfg_dev.as_raw(), &cfg_bytes, &self.stream)?;
+        Ok(())
+    }
+
+    /// 디바이스 FP32 로짓 `[rows, vocab]`에 GPU Top-K/Top-P + 거절 샘플링을
+    /// 적용하고 접두 수락 개수까지 디바이스에서 확정한다.
+    ///
+    /// - 그리드 `rows`블록이 각 행을 독립 처리하고, 1스레드 finalize 커널이
+    ///   수락 비트를 지우고 `argmax_dev[16]`에 접두 수락 개수를 기록한다.
+    /// - `token_ids_dev`는 `[root, drafts...]` 레이아웃이어야 하며, 커널은
+    ///   `+4` 오프셋의 초안 ID들(`draft_ids[0..rows-1]`)을 읽는다(rows==1이면
+    ///   초안 없음).
+    /// - 결과는 선할당 `argmax_dev` 68B에 기록되며 D2H는 호출자가 수행한다.
+    pub fn enqueue_topkp_sample_verify_kernel(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        token_ids_dev: &DeviceBuf<'_>,
+        rows: u32,
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || rows_usize > SAMPLE_TOPK_MAX_ROWS as usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU topkp rows는 1..={SAMPLE_TOPK_MAX_ROWS}여야 합니다: {rows}"
+            )));
+        }
+        let vocab_usize = vocab as usize;
+        if vocab_usize == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "GPU topkp vocab은 1 이상이어야 합니다".into(),
+            ));
+        }
+        let logits_bytes = rows_usize
+            .checked_mul(vocab_usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                MuseExecError::InvalidConfig("topkp 로짓 바이트 크기 오버플로".into())
+            })?;
+        if logits_dev.len() < logits_bytes {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "topkp 로짓 디바이스 버퍼 부족: {} < {logits_bytes}",
+                logits_dev.len()
+            )));
+        }
+        let ids_bytes = rows_usize.checked_mul(4).ok_or_else(|| {
+            MuseExecError::InvalidConfig("topkp 토큰 ID 바이트 오버플로".into())
+        })?;
+        if token_ids_dev.len() < ids_bytes {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "topkp 토큰 ID 디바이스 버퍼 부족: {} < {ids_bytes}",
+                token_ids_dev.len()
+            )));
+        }
+        let launch = sample_topkp_verify_launch(rows_usize, vocab_usize)?;
+        let finalize = topkp_finalize_launch();
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let draft_ptr = if rows > 1 {
+            token_ids_dev.as_raw() + 4
+        } else {
+            token_ids_dev.as_raw()
+        };
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, logits_dev.as_raw());
+        set_ptr(&mut words, 1, draft_ptr);
+        set_ptr(&mut words, 2, self.argmax_dev.as_raw());
+        set_ptr(&mut words, 3, self.sample_rng_dev.as_raw());
+        set_ptr(&mut words, 4, self.sample_cfg_dev.as_raw());
+        set_i32(&mut words, 5, rows as i32);
+        set_i32(&mut words, 6, vocab as i32);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            MuseKernelId::SampleTopkpF32.symbol(),
+            [launch.grid_x, 1, 1],
+            [launch.block_x, 1, 1],
+            launch.shared_mem_bytes,
+            &mut words,
+            7,
+        )?;
+
+        let mut fin_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut fin_words, 0, self.argmax_dev.as_raw());
+        set_i32(&mut fin_words, 1, rows as i32);
+        set_u32(&mut fin_words, 2, SAMPLE_ACCEPTED_COUNT_SLOT);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            MuseKernelId::TopkpFinalize.symbol(),
+            [finalize.grid_x, 1, 1],
+            [finalize.block_x, 1, 1],
+            finalize.shared_mem_bytes,
+            &mut fin_words,
+            3,
+        )
+    }
+
+    /// 선할당 68B(`argmax_dev`) 토큰/수락 개수 결과를 Pinned 호스트로 D2H 후
+    /// 동기화해 `(토큰 ID rows개, 접두 수락 개수)`를 반환한다.
+    pub fn read_topkp_sample_and_sync(
+        &mut self,
+        rows: u32,
+    ) -> Result<(Vec<u32>, u32), MuseExecError> {
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || rows_usize > SAMPLE_TOPK_MAX_ROWS as usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "topkp D2H rows는 1..={SAMPLE_TOPK_MAX_ROWS}여야 합니다: {rows}"
+            )));
+        }
+        if self.argmax_pinned.len() < SAMPLE_OUTPUT_BYTES as usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "topkp Pinned 버퍼 부족: {} < {SAMPLE_OUTPUT_BYTES}",
+                self.argmax_pinned.len()
+            )));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let bytes_len = SAMPLE_OUTPUT_BYTES as usize;
+        let dst = &mut self.argmax_pinned.as_mut_slice()[..bytes_len];
+        self.driver
+            .memcpy_d2h_async_at(dst, self.argmax_dev.as_raw(), &self.stream)?;
+        self.stream.synchronize()?;
+        let bytes = self.argmax_pinned.as_slice();
+        let mut tokens = Vec::with_capacity(rows_usize);
+        for row in 0..rows_usize {
+            let start = row * 4;
+            let raw: [u8; 4] = bytes[start..start + 4]
+                .try_into()
+                .map_err(|_| MuseExecError::InvalidConfig("topkp Pinned 버퍼 부족".into()))?;
+            tokens.push(u32::from_le_bytes(raw));
+        }
+        let count_start = SAMPLE_ACCEPTED_COUNT_SLOT as usize * 4;
+        let count_raw: [u8; 4] = bytes[count_start..count_start + 4]
+            .try_into()
+            .map_err(|_| MuseExecError::InvalidConfig("topkp 수락 개수 슬롯 누락".into()))?;
+        Ok((tokens, u32::from_le_bytes(count_raw)))
+    }
+
+    /// 단일 토큰(rows=1) 최종 RMSNorm → LM-head → GPU Top-K/Top-P 샘플링 →
+    /// 68B Pinned D2H 후 토큰 ID 1개를 반환한다(전체 로짓 D2H 없음).
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_norm_and_lm_head_sample_topkp_single(
+        &mut self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        token_ids_dev: &DeviceBuf<'_>,
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+        seed: u64,
+        step: u32,
+        top_k: u32,
+        temperature: f32,
+        top_p: f32,
+    ) -> Result<u32, MuseExecError> {
+        self.enqueue_final_norm_and_lm_head_kernels(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            output_packed,
+            output_scales,
+            logits_dev,
+            hidden_dim,
+            vocab,
+            eps,
+            tensor_scale,
+        )?;
+        self.upload_sample_params(seed, step, top_k, temperature, top_p)?;
+        self.enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, 1, vocab)?;
+        let (tokens, _accepted) = self.read_topkp_sample_and_sync(1)?;
+        tokens.first().copied().ok_or_else(|| {
+            MuseExecError::InvalidConfig("topkp 샘플 토큰 결과가 비어 있습니다".into())
+        })
     }
 
     /// 최종 RMSNorm → NVFP4 LM-head GEMV → GPU argmax → 4B Pinned D2H.
@@ -6683,6 +6921,25 @@ mod tests {
             KernelId::LmHeadGemvNvfp4F32.symbol(),
             "lm_head_gemv_nvfp4_f32_kernel"
         );
+        assert_eq!(
+            MuseKernelId::SampleTopkpF32.registry_kernel_id(),
+            Some(KernelId::LmHeadSampleTopkpF32)
+        );
+        assert_eq!(
+            MuseKernelId::SampleTopkpF32.symbol(),
+            "lm_head_sample_topkp_f32_kernel"
+        );
+        assert_eq!(
+            MuseKernelId::TopkpFinalize.registry_kernel_id(),
+            Some(KernelId::LmHeadTopkpFinalize)
+        );
+        assert_eq!(
+            MuseKernelId::TopkpFinalize.symbol(),
+            "lm_head_topkp_finalize_kernel"
+        );
+        let embed_src = include_str!("../../../kernels/sm86/embed_lmhead.cu");
+        assert!(embed_src.contains("lm_head_sample_topkp_f32_kernel"));
+        assert!(embed_src.contains("lm_head_topkp_finalize_kernel"));
     }
 
     #[test]
@@ -6706,6 +6963,12 @@ mod tests {
         assert!(src.contains("pub fn launch_verify_graph"));
         assert!(src.contains("pub fn enqueue_argmax_f32_batch_kernel"));
         assert!(src.contains("pub fn read_argmax_tokens_and_sync"));
+        assert!(src.contains("pub fn upload_sample_params"));
+        assert!(src.contains("pub fn enqueue_topkp_sample_verify_kernel"));
+        assert!(src.contains("pub fn read_topkp_sample_and_sync"));
+        assert!(src.contains("sample_rng_dev"));
+        assert!(src.contains("sample_cfg_dev"));
+        assert_eq!(SAMPLE_OUTPUT_BYTES, 68);
         assert_eq!(MUSE_VERIFY_GRAPH_ROWS, 16);
         assert_eq!(MUSE_VERIFY_GRAPH_ROWS * 4, 64);
     }

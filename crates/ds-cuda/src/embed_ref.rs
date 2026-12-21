@@ -477,6 +477,411 @@ pub fn argmax_f32_batch_launch(
     })
 }
 
+
+/// GPU Top-K/Top-P 샘플링 + 거절 샘플링 커널의 블록 스레드 수.
+pub const SAMPLE_TOPK_BLOCK_THREADS: u32 = 256;
+/// 커널이 지원하는 최대 Top-K 후보 수.
+pub const SAMPLE_TOPK_MAX_K: u32 = 64;
+/// 검증창 커널이 지원하는 최대 행 수(루트 1 + 초안 15).
+pub const SAMPLE_TOPK_MAX_ROWS: u32 = 16;
+/// 68B Pinned 출력에서 접두 수락 개수가 위치하는 u32 슬롯 인덱스.
+pub const SAMPLE_ACCEPTED_COUNT_SLOT: u32 = 16;
+/// 68B Pinned 출력의 u32 단어 수(토큰 16개 + 수락 개수 1개).
+pub const SAMPLE_OUTPUT_WORDS: u32 = 17;
+/// 68B Pinned 출력 바이트 수.
+pub const SAMPLE_OUTPUT_BYTES: u32 = SAMPLE_OUTPUT_WORDS * 4;
+/// 동적 공유 메모리(선택 비트셋)의 최대 허용 바이트 수(sm_86 48KB 한도 내).
+pub const SAMPLE_TOPK_MAX_BITSET_BYTES: u32 = 45 * 1024;
+
+/// `lm_head_sample_topkp_f32_kernel`의 Top-K/Top-P 필터 결과(점수 내림차순).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopkpFilteredRow {
+    /// 점수 내림차순(동점은 낮은 토큰 ID 우선) 후보 토큰 ID.
+    pub ids: Vec<u32>,
+    /// 후보별 정규화 확률(합계 1).
+    pub probs: Vec<f32>,
+}
+
+/// `lm_head_sample_topkp_f32_kernel` + finalize 커널의 CPU 참조 출력.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopkpVerifyRefOutput {
+    /// 행별 최종 토큰 ID(수락 비트 제거).
+    pub tokens: Vec<u32>,
+    /// 접두 연속 수락 개수(0..=rows-1).
+    pub accepted_count: u32,
+}
+
+fn topkp_splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn topkp_row_rng_init(seed: u64, step: u32, row: u32) -> u64 {
+    let mut state = seed;
+    state ^= u64::from(step).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    state ^= u64::from(row).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    state
+}
+
+fn topkp_next_f32(state: &mut u64) -> f32 {
+    let r = topkp_splitmix64_next(state);
+    ((r >> 40) as u32) as f32 * (1.0 / 16_777_216.0)
+}
+
+fn topkp_validate_params(
+    rows: usize,
+    vocab: usize,
+    draft_len: usize,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+) -> Result<(), KernelError> {
+    if rows == 0 || rows > SAMPLE_TOPK_MAX_ROWS as usize {
+        return Err(KernelError {
+            message: format!("rows는 1..={SAMPLE_TOPK_MAX_ROWS}여야 합니다: {rows}"),
+        });
+    }
+    if vocab == 0 || vocab > i32::MAX as usize {
+        return Err(KernelError {
+            message: format!("vocab 범위 오류: {vocab}"),
+        });
+    }
+    if draft_len < rows.saturating_sub(1) {
+        return Err(KernelError {
+            message: format!("draft_ids 길이 부족: {draft_len} < {}", rows - 1),
+        });
+    }
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(KernelError {
+            message: format!("temperature는 0보다 큰 유한값이어야 합니다: {temperature}"),
+        });
+    }
+    if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
+        return Err(KernelError {
+            message: format!("top_k는 1..={SAMPLE_TOPK_MAX_K}여야 합니다: {top_k}"),
+        });
+    }
+    if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
+        return Err(KernelError {
+            message: format!("top_p는 (0, 1] 구간이어야 합니다: {top_p}"),
+        });
+    }
+    Ok(())
+}
+
+/// 단일 로짓 행에 Temperature + Top-K + Top-P를 적용한 후보/확률 참조 구현.
+///
+/// GPU 커널과 동일하게 NaN 로짓은 `-inf`, 점수 동점은 낮은 토큰 ID를 우선한다.
+pub fn topkp_filtered_row_ref(
+    logits: &[f32],
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+) -> Result<TopkpFilteredRow, KernelError> {
+    let vocab = logits.len();
+    if vocab == 0 || vocab > i32::MAX as usize {
+        return Err(KernelError {
+            message: format!("vocab 범위 오류: {vocab}"),
+        });
+    }
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(KernelError {
+            message: format!("temperature는 0보다 큰 유한값이어야 합니다: {temperature}"),
+        });
+    }
+    if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
+        return Err(KernelError {
+            message: format!("top_k는 1..={SAMPLE_TOPK_MAX_K}여야 합니다: {top_k}"),
+        });
+    }
+    if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
+        return Err(KernelError {
+            message: format!("top_p는 (0, 1] 구간이어야 합니다: {top_p}"),
+        });
+    }
+    let inv_temp = 1.0_f32 / temperature;
+    let k = (top_k as usize).min(vocab);
+    let mut selected = vec![false; vocab];
+    let mut scores = Vec::with_capacity(k);
+    let mut ids = Vec::with_capacity(k);
+    for _ in 0..k {
+        let mut best_val = f32::NEG_INFINITY;
+        let mut best_idx = u32::MAX;
+        for (idx, &raw) in logits.iter().enumerate() {
+            if selected[idx] {
+                continue;
+            }
+            let score = if raw.is_nan() {
+                f32::NEG_INFINITY
+            } else {
+                raw * inv_temp
+            };
+            if score > best_val || (score == best_val && (idx as u32) < best_idx) {
+                best_val = score;
+                best_idx = idx as u32;
+            }
+        }
+        if best_idx == u32::MAX {
+            break;
+        }
+        selected[best_idx as usize] = true;
+        scores.push(best_val);
+        ids.push(best_idx);
+    }
+    if scores.is_empty() {
+        return Ok(TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        });
+    }
+    let max_score = scores[0];
+    if max_score == f32::NEG_INFINITY {
+        return Ok(TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        });
+    }
+    let mut probs = Vec::with_capacity(scores.len());
+    let mut total = 0.0_f32;
+    for &sc in &scores {
+        let w = if max_score == f32::INFINITY {
+            if sc == f32::INFINITY {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (sc - max_score).exp()
+        };
+        probs.push(w);
+        total += w;
+    }
+    if !(total > 0.0 && total.is_finite()) {
+        return Ok(TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        });
+    }
+    let mut keep = scores.len();
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut cumulative = 0.0_f32;
+        for (pos, &p) in probs.iter().enumerate() {
+            cumulative += p;
+            if cumulative / total >= top_p {
+                keep = pos + 1;
+                break;
+            }
+        }
+    }
+    probs.truncate(keep);
+    ids.truncate(keep);
+    let included: f32 = probs.iter().sum();
+    if !(included > 0.0 && included.is_finite()) {
+        return Ok(TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        });
+    }
+    for p in &mut probs {
+        *p /= included;
+    }
+    Ok(TopkpFilteredRow { ids, probs })
+}
+
+fn topkp_sample_from_kept(
+    probs: &[f32],
+    ids: &[u32],
+    exclude: Option<usize>,
+    total_scale: f32,
+    u: f32,
+) -> u32 {
+    let threshold = u * total_scale;
+    let mut cumulative = 0.0_f32;
+    let mut fallback = 0_u32;
+    let mut has_fallback = false;
+    for (j, (&p, &id)) in probs.iter().zip(ids.iter()).enumerate() {
+        if Some(j) == exclude || p <= 0.0 {
+            continue;
+        }
+        fallback = id;
+        has_fallback = true;
+        cumulative += p;
+        if threshold < cumulative {
+            return id;
+        }
+    }
+    if has_fallback {
+        fallback
+    } else {
+        0
+    }
+}
+
+/// `lm_head_sample_topkp_f32_kernel` + `lm_head_topkp_finalize_kernel` CPU 참조.
+///
+/// 드래프터 초안은 점질량 제안으로 간주해 `p(draft_id)` 확률로 수락하고,
+/// 거절 시 `norm(max(0, p-q))`(draft 토큰을 제외한 타깃 분포)에서 재샘플링한다.
+/// 마지막 행(보너스 행)은 타깃 분포에서 샘플링한다.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_topkp_verify_ref(
+    logits: &[f32],
+    rows: usize,
+    vocab: usize,
+    draft_ids: &[u32],
+    seed: u64,
+    step: u32,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+) -> Result<TopkpVerifyRefOutput, KernelError> {
+    topkp_validate_params(
+        rows,
+        vocab,
+        draft_ids.len(),
+        temperature,
+        top_k,
+        top_p,
+    )?;
+    let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
+        message: "rows * vocab 오버플로".to_string(),
+    })?;
+    if logits.len() != total {
+        return Err(KernelError {
+            message: format!(
+                "logits 길이({})가 rows*vocab({total})와 다릅니다",
+                logits.len()
+            ),
+        });
+    }
+    let mut tokens = vec![0_u32; rows];
+    let mut flags = vec![false; rows];
+    for row in 0..rows {
+        let row_logits = &logits[row * vocab..(row + 1) * vocab];
+        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p)?;
+        let mut state = topkp_row_rng_init(seed, step, row as u32);
+        if filtered.ids.is_empty() {
+            tokens[row] = 0;
+            continue;
+        }
+        if row + 1 < rows {
+            let draft = draft_ids[row];
+            let (p_draft, draft_pos) = filtered
+                .ids
+                .iter()
+                .position(|&id| id == draft)
+                .map(|pos| (filtered.probs[pos], Some(pos)))
+                .unwrap_or((0.0, None));
+            let u_accept = topkp_next_f32(&mut state);
+            let accepted = p_draft >= 1.0 || (p_draft > 0.0 && u_accept < p_draft);
+            if accepted {
+                flags[row] = true;
+                tokens[row] = draft;
+            } else {
+                let u_sample = topkp_next_f32(&mut state);
+                let total_excl: f32 = filtered
+                    .probs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| Some(j) != draft_pos)
+                    .map(|(_, &p)| p)
+                    .sum();
+                if total_excl > 0.0 && total_excl.is_finite() {
+                    tokens[row] = topkp_sample_from_kept(
+                        &filtered.probs,
+                        &filtered.ids,
+                        draft_pos,
+                        total_excl,
+                        u_sample,
+                    );
+                } else {
+                    tokens[row] = topkp_sample_from_kept(
+                        &filtered.probs,
+                        &filtered.ids,
+                        None,
+                        1.0,
+                        u_sample,
+                    );
+                }
+            }
+        } else {
+            let u_sample = topkp_next_f32(&mut state);
+            tokens[row] = topkp_sample_from_kept(
+                &filtered.probs,
+                &filtered.ids,
+                None,
+                1.0,
+                u_sample,
+            );
+        }
+    }
+    let mut accepted_count = 0_u32;
+    for row in 0..rows.saturating_sub(1) {
+        if flags[row] {
+            accepted_count = row as u32 + 1;
+        } else {
+            break;
+        }
+    }
+    Ok(TopkpVerifyRefOutput {
+        tokens,
+        accepted_count,
+    })
+}
+
+/// 선택 비트셋 동적 공유 메모리 바이트 계산.
+pub fn sample_topkp_bitset_bytes(vocab: usize) -> Result<u32, KernelError> {
+    if vocab == 0 || vocab > i32::MAX as usize {
+        return Err(KernelError {
+            message: format!("vocab 범위 오류: {vocab}"),
+        });
+    }
+    let words = vocab.div_ceil(32);
+    let bytes = words.checked_mul(4).ok_or_else(|| KernelError {
+        message: "비트셋 바이트 오버플로".to_string(),
+    })?;
+    if bytes > SAMPLE_TOPK_MAX_BITSET_BYTES as usize {
+        return Err(KernelError {
+            message: format!(
+                "비트셋 공유 메모리 초과: {bytes} > {SAMPLE_TOPK_MAX_BITSET_BYTES}"
+            ),
+        });
+    }
+    Ok(bytes as u32)
+}
+
+/// `lm_head_sample_topkp_f32_kernel` 런치 파라미터(행당 1블록, 256스레드).
+pub fn sample_topkp_verify_launch(
+    rows: usize,
+    vocab: usize,
+) -> Result<KernelLaunch, KernelError> {
+    if rows == 0 || rows > SAMPLE_TOPK_MAX_ROWS as usize {
+        return Err(KernelError {
+            message: format!("rows는 1..={SAMPLE_TOPK_MAX_ROWS}여야 합니다: {rows}"),
+        });
+    }
+    let shared_mem_bytes = sample_topkp_bitset_bytes(vocab)?;
+    Ok(KernelLaunch {
+        grid_x: rows as u32,
+        block_x: SAMPLE_TOPK_BLOCK_THREADS,
+        shared_mem_bytes,
+    })
+}
+
+/// `lm_head_topkp_finalize_kernel` 런치 파라미터(단일 스레드).
+pub fn topkp_finalize_launch() -> KernelLaunch {
+    KernelLaunch {
+        grid_x: 1,
+        block_x: 32,
+        shared_mem_bytes: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,6 +1180,237 @@ mod tests {
     }
 
     #[test]
+    fn topkp_filtered_row_matches_cpu_sampler_semantics() {
+        // 점수 내림차순 + Top-K + Top-P(nucleus) + 정규화.
+        let logits = vec![
+            (0.5_f32).ln(),
+            (0.3_f32).ln(),
+            (0.2_f32).ln(),
+            (0.05_f32).ln(),
+            (0.01_f32).ln(),
+        ];
+        let full = topkp_filtered_row_ref(&logits, 1.0, 3, 1.0).unwrap();
+        assert_eq!(full.ids.len(), 3);
+        assert_eq!(full.ids[0], 0);
+        assert_eq!(full.ids[1], 1);
+        assert_eq!(full.ids[2], 2);
+        assert!((full.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // top_p=0.75: 상위 0.5+0.3=0.8가 처음으로 0.75를 넘으므로 2개 유지.
+        let nucleus = topkp_filtered_row_ref(&logits, 1.0, 5, 0.75).unwrap();
+        assert_eq!(nucleus.ids.len(), 2);
+        assert_eq!(nucleus.ids, vec![0, 1]);
+        assert!((nucleus.probs[0] - 0.5 / 0.8).abs() < 1e-5);
+        assert!((nucleus.probs[1] - 0.3 / 0.8).abs() < 1e-5);
+
+        // k=1은 항상 argmax, p=1.0은 Top-K 전체 유지.
+        let top1 = topkp_filtered_row_ref(&logits, 1.0, 1, 1.0).unwrap();
+        assert_eq!(top1.ids, vec![0]);
+        assert!((top1.probs[0] - 1.0).abs() < 1e-6);
+        let all = topkp_filtered_row_ref(&logits, 1.0, 5, 1.0).unwrap();
+        assert_eq!(all.ids.len(), 5);
+
+        // NaN은 -inf로 취급되어 선택되지 않는다.
+        let with_nan = vec![f32::NAN, 1.0, f32::NAN, 2.0];
+        let filtered = topkp_filtered_row_ref(&with_nan, 1.0, 2, 1.0).unwrap();
+        assert_eq!(filtered.ids, vec![3, 1]);
+
+        // 모든 로짓이 NaN이면 후보가 비어 안전 폴백 토큰 0을 반환한다.
+        let all_nan = vec![f32::NAN, f32::NAN, f32::NAN];
+        let empty = topkp_filtered_row_ref(&all_nan, 1.0, 2, 1.0).unwrap();
+        assert!(empty.ids.is_empty());
+    }
+
+    #[test]
+    fn topkp_sampler_distribution_matches_ds_core_sampler() {
+        use ds_core::{sample_logits, SamplerConfig, SamplerRng};
+
+        let logits = vec![0.2_f32, 1.7, 1.1, 0.4, -0.3, 2.3, 0.9, -1.0];
+        let temperature = 0.6_f32;
+        let top_k = 5_u32;
+        let top_p = 0.9_f32;
+        let trials = 20_000usize;
+
+        // ds-core 호스트 샘플러 경험 분포.
+        let cfg = SamplerConfig {
+            temperature,
+            top_k,
+            top_p,
+            seed: 123,
+        };
+        let mut rng = SamplerRng::from_seed(123);
+        let mut host_counts = vec![0usize; logits.len()];
+        for _ in 0..trials {
+            let mut row = logits.clone();
+            host_counts[sample_logits(&mut row, &cfg, &mut rng) as usize] += 1;
+        }
+
+        // GPU 커널 CPU 참조(행 1개, 보너스 행 샘플링) 경험 분포.
+        let mut gpu_counts = vec![0usize; logits.len()];
+        for step in 0..trials as u32 {
+            let out = sample_topkp_verify_ref(
+                &logits,
+                1,
+                logits.len(),
+                &[],
+                2024,
+                step,
+                temperature,
+                top_k,
+                top_p,
+            )
+            .expect("Top-K/Top-P 참조");
+            gpu_counts[out.tokens[0] as usize] += 1;
+        }
+
+        // 지원 집합 밖 토큰은 0이어야 한다.
+        let filtered = topkp_filtered_row_ref(&logits, temperature, top_k, top_p).unwrap();
+        for (id, &count) in gpu_counts.iter().enumerate() {
+            if !filtered.ids.contains(&(id as u32)) {
+                assert_eq!(count, 0, "지원 밖 토큰 {id} 샘플링");
+            }
+        }
+        // 두 경험 분포의 최대 편차와 KL 산출(분포 왜곡 없음).
+        let mut kl = 0.0_f64;
+        let mut max_abs = 0.0_f64;
+        for i in 0..logits.len() {
+            let p = host_counts[i] as f64 / trials as f64;
+            let q = gpu_counts[i] as f64 / trials as f64;
+            max_abs = max_abs.max((p - q).abs());
+            if p > 0.0 {
+                assert!(q > 0.0, "GPU 참조 분포에서 토큰 {i} 누락");
+                kl += p * (p / q).ln();
+            }
+        }
+        assert!(
+            max_abs < 0.015,
+            "호스트/GPU 참조 경험 분포 최대 편차 과다: {max_abs}"
+        );
+        assert!(kl.abs() < 0.01, "분포 KL 편향 과다: {kl}");
+    }
+
+    #[test]
+    fn topkp_rejection_sampling_is_distribution_lossless() {
+        // 타깃 분포 p = [0.4, 0.3, 0.2, 0.1].
+        let p = [0.4_f32, 0.3, 0.2, 0.1];
+        let row_logits: Vec<f32> = p.iter().map(|&v| v.ln()).collect();
+        let mut logits = row_logits.clone();
+        logits.extend_from_slice(&row_logits);
+        let draft_id = 3_u32; // p(draft)=0.1, 점질량 초안.
+        let trials = 24_000usize;
+        let mut counts = [0usize; 4];
+        let mut accepted = 0usize;
+        for step in 0..trials as u32 {
+            let out = sample_topkp_verify_ref(
+                &logits,
+                2,
+                4,
+                &[draft_id],
+                77,
+                step,
+                1.0,
+                4,
+                1.0,
+            )
+            .expect("거절 샘플링 참조");
+            counts[out.tokens[0] as usize] += 1;
+            if out.accepted_count == 1 {
+                assert_eq!(out.tokens[0], draft_id);
+                accepted += 1;
+            }
+        }
+        // 수락률 = sum(min(p,q)) = p(draft) = 0.1.
+        let accept_rate = accepted as f64 / trials as f64;
+        assert!(
+            (accept_rate - 0.1).abs() < 0.015,
+            "수락률 {accept_rate}가 p(draft)=0.1과 다름"
+        );
+        // 최종 방출 분포는 p와 일치해야 한다(무손실).
+        for (i, &expected) in p.iter().enumerate() {
+            let observed = counts[i] as f64 / trials as f64;
+            assert!(
+                (observed - expected as f64).abs() < 0.015,
+                "토큰 {i}: observed={observed}, expected={expected}"
+            );
+        }
+
+        // 지원 밖 초안(p=0)은 항상 거절되고 잔여 분포는 p 그대로다.
+        let top2_only = sample_topkp_verify_ref(
+            &logits, 2, 4, &[2], 5, 1, 1.0, 2, 1.0,
+        )
+        .unwrap();
+        assert_eq!(top2_only.accepted_count, 0);
+        assert_ne!(top2_only.tokens[0], 2);
+        assert!(top2_only.tokens[0] == 0 || top2_only.tokens[0] == 1);
+    }
+
+    #[test]
+    fn topkp_boundaries_nan_k1_p1_and_determinism() {
+        // NaN만 있는 행: 안전 폴백 0, 수락 0.
+        let nan_logits = vec![f32::NAN; 8];
+        let out = sample_topkp_verify_ref(&nan_logits, 2, 4, &[1], 9, 0, 1.0, 4, 1.0)
+            .unwrap();
+        assert_eq!(out.tokens, vec![0, 0]);
+        assert_eq!(out.accepted_count, 0);
+
+        // k=1: 최댓값 토큰만 확률 1, 초안이 다르면 반드시 거절.
+        let row_logits = vec![0.5_f32, 3.0, 1.0, -2.0];
+        let mut logits = row_logits.clone();
+        logits.extend_from_slice(&row_logits);
+        let out = sample_topkp_verify_ref(&logits, 2, 4, &[2], 11, 5, 1.0, 1, 1.0)
+            .unwrap();
+        assert_eq!(out.tokens[0], 1);
+        assert_eq!(out.accepted_count, 0);
+        let row = topkp_filtered_row_ref(&row_logits, 1.0, 1, 1.0).unwrap();
+        assert_eq!(row.ids, vec![1]);
+        assert!((row.probs[0] - 1.0).abs() < 1e-6);
+
+        // p=1.0: top_k 후보 전체가 유지되고 정규화 합은 1.
+        let full = topkp_filtered_row_ref(&row_logits, 1.0, 3, 1.0).unwrap();
+        assert_eq!(full.ids.len(), 3);
+        assert!((full.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // 동일 seed/step은 결정론적으로 동일하다.
+        let a = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9).unwrap();
+        let b = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9).unwrap();
+        assert_eq!(a, b);
+
+        // 초안 확률이 1이면 항상 수락한다(top_k=1 + draft=argmax).
+        let acc = sample_topkp_verify_ref(&logits, 2, 4, &[1], 3, 2, 1.0, 1, 1.0)
+            .unwrap();
+        assert_eq!(acc.tokens[0], 1);
+        assert_eq!(acc.accepted_count, 1);
+    }
+
+    #[test]
+    fn topkp_validation_and_launch_boundaries() {
+        let logits = vec![0.0_f32; 4];
+        assert!(sample_topkp_verify_ref(&logits, 0, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 17, 4, &[0; 16], 1, 0, 1.0, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 2, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 0.0, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, f32::NAN, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 0, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 65, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 1.01).is_err());
+        assert!(sample_topkp_verify_ref(&logits[..3], 1, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
+
+        let launch = sample_topkp_verify_launch(16, 202_112).unwrap();
+        assert_eq!(launch.grid_x, 16);
+        assert_eq!(launch.block_x, 256);
+        assert_eq!(launch.shared_mem_bytes, 25_264);
+        assert_eq!(SAMPLE_OUTPUT_BYTES, 68);
+        assert_eq!(SAMPLE_ACCEPTED_COUNT_SLOT, 16);
+        assert_eq!(SAMPLE_OUTPUT_WORDS, 17);
+        assert_eq!(topkp_finalize_launch().block_x, 32);
+        assert!(sample_topkp_verify_launch(0, 1024).is_err());
+        assert!(sample_topkp_verify_launch(17, 1024).is_err());
+        assert!(sample_topkp_verify_launch(1, 0).is_err());
+        assert!(sample_topkp_verify_launch(1, 400_000).is_err());
+    }
+
+    #[test]
     fn cuda_kernel_source_contract_present() {
         let src = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(src.contains("extern \"C\" __global__ void token_embd_lookup_bf16_kernel"));
@@ -782,6 +1418,18 @@ mod tests {
         assert!(src.contains("extern \"C\" __global__ void token_embd_lookup_nvfp4_kernel"));
         assert!(src.contains("extern \"C\" __global__ void lm_head_gemv_nvfp4_f32_kernel"));
         assert!(src.contains("extern \"C\" __global__ void argmax_f32_kernel"));
+        assert!(src.contains(
+            "extern \"C\" __global__ void lm_head_sample_topkp_f32_kernel"
+        ));
+        assert!(src.contains(
+            "extern \"C\" __global__ void lm_head_topkp_finalize_kernel"
+        ));
+        assert!(src.contains("sample_splitmix64_next"));
+        assert!(src.contains("0x9E3779B97F4A7C15ULL"));
+        assert!(src.contains("SAMPLE_TOPK_MAX_K"));
+        assert!(src.contains("SAMPLE_ACCEPTED_COUNT_SLOT"));
+        assert!(src.contains("0x80000000u"));
+        assert!(src.contains("sel_bits"));
         assert!(src.contains("__nv_bfloat16"));
         assert!(src.contains("__float2bfloat16_rn"));
         assert!(src.contains("uint4"));

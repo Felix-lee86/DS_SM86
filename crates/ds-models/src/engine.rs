@@ -20,7 +20,7 @@ use ds_cuda::{
     StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
-    MUSE_W8A8_WORKSPACE_BYTES,
+    MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -33,8 +33,8 @@ use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::spec_decode::{
-    committed_spec_tokens, effective_draft_tokens, gpu_spec_verify_enabled, spec_decode_enabled,
-    verify_greedy_argmax_ids, DflashDrafter,
+    committed_spec_tokens, effective_draft_tokens, gpu_spec_verify_enabled,
+    gpu_topkp_sampling_supported, spec_decode_enabled, verify_greedy_argmax_ids, DflashDrafter,
 };
 
 /// 추론 엔진 실행 백엔드.
@@ -149,6 +149,8 @@ struct MuseGpuState {
     verify_graph_state: GraphStateMachine,
     /// 검증창 그래프 캡처 시점의 DFlash 탭 상태 스냅샷(재생 후 복원용).
     verify_graph_taps: Option<(usize, u8)>,
+    /// 검증창 그래프가 argmax(false)/GPU Top-K 샘플링(true) 중 어느 모드인지.
+    verify_graph_topkp: Option<bool>,
     /// 검증창 그래프 캡처 실패 후 eager 경로를 유지한다.
     verify_graph_capture_failed: bool,
     /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
@@ -190,6 +192,7 @@ impl MuseGpuState {
             graph_capture_failed: false,
             verify_graph_state: GraphStateMachine::new(),
             verify_graph_taps: None,
+            verify_graph_topkp: None,
             verify_graph_capture_failed: false,
             drafter: DflashDrafter::default(),
             dflash: None,
@@ -222,6 +225,7 @@ impl MuseGpuState {
         self.session.clear_verify_graph();
         self.verify_graph_state = GraphStateMachine::new();
         self.verify_graph_taps = None;
+        self.verify_graph_topkp = None;
         self.verify_graph_capture_failed = false;
         self.dflash = None;
         self.w8a8_extra = None;
@@ -1032,7 +1036,6 @@ impl InferenceEngine {
                 sampler,
                 ..
             } = self;
-            let greedy_fast = gpu_argmax_fast_path(&sampler.config);
             return match (muse_gpu.as_deref_mut(), runtime) {
                 (Some(gpu), ModelRuntime::Muse { plan, state }) => {
                     Self::forward_muse_gpu_prefill(
@@ -1041,7 +1044,7 @@ impl InferenceEngine {
                         state,
                         tokens,
                         start_pos,
-                        greedy_fast,
+                        &sampler.config,
                     )
                 }
                 _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
@@ -1117,8 +1120,9 @@ impl InferenceEngine {
                         "Muse GPU 로짓 버퍼가 비어 있음".into(),
                     ));
                 }
-                let argmax_fast = gpu_argmax_fast_path(&sampler.config);
-                if !argmax_fast
+                let sample_mode = gpu_sample_mode(&sampler.config);
+                let fast_sample = sample_mode != GpuSampleMode::Host;
+                if !fast_sample
                     && reject_non_finite_logits(
                         "muse_decode_sample",
                         &gpu.logits_host[..sample_len],
@@ -1128,13 +1132,15 @@ impl InferenceEngine {
                     return Ok(ds_core::CommittedWindow::default());
                 }
                 let debug_env_enabled = debug_logits_env_enabled();
-                let debug_env = !*debug_logits_logged && debug_env_enabled;
+                let debug_env = !*debug_logits_logged
+                    && debug_env_enabled
+                    && sample_mode == GpuSampleMode::Host;
                 let debug_snapshot = if debug_env {
                     Some(debug_logits_snapshot(&gpu.logits_host[..sample_len]))
                 } else {
                     None
                 };
-                let next_token = if argmax_fast {
+                let next_token = if fast_sample {
                     match gpu.precomputed_token.take() {
                         Some(token) => token,
                         None => sampler.sample(&mut gpu.logits_host[..sample_len]),
@@ -1167,8 +1173,11 @@ impl InferenceEngine {
                     plan.memory.max_context,
                 )
                 .min(15);
+                // temp > 0은 공식 Top-K/Top-P 범위에서 GPU 샘플링+거절 검증을
+                // 사용하고, 범위 밖/DS_DEBUG_LOGITS는 호스트 단일 토큰 경로로 폴백한다.
                 let spec_active = spec_decode_enabled()
                     && gpu_spec_verify_enabled(&sampler.config)
+                    && (sampler.config.is_greedy() || sample_mode == GpuSampleMode::Topkp)
                     && draft_k > 0;
                 if spec_active {
                     let draft_started = Instant::now();
@@ -1235,7 +1244,7 @@ impl InferenceEngine {
                     next_token,
                     position,
                     debug_env,
-                    argmax_fast,
+                    &sampler.config,
                 )?;
                 gpu.drafter.record_committed(&[next_token]);
                 state.committed_kv_len = state
@@ -1275,7 +1284,7 @@ impl InferenceEngine {
         state: &mut MuseSessionState,
         chunk_tokens: &[u32],
         start_pos: u32,
-        greedy_fast: bool,
+        sampler_cfg: &SamplerConfig,
     ) -> Result<()> {
         if chunk_tokens.is_empty() {
             return Ok(());
@@ -1311,7 +1320,7 @@ impl InferenceEngine {
                         &chunk_tokens[offset..offset + rows],
                         position,
                         rows == remaining,
-                        greedy_fast,
+                        sampler_cfg,
                     )?;
                     offset += rows;
                 } else {
@@ -1321,7 +1330,7 @@ impl InferenceEngine {
                         chunk_tokens[offset],
                         position,
                         false,
-                        greedy_fast,
+                        sampler_cfg,
                     )?;
                     offset += 1;
                 }
@@ -1874,7 +1883,7 @@ fn run_muse_gpu_prefill_batch(
     chunk_tokens: &[u32],
     start_pos: u32,
     last_batch: bool,
-    greedy_fast: bool,
+    sampler_cfg: &SamplerConfig,
 ) -> Result<()> {
     let rows = chunk_tokens.len();
     if rows < MUSE_PREFILL_MIN_BATCH_TOKENS || rows > MUSE_PREFILL_BATCH_ROWS as usize {
@@ -2006,12 +2015,14 @@ fn run_muse_gpu_prefill_batch(
         logits_dev,
         logits_host,
         precomputed_token,
+        token_ids,
         ..
     } = gpu;
     let logits_dev = logits_dev
         .as_ref()
         .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-    if greedy_fast {
+    let sample_mode = gpu_sample_mode(sampler_cfg);
+    if sample_mode == GpuSampleMode::Argmax {
         let token_id = session
             .final_norm_and_lm_head_argmax(
                 hidden_last,
@@ -2027,6 +2038,36 @@ fn run_muse_gpu_prefill_batch(
             )
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head argmax 실패: {err}"))
+            })?;
+        *precomputed_token = Some(token_id);
+    } else if sample_mode == GpuSampleMode::Topkp {
+        let token_ids_dev = token_ids
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+        let last_step = u32::try_from(end - 1).map_err(|_| {
+            EngineError::InvalidConfig("배치 프리필 마지막 위치 범위 초과".into())
+        })?;
+        let token_id = session
+            .final_norm_and_lm_head_sample_topkp_single(
+                hidden_last,
+                output_norm_ptr,
+                bindings0.attn_norm_out,
+                lm_head_ptr,
+                lm_head_scales_ptr,
+                logits_dev,
+                token_ids_dev,
+                hidden_dim,
+                vocab,
+                bindings0.eps,
+                lm_head_tensor_scale,
+                sampler_cfg.seed,
+                last_step,
+                sampler_cfg.top_k,
+                sampler_cfg.temperature,
+                sampler_cfg.top_p,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head topkp 샘플 실패: {err}"))
             })?;
         *precomputed_token = Some(token_id);
     } else {
@@ -2068,11 +2109,16 @@ fn run_muse_gpu_token(
     token_id: u32,
     position: u32,
     debug_trace: bool,
-    greedy_fast: bool,
+    sampler_cfg: &SamplerConfig,
 ) -> Result<()> {
     if !gpu.weights_loaded() {
         return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
     }
+    let sample_mode = if debug_trace {
+        GpuSampleMode::Host
+    } else {
+        gpu_sample_mode(sampler_cfg)
+    };
     let regions = gpu
         .executor
         .arena()
@@ -2243,6 +2289,7 @@ fn run_muse_gpu_token(
                         logits_dev,
                         logits_host,
                         precomputed_token,
+                        token_ids,
                         ..
                     } = gpu;
                     let exec = cuda_graph
@@ -2254,27 +2301,65 @@ fn run_muse_gpu_token(
                     let logits_dev = logits_dev
                         .as_ref()
                         .ok_or_else(|| "Muse 로짓 디바이스 버퍼 누락".to_string())?;
-                    if greedy_fast {
-                        session
-                            .enqueue_argmax_f32_kernel(logits_dev, vocab)
-                            .map_err(|err| format!("Muse GPU argmax 커널 실패: {err}"))?;
-                        let token_id = session
-                            .read_argmax_token_and_sync()
-                            .map_err(|err| format!("Muse GPU argmax D2H 실패: {err}"))?;
-                        *precomputed_token = Some(token_id);
-                    } else {
-                        let logits_len = MUSE_VOCAB_SIZE as usize;
-                        if logits_host.len() < logits_len {
-                            return Err("Muse 로짓 호스트 버퍼 부족".into());
+                    match sample_mode {
+                        GpuSampleMode::Argmax => {
+                            session
+                                .enqueue_argmax_f32_kernel(logits_dev, vocab)
+                                .map_err(|err| format!("Muse GPU argmax 커널 실패: {err}"))?;
+                            let token_id = session
+                                .read_argmax_token_and_sync()
+                                .map_err(|err| format!("Muse GPU argmax D2H 실패: {err}"))?;
+                            *precomputed_token = Some(token_id);
                         }
-                        session
-                            .copy_logits_d2h_and_sync(
-                                logits_dev,
-                                &mut logits_host[..logits_len],
-                                vocab,
-                            )
-                            .map_err(|err| format!("Muse GPU 로짓 D2H 실패: {err}"))?;
-                        *precomputed_token = None;
+                        GpuSampleMode::Topkp => {
+                            let token_ids_dev = token_ids.as_ref().ok_or_else(|| {
+                                "Muse 토큰 ID 디바이스 버퍼 누락".to_string()
+                            })?;
+                            session
+                                .upload_sample_params(
+                                    sampler_cfg.seed,
+                                    position,
+                                    sampler_cfg.top_k,
+                                    sampler_cfg.temperature,
+                                    sampler_cfg.top_p,
+                                )
+                                .map_err(|err| {
+                                    format!("Muse GPU 샘플 파라미터 H2D 실패: {err}")
+                                })?;
+                            session
+                                .enqueue_topkp_sample_verify_kernel(
+                                    logits_dev,
+                                    token_ids_dev,
+                                    1,
+                                    vocab,
+                                )
+                                .map_err(|err| {
+                                    format!("Muse GPU topkp 샘플 커널 실패: {err}")
+                                })?;
+                            let (tokens, _accepted) = session
+                                .read_topkp_sample_and_sync(1)
+                                .map_err(|err| {
+                                    format!("Muse GPU topkp D2H 실패: {err}")
+                                })?;
+                            let token_id = tokens.first().copied().ok_or_else(|| {
+                                "Muse GPU topkp 토큰 결과 누락".to_string()
+                            })?;
+                            *precomputed_token = Some(token_id);
+                        }
+                        GpuSampleMode::Host => {
+                            let logits_len = MUSE_VOCAB_SIZE as usize;
+                            if logits_host.len() < logits_len {
+                                return Err("Muse 로짓 호스트 버퍼 부족".into());
+                            }
+                            session
+                                .copy_logits_d2h_and_sync(
+                                    logits_dev,
+                                    &mut logits_host[..logits_len],
+                                    vocab,
+                                )
+                                .map_err(|err| format!("Muse GPU 로짓 D2H 실패: {err}"))?;
+                            *precomputed_token = None;
+                        }
                     }
                     Ok(())
                 })();
@@ -2368,52 +2453,86 @@ fn run_muse_gpu_token(
         logits_dev,
         logits_host,
         precomputed_token,
+        token_ids,
         ..
     } = gpu;
     let logits_dev = logits_dev
         .as_ref()
         .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-    if greedy_fast {
-        let token_id = session
-            .final_norm_and_lm_head_argmax(
-                bindings0.attn_norm_in,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                hidden_dim,
-                vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head argmax 실패: {err}"))
-            })?;
-        *precomputed_token = Some(token_id);
-    } else {
-        let logits_len = MUSE_VOCAB_SIZE as usize;
-        if logits_host.len() < logits_len {
-            return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
+    match sample_mode {
+        GpuSampleMode::Argmax => {
+            let token_id = session
+                .final_norm_and_lm_head_argmax(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head argmax 실패: {err}"))
+                })?;
+            *precomputed_token = Some(token_id);
         }
-        session
-            .final_norm_and_lm_head(
-                bindings0.attn_norm_in,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                &mut logits_host[..logits_len],
-                hidden_dim,
-                vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head 실패: {err}"))
-            })?;
-        *precomputed_token = None;
+        GpuSampleMode::Topkp => {
+            let token_ids_dev = token_ids
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            let token_id = session
+                .final_norm_and_lm_head_sample_topkp_single(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    token_ids_dev,
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                    sampler_cfg.seed,
+                    position,
+                    sampler_cfg.top_k,
+                    sampler_cfg.temperature,
+                    sampler_cfg.top_p,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!(
+                        "Muse GPU 최종 norm/LM-head topkp 샘플 실패: {err}"
+                    ))
+                })?;
+            *precomputed_token = Some(token_id);
+        }
+        GpuSampleMode::Host => {
+            let logits_len = MUSE_VOCAB_SIZE as usize;
+            if logits_host.len() < logits_len {
+                return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
+            }
+            session
+                .final_norm_and_lm_head(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    &mut logits_host[..logits_len],
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head 실패: {err}"))
+                })?;
+            *precomputed_token = None;
+        }
     }
     if debug_trace {
         let stats = gpu
@@ -2430,9 +2549,13 @@ fn run_muse_gpu_token(
 /// - 고정 `StepMeta::tree_verify`와 선할당 `WindowKvScratch`만 사용한다.
 /// - greedy 검증은 배치 `argmax_f32_kernel`로 행별 토큰 ID만 계산해
 ///   `rows * 4B`(M=16이면 64B) Pinned D2H만 수행한다(13MB 로짓 D2H 제거).
+/// - `temp > 0`(공식 `top_k<=64`, `0<top_p<=1`) 검증은 GPU Top-K/Top-P +
+///   거절 샘플링 커널로 68B Pinned D2H만 수행한다(13MB 로짓 D2H 제거).
 /// - Near KV + `rows == 16`인 검증창은 `embed_tokens(16) → 52층 mma_m16 →
-///   output_norm → lm_head(mma_m16) → argmax_f32_batch(16)` 전체를 세션의
+///   output_norm → lm_head(mma_m16) → argmax/topkp 샘플(16)` 전체를 세션의
 ///   전용 CUDA Graph 슬롯으로 캡처/재생한다(`DS_CUDA_GRAPH=0`이면 eager 폴백).
+///   RNG seed/step 및 샘플 설정은 선할당 16B 디바이스 버퍼로 H2D 갱신해
+///   그래프 재캡처 없이 재생한다.
 /// - 거절 초안 행은 스크래치에만 존재하며 커밋하지 않는다(롤백 복사 0회).
 /// - 수락 행(`루트 + accepted`)만 각 레이어 확정 KV로 커밋한다.
 fn run_muse_gpu_spec_window(
@@ -2517,15 +2640,28 @@ fn run_muse_gpu_spec_window(
     }
 
     // greedy 검증은 GPU 배치 argmax + rows*4B Pinned D2H를 사용한다.
-    // DS_DEBUG_LOGITS 진단 모드에서는 기존 전체 로짓 D2H 경로를 유지한다.
+    // temp > 0은 공식 권장 범위에서 GPU Top-K/Top-P+거절 샘플링(68B Pinned D2H)을
+    // 사용하고, DS_DEBUG_LOGITS/범위 밖 조건은 기존 전체 로짓 D2H로 폴백한다.
     let greedy_argmax = verifier.config.is_greedy() && !debug_logits_env_enabled();
+    let topkp_sampling = !verifier.config.is_greedy()
+        && gpu_topkp_sampling_supported(&verifier.config)
+        && !debug_logits_env_enabled();
+    let gpu_verify_fast = greedy_argmax || topkp_sampling;
     let near_cells = bindings0.far_at;
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, rows);
-    let verify_graph_eligible = greedy_argmax
+    let verify_graph_eligible = gpu_verify_fast
         && muse_cuda_graph_enabled()
         && !gpu.verify_graph_capture_failed
         && muse_verify_graph_eligible(position, near_cells, rows, far_needed);
+    if verify_graph_eligible && gpu.verify_graph_topkp != Some(topkp_sampling) {
+        // argmax 검증 그래프와 topkp 샘플링 그래프는 커널이 다르므로 모드 전환 시
+        // 세션 슬롯을 비우고 한 번만 새로 캡처한다.
+        gpu.session.clear_verify_graph();
+        gpu.verify_graph_state = GraphStateMachine::new();
+        gpu.verify_graph_taps = None;
+        gpu.verify_graph_topkp = Some(topkp_sampling);
+    }
 
     let mut graph_verified: Option<ds_core::VerifyResult> = None;
     if verify_graph_eligible {
@@ -2608,7 +2744,16 @@ fn run_muse_gpu_spec_window(
                         bindings0.eps,
                         lm_head_tensor_scale,
                     )?;
-                    session.enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)?;
+                    if greedy_argmax {
+                        session.enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)?;
+                    } else {
+                        session.enqueue_topkp_sample_verify_kernel(
+                            logits_dev,
+                            token_ids_dev,
+                            rows,
+                            vocab,
+                        )?;
+                    }
                     Ok(())
                 })
             };
@@ -2650,25 +2795,51 @@ fn run_muse_gpu_spec_window(
                 .begin_replay(GraphBucket::M17, generation, &meta)
                 .is_ok()
             {
-                let launch_result = (|| -> std::result::Result<Vec<u32>, String> {
+                if topkp_sampling {
+                    // 그래프 내부 샘플링 커널이 최신 seed/step/설정을 읽도록
+                    // 재생 직전에 선할당 16B 디바이스 버퍼만 H2D 갱신한다.
+                    gpu.session
+                        .upload_sample_params(
+                            verifier.config.seed,
+                            position,
+                            verifier.config.top_k,
+                            verifier.config.temperature,
+                            verifier.config.top_p,
+                        )
+                        .map_err(|err| {
+                            EngineError::Gpu(format!(
+                                "Muse 검증 그래프 샘플 파라미터 H2D 실패: {err}"
+                            ))
+                        })?;
+                }
+                let launch_result = (|| -> std::result::Result<ds_core::VerifyResult, String> {
                     gpu.session
                         .launch_verify_graph()
                         .map_err(|err| format!("Muse 검증 CUDA Graph 실행 실패: {err}"))?;
-                    gpu.session
-                        .read_argmax_tokens_and_sync(rows)
-                        .map_err(|err| format!("Muse 검증 argmax D2H 실패: {err}"))
+                    if greedy_argmax {
+                        let ids = gpu
+                            .session
+                            .read_argmax_tokens_and_sync(rows)
+                            .map_err(|err| format!("Muse 검증 argmax D2H 실패: {err}"))?;
+                        verify_greedy_argmax_ids(drafts, &ids).ok_or_else(|| {
+                            "Muse 검증 그래프 argmax 결과 행 수 불일치".to_string()
+                        })
+                    } else {
+                        let (tokens, accepted) = gpu
+                            .session
+                            .read_topkp_sample_and_sync(rows)
+                            .map_err(|err| format!("Muse 검증 topkp D2H 실패: {err}"))?;
+                        verify_topkp_output(drafts, &tokens, accepted).ok_or_else(|| {
+                            "Muse 검증 그래프 topkp 결과 행 수/수락 불일치".to_string()
+                        })
+                    }
                 })();
                 match launch_result {
-                    Ok(ids) => {
+                    Ok(verified) => {
                         let _ = gpu
                             .verify_graph_state
                             .finish_replay(generation, GraphBucket::M17);
-                        graph_verified = verify_greedy_argmax_ids(drafts, &ids);
-                        if graph_verified.is_none() {
-                            return Err(EngineError::Gpu(
-                                "Muse 검증 그래프 argmax 결과 행 수 불일치".into(),
-                            ));
-                        }
+                        graph_verified = Some(verified);
                         // 재생으로 그래프 내 D2D 탭 복사가 다시 기록됐음을 호스트에 반영한다.
                         if let (Some((rows, mask)), Some(df)) =
                             (gpu.verify_graph_taps, gpu.dflash.as_mut())
@@ -2765,6 +2936,55 @@ fn run_muse_gpu_spec_window(
             verify_greedy_argmax_ids(drafts, &ids).ok_or_else(|| {
                 EngineError::Gpu("Muse 검증 argmax 결과 행 수 불일치".into())
             })?
+        } else if topkp_sampling {
+            let logits_dev = gpu
+                .logits_dev
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+            let token_ids_dev = gpu
+                .token_ids
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .upload_sample_params(
+                    verifier.config.seed,
+                    position,
+                    verifier.config.top_k,
+                    verifier.config.temperature,
+                    verifier.config.top_p,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 샘플 파라미터 H2D 실패: {err}"))
+                })?;
+            gpu.session
+                .enqueue_final_norm_and_lm_head_batch_kernels(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    rows,
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}"))
+                })?;
+            gpu.session
+                .enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, rows, vocab)
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 topkp 샘플 실패: {err}"))
+                })?;
+            let (tokens, accepted) = gpu
+                .session
+                .read_topkp_sample_and_sync(rows)
+                .map_err(|err| EngineError::Gpu(format!("Muse 검증 topkp D2H 실패: {err}")))?;
+            verify_topkp_output(drafts, &tokens, accepted).ok_or_else(|| {
+                EngineError::Gpu("Muse 검증 topkp 결과 행 수/수락 불일치".into())
+            })?
         } else {
             let stride = MUSE_VOCAB_SIZE as usize;
             let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(stride);
@@ -2840,8 +3060,8 @@ fn run_muse_gpu_spec_window(
             })?;
     }
 
-    if greedy_argmax {
-        // 다음 창 루트 토큰은 GPU argmax가 고른 보너스/교정 토큰을 재사용한다.
+    if gpu_verify_fast {
+        // 다음 창 루트 토큰은 GPU argmax/topkp가 고른 보너스/교정 토큰을 재사용한다.
         gpu.precomputed_token = Some(verified.bonus_token);
     } else {
         // 다음 창은 accepted 위치의 보너스/교정 로짓을 루트 분포로 사용한다.
@@ -2925,9 +3145,61 @@ fn debug_spec_env_enabled() -> bool {
     )
 }
 
-/// greedy && DS_DEBUG_LOGITS 아님일 때만 GPU argmax + 4B Pinned D2H를 사용한다.
-fn gpu_argmax_fast_path(config: &SamplerConfig) -> bool {
-    config.is_greedy() && !debug_logits_env_enabled()
+/// GPU 샘플링 모드: 호스트 샘플링 폴백 / greedy argmax / Top-K·Top-P+거절.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuSampleMode {
+    Host,
+    Argmax,
+    Topkp,
+}
+
+/// 샘플러 설정과 `DS_DEBUG_LOGITS`로 GPU 샘플링 모드를 결정한다.
+///
+/// `DS_DEBUG_LOGITS=1`이면 기존 전체 로짓 D2H 진단 경로를 유지한다.
+fn gpu_sample_mode(config: &SamplerConfig) -> GpuSampleMode {
+    if debug_logits_env_enabled() {
+        return GpuSampleMode::Host;
+    }
+    if config.is_greedy() {
+        GpuSampleMode::Argmax
+    } else if gpu_topkp_sampling_supported(config) {
+        GpuSampleMode::Topkp
+    } else {
+        GpuSampleMode::Host
+    }
+}
+
+/// GPU 거절 샘플링 커널 출력(행별 최종 토큰 + 접두 수락 개수)을 검증 결과로 변환.
+///
+/// `tokens[0..accepted]`는 수락된 초안 접두와 일치해야 하며,
+/// `tokens[accepted]`가 첫 거절 행의 잔여 샘플(또는 전부 수락 시 보너스 행 샘플)이다.
+fn verify_topkp_output(
+    drafts: &[u32],
+    tokens: &[u32],
+    accepted: u32,
+) -> Option<ds_core::VerifyResult> {
+    let n = drafts.len();
+    if n + 1 > SAMPLE_TOPK_MAX_ROWS as usize || tokens.len() <= n {
+        return None;
+    }
+    let accepted_len = accepted as usize;
+    if accepted_len > n {
+        return None;
+    }
+    if tokens[..accepted_len] != drafts[..accepted_len] {
+        return None;
+    }
+    let bonus_token = *tokens.get(accepted_len)?;
+    // 거절 행의 잔여 분포는 초안 토큰을 제외하므로 잔여 샘플이 초안과
+    // 같을 수 없다. 커널 출력이 이 불변식을 어기면 손상으로 간주한다.
+    if accepted_len < n && bonus_token == drafts[accepted_len] {
+        return None;
+    }
+    Some(ds_core::VerifyResult {
+        accepted_tokens: tokens[..accepted_len].to_vec(),
+        accepted_len,
+        bonus_token,
+    })
 }
 
 fn temperature_milli(cfg: &SamplerConfig) -> u32 {
@@ -3284,6 +3556,11 @@ mod tests {
         assert!(src.contains("launch_verify_graph"));
         assert!(src.contains("read_argmax_tokens_and_sync"));
         assert!(src.contains("verify_greedy_argmax_ids"));
+        assert!(src.contains("verify_topkp_output"));
+        assert!(src.contains("enqueue_topkp_sample_verify_kernel"));
+        assert!(src.contains("read_topkp_sample_and_sync"));
+        assert!(src.contains("upload_sample_params"));
+        assert!(src.contains("verify_graph_topkp"));
         // greedy 검증 경로는 전체 로짓 D2H를 호출하지 않는다.
         let fn_start = src.find("fn run_muse_gpu_spec_window").unwrap();
         let fn_end = src[fn_start..]
@@ -3774,6 +4051,37 @@ mod tests {
         assert_eq!(s.sliding_window, ds_cuda::DFLASH_SLIDING_WINDOW);
         assert_eq!(s.conv_kernel, ds_cuda::DFLASH_CONV_KERNEL);
         assert_eq!(s.conv_group, ds_cuda::DFLASH_CONV_GROUP);
+    }
+
+    #[test]
+    fn verify_topkp_output_maps_accepted_prefix_and_bonus() {
+        // 전부 수락: accepted_len=3, bonus는 마지막 행(토큰 9).
+        let drafts = [3u32, 4, 5];
+        let tokens = [3u32, 4, 5, 9];
+        let res = verify_topkp_output(&drafts, &tokens, 3).expect("전부 수락 매핑");
+        assert_eq!(res.accepted_len, 3);
+        assert_eq!(res.accepted_tokens, vec![3, 4, 5]);
+        assert_eq!(res.bonus_token, 9);
+
+        // 중간 거절: accepted_len=1, bonus는 첫 거절 행 잔여 샘플(토큰 8).
+        let tokens = [3u32, 8, 5, 9];
+        let res = verify_topkp_output(&drafts, &tokens, 1).expect("부분 수락 매핑");
+        assert_eq!(res.accepted_len, 1);
+        assert_eq!(res.accepted_tokens, vec![3]);
+        assert_eq!(res.bonus_token, 8);
+
+        // 0 수락: bonus는 0행 잔여 샘플.
+        let tokens = [7u32, 8, 5, 9];
+        let res = verify_topkp_output(&drafts, &tokens, 0).expect("0 수락 매핑");
+        assert_eq!(res.accepted_len, 0);
+        assert!(res.accepted_tokens.is_empty());
+        assert_eq!(res.bonus_token, 7);
+
+        // 수락 개수 초과/토큰 불일치/행 수 부족은 안전하게 None.
+        assert!(verify_topkp_output(&drafts, &[3, 4, 5, 9], 4).is_none());
+        assert!(verify_topkp_output(&drafts, &[3, 4, 5, 9], 1).is_none());
+        assert!(verify_topkp_output(&drafts, &[3, 4, 5], 2).is_none());
+        assert!(verify_topkp_output(&[0u32; 16], &[0u32; 17], 0).is_none());
     }
 
     #[test]

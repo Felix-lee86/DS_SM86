@@ -70,13 +70,18 @@ pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use embed_ref::{
     argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_launch, argmax_f32_ref,
     lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,
-    lm_head_gemv_nvfp4_f32_launch, lm_head_gemv_nvfp4_f32_ref, token_embd_lookup_bf16_launch,
+    lm_head_gemv_nvfp4_f32_launch, lm_head_gemv_nvfp4_f32_ref, sample_topkp_bitset_bytes,
+    sample_topkp_verify_launch, sample_topkp_verify_ref, token_embd_lookup_bf16_launch,
     token_embd_lookup_bf16_ref, token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref,
+    topkp_filtered_row_ref, topkp_finalize_launch, TopkpFilteredRow, TopkpVerifyRefOutput,
     ARGMAX_BLOCK_THREADS, ARGMAX_SHARED_BYTES, ARGMAX_WARPS_PER_BLOCK,
     EMBED_LOOKUP_BLOCK_THREADS, EMBED_LOOKUP_SHARED_BYTES, LM_HEAD_BLOCK_THREADS,
     LM_HEAD_SHARED_BYTES, LM_HEAD_VECTOR_WIDTH, LM_HEAD_WARPS, NVFP4_EMBED_BLOCK_THREADS,
     NVFP4_EMBED_SHARED_BYTES, NVFP4_LM_HEAD_BLOCK_THREADS, NVFP4_LM_HEAD_SHARED_BYTES,
     NVFP4_LM_HEAD_WARPS_PER_BLOCK, NVFP4_LM_HEAD_X_TILE_ELEMS,
+    SAMPLE_ACCEPTED_COUNT_SLOT, SAMPLE_OUTPUT_BYTES, SAMPLE_OUTPUT_WORDS,
+    SAMPLE_TOPK_BLOCK_THREADS, SAMPLE_TOPK_MAX_BITSET_BYTES, SAMPLE_TOPK_MAX_K,
+    SAMPLE_TOPK_MAX_ROWS,
 };
 pub use gemv_ref::{
     e2m1_decode_bf16_branchless, e2m1_decode_bf16_f32, mma_m16n8k16_bf16_f32_ref,
