@@ -1,22 +1,23 @@
-# HANDOFF — Muse 30B 첫 디코드 로짓 0 원인 추적·수정
+# Muse Glimmer 1.5 30B NVFP4 정합성 — 2026-12-21
 
 ## 현재 상태
-- 브랜치 `fix/muse-zero-logits-trace`: 실 GPU 첫 디코드 로짓 전부 `0.0` 원인 발견·수정·검증 완료.
-- 원인: `ds-cuda/src/driver.rs`의 `cuMemcpyDtoHAsync_v2` 래퍼가 HtoD용 typedef/인자 순서(`CUdeviceptr, *const c_void`)를 그대로 사용해 **dst 호스트 포인터와 src 디바이스 포인터가 뒤집혀 호출**됨. 결과적으로 D2H가 아니라 호스트의 0 버퍼를 디바이스로 H2D 복사했고, `logits_host`는 초기 0 그대로 남아 모든 로짓이 0이 됨.
-- 수정: `FnCuMemcpyDtoHAsync = fn(*mut c_void, CUdeviceptr, usize, CUstream)` 별도 타입 도입 및 `memcpy_d2h_async`/`memcpy_d2h_async_at` 인자 순서 교정.
-- 진단 보강: `DS_DEBUG_LOGITS=1` 첫 디코드 스텝에서 `after_embed`, `after_layer0`, `after_layer51`, `after_final_norm` 각각 `first4/min/max/nonzero` 1줄 stderr 출력. CUDA D2H 원시 주소 복사 추가, BF16 통계 순수 디코더 단위 테스트 추가.
-- 실 GPU(RTX 3090, Muse `.basalt` v2) 검증: 첫 디코드 로짓 `min=-68.055878 max=72.055634 nan=0 top5=[1428,122,147001,5393,141085]`, 4단계 trace 모두 nonzero(임베딩 6103/6656, layer0/51/final_norm 6656/6656), 응답 정상 생성.
-- `cargo test --workspace --offline`: 전 크레이트 PASS(ds-core 86, ds-cuda 123, ds-models 25, ds-pack 2, ds-server 15).
+- fix/phase4-muse-basalt-parity 구현 커밋 389d17c. 기준 main b2a7f41. 운영 배포 없음.
+- 운영 bin/basalt와 SHA-256이 같은 /projects/scratch/llm-adamant-lab/basalt-sm86-muse-p0-fix (f327e2fa1), 운영 변환기·렌더러 및 실제 팩 메타와 대조.
+- RTX 3090 단독 임시 :28196, 15,670,900,224 B 업로드, greedy 32토큰. 요청 “대한민국의 수도는 어디인가요? 한 문장으로 답해주세요.” → “대한민국의 수도는 서울입니다.” (8토큰), 연속 프랑스 질문 → “프랑스의 수도는 파리입니다.”
+- 첫 토큰 58224(대한), min -16.896099, max 17.087767, NaN 0. near 32768과 강제 far(near 64, ctx 512) 동일 응답·첫 로짓 요약. 종료 후 3090 가용 22655 MiB 복귀. :8096 및 3060 음성 서비스 무접촉.
+- Windows cargo test --workspace --offline 254/254 PASS(88+124+25+2+15). Linux nvcc sm_86 cubin 8개, 함수 26개, ptxas spill 0 B. QK 준비 커널 SASS STL/LDL 각 11개.
+- 원본 Jinja + 독립 BPE 참조와 167개 ID 및 텍스트 API 헤더 포함 170개 ID 전부 일치, 디코드 왕복 일치.
 
 ## 확정된 결정
-- HtoD/DtoH 비동기 심볼 타입을 분리해 ABI 인자 순서를 타입으로 강제한다.
-- 디버그 통계는 `DS_DEBUG_LOGITS=1`일 때만 동작하며 추론 기본 경로 할당/동작에는 영향 없음.
-- 실 GPU 검증은 서버 작업트리에 패치 적용·빌드·HTTP 요청 후 원복했고, 정식 반영은 로컬 커밋/push로 진행.
+- 실제 NVFP4 하위 니블 우선, 128×4 스케일 타일 역변환, 행 스택 Q/G/K/V, E2M1×UE4M3×tensor_scale은 기존 muse_weights.rs와 일치.
+- 임베딩과 Q/K 무가중 RMSNorm, Q × 3.87/√128, SWA 64쌍 절반 분할 θ=500000, Global NoPE. FP32 잔차·투영과 BF16 GEMV 입력. 층 내부 1+w, 최종 w. 20×tanh(raw×0.1961161345/20).
+- 층별 SWA/Global 및 far 주소 분리. 현재 셀 포함, 검증 창 분리. 64채널별 FP16 스케일 INT8 KV. GQA 16:1, sigmoid 게이트와 SiLU(gate)×up 유지.
+- Glimmer 팩은 특수 토큰·GPT4O 패턴·완전 일치 우선 BPE와 텍스트 Jinja 규칙 사용. 일반 텍스트 API는 assistant 뒤에 수신자 헤더 “ to=user<|message|>” 3토큰을 프리필한다. 본문은 모델이 생성한다.
 
 ## 실패한 시도
-- 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 실 GPU 검증은 Linux 서버에서 수행.
-- 디버그 초기 버전이 깨진 `memcpy_d2h_async_at`를 사용해 readback 시 디바이스 버퍼를 0으로 덮어썼음(동일 원인); DtoH 수정 후 정상.
+- Jinja 기본 강도 512로 assistant까지만 넣으면 32·256토큰 내 사용자 본문이 없었다. 내부 채널을 본문에 섞지 않는다.
+- Windows에는 nvcc가 없어 로컬 테스트만으로 실제 커널을 검증할 수 없다. 서버 격리 빌드로 검증했다.
 
 ## 다음 할 일
-- push된 `fix/muse-zero-logits-trace` PR 생성/머지 후 서버 배포.
-- 후속 정합성(이번 범위 밖): `output_norm` centered 여부, `output_multiplier`/softcapping, attention `q_scale`, 샘플링 품질 튜닝.
+- 팀장 검토 후 병합·CI/CD 판단. 실험 코드 경로 crates/ds-{core/src/tokenizer,cuda/src/muse_gpu_exec,models/src/engine}.rs, kernels/sm86/*.cu.
+- 직렬 A16 경로 검증 범위다. Basalt의 별도 대량 프리필 및 각 층 비트 단위 동일성, 실제 장문 링 회전과 M17 투기 실행은 미검증.
