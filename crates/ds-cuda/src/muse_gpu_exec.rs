@@ -41,9 +41,10 @@ use crate::driver::{
     DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{
-    argmax_f32_batch_launch, lm_head_gemv_nvfp4_f32_launch, sample_topkp_verify_launch,
-    token_embd_lookup_nvfp4_launch, topkp_finalize_launch, SAMPLE_ACCEPTED_COUNT_SLOT,
-    SAMPLE_OUTPUT_BYTES, SAMPLE_TOPK_MAX_K, SAMPLE_TOPK_MAX_ROWS,
+    argmax_f32_batch_launch, lm_head_gemv_nvfp4_f32_launch, sample_topkp_bitset_bytes,
+    sample_topkp_verify_launch, token_embd_lookup_nvfp4_launch, topkp_finalize_launch,
+    DRAFT_Q_BUFFER_BYTES, SAMPLE_ACCEPTED_COUNT_SLOT, SAMPLE_OUTPUT_BYTES,
+    SAMPLE_TOPK_BLOCK_THREADS, SAMPLE_TOPK_MAX_K, SAMPLE_TOPK_MAX_ROWS,
 };
 use crate::gemv_ref::{
     NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
@@ -2290,6 +2291,7 @@ impl<'a> MuseModules<'a> {
             "argmax_f32_kernel",
             "lm_head_sample_topkp_f32_kernel",
             "lm_head_topkp_finalize_kernel",
+            "draft_sample_topkp_f32_kernel",
         ] {
             let _ = self.embed_lmhead.function(sym)?;
         }
@@ -3160,7 +3162,7 @@ impl<'a> MuseGpuSession<'a> {
     /// GPU 샘플링 RNG/설정 파라미터를 선할당 16B×2 디바이스 버퍼로 H2D 갱신한다.
     ///
     /// - `sample_rng_dev`: `[u64 seed][u32 step][u32 reserve]`
-    /// - `sample_cfg_dev`: `[u32 top_k][f32 temperature][f32 top_p][u32 reserve]`
+    /// - `sample_cfg_dev`: `[u32 top_k][f32 temperature][f32 top_p][u32 q_valid]`
     ///
     /// 스트림 순서상 후속 커널보다 먼저 복사되므로 `verify_graph` 재캡처 없이
     /// 그래프를 재생할 수 있다.
@@ -3171,6 +3173,7 @@ impl<'a> MuseGpuSession<'a> {
         top_k: u32,
         temperature: f32,
         top_p: f32,
+        q_valid: bool,
     ) -> Result<(), MuseExecError> {
         if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
             return Err(MuseExecError::InvalidConfig(format!(
@@ -3194,6 +3197,7 @@ impl<'a> MuseGpuSession<'a> {
         cfg_bytes[0..4].copy_from_slice(&top_k.to_le_bytes());
         cfg_bytes[4..8].copy_from_slice(&temperature.to_bits().to_le_bytes());
         cfg_bytes[8..12].copy_from_slice(&top_p.to_bits().to_le_bytes());
+        cfg_bytes[12..16].copy_from_slice(&(q_valid as u32).to_le_bytes());
         self.driver.ctx_set_current(self.context as CUcontext)?;
         self.driver
             .memcpy_h2d_async_at(self.sample_rng_dev.as_raw(), &rng_bytes, &self.stream)?;
@@ -3217,6 +3221,7 @@ impl<'a> MuseGpuSession<'a> {
         token_ids_dev: &DeviceBuf<'_>,
         rows: u32,
         vocab: u32,
+        draft_q_pairs_dev: u64,
     ) -> Result<(), MuseExecError> {
         let rows_usize = rows as usize;
         if rows_usize == 0 || rows_usize > SAMPLE_TOPK_MAX_ROWS as usize {
@@ -3262,11 +3267,12 @@ impl<'a> MuseGpuSession<'a> {
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, logits_dev.as_raw());
         set_ptr(&mut words, 1, draft_ptr);
-        set_ptr(&mut words, 2, self.argmax_dev.as_raw());
-        set_ptr(&mut words, 3, self.sample_rng_dev.as_raw());
-        set_ptr(&mut words, 4, self.sample_cfg_dev.as_raw());
-        set_i32(&mut words, 5, rows as i32);
-        set_i32(&mut words, 6, vocab as i32);
+        set_ptr(&mut words, 2, draft_q_pairs_dev);
+        set_ptr(&mut words, 3, self.argmax_dev.as_raw());
+        set_ptr(&mut words, 4, self.sample_rng_dev.as_raw());
+        set_ptr(&mut words, 5, self.sample_cfg_dev.as_raw());
+        set_i32(&mut words, 6, rows as i32);
+        set_i32(&mut words, 7, vocab as i32);
         self.launch_symbol(
             &self.modules.embed_lmhead,
             MuseKernelId::SampleTopkpF32.symbol(),
@@ -3274,7 +3280,7 @@ impl<'a> MuseGpuSession<'a> {
             [launch.block_x, 1, 1],
             launch.shared_mem_bytes,
             &mut words,
-            7,
+            8,
         )?;
 
         let mut fin_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -3366,8 +3372,8 @@ impl<'a> MuseGpuSession<'a> {
             eps,
             tensor_scale,
         )?;
-        self.upload_sample_params(seed, step, top_k, temperature, top_p)?;
-        self.enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, 1, vocab)?;
+        self.upload_sample_params(seed, step, top_k, temperature, top_p, false)?;
+        self.enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, 1, vocab, 0)?;
         let (tokens, _accepted) = self.read_topkp_sample_and_sync(1)?;
         tokens.first().copied().ok_or_else(|| {
             MuseExecError::InvalidConfig("topkp 샘플 토큰 결과가 비어 있습니다".into())
@@ -5091,6 +5097,18 @@ impl<'a> MuseGpuSession<'a> {
 pub struct DflashDraftProposal {
     pub tokens: Vec<u32>,
     pub confidences: Vec<f32>,
+    /// 각 초안 위치의 `q(x)` Top-K 버퍼가 채워졌는지 여부.
+    pub q_valid: bool,
+}
+
+/// 드래프터 `q(x)` 분포 샘플링 파라미터(타깃 검증 샘플러와 동일 규칙).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DflashDraftSampling {
+    pub seed: u64,
+    pub step: u32,
+    pub top_k: u32,
+    pub temperature: f32,
+    pub top_p: f32,
 }
 
 /// DFlash 탭 캡처 호스트 상태(최대 행 수·완료 탭 비트마스크)를 병합한다.
@@ -5125,6 +5143,12 @@ pub struct DflashGpuState<'a> {
     scratch: DeviceBuf<'a>,
     layout: DflashScratchLayout,
     pinned_out: PinnedBuf<'a>,
+    /// 초안 위치별 `(token_id: u32, prob: f32)` Top-K 쌍 버퍼(15*64*8=7,680 B).
+    q_pairs: DeviceBuf<'a>,
+    /// 드래프터 q 샘플링 RNG 파라미터(16B) 선할당 디바이스 버퍼.
+    draft_rng_dev: DeviceBuf<'a>,
+    /// 드래프터 q 샘플링 설정(16B) 선할당 디바이스 버퍼.
+    draft_cfg_dev: DeviceBuf<'a>,
     ring_from: i64,
     ring_end: i64,
     captured_rows: usize,
@@ -5157,6 +5181,9 @@ impl<'a> DflashGpuState<'a> {
         })?;
         let scratch = driver.mem_alloc(scratch_bytes)?;
         let pinned_out = driver.mem_host_alloc(256)?;
+        let q_pairs = driver.mem_alloc(DRAFT_Q_BUFFER_BYTES)?;
+        let draft_rng_dev = driver.mem_alloc(16)?;
+        let draft_cfg_dev = driver.mem_alloc(16)?;
         let prefill_capacity_rows = MUSE_PREFILL_BATCH_ROWS as usize;
         let prefill_acc_bytes = prefill_capacity_rows
             .checked_mul(layout.hidden)
@@ -5168,6 +5195,9 @@ impl<'a> DflashGpuState<'a> {
             scratch,
             layout,
             pinned_out,
+            q_pairs,
+            draft_rng_dev,
+            draft_cfg_dev,
             ring_from: 0,
             ring_end: 0,
             captured_rows: 0,
@@ -5187,6 +5217,11 @@ impl<'a> DflashGpuState<'a> {
     /// 고정 스크래치 레이아웃.
     pub fn layout(&self) -> &DflashScratchLayout {
         &self.layout
+    }
+
+    /// 타깃 검증 커널이 읽을 드래프터 `q(x)` Top-K 쌍 버퍼의 디바이스 주소.
+    pub fn q_pairs_ptr(&self) -> u64 {
+        self.q_pairs.as_raw()
     }
 
     /// 세션 초기화 시 드래프터 링/캡처 상태를 비운다(장치 버퍼는 유지).
@@ -5699,6 +5734,7 @@ impl<'a> DflashGpuState<'a> {
         anchor: u32,
         position: u32,
         max_drafts: usize,
+        sampling: Option<DflashDraftSampling>,
     ) -> Result<DflashDraftProposal, MuseExecError> {
         let shape = self.weights.shape;
         let b = self.layout.block_rows;
@@ -5708,6 +5744,7 @@ impl<'a> DflashGpuState<'a> {
             return Ok(DflashDraftProposal {
                 tokens: Vec::new(),
                 confidences: Vec::new(),
+                q_valid: false,
             });
         }
         session.driver.ctx_set_current(session.context as CUcontext)?;
@@ -6201,6 +6238,47 @@ impl<'a> DflashGpuState<'a> {
             MUSE_VOCAB_SIZE as usize,
             hidden,
         )?;
+        let mut q_valid = false;
+        if let Some(sampling) = sampling {
+            let mut rng_bytes = [0u8; 16];
+            rng_bytes[0..8].copy_from_slice(&sampling.seed.to_le_bytes());
+            rng_bytes[8..12].copy_from_slice(&sampling.step.to_le_bytes());
+            let mut cfg_bytes = [0u8; 16];
+            cfg_bytes[0..4].copy_from_slice(&sampling.top_k.to_le_bytes());
+            cfg_bytes[4..8].copy_from_slice(&sampling.temperature.to_bits().to_le_bytes());
+            cfg_bytes[8..12].copy_from_slice(&sampling.top_p.to_bits().to_le_bytes());
+            session.driver.memcpy_h2d_async_at(
+                self.draft_rng_dev.as_raw(),
+                &rng_bytes,
+                &session.stream,
+            )?;
+            session.driver.memcpy_h2d_async_at(
+                self.draft_cfg_dev.as_raw(),
+                &cfg_bytes,
+                &session.stream,
+            )?;
+            let shared_mem_bytes =
+                sample_topkp_bitset_bytes(shape.vocab_size as usize)?;
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.hraw));
+            set_i32(&mut w, 1, rh as i32);
+            set_i32(&mut w, 2, MUSE_VOCAB_SIZE as i32);
+            set_i32(&mut w, 3, shape.vocab_size as i32);
+            set_ptr(&mut w, 4, ptr(layout.draft_ids));
+            set_ptr(&mut w, 5, self.q_pairs.as_raw());
+            set_ptr(&mut w, 6, self.draft_rng_dev.as_raw());
+            set_ptr(&mut w, 7, self.draft_cfg_dev.as_raw());
+            session.launch_symbol(
+                &session.modules.embed_lmhead,
+                "draft_sample_topkp_f32_kernel",
+                [rh as u32, 1, 1],
+                [SAMPLE_TOPK_BLOCK_THREADS, 1, 1],
+                shared_mem_bytes,
+                &mut w,
+                8,
+            )?;
+            q_valid = true;
+        } else {
         // selector.hidden BF16 GEMM [rh, rank]
         {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -6261,6 +6339,7 @@ impl<'a> DflashGpuState<'a> {
                 11,
             )?;
         }
+        }
 
         let id_bytes = produce * 4;
         session.driver.memcpy_d2h_async_at(
@@ -6269,11 +6348,13 @@ impl<'a> DflashGpuState<'a> {
             &session.stream,
         )?;
         let conf_off = 64usize;
-        session.driver.memcpy_d2h_async_at(
-            &mut self.pinned_out.as_mut_slice()[conf_off..conf_off + id_bytes],
-            ptr(layout.draft_conf),
-            &session.stream,
-        )?;
+        if !q_valid {
+            session.driver.memcpy_d2h_async_at(
+                &mut self.pinned_out.as_mut_slice()[conf_off..conf_off + id_bytes],
+                ptr(layout.draft_conf),
+                &session.stream,
+            )?;
+        }
         session.driver.stream_synchronize(&session.stream)?;
 
         let pinned = self.pinned_out.as_slice();
@@ -6288,17 +6369,22 @@ impl<'a> DflashGpuState<'a> {
                 pinned[raw + 3],
             ]);
             tokens.push(id.max(0) as u32);
-            let craw = conf_off + i * 4;
-            confidences.push(f32::from_le_bytes([
-                pinned[craw],
-                pinned[craw + 1],
-                pinned[craw + 2],
-                pinned[craw + 3],
-            ]));
+            if q_valid {
+                confidences.push(0.0_f32);
+            } else {
+                let craw = conf_off + i * 4;
+                confidences.push(f32::from_le_bytes([
+                    pinned[craw],
+                    pinned[craw + 1],
+                    pinned[craw + 2],
+                    pinned[craw + 3],
+                ]));
+            }
         }
         Ok(DflashDraftProposal {
             tokens,
             confidences,
+            q_valid,
         })
     }
 }

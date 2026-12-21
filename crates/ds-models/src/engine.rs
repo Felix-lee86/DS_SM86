@@ -14,7 +14,8 @@ use ds_core::{
 };
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
-    ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashGpuState, GenerationArena,
+    ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashDraftSampling, DflashGpuState,
+    GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
     StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
@@ -680,10 +681,34 @@ impl InferenceEngine {
                 return Ok(());
             };
             let root = 0u32;
-            let drafts = [0u32; 15];
+            let fallback_drafts = [0u32; 15];
             // 드래프터 순전파 → M=17 타깃 검증/LM-head/커밋 경로를 한 번 실행.
-            let _ = gpu_dflash_proposals(gpu, root, 0, drafts.len());
-            let _ = run_muse_gpu_spec_window(gpu, plan, 0, root, &drafts, verifier)?;
+            let sampling = gpu_topkp_sampling_supported(&verifier.config).then(|| {
+                DflashDraftSampling {
+                    seed: verifier.config.seed,
+                    step: 0,
+                    top_k: verifier.config.top_k,
+                    temperature: verifier.config.temperature,
+                    top_p: verifier.config.top_p,
+                }
+            });
+            let proposal =
+                gpu_dflash_proposals(gpu, root, 0, fallback_drafts.len(), sampling);
+            let (drafts, draft_q_valid) = match proposal {
+                Some((tokens, q_valid)) if tokens.len() == fallback_drafts.len() => {
+                    (tokens, q_valid)
+                }
+                _ => (fallback_drafts.to_vec(), false),
+            };
+            let _ = run_muse_gpu_spec_window(
+                gpu,
+                plan,
+                0,
+                root,
+                &drafts,
+                verifier,
+                draft_q_valid,
+            )?;
         }
         Ok(())
     }
@@ -1181,11 +1206,30 @@ impl InferenceEngine {
                     && draft_k > 0;
                 if spec_active {
                     let draft_started = Instant::now();
-                    let gpu_drafts =
-                        gpu_dflash_proposals(gpu, next_token, position, draft_k);
-                    let drafts = gpu
-                        .drafter
-                        .propose_gpu_or_fallback(next_token, draft_k, || gpu_drafts);
+                    let draft_sampling = (sample_mode == GpuSampleMode::Topkp).then(|| {
+                        DflashDraftSampling {
+                            seed: sampler.config.seed,
+                            step: position,
+                            top_k: sampler.config.top_k,
+                            temperature: sampler.config.temperature,
+                            top_p: sampler.config.top_p,
+                        }
+                    });
+                    let gpu_proposal = gpu_dflash_proposals(
+                        gpu,
+                        next_token,
+                        position,
+                        draft_k,
+                        draft_sampling,
+                    );
+                    let draft_q_valid = gpu_proposal
+                        .as_ref()
+                        .is_some_and(|(tokens, q_valid)| *q_valid && tokens.len() >= draft_k);
+                    let drafts = gpu.drafter.propose_gpu_or_fallback(
+                        next_token,
+                        draft_k,
+                        || gpu_proposal.as_ref().map(|(tokens, _)| tokens.clone()),
+                    );
                     let draft_ms = draft_started.elapsed().as_secs_f64() * 1000.0;
                     let verify_started = Instant::now();
                     let verified = match run_muse_gpu_spec_window(
@@ -1195,6 +1239,7 @@ impl InferenceEngine {
                         next_token,
                         &drafts,
                         verifier,
+                        draft_q_valid,
                     )? {
                         Some(verified) => verified,
                         None => return Ok(ds_core::CommittedWindow::default()),
@@ -1812,7 +1857,8 @@ fn gpu_dflash_proposals(
     anchor: u32,
     position: u32,
     max_drafts: usize,
-) -> Option<Vec<u32>> {
+    sampling: Option<DflashDraftSampling>,
+) -> Option<(Vec<u32>, bool)> {
     let MuseGpuState {
         dflash,
         session,
@@ -1821,8 +1867,10 @@ fn gpu_dflash_proposals(
     } = gpu;
     let df = dflash.as_mut()?;
     let weights = weights.as_ref()?;
-    match df.draft(session, weights, anchor, position, max_drafts) {
-        Ok(proposal) if !proposal.tokens.is_empty() => Some(proposal.tokens),
+    match df.draft(session, weights, anchor, position, max_drafts, sampling) {
+        Ok(proposal) if !proposal.tokens.is_empty() => {
+            Some((proposal.tokens, proposal.q_valid))
+        }
         Ok(_) => None,
         Err(err) => {
             eprintln!("[dflash-fallback] 드래프터 순전파 실패, bigram 폴백: {err}");
@@ -2322,6 +2370,7 @@ fn run_muse_gpu_token(
                                     sampler_cfg.top_k,
                                     sampler_cfg.temperature,
                                     sampler_cfg.top_p,
+                                    false,
                                 )
                                 .map_err(|err| {
                                     format!("Muse GPU 샘플 파라미터 H2D 실패: {err}")
@@ -2332,6 +2381,7 @@ fn run_muse_gpu_token(
                                     token_ids_dev,
                                     1,
                                     vocab,
+                                    0,
                                 )
                                 .map_err(|err| {
                                     format!("Muse GPU topkp 샘플 커널 실패: {err}")
@@ -2565,6 +2615,7 @@ fn run_muse_gpu_spec_window(
     root_token: u32,
     drafts: &[u32],
     verifier: &SpeculativeVerifier,
+    draft_q_valid: bool,
 ) -> Result<Option<ds_core::VerifyResult>> {
     if !gpu.weights_loaded() {
         return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
@@ -2663,6 +2714,10 @@ fn run_muse_gpu_spec_window(
         gpu.verify_graph_topkp = Some(topkp_sampling);
     }
 
+    let draft_q_ptr = gpu
+        .dflash
+        .as_ref()
+        .map_or(0, |df| df.q_pairs_ptr());
     let mut graph_verified: Option<ds_core::VerifyResult> = None;
     if verify_graph_eligible {
         {
@@ -2752,6 +2807,7 @@ fn run_muse_gpu_spec_window(
                             token_ids_dev,
                             rows,
                             vocab,
+                            draft_q_ptr,
                         )?;
                     }
                     Ok(())
@@ -2805,6 +2861,7 @@ fn run_muse_gpu_spec_window(
                             verifier.config.top_k,
                             verifier.config.temperature,
                             verifier.config.top_p,
+                            draft_q_valid,
                         )
                         .map_err(|err| {
                             EngineError::Gpu(format!(
@@ -2952,6 +3009,7 @@ fn run_muse_gpu_spec_window(
                     verifier.config.top_k,
                     verifier.config.temperature,
                     verifier.config.top_p,
+                    draft_q_valid,
                 )
                 .map_err(|err| {
                     EngineError::Gpu(format!("Muse 검증 샘플 파라미터 H2D 실패: {err}"))
@@ -2974,7 +3032,13 @@ fn run_muse_gpu_spec_window(
                     EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}"))
                 })?;
             gpu.session
-                .enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, rows, vocab)
+                .enqueue_topkp_sample_verify_kernel(
+                    logits_dev,
+                    token_ids_dev,
+                    rows,
+                    vocab,
+                    draft_q_ptr,
+                )
                 .map_err(|err| {
                     EngineError::Gpu(format!("Muse 검증 topkp 샘플 실패: {err}"))
                 })?;

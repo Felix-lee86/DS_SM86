@@ -349,6 +349,14 @@ __device__ __forceinline__ float sample_next_f32(uint64_t* state) {
         (1.0f / 16777216.0f);
 }
 
+__device__ __forceinline__ uint64_t sample_draft_row_rng_init(
+    uint64_t seed,
+    uint32_t step,
+    uint32_t row
+) {
+    return sample_row_rng_init(seed, step, row + 0x10000u);
+}
+
 __device__ __forceinline__ bool sample_is_finite(float v) {
     const float pos_inf = __int_as_float(0x7f800000);
     const float neg_inf = __int_as_float(0xff800000);
@@ -398,9 +406,24 @@ __device__ __forceinline__ uint32_t sample_from_kept(
     return has_fallback ? fallback : 0u;
 }
 
+__device__ __forceinline__ float sample_q_lookup(
+    const uint2* __restrict__ q_row,
+    uint32_t token
+) {
+    for (uint32_t j = 0u; j < SAMPLE_TOPK_MAX_K; ++j) {
+        const uint2 pair = q_row[j];
+        if (pair.x == token) {
+            const float prob = __uint_as_float(pair.y);
+            return (prob > 0.0f && sample_is_finite(prob)) ? prob : 0.0f;
+        }
+    }
+    return 0.0f;
+}
+
 extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ draft_ids,
+    const uint2* __restrict__ draft_q_pairs,
     uint32_t* __restrict__ out_tokens,
     const uint64_t* __restrict__ rng_params,
     const uint32_t* __restrict__ sample_cfg,
@@ -411,6 +434,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     __shared__ float sel_val[SAMPLE_TOPK_MAX_K];
     __shared__ uint32_t sel_id[SAMPLE_TOPK_MAX_K];
     __shared__ float probs[SAMPLE_TOPK_MAX_K];
+    __shared__ float residual[SAMPLE_TOPK_MAX_K];
     __shared__ float warp_val[EMBED_LMHEAD_WARPS];
     __shared__ uint32_t warp_idx[EMBED_LMHEAD_WARPS];
     __shared__ uint32_t keep_count;
@@ -559,6 +583,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
 
     if (tid == 0u) {
         const uint32_t keep = keep_count;
+        const uint32_t q_valid = sample_cfg[3];
         uint64_t rng_state = sample_row_rng_init(seed, step, static_cast<uint32_t>(row));
         uint32_t out_token = 0u;
         bool accepted = false;
@@ -577,32 +602,75 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
                         break;
                     }
                 }
+                const uint2* q_row = (q_valid != 0u && draft_q_pairs != nullptr)
+                    ? (draft_q_pairs + static_cast<int64_t>(row) * SAMPLE_TOPK_MAX_K)
+                    : nullptr;
+                const float q_draft = (q_row != nullptr)
+                    ? sample_q_lookup(q_row, draft)
+                    : 0.0f;
+                const bool use_pq = (q_row != nullptr) && (q_draft > 0.0f);
                 const float u_accept = sample_next_f32(&rng_state);
-                if (p_draft >= 1.0f ||
-                    (p_draft > 0.0f && u_accept < p_draft)) {
+                if (use_pq) {
+                    const float ratio = p_draft / q_draft;
+                    const float accept_prob = (ratio >= 1.0f) ? 1.0f : ratio;
+                    if (accept_prob >= 1.0f ||
+                        (accept_prob > 0.0f && u_accept < accept_prob)) {
+                        accepted = true;
+                        out_token = draft;
+                    }
+                } else if (p_draft >= 1.0f ||
+                           (p_draft > 0.0f && u_accept < p_draft)) {
                     accepted = true;
                     out_token = draft;
-                } else {
+                }
+                if (!accepted) {
                     const float u_sample = sample_next_f32(&rng_state);
-                    float total_excl = 0.0f;
-                    for (uint32_t j = 0u; j < keep; ++j) {
-                        if (static_cast<int32_t>(j) != draft_pos) {
-                            total_excl += probs[j];
+                    if (use_pq) {
+                        float total_residual = 0.0f;
+                        for (uint32_t j = 0u; j < keep; ++j) {
+                            const float q_val = sample_q_lookup(q_row, sel_id[j]);
+                            float diff = probs[j] - q_val;
+                            if (diff < 0.0f || !sample_is_finite(diff)) {
+                                diff = 0.0f;
+                            }
+                            residual[j] = diff;
+                            total_residual += diff;
                         }
-                    }
-                    if (total_excl > 0.0f && sample_is_finite(total_excl)) {
-                        out_token = sample_from_kept(
-                            probs,
-                            sel_id,
-                            keep,
-                            static_cast<uint32_t>(draft_pos < 0 ? 0xFFFFFFFFu : draft_pos),
-                            total_excl,
-                            u_sample
-                        );
+                        if (total_residual > 0.0f && sample_is_finite(total_residual)) {
+                            out_token = sample_from_kept(
+                                residual,
+                                sel_id,
+                                keep,
+                                0xFFFFFFFFu,
+                                total_residual,
+                                u_sample
+                            );
+                        } else {
+                            out_token = sample_from_kept(
+                                probs, sel_id, keep, 0xFFFFFFFFu, 1.0f, u_sample
+                            );
+                        }
                     } else {
-                        out_token = sample_from_kept(
-                            probs, sel_id, keep, 0xFFFFFFFFu, 1.0f, u_sample
-                        );
+                        float total_excl = 0.0f;
+                        for (uint32_t j = 0u; j < keep; ++j) {
+                            if (static_cast<int32_t>(j) != draft_pos) {
+                                total_excl += probs[j];
+                            }
+                        }
+                        if (total_excl > 0.0f && sample_is_finite(total_excl)) {
+                            out_token = sample_from_kept(
+                                probs,
+                                sel_id,
+                                keep,
+                                static_cast<uint32_t>(draft_pos < 0 ? 0xFFFFFFFFu : draft_pos),
+                                total_excl,
+                                u_sample
+                            );
+                        } else {
+                            out_token = sample_from_kept(
+                                probs, sel_id, keep, 0xFFFFFFFFu, 1.0f, u_sample
+                            );
+                        }
                     }
                 }
             } else {
@@ -613,6 +681,194 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
             }
         }
         out_tokens[row] = out_token | (accepted ? 0x80000000u : 0u);
+    }
+}
+
+// DFlash2 드래프터 분포 q(x) Top-K/Top-P 샘플링.
+// 그리드 blockIdx.x = 초안 행(0..rows-1), 블록 256스레드.
+// 각 행의 logits[ld]에서 Top-K(k<=64)+Softmax+Top-P로 q(x)를 만들고
+// out_q_pairs[row][0..63]에 (token_id, prob) 쌍을 기록한 뒤 x ~ q(x)를
+// out_ids[row]에 쓴다. 사용하지 않는 슬롯은 (0xFFFFFFFF, 0.0f)다.
+extern "C" __global__ void draft_sample_topkp_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t rows,
+    int32_t ld,
+    int32_t vocab,
+    uint32_t* __restrict__ out_ids,
+    uint2* __restrict__ out_q_pairs,
+    const uint64_t* __restrict__ rng_params,
+    const uint32_t* __restrict__ sample_cfg
+) {
+    extern __shared__ uint32_t sel_bits[];
+    __shared__ float sel_val[SAMPLE_TOPK_MAX_K];
+    __shared__ uint32_t sel_id[SAMPLE_TOPK_MAX_K];
+    __shared__ float probs[SAMPLE_TOPK_MAX_K];
+    __shared__ float warp_val[EMBED_LMHEAD_WARPS];
+    __shared__ uint32_t warp_idx[EMBED_LMHEAD_WARPS];
+    __shared__ uint32_t keep_count;
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const uint32_t tid = threadIdx.x;
+    if (row < 0 || row >= rows || vocab <= 0 || ld < vocab) {
+        return;
+    }
+    if (tid == 0u) {
+        keep_count = 0u;
+    }
+
+    const uint64_t seed = rng_params[0];
+    const uint32_t step = static_cast<uint32_t>(rng_params[1]);
+    const uint32_t top_k_cfg = sample_cfg[0];
+    const float temperature_raw = __uint_as_float(sample_cfg[1]);
+    const float top_p = __uint_as_float(sample_cfg[2]);
+    const float temperature =
+        (temperature_raw > 0.0f && sample_is_finite(temperature_raw))
+            ? temperature_raw
+            : 1.0f;
+    const float inv_temp = 1.0f / temperature;
+
+    const float* row_logits =
+        logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
+    const float neg_inf = __int_as_float(0xff800000);
+    const float pos_inf = __int_as_float(0x7f800000);
+
+    uint32_t k = top_k_cfg;
+    if (k < 1u) {
+        k = 1u;
+    }
+    if (k > SAMPLE_TOPK_MAX_K) {
+        k = SAMPLE_TOPK_MAX_K;
+    }
+    if (k > static_cast<uint32_t>(vocab)) {
+        k = static_cast<uint32_t>(vocab);
+    }
+
+    const uint32_t bit_words = (static_cast<uint32_t>(vocab) + 31u) >> 5;
+    for (uint32_t w = tid; w < bit_words; w += blockDim.x) {
+        sel_bits[w] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t warps = (blockDim.x + 31u) >> 5;
+
+    for (uint32_t t = 0u; t < k; ++t) {
+        float best_val = neg_inf;
+        uint32_t best_idx = 0xFFFFFFFFu;
+        for (uint64_t i = tid; i < static_cast<uint64_t>(vocab);
+             i += blockDim.x) {
+            const uint32_t idx = static_cast<uint32_t>(i);
+            if ((sel_bits[idx >> 5] & (1u << (idx & 31u))) != 0u) {
+                continue;
+            }
+            const float raw = row_logits[i];
+            const float score = (raw != raw) ? neg_inf : (raw * inv_temp);
+            if (score > best_val ||
+                (score == best_val && idx < best_idx)) {
+                best_val = score;
+                best_idx = idx;
+            }
+        }
+
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_val = __shfl_down_sync(0xffffffffu, best_val, offset);
+            const uint32_t other_idx = __shfl_down_sync(0xffffffffu, best_idx, offset);
+            sample_take_better(&best_val, &best_idx, other_val, other_idx);
+        }
+        if (lane == 0u) {
+            warp_val[warp] = best_val;
+            warp_idx[warp] = best_idx;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float block_val = (lane < warps) ? warp_val[lane] : neg_inf;
+            uint32_t block_idx = (lane < warps) ? warp_idx[lane] : 0xFFFFFFFFu;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float other_val =
+                    __shfl_down_sync(0xffffffffu, block_val, offset);
+                const uint32_t other_idx =
+                    __shfl_down_sync(0xffffffffu, block_idx, offset);
+                sample_take_better(&block_val, &block_idx, other_val, other_idx);
+            }
+            if (lane == 0u) {
+                sel_val[t] = block_val;
+                sel_id[t] = block_idx;
+                if (block_idx != 0xFFFFFFFFu) {
+                    sel_bits[block_idx >> 5] |= (1u << (block_idx & 31u));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        uint32_t keep = 0u;
+        const float max_score = sel_val[0];
+        if (max_score != neg_inf) {
+            float total = 0.0f;
+            for (uint32_t j = 0u; j < k; ++j) {
+                const float sc = sel_val[j];
+                float w;
+                if (max_score == pos_inf) {
+                    w = (sc == pos_inf) ? 1.0f : 0.0f;
+                } else {
+                    w = expf(sc - max_score);
+                }
+                probs[j] = w;
+                total += w;
+            }
+            if (total > 0.0f && sample_is_finite(total)) {
+                keep = k;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    float cum = 0.0f;
+                    for (uint32_t j = 0u; j < k; ++j) {
+                        cum += probs[j];
+                        if (cum / total >= top_p) {
+                            keep = j + 1u;
+                            break;
+                        }
+                    }
+                }
+                float included = 0.0f;
+                for (uint32_t j = 0u; j < keep; ++j) {
+                    included += probs[j];
+                }
+                if (included > 0.0f && sample_is_finite(included)) {
+                    for (uint32_t j = 0u; j < keep; ++j) {
+                        probs[j] /= included;
+                    }
+                } else {
+                    keep = 0u;
+                }
+            }
+        }
+        keep_count = keep;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint2* q_row = out_q_pairs +
+            static_cast<int64_t>(row) * static_cast<int64_t>(SAMPLE_TOPK_MAX_K);
+        for (uint32_t j = 0u; j < SAMPLE_TOPK_MAX_K; ++j) {
+            q_row[j] = make_uint2(0xFFFFFFFFu, 0u);
+        }
+        const uint32_t keep = keep_count;
+        uint32_t out_token = 0u;
+        if (keep > 0u) {
+            for (uint32_t j = 0u; j < keep; ++j) {
+                q_row[j] = make_uint2(sel_id[j], __float_as_uint(probs[j]));
+            }
+            uint64_t rng_state = sample_draft_row_rng_init(
+                seed, step, static_cast<uint32_t>(row));
+            const float u_sample = sample_next_f32(&rng_state);
+            out_token = sample_from_kept(
+                probs, sel_id, keep, 0xFFFFFFFFu, 1.0f, u_sample
+            );
+        }
+        out_ids[row] = out_token;
     }
 }
 

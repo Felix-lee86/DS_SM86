@@ -492,6 +492,17 @@ pub const SAMPLE_OUTPUT_WORDS: u32 = 17;
 pub const SAMPLE_OUTPUT_BYTES: u32 = SAMPLE_OUTPUT_WORDS * 4;
 /// 동적 공유 메모리(선택 비트셋)의 최대 허용 바이트 수(sm_86 48KB 한도 내).
 pub const SAMPLE_TOPK_MAX_BITSET_BYTES: u32 = 45 * 1024;
+/// 드래프터 q(x) Top-K 버퍼의 최대 행 수(초안 최대 15개).
+pub const DRAFT_Q_MAX_ROWS: usize = 15;
+/// 드래프터 q(x) Top-K 버퍼의 최대 후보 수.
+pub const DRAFT_Q_TOPK_MAX_K: usize = SAMPLE_TOPK_MAX_K as usize;
+/// `(token_id: u32, prob: f32)` 쌍 1개의 바이트 수.
+pub const DRAFT_Q_PAIR_BYTES: usize = 8;
+/// 선할당 드래프터 q(x) VRAM 버퍼 크기(15 * 64 * 8 = 7,680 B).
+pub const DRAFT_Q_BUFFER_BYTES: usize =
+    DRAFT_Q_MAX_ROWS * DRAFT_Q_TOPK_MAX_K * DRAFT_Q_PAIR_BYTES;
+/// 드래프터 초안 샘플링 RNG 행 태그(타깃 검증 RNG와 독립).
+pub const DRAFT_Q_RNG_ROW_TAG: u32 = 0x10000;
 
 /// `lm_head_sample_topkp_f32_kernel`의 Top-K/Top-P 필터 결과(점수 내림차순).
 #[derive(Debug, Clone, PartialEq)]
@@ -723,6 +734,45 @@ fn topkp_sample_from_kept(
     }
 }
 
+fn topkp_lookup_prob(q: &TopkpFilteredRow, token: u32) -> f32 {
+    q.ids
+        .iter()
+        .position(|&id| id == token)
+        .map(|pos| q.probs[pos])
+        .unwrap_or(0.0)
+}
+
+/// 드래프터 분포 `q(x)`에서 초안 토큰을 샘플링하는 CPU 참조.
+pub fn draft_sample_q_ref(q: &TopkpFilteredRow, seed: u64, step: u32, row: u32) -> u32 {
+    if q.ids.is_empty() {
+        return 0;
+    }
+    let mut state =
+        topkp_row_rng_init(seed, step, row.wrapping_add(DRAFT_Q_RNG_ROW_TAG));
+    let u = topkp_next_f32(&mut state);
+    topkp_sample_from_kept(&q.probs, &q.ids, None, 1.0, u)
+}
+
+/// `norm(max(0, p-q))` 잔여 분포(타깃 후보 순서 유지, 합계가 0 이하이면 p 폴백).
+pub fn rejection_residual_probs_ref(p: &TopkpFilteredRow, q: &TopkpFilteredRow) -> Vec<f32> {
+    let mut residual = Vec::with_capacity(p.ids.len());
+    let mut sum = 0.0_f32;
+    for (&id, &p_prob) in p.ids.iter().zip(p.probs.iter()) {
+        let q_prob = topkp_lookup_prob(q, id);
+        let diff = (p_prob - q_prob).max(0.0);
+        residual.push(diff);
+        sum += diff;
+    }
+    if sum > 0.0 && sum.is_finite() {
+        for value in &mut residual {
+            *value /= sum;
+        }
+        residual
+    } else {
+        p.probs.clone()
+    }
+}
+
 /// `lm_head_sample_topkp_f32_kernel` + `lm_head_topkp_finalize_kernel` CPU 참조.
 ///
 /// 드래프터 초안은 점질량 제안으로 간주해 `p(draft_id)` 확률로 수락하고,
@@ -807,6 +857,158 @@ pub fn sample_topkp_verify_ref(
                         1.0,
                         u_sample,
                     );
+                }
+            }
+        } else {
+            let u_sample = topkp_next_f32(&mut state);
+            tokens[row] = topkp_sample_from_kept(
+                &filtered.probs,
+                &filtered.ids,
+                None,
+                1.0,
+                u_sample,
+            );
+        }
+    }
+    let mut accepted_count = 0_u32;
+    for row in 0..rows.saturating_sub(1) {
+        if flags[row] {
+            accepted_count = row as u32 + 1;
+        } else {
+            break;
+        }
+    }
+    Ok(TopkpVerifyRefOutput {
+        tokens,
+        accepted_count,
+    })
+}
+
+/// 드래프터 q(x) Top-K 분포를 사용하는 `p/q` 거절 샘플링 CPU 참조.
+///
+/// `draft_q[row]`는 타깃 검증 행 `row`의 초안 토큰이 뽑힌 드래프터 분포다.
+/// 유효한 q 토큰이 있으면 `min(1, p(x_d)/q(x_d))`로 수락하고, 거절 시
+/// `norm(max(0, p-q))`에서 재샘플링한다. q가 비었거나 q(x_d)가 0 이하이면
+/// 기존 점질량 경로로 안전하게 폴백한다.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_topkp_verify_pq_ref(
+    logits: &[f32],
+    rows: usize,
+    vocab: usize,
+    draft_ids: &[u32],
+    draft_q: &[TopkpFilteredRow],
+    seed: u64,
+    step: u32,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+) -> Result<TopkpVerifyRefOutput, KernelError> {
+    topkp_validate_params(
+        rows,
+        vocab,
+        draft_ids.len(),
+        temperature,
+        top_k,
+        top_p,
+    )?;
+    if draft_q.len() < rows.saturating_sub(1) {
+        return Err(KernelError {
+            message: format!(
+                "draft_q 길이 부족: {} < {}",
+                draft_q.len(),
+                rows - 1
+            ),
+        });
+    }
+    let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
+        message: "rows * vocab 오버플로".to_string(),
+    })?;
+    if logits.len() != total {
+        return Err(KernelError {
+            message: format!(
+                "logits 길이({})가 rows*vocab({total})와 다릅니다",
+                logits.len()
+            ),
+        });
+    }
+    let mut tokens = vec![0_u32; rows];
+    let mut flags = vec![false; rows];
+    for row in 0..rows {
+        let row_logits = &logits[row * vocab..(row + 1) * vocab];
+        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p)?;
+        let mut state = topkp_row_rng_init(seed, step, row as u32);
+        if filtered.ids.is_empty() {
+            tokens[row] = 0;
+            continue;
+        }
+        if row + 1 < rows {
+            let draft = draft_ids[row];
+            let q_row = &draft_q[row];
+            let (p_draft, draft_pos) = filtered
+                .ids
+                .iter()
+                .position(|&id| id == draft)
+                .map(|pos| (filtered.probs[pos], Some(pos)))
+                .unwrap_or((0.0, None));
+            let q_draft = topkp_lookup_prob(q_row, draft);
+            let use_pq = q_draft > 0.0 && q_draft.is_finite();
+            let u_accept = topkp_next_f32(&mut state);
+            let accepted = if use_pq {
+                let accept_prob = (p_draft / q_draft).min(1.0).max(0.0);
+                accept_prob >= 1.0 || (accept_prob > 0.0 && u_accept < accept_prob)
+            } else {
+                p_draft >= 1.0 || (p_draft > 0.0 && u_accept < p_draft)
+            };
+            if accepted {
+                flags[row] = true;
+                tokens[row] = draft;
+            } else {
+                let u_sample = topkp_next_f32(&mut state);
+                if use_pq {
+                    let residual = rejection_residual_probs_ref(&filtered, q_row);
+                    let total_residual: f32 = residual.iter().sum();
+                    if total_residual > 0.0 && total_residual.is_finite() {
+                        tokens[row] = topkp_sample_from_kept(
+                            &residual,
+                            &filtered.ids,
+                            None,
+                            total_residual,
+                            u_sample,
+                        );
+                    } else {
+                        tokens[row] = topkp_sample_from_kept(
+                            &filtered.probs,
+                            &filtered.ids,
+                            None,
+                            1.0,
+                            u_sample,
+                        );
+                    }
+                } else {
+                    let total_excl: f32 = filtered
+                        .probs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| Some(j) != draft_pos)
+                        .map(|(_, &p)| p)
+                        .sum();
+                    if total_excl > 0.0 && total_excl.is_finite() {
+                        tokens[row] = topkp_sample_from_kept(
+                            &filtered.probs,
+                            &filtered.ids,
+                            draft_pos,
+                            total_excl,
+                            u_sample,
+                        );
+                    } else {
+                        tokens[row] = topkp_sample_from_kept(
+                            &filtered.probs,
+                            &filtered.ids,
+                            None,
+                            1.0,
+                            u_sample,
+                        );
+                    }
                 }
             }
         } else {
@@ -1411,6 +1613,165 @@ mod tests {
     }
 
     #[test]
+    fn rejection_residual_probs_implements_norm_max_zero_p_minus_q() {
+        let p = TopkpFilteredRow {
+            ids: vec![0, 1, 2, 3],
+            probs: vec![0.4, 0.3, 0.2, 0.1],
+        };
+        let q = TopkpFilteredRow {
+            ids: vec![0, 1, 2, 3],
+            probs: vec![0.1, 0.5, 0.2, 0.2],
+        };
+        let residual = rejection_residual_probs_ref(&p, &q);
+        assert_eq!(residual.len(), 4);
+        assert!(approx(residual[0], 1.0, 1e-5));
+        assert!(approx(residual[1], 0.0, 1e-6));
+        assert!(approx(residual[2], 0.0, 1e-6));
+        assert!(approx(residual[3], 0.0, 1e-6));
+
+        // q 후보 집합에 없는 토큰은 q(x)=0으로 간주한다.
+        let q_partial = TopkpFilteredRow {
+            ids: vec![2, 1],
+            probs: vec![0.6, 0.4],
+        };
+        let p3 = TopkpFilteredRow {
+            ids: vec![0, 1, 2],
+            probs: vec![0.5, 0.3, 0.2],
+        };
+        let residual = rejection_residual_probs_ref(&p3, &q_partial);
+        assert!(approx(residual[0], 1.0, 1e-5));
+        assert!(approx(residual[1], 0.0, 1e-6));
+        assert!(approx(residual[2], 0.0, 1e-6));
+
+        // max(0, p-q) 총합이 0 이하이면 p로 안전 폴백한다.
+        let fallback = rejection_residual_probs_ref(&p, &p);
+        assert_eq!(fallback, p.probs);
+        let empty_q = TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        };
+        let fallback_empty = rejection_residual_probs_ref(&p, &empty_q);
+        for (got, expect) in fallback_empty.iter().zip(p.probs.iter()) {
+            assert!(approx(*got, *expect, 1e-6));
+        }
+    }
+
+    #[test]
+    fn draft_q_pq_rejection_matches_target_and_raises_acceptance() {
+        let p_probs = [0.5_f32, 0.3, 0.15, 0.05];
+        let q_probs = [0.45_f32, 0.35, 0.15, 0.05];
+        let p_logits: Vec<f32> = p_probs.iter().map(|&v| v.ln()).collect();
+        let q_logits: Vec<f32> = q_probs.iter().map(|&v| v.ln()).collect();
+        let p_row = topkp_filtered_row_ref(&p_logits, 1.0, 4, 1.0).unwrap();
+        let q_row = topkp_filtered_row_ref(&q_logits, 1.0, 4, 1.0).unwrap();
+        let mut logits = p_logits.clone();
+        logits.extend_from_slice(&p_logits);
+        let trials = 30_000usize;
+        let mut counts = [0usize; 4];
+        let mut pq_accepted = 0usize;
+        let mut pm_accepted = 0usize;
+        for step in 0..trials as u32 {
+            let draft = draft_sample_q_ref(&q_row, 321, step, 0);
+            let out = sample_topkp_verify_pq_ref(
+                &logits,
+                2,
+                4,
+                &[draft],
+                std::slice::from_ref(&q_row),
+                321,
+                step,
+                1.0,
+                4,
+                1.0,
+            )
+            .expect("p/q 거절 샘플링 참조");
+            counts[out.tokens[0] as usize] += 1;
+            if out.accepted_count == 1 {
+                assert_eq!(out.tokens[0], draft);
+                pq_accepted += 1;
+            }
+            let pm = sample_topkp_verify_ref(
+                &logits, 2, 4, &[draft], 321, step, 1.0, 4, 1.0,
+            )
+            .expect("점질량 거절 샘플링 참조");
+            if pm.accepted_count == 1 {
+                pm_accepted += 1;
+            }
+        }
+        let expected_accept: f64 = p_row
+            .ids
+            .iter()
+            .zip(p_row.probs.iter())
+            .map(|(&id, &p)| {
+                let q = q_row
+                    .ids
+                    .iter()
+                    .position(|&x| x == id)
+                    .map(|pos| q_row.probs[pos])
+                    .unwrap_or(0.0);
+                f64::from(p).min(f64::from(q))
+            })
+            .sum();
+        let pq_rate = pq_accepted as f64 / trials as f64;
+        let pm_rate = pm_accepted as f64 / trials as f64;
+        assert!(
+            (pq_rate - expected_accept).abs() < 0.02,
+            "p/q 수락률 {pq_rate}가 sum(min(p,q))={expected_accept}와 다름"
+        );
+        assert!(
+            pq_rate > pm_rate + 0.2,
+            "p/q 수락률 {pq_rate}가 점질량 {pm_rate} 대비 충분히 높지 않음"
+        );
+        // 최종 방출 분포는 타깃 p와 일치해야 한다(무손실).
+        for (pos, &id) in p_row.ids.iter().enumerate() {
+            let observed = counts[id as usize] as f64 / trials as f64;
+            let expected = f64::from(p_row.probs[pos]);
+            assert!(
+                (observed - expected).abs() < 0.02,
+                "토큰 {id}: observed={observed}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_rejection_falls_back_to_point_mass_when_q_missing() {
+        let row_logits = vec![0.5_f32, 3.0, 1.0, -2.0];
+        let mut logits = row_logits.clone();
+        logits.extend_from_slice(&row_logits);
+        let q_empty = TopkpFilteredRow {
+            ids: Vec::new(),
+            probs: Vec::new(),
+        };
+        for step in 0..24 {
+            let pm = sample_topkp_verify_ref(
+                &logits, 2, 4, &[1], 9, step, 1.0, 4, 1.0,
+            )
+            .unwrap();
+            let pq = sample_topkp_verify_pq_ref(
+                &logits,
+                2,
+                4,
+                &[1],
+                std::slice::from_ref(&q_empty),
+                9,
+                step,
+                1.0,
+                4,
+                1.0,
+            )
+            .unwrap();
+            assert_eq!(pq, pm);
+        }
+        // draft_q 길이가 부족하면 오류.
+        assert!(sample_topkp_verify_pq_ref(
+            &logits, 2, 4, &[1], &[], 9, 0, 1.0, 4, 1.0
+        )
+        .is_err());
+        assert_eq!(DRAFT_Q_BUFFER_BYTES, 15 * 64 * 8);
+        assert_eq!(DRAFT_Q_BUFFER_BYTES, 7_680);
+    }
+
+    #[test]
     fn cuda_kernel_source_contract_present() {
         let src = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(src.contains("extern \"C\" __global__ void token_embd_lookup_bf16_kernel"));
@@ -1424,6 +1785,14 @@ mod tests {
         assert!(src.contains(
             "extern \"C\" __global__ void lm_head_topkp_finalize_kernel"
         ));
+        assert!(src.contains(
+            "extern \"C\" __global__ void draft_sample_topkp_f32_kernel"
+        ));
+        assert!(src.contains("sample_q_lookup"));
+        assert!(src.contains("sample_draft_row_rng_init"));
+        assert!(src.contains("const uint2* __restrict__ draft_q_pairs"));
+        assert!(src.contains("sample_cfg[3]"));
+        assert!(src.contains("residual[SAMPLE_TOPK_MAX_K]"));
         assert!(src.contains("sample_splitmix64_next"));
         assert!(src.contains("0x9E3779B97F4A7C15ULL"));
         assert!(src.contains("SAMPLE_TOPK_MAX_K"));
