@@ -7,5 +7,6 @@ pub mod engine;
 pub mod models;
 
 pub use engine::{
-    muse_gpu_available, CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo,
+    muse_decode_graph_eligible, muse_gpu_available, CompletionStats, ExecutionBackend,
+    InferenceEngine, LoadedPackInfo,
 };

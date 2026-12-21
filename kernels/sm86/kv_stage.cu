@@ -126,28 +126,44 @@ extern "C" __global__ void kv_append_int8_kernel(
     int32_t near_cells,
     int32_t num_heads,
     int32_t head_dim,
-    int32_t cell_bytes
+    int32_t cell_bytes,
+    const int32_t* __restrict__ positions
 ) {
     if (num_heads <= 0 || head_dim <= 0 || cell_bytes <= 0) {
         return;
     }
-    if (pos < 0 || pos >= ctx || far_at < 0 || far_at > ctx) {
-        return;
-    }
-
-    // 검증 창은 행마다 별도 셀에 쓰며 확정 이력과 분리한다.
-    pos += blockIdx.y;
-    if (pos >= ctx) return;
-    k_in += blockIdx.y * num_heads * head_dim;
-    v_in += blockIdx.y * num_heads * head_dim;
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
     uint8_t* dst = nullptr;
-    if (pos < far_at) {
-        if (pos >= near_cells) {
+    if (pos < 0) {
+        // CUDA Graph 재생용: 절대 위치를 고정 디바이스 positions에서 읽는다.
+        if (positions == nullptr || near_cells <= 0) {
             return;
         }
-        dst = near_base + static_cast<int64_t>(pos) * cell_bytes;
+        const int32_t abs_pos = positions[row];
+        if (abs_pos < 0) {
+            return;
+        }
+        k_in += row * num_heads * head_dim;
+        v_in += row * num_heads * head_dim;
+        const int32_t slot = abs_pos % near_cells;
+        dst = near_base + static_cast<int64_t>(slot) * cell_bytes;
     } else {
-        dst = far_base + static_cast<int64_t>(pos) * cell_bytes;
+        if (pos >= ctx || far_at < 0 || far_at > ctx) {
+            return;
+        }
+        // 검증 창은 행마다 별도 셀에 쓰며 확정 이력과 분리한다.
+        const int32_t write_pos = pos + row;
+        if (write_pos >= ctx) return;
+        k_in += row * num_heads * head_dim;
+        v_in += row * num_heads * head_dim;
+        if (write_pos < far_at) {
+            if (write_pos >= near_cells) {
+                return;
+            }
+            dst = near_base + static_cast<int64_t>(write_pos) * cell_bytes;
+        } else {
+            dst = far_base + static_cast<int64_t>(write_pos) * cell_bytes;
+        }
     }
     if (dst == nullptr) {
         return;

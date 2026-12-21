@@ -141,7 +141,7 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
     if (head_dim <= 0 || static_cast<int32_t>(blockDim.x) < head_dim) {
         return;
     }
-    if (ring_cells <= 0 || swa_window <= 0 || committed_len < 0 || cell_bytes <= 0 ||
+    if (ring_cells <= 0 || swa_window <= 0 || committed_len < -1 || cell_bytes <= 0 ||
         (cell_bytes & 15) != 0) {
         return;
     }
@@ -172,6 +172,9 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
     if (pos < 0) {
         return;
     }
+    // committed_len == -1: CUDA Graph 재생용으로 device positions에서 유도한다.
+    const int64_t committed =
+        (committed_len < 0) ? static_cast<int64_t>(pos) + 1 : static_cast<int64_t>(committed_len);
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -182,14 +185,14 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
     if (lo < 0) {
         lo = 0;
     }
-    int64_t ring_lo = static_cast<int64_t>(committed_len) - ring_cells;
+    int64_t ring_lo = committed - ring_cells;
     if (ring_lo < 0) {
         ring_lo = 0;
     }
     if (lo < ring_lo) {
         lo = ring_lo;
     }
-    int64_t hi = static_cast<int64_t>(committed_len) - 1;
+    int64_t hi = committed - 1;
     if (hi > static_cast<int64_t>(pos)) {
         hi = static_cast<int64_t>(pos);
     }
@@ -272,7 +275,7 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
     if (head_dim <= 0 || static_cast<int32_t>(blockDim.x) < head_dim) {
         return;
     }
-    if (near_cells < 0 || far_stage_cells < 0 || committed_len < 0 || cell_bytes <= 0 ||
+    if (near_cells < 0 || far_stage_cells < 0 || committed_len < -1 || cell_bytes <= 0 ||
         (cell_bytes & 15) != 0) {
         return;
     }
@@ -306,13 +309,16 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
     if (pos < 0) {
         return;
     }
+    // committed_len == -1: CUDA Graph 재생용으로 device positions에서 유도한다.
+    const int64_t committed =
+        (committed_len < 0) ? static_cast<int64_t>(pos) + 1 : static_cast<int64_t>(committed_len);
 
     float m = -INFINITY;
     float l = 0.0f;
     float acc = 0.0f;
 
     // 1) 통합 커밋 시퀀스: min(committed_len, pos+1, near+far_stage)까지.
-    int64_t valid_end = static_cast<int64_t>(committed_len);
+    int64_t valid_end = committed;
     const int64_t causal_end = static_cast<int64_t>(pos) + 1;
     if (valid_end > causal_end) {
         valid_end = causal_end;

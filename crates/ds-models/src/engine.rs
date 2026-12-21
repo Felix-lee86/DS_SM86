@@ -14,10 +14,10 @@ use ds_core::{
 };
 use ds_cuda::{
     qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver,
-    DeviceBuf, GenerationArena, MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseLayerBindings,
-    MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta,
-    DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS,
-    MUSE_VOCAB_SIZE,
+    CudaGraphExec, DeviceBuf, GenerationArena, GraphBucket, GraphStateMachine, MuseExecError,
+    MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
+    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
+    MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_VOCAB_SIZE,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -93,6 +93,10 @@ pub struct CompletionStats {
     pub prefill_tps: f64,
     /// 디코드 처리량(tokens/s). 방출 토큰이 없으면 0.
     pub decode_tps: f64,
+    /// 이번 요청에서 CUDA Graph 재생으로 실행한 M=1 스텝 수.
+    pub cuda_graph_hits: u64,
+    /// 이번 요청에서 새로 캡처한 CUDA Graph 수.
+    pub cuda_graph_captures: u64,
     /// 스트리밍 디코더가 완성한 최종 출력 문자열.
     pub output: String,
 }
@@ -114,6 +118,12 @@ struct MuseGpuState {
     logits_dev: Option<DeviceBuf<'static>>,
     /// 선할당 호스트 FP32 로짓 버퍼(D2H 대상).
     logits_host: Vec<f32>,
+    /// M=1 Near KV 디코드 그래프 실행 핸들(가중치/아레나 세대 고정).
+    cuda_graph: Option<CudaGraphExec<'static>>,
+    /// 그래프 캡처/재생 상태 머신(캡처/재생 카운터 포함).
+    graph: GraphStateMachine,
+    /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
+    graph_capture_failed: bool,
     executor: Box<MuseGpuExecutor>,
 }
 
@@ -138,6 +148,9 @@ impl MuseGpuState {
             token_ids: None,
             logits_dev: None,
             logits_host: Vec::new(),
+            cuda_graph: None,
+            graph: GraphStateMachine::new(),
+            graph_capture_failed: false,
             executor,
         })
     }
@@ -158,6 +171,10 @@ impl MuseGpuState {
         pack: &WeightPack,
         memory: MusePlan,
     ) -> std::result::Result<u64, String> {
+        // 아레나 주소가 바뀌므로 기존 그래프를 폐기하고 새 세대에서 재캡처한다.
+        self.cuda_graph = None;
+        self.graph = GraphStateMachine::new();
+        self.graph_capture_failed = false;
         let map = MuseTensorMap::from_pack(pack)
             .map_err(|err| format!("Muse 텐서 매핑 실패: {err}"))?;
         let config = muse_arena_config(map.total_bytes, &memory)?;
@@ -486,6 +503,16 @@ impl InferenceEngine {
             .and_then(|state| state.executor.arena().regions())
     }
 
+    /// 누적 CUDA Graph 통계 `(hits, captures)`.
+    pub fn cuda_graph_counters(&self) -> (u64, u64) {
+        self.muse_gpu
+            .as_ref()
+            .map_or((0, 0), |state| {
+                let status = state.graph.status();
+                (status.replay_count, status.capture_count)
+            })
+    }
+
     /// 로드된 가중치 팩 요약 메타데이터(팩을 열지 않았으면 `None`).
     pub fn pack_info(&self) -> Option<&LoadedPackInfo> {
         self.pack_info.as_ref()
@@ -538,6 +565,7 @@ impl InferenceEngine {
         F: FnMut(&str),
     {
         self.debug_logits_logged = false;
+        let graph_before = self.cuda_graph_counters();
         // 1) 채팅 템플릿 포맷 → 토큰화.
         let mut prompt = self.template.format(messages)?;
         if self.template == ChatTemplate::MuseGlimmer {
@@ -688,6 +716,7 @@ impl InferenceEngine {
         } else {
             0.0
         };
+        let graph_after = self.cuda_graph_counters();
 
         Ok(CompletionStats {
             prefill_toks,
@@ -695,6 +724,8 @@ impl InferenceEngine {
             cached_toks,
             prefill_tps,
             decode_tps,
+            cuda_graph_hits: graph_after.0.saturating_sub(graph_before.0),
+            cuda_graph_captures: graph_after.1.saturating_sub(graph_before.1),
             output,
         })
     }
@@ -1194,8 +1225,27 @@ fn compose_muse_gpu_layer(
     compose_layer_bindings(layer, weight_binding, regions, bases, plan)
 }
 
+/// CUDA Graph 토글: `DS_CUDA_GRAPH=0`이면 캡처/재생하지 않고 eager로 실행한다.
+fn muse_cuda_graph_enabled() -> bool {
+    std::env::var("DS_CUDA_GRAPH").ok().as_deref() != Some("0")
+}
+
+/// Near KV 구간의 M=1 디코드 스텝이 그래프 캡처/재생 대상인지 판정한다.
+pub fn muse_decode_graph_eligible(
+    position: u32,
+    near_cells: u32,
+    rows: u32,
+    far_needed: bool,
+) -> bool {
+    rows == 1 && !far_needed && near_cells > 0 && position < near_cells
+}
+
 /// 1토큰 전체 실제 GPU 경로: 임베딩 룩업 → 52층 `launch_layer` → 최종 RMSNorm
 /// → NVFP4 LM-head GEMV → FP32 로짓 D2H(선할당 `logits_host`).
+///
+/// Near KV M=1 스텝은 최초 1회 CUDA Graph로 캡처한 뒤, 매 스텝 고정 디바이스
+/// `positions`/`token_ids`만 H2D 갱신하고 `cuGraphLaunch`로 재생한다.
+/// `DS_CUDA_GRAPH=0`이거나 캡처/재생이 실패하면 기존 eager 경로로 폴백한다.
 fn run_muse_gpu_token(
     gpu: &mut MuseGpuState,
     plan: &MuseExecutionPlan,
@@ -1256,6 +1306,142 @@ fn run_muse_gpu_token(
             weights.lm_head_tensor_scale,
         )
     };
+
+    let near_cells = bindings0.far_at;
+    let far_needed = meta.max_pos >= near_cells;
+    let graph_eligible = !debug_trace
+        && muse_cuda_graph_enabled()
+        && !gpu.graph_capture_failed
+        && muse_decode_graph_eligible(position, near_cells, meta.valid_rows, far_needed);
+    if graph_eligible {
+        {
+            let token_ids_dev = gpu
+                .token_ids
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .upload_token_ids(&[token_id as i32], token_ids_dev)
+                .map_err(|err| EngineError::Gpu(format!("Muse GPU 토큰 ID H2D 실패: {err}")))?;
+        }
+
+        if gpu.cuda_graph.is_none() {
+            let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
+            for layer in 1..MUSE_NUM_LAYERS {
+                layer_bindings[layer as usize] =
+                    compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
+            }
+            let capture_result = {
+                let session = &gpu.session;
+                let token_ids_dev = gpu
+                    .token_ids
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+                let logits_dev = gpu
+                    .logits_dev
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+                session.capture_graph(|session| {
+                    session.embed_tokens_device(
+                        1,
+                        token_ids_dev,
+                        embed_packed,
+                        embed_scales,
+                        bindings0.attn_norm_in,
+                        vocab,
+                        hidden_dim,
+                        embed_tensor_scale,
+                    )?;
+                    for layer in 0..MUSE_NUM_LAYERS {
+                        let layer_plan = MuseLayerPlan::from_index(layer);
+                        session.launch_layer_graph_safe(
+                            layer_plan.kind,
+                            &meta,
+                            &layer_bindings[layer as usize],
+                        )?;
+                    }
+                    session.enqueue_final_norm_and_lm_head_kernels(
+                        bindings0.attn_norm_in,
+                        output_norm_ptr,
+                        bindings0.attn_norm_out,
+                        lm_head_ptr,
+                        lm_head_scales_ptr,
+                        logits_dev,
+                        hidden_dim,
+                        vocab,
+                        bindings0.eps,
+                        lm_head_tensor_scale,
+                    )?;
+                    Ok(())
+                })
+            };
+            match capture_result {
+                Ok(exec) => {
+                    let generation = gpu.executor.arena().generation();
+                    if gpu.graph.capture(GraphBucket::M1, generation).is_ok() {
+                        gpu.cuda_graph = Some(exec);
+                    } else {
+                        gpu.graph = GraphStateMachine::new();
+                        gpu.graph_capture_failed = true;
+                    }
+                }
+                Err(_) => {
+                    // 캡처 불가/실패: 이번 스텝과 이후 스텝은 eager로 안전 폴백한다.
+                    gpu.graph_capture_failed = true;
+                }
+            }
+        }
+
+        if gpu.cuda_graph.is_some() {
+            let generation = gpu.executor.arena().generation();
+            if gpu.graph.begin_replay(GraphBucket::M1, generation, &meta).is_ok() {
+                let launch_result = (|| -> std::result::Result<(), String> {
+                    let MuseGpuState {
+                        session,
+                        cuda_graph,
+                        logits_dev,
+                        logits_host,
+                        ..
+                    } = gpu;
+                    let exec = cuda_graph
+                        .as_ref()
+                        .ok_or_else(|| "Muse CUDA Graph 핸들 누락".to_string())?;
+                    session
+                        .launch_graph(exec)
+                        .map_err(|err| format!("Muse CUDA Graph 실행 실패: {err}"))?;
+                    let logits_dev = logits_dev
+                        .as_ref()
+                        .ok_or_else(|| "Muse 로짓 디바이스 버퍼 누락".to_string())?;
+                    let logits_len = MUSE_VOCAB_SIZE as usize;
+                    if logits_host.len() < logits_len {
+                        return Err("Muse 로짓 호스트 버퍼 부족".into());
+                    }
+                    session
+                        .copy_logits_d2h_and_sync(
+                            logits_dev,
+                            &mut logits_host[..logits_len],
+                            vocab,
+                        )
+                        .map_err(|err| format!("Muse GPU 로짓 D2H 실패: {err}"))?;
+                    Ok(())
+                })();
+                match launch_result {
+                    Ok(()) => {
+                        let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
+                        gpu.cuda_graph = None;
+                        gpu.graph_capture_failed = true;
+                    }
+                }
+            } else {
+                // 세대/상태 불일치 시 그래프를 폐기하고 eager로 폴백한다.
+                gpu.cuda_graph = None;
+                gpu.graph = GraphStateMachine::new();
+            }
+        }
+    }
 
     {
         let token_ids_dev = gpu
@@ -1580,6 +1766,32 @@ mod tests {
             .expect("캐시 히트 완료");
         assert!(cached.cached_toks > 0);
         assert_eq!(cached.prefill_toks, 0);
+    }
+
+    #[test]
+    fn cuda_graph_eligibility_is_near_m1_only() {
+        assert!(muse_decode_graph_eligible(0, 32_768, 1, false));
+        assert!(muse_decode_graph_eligible(32_767, 32_768, 1, false));
+        assert!(!muse_decode_graph_eligible(32_768, 32_768, 1, true));
+        assert!(!muse_decode_graph_eligible(10, 32_768, 4, false));
+        assert!(!muse_decode_graph_eligible(10, 32_768, 17, false));
+        assert!(!muse_decode_graph_eligible(10, 32_768, 1, true));
+        assert!(!muse_decode_graph_eligible(0, 0, 1, false));
+    }
+
+    #[test]
+    fn cpu_completion_reports_zero_cuda_graph_counters() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_max_new_tokens(1);
+        let stats = engine
+            .run_completion(&[ChatMessage::user("hi")], SamplerConfig::greedy(), false)
+            .expect("CPU 완료");
+        assert_eq!(stats.cuda_graph_hits, 0);
+        assert_eq!(stats.cuda_graph_captures, 0);
     }
 
     #[test]
