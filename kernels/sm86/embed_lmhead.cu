@@ -187,6 +187,8 @@ __device__ __forceinline__ float embed_dot_word8_nvfp4(
 // NVFP4 임베딩 룩업: `token_ids[rows]` → `hidden_out[rows, hidden]`(BF16).
 // 테이블은 `[vocab, hidden/2]` packed + `[vocab, hidden/16]` UE4M3 scales이고
 // 실제 가중치는 `E2M1 * block_scale * tensor_scale`로 복원한다.
+// `.basalt` v2의 128행×4그룹 scale 타일은 VRAM 적재 시 1회 row-major로
+// 선형화되므로(`muse_weights.rs`) 커널은 선형 `[vocab, hidden/16]`을 읽는다.
 // 그리드: `blockIdx.x = row`, 블록 256스레드(16원소 그룹당 1스레드).
 extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
     const int32_t* __restrict__ token_ids,
@@ -220,7 +222,7 @@ extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
     for (int32_t g = static_cast<int32_t>(threadIdx.x); g < groups;
          g += static_cast<int32_t>(blockDim.x)) {
         const float scale =
-            embed_e4m3_decode_f32(static_cast<uint32_t>(srow[g])) * tensor_scale;
+            embed_e4m3_decode_f32(static_cast<uint32_t>(srow[g]) & 0x7Fu) * tensor_scale;
         const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
         __nv_bfloat16* base = dst + (static_cast<int64_t>(g) << 4);
         embed_store_word8_nvfp4(v.x, scale, base);

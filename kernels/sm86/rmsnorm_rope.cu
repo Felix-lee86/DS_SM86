@@ -80,6 +80,108 @@ extern "C" __global__ void rmsnorm_bf16_kernel(
     }
 }
 
+// Muse sandwich-norm용 중심화 BF16 RMSNorm: `weight`는 저장된 w이며
+// 커널이 (1 + w)를 적용한다(converter.storage 계약).
+extern "C" __global__ void rmsnorm_bf16_centered_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t cols,
+    float eps
+) {
+    __shared__ float scratch[32];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || cols <= 0) {
+        return;
+    }
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid = tid >> 5;
+    const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(row) * cols;
+
+    float sum = 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = __bfloat162float(xr[i]);
+        sum = fmaf(v, v, sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        scratch[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float block_sum = (lane < nwarps) ? scratch[lane] : 0.0f;
+        block_sum = warp_reduce_sum(block_sum);
+        if (lane == 0) {
+            scratch[0] = block_sum;
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+    __nv_bfloat16* orow = out + static_cast<int64_t>(row) * cols;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = __bfloat162float(xr[i]);
+        const float w = 1.0f + __bfloat162float(weight[i]);
+        orow[i] = __float2bfloat16_rn(v * inv_rms * w);
+    }
+}
+
+// Muse post-norm + residual add: residual += RMSNorm(branch, 1+w, eps).
+// `residual`는 제자리 갱신되고, `branch`/`weight`와 겹치지 않아야 한다.
+extern "C" __global__ void residual_add_rmsnorm_centered_bf16_kernel(
+    __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ branch,
+    const __nv_bfloat16* __restrict__ weight,
+    int32_t rows,
+    int32_t cols,
+    float eps
+) {
+    __shared__ float scratch[32];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || cols <= 0) {
+        return;
+    }
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid = tid >> 5;
+    const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
+    const __nv_bfloat16* br = branch + static_cast<int64_t>(row) * cols;
+    __nv_bfloat16* rr = residual + static_cast<int64_t>(row) * cols;
+
+    float sum = 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = __bfloat162float(br[i]);
+        sum = fmaf(v, v, sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        scratch[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float block_sum = (lane < nwarps) ? scratch[lane] : 0.0f;
+        block_sum = warp_reduce_sum(block_sum);
+        if (lane == 0) {
+            scratch[0] = block_sum;
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = __bfloat162float(br[i]);
+        const float w = 1.0f + __bfloat162float(weight[i]);
+        const float normed = v * inv_rms * w;
+        const float res = __bfloat162float(rr[i]);
+        rr[i] = __float2bfloat16_rn(res + normed);
+    }
+}
+
 // RMSNorm + 토큰별 동적 대칭 INT8 양자화 융합(행당 1블록).
 // `scale[row] = absmax / 127.0f`, `q = clamp(rint(y / scale), -127, 127)`.
 extern "C" __global__ void rmsnorm_to_i8_kernel(

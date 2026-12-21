@@ -214,6 +214,7 @@ impl AppState {
     fn run_completion(
         &self,
         messages: &[ChatMessage],
+        max_tokens: Option<usize>,
     ) -> Result<(Vec<String>, CompletionStats), Response> {
         let mut engine = self.inner.engine.lock().map_err(|_| {
             json_error(
@@ -221,20 +222,31 @@ impl AppState {
                 "추론 엔진 잠금 실패",
             )
         })?;
-        let mut pieces = Vec::new();
+        let previous_max = engine.max_new_tokens();
+        if let Some(limit) = max_tokens {
+            engine.set_max_new_tokens(limit);
+        }
         let allow_approx = self.inner.lego_on && self.inner.cfg.lego_kv_approx;
-        let stats = engine
-            .run_completion_streaming(messages, SamplerConfig::greedy(), allow_approx, |piece| {
+        let mut pieces = Vec::new();
+        let result = engine.run_completion_streaming(
+            messages,
+            SamplerConfig::greedy(),
+            allow_approx,
+            |piece| {
                 if !piece.is_empty() {
                     pieces.push(piece.to_string());
                 }
-            })
-            .map_err(|e| {
-                json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("추론 실패: {e}"),
-                )
-            })?;
+            },
+        );
+        if max_tokens.is_some() {
+            engine.set_max_new_tokens(previous_max);
+        }
+        let stats = result.map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("추론 실패: {e}"),
+            )
+        })?;
         self.inner.counters.record_stats(&stats);
         Ok((pieces, stats))
     }
@@ -433,6 +445,32 @@ fn parse_body(body: &Bytes) -> Result<Value, Response> {
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("잘못된 JSON: {e}")))
 }
 
+/// 요청의 `max_tokens`/`max_completion_tokens`를 해석한다(없으면 엔진 기본값 유지).
+fn parse_max_tokens(req: &Value) -> Result<Option<usize>, Response> {
+    for key in ["max_tokens", "max_completion_tokens"] {
+        let Some(value) = req.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let raw = value.as_u64().ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("{key}는 0 이상의 정수여야 합니다"),
+            )
+        })?;
+        let limit = usize::try_from(raw).map_err(|_| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("{key}가 플랫폼 범위를 초과합니다"),
+            )
+        })?;
+        return Ok(Some(limit));
+    }
+    Ok(None)
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -454,7 +492,11 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let (pieces, stats) = match state.run_completion(&messages) {
+    let max_tokens = match parse_max_tokens(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (pieces, stats) = match state.run_completion(&messages, max_tokens) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -540,7 +582,11 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let (pieces, stats) = match state.run_completion(&messages) {
+    let max_tokens = match parse_max_tokens(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (pieces, stats) = match state.run_completion(&messages, max_tokens) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1110,6 +1156,7 @@ mod tests {
         assert!(res.starts_with("HTTP/1.1 200"));
         assert!(res.contains("\"type\":\"message\""));
         assert!(res.contains("xxxx"));
+        assert!(res.contains("\"decode_toks\":64"));
         assert!(res.contains("\"cache_read_input_tokens\""));
 
         let stream_body = format!(
@@ -1124,7 +1171,8 @@ mod tests {
         let metrics = request(addr, &get_req("/metrics")).await;
         assert!(metrics.starts_with("HTTP/1.1 200"));
         assert!(metrics.contains("ds_sm86_requests_total 4"));
-        assert!(metrics.contains("ds_sm86_tokens_total 16"));
+        // 기본 4토큰 2회 + max_tokens=64 2회 = 136토큰
+        assert!(metrics.contains("ds_sm86_tokens_total 136"));
         let res = request(addr, &get_req("/")).await;
         assert!(res.starts_with("HTTP/1.1 200"));
         assert!(res.contains("DS_SM86"));

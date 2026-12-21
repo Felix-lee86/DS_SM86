@@ -1,24 +1,21 @@
-# HANDOFF — DS_SM86 (Muse 30B 실GPU 입구/출구 실로짓 연결 완료)
+# HANDOFF — Muse 30B 실GPU 수치 정합성 감사·수정
 
 ## 현재 상태
-- 브랜치 `feat/phase4-muse-real-logits`에서 Muse 30B 실추론 입구/출구를 실제 GPU 경로로 연결 완료.
-- `kernels/sm86/embed_lmhead.cu`에 `token_embd_lookup_nvfp4_kernel`(NVFP4 packed + UE4M3 block scale → BF16 hidden)과 `lm_head_gemv_nvfp4_f32_kernel`(BF16 hidden × NVFP4 output.weight → FP32 logits) 추가.
-- `cubin_registry.rs`에 `TokenEmbdLookupNvfp4`, `LmHeadGemvNvfp4F32` 등록(총 14 커널).
-- `MuseGpuSession`에 `write_step_positions`, `embed_tokens`, `final_norm_and_lm_head`(RMSNorm → LM-head → FP32 logits D2H, 선할당 버퍼) 추가.
-- `engine.rs`: `CudaSm86` + `weights_loaded` 경로의 프리필 토큰별 `embed_tokens → 52층 launch_layer → final_norm_and_lm_head → sampler` 연결. 디코드도 실제 FP32 로짓 샘플링 후 다음 토큰 forward. `weights_loaded == false`/`CpuSim` 시뮬레이션 경로 유지.
-- 추론 루프 내 GPU/호스트 동적 할당 0회: 토큰 ID/로짓 디바이스 버퍼와 호스트 로짓 Vec을 `load_vram_weights`에서 1회 선할당.
-- `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 86, ds-cuda 119, ds-models 24, ds-pack 2, ds-server 15).
+- 브랜치 `feat/phase4-muse-numeric-diag`: `U+FFFD 16개` 원인 감사 및 수정 완료.
+- (a) `max_tokens=32`가 16으로 잘린 원인: `ds-server`가 요청 `max_tokens`를 무시하고 `InferenceEngine` 기본 `max_new_tokens=16`을 사용. 서버가 `max_tokens`/`max_completion_tokens`를 요청별로 적용하도록 수정(미지정 시 기존 기본값 유지).
+- (b) `.basalt` v2 `NVFP4_PLANES` scale은 128행×4그룹 타일인데 커널/로더가 row-major로 오독. `muse_weights.rs` VRAM 업로드 시 1회 `untile_nvfp4_scales`로 선형화하고, `embed_lmhead.cu`의 UE4M3 scale sign bit 마스크 누락 수정.
+- (c) `launch_layer` 누락·불일치 수정: Q/G/K/V 분할(G는 `q_dim` 행 오프셋), sigmoid 어텐션 게이트, prefixed/post `(1+w)` centered RMSNorm, post norm + residual add, BF16 FFN pre-norm/Gate/Up/SwiGLU 경로(기존 `RmsNormToI8` BF16 오입력·`SwiGLU i8` INT32 오입력 제거), `swiglu_out` 크기를 `intermediate*2`로 수정, `rope_theta=500000`.
+- (d) `DS_DEBUG_LOGITS=1` 시 첫 GPU 디코드 스텝의 `top5_token_ids`, `logits_min/max`, `nan_count`, `token_id`, `decoded`를 stderr 1줄 로깅.
+- `cargo test --workspace --offline`: 전 크레이트 PASS(ds-core 86, ds-cuda 121, ds-models 25, ds-pack 2, ds-server 15).
 
 ## 확정된 결정
-- NVFP4 가중치 레이아웃은 기존 `nvfp4_gemv`/`gemv_ref` 계약 그대로 `packed [N, K/2]` + `scales [N, K/16]` row-major, block scale 16원소, `.scale` F32 tensor_scale 누산 후 1회 적용.
-- `token_embd.weight`/`output.weight` 실제 형상 `[6656, 202112]`, `output_norm.weight` BF16 `[6656]` 포인터는 `MuseVramWeights`의 `embedding_*`/`lm_head_*`/`output_norm_ptr` 사용.
-- LM-head는 BF16 출력 재사용 대신 FP32 로짓 직접 출력 커널을 둬 샘플러 정밀도 손실을 방지.
-- 샘플링은 패딩 행(202048..202112)을 제외한 논리 어휘 `MUSE_LOGICAL_VOCAB_SIZE=202048` 슬라이스 대상.
+- NVFP4 scale 타일 처리는 로더 경계에서 1회 row-major 선형화(KISS). 기존 커널/CPU 참조의 row-major 계약을 유지하고 Q/G/K/V 행 스택은 128행 정렬 오프셋을 그대로 사용.
+- Muse 레이어는 BF16 활성으로 coherent 하게 연결: centered pre-norm → Q/G/K/V GEMV → attn sigmoid gate → O → post_attention_norm(centered, `post_norm_eps=1e-8`)+residual → centered FFN norm → Gate/Up → BF16 SwiGLU → Down → post_ffw_norm(centered, `post_norm_eps=1e-8`)+residual.
+- 새 커널 심볼: `rmsnorm_bf16_centered_kernel`, `residual_add_rmsnorm_centered_bf16_kernel`, `swiglu_bf16_kernel`, `attn_gate_bf16_kernel`.
 
 ## 실패한 시도
-- 없음.
-- 참고: 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 cubin 컴파일·실 GPU 실행은 mock 테스트로만 검증됨.
+- 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 cubin 재컴파일·실 GPU 검증은 미수행(mock 테스트만 통과).
 
 ## 다음 할 일
-- Linux RTX 3090에서 `scripts/build_sm86_cubins.sh`로 sm_86 cubin 재빌드(spill 0 확인) 후 실제 `.basalt` v2로 `/v1/chat/completions` 실토큰 생성 E2E 검증.
-- 실모델 검증 시 SWA 레이어 KV 경로(`kv_append` → `swa_ring`/`kv_scratch`) 및 잔차 연결(post-attention/post-ffw norm)이 현재 커널 바인딩과 정합한지 후속 점검 필요.
+- Linux RTX 3090에서 `scripts/build_sm86_cubins.sh`로 4개 신규 커널 포함 cubin 재빌드 후 실 `.basalt` v2로 E2E 검증.
+- 잔여 정합성 리스크(이번 5파일 범위 밖/후속): attention `q_scale=3.87` 스케일 적용, `output_multiplier`/`final_logit_softcapping` 적용, FP32 residual, `output_norm` centered 여부 확인, Muse 채팅 템플릿/토크나이저 정합성.

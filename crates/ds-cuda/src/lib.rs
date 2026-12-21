@@ -116,14 +116,15 @@ pub use ops_ref::{
 };
 pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config, load_default_registry,
-    qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseExecConfig, MuseExecError, MuseGpuExecutor, MuseGpuSession,
-    MuseKernelId, MuseLayerBindings, MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan,
-    MuseProjBinding, MuseProjection, MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS,
-    MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET, MUSE_GLOBAL_LAYER_STRIDE, MUSE_HEAD_DIM,
-    MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE, MUSE_KV_CELL_BYTES, MUSE_KV_META_BYTES,
-    MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS, MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS,
-    MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS, MUSE_NUM_SWA_LAYERS, MUSE_PROJECTION_COUNT,
-    MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
+    qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseExecConfig,
+    MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
+    MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan, MuseProjBinding, MuseProjection,
+    MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS, MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET,
+    MUSE_GLOBAL_LAYER_STRIDE, MUSE_HEAD_DIM, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE,
+    MUSE_KV_CELL_BYTES, MUSE_KV_META_BYTES, MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS,
+    MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS, MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS,
+    MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PROJECTION_COUNT, MUSE_Q_DIM,
+    MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
 };
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
