@@ -3025,6 +3025,15 @@ impl<'a> MuseGpuSession<'a> {
             return Ok(trace);
         }
         // 레거시 M64 커널은 64행까지만 지원하므로 서브배치로 분할 실행한다.
+        // 다른 중간 버퍼는 레이어 스크래치지만 residual(`attn_norm_in`)만은
+        // 행 오프셋별로 보존해야 하므로 서브배치 residual을 백업 버퍼에 스테이징한다.
+        let staging = bindings.w8a8_residual_backup;
+        if staging == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "레거시 프리필 서브배치 residual 스테이징 버퍼 미구성".into(),
+            ));
+        }
+        let row_bytes = u64::from(cfg.hidden_size) * 4;
         let mut offset = 0u32;
         let mut last_trace: Option<MuseLayerDispatchTrace> = None;
         while offset < rows {
@@ -3032,11 +3041,32 @@ impl<'a> MuseGpuSession<'a> {
             let sub_start = start_pos.checked_add(offset).ok_or_else(|| {
                 MuseExecError::InvalidConfig("프리필 서브배치 위치 오버플로".into())
             })?;
+            let sub_bytes = row_bytes
+                .checked_mul(u64::from(sub_rows))
+                .ok_or_else(|| MuseExecError::InvalidConfig("서브배치 residual 크기 오버플로".into()))?;
+            let residual_at = bindings
+                .attn_norm_in
+                .checked_add(u64::from(offset) * row_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("서브배치 residual 오프셋 오버플로".into()))?;
+            self.driver.memcpy_dtod_async_at(
+                staging,
+                residual_at,
+                sub_bytes as usize,
+                &self.stream,
+            )?;
+            let mut sub_bindings = *bindings;
+            sub_bindings.attn_norm_in = staging;
             let positions: Vec<u32> = (0..sub_rows).map(|i| sub_start + i).collect();
             self.write_step_positions(&positions, &[], bindings)?;
             let trace = build_trace(kind, sub_rows, sub_start + sub_rows - 1, true, &cfg)?;
-            self.run_trace(&trace, sub_start, bindings, &cfg, false)?;
+            self.run_trace(&trace, sub_start, &sub_bindings, &cfg, false)?;
             self.commit_batch_kv_rows(kind, sub_start, sub_rows, cell_bytes, bindings)?;
+            self.driver.memcpy_dtod_async_at(
+                residual_at,
+                staging,
+                sub_bytes as usize,
+                &self.stream,
+            )?;
             last_trace = Some(trace);
             offset += sub_rows;
         }
