@@ -43,7 +43,8 @@ pub use attn_ref::{
     flash_attn2_prefill_bf16_ref, write_i8_kv_cell, AttnLaunch, FlashAttn2Launch,
     FlashAttn2PrefillConfig, GlobalNopeConfig, I8KvCellLayout, SwaDecodeConfig,
     ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, FLASH_ATTN2_BC, FLASH_ATTN2_BLOCK_THREADS,
-    FLASH_ATTN2_BR, FLASH_ATTN2_HEAD_DIM, FLASH_ATTN2_SHARED_BYTES, FLASH_ATTN2_WARPS,
+    FLASH_ATTN2_BR, FLASH_ATTN2_DYNAMIC_SHARED_BYTES, FLASH_ATTN2_HEAD_DIM,
+    FLASH_ATTN2_SHARED_BYTES, FLASH_ATTN2_WARPS,
     MUSE_SWA_WINDOW,
 };
 pub use cublaslt_w8a8::{
