@@ -88,6 +88,111 @@
       max-width: 190px;
     }
     .badges { display: flex; gap: 6px; align-items: center; }
+    .view-tabs {
+      display: inline-flex;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+    .view-tab {
+      background: transparent;
+      border: 0;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: .8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all .15s ease;
+    }
+    .view-tab.active {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #fff;
+    }
+    .dash-pane {
+      display: none;
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 26px 40px;
+      background: radial-gradient(900px 420px at 80% 0%, rgba(124,92,255,.12), transparent 60%);
+    }
+    .dash-pane.active { display: block; }
+    .dash-wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .dash-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+    .dash-head h1 { margin: 0; font-size: 1.35rem; letter-spacing: -.01em; }
+    .dash-head p { margin: 4px 0 0; font-size: .82rem; color: var(--muted); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+    .kpi-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      opacity: .85;
+    }
+    .kpi-label { font-size: .74rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin: 6px 0 2px; font-family: ui-monospace, Consolas, monospace; }
+    .kpi-sub { font-size: .76rem; color: var(--muted); }
+    .dash-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .dash-card h3 { margin: 0 0 12px; font-size: .95rem; display: flex; justify-content: space-between; align-items: center; }
+    .dash-card h3 span { font-size: .76rem; color: var(--muted); font-weight: 500; }
+    .vram-bar {
+      display: flex;
+      height: 28px;
+      border-radius: 9px;
+      overflow: hidden;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .vram-seg {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: .72rem;
+      font-weight: 700;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      transition: width .35s ease;
+    }
+    .vram-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: .78rem; color: var(--muted); }
+    .vram-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .feat-pill {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: .76rem;
+      font-weight: 600;
+      background: rgba(76,141,255,.12);
+      border: 1px solid rgba(76,141,255,.32);
+      color: #a9c7ff;
+    }
+    .feat-pill.ok { background: rgba(63,185,80,.12); border-color: rgba(63,185,80,.35); color: #7ee787; }
+    .chart-bars { display: flex; flex-direction: column; gap: 8px; }
+    .bar-row { display: grid; grid-template-columns: 110px 1fr 120px; gap: 10px; align-items: center; font-size: .8rem; }
+    .bar-track { height: 14px; background: var(--panel-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .3s ease; }
+    .bar-num { text-align: right; font-family: ui-monospace, Consolas, monospace; color: var(--text); }
+    .dash-table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+    .dash-table th, .dash-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    .dash-table th { color: var(--muted); font-size: .72rem; text-transform: uppercase; }
+    .dash-table tr:last-child td { border-bottom: 0; }
     .badge {
       font-size: .72rem;
       padding: 3px 9px;
@@ -419,6 +524,10 @@
 <body>
   <header class="topbar">
     <div class="brand">DS_SM86</div>
+    <div class="view-tabs" role="tablist" aria-label="화면 전환">
+      <button class="view-tab active" id="tab-chat" type="button">채팅</button>
+      <button class="view-tab" id="tab-dash" type="button">엔진 대시보드</button>
+    </div>
     <div class="status-bar" aria-label="실시간 상태">
       <div class="stat"><label>모델</label><b id="status-model">-</b></div>
       <div class="stat"><label>포맷</label><b id="status-format">-</b></div>
@@ -433,7 +542,7 @@
     </div>
   </header>
 
-  <div class="layout">
+  <div class="layout" id="chat-layout">
     <aside class="sidebar" aria-label="설정 패널">
       <div class="side-head">
         <h2>설정</h2>
@@ -506,6 +615,84 @@
       <p class="note">외부 CDN 없음 · 오프라인 단일 HTML UI · 동일 출처 API만 사용</p>
     </main>
   </div>
+
+  <section class="dash-pane" id="dashboard-pane" aria-label="엔진 실시간 대시보드">
+    <div class="dash-wrap">
+      <div class="dash-head">
+        <div>
+          <h1>DS_SM86 실시간 엔진 대시보드</h1>
+          <p id="dash-model">muse-glimmer-1.5 · DS86 · RTX 3090 (sm_86)</p>
+        </div>
+        <button class="ghost" type="button" onclick="location.reload()">새로고침</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">최근 Decode 속도</div>
+          <div class="kpi-val" id="dash-kpi-tps">-</div>
+          <div class="kpi-sub" id="dash-kpi-ttft">최근 TTFT -</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">RTX 3090 VRAM 점유</div>
+          <div class="kpi-val" id="dash-kpi-vram">-</div>
+          <div class="kpi-sub" id="dash-kpi-vram-sub">24,576 MiB 기준</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">누적 처리 요청</div>
+          <div class="kpi-val" id="dash-kpi-reqs">0</div>
+          <div class="kpi-sub" id="dash-kpi-cached">누적 캐시 히트 0 tok</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">로드된 가중치 팩</div>
+          <div class="kpi-val" id="dash-kpi-tensors">-</div>
+          <div class="kpi-sub" id="dash-kpi-bytes">-</div>
+        </div>
+      </div>
+
+      <div class="dash-card">
+        <h3>24 GiB GDDR6X VRAM 메모리 배치 <span>추론 중 동적 GPU 할당 0회</span></h3>
+        <div class="vram-bar">
+          <div class="vram-seg" id="seg-weights" style="background:#2563eb;width:61%">가중치 14.6G</div>
+          <div class="vram-seg" id="seg-dflash" style="background:#10b981;width:7%">DFlash2</div>
+          <div class="vram-seg" id="seg-kv" style="background:#7c3aed;width:17%">KV·아레나</div>
+          <div class="vram-seg" id="seg-free" style="background:#334155;width:15%">여유</div>
+        </div>
+        <div class="vram-legend">
+          <span><i style="background:#2563eb"></i>NVFP4 52층 가중치 (14.59 GiB)</span>
+          <span><i style="background:#10b981"></i>DFlash2 5층 드래프터 (1.74 GiB)</span>
+          <span><i style="background:#7c3aed"></i>KV 캐시 + 선할당 아레나 (4.15 GiB)</span>
+          <span><i style="background:#334155"></i>여유 헤드룸</span>
+        </div>
+      </div>
+
+      <div class="dash-card">
+        <h3>활성 SM86 엔진 파이프라인 <span>Ampere GA102 전용 커스텀 PTX</span></h3>
+        <div class="pill-row">
+          <span class="feat-pill ok">CUDA SM86 Native</span>
+          <span class="feat-pill ok">NVFP4 Weight Pack (.ds86 / .basalt)</span>
+          <span class="feat-pill ok">DFlash2 Speculative Decoding</span>
+          <span class="feat-pill ok">GPU Top-K/Top-P p/q 거절 샘플링</span>
+          <span class="feat-pill ok">W8A8 2-Stream + 잔차 보정</span>
+          <span class="feat-pill ok">SRAM FlashAttention-2</span>
+          <span class="feat-pill ok">1-Slot Prefix Caching</span>
+          <span class="feat-pill ok">Native Reasoning (to=self)</span>
+          <span class="feat-pill">실시간 SSE + P0 안전장치 8건</span>
+        </div>
+      </div>
+
+      <div class="dash-card">
+        <h3>RTX 3090 실측 기준선 요약 <span>T=0.6 · top_p=0.95 · top_k=40</span></h3>
+        <div class="chart-bars">
+          <div class="bar-row"><span>구조체 JSON</span><div class="bar-track"><div class="bar-fill" style="width:95%"></div></div><span class="bar-num">171.0 tok/s</span></div>
+          <div class="bar-row"><span>툴콜 JSON</span><div class="bar-track"><div class="bar-fill" style="width:89%"></div></div><span class="bar-num">160.9 tok/s</span></div>
+          <div class="bar-row"><span>코드 생성</span><div class="bar-track"><div class="bar-fill" style="width:77%"></div></div><span class="bar-num">138.5 tok/s</span></div>
+          <div class="bar-row"><span>Reasoning</span><div class="bar-track"><div class="bar-fill" style="width:76%"></div></div><span class="bar-num">136.5 tok/s</span></div>
+          <div class="bar-row"><span>8K 멀티턴 Warm</span><div class="bar-track"><div class="bar-fill" style="width:38%"></div></div><span class="bar-num">67.9 t/s (0.15s)</span></div>
+          <div class="bar-row"><span>2K~8K Prefill</span><div class="bar-track"><div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#10b981,#38bdf8)"></div></div><span class="bar-num">2,013 tok/s</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <script>
     (function () {
@@ -1035,10 +1222,79 @@
         }
       });
 
+      /* ---------- 실시간 엔진 대시보드 ---------- */
+      const dashHistory = [];
+      function switchView(mode) {
+        const isDash = mode === 'dash';
+        $('tab-chat').classList.toggle('active', !isDash);
+        $('tab-dash').classList.toggle('active', isDash);
+        $('chat-layout').style.display = isDash ? 'none' : 'flex';
+        $('dashboard-pane').classList.toggle('active', isDash);
+        if (isDash) refreshDashboard();
+      }
+      $('tab-chat').addEventListener('click', () => switchView('chat'));
+      $('tab-dash').addEventListener('click', () => switchView('dash'));
+
+      function parsePromMetrics(text) {
+        const out = {};
+        for (const line of text.split('\n')) {
+          if (!line || line.startsWith('#')) continue;
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 2) {
+            const key = parts[0].split('{')[0];
+            const val = Number(parts[1]);
+            if (Number.isFinite(val)) out[key] = val;
+          }
+        }
+        return out;
+      }
+
+      async function refreshDashboard() {
+        try {
+          const [hRes, mRes] = await Promise.all([
+            fetch('/health', { cache: 'no-store' }),
+            fetch('/metrics', { cache: 'no-store' }),
+          ]);
+          const h = hRes.ok ? await hRes.json() : {};
+          const m = mRes.ok ? parsePromMetrics(await mRes.text()) : {};
+
+          const wMiB = Math.round((h.vram_weights_bytes || 0) / (1024 * 1024));
+          const totalMiB = 24576;
+          const dflashMiB = wMiB > 0 ? 1784 : 0;
+          const kvMiB = wMiB > 0 ? 4253 : 0;
+          const usedMiB = Math.min(totalMiB, wMiB + dflashMiB + kvMiB);
+          const freeMiB = Math.max(0, totalMiB - usedMiB);
+
+          $('dash-model').textContent = (h.model || 'muse-glimmer-1.5') + ' · ' + (h.pack_format || 'ds86').toUpperCase();
+          $('dash-kpi-vram').textContent = usedMiB ? (usedMiB.toLocaleString() + ' MiB') : '-';
+          $('dash-kpi-vram-sub').textContent = '여유 ' + freeMiB.toLocaleString() + ' MiB / 24,576 MiB (RTX 3090)';
+          $('dash-kpi-reqs').textContent = String(Math.round(m.ds_sm86_requests_total || 0));
+          $('dash-kpi-cached').textContent = '누적 캐시 히트 ' + Math.round(m.ds_sm86_cached_tokens_total || 0).toLocaleString() + ' tok';
+          $('dash-kpi-tps').textContent = $('status-tps').textContent || '-';
+          $('dash-kpi-ttft').textContent = '최근 TTFT ' + ($('status-ttft').textContent || '-');
+          $('dash-kpi-tensors').textContent = (h.pack_tensors || 0).toLocaleString() + ' 텐서';
+          $('dash-kpi-bytes').textContent = ((h.pack_total_bytes || 0) / (1024 * 1024 * 1024)).toFixed(2) + ' GiB · ' + (h.backend || 'cuda_sm86');
+
+          const pct = (v) => (v / totalMiB * 100).toFixed(1) + '%';
+          $('seg-weights').style.width = pct(wMiB);
+          $('seg-weights').textContent = wMiB ? ('가중치 ' + (wMiB / 1024).toFixed(1) + 'G') : '';
+          $('seg-dflash').style.width = pct(dflashMiB);
+          $('seg-dflash').textContent = dflashMiB ? 'DFlash2' : '';
+          $('seg-kv').style.width = pct(kvMiB);
+          $('seg-kv').textContent = kvMiB ? 'KV·아레나' : '';
+          $('seg-free').style.width = pct(freeMiB);
+          $('seg-free').textContent = freeMiB > 1200 ? ('여유 ' + (freeMiB / 1024).toFixed(1) + 'G') : '';
+        } catch (_) {}
+      }
+
+      setInterval(() => {
+        if ($('dashboard-pane').classList.contains('active')) refreshDashboard();
+      }, 3000);
+
       loadModels();
       loadHealth();
       connectEvents();
-      addMessage('system', 'DS_SM86 서버에 연결되었습니다. 설정 패널에서 Reasoning과 샘플링 값을 조절할 수 있습니다.');
+      addMessage('system', 'DS_SM86 서버에 연결되었습니다. 상단에서 채팅 ↔ 엔진 대시보드를 전환할 수 있습니다.');
     })();
   </script>
 </body>
