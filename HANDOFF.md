@@ -1,35 +1,31 @@
-# DS_SM86 HANDOFF (Phase 8-3 완료)
+# DS_SM86 Phase 8-4 실측 스냅샷 (2026-12-21)
 
 ## 1. 현재 상태
-- **완료 (Phase 8-3: M=32 DDTree `verify_ms <= 36ms` 가속 기반 + 척추 보존형 트리 + GPU 트리 거절 샘플링 + 단일 CUDA Graph):**
-  - `kernels/sm86/nvfp4_gemv.cu`: `nvfp4_mma_m32_n64_bf16[_softcap]_kernel` 추가
-    (K_TILE=128, 2-stage SMEM 27,648 B, `s_packed[2][64][20]`·`s_scales[2][64][8]`·`s_x[2][32][16]` XOR 스위즐,
-    `u[4]`를 `b=0..3` 루프에서 1개씩 로드, `__launch_bounds__(256,2)`, ptxas spill 0 B·102 regs).
-  - `kernels/sm86/embed_lmhead.cu`: 32블록 `lm_head_tree_topk_f32_kernel`(노드별 Top-K <=64 → VRAM 16 KB) +
-    1블록 `tree_verify_sample_kernel`(루트부터 GPU 트리 거절 샘플링, 136 B 결과).
-  - `kernels/sm86/dflash2.cu`: `dflash_tap_gather_rows_kernel`(GPU D2D 비연속 경로 압축 Gather).
-  - `muse_gpu_exec.rs`/`engine.rs`: M=32 전용 N64/K128 디스패치, 로짓 D2H 완전 제거(136 B Pinned),
-    GPU D2D Gather KV·DFlash 커밋, M=32 검증창 단일 CUDA Graph 캡처·재생(`GraphBucket::M32`,
-    `TreeVerifyMeta` 656 B + `d_tree_*` H2D만 갱신), W8A8/M64 검증 진입 명시 차단.
-  - `spec_decode.rs`: 척추 보존형 DDTree 빌더(깊이 1~15 Top-1 직선 체인 15노드 무조건 예약 + 남은 슬롯 Best-First 앞단 배분). `DS_DDTREE` opt-in 유지.
-- **검증 완료:**
-  - `cargo test --workspace --offline`: ds-core 99, ds-cuda 176, ds-models 77, ds-pack E2E 2, ds-server 34 — 전부 PASS(경고 0).
-  - 원격 Linux RTX 3090 `nvcc 12.6 -O3 -arch=sm_86 -cubin --ptxas-options=-v`: sm86 전 커널 컴파일 성공,
-    신규 M32/tree/tap 커널 포함 **전 커널 spill 0 B** 확인.
+- 9cb0a20 기반 실험 브랜치. M32 검증 43.13~43.48ms, 한국어 36.81 tok/s, 창당 수락 0.86. 35ms·70 tok/s·무퇴행 목표 미달.
+- RTX 3090 GPU0 한정, 동일 Basalt, T=0.6, p=0.95, k=40, 최대 256토큰, 작업별 1회. 시드 미고정. M16은 적응 제어 기본값, M32는 끔.
+- 아래 값은 한국어 / Python / Rust / JSON 순서의 엔진 tok/s다.
+- 기존 M16 36.47 / 133.17 / 157.41 / 206.80 → 수정 M16 38.84 / 263.38 / 188.62 / 249.48.
+- 기존 M32 18.94 / 76.21 / 80.59 / 109.65 → 수정 M32 36.81 / 189.24 / 160.24 / 189.68.
+- M32 검증 68.37~71.51 → 43.13~43.48ms, 드래프트 7.85~7.93 → 6.68~6.86ms. 그래프 재생 138/27/32/18회.
+- Windows cargo test --workspace --offline 388개 통과, 경고 0. CUDA 컴파일은 SSH로 Linux nvcc 12.6 사용. SM86 cubin 10개 73함수 spill 0 B.
+- 운영 /projects/DS_SM86 main 9cb0a20 clean. 기존 DS86·DS_DDTREE=0으로 :8096 재기동, /health 200 확인. 실험본 미배포.
 
 ## 2. 확정된 결정
-- M=32 검증 투영/LM-head는 전용 `nvfp4_mma_m32_n64_bf16[_softcap]`(K_TILE=128)만 사용하고
-  `muse_w8a8_prefill_eligible_for(prefill=false)`·트레이스 validate·`launch_layer_inner`로 W8A8/M64 진입을 3중 차단.
-- DDTree 확률 검증은 호스트 로짓 D2H 없이 `Top-K(16KB VRAM) → 1블록 GPU 거절 샘플링 → 136B Pinned D2H`로 완결.
-- 수락 경로 노드 인덱스는 GPU 결과 버퍼의 디바이스 포인터를 KV Gather/DFlash 탭 Gather 커널에 직접 전달(H2D 0회).
-- M=32 검증 그래프는 greedy/topkp 모드별 1회 캡처(모드 전환 시에만 재캡처), 매 사이클 메타만 H2D 후 단일 `cuGraphLaunch`.
-- DDTree 척추는 깊이 1~15 Top-1 체인을 예약하고 나머지 슬롯을 Best-First로 앞단(깊이 1~4)에 배분.
+- DS_DDTREE는 선택 기능 유지. 루트 1 + 척추 15 + 추가 16 = 32. 깊이 1 상위 5개를 먼저 확보한다.
+- kernels/sm86/attn_sm86.cu에서 조상 마스크의 설정 비트를 깊이 순으로 읽어 기존 128차원 어텐션 경로를 사용한다.
+- nvfp4_gemv.cu에서 M32 N128/K128, 공유 메모리 35,328 B, 256스레드, 2블록 상주 가능한 구성. dflash2.cu의 BF16 투영도 MMA 사용.
+- embed_lmhead.cu에서 타깃 p를 한 번 샘플링해 검증된 모든 자식과 대조하고 불일치 토큰은 보너스로 쓴다. 검증 결과 D2H 136 B.
+- crates/ds-models/src/engine.rs에서 M1·M16·M32 누적 카운터를 합산한다. 기존 hit 0은 검증 그래프 통계 누락이었다.
+- nsys prof2(DS86 기존 49창) → prof4(Basalt 중간본 87창), 창당 커널 합계 65.265 → 41.246ms. 진단용 트레이스라 최종 A/B와 구분한다.
+- 투영 36.481 → 32.167, SWA 18.498 → 3.366, Global 6.096 → 1.044, LM-head 1.426 → 1.684, Top-K 0.387 → 0.451ms.
 
-## 3. 실패한 시도 (재시도 금지)
-- 26 MB 배치 로짓 D2H 후 호스트 트리 거절 샘플링(Phase 8-2 verify 89~101ms 원인) — GPU 트리 샘플링으로 대체 완료.
-- M=32 제네릭 `mma_m16` TB=4 경로(Phase 8-2 퇴행 원인) — 전용 K_TILE=128 N64 커널로 대체.
-- `DS_DDTREE` 기본 ON — 실측 통과 전까지 opt-in 유지.
+## 3. 실패한 시도
+- M16 대비 M32 강제 직선·비연속 경로 모두 Top-1은 16/16 일치했으나 비트 일치 실패. 로짓 최대 차이 0.299/0.134, 탭 코사인 0.999950/0.999980.
+- KV 452,608 B 중 84,995/69,951 B 상이. 링 코사인 0.999956/0.999982. 누적 순서와 Gather 영향 미분리. 무결성 통과로 간주하지 않는다.
+- 기존 한국어 183창에서 루트 정규화 q와 p의 겹침은 30.82%, 자식 전체 p 질량 51.59%. JSON 20창에서는 각각 94.37%.
+- 한국어 Top-1/4/8/16의 p 질량 31.84/51.87/61.37/70.15%. 셀렉터 재정렬 Top-4도 52.08%. 분기 확대만으로 목표에 미달했다.
 
 ## 4. 다음 할 일
-- Linux RTX 3090에서 통합 cubin 빌드 후 `:8096` 재배포·실측(한국어/영어 산문 수락률, JSON/코드 깊이 15~16, `verify_ms<=36ms`, M=1 TG).
-- `DS_SPEC_DECODE=1 DS_DDTREE=1` vs `DS_DDTREE=0` A/B 실측 후 `DS_DDTREE` 기본 ON 전환 및 spine 여유 슬롯 튜닝.
+- 서버 /tmp/ds84-c595b515/의 prof{2,4}.nsys-rep·sqlite, probe3.out, diag3.log, base{16,32}.out, final{16,32}.out, audit.log 참고.
+- 동일 커널·동일 입력 반복 대조로 split-K 오차를 분리하고 KV·탭 Gather를 독립 검증한다. 이후 nvfp4_gemv.cu 투영과 드래프트 첫 토큰 정렬을 조사한다.
+- 43.45+6.86ms에서 70 tok/s에는 오버헤드 제외 창당 약 2.52개 수락이 필요하다. 고정 시드 반복 평가 전 운영 전환 보류.

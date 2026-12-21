@@ -879,7 +879,7 @@ extern "C" __global__ void lm_head_topkp_finalize_kernel(
 }
 
 // ============================================================================
-// DDTree M=32 GPU 트리 검증: 노드별 Top-K + GPU 거절 샘플링(로짓 D2H 0 B)
+// DDTree M=32 GPU 트리 검증: 노드별 Top-K + GPU 타깃 샘플링(로짓 D2H 0 B)
 // ============================================================================
 //
 // `lm_head_tree_topk_f32_kernel`:
@@ -981,7 +981,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
     }
 }
 
-// `tree_verify_sample_kernel`: 1블록 GPU 트리 거절 샘플링(로짓 D2H 0 B).
+// `tree_verify_sample_kernel`: 1블록 GPU 타깃 샘플링(로짓 D2H 0 B).
 // - `node_topk`: `[rows][64]` (token_id, prob) — `lm_head_tree_topk_f32_kernel` 출력.
 // - `meta`: u32 워드 레이아웃(656B):
 //     [0]=valid_rows, [1]=root_pos,
@@ -1025,52 +1025,6 @@ __device__ __forceinline__ int tree_parent_of(const uint32_t* meta, int idx) {
     const uint32_t below = mask & ((1u << idx) - 1u);
     if (below == 0u) return 0;
     return 31 - __clz(static_cast<int>(below));
-}
-
-__device__ __forceinline__ float tree_lookup_prob(
-    const uint2* row_pairs, uint32_t token
-) {
-    for (uint32_t j = 0u; j < TREE_TOPK_MAX_K; ++j) {
-        const uint2 pair = row_pairs[j];
-        if (pair.x == token) {
-            const float p = __uint_as_float(pair.y);
-            return (p > 0.0f && sample_is_finite(p)) ? p : 0.0f;
-        }
-    }
-    return 0.0f;
-}
-
-__device__ __forceinline__ float tree_child_q_norm(
-    const uint32_t* meta, int child, float qsum, int nchild, bool uniform
-) {
-    if (uniform) {
-        return 1.0f / static_cast<float>(nchild);
-    }
-    const float q = __uint_as_float(meta[TREE_META_NODE_Q_WORD + child]);
-    return (q > 0.0f && sample_is_finite(q)) ? q / qsum : 0.0f;
-}
-
-__device__ __forceinline__ float tree_residual_prob(
-    const uint2* row_pairs,
-    const uint32_t* meta,
-    int current,
-    int rows,
-    uint32_t token,
-    float qsum,
-    int nchild,
-    bool uniform
-) {
-    if (token == 0xFFFFFFFFu) return 0.0f;
-    const float p = tree_lookup_prob(row_pairs, token);
-    if (p <= 0.0f) return 0.0f;
-    float q_val = 0.0f;
-    for (int i = 1; i < rows; ++i) {
-        if (tree_parent_of(meta, i) != current) continue;
-        if (meta[TREE_META_TOKENS_WORD + i] != token) continue;
-        q_val += tree_child_q_norm(meta, i, qsum, nchild, uniform);
-    }
-    const float diff = p - q_val;
-    return (diff > 0.0f && sample_is_finite(diff)) ? diff : 0.0f;
 }
 
 __device__ __forceinline__ uint32_t tree_sample_p_dist(
@@ -1137,93 +1091,25 @@ extern "C" __global__ void tree_verify_sample_kernel(
     int current = 0;
     int accepted = 0;
     uint32_t bonus = 0u;
-    bool done = false;
-    while (!done) {
-        float qsum = 0.0f;
-        int nchild = 0;
-        for (int i = 1; i < rows; ++i) {
-            if (tree_parent_of(meta, i) != current) continue;
-            ++nchild;
-            const float q = __uint_as_float(meta[TREE_META_NODE_Q_WORD + i]);
-            if (q > 0.0f && sample_is_finite(q)) qsum += q;
-        }
-        const uint2* current_row =
-            node_topk + static_cast<int64_t>(current) * TREE_TOPK_MAX_K;
-        if (nchild == 0) {
-            bonus = tree_sample_p_dist(current_row, &rng);
-            done = true;
-            break;
-        }
-        const bool uniform = !(qsum > 0.0f && sample_is_finite(qsum));
-        const float u_prop = tree_next_f32(&rng);
-        float cum = 0.0f;
-        int picked = -1;
-        int last_child = 0;
-        for (int i = 1; i < rows; ++i) {
-            if (tree_parent_of(meta, i) != current) continue;
-            last_child = i;
-            cum += tree_child_q_norm(meta, i, qsum, nchild, uniform);
-            if (u_prop < cum) {
-                picked = i;
+    // 모든 자식의 로짓을 이미 검증했다. 타깃 p에서 한 번 뽑으면
+    // 형제 중 어느 토큰이든 일치할 확률은 그 집합의 p 질량이다.
+    // 미일치 토큰도 그대로 내보내므로 출력 분포는 p를 유지한다.
+    while (true) {
+        const uint2* row = node_topk + static_cast<int64_t>(current) * TREE_TOPK_MAX_K;
+        bonus = tree_sample_p_dist(row, &rng);
+        if (accepted == TREE_MAX_ACCEPTED) break;
+        int child = -1;
+        for (int i = current + 1; i < rows; ++i) {
+            if (meta[TREE_META_TOKENS_WORD + i] == bonus && tree_parent_of(meta, i) == current) {
+                child = i;
                 break;
             }
         }
-        if (picked < 0) picked = last_child;
-        const uint32_t child_token = meta[TREE_META_TOKENS_WORD + picked];
-        const float p_child = tree_lookup_prob(current_row, child_token);
-        float q_child = tree_child_q_norm(meta, picked, qsum, nchild, uniform);
-        if (!(q_child > 0.0f)) q_child = 1e-30f;
-        const float accept_prob = (p_child / q_child < 1.0f) ? (p_child / q_child) : 1.0f;
-        const float u_acc = tree_next_f32(&rng);
-        if (u_acc < accept_prob) {
-            if (accepted >= TREE_MAX_ACCEPTED) {
-                bonus = tree_sample_p_dist(current_row, &rng);
-                done = true;
-                break;
-            }
-            out_result[TREE_RESULT_PATH_WORD + accepted + 1] =
-                static_cast<uint32_t>(picked);
-            out_result[TREE_RESULT_TOKENS_WORD + accepted] = child_token;
-            ++accepted;
-            current = picked;
-            continue;
-        }
-        // 거절: 잔여 분포 norm(max(0, p - q))에서 보너스 토큰을 샘플링한다.
-        float total = 0.0f;
-        uint32_t last_token = 0u;
-        bool has_last = false;
-        for (uint32_t j = 0u; j < TREE_TOPK_MAX_K; ++j) {
-            const uint2 pair = current_row[j];
-            if (pair.x == 0xFFFFFFFFu) continue;
-            const float r = tree_residual_prob(current_row, meta, current, rows,
-                                               pair.x, qsum, nchild, uniform);
-            if (r > 0.0f) {
-                total += r;
-                last_token = pair.x;
-                has_last = true;
-            }
-        }
-        if (total > 0.0f && sample_is_finite(total)) {
-            const float target = tree_next_f32(&rng) * total;
-            float c = 0.0f;
-            uint32_t chosen = has_last ? last_token : 0u;
-            for (uint32_t j = 0u; j < TREE_TOPK_MAX_K; ++j) {
-                const uint2 pair = current_row[j];
-                if (pair.x == 0xFFFFFFFFu) continue;
-                const float r = tree_residual_prob(current_row, meta, current, rows,
-                                                   pair.x, qsum, nchild, uniform);
-                if (r <= 0.0f) continue;
-                c += r;
-                if (target < c) {
-                    chosen = pair.x;
-                    break;
-                }
-            }
-            bonus = chosen;
-        } else {
-            bonus = tree_sample_p_dist(current_row, &rng);
-        }
-        done = true;
+        if (child < 0) break;
+        out_result[TREE_RESULT_PATH_WORD + accepted + 1] = static_cast<uint32_t>(child);
+        out_result[TREE_RESULT_TOKENS_WORD + accepted] = bonus;
+        ++accepted;
+        current = child;
     }
     out_result[0] = static_cast<uint32_t>(accepted);
     out_result[1] = bonus;

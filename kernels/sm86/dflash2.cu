@@ -12,7 +12,7 @@
 //! - `dflash_attn_kernel`: 비인과(non-causal) 블록 슬라이딩 윈도우 GQA 어텐션
 //! - `dflash_selector_topk_kernel`, `dflash_selector_path_kernel`: LM-head top-k
 //!   로그확률 + 저랭크 selector pred/succ 점수 탐욕 경로
-//! - `dflash_bf16_gemm_rows_kernel`: selector.hidden·conv 투영 BF16 GEMM(가중치 행 1회 로드)
+//! - `dflash_bf16_gemm_rows_kernel`: selector.hidden·conv 투영 BF16 MMA
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin dflash2.cu -o dflash2.cubin
 
@@ -365,9 +365,8 @@ extern "C" __global__ void dflash_attn_kernel(
 
 // ------------------------------------------------------------------ BF16 GEMM
 
-// 블록 1개가 출력 채널 n 2개를 담당한다(512스레드 = 16워프, 워프당 한 m행).
-// 두 가중치 행 [n][k]을 공유 메모리에 1회씩 적재해 x를 한 번 소비로 두 출력을
-// 누산하고, 워프 내 shuffle로 축소한다(중복 가중치·x 읽기 최소화). k <= 8192.
+// 16개 출력 채널 × 최대 16개 토큰. 8개 워프가 K축을 나눠
+// 투영 가중치와 입력을 16바이트씩 읽고 마지막에 부분합만 병합한다.
 extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -376,42 +375,42 @@ extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     int32_t n_rows,
     int32_t k
 ) {
-    __shared__ __nv_bfloat16 wsh0[8192];
-    __shared__ __nv_bfloat16 wsh1[8192];
-    const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 2;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int nwarps = static_cast<int>(blockDim.x) >> 5;
-    if (n0 >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
-    const bool has1 = (n0 + 1) < n_rows;
-    const __nv_bfloat16* wr0 = w + static_cast<int64_t>(n0) * k;
-    const __nv_bfloat16* wr1 = has1 ? (wr0 + k) : wr0;
-    for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
-        wsh0[i] = wr0[i];
-        wsh1[i] = wr1[i];
-    }
-    __syncthreads();
-    for (int32_t m = warp; m < m_rows; m += nwarps) {
-        const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
-        float sum0 = 0.0f;
-        float sum1 = 0.0f;
-        for (int i = lane; i < k; i += 32) {
-            const float xv = __bfloat162float(xr[i]);
-            sum0 = fmaf(xv, __bfloat162float(wsh0[i]), sum0);
-            sum1 = fmaf(xv, __bfloat162float(wsh1[i]), sum1);
-        }
+    const int first = blockIdx.x * 16;
+    if (m_rows < 1 || m_rows > 16 || first >= n_rows || k <= 0 || (k & 31)) return;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = lane >> 2, c = lane & 3;
+    const int stride = k / 8;
+    const uint4* weights = reinterpret_cast<const uint4*>(w);
+    const uint4* input = reinterpret_cast<const uint4*>(x);
+    float acc[2][4] = {};
+#pragma unroll 2
+    for (int j = warp * 4 + c; j < stride; j += 32) {
+        const uint4 a = first + r < n_rows ? weights[(first + r) * stride + j] : make_uint4(0, 0, 0, 0);
+        const uint4 b = first + r + 8 < n_rows ? weights[(first + r + 8) * stride + j] : make_uint4(0, 0, 0, 0);
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            sum0 += __shfl_down_sync(0xffffffffu, sum0, offset);
-            sum1 += __shfl_down_sync(0xffffffffu, sum1, offset);
-        }
-        if (lane == 0) {
-            const int64_t base = static_cast<int64_t>(m) * n_rows + n0;
-            out[base] = sum0;
-            if (has1) out[base + 1] = sum1;
+        for (int t = 0; t < 2; ++t) {
+            const int row = r + t * 8;
+            const uint4 u = row < m_rows ? input[row * stride + j] : make_uint4(0, 0, 0, 0);
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(u.x), "r"(u.y));
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w));
         }
     }
+    __shared__ float partial[8][8][32];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[warp][i][lane] = acc[i / 4][i % 4];
+    __syncthreads();
+    const int row = (warp / 4) * 8 + 2 * c + (warp & 1);
+    const int col = first + r + (warp & 2) * 4;
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += partial[i][warp][lane];
+    if (row < m_rows && col < n_rows) out[row * n_rows + col] = sum;
 }
 
 // ------------------------------------------------------------------ 셀렉터 top-k / 경로

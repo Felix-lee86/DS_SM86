@@ -114,7 +114,7 @@ template<bool Ring>
 __device__ __forceinline__ void causal_attention(
     const float* q, float* out, const uint8_t* near, const uint8_t* far,
     const uint8_t* scratch, int pos, int heads, int kv_heads, int capacity,
-    int window, int committed, int stride
+    int window, int committed, int stride, const uint32_t* ancestor_mask
 ) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int warps = blockDim.x >> 5;
@@ -161,7 +161,18 @@ __device__ __forceinline__ void causal_attention(
     }
     for (; j <= pos; j += warps) {
         const uint8_t* cell;
-        if (scratch && j >= committed) cell = scratch + (j - committed)*stride;
+        if (scratch && j >= committed) {
+            // 트리의 논리 위치 j는 깊이 순으로 정렬한 조상 중 j-committed번째다.
+            // 부모 인덱스가 항상 작으므로 설정 비트를 낮은 순서로 열거하면 된다.
+            int node = j - committed;
+            if (ancestor_mask) {
+                uint32_t mask = ancestor_mask[blockIdx.x];
+                for (int d = 0; d < node; ++d) mask &= mask - 1u;
+                if (!mask) continue;
+                node = __ffs(mask) - 1;
+            }
+            cell = scratch + node * stride;
+        }
         else if (Ring) cell = near + (j % capacity)*stride;
         else if (j < capacity) cell = near + j*stride;
         else cell = far + (j - capacity)*stride;
@@ -282,7 +293,8 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
         return;
     }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
-    if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
+    if (head_dim == 128 && (!ancestor_mask || (rows > 1 && rows <= 32))
+        && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
         && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= -1))) {
         const int32_t pos = positions[row];
@@ -292,7 +304,7 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
         if (pos >= 0) {
             causal_attention<true>(q, out, kv_ring, nullptr, kv_scratch, pos,
                 num_q_heads, num_kv_heads, ring_cells, swa_window,
-                committed, cell_bytes);
+                committed, cell_bytes, ancestor_mask);
         }
         return;
     }
@@ -604,7 +616,8 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
         return;
     }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
-    if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
+    if (head_dim == 128 && (!ancestor_mask || (rows > 1 && rows <= 32))
+        && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
         && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= -1))) {
         const int32_t pos = positions[row];
@@ -613,7 +626,7 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
             : committed_len;
         if (pos >= 0) {
             causal_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, pos,
-                num_q_heads, num_kv_heads, near_cells, 0, committed, cell_bytes);
+                num_q_heads, num_kv_heads, near_cells, 0, committed, cell_bytes, ancestor_mask);
         }
         return;
     }

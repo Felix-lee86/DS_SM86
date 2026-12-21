@@ -104,7 +104,7 @@ pub const MUSE_TREE_VERIFY_GRAPH_ROWS: u32 = 32;
 pub const TREE_TOPK_MAX_K: usize = 64;
 pub const TREE_TOPK_MAX_ROWS: usize = 32;
 pub const TREE_TOPK_SCRATCH_BYTES: usize = TREE_TOPK_MAX_ROWS * TREE_TOPK_MAX_K * 8;
-/// GPU 트리 거절 샘플링 결과(34 u32 = 136B, "~140 B" Pinned D2H).
+/// GPU 트리 타깃 샘플링 결과(34 u32 = 136B, "~140 B" Pinned D2H).
 pub const TREE_VERIFY_RESULT_WORDS: usize = 34;
 pub const TREE_VERIFY_RESULT_BYTES: usize = TREE_VERIFY_RESULT_WORDS * 4;
 pub const TREE_VERIFY_PATH_OFFSET_BYTES: usize = 8;
@@ -525,8 +525,8 @@ impl MuseKernelId {
             Self::Nvfp4VerifyM17 => "nvfp4_verify_m17_lut_kernel",
             Self::Nvfp4MmaM16 => "nvfp4_mma_m16_bf16_kernel",
             Self::Nvfp4MmaM16Softcap => "nvfp4_mma_m16_bf16_softcap_kernel",
-            Self::Nvfp4MmaM32 => "nvfp4_mma_m32_n64_bf16_kernel",
-            Self::Nvfp4MmaM32Softcap => "nvfp4_mma_m32_n64_bf16_softcap_kernel",
+            Self::Nvfp4MmaM32 => "nvfp4_mma_m32_n128_bf16_kernel",
+            Self::Nvfp4MmaM32Softcap => "nvfp4_mma_m32_n128_bf16_softcap_kernel",
             Self::QkPrep => "muse_qk_prep_kernel",
             Self::KvAppendInt8 => "kv_append_int8_kernel",
             Self::KvStageFar2d => "kv_stage_far_2d_kernel",
@@ -762,7 +762,7 @@ impl MuseLayerDispatchTrace {
         let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
             || self.contains_kernel(MuseKernelId::W8A8Projection);
         if self.uses_m17_verify {
-            // M=17..32 검증창은 소형 mma.sync 커널(M=32는 전용 m32 n64)을 사용한다.
+            // M=17..32 검증창은 소형 mma.sync 커널(M=32는 전용 m32 n128)을 사용한다.
             let has_m32 = self.contains_kernel(MuseKernelId::Nvfp4MmaM32);
             let has_m16 = self.contains_kernel(MuseKernelId::Nvfp4MmaM16);
             let m32_ok = self.valid_rows == MAX_STEP_ROWS as u32 && has_m32 && !has_m16;
@@ -1183,13 +1183,13 @@ fn push_projection_step(
     k: u32,
 ) -> Result<(), MuseExecError> {
     // M=1은 GEMV, M=2..31 검증창은 mma.sync m16n8k16, M=32 검증창은
-    // 전용 fused N64/K128 커널, 레거시 순차 프리필(M<=64)은 m64 커널을 유지한다.
+    // 전용 fused N128/K128 커널, 레거시 순차 프리필(M<=64)은 m64 커널을 유지한다.
     let kernel = if rows == 1 {
         MuseKernelId::Nvfp4GemvM1
     } else if trace.uses_m17_verify && rows as usize == MAX_STEP_ROWS {
-        if n_rows % 64 != 0 || k % 128 != 0 {
+        if n_rows % 128 != 0 || k % 128 != 0 {
             return Err(MuseExecError::InvalidConfig(
-                "M32 N64/K128 MMA 투영 정렬 오류".into(),
+                "M32 N128/K128 MMA 투영 정렬 오류".into(),
             ));
         }
         MuseKernelId::Nvfp4MmaM32
@@ -1217,7 +1217,7 @@ fn push_projection_step(
             NVFP4_GEMV_M1_SHARED_BYTES,
         )
     } else if kernel == MuseKernelId::Nvfp4MmaM32 {
-        (n_rows / 64, 256, 0)
+        (n_rows / 128, 256, 0)
     } else {
         (n_rows / 16, 256, 0)
     };
@@ -2474,8 +2474,8 @@ impl<'a> MuseModules<'a> {
             "nvfp4_mma_m16_bf16_softcap_kernel",
             "nvfp4_mma_m16_n64_bf16_kernel",
             "nvfp4_mma_m16_n64_bf16_softcap_kernel",
-            "nvfp4_mma_m32_n64_bf16_kernel",
-            "nvfp4_mma_m32_n64_bf16_softcap_kernel",
+            "nvfp4_mma_m32_n128_bf16_kernel",
+            "nvfp4_mma_m32_n128_bf16_softcap_kernel",
             "nvfp4_zero_f32_kernel",
         ] {
             let _ = self.gemv.function(sym)?;
@@ -2737,7 +2737,7 @@ pub struct MuseGpuSession<'a> {
     tree_meta_dev: DeviceBuf<'a>,
     /// 노드별 Top-K `(token_id, prob)` VRAM 스크래치(32×64×8=16 KB).
     tree_topk_dev: DeviceBuf<'a>,
-    /// GPU 트리 거절 샘플링 결과(136 B) 선할당 디바이스 버퍼.
+    /// GPU 트리 타깃 샘플링 결과(136 B) 선할당 디바이스 버퍼.
     tree_result_dev: DeviceBuf<'a>,
     /// 트리 검증 결과 D2H용 Pinned 호스트 버퍼(~140 B).
     tree_result_pinned: PinnedBuf<'a>,
@@ -3917,17 +3917,17 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 5, vocab as i32);
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
-        // M=32 검증 배치 LM-head는 M32 전용 N64/K128 커널(소프트캡)을 쓰고,
+        // M=32 검증 배치 LM-head는 M32 전용 N128/K128 커널(소프트캡)을 쓰고,
         // M<=16 정렬 조건은 N64/K256, 그 외는 기존 M16/m64 소프트캡을 유지한다.
         let use_m32 = rows as usize == MAX_STEP_ROWS
-            && vocab % 64 == 0
+            && vocab % 128 == 0
             && hidden_dim % 128 == 0;
         let use_n64 = rows >= 2
             && rows <= 16
             && vocab % 64 == 0
             && hidden_dim % 256 == 0;
         let lm_symbol = if use_m32 {
-            "nvfp4_mma_m32_n64_bf16_softcap_kernel"
+            "nvfp4_mma_m32_n128_bf16_softcap_kernel"
         } else if use_n64 {
             "nvfp4_mma_m16_n64_bf16_softcap_kernel"
         } else if rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
@@ -3936,8 +3936,7 @@ impl<'a> MuseGpuSession<'a> {
             "nvfp4_lm_head_m64_softcap_kernel"
         };
         let (lm_grid, split_k) = if use_m32 {
-            let split_k = n64_split_k_for_tile(vocab, hidden_dim, 128);
-            ([vocab / 64, split_k, 1], split_k)
+            ([vocab / 128, 1, 1], 1)
         } else if use_n64 {
             let split_k = n64_split_k_for(vocab, hidden_dim);
             ([vocab / 64, split_k, 1], split_k)
@@ -5610,13 +5609,14 @@ impl<'a> MuseGpuSession<'a> {
                 if matches!(
                     step.kernel,
                     MuseKernelId::Nvfp4MmaM32 | MuseKernelId::Nvfp4MmaM32Softcap
-                ) && rows >= 17
-                    && rows <= 32
-                    && n_rows % 64 == 0
+                ) && rows == 32
+                    && n_rows % 128 == 0
                     && k % 128 == 0
                 {
-                    let split_k = n64_split_k_for_tile(n_rows, k, 128);
-                    grid = [n_rows / 64, split_k, 1];
+                    // 156블록이면 82 SM의 두 블록에 근접한다. 156→312 분할을 피한다.
+                    let grid_x = n_rows / 128;
+                    let split_k = 156u32.div_ceil(grid_x).min(k / 128);
+                    grid = [grid_x, split_k, 1];
                     if split_k > 1 {
                         let count = rows * n_rows as i32;
                         let mut zero_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -6355,7 +6355,9 @@ impl<'a> DflashGpuState<'a> {
         set_i32(&mut words, 5, n as i32);
         set_i32(&mut words, 6, k as i32);
         set_f32(&mut words, 7, binding.tensor_scale);
-        let (symbol, grid_x) = if m <= 16 && n % 32 == 0 {
+        let (symbol, grid_x) = if m <= 16 && n >= 8192 && n % 64 == 0 && k % 256 == 0 {
+            ("nvfp4_mma_m16_n64_bf16_kernel", (n / 64) as u32)
+        } else if m <= 16 && n % 32 == 0 {
             ("nvfp4_prefill_m16_n32_kernel", (n / 32) as u32)
         } else {
             (MuseKernelId::Nvfp4PrefillM64.symbol(), (n / 16) as u32)
@@ -7108,8 +7110,8 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [(dyn_dim as u32).div_ceil(2), 1, 1],
-                    [512, 1, 1],
+                    [(dyn_dim as u32).div_ceil(16), 1, 1],
+                    [256, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -7339,8 +7341,8 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [(dyn_dim as u32).div_ceil(2), 1, 1],
-                    [512, 1, 1],
+                    [(dyn_dim as u32).div_ceil(16), 1, 1],
+                    [256, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -7509,8 +7511,8 @@ impl<'a> DflashGpuState<'a> {
             Self::launch_dflash(
                 session,
                 MuseKernelId::DflashBf16Gemm,
-                [(rank as u32).div_ceil(2), 1, 1],
-                [512, 1, 1],
+                [(rank as u32).div_ceil(16), 1, 1],
+                [256, 1, 1],
                 &mut w,
                 6,
             )?;
@@ -8701,7 +8703,7 @@ mod tests {
         assert_ne!(a, b);
     }
     #[test]
-    fn m32_verify_trace_uses_dedicated_n64_kernel_and_never_w8a8() {
+    fn m32_verify_trace_uses_dedicated_n128_kernel_and_never_w8a8() {
         let mut depths = vec![0u32; MAX_STEP_ROWS];
         let mut masks = vec![1u32; MAX_STEP_ROWS];
         // 깊이 0..15 체인 + 나머지 분기(위상 순서, 루트 비트 포함).
@@ -8726,9 +8728,9 @@ mod tests {
                 .filter(|s| s.kernel == MuseKernelId::Nvfp4MmaM32)
                 .collect();
             assert_eq!(proj.len(), 8);
-            assert!(proj.iter().all(|s| s.symbol == "nvfp4_mma_m32_n64_bf16_kernel"));
+            assert!(proj.iter().all(|s| s.symbol == "nvfp4_mma_m32_n128_bf16_kernel"));
             assert!(proj.iter().all(|s| s.arg_layout().len() == 8));
-            assert_eq!(proj[0].grid[0], MUSE_Q_DIM / 64);
+            assert_eq!(proj[0].grid[0], MUSE_Q_DIM / 128);
             assert!(!trace.contains_kernel(MuseKernelId::W8A8Projection));
             assert!(!trace.contains_kernel(MuseKernelId::Nvfp4PrefillM64));
             assert!(!trace.contains_kernel(MuseKernelId::Nvfp4MmaM16));
@@ -8747,31 +8749,31 @@ mod tests {
     }
 
     #[test]
-    fn m32_n64_kernel_source_matches_fused_smem_contract() {
+    fn m32_n128_kernel_source_matches_fused_smem_contract() {
         let cu = include_str!("../../../kernels/sm86/nvfp4_gemv.cu");
         for needle in [
-            "nvfp4_mma_m32_n64_bf16_kernel",
-            "nvfp4_mma_m32_n64_bf16_softcap_kernel",
+            "nvfp4_mma_m32_n128_bf16_kernel",
+            "nvfp4_mma_m32_n128_bf16_softcap_kernel",
             "NVFP4_M32_K_TILE 128",
-            "s_packed[2][64][20]",
-            "s_scales[2][64][8]",
+            "s_packed[2][128][16]",
+            "s_scales[2][128][8]",
             "s_x[2][32][16]",
-            "static_assert(sizeof(M32N64Shared) == 27648",
+            "static_assert(sizeof(M32N128Shared) == 35328",
             "__launch_bounds__(256, 2)",
             "for (int b = 0; b < NVFP4_M32_TOKEN_BLOCKS; ++b)",
-            "unsigned u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;",
+            "const uint4 x4 = sh->s_x[stage][token][swz];",
             "m32_swz_x_chunk",
         ] {
             assert!(cu.contains(needle), "M32 커널 계약 누락: {needle}");
         }
-        assert_eq!(MuseKernelId::Nvfp4MmaM32.symbol(), "nvfp4_mma_m32_n64_bf16_kernel");
+        assert_eq!(MuseKernelId::Nvfp4MmaM32.symbol(), "nvfp4_mma_m32_n128_bf16_kernel");
         assert_eq!(
             MuseKernelId::Nvfp4MmaM32Softcap.symbol(),
-            "nvfp4_mma_m32_n64_bf16_softcap_kernel"
+            "nvfp4_mma_m32_n128_bf16_softcap_kernel"
         );
         assert!(!MuseKernelId::Nvfp4MmaM32.artifact_stems().is_empty());
         let src = include_str!("muse_gpu_exec.rs");
-        assert!(src.contains("nvfp4_mma_m32_n64_bf16_softcap_kernel"));
+        assert!(src.contains("nvfp4_mma_m32_n128_bf16_softcap_kernel"));
         assert!(src.contains("n64_split_k_for_tile"));
     }
 
@@ -8820,7 +8822,7 @@ mod tests {
             "TREE_META_NODE_Q_WORD 130u",
             "TREE_RESULT_PATH_WORD 2u",
             "TREE_RESULT_TOKENS_WORD 18u",
-            "tree_residual_prob",
+            "tree_sample_p_dist",
             "tree_parent_of",
             "tree_next_f32",
         ] {

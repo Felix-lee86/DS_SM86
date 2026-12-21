@@ -949,8 +949,12 @@ impl InferenceEngine {
         self.muse_gpu
             .as_ref()
             .map_or((0, 0), |state| {
-                let status = state.graph.status();
-                (status.replay_count, status.capture_count)
+                [&state.graph, &state.verify_graph_state, &state.tree_verify_graph_state]
+                    .iter()
+                    .map(|graph| graph.status())
+                    .fold((0, 0), |(hits, captures), status| {
+                        (hits + status.replay_count, captures + status.capture_count)
+                    })
             })
     }
 
@@ -2807,7 +2811,7 @@ fn run_muse_gpu_token(
                         // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
                         gpu.decode_graph_taps = gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
                     } else {
-                        gpu.graph = GraphStateMachine::new();
+                        gpu.graph.reset(gpu.executor.arena().generation());
                         gpu.decode_graph_taps = None;
                         gpu.graph_capture_failed = true;
                     }
@@ -2928,7 +2932,7 @@ fn run_muse_gpu_token(
                 // 세대/상태 불일치 시 그래프를 폐기하고 eager로 폴백한다.
                 gpu.cuda_graph = None;
                 gpu.decode_graph_taps = None;
-                gpu.graph = GraphStateMachine::new();
+                gpu.graph.reset(gpu.executor.arena().generation());
             }
         }
     }
@@ -3202,7 +3206,7 @@ fn run_muse_gpu_spec_window(
         // argmax 검증 그래프와 topkp 샘플링 그래프는 커널이 다르므로 모드 전환 시
         // 세션 슬롯을 비우고 한 번만 새로 캡처한다.
         gpu.session.clear_verify_graph();
-        gpu.verify_graph_state = GraphStateMachine::new();
+        gpu.verify_graph_state.reset(gpu.executor.arena().generation());
         gpu.verify_graph_taps = None;
         gpu.verify_graph_topkp = Some(topkp_sampling);
     }
@@ -3314,7 +3318,7 @@ fn run_muse_gpu_spec_window(
                         .capture(GraphBucket::M17, generation)
                         .is_err()
                     {
-                        gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.verify_graph_state.reset(gpu.executor.arena().generation());
                         gpu.verify_graph_taps = None;
                         gpu.session.clear_verify_graph();
                         gpu.verify_graph_capture_failed = true;
@@ -3331,7 +3335,7 @@ fn run_muse_gpu_spec_window(
                     );
                     gpu.verify_graph_taps = None;
                     gpu.session.clear_verify_graph();
-                    gpu.verify_graph_state = GraphStateMachine::new();
+                    gpu.verify_graph_state.reset(gpu.executor.arena().generation());
                     gpu.verify_graph_capture_failed = true;
                 }
             }
@@ -3404,14 +3408,14 @@ fn run_muse_gpu_spec_window(
                         let _ = gpu
                             .verify_graph_state
                             .finish_replay(generation, GraphBucket::M17);
-                        gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.verify_graph_state.reset(gpu.executor.arena().generation());
                         gpu.verify_graph_taps = None;
                         gpu.session.clear_verify_graph();
                         gpu.verify_graph_capture_failed = true;
                     }
                 }
             } else {
-                gpu.verify_graph_state = GraphStateMachine::new();
+                gpu.verify_graph_state.reset(gpu.executor.arena().generation());
                 gpu.verify_graph_taps = None;
                 gpu.session.clear_verify_graph();
             }
@@ -3633,10 +3637,10 @@ fn run_muse_gpu_spec_window(
 /// Muse DFlash 동적 `M=32` DDTree 검증 창을 1회 배치로 실행한다.
 ///
 /// - 노드별 `positions[i] = position + depth[i]`, `tree_mask = ancestor_mask`를
-///   업로드하고 52층을 M=32 전용 fused N64/K128 배치로 실행한다.
+///   업로드하고 52층을 M=32 전용 fused N128/K128 배치로 실행한다.
 /// - 26 MB 로짓 D2H를 완전히 제거한다: greedy는 128B 배치 argmax, 확률적
 ///   모드는 `lm_head_tree_topk_f32_kernel`(노드별 Top-K 16KB VRAM) →
-///   `tree_verify_sample_kernel`(1블록 GPU 거절 샘플링) → 136B Pinned D2H만 쓴다.
+///   `tree_verify_sample_kernel`(1블록 GPU 타깃 분포 샘플링) → 136B Pinned D2H만 쓴다.
 /// - Near KV M=32 검증창은 단일 CUDA Graph로 1회 캡처해 매 사이클
 ///   `d_pos/tree_tokens/tree_depths/ancestor_mask/node_q/RNG·설정`만 H2D 갱신 후
 ///   `cuGraphLaunch` 1회로 재생한다(`DS_CUDA_GRAPH=0`이면 eager 폴백).
@@ -3736,7 +3740,7 @@ fn run_muse_gpu_tree_window(
     tree_meta.valid_rows = rows as u32;
     tree_meta.root_pos = position;
     tree_meta.pos = meta.pos;
-    tree_meta.depths.copy_from_slice(&depths[..rows]);
+    tree_meta.depths[..rows].copy_from_slice(&depths);
     for (i, node) in tree.nodes.iter().enumerate() {
         tree_meta.tokens[i] = node.token_id;
         tree_meta.ancestor_mask[i] = node.ancestor_mask;
@@ -3784,7 +3788,7 @@ fn run_muse_gpu_tree_window(
         && !gpu.tree_verify_graph_capture_failed;
     if tree_graph_eligible && gpu.tree_verify_graph_topkp != Some(topkp_sampling) {
         gpu.session.clear_tree_verify_graph();
-        gpu.tree_verify_graph_state = GraphStateMachine::new();
+        gpu.tree_verify_graph_state.reset(gpu.executor.arena().generation());
         gpu.tree_verify_graph_taps = None;
         gpu.tree_verify_graph_topkp = Some(topkp_sampling);
     }
@@ -3880,7 +3884,7 @@ fn run_muse_gpu_tree_window(
                         .capture(GraphBucket::M32, generation)
                         .is_err()
                     {
-                        gpu.tree_verify_graph_state = GraphStateMachine::new();
+                        gpu.tree_verify_graph_state.reset(gpu.executor.arena().generation());
                         gpu.tree_verify_graph_taps = None;
                         gpu.session.clear_tree_verify_graph();
                         gpu.tree_verify_graph_capture_failed = true;
@@ -3895,7 +3899,7 @@ fn run_muse_gpu_tree_window(
                     );
                     gpu.tree_verify_graph_taps = None;
                     gpu.session.clear_tree_verify_graph();
-                    gpu.tree_verify_graph_state = GraphStateMachine::new();
+                    gpu.tree_verify_graph_state.reset(gpu.executor.arena().generation());
                     gpu.tree_verify_graph_capture_failed = true;
                 }
             }
@@ -3965,14 +3969,14 @@ fn run_muse_gpu_tree_window(
                         let _ = gpu
                             .tree_verify_graph_state
                             .finish_replay(generation, GraphBucket::M32);
-                        gpu.tree_verify_graph_state = GraphStateMachine::new();
+                        gpu.tree_verify_graph_state.reset(gpu.executor.arena().generation());
                         gpu.tree_verify_graph_taps = None;
                         gpu.session.clear_tree_verify_graph();
                         gpu.tree_verify_graph_capture_failed = true;
                     }
                 }
             } else {
-                gpu.tree_verify_graph_state = GraphStateMachine::new();
+                gpu.tree_verify_graph_state.reset(gpu.executor.arena().generation());
                 gpu.tree_verify_graph_taps = None;
                 gpu.session.clear_tree_verify_graph();
             }
@@ -4058,7 +4062,7 @@ fn run_muse_gpu_tree_window(
             gpu.session
                 .enqueue_tree_verify_sample_kernel(rows as u32)
                 .map_err(|err| {
-                    EngineError::Gpu(format!("Muse DDTree GPU 거절 샘플링 실패: {err}"))
+                    EngineError::Gpu(format!("Muse DDTree GPU 타깃 샘플링 실패: {err}"))
                 })?;
             let sampled = gpu
                 .session

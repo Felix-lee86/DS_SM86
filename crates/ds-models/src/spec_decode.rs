@@ -186,9 +186,8 @@ pub const DDTREE_SPINE_RESERVED_NODES: usize = 15;
 /// - 루트(노드 0)는 `root_token`, 깊이 0, `ancestor_mask=1`.
 /// - `depth_sets[d-1]`은 깊이 `d` 후보 집합이며 최대 깊이 16까지만 확장한다.
 /// - 먼저 깊이 1~15의 Top-1 후보를 직선 체인(척추)으로 무조건 예약해
-///   JSON/코드처럼 고확신 구간의 연속 수락 경로가 퇴행하지 않게 한다.
-/// - 남은 슬롯은 앞단 고엔트로피 구간(깊이 1 Top-4~5, 깊이 2 유력 브랜치,
-///   깊이 3~4 보조 분기)을 Best-First 힙으로 배분한다.
+///   JSON/코드처럼 확신이 높은 구간의 연속 수락 경로를 보존한다.
+/// - 32노드에서 깊이 1의 상위 5개 후보까지 먼저 확보하고 나머지는 Best-First로 배분한다.
 /// - 노드 수는 `max_nodes`(최대 32)로 제한하며 부모 인덱스는 항상 자식보다 작다.
 pub fn build_ddtree<F>(
     root_token: u32,
@@ -254,6 +253,33 @@ where
         });
         tree.node_q.push(cand.prob.max(0.0));
         tree.node_score.push(score);
+    }
+
+    // 루트의 상위 5개 후보는 깊은 경로의 점수와 무관하게 확보한다.
+    if limit == MAX_TREE_NODES && spine_len == DDTREE_SPINE_RESERVED_NODES {
+        let mut front: Vec<_> = depth_sets[0]
+            .candidates
+            .iter()
+            .filter(|c| c.logprob.is_finite() && c.prob.is_finite())
+            .collect();
+        front.sort_by(|a, b| b.logprob.total_cmp(&a.logprob));
+        for cand in front.into_iter().take(5) {
+            let score = cand.logprob + compat(&tree.nodes[0], cand, 1);
+            if !score.is_finite() || tree.nodes.iter().skip(1).any(|n| {
+                n.parent_idx == 0 && n.token_id == cand.token_id
+            }) {
+                continue;
+            }
+            let idx = tree.nodes.len();
+            tree.nodes.push(DdTreeNode {
+                token_id: cand.token_id,
+                parent_idx: 0,
+                depth: 1,
+                ancestor_mask: 1 | (1u32 << idx),
+            });
+            tree.node_q.push(cand.prob.max(0.0));
+            tree.node_score.push(score);
+        }
     }
 
     // 2) 척추 노드(루트 포함)의 모든 자식 후보를 Best-First 힙에 올린다.
@@ -1222,7 +1248,7 @@ mod tests {
 
     #[test]
     fn ddtree_spine_is_reserved_and_extra_slots_fill_front_branches() {
-        // 깊이 1~15마다 Top-1(로그확률 0) + 낮은 후보 3개(로그확률 -3).
+        // 깊이 1~15마다 Top-1과 낮은 후보 4개를 둔다.
         let sets: Vec<DepthCandidateSet> = (0..15usize)
             .map(|d| {
                 let mut candidates = vec![TreeCandidate {
@@ -1230,7 +1256,7 @@ mod tests {
                     prob: 0.7,
                     logprob: 0.0,
                 }];
-                for k in 1..4u32 {
+                for k in 1..5u32 {
                     candidates.push(TreeCandidate {
                         token_id: 20_000 + d as u32 * 10 + k,
                         prob: 0.1,
@@ -1268,7 +1294,18 @@ mod tests {
             .count();
         assert!(branch_front >= 4, "앞단 분기 배분 부족: {branch_front}");
         let depth1 = tree.nodes.iter().filter(|n| n.depth == 1).count();
-        assert!((2..=5).contains(&depth1), "깊이1 분기 수 {depth1}");
+        assert_eq!(depth1, 5, "루트의 상위 5개 후보를 모두 보존해야 한다");
+
+        // 깊은 후보가 점수를 독점해도 루트 분기와 척추는 유지한다.
+        let biased = build_ddtree(
+            7,
+            &sets,
+            |_, _, depth| if depth > 1 { 10.0 } else { 0.0 },
+            MAX_TREE_NODES,
+        );
+        assert!(biased.validate());
+        assert_eq!(&biased.nodes[..16], &tree.nodes[..16]);
+        assert_eq!(biased.nodes.iter().filter(|n| n.depth == 1).count(), 5);
     }
 
     #[test]
