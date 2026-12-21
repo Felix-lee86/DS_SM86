@@ -2201,6 +2201,9 @@ fn compose_muse_gpu_layer(
 
 /// 타깃 52층 중 `target_layers`에서 캡처한 잔차를 DFlash2 드래프터 탭 버퍼로 복사한다.
 fn capture_dflash_layer_tap(gpu: &mut MuseGpuState, layer: u32, rows: u32, residual: u64) {
+    if !spec_decode_enabled() {
+        return;
+    }
     let rows_usize = rows as usize;
     if rows_usize == 0 {
         return;
@@ -2220,6 +2223,9 @@ fn capture_dflash_layer_tap(gpu: &mut MuseGpuState, layer: u32, rows: u32, resid
 
 /// 캡처된 탭을 드래프터 KV 링으로 커밋한다(캡처를 건너쀄 행은 내부에서 무시).
 fn commit_dflash_rows(gpu: &mut MuseGpuState, start_pos: u32, rows: u32) -> Result<()> {
+    if !spec_decode_enabled() {
+        return Ok(());
+    }
     let MuseGpuState {
         dflash, session, ..
     } = gpu;
@@ -2238,6 +2244,9 @@ fn commit_dflash_rows_path_device(
     path_indices_dev: u64,
     source_rows: usize,
 ) -> Result<()> {
+    if !spec_decode_enabled() {
+        return Ok(());
+    }
     let MuseGpuState {
         dflash, session, ..
     } = gpu;
@@ -2754,7 +2763,7 @@ fn run_muse_gpu_token(
                     ..
                 } = &mut *gpu;
                 let session: &MuseGpuSession<'static> = session;
-                let mut dflash_opt = dflash.as_mut();
+                let mut dflash_opt = if spec_decode_enabled() { dflash.as_mut() } else { None };
                 let token_ids_dev = token_ids
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
@@ -2816,7 +2825,7 @@ fn run_muse_gpu_token(
                         gpu.cuda_graph = Some(exec);
                         // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
                         // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
-                        gpu.decode_graph_taps = gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
+                        gpu.decode_graph_taps = if spec_decode_enabled() { gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot()) } else { None };
                     } else {
                         gpu.graph = GraphStateMachine::new();
                         gpu.decode_graph_taps = None;
@@ -3262,7 +3271,7 @@ fn run_muse_gpu_spec_window(
                 let logits_dev = logits_dev
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-                let mut dflash_opt = dflash.as_mut();
+                let mut dflash_opt = if spec_decode_enabled() { dflash.as_mut() } else { None };
                 session.capture_verify_graph(|session| {
                     session.embed_tokens_device(
                         rows as usize,
@@ -3344,8 +3353,9 @@ fn run_muse_gpu_spec_window(
                     } else {
                         // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
                         // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
-                        gpu.verify_graph_taps =
-                            gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
+                        gpu.verify_graph_taps = if spec_decode_enabled() {
+                            gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot())
+                        } else { None };
                     }
                 }
                 Err(err) => {
@@ -3840,7 +3850,7 @@ fn run_muse_gpu_tree_window(
                 let logits_dev = logits_dev
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-                let mut dflash_opt = dflash.as_mut();
+                let mut dflash_opt = if spec_decode_enabled() { dflash.as_mut() } else { None };
                 session.capture_tree_verify_graph(|session| {
                     session.embed_tokens_device(
                         rows,
@@ -3919,8 +3929,9 @@ fn run_muse_gpu_tree_window(
                         gpu.session.clear_tree_verify_graph();
                         gpu.tree_verify_graph_capture_failed = true;
                     } else {
-                        gpu.tree_verify_graph_taps =
-                            gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
+                        gpu.tree_verify_graph_taps = if spec_decode_enabled() {
+                            gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot())
+                        } else { None };
                     }
                 }
                 Err(err) => {

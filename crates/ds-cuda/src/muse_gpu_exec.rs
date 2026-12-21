@@ -2475,6 +2475,8 @@ impl<'a> MuseModules<'a> {
             "nvfp4_mma_m16_bf16_softcap_kernel",
             "nvfp4_mma_m16_n64_bf16_kernel",
             "nvfp4_mma_m16_n64_bf16_softcap_kernel",
+            "nvfp4_mma_m16_n64_dual_bf16_kernel",
+            "nvfp4_mma_m16_n64_qgkv_bf16_kernel",
             "nvfp4_mma_m32_n64_bf16_kernel",
             "nvfp4_mma_m32_n64_bf16_softcap_kernel",
             "nvfp4_zero_f32_kernel",
@@ -4995,12 +4997,24 @@ impl<'a> MuseGpuSession<'a> {
                     .event_record(&self.w8a8_events[spec.slot], &self.convert_stream)?;
             }
         }
+        let m16_proj_fusion = trace.valid_rows >= 1
+            && trace.valid_rows <= MUSE_VERIFY_GRAPH_ROWS
+            && (fused.is_some()
+                || trace.step_list().iter().any(|s| {
+                    matches!(
+                        s.kernel,
+                        MuseKernelId::Nvfp4GemvM1 | MuseKernelId::Nvfp4MmaM16
+                    )
+                }));
         let loop_result = (|| -> Result<(), MuseExecError> {
             for step in trace.step_list() {
-                if fused.is_some() && matches!(
+                if m16_proj_fusion && matches!(
                     step.tag,
                     MuseStepTag::AttnGateProj | MuseStepTag::KProj | MuseStepTag::VProj
                 ) {
+                    continue;
+                }
+                if m16_proj_fusion && step.tag == MuseStepTag::UpProj {
                     continue;
                 }
                 self.launch_step(step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some())?;
@@ -5628,6 +5642,191 @@ impl<'a> MuseGpuSession<'a> {
             | MuseStepTag::DownProj => {
                 if step.kernel == MuseKernelId::W8A8Projection {
                     return self.launch_w8a8_projection(step.tag, trace, bindings, cfg);
+                }
+                let m_fuse_ok = rows >= 1
+                    && rows <= 16
+                    && matches!(
+                        step.kernel,
+                        MuseKernelId::Nvfp4GemvM1 | MuseKernelId::Nvfp4MmaM16
+                    );
+                if m_fuse_ok && matches!(step.tag, MuseStepTag::QProj) {
+                    let q_dim = (cfg.num_q_heads * cfg.head_dim) as u32;
+                    let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as u32;
+                    let total_n = 2 * q_dim + 2 * kv_dim;
+                    let k = cfg.hidden_size;
+                    if total_n % 128 == 0
+                        && k % 256 == 0
+                        && bindings.attn_qgkv.packed != 0
+                        && bindings.attn_qgkv.scales != 0
+                        && bindings.q_rope_in != 0
+                        && bindings.attn_gate_out != 0
+                        && bindings.k_rope_in != 0
+                        && bindings.v_in != 0
+                    {
+                        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut w, 0, bindings.attn_qgkv.packed);
+                        set_ptr(&mut w, 1, bindings.attn_qgkv.scales);
+                        set_ptr(&mut w, 2, bindings.attn_norm_out);
+                        set_ptr(&mut w, 3, bindings.q_rope_in);
+                        set_ptr(&mut w, 4, bindings.attn_gate_out);
+                        set_ptr(&mut w, 5, bindings.k_rope_in);
+                        set_ptr(&mut w, 6, bindings.v_in);
+                        set_i32(&mut w, 7, rows);
+                        set_i32(&mut w, 8, k as i32);
+                        set_f32(&mut w, 9, bindings.attn_qgkv.tensor_scale);
+                        set_i32(&mut w, 10, q_dim as i32);
+                        set_i32(&mut w, 11, kv_dim as i32);
+                        return self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_mma_m16_n64_qgkv_bf16_kernel",
+                            [total_n / 128, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut w,
+                            12,
+                        );
+                    }
+                }
+                if m_fuse_ok
+                    && matches!(step.tag, MuseStepTag::GateProj)
+                    && bindings.proj(MuseProjection::Gate).input
+                        == bindings.proj(MuseProjection::Up).input
+                {
+                    let gate = bindings.proj(MuseProjection::Gate);
+                    let up = bindings.proj(MuseProjection::Up);
+                    let inter = cfg.intermediate_size;
+                    let k = cfg.hidden_size;
+                    if inter % 64 == 0
+                        && k % 256 == 0
+                        && gate.packed != 0
+                        && up.packed != 0
+                        && gate.output != 0
+                        && up.output != 0
+                    {
+                        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut w, 0, gate.packed);
+                        set_ptr(&mut w, 1, gate.scales);
+                        set_ptr(&mut w, 2, up.packed);
+                        set_ptr(&mut w, 3, up.scales);
+                        set_ptr(&mut w, 4, gate.input);
+                        set_ptr(&mut w, 5, gate.output);
+                        set_ptr(&mut w, 6, up.output);
+                        set_i32(&mut w, 7, rows);
+                        set_i32(&mut w, 8, inter as i32);
+                        set_i32(&mut w, 9, k as i32);
+                        set_f32(&mut w, 10, gate.tensor_scale);
+                        set_f32(&mut w, 11, up.tensor_scale);
+                        set_i32(&mut w, 12, 0); // same_matrix=false
+                        set_i32(&mut w, 13, 0);
+                        set_i32(&mut w, 14, 0);
+                        return self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_mma_m16_n64_dual_bf16_kernel",
+                            [inter / 64, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut w,
+                            15,
+                        );
+                    }
+                }
+                if m_fuse_ok && matches!(step.tag, MuseStepTag::OProj) {
+                    let proj = *bindings.proj(MuseProjection::O);
+                    let n = cfg.hidden_size;
+                    let k = cfg.num_q_heads * cfg.head_dim;
+                    let split_k = 3u32.min((k / 256).max(1));
+                    if n % 128 == 0
+                        && k % 256 == 0
+                        && k / 256 >= split_k
+                        && proj.packed != 0
+                        && proj.output != 0
+                    {
+                        let count = rows * n as i32;
+                        let mut zw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut zw, 0, proj.output);
+                        set_i32(&mut zw, 1, count);
+                        self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_zero_f32_kernel",
+                            [(count as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut zw,
+                            2,
+                        )?;
+                        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut w, 0, proj.packed);
+                        set_ptr(&mut w, 1, proj.scales);
+                        set_ptr(&mut w, 2, proj.packed);
+                        set_ptr(&mut w, 3, proj.scales);
+                        set_ptr(&mut w, 4, proj.input);
+                        set_ptr(&mut w, 5, proj.output);
+                        set_ptr(&mut w, 6, proj.output);
+                        set_i32(&mut w, 7, rows);
+                        set_i32(&mut w, 8, n as i32);
+                        set_i32(&mut w, 9, k as i32);
+                        set_f32(&mut w, 10, proj.tensor_scale);
+                        set_f32(&mut w, 11, proj.tensor_scale);
+                        set_i32(&mut w, 12, 1); // same_matrix=true
+                        set_i32(&mut w, 13, 0);
+                        set_i32(&mut w, 14, 0);
+                        return self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_mma_m16_n64_dual_bf16_kernel",
+                            [n / 128, split_k, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut w,
+                            15,
+                        );
+                    }
+                }
+                if m_fuse_ok
+                    && rows >= 2
+                    && matches!(step.tag, MuseStepTag::DownProj)
+                {
+                    let proj = *bindings.proj(MuseProjection::Down);
+                    let n = cfg.hidden_size;
+                    let k = cfg.intermediate_size;
+                    let split_k = 3u32.min((k / 256).max(1));
+                    if n % 64 == 0
+                        && k % 256 == 0
+                        && k / 256 >= split_k
+                        && proj.packed != 0
+                        && proj.output != 0
+                    {
+                        let count = rows * n as i32;
+                        let mut zw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut zw, 0, proj.output);
+                        set_i32(&mut zw, 1, count);
+                        self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_zero_f32_kernel",
+                            [(count as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut zw,
+                            2,
+                        )?;
+                        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut w, 0, proj.packed);
+                        set_ptr(&mut w, 1, proj.scales);
+                        set_ptr(&mut w, 2, proj.input);
+                        set_ptr(&mut w, 3, proj.output);
+                        set_i32(&mut w, 4, rows);
+                        set_i32(&mut w, 5, n as i32);
+                        set_i32(&mut w, 6, k as i32);
+                        set_f32(&mut w, 7, proj.tensor_scale);
+                        return self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_mma_m16_n64_bf16_kernel",
+                            [n / 64, split_k, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut w,
+                            8,
+                        );
+                    }
                 }
                 let slot = projection_slot(step.tag);
                 let (proj, n_rows, k) = if fused_qgkv && slot == MuseProjection::Q {
