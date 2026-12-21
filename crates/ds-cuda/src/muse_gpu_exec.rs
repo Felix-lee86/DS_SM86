@@ -3935,7 +3935,6 @@ impl<'a> MuseGpuSession<'a> {
         fused_qgkv: bool,
     ) -> Result<(), MuseExecError> {
         let mut grid = step.grid;
-        let mut symbol_override: Option<&'static str> = None;
         let kind = trace.layer_kind;
         let rows = trace.valid_rows as i32;
         // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
@@ -4023,11 +4022,6 @@ impl<'a> MuseGpuSession<'a> {
                     set_i32(&mut words, 5, n_rows as i32);
                     set_i32(&mut words, 6, k as i32);
                     set_f32(&mut words, 7, proj.tensor_scale);
-                    if step.kernel == MuseKernelId::Nvfp4VerifyM17 {
-                        // M<=17 검증도 BF16 Tensor Core m64 경로(그리드 n/16)로 실행한다.
-                        grid[0] = n_rows.div_ceil(16);
-                        symbol_override = Some("nvfp4_prefill_m64_kernel");
-                    }
                 }
             }
             MuseStepTag::PrepQ | MuseStepTag::PrepK => {
@@ -4210,13 +4204,8 @@ impl<'a> MuseGpuSession<'a> {
         }
 
         self.launch_symbol(
-            self.modules.module_for(step.kernel),
-            symbol_override.unwrap_or(step.symbol),
-            grid,
-            step.block,
-            step.shared_mem_bytes,
-            &mut words,
-            arg_count,
+            self.modules.module_for(step.kernel), step.symbol, grid, step.block,
+            step.shared_mem_bytes, &mut words, arg_count,
         )
     }
 }

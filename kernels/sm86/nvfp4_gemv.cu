@@ -178,6 +178,7 @@ __device__ __forceinline__ void prefill_m64_impl(
     if (row >= n) return;
     const int r = lane >> 2;
     const int c = lane & 3;
+    const int nb = (m + 7) >> 3;  // 실제 M에 필요한 8행 타일만 계산(나머지 MMA 생략)
     float acc[8][4] = {};
     for (int j = 4*warp + c; j < k / 8; j += 4*warps) {
         unsigned a[2][4];
@@ -194,6 +195,7 @@ __device__ __forceinline__ void prefill_m64_impl(
         }
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
+            if (b >= nb) continue;
             const int token = b*8 + r;
             const uint4 x4 = token < m
                 ? __ldg(reinterpret_cast<const uint4*>(x) + token * (k / 8) + j)
