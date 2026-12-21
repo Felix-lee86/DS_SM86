@@ -143,11 +143,13 @@ impl DflashDrafter {
         if k == 0 {
             return drafts;
         }
-        // 직전 문맥의 마지막 bigram과 같은 패턴이 과거에 있었다면 그 연속을 제안한다.
+        // 루트 토큰까지 포함한 마지막 bigram `(history.last, root_token)`과 같은
+        // 패턴이 과거에 있었다면 그 뒤 연속을 제안한다. `history[i+2]`는 루트
+        // 자신이 아니라 루트 다음에 올 토큰이다.
         if self.history.len() >= 2 {
-            let tail = [self.history[self.history.len() - 2], self.history[self.history.len() - 1]];
-            for i in (0..self.history.len().saturating_sub(2)).rev() {
-                if self.history[i] == tail[0] && self.history[i + 1] == tail[1] {
+            let last = self.history[self.history.len() - 1];
+            for i in (0..self.history.len() - 1).rev() {
+                if self.history[i] == last && self.history[i + 1] == root_token {
                     let mut j = i + 2;
                     while drafts.len() < k && j < self.history.len() {
                         drafts.push(self.history[j]);
@@ -239,5 +241,16 @@ mod tests {
         assert_eq!(committed_spec_tokens(7, &result), vec![7, 9, 9]);
         // 거절/보너스 토큰은 커밋 열에 포함되지 않는다.
         assert!(!committed_spec_tokens(7, &result).contains(&42));
+    }
+
+    #[test]
+    fn drafter_predicts_after_root_not_root_itself() {
+        let mut drafter = DflashDrafter::default();
+        // 과거에 (2,3) 뒤에 4,5가 이어졌다.
+        drafter.record_committed(&[1, 2, 3, 4, 5, 1, 2]);
+        // 현재 루트 3은 이력 마지막 2 뒤에 온 토큰이다.
+        let drafts = drafter.propose(3, 3);
+        // 수정 전에는 (1,2) 뒤의 3(루트 자신)을 뽑았으나, 이제는 루트 다음 4,5를 뽑는다.
+        assert_eq!(drafts, vec![4, 5, 1]);
     }
 }
