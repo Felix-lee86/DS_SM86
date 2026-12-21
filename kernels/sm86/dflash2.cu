@@ -328,9 +328,9 @@ extern "C" __global__ void dflash_attn_kernel(
 
 // ------------------------------------------------------------------ BF16 GEMM
 
-// 블록 1개가 출력 채널 n 1개를 담당한다. 가중치 행 [n][k]을 공유
-// 메모리에 1회만 적재한 뒤 모든 m 행에 재사용해 conv/selector의 중복
-// 가중치 읽기를 없앤다. k <= 8192.
+// 블록 1개가 출력 채널 n 1개를 담당한다(512스레드 = 16워프, 워프당 한 m행).
+// 가중치 행 [n][k]을 공유 메모리에 1회만 적재한 뒤 15~16개 m 행이 병렬로
+// 재사용해 conv/selector의 중복 가중치 읽기와 m별 블록 동기화를 없앤다. k <= 8192.
 extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -339,24 +339,29 @@ extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     int32_t n_rows,
     int32_t k
 ) {
-    __shared__ float red[32];
     __shared__ __nv_bfloat16 wsh[8192];
     const int32_t n = static_cast<int32_t>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
     if (n >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
     const __nv_bfloat16* wr = w + static_cast<int64_t>(n) * k;
     for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
         wsh[i] = wr[i];
     }
     __syncthreads();
-    for (int32_t m = 0; m < m_rows; ++m) {
+    for (int32_t m = warp; m < m_rows; m += nwarps) {
         const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
         float sum = 0.0f;
-        for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
+        for (int i = lane; i < k; i += 32) {
             sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wsh[i]), sum);
         }
-        sum = dflash_block_sum(sum, red, tid);
-        if (tid == 0) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0) {
             out[static_cast<int64_t>(m) * n_rows + n] = sum;
         }
     }

@@ -2914,9 +2914,16 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
         // M17 배치 LM-head도 m64 경로(그리드 vocab/16)와 소프트캡을 사용한다.
+        let lm_symbol = if rows <= 16 {
+            "nvfp4_lm_head_m16_softcap_kernel"
+        } else if rows <= 24 {
+            "nvfp4_lm_head_m24_softcap_kernel"
+        } else {
+            "nvfp4_lm_head_m64_softcap_kernel"
+        };
         self.launch_symbol(
             &self.modules.gemv,
-            "nvfp4_lm_head_m64_softcap_kernel",
+            lm_symbol,
             [vocab / 16, 1, 1],
             [256, 1, 1],
             0,
@@ -3935,8 +3942,18 @@ impl<'a> MuseGpuSession<'a> {
         fused_qgkv: bool,
     ) -> Result<(), MuseExecError> {
         let mut grid = step.grid;
+        let mut symbol_override: Option<&'static str> = None;
         let kind = trace.layer_kind;
         let rows = trace.valid_rows as i32;
+        if step.kernel == MuseKernelId::Nvfp4PrefillM64 {
+            symbol_override = Some(if rows <= 16 {
+                "nvfp4_prefill_m16_kernel"
+            } else if rows <= 24 {
+                "nvfp4_prefill_m24_kernel"
+            } else {
+                "nvfp4_prefill_m64_kernel"
+            });
+        }
         // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
         // 키당 __syncthreads 2회의 attn_consume_cell_i8 대신 fast causal 경로를 탄다.
         let mask = if cfg.head_dim != 128 {
@@ -4204,8 +4221,13 @@ impl<'a> MuseGpuSession<'a> {
         }
 
         self.launch_symbol(
-            self.modules.module_for(step.kernel), step.symbol, grid, step.block,
-            step.shared_mem_bytes, &mut words, arg_count,
+            self.modules.module_for(step.kernel),
+            symbol_override.unwrap_or(step.symbol),
+            grid,
+            step.block,
+            step.shared_mem_bytes,
+            &mut words,
+            arg_count,
         )
     }
 }
@@ -4468,9 +4490,16 @@ impl<'a> DflashGpuState<'a> {
         set_i32(&mut words, 5, n as i32);
         set_i32(&mut words, 6, k as i32);
         set_f32(&mut words, 7, binding.tensor_scale);
+        let symbol = if m <= 16 {
+            "nvfp4_prefill_m16_kernel"
+        } else if m <= 24 {
+            "nvfp4_prefill_m24_kernel"
+        } else {
+            MuseKernelId::Nvfp4PrefillM64.symbol()
+        };
         session.launch_symbol(
             &session.modules.gemv,
-            MuseKernelId::Nvfp4PrefillM64.symbol(),
+            symbol,
             [(n / 16) as u32, 1, 1],
             [256, 1, 1],
             0,
@@ -4901,7 +4930,7 @@ impl<'a> DflashGpuState<'a> {
                     session,
                     MuseKernelId::DflashBf16Gemm,
                     [dyn_dim as u32, 1, 1],
-                    [256, 1, 1],
+                    [512, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -5133,7 +5162,7 @@ impl<'a> DflashGpuState<'a> {
                     session,
                     MuseKernelId::DflashBf16Gemm,
                     [dyn_dim as u32, 1, 1],
-                    [256, 1, 1],
+                    [512, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -5303,7 +5332,7 @@ impl<'a> DflashGpuState<'a> {
                 session,
                 MuseKernelId::DflashBf16Gemm,
                 [rank as u32, 1, 1],
-                [256, 1, 1],
+                [512, 1, 1],
                 &mut w,
                 6,
             )?;
