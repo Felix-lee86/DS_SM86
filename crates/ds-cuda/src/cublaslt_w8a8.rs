@@ -65,8 +65,8 @@ type CublasLtMatmulAlgoGetHeuristicFn = unsafe extern "C" fn(
     CublasLtMatrixLayout,
     CublasLtMatrixLayout,
     CublasLtMatmulPreference,
-    *mut c_void,
     i32,
+    *mut c_void,
     *mut i32,
 ) -> i32;
 type CublasLtMatmulFn = unsafe extern "C" fn(
@@ -586,8 +586,8 @@ impl CublasLtW8A8 {
                 c_guard.layout,
                 d_guard.layout,
                 pref_guard.pref,
-                heuristic.0.as_mut_ptr() as *mut c_void,
                 1,
+                heuristic.0.as_mut_ptr() as *mut c_void,
                 &mut returned,
             ),
         )?;
