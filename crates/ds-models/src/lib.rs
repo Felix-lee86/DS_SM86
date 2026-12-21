@@ -5,6 +5,7 @@
 pub mod contract;
 pub mod engine;
 pub mod models;
+pub mod spec_decode;
 
 pub use engine::{
     muse_decode_graph_eligible, muse_gpu_available, CompletionStats, ExecutionBackend,

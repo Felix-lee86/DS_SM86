@@ -2242,6 +2242,159 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// 투기적 검증 창(`rows=M=K+1 <= 17`)의 최종 RMSNorm → NVFP4 LM-head
+    /// 배치 GEMM(`nvfp4_verify_m17_lut_kernel`)을 스트림에 제출한다.
+    ///
+    /// `hidden_in`은 `[rows, hidden_dim]` FP32 잔차, `norm_out`은 동일 형상의
+    /// BF16 정규화 출력이며, `logits_dev`는 `[rows, vocab]` FP32 버퍼다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_final_norm_and_lm_head_batch_kernels(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        rows: u32,
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0 || rows as usize > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "검증 배치 행 수 오류: {rows} (1..={MAX_STEP_ROWS})"
+            )));
+        }
+        let total_logits = (rows as usize)
+            .checked_mul(vocab as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MuseExecError::InvalidConfig("배치 로짓 크기 오버플로".into()))?;
+        if logits_dev.len() < total_logits {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "배치 로짓 디바이스 버퍼 부족: {} < {total_logits}",
+                logits_dev.len()
+            )));
+        }
+        if hidden_in == 0
+            || output_norm_weight == 0
+            || norm_out == 0
+            || output_packed == 0
+            || output_scales == 0
+            || !eps.is_finite()
+            || !tensor_scale.is_finite()
+        {
+            return Err(MuseExecError::InvalidConfig(
+                "배치 최종 norm/LM-head 인자 오류".into(),
+            ));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+
+        let mut norm_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut norm_words, 0, hidden_in);
+        set_ptr(&mut norm_words, 1, output_norm_weight);
+        set_ptr(&mut norm_words, 2, norm_out);
+        set_i32(&mut norm_words, 3, rows as i32);
+        set_i32(&mut norm_words, 4, hidden_dim as i32);
+        set_f32(&mut norm_words, 5, eps);
+        set_i32(&mut norm_words, 6, 0);
+        self.launch_symbol(
+            &self.modules.rmsnorm,
+            MuseKernelId::RmsNormBf16Centered.symbol(),
+            [rows, 1, 1],
+            [RMSNORM_BLOCK_THREADS, 1, 1],
+            RMSNORM_SHARED_BYTES,
+            &mut norm_words,
+            7,
+        )?;
+
+        let mut lm_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut lm_words, 0, output_packed);
+        set_ptr(&mut lm_words, 1, output_scales);
+        set_ptr(&mut lm_words, 2, norm_out);
+        set_ptr(&mut lm_words, 3, logits_dev.as_raw());
+        set_i32(&mut lm_words, 4, rows as i32);
+        set_i32(&mut lm_words, 5, vocab as i32);
+        set_i32(&mut lm_words, 6, hidden_dim as i32);
+        set_f32(&mut lm_words, 7, tensor_scale);
+        self.launch_symbol(
+            &self.modules.gemv,
+            MuseKernelId::Nvfp4VerifyM17.symbol(),
+            [vocab, 1, 1],
+            [NVFP4_BLOCK_THREADS, 1, 1],
+            0,
+            &mut lm_words,
+            8,
+        )?;
+        Ok(())
+    }
+
+    /// `[rows, vocab]` 로짓을 비동기 D2H 후 스트림을 동기화한다.
+    pub fn copy_logits_rows_d2h_and_sync(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        logits_host: &mut [f32],
+        rows: u32,
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let total = (rows as usize)
+            .checked_mul(vocab as usize)
+            .ok_or_else(|| MuseExecError::InvalidConfig("배치 로짓 원소 수 오버플로".into()))?;
+        let bytes = total
+            .checked_mul(4)
+            .ok_or_else(|| MuseExecError::InvalidConfig("배치 로짓 바이트 오버플로".into()))?;
+        if logits_dev.len() < bytes || logits_host.len() < total {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "배치 로짓 버퍼 부족: dev {} < {bytes}, host {} < {total}",
+                logits_dev.len(),
+                logits_host.len()
+            )));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        // SAFETY: logits_host 길이를 total 이상으로 위에서 검증했다.
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(logits_host.as_mut_ptr().cast::<u8>(), bytes)
+        };
+        self.driver
+            .memcpy_d2h_async(dst_bytes, logits_dev, &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// 검증 배치 최종 RMSNorm + LM-head + FP32 로짓 D2H.
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_norm_and_lm_head_batch(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        logits_host: &mut [f32],
+        rows: u32,
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        self.enqueue_final_norm_and_lm_head_batch_kernels(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            output_packed,
+            output_scales,
+            logits_dev,
+            rows,
+            hidden_dim,
+            vocab,
+            eps,
+            tensor_scale,
+        )?;
+        self.copy_logits_rows_d2h_and_sync(logits_dev, logits_host, rows, vocab)
+    }
+
     /// 최종 RMSNorm(`output_norm.weight`) → NVFP4 LM-head GEMV → FP32 logits D2H.
     ///
     /// GPU 할당을 수행하지 않으며, 호출자가 선할당한 디바이스 로짓 버퍼와 호스트

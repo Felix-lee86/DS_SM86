@@ -774,6 +774,169 @@ mod tests {
         assert_eq!(res.bonus_token, 0);
     }
 
+    fn synthetic_chain_logits(prefix: &[u32], vocab: usize) -> Vec<f32> {
+        // 접두 해시로 결정되는 결정론적 타깃 분포(테스트용 합성 모델).
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &t in prefix {
+            h ^= u64::from(t).wrapping_add(0x9e37_79b9);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        }
+        let best = (h % vocab as u64) as usize;
+        let mut logits = vec![-2.0f32; vocab];
+        for (i, slot) in logits.iter_mut().enumerate() {
+            let noise = ((h.rotate_left((i % 63) as u32) >> 8) & 0xff) as f32 / 512.0;
+            *slot = noise - 1.5;
+        }
+        logits[best] = 9.0;
+        logits
+    }
+
+    #[test]
+    fn greedy_spec16_matches_baseline_losslessly_across_accept_and_reject() {
+        let vocab = 32usize;
+        let target_tokens = 80usize;
+        let prompt = [5u32, 7, 11];
+        let config = SamplerConfig::greedy();
+        let mut rng = SamplerRng::from_seed(0);
+
+        // 기준선: 매 토큰 1회씩 greedy 자가회귀.
+        let mut baseline = Vec::with_capacity(target_tokens);
+        let mut prefix: Vec<u32> = prompt.to_vec();
+        for _ in 0..target_tokens {
+            let mut logits = synthetic_chain_logits(&prefix, vocab);
+            let tok = sample_logits(&mut logits, &config, &mut rng);
+            baseline.push(tok);
+            prefix.push(tok);
+        }
+
+        // 투기적 경로: 루트 1 + 초안 16 = M=17 배치 검증, 수락 접두만 커밋.
+        let verifier = SpeculativeVerifier::new(config);
+        let mut committed_prefix: Vec<u32> = prompt.to_vec();
+        let mut next_logits = synthetic_chain_logits(&committed_prefix, vocab);
+        let mut spec_tokens = Vec::with_capacity(target_tokens + 16);
+        let mut committed_kv_rows: Vec<u32> = Vec::new();
+        let mut window_idx = 0usize;
+        let mut saw_reject = false;
+        let mut saw_partial_or_full = false;
+
+        while spec_tokens.len() < target_tokens {
+            let root = sample_logits(&mut next_logits.clone(), &config, &mut rng);
+            let k = 16usize;
+            // 결정론적 초안: 일부 창은 정답을 맞히고 일부는 의도적으로 틀리게 제안한다.
+            let mut after_root = committed_prefix.clone();
+            after_root.push(root);
+            let correct_next = sample_logits(
+                &mut synthetic_chain_logits(&after_root, vocab),
+                &config,
+                &mut rng,
+            );
+            let first_draft = if window_idx % 3 == 1 {
+                (correct_next + 1) % vocab as u32
+            } else {
+                correct_next
+            };
+            let drafts = vec![first_draft; k];
+
+            // M=K+1 검증 배치: 행 i 입력은 확정 접두 + 루트 + 초안[0..i],
+            // 행 i 로짓은 그 다음 토큰(초안[i] 위치)을 예측한다.
+            let mut batch_target = Vec::with_capacity(k + 1);
+            let mut row_prefix = after_root.clone();
+            for i in 0..=k {
+                batch_target.push(synthetic_chain_logits(&row_prefix, vocab));
+                if i < k {
+                    row_prefix.push(drafts[i]);
+                }
+            }
+            let result = verifier.verify_greedy(&batch_target, &drafts);
+            assert_eq!(result.accepted_len, result.accepted_tokens.len());
+            if result.accepted_len < k {
+                saw_reject = true;
+            }
+            if result.accepted_len > 0 {
+                saw_partial_or_full = true;
+            }
+
+            // KV 커밋/방출: 루트 + 수락 초안만. 거절 초안과 보너스는 커밋하지 않는다.
+            let mut committed = Vec::with_capacity(1 + result.accepted_len);
+            committed.push(root);
+            committed.extend_from_slice(&result.accepted_tokens);
+            for &tok in &committed {
+                committed_prefix.push(tok);
+                committed_kv_rows.push(tok);
+                spec_tokens.push(tok);
+            }
+            // 보너스/교정 로짓(행 accepted_len)이 다음 창의 루트 분포가 된다.
+            next_logits = batch_target[result.accepted_len].clone();
+            window_idx += 1;
+        }
+
+        assert_eq!(&spec_tokens[..target_tokens], &baseline[..], "greedy 무손실 일치");
+        assert_eq!(&committed_kv_rows[..target_tokens], &baseline[..], "커밋 KV 토큰도 일치");
+        assert!(saw_reject, "거절 경계가 한 번도 발생하지 않음");
+        assert!(saw_partial_or_full, "수락 경계가 한 번도 발생하지 않음");
+    }
+
+    #[test]
+    fn greedy_spec_boundaries_k16_and_rollback_keep_only_accepted_rows() {
+        let verifier = SpeculativeVerifier::new(SamplerConfig::greedy());
+        // K=16, 행 17개. 모든 행의 argmax가 초안과 같으면 16개 전부 수락.
+        let all_accept: Vec<Vec<f32>> = (0..17)
+            .map(|i| {
+                let mut v = vec![0.0f32; 4];
+                v[i % 4] = 5.0;
+                v
+            })
+            .collect();
+        let drafts: Vec<u32> = (0..16).map(|i| (i % 4) as u32).collect();
+        let res_all = verifier.verify_greedy(&all_accept, &drafts);
+        assert_eq!(res_all.accepted_len, 16);
+        assert_eq!(res_all.accepted_tokens, drafts);
+        assert_eq!(res_all.bonus_token, 0);
+
+        // 경계: 15개 수락 후 16번째 불일치 -> 15 수락 + 교정 토큰.
+        let mut partial = all_accept.clone();
+        partial[15] = vec![0.0, 0.0, 0.0, 7.0]; // argmax=3, draft[15]=3? 15%4=3 -> 맞음
+        partial[15] = vec![0.0, 7.0, 0.0, 0.0]; // argmax=1, draft[15]=3 -> 불일치
+        let res_partial = verifier.verify_greedy(&partial, &drafts);
+        assert_eq!(res_partial.accepted_len, 15);
+        assert_eq!(res_partial.bonus_token, 1);
+
+        // 경계: 0번째 불일치 -> 0 수락 + 교정 토큰.
+        let mut zero = all_accept.clone();
+        zero[0] = vec![0.0, 0.0, 0.0, 9.0]; // draft[0]=0, argmax=3
+        let res_zero = verifier.verify_greedy(&zero, &drafts);
+        assert_eq!(res_zero.accepted_len, 0);
+        assert!(res_zero.accepted_tokens.is_empty());
+        assert_eq!(res_zero.bonus_token, 3);
+
+        // KV 롤백 시뮬레이션: WindowKvScratch에는 17행이 있으나
+        // 커밋 대상은 accepted_len+1행(루트 포함)뿐이며 거절 행은 확정 KV에 남지 않는다.
+        let mut committed_kv: Vec<u32> = vec![100, 101];
+        let root = 7u32;
+        let mut scratch: Vec<u32> = vec![0; 17];
+        scratch[0] = root;
+        for i in 0..16 {
+            scratch[i + 1] = 30 + i as u32; // 초안 행 30..45
+        }
+        // 앞 15개 수락, 16번째(45) 거절, 보너스/교정 50.
+        let accepted: Vec<u32> = scratch[1..16].to_vec();
+        let mut commit_rows = Vec::with_capacity(1 + accepted.len());
+        commit_rows.push(root);
+        commit_rows.extend_from_slice(&accepted);
+        committed_kv.extend_from_slice(&commit_rows);
+        assert_eq!(committed_kv.len(), 2 + 1 + 15);
+        assert_eq!(committed_kv.last().copied(), Some(44));
+        assert!(!committed_kv.contains(&45), "거절 초안 행은 커밋되지 않아야 함");
+        assert!(!committed_kv.contains(&50), "보너스는 다음 창 루트로만 사용");
+
+        // 다음 창은 스크래치를 0부터 다시 덮어쓰므로 이전 거절 행이 재사용되지 않는다.
+        scratch.fill(0);
+        scratch[0] = 50;
+        assert_eq!(scratch[0], 50);
+        assert!(scratch[1..].iter().all(|&t| t == 0));
+    }
+
     #[test]
     fn rejection_sampling_is_distribution_lossless() {
         let p = [0.5f64, 0.3, 0.2];

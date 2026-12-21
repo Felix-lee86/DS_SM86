@@ -16,7 +16,7 @@ use ds_cuda::{
     qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver,
     CudaGraphExec, DeviceBuf, GenerationArena, GraphBucket, GraphStateMachine, MuseExecError,
     MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN,
+    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE,
 };
@@ -26,6 +26,9 @@ use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionS
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
+use crate::spec_decode::{
+    committed_spec_tokens, effective_draft_tokens, spec_decode_enabled, DflashDrafter,
+};
 
 /// 추론 엔진 실행 백엔드.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +128,8 @@ struct MuseGpuState {
     graph: GraphStateMachine,
     /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
     graph_capture_failed: bool,
+    /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
+    drafter: DflashDrafter,
     executor: Box<MuseGpuExecutor>,
 }
 
@@ -152,6 +157,7 @@ impl MuseGpuState {
             cuda_graph: None,
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
+            drafter: DflashDrafter::default(),
             executor,
         })
     }
@@ -232,12 +238,15 @@ impl MuseGpuState {
             })?)
         };
         // 추론 루프 내 GPU/호스트 동적 할당 0회: 토큰 ID와 로짓 버퍼를 여기서 1회 선할당.
+        // 로짓 버퍼는 M=1 1행과 투기적 검증 M=K+1(<=17)행을 모두 수용한다.
         let token_ids = allocate_device(u64::from(MUSE_PREFILL_BATCH_ROWS) * 4, "토큰 ID")?;
+        let logits_rows = MAX_STEP_ROWS as u64;
         let logits_bytes = MUSE_VOCAB_SIZE
-            .checked_mul(4)
+            .checked_mul(logits_rows)
+            .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| "Muse 로짓 버퍼 크기 오버플로".to_string())?;
         let logits_dev = allocate_device(logits_bytes, "로짓")?;
-        let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE)
+        let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
             .map_err(|_| "Muse 로짓 원소 수가 usize 범위를 초과".to_string())?;
 
         *self.executor.arena_mut() = arena;
@@ -822,6 +831,7 @@ impl InferenceEngine {
                     muse_gpu,
                     runtime,
                     sampler,
+                    verifier,
                     tokenizer,
                     debug_logits_logged,
                     ..
@@ -864,7 +874,39 @@ impl InferenceEngine {
                     );
                     *debug_logits_logged = true;
                 }
+                let draft_k = effective_draft_tokens(
+                    plan.meta.spec_draft_tokens as usize,
+                    position,
+                    plan.memory.max_context,
+                );
+                let spec_active = spec_decode_enabled()
+                    && sampler.config.is_greedy()
+                    && draft_k > 0;
+                if spec_active {
+                    let drafts = gpu.drafter.propose(next_token, draft_k);
+                    let verified = run_muse_gpu_spec_window(
+                        gpu,
+                        plan,
+                        position,
+                        next_token,
+                        &drafts,
+                        verifier,
+                    )?;
+                    let committed = committed_spec_tokens(next_token, &verified);
+                    let commit_rows = verified.accepted_len as u32 + 1;
+                    state.committed_kv_len = state
+                        .committed_kv_len
+                        .checked_add(commit_rows)
+                        .ok_or_else(|| EngineError::InvalidConfig("디코드 위치 오버플로".into()))?;
+                    gpu.drafter.record_committed(&committed);
+                    return Ok(ds_core::CommittedWindow {
+                        tokens: committed,
+                        accepted_draft_tokens: verified.accepted_len as u32,
+                        proposed_draft_tokens: drafts.len() as u32,
+                    });
+                }
                 run_muse_gpu_token(gpu, plan, next_token, position, debug_env)?;
+                gpu.drafter.record_committed(&[next_token]);
                 state.committed_kv_len = state
                     .committed_kv_len
                     .checked_add(1)
@@ -921,6 +963,7 @@ impl InferenceEngine {
             let batch_enabled = gpu.session.batch_prefill_capable(
                 MUSE_PREFILL_MIN_BATCH_TOKENS,
             );
+            gpu.drafter.record_committed(chunk_tokens);
             let mut offset = 0usize;
             while offset < chunk_tokens.len() {
                 let position = start_pos
@@ -1730,6 +1773,199 @@ fn run_muse_gpu_token(
     Ok(())
 }
 
+/// Muse DFlash 투기적 검증 창(`루트 1 + 초안 K`, `M=K+1 <= 17`)을 1회 배치로 실행한다.
+///
+/// - 고정 `StepMeta::tree_verify`와 선할당 `WindowKvScratch`만 사용한다.
+/// - 모든 레이어를 `nvfp4_verify_m17_lut_kernel` 경로로 1회 포워드한 뒤,
+///   `nvfp4_verify_m17_lut_kernel` LM-head로 `M`행 로짓을 한 번에 계산한다.
+/// - 거절 초안 행은 스크래치에만 존재하며 커밋하지 않는다(롤백 복사 0회).
+/// - 수락 행(`루트 + accepted`)만 각 레이어 확정 KV로 커밋하고,
+///   다음 창 루트 분포를 위해 `accepted` 위치의 타깃 로짓을 0행으로 옮긴다.
+fn run_muse_gpu_spec_window(
+    gpu: &mut MuseGpuState,
+    plan: &MuseExecutionPlan,
+    position: u32,
+    root_token: u32,
+    drafts: &[u32],
+    verifier: &SpeculativeVerifier,
+) -> Result<ds_core::VerifyResult> {
+    if !gpu.weights_loaded() {
+        return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
+    }
+    let k = drafts.len();
+    if k == 0 || k > MAX_STEP_ROWS - 1 {
+        return Err(EngineError::InvalidConfig(format!(
+            "투기적 초안 수 오류: {k} (1..={})",
+            MAX_STEP_ROWS - 1
+        )));
+    }
+    let rows = (k + 1) as u32;
+    let meta = StepMeta::try_tree_verify(position, k as u32)
+        .map_err(|err| EngineError::Gpu(format!("Muse 검증 StepMeta 실패: {err}")))?;
+    if u64::from(meta.max_pos) >= u64::from(plan.memory.max_context) {
+        return Err(EngineError::InvalidConfig(format!(
+            "Muse 검증 위치 {} >= max_context {}",
+            meta.max_pos, plan.memory.max_context
+        )));
+    }
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu
+            .pinned_host
+            .as_ref()
+            .map_or(0, |buf| buf.as_ptr() as u64),
+    };
+    let bindings0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+    gpu.session
+        .write_step_positions(
+            &meta.pos[..rows as usize],
+            &meta.tree_mask[..rows as usize],
+            &bindings0,
+        )
+        .map_err(|err| EngineError::Gpu(format!("Muse 검증 위치 H2D 실패: {err}")))?;
+
+    let hidden_dim = plan.meta.hidden_size;
+    let vocab = MUSE_VOCAB_SIZE as u32;
+    let (
+        embed_packed,
+        embed_scales,
+        embed_tensor_scale,
+        output_norm_ptr,
+        lm_head_ptr,
+        lm_head_scales_ptr,
+        lm_head_tensor_scale,
+    ) = {
+        let weights = gpu
+            .weights
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
+        (
+            weights.embedding_ptr,
+            weights.embedding_scales_ptr,
+            weights.embedding_tensor_scale,
+            weights.output_norm_ptr,
+            weights.lm_head_ptr,
+            weights.lm_head_scales_ptr,
+            weights.lm_head_tensor_scale,
+        )
+    };
+
+    let mut token_ids = [0i32; MAX_STEP_ROWS];
+    token_ids[0] = root_token as i32;
+    for (slot, &token) in token_ids[1..].iter_mut().zip(drafts.iter()) {
+        *slot = token as i32;
+    }
+    {
+        let token_ids_dev = gpu
+            .token_ids
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+        gpu.session
+            .embed_tokens(
+                &token_ids[..rows as usize],
+                token_ids_dev,
+                embed_packed,
+                embed_scales,
+                bindings0.attn_norm_in,
+                vocab,
+                hidden_dim,
+                embed_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse 검증 임베딩 실패: {err}")))?;
+    }
+
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let bindings = if layer == 0 {
+            bindings0
+        } else {
+            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+        };
+        gpu.session
+            .launch_layer(layer_plan.kind, &meta, &bindings)
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse 검증 레이어 {layer} 실행 실패: {err}"))
+            })?;
+    }
+
+    let stride = MUSE_VOCAB_SIZE as usize;
+    let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(stride);
+    let host_len = (rows as usize)
+        .checked_mul(stride)
+        .ok_or_else(|| EngineError::InvalidConfig("Muse 검증 로짓 호스트 크기 오버플로".into()))?;
+    if gpu.logits_host.len() < host_len {
+        return Err(EngineError::Gpu("Muse 검증 로짓 호스트 버퍼 부족".into()));
+    }
+    {
+        let logits_dev = gpu
+            .logits_dev
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+        gpu.session
+            .final_norm_and_lm_head_batch(
+                bindings0.attn_norm_in,
+                output_norm_ptr,
+                bindings0.attn_norm_out,
+                lm_head_ptr,
+                lm_head_scales_ptr,
+                logits_dev,
+                &mut gpu.logits_host[..host_len],
+                rows,
+                hidden_dim,
+                vocab,
+                bindings0.eps,
+                lm_head_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}")))?;
+    }
+
+    let verified = {
+        let target_logits: Vec<&[f32]> = (0..rows as usize)
+            .map(|row| {
+                let start = row * stride;
+                &gpu.logits_host[start..start + sample_len]
+            })
+            .collect();
+        verifier.verify_greedy(&target_logits, drafts)
+    };
+
+    // 거절 행은 WindowKvScratch에만 남기므로 롤백 복사가 필요 없다.
+    // 수락 경로(루트 + accepted)만 확정 KV로 커밋한다.
+    let commit_rows = verified.accepted_len as u32 + 1;
+    let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
+        .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let bindings = if layer == 0 {
+            bindings0
+        } else {
+            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+        };
+        gpu.session
+            .commit_batch_kv_rows(
+                layer_plan.kind,
+                position,
+                commit_rows,
+                cell_bytes,
+                &bindings,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse 검증 KV 커밋 레이어 {layer} 실패: {err}"))
+            })?;
+    }
+
+    // 다음 창은 accepted 위치의 보너스/교정 로짓을 루트 분포로 사용한다.
+    let src = verified.accepted_len * stride;
+    gpu.logits_host.copy_within(src..src + stride, 0);
+    Ok(verified)
+}
+
 fn validate_muse_gpu_layers(position: u32) -> Result<()> {
     let meta = StepMeta::single(position);
     for layer in 0..MUSE_NUM_LAYERS {
@@ -2322,6 +2558,55 @@ mod tests {
         assert_eq!(all_nan.nan_count, 2);
         assert!(all_nan.min.is_nan() && all_nan.max.is_nan());
         assert!(all_nan.top5.is_empty());
+    }
+
+    #[test]
+    fn spec_decode_contract_caps_k_and_commits_only_accepted_rows() {
+        // 기본 off, `1`에서만 on.
+        assert!(!crate::spec_decode::spec_decode_enabled_from(None));
+        assert!(!crate::spec_decode::spec_decode_enabled_from(Some("0")));
+        assert!(crate::spec_decode::spec_decode_enabled_from(Some("1")));
+
+        // K는 최대 16, 검증 배치 마지막 위치가 max_context 미만이어야 한다.
+        assert_eq!(effective_draft_tokens(16, 0, 128), 16);
+        assert_eq!(effective_draft_tokens(32, 0, 128), 16);
+        assert_eq!(effective_draft_tokens(16, 125, 128), 2);
+        assert_eq!(effective_draft_tokens(16, 127, 128), 0);
+
+        // M=17 체인 검증 메타와 수락/거절 경계.
+        let meta = StepMeta::try_tree_verify(1000, 16).unwrap();
+        assert_eq!(meta.valid_rows, 17);
+        assert_eq!(meta.max_pos, 1016);
+        let drafts: Vec<u32> = (0..16).map(|i| i as u32).collect();
+        let mut target: Vec<Vec<f32>> = (0..17)
+            .map(|i| {
+                let mut row = vec![0.0f32; 32];
+                let winner = if i == 16 { 9 } else { drafts[i] as usize };
+                row[winner] = 5.0;
+                row
+            })
+            .collect();
+        let verifier = SpeculativeVerifier::new(SamplerConfig::greedy());
+        let full = verifier.verify_greedy(&target, &drafts);
+        assert_eq!(full.accepted_len, 16);
+        assert_eq!(committed_spec_tokens(7, &full).len(), 17);
+        assert_eq!(full.bonus_token, 9);
+
+        // 16번째 위치 거절 시 앞 15개만 커밋하고 16번째 초안은 커밋되지 않는다.
+        target[15] = vec![0.0; 32];
+        target[15][20] = 5.0;
+        let partial = verifier.verify_greedy(&target, &drafts);
+        assert_eq!(partial.accepted_len, 15);
+        assert_eq!(partial.bonus_token, 20);
+        let committed = committed_spec_tokens(7, &partial);
+        assert_eq!(committed.len(), 1 + 15);
+        assert!(!committed.contains(&drafts[15]));
+        assert!(!committed.contains(&partial.bonus_token));
+        // 롤백은 복사가 아니라 확정 길이 전진만으로 처리한다(루트+15수락=16행).
+        assert_eq!(committed.len() as u32, partial.accepted_len as u32 + 1);
+
+        // 실패한 GPU 경로도 초안 수 17은 즉시 거부한다.
+        assert!(StepMeta::try_tree_verify(0, 17).is_err());
     }
 
     #[test]
