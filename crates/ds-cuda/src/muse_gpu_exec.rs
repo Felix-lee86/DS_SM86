@@ -3066,10 +3066,6 @@ impl<'a> MuseGpuSession<'a> {
         let scale_out = out_scale
             .checked_add((row_start * 4) as u64)
             .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 scale 타일 오프셋 오버플로".into()))?;
-        let shared_bytes = k
-            .checked_mul(2)
-            .filter(|&b| b <= 48 * 1024)
-            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 변환 공유메모리 초과".into()))? as u32;
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, packed_tile);
         set_ptr(&mut words, 1, scales_tile);
@@ -3082,7 +3078,7 @@ impl<'a> MuseGpuSession<'a> {
             "nvfp4_to_i8_lut_rowwise_kernel",
             [tile_rows as u32, 1, 1],
             [256, 1, 1],
-            shared_bytes,
+            0,
             &mut words,
             6,
         )
