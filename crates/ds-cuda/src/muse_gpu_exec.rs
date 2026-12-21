@@ -2124,7 +2124,7 @@ impl<'a> MuseModules<'a> {
         driver: &'a CudaDriver,
         registry: &CubinRegistry,
     ) -> Result<Self, MuseExecError> {
-        Ok(Self {
+        let modules = Self {
             rmsnorm: load_module(driver, registry, MuseKernelId::RmsNormBf16)?,
             swiglu: load_module(driver, registry, MuseKernelId::SwiGluI8Dequant)?,
             kv: load_module(driver, registry, MuseKernelId::KvAppendInt8)?,
@@ -2132,7 +2132,76 @@ impl<'a> MuseModules<'a> {
             gemv: load_module(driver, registry, MuseKernelId::Nvfp4GemvM1)?,
             embed_lmhead: load_module(driver, registry, MuseKernelId::TokenEmbdLookupNvfp4)?,
             dflash: load_module(driver, registry, MuseKernelId::DflashRmsNorm)?,
-        })
+        };
+        modules.preload_hot_symbols()?;
+        Ok(modules)
+    }
+
+    /// 첫 요청(특히 짧은 요청)의 지연 로딩·함수 조회 비용을 없애기 위해
+    /// 주로 쓰는 커널 심볼을 세션 생성 시 미리 조회한다.
+    fn preload_hot_symbols(&self) -> Result<(), MuseExecError> {
+        for sym in [
+            "rmsnorm_bf16_kernel",
+            "rmsnorm_to_i8_kernel",
+            "rmsnorm_to_i8_centered_kernel",
+            "rmsnorm_bf16_centered_kernel",
+            "residual_add_rmsnorm_centered_bf16_kernel",
+            "muse_qk_prep_kernel",
+            "quant_bf16_to_i8_kernel",
+        ] {
+            let _ = self.rmsnorm.function(sym)?;
+        }
+        for sym in [
+            "swiglu_i8_dequant_kernel",
+            "swiglu_i8_dequant_rowwise_kernel",
+            "swiglu_bf16_kernel",
+            "attn_gate_bf16_kernel",
+        ] {
+            let _ = self.swiglu.function(sym)?;
+        }
+        for sym in [
+            "kv_append_int8_kernel",
+            "kv_stage_far_2d_kernel",
+            "kv_commit_batch_kernel",
+        ] {
+            let _ = self.kv.function(sym)?;
+        }
+        for sym in ["attn_swa_decode_i8_kernel", "attn_global_nope_i8_kernel"] {
+            let _ = self.attention.function(sym)?;
+        }
+        for sym in [
+            "nvfp4_gemv_m1_lut_kernel",
+            "nvfp4_verify_m17_lut_kernel",
+            "nvfp4_prefill_m64_kernel",
+            "nvfp4_prefill_m16_n32_kernel",
+            "nvfp4_lm_head_m64_softcap_kernel",
+            "nvfp4_lm_head_m16_n32_softcap_kernel",
+        ] {
+            let _ = self.gemv.function(sym)?;
+        }
+        for sym in [
+            "token_embd_lookup_nvfp4_kernel",
+            "lm_head_gemv_nvfp4_f32_kernel",
+            "argmax_f32_kernel",
+        ] {
+            let _ = self.embed_lmhead.function(sym)?;
+        }
+        for sym in [
+            "dflash_rmsnorm_kernel",
+            "dflash_f32_to_bf16_kernel",
+            "dflash_add_f32_kernel",
+            "dflash_dyn_conv2_kernel",
+            "dflash_embed_rows_kernel",
+            "dflash_q_prepare_kernel",
+            "dflash_kv_prepare_kernel",
+            "dflash_attn_kernel",
+            "dflash_selector_topk_kernel",
+            "dflash_selector_path_kernel",
+            "dflash_bf16_gemm_rows_kernel",
+        ] {
+            let _ = self.dflash.function(sym)?;
+        }
+        Ok(())
     }
 
     fn module_for(&self, kernel: MuseKernelId) -> &CudaModule<'a> {
