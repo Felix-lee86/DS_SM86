@@ -197,6 +197,8 @@ impl Drop for WaitingGuard {
 }
 
 impl AppState {
+    /// 테스트 전용 생성자(내장 테스트 토크나이저 사용).
+    #[cfg(test)]
     fn new(
         engine: InferenceEngine,
         model_kind: ModelKind,
@@ -398,13 +400,14 @@ impl AppState {
         &self,
         messages: Vec<ChatMessage>,
         max_tokens: Option<usize>,
+        sampler: SamplerConfig,
     ) -> Result<(Vec<String>, CompletionStats), Response> {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            inner.run_completion_sync(&messages, max_tokens)
+            inner.run_completion_sync(&messages, max_tokens, sampler)
         });
         match tokio::time::timeout_at(deadline, &mut join).await {
             Ok(Ok(Ok(result))) => Ok(result),
@@ -427,6 +430,7 @@ impl ServerInner {
         &self,
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
+        sampler: SamplerConfig,
     ) -> Result<(Vec<String>, CompletionStats), (StatusCode, String)> {
         let mut engine = self.engine.lock().map_err(|_| {
             (
@@ -442,7 +446,7 @@ impl ServerInner {
         let mut pieces = Vec::new();
         let result = engine.run_completion_streaming(
             messages,
-            SamplerConfig::greedy(),
+            sampler,
             allow_approx,
             |piece| {
                 if !piece.is_empty() {
@@ -707,6 +711,68 @@ fn parse_max_tokens(req: &Value) -> Result<Option<usize>, Response> {
     Ok(None)
 }
 
+/// 선택적 유한 실수 필드를 해석한다(미지정/null이면 기본값 유지).
+fn parse_optional_finite_f32(
+    req: &Value,
+    key: &str,
+    default: f32,
+) -> Result<f32, Response> {
+    let Some(value) = req.get(key) else {
+        return Ok(default);
+    };
+    if value.is_null() {
+        return Ok(default);
+    }
+    let raw = value.as_f64().ok_or_else(|| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{key}는 숫자여야 합니다"),
+        )
+    })?;
+    let cast = raw as f32;
+    if !raw.is_finite() || !cast.is_finite() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{key}는 유한한 숫자여야 합니다"),
+        ));
+    }
+    Ok(cast)
+}
+
+/// 요청의 샘플링 파라미터(`temperature`·`top_p`·`top_k`)를 샘플러 설정으로 해석한다.
+///
+/// 미지정 필드는 기존 서버 기본값인 greedy(`temperature=0`, `top_p=1`, `top_k=0`)를
+/// 유지한다.
+fn parse_sampler_config(req: &Value) -> Result<SamplerConfig, Response> {
+    let defaults = SamplerConfig::greedy();
+    let temperature = parse_optional_finite_f32(req, "temperature", defaults.temperature)?;
+    let top_p = parse_optional_finite_f32(req, "top_p", defaults.top_p)?;
+    let top_k = match req.get("top_k") {
+        None => defaults.top_k,
+        Some(Value::Null) => defaults.top_k,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "top_k는 0 이상의 정수여야 합니다",
+                )
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "top_k가 u32 범위를 초과합니다",
+                )
+            })?
+        }
+    };
+    Ok(SamplerConfig {
+        temperature,
+        top_k,
+        top_p,
+        seed: defaults.seed,
+    })
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -732,10 +798,14 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = state.check_prompt_limit(&messages) {
         return resp;
     }
-    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens).await {
+    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens, sampler).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -825,10 +895,14 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = state.check_prompt_limit(&messages) {
         return resp;
     }
-    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens).await {
+    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens, sampler).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1976,5 +2050,96 @@ mod tests {
         drop(held);
         let res = request(addr, &post_req("/v1/chat/completions", body)).await;
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+    }
+
+    #[test]
+    fn parse_sampler_config_defaults_to_greedy_and_parses_request_fields() {
+        assert_eq!(
+            parse_sampler_config(&json!({})).expect("기본 샘플러"),
+            SamplerConfig::greedy()
+        );
+        assert_eq!(
+            parse_sampler_config(&json!({"temperature": null, "top_p": null, "top_k": null}))
+                .expect("null 필드 기본값"),
+            SamplerConfig::greedy()
+        );
+
+        let cfg = parse_sampler_config(&json!({
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 40
+        }))
+        .expect("샘플링 파라미터 파싱");
+        assert_eq!(cfg.temperature, 0.6);
+        assert_eq!(cfg.top_p, 0.95);
+        assert_eq!(cfg.top_k, 40);
+        assert!(!cfg.is_greedy());
+
+        // 일부 필드만 지정해도 나머지는 기존 greedy 기본값을 유지한다.
+        let partial = parse_sampler_config(&json!({"temperature": 0.7})).expect("부분 지정");
+        assert_eq!(partial.temperature, 0.7);
+        assert_eq!(partial.top_p, 1.0);
+        assert_eq!(partial.top_k, 0);
+    }
+
+    #[test]
+    fn parse_sampler_config_rejects_invalid_or_out_of_range_fields() {
+        for bad in [
+            json!({"temperature": "0.6"}),
+            json!({"temperature": true}),
+            json!({"top_p": "0.9"}),
+            json!({"top_k": -1}),
+            json!({"top_k": 1.5}),
+            json!({"top_k": 4_294_967_296u64}),
+        ] {
+            assert!(
+                parse_sampler_config(&bad).is_err(),
+                "잘못된 요청이 허용됨: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_wires_sampling_params_to_engine() {
+        let state = test_state(ModelKind::Muse, true);
+        let addr = spawn_server_with_state(state.clone()).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.6,"top_p":0.95,"top_k":40}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        let cfg = state.inner.engine.lock().expect("엔진 잠금").sampler().config;
+        assert_eq!(cfg.temperature, 0.6);
+        assert_eq!(cfg.top_p, 0.95);
+        assert_eq!(cfg.top_k, 40);
+        assert!(!cfg.is_greedy());
+
+        // 샘플링 필드가 없는 요청은 기존 greedy 설정을 유지한다.
+        let default_body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1}"#;
+        let default_state = test_state(ModelKind::Muse, true);
+        let addr = spawn_server_with_state(default_state.clone()).await;
+        let res = request(addr, &post_req("/v1/chat/completions", default_body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        assert_eq!(
+            default_state
+                .inner
+                .engine
+                .lock()
+                .expect("엔진 잠금")
+                .sampler()
+                .config,
+            SamplerConfig::greedy()
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_wires_sampling_params_to_engine() {
+        let state = test_state(ModelKind::Muse, true);
+        let addr = spawn_server_with_state(state.clone()).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.3,"top_p":0.8,"top_k":5}"#;
+        let res = request(addr, &post_req("/v1/messages", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        let cfg = state.inner.engine.lock().expect("엔진 잠금").sampler().config;
+        assert_eq!(cfg.temperature, 0.3);
+        assert_eq!(cfg.top_p, 0.8);
+        assert_eq!(cfg.top_k, 5);
     }
 }
