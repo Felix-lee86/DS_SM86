@@ -193,8 +193,9 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     __shared__ float e4m3_lut[256];
     __shared__ float e2m1_lut[16];
     __shared__ float warp_max[8];
+    extern __shared__ __half rowbuf[];
     const int row = static_cast<int>(blockIdx.x);
-    if (row >= n_rows || k <= 0 || (k & 15) != 0) {
+    if (row >= n_rows || k <= 0 || (k & 15) != 0 || k > 19968) {
         return;
     }
     for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
@@ -221,6 +222,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
             (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
         const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
         const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
+        rowbuf[col] = __float2half_rn(deq);
         local_max = fmaxf(local_max, fabsf(deq));
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -252,10 +254,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     for (int32_t col = static_cast<int32_t>(threadIdx.x); col < k;
          col += static_cast<int32_t>(blockDim.x)) {
         const uint32_t ucol = static_cast<uint32_t>(col);
-        const uint32_t code =
-            (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
-        const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
+        const float deq = __half2float(rowbuf[ucol]);
         const int32_t q = __float2int_rn(deq * inv_scale);
         const int32_t clamped = q > 127 ? 127 : (q < -127 ? -127 : q);
         orow[ucol] = static_cast<int8_t>(clamped);
