@@ -3182,6 +3182,13 @@ impl<'a> MuseGpuSession<'a> {
         if m_pad > MUSE_PREFILL_BATCH_ROWS as usize || m_pad % 16 != 0 {
             return Err(MuseExecError::InvalidConfig("W8A8 M 패딩 오류".into()));
         }
+        if matches!(tag, MuseStepTag::DownProj)
+            && std::env::var("DS_W8A8_FAIL").ok().as_deref() == Some("down")
+        {
+            return Err(MuseExecError::InvalidConfig(
+                "W8A8 강제 실패 주입(DS_W8A8_FAIL=down)".into(),
+            ));
+        }
         let q_dim = (cfg.num_q_heads * cfg.head_dim) as usize;
         let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
         let hidden = cfg.hidden_size as usize;
