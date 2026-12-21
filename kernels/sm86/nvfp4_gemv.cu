@@ -302,6 +302,7 @@ __device__ __forceinline__ void prefill_n32_impl(
     const int rowB = rowA + 16;
     float accA[NB][4] = {};
     float accB[NB][4] = {};
+#pragma unroll 2
     for (int j = 4 * warp + c; j < k / 8; j += 32) {
         unsigned aA[2][4], aB[2][4];
 #pragma unroll
