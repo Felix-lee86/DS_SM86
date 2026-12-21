@@ -41,7 +41,8 @@ use crate::driver::{
     DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{
-    argmax_f32_launch, lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch,
+    argmax_f32_batch_launch, lm_head_gemv_nvfp4_f32_launch,
+    token_embd_lookup_nvfp4_launch,
 };
 use crate::gemv_ref::{
     NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
@@ -92,6 +93,8 @@ pub const MUSE_GLOBAL_LAYER_OFFSET: u32 = 3;
 pub const MUSE_GLOBAL_LAYER_STRIDE: u32 = 4;
 /// Muse INT8 KV 셀 바이트(544 = K/V 256*2 + 메타 32).
 pub const MUSE_KV_CELL_BYTES: u32 = 544;
+/// Muse Near KV 검증창 CUDA Graph가 전용으로 캡처하는 행 수(루트 1 + 초안 15).
+pub const MUSE_VERIFY_GRAPH_ROWS: u32 = 16;
 
 /// NVFP4 verify(M17) 블록 스레드 수(커널 계약 256).
 pub const NVFP4_BLOCK_THREADS: u32 = 256;
@@ -2492,10 +2495,12 @@ pub struct MuseGpuSession<'a> {
     /// cuBLASLt W8A8 INT8 GEMM 래퍼(라이브러리 미가용 환경에서는 `None`).
     /// 배치 프리필 가속 가능 여부를 판정하는 기반이며, 미가용 시 M=1 폴백한다.
     w8a8: Option<CublasLtW8A8>,
-    /// greedy argmax 결과 토큰 ID 1개를 담는 선할당 4B 디바이스 버퍼.
+    /// greedy argmax/검증 배치 결과 토큰 ID(`MAX_STEP_ROWS`행)를 담는 선할당 디바이스 버퍼.
     argmax_dev: DeviceBuf<'a>,
-    /// argmax 토큰 ID D2H(4B)용 선할당 Pinned 호스트 버퍼.
+    /// argmax 토큰 ID D2H(행별 4B, 최대 `MAX_STEP_ROWS * 4`)용 선할당 Pinned 호스트 버퍼.
     argmax_pinned: PinnedBuf<'a>,
+    /// Near KV M=16 검증창 전용 CUDA Graph 실행 핸들(가중치/아레나 세대 고정).
+    verify_graph: Option<CudaGraphExec<'a>>,
     /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
     cublas_bf16: Option<CublasBf16>,
 }
@@ -2514,8 +2519,9 @@ impl<'a> MuseGpuSession<'a> {
         let event_b = executor.driver.event_create(0)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let w8a8 = CublasLtW8A8::load().ok();
-        let argmax_dev = executor.driver.mem_alloc(4)?;
-        let argmax_pinned = executor.driver.mem_host_alloc(4)?;
+        let argmax_bytes = MAX_STEP_ROWS * 4;
+        let argmax_dev = executor.driver.mem_alloc(argmax_bytes)?;
+        let argmax_pinned = executor.driver.mem_host_alloc(argmax_bytes)?;
         let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
@@ -2527,6 +2533,7 @@ impl<'a> MuseGpuSession<'a> {
             w8a8,
             argmax_dev,
             argmax_pinned,
+            verify_graph: None,
             cublas_bf16,
         })
     }
@@ -2601,6 +2608,45 @@ impl<'a> MuseGpuSession<'a> {
 
     /// 인스턴스화된 그래프를 세션 스트림에 제출한다(non-blocking).
     pub fn launch_graph(&self, exec: &CudaGraphExec<'a>) -> Result<(), MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        exec.launch(&self.stream)?;
+        Ok(())
+    }
+
+    /// Near KV M=16 검증창 전용 그래프 슬롯이 캡처되어 있는지.
+    pub fn has_verify_graph(&self) -> bool {
+        self.verify_graph.is_some()
+    }
+
+    /// Near KV M=16 검증창 전용 그래프 슬롯을 비운다(가중치/아레나 재적재 시).
+    pub fn clear_verify_graph(&mut self) {
+        self.verify_graph = None;
+    }
+
+    /// Near KV M=16 검증창 전용 CUDA Graph를 캡처해 세션 슬롯에 보관한다.
+    ///
+    /// 캡처 범위: `embed_tokens(16) → 52층 launch_layer(16, mma_m16) →
+    /// output_norm → lm_head(mma_m16) → argmax_f32_batch(16)`.
+    /// 캡처 중에는 H2D/D2H/동기화를 수행하지 않는다.
+    pub fn capture_verify_graph<F>(&mut self, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if self.verify_graph.is_some() {
+            return Err(MuseExecError::InvalidConfig(
+                "검증창 CUDA Graph가 이미 캡처되어 있습니다".into(),
+            ));
+        }
+        let exec = self.capture_graph(build)?;
+        self.verify_graph = Some(exec);
+        Ok(())
+    }
+
+    /// 캡처된 검증창 CUDA Graph를 세션 스트림에 제출한다(non-blocking).
+    pub fn launch_verify_graph(&self) -> Result<(), MuseExecError> {
+        let exec = self.verify_graph.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("검증창 CUDA Graph가 캡처되지 않았습니다".into())
+        })?;
         self.driver.ctx_set_current(self.context as CUcontext)?;
         exec.launch(&self.stream)?;
         Ok(())
@@ -2976,7 +3022,7 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
-    /// 디바이스 FP32 로짓 `[vocab]`의 argmax 커널을 세션 스트림에 제출한다.
+    /// 디바이스 FP32 로짓 `[vocab]`의 단일 행 argmax 커널을 제출한다.
     ///
     /// 결과 토큰 ID 1개는 세션 선할당 `argmax_dev`(4B)에 기록되며 D2H/동기화는
     /// 하지 않는다. 동점은 낮은 토큰 ID를 우선해 CPU greedy 계약과 일치한다.
@@ -2985,27 +3031,50 @@ impl<'a> MuseGpuSession<'a> {
         logits_dev: &DeviceBuf<'_>,
         vocab: u32,
     ) -> Result<(), MuseExecError> {
+        self.enqueue_argmax_f32_batch_kernel(logits_dev, 1, vocab)
+    }
+
+    /// 디바이스 FP32 로짓 `[rows, vocab]`의 배치 argmax 커널을 제출한다.
+    ///
+    /// 그리드 `rows`블록이 각 행 `logits + row * vocab`의 argmax를
+    /// `argmax_dev[row]`에 기록한다. D2H는 `rows * 4B`만 수행하면 된다.
+    pub fn enqueue_argmax_f32_batch_kernel(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        rows: u32,
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || rows_usize > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "argmax rows는 1..={MAX_STEP_ROWS}여야 합니다: {rows}"
+            )));
+        }
         let vocab_usize = vocab as usize;
         if vocab_usize == 0 {
             return Err(MuseExecError::InvalidConfig(
                 "argmax vocab은 1 이상이어야 합니다".into(),
             ));
         }
-        let logits_bytes = vocab_usize.checked_mul(4).ok_or_else(|| {
-            MuseExecError::InvalidConfig("argmax 로짓 바이트 크기 오버플로".into())
-        })?;
+        let logits_bytes = rows_usize
+            .checked_mul(vocab_usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                MuseExecError::InvalidConfig("argmax 배치 로짓 바이트 크기 오버플로".into())
+            })?;
         if logits_dev.len() < logits_bytes {
             return Err(MuseExecError::InvalidConfig(format!(
                 "argmax 로짓 디바이스 버퍼 부족: {} < {logits_bytes}",
                 logits_dev.len()
             )));
         }
-        let launch = argmax_f32_launch(vocab_usize)?;
+        let launch = argmax_f32_batch_launch(rows_usize, vocab_usize)?;
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, logits_dev.as_raw());
         set_u32(&mut words, 1, vocab);
         set_ptr(&mut words, 2, self.argmax_dev.as_raw());
+        set_i32(&mut words, 3, rows as i32);
         self.launch_symbol(
             &self.modules.embed_lmhead,
             MuseKernelId::ArgmaxF32.symbol(),
@@ -3013,22 +3082,44 @@ impl<'a> MuseGpuSession<'a> {
             [launch.block_x, 1, 1],
             launch.shared_mem_bytes,
             &mut words,
-            3,
+            4,
         )
     }
 
-    /// 선할당 `argmax_dev`의 4B 토큰 ID를 Pinned 호스트로 D2H 후 동기화해 반환한다.
+    /// 선할당 `argmax_dev`의 단일 4B 토큰 ID를 Pinned 호스트로 D2H 후 동기화한다.
     pub fn read_argmax_token_and_sync(&mut self) -> Result<u32, MuseExecError> {
+        let tokens = self.read_argmax_tokens_and_sync(1)?;
+        tokens
+            .first()
+            .copied()
+            .ok_or_else(|| MuseExecError::InvalidConfig("argmax 토큰 결과 없음".into()))
+    }
+
+    /// 선할당 `argmax_dev`의 `rows`개 토큰 ID(`rows * 4B`, M=16이면 64B)만
+    /// Pinned 호스트로 D2H 후 동기화해 반환한다.
+    pub fn read_argmax_tokens_and_sync(&mut self, rows: u32) -> Result<Vec<u32>, MuseExecError> {
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || rows_usize > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "argmax D2H rows는 1..={MAX_STEP_ROWS}여야 합니다: {rows}"
+            )));
+        }
+        let bytes_len = rows_usize * 4;
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        let dst = self.argmax_pinned.as_mut_slice();
+        let dst = &mut self.argmax_pinned.as_mut_slice()[..bytes_len];
         self.driver
             .memcpy_d2h_async_at(dst, self.argmax_dev.as_raw(), &self.stream)?;
         self.stream.synchronize()?;
         let bytes = self.argmax_pinned.as_slice();
-        let raw: [u8; 4] = bytes[..4]
-            .try_into()
-            .map_err(|_| MuseExecError::InvalidConfig("argmax Pinned 버퍼 4B 미만".into()))?;
-        Ok(u32::from_le_bytes(raw))
+        let mut tokens = Vec::with_capacity(rows_usize);
+        for row in 0..rows_usize {
+            let start = row * 4;
+            let raw: [u8; 4] = bytes[start..start + 4]
+                .try_into()
+                .map_err(|_| MuseExecError::InvalidConfig("argmax Pinned 버퍼 부족".into()))?;
+            tokens.push(u32::from_le_bytes(raw));
+        }
+        Ok(tokens)
     }
 
     /// 최종 RMSNorm → NVFP4 LM-head GEMV → GPU argmax → 4B Pinned D2H.
@@ -3951,10 +4042,10 @@ impl<'a> MuseGpuSession<'a> {
         dynamic_pos: bool,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
         if dynamic_pos {
-            if step_meta.valid_rows != 1 {
-                return Err(MuseExecError::InvalidConfig(
-                    "CUDA Graph 동적 위치 모드는 valid_rows=1 전용".into(),
-                ));
+            if step_meta.valid_rows != 1 && step_meta.valid_rows != MUSE_VERIFY_GRAPH_ROWS {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "CUDA Graph 동적 위치 모드는 valid_rows=1 또는 {MUSE_VERIFY_GRAPH_ROWS} 전용"
+                )));
             }
             if step_meta.max_pos >= bindings.far_at {
                 return Err(MuseExecError::InvalidConfig(
@@ -4548,7 +4639,8 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut words, 1, bindings.v_in);
                 set_ptr(&mut words, 2, dst);
                 set_ptr(&mut words, 3, 0);
-                set_i32(&mut words, 4, if dynamic_pos { -1 } else { slot });
+                // 검증창(rows>1)은 스크래치 행 인덱스가 위치와 무관하므로 고정 슬롯을 쓴다.
+                set_i32(&mut words, 4, if dynamic_pos && rows == 1 { -1 } else { slot });
                 set_i32(&mut words, 5, capacity);
                 set_i32(&mut words, 6, capacity);
                 set_i32(&mut words, 7, capacity);
@@ -6546,7 +6638,22 @@ mod tests {
         assert!(kv.contains("abs_pos % near_cells"));
         let attn = include_str!("../../../kernels/sm86/attn_sm86.cu");
         assert!(attn.contains("committed_len < -1"));
-        assert!(attn.contains("(committed_len < 0) ? static_cast<int64_t>(pos) + 1"));
+        assert!(attn.contains("(committed_len < 0)"));
+        // rows>1 검증창 그래프 재생은 첫 행 위치를 커밋 경계로 유도한다.
+        assert!(attn.contains("(rows > 1) ? static_cast<int64_t>(positions[0])"));
+        assert!(attn.contains("(rows > 1) ? positions[0] : pos + 1"));
+    }
+
+    #[test]
+    fn verify_graph_session_slot_and_batch_argmax_contract_present() {
+        let src = include_str!("muse_gpu_exec.rs");
+        assert!(src.contains("verify_graph: Option<CudaGraphExec"));
+        assert!(src.contains("pub fn capture_verify_graph"));
+        assert!(src.contains("pub fn launch_verify_graph"));
+        assert!(src.contains("pub fn enqueue_argmax_f32_batch_kernel"));
+        assert!(src.contains("pub fn read_argmax_tokens_and_sync"));
+        assert_eq!(MUSE_VERIFY_GRAPH_ROWS, 16);
+        assert_eq!(MUSE_VERIFY_GRAPH_ROWS * 4, 64);
     }
 
     #[test]
@@ -6562,6 +6669,9 @@ mod tests {
         let embed = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(embed.contains("srow[g]) & 0x7Fu"));
         assert!(embed.contains("extern \"C\" __global__ void argmax_f32_kernel"));
+        assert!(embed.contains("uint32_t* __restrict__ out_ids"));
+        assert!(embed.contains("int32_t rows"));
+        assert!(embed.contains("logits + static_cast<int64_t>(row)"));
         let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
         assert!(kv.contains("extern \"C\" __global__ void kv_commit_batch_kernel"));
     }

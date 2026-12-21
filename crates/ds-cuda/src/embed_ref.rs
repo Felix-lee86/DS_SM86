@@ -384,7 +384,7 @@ pub fn lm_head_gemv_nvfp4_f32_launch(
     })
 }
 
-/// `argmax_f32_kernel`의 CPU 참조 구현.
+/// `argmax_f32_kernel`의 단일 행 CPU 참조 구현.
 ///
 /// CPU greedy 계약과 동일하게 NaN은 `-inf`로 취급하고, 동점은 더 작은
 /// 토큰 ID를 유지한다. 빈 슬라이스 또는 유효한 최대값이 없으면 0을 돌려준다.
@@ -405,8 +405,61 @@ pub fn argmax_f32_ref(logits: &[f32]) -> u32 {
     best_idx
 }
 
-/// `argmax_f32_kernel` 런치 파라미터 계산기(1블록 256스레드).
+/// `argmax_f32_kernel`의 배치 CPU 참조 구현(`logits[rows, vocab]` 행 우선).
+///
+/// 각 행에서 [`argmax_f32_ref`]와 동일한 규칙으로 토큰 ID를 선택한다.
+pub fn argmax_f32_batch_ref(
+    logits: &[f32],
+    rows: usize,
+    vocab: usize,
+) -> Result<Vec<u32>, KernelError> {
+    if rows == 0 {
+        return Err(KernelError {
+            message: "rows는 1 이상이어야 합니다".to_string(),
+        });
+    }
+    if vocab == 0 {
+        return Err(KernelError {
+            message: "vocab은 1 이상이어야 합니다".to_string(),
+        });
+    }
+    let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
+        message: "rows * vocab 오버플로".to_string(),
+    })?;
+    if logits.len() != total {
+        return Err(KernelError {
+            message: format!(
+                "logits 길이({})가 rows*vocab({total})와 다릅니다",
+                logits.len()
+            ),
+        });
+    }
+    Ok(logits
+        .chunks_exact(vocab)
+        .map(argmax_f32_ref)
+        .collect())
+}
+
+/// `argmax_f32_kernel` 단일 행 런치 파라미터 계산기(그리드 1블록, 256스레드).
 pub fn argmax_f32_launch(vocab: usize) -> Result<KernelLaunch, KernelError> {
+    argmax_f32_batch_launch(1, vocab)
+}
+
+/// `argmax_f32_kernel` 배치 런치 파라미터 계산기(행당 1블록, 256스레드).
+pub fn argmax_f32_batch_launch(
+    rows: usize,
+    vocab: usize,
+) -> Result<KernelLaunch, KernelError> {
+    if rows == 0 {
+        return Err(KernelError {
+            message: "rows는 1 이상이어야 합니다".to_string(),
+        });
+    }
+    if rows > u32::MAX as usize {
+        return Err(KernelError {
+            message: "rows가 uint32 범위를 초과했습니다".to_string(),
+        });
+    }
     if vocab == 0 {
         return Err(KernelError {
             message: "vocab은 1 이상이어야 합니다".to_string(),
@@ -418,7 +471,7 @@ pub fn argmax_f32_launch(vocab: usize) -> Result<KernelLaunch, KernelError> {
         });
     }
     Ok(KernelLaunch {
-        grid_x: 1,
+        grid_x: rows as u32,
         block_x: ARGMAX_BLOCK_THREADS,
         shared_mem_bytes: ARGMAX_SHARED_BYTES,
     })
@@ -679,6 +732,46 @@ mod tests {
         assert_eq!(ARGMAX_BLOCK_THREADS, 256);
         assert!(argmax_f32_launch(1).is_ok());
         assert!(argmax_f32_launch(0).is_err());
+    }
+
+    #[test]
+    fn argmax_batch_launch_and_ref_cover_ties_nan_and_boundaries() {
+        let launch = argmax_f32_batch_launch(16, 202_112).unwrap();
+        assert_eq!(
+            launch,
+            KernelLaunch {
+                grid_x: 16,
+                block_x: ARGMAX_BLOCK_THREADS,
+                shared_mem_bytes: ARGMAX_SHARED_BYTES,
+            }
+        );
+        assert!(argmax_f32_batch_launch(0, 202_112).is_err());
+        assert!(argmax_f32_batch_launch(16, 0).is_err());
+        // 단일 행 계산기는 기존 그리드 1 계약을 유지한다.
+        assert_eq!(argmax_f32_launch(202_112).unwrap().grid_x, 1);
+
+        let rows = 16usize;
+        let vocab = 8usize;
+        let mut logits = vec![0.0f32; rows * vocab];
+        for row in 0..rows {
+            let base = row * vocab;
+            logits[base + (row % vocab)] = 1.0;
+            // 동점은 낮은 토큰 ID가 이긴다.
+            logits[base + 2] = 3.0;
+            logits[base + 5] = 3.0;
+            // NaN은 -inf로 취급된다.
+            logits[base + 6] = f32::NAN;
+        }
+        let got = argmax_f32_batch_ref(&logits, rows, vocab).unwrap();
+        assert_eq!(got.len(), rows);
+        assert!(got.iter().all(|&id| id == 2));
+        for row in 0..rows {
+            let slice = &logits[row * vocab..(row + 1) * vocab];
+            assert_eq!(got[row], argmax_f32_ref(slice));
+        }
+        assert!(argmax_f32_batch_ref(&logits[..7], rows, vocab).is_err());
+        assert!(argmax_f32_batch_ref(&logits, 0, vocab).is_err());
+        assert!(argmax_f32_batch_ref(&logits, rows, 0).is_err());
     }
 
     #[test]

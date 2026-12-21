@@ -48,6 +48,40 @@ pub fn committed_spec_tokens(root_token: u32, result: &VerifyResult) -> Vec<u32>
     tokens
 }
 
+/// GPU 배치 argmax가 돌려준 행별 타깃 토큰 ID로 greedy 검증을 수행한다.
+///
+/// `target_ids`는 초안 `n`개보다 하나 많은 `n+1`개(마지막은 보너스 행)여야
+/// 한다. `SpeculativeVerifier::verify_greedy`와 완전히 동일한 규칙(접두 일치
+/// 수락, 첫 불일치 위치의 타깃 argmax를 보너스로 반환)을 사용한다.
+pub fn verify_greedy_argmax_ids(
+    draft_tokens: &[u32],
+    target_ids: &[u32],
+) -> Option<VerifyResult> {
+    let n = draft_tokens.len();
+    if target_ids.len() <= n {
+        return None;
+    }
+    let mut accepted = Vec::with_capacity(n);
+    for i in 0..n {
+        if draft_tokens[i] == target_ids[i] {
+            accepted.push(draft_tokens[i]);
+        } else {
+            let accepted_len = accepted.len();
+            return Some(VerifyResult {
+                accepted_tokens: accepted,
+                accepted_len,
+                bonus_token: target_ids[i],
+            });
+        }
+    }
+    let accepted_len = accepted.len();
+    Some(VerifyResult {
+        accepted_tokens: accepted,
+        accepted_len,
+        bonus_token: target_ids[n],
+    })
+}
+
 /// 서버 `Muse-Glimmer-1.5-30B-NVFP4.basalt` 메타에서 확인한 DFlash 구조.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DflashStructure {
@@ -303,5 +337,43 @@ mod tests {
         });
         assert!(none.is_empty());
         assert!(!called);
+    }
+
+    #[test]
+    fn argmax_ids_verify_matches_greedy_verifier_exactly() {
+        use ds_core::{SamplerConfig, SpeculativeVerifier};
+
+        let verifier = SpeculativeVerifier::new(SamplerConfig::greedy());
+        let drafts = vec![3u32, 4, 5, 6];
+        // 모두 일치: accepted 4개, 보너스는 마지막 행.
+        let all = vec![3u32, 4, 5, 6, 9];
+        let by_ids = verify_greedy_argmax_ids(&drafts, &all).unwrap();
+        let all_logits: Vec<Vec<f32>> = vec![
+            vec![0.0, 0.0, 0.0, 3.0],
+            vec![0.0, 0.0, 0.0, 0.0, 4.0],
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0],
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0],
+        ];
+        let expect = verifier.verify_greedy(&all_logits, &drafts);
+        assert_eq!(by_ids, expect);
+
+        // 중간 불일치: accepted는 접두만, 보너스는 불일치 행의 argmax.
+        let partial = vec![3u32, 4, 8, 6, 9];
+        let by_ids = verify_greedy_argmax_ids(&drafts, &partial).unwrap();
+        let partial_logits: Vec<Vec<f32>> = vec![
+            vec![0.0, 0.0, 0.0, 3.0],
+            vec![0.0, 0.0, 0.0, 0.0, 4.0],
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            vec![0.0, 0.0, 0.0, 6.0],
+            vec![0.0, 9.0],
+        ];
+        let expect = verifier.verify_greedy(&partial_logits, &drafts);
+        assert_eq!(by_ids, expect);
+        assert_eq!(by_ids.accepted_len, 2);
+        assert_eq!(by_ids.bonus_token, 8);
+        // 대상 행이 초안 수+1보다 짧으면 안전하게 None.
+        assert!(verify_greedy_argmax_ids(&drafts, &[3, 4, 5, 6]).is_none());
+        assert!(verify_greedy_argmax_ids(&[], &[7]).is_some());
     }
 }
