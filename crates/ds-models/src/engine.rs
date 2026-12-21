@@ -1722,7 +1722,8 @@ impl InferenceEngine {
                             .and_then(|p| p.tree.as_ref())
                             .and_then(|tc| {
                                 // basalt: 블록 B(=후보 행 수 + 1)개 노드, 최대 32(kTreeNodes).
-                                let nodes = (tc.depth_tokens.len() + 1).min(MAX_TREE_NODES);
+                                let nodes =
+                                    (tc.depth_tokens.len() + 1).min(verify_tree_size());
                                 build_engine_ddtree(next_token, tc, nodes)
                             })
                     } else {
@@ -2556,6 +2557,16 @@ fn gpu_dflash_proposals(
             None
         }
     }
+}
+
+/// 검증 트리 최대 노드 수(`DS_VERIFY_TREE_SIZE`, 기본/상한 32).
+fn verify_tree_size() -> usize {
+    std::env::var("DS_VERIFY_TREE_SIZE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .map(|n| n.min(MAX_TREE_NODES))
+        .unwrap_or(MAX_TREE_NODES)
 }
 
 /// DFlash2 1회 포워드 후보·selector 호환성 점수에서 동적 M=32 DDTree를 구성한다.
