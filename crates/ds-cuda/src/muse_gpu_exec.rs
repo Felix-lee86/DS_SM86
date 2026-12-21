@@ -3212,13 +3212,6 @@ impl<'a> MuseGpuSession<'a> {
         if m_pad > MUSE_PREFILL_BATCH_ROWS as usize || m_pad % 16 != 0 {
             return Err(MuseExecError::InvalidConfig("W8A8 M 패딩 오류".into()));
         }
-        if matches!(tag, MuseStepTag::DownProj)
-            && std::env::var("DS_W8A8_FAIL").ok().as_deref() == Some("down")
-        {
-            return Err(MuseExecError::InvalidConfig(
-                "W8A8 강제 실패 주입(DS_W8A8_FAIL=down)".into(),
-            ));
-        }
         let q_dim = (cfg.num_q_heads * cfg.head_dim) as usize;
         let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
         let hidden = cfg.hidden_size as usize;
@@ -4688,6 +4681,11 @@ mod tests {
         assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_f32_kernel"));
         assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_qgkv_kernel"));
         assert!(sw.contains("extern \"C\" __global__ void swiglu_i8_dequant_rowwise_kernel"));
+        let attn = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        assert!(attn.contains("extern \"C\" __global__ void attn_q_to_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_kv_dequant_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_softmax_mask_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_out_transpose_kernel"));
     }
 
     fn fixture_bindings() -> MuseLayerBindings {

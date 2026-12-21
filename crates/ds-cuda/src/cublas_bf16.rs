@@ -226,3 +226,17 @@ impl Drop for CublasBf16 {
 
 // SAFETY: 핸들은 단일 소유이며 MuseGpuSession 스레드에서만 호출된다.
 unsafe impl Send for CublasBf16 {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_bf16_library_returns_safe_error() {
+        match CublasBf16::load_from("__ds_sm86_missing_cublas_bf16__.so") {
+            Err(CublasBf16Error::LibraryUnavailable(_)) => {}
+            Err(other) => panic!("예상치 못한 에러: {other:?}"),
+            Ok(_) => panic!("존재하지 않는 라이브러리가 로드되었습니다"),
+        }
+    }
+}
