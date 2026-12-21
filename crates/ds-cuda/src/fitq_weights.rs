@@ -36,6 +36,8 @@ pub struct FitqProjBinding {
     pub mode: u8,
     pub rot_in: u32,
     pub rot_out: u32,
+    /// split-K 워크스페이스 분할 수(1이면 기존 단일 launch 커널 사용).
+    pub splitws: u32,
 }
 
 impl Default for FitqProjBinding {
@@ -51,6 +53,7 @@ impl Default for FitqProjBinding {
             mode: FITQ_MODE_T4,
             rot_in: 1,
             rot_out: 1,
+            splitws: 1,
         }
     }
 }
@@ -259,6 +262,7 @@ fn proj_binding(
         mode,
         rot_in,
         rot_out,
+        splitws: 1,
     })
 }
 
@@ -357,7 +361,17 @@ impl<'a> FitqVramWeights<'a> {
             ];
             for (slot, suffix) in slots {
                 let name = format!("{p}{suffix}");
-                b.fitq_projs[slot as usize] = proj_binding(&file, &ptrs, &name)?;
+                let mut fb = proj_binding(&file, &ptrs, &name)?;
+                if fb.mode == FITQ_MODE_T4 {
+                    fb.splitws = match (suffix, fb.n) {
+                        ("self_attn.q_proj.weight", 4096) => 4,
+                        ("self_attn.gate_proj.weight", 4096) => 4,
+                        ("self_attn.o_proj.weight", 6656) => 3,
+                        ("mlp.down_proj.weight", 6656) => 3,
+                        _ => 1,
+                    };
+                }
+                b.fitq_projs[slot as usize] = fb;
             }
             layers.push(b);
         }
@@ -505,7 +519,10 @@ impl<'a> FitqDrafterWeights<'a> {
     ) -> Result<Self, String> {
         let names = file.header().names.clone().ok_or("FITQ drafter names 누락")?;
         let (buf, ptrs, vram_bytes) = upload_parts(driver, context, &file, None, false, false)?;
-        let fc = proj_binding(&file, &ptrs, "fc.weight")?;
+        let mut fc = proj_binding(&file, &ptrs, "fc.weight")?;
+        if fc.mode != FITQ_MODE_PLAIN8 {
+            fc.splitws = 6;
+        }
         let hidden_norm = exact_ptr(&file, &ptrs, "hidden_norm.weight")?;
         let norm = exact_ptr(&file, &ptrs, "norm.weight")?;
         let selector_hidden =
@@ -514,6 +531,15 @@ impl<'a> FitqDrafterWeights<'a> {
         let mut layers = Vec::with_capacity(5);
         for l in 0..5 {
             let p = format!("{prefix}{l}.");
+            let mut attn_q = proj_binding(&file, &ptrs, &format!("{p}self_attn.q_proj.weight"))?;
+            if attn_q.mode != FITQ_MODE_PLAIN8 {
+                attn_q.splitws = 5;
+            }
+            let mut ffn_down =
+                proj_binding(&file, &ptrs, &format!("{p}mlp.down_proj.weight"))?;
+            if ffn_down.mode != FITQ_MODE_PLAIN8 {
+                ffn_down.splitws = 6;
+            }
             layers.push(FitqDrafterLayer {
                 attn_norm: exact_ptr(&file, &ptrs, &format!("{p}input_layernorm.weight"))?,
                 post_attention_norm: exact_ptr(
@@ -539,13 +565,13 @@ impl<'a> FitqDrafterWeights<'a> {
                     &ptrs,
                     &format!("{p}mlp_conv.kernel_projection.weight"),
                 )?,
-                attn_q: proj_binding(&file, &ptrs, &format!("{p}self_attn.q_proj.weight"))?,
+                attn_q,
                 attn_k: proj_binding(&file, &ptrs, &format!("{p}self_attn.k_proj.weight"))?,
                 attn_v: proj_binding(&file, &ptrs, &format!("{p}self_attn.v_proj.weight"))?,
                 attn_o: proj_binding(&file, &ptrs, &format!("{p}self_attn.o_proj.weight"))?,
                 ffn_gate: proj_binding(&file, &ptrs, &format!("{p}mlp.gate_proj.weight"))?,
                 ffn_up: proj_binding(&file, &ptrs, &format!("{p}mlp.up_proj.weight"))?,
-                ffn_down: proj_binding(&file, &ptrs, &format!("{p}mlp.down_proj.weight"))?,
+                ffn_down,
             });
         }
         // selector 코드북(pred/succ)은 plain8 룩업 테이블이므로 적재 시 BF16으로 디코드한다.

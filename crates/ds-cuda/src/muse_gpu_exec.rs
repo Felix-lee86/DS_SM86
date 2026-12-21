@@ -2529,6 +2529,8 @@ impl<'a> MuseModules<'a> {
             "fitq_swiglu_fht_quant_i8_kernel",
             "fitq_packed_t4_mma_kernel",
             "fitq_packed_t2_mma_kernel",
+            "fitq_packed_t4_mma_splitws_kernel",
+            "fitq_packed_t2_mma_splitws_kernel",
             "fitq_plain8_mma_kernel",
             "fitq_i8_row_sum_kernel",
         ] {
@@ -2817,6 +2819,12 @@ pub struct MuseGpuSession<'a> {
     fitq_embed_tmp: Option<DeviceBuf<'a>>,
     /// FITQ 임베딩 무가중 RMSNorm용 BF16 1.0 벡터.
     fitq_ones_bf16: Option<DeviceBuf<'a>>,
+    /// FITQ split-K 워크스페이스(타일×분할×2048×4B) 선할당 버퍼.
+    fitq_splitws_ws: Option<DeviceBuf<'a>>,
+    /// FITQ split-K 타일 카운터(1회 0 초기화, 커널 마지막 블록이 자동 복원).
+    fitq_splitws_counters: Option<DeviceBuf<'a>>,
+    fitq_splitws_tiles: usize,
+    fitq_splitws_splits: u32,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -2868,6 +2876,10 @@ impl<'a> MuseGpuSession<'a> {
             fitq_lm: None,
             fitq_embed_tmp: None,
             fitq_ones_bf16: None,
+            fitq_splitws_ws: None,
+            fitq_splitws_counters: None,
+            fitq_splitws_tiles: 0,
+            fitq_splitws_splits: 0,
         })
     }
 
@@ -2890,10 +2902,26 @@ impl<'a> MuseGpuSession<'a> {
         for _ in 0..MUSE_HIDDEN_SIZE {
             one_bytes.extend_from_slice(&0x3F80u16.to_le_bytes());
         }
+        // split-K 워크스페이스는 타깃/드래프터 공용 최대 크기로 선할당한다.
+        let split_rows = max_rows.max(MUSE_LEGACY_PREFILL_ROWS as usize);
+        let split_gx = (MUSE_HIDDEN_SIZE as usize).div_ceil(128);
+        let split_tiles = split_gx * split_rows.div_ceil(16);
+        let split_splits = 6u32;
+        let ws_bytes = split_tiles * split_splits as usize * 2048 * 4;
+        let cnt_bytes = split_tiles * 4;
+        let ws = self.driver.mem_alloc(ws_bytes)?;
+        let counters = self.driver.mem_alloc(cnt_bytes)?;
+        let zero_counters = vec![0u8; cnt_bytes];
+        self.driver
+            .memcpy_h2d_async(&counters, &zero_counters, &self.stream)?;
         self.driver
             .memcpy_h2d_async(&ones, &one_bytes, &self.stream)?;
         self.stream.synchronize()?;
         self.fitq_ones_bf16 = Some(ones);
+        self.fitq_splitws_ws = Some(ws);
+        self.fitq_splitws_counters = Some(counters);
+        self.fitq_splitws_tiles = split_tiles;
+        self.fitq_splitws_splits = split_splits;
         self.fitq_mode = true;
         Ok(())
     }
@@ -6005,7 +6033,18 @@ impl<'a> MuseGpuSession<'a> {
                 "FITQ GEMM 바인딩 누락".into(),
             ));
         }
-        let grid = [proj.n.div_ceil(128), rows.div_ceil(16), 1];
+        let gx = proj.n.div_ceil(128);
+        let gy = rows.div_ceil(16);
+        let tiles = gx as usize * gy as usize;
+        let split_ok = proj.splitws > 1
+            && proj.mode != 2
+            && proj.k % 128 == 0
+            && proj.n % 128 == 0
+            && self.fitq_splitws_ws.is_some()
+            && self.fitq_splitws_counters.is_some()
+            && tiles <= self.fitq_splitws_tiles
+            && proj.splitws <= self.fitq_splitws_splits;
+        let grid = [gx, gy, if split_ok { proj.splitws } else { 1 }];
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut w, 0, a);
         set_ptr(&mut w, 1, amax);
@@ -6031,20 +6070,49 @@ impl<'a> MuseGpuSession<'a> {
         } else {
             set_f32(&mut w, 10, proj.unit);
             set_i32(&mut w, 11, proj.rot_out as i32);
-            let symbol = if proj.mode == 0 {
-                "fitq_packed_t4_mma_kernel"
+            if split_ok {
+                let ws = self
+                    .fitq_splitws_ws
+                    .as_ref()
+                    .map(|b| b.as_raw())
+                    .unwrap_or(0);
+                let cnt = self
+                    .fitq_splitws_counters
+                    .as_ref()
+                    .map(|b| b.as_raw())
+                    .unwrap_or(0);
+                set_ptr(&mut w, 12, ws);
+                set_ptr(&mut w, 13, cnt);
+                let symbol = if proj.mode == 0 {
+                    "fitq_packed_t4_mma_splitws_kernel"
+                } else {
+                    "fitq_packed_t2_mma_splitws_kernel"
+                };
+                self.launch_symbol(
+                    &self.modules.fitq,
+                    symbol,
+                    grid,
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    14,
+                )
             } else {
-                "fitq_packed_t2_mma_kernel"
-            };
-            self.launch_symbol(
-                &self.modules.fitq,
-                symbol,
-                grid,
-                [256, 1, 1],
-                0,
-                &mut w,
-                12,
-            )
+                let symbol = if proj.mode == 0 {
+                    "fitq_packed_t4_mma_kernel"
+                } else {
+                    "fitq_packed_t2_mma_kernel"
+                };
+                self.launch_symbol(
+                    &self.modules.fitq,
+                    symbol,
+                    grid,
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    12,
+                )
+            }
         }
     }
 
