@@ -366,8 +366,8 @@ impl<'a> FitqVramWeights<'a> {
                     fb.splitws = match (suffix, fb.n) {
                         ("self_attn.q_proj.weight", 4096) => 4,
                         ("self_attn.gate_proj.weight", 4096) => 4,
-                        ("self_attn.o_proj.weight", 6656) => 3,
-                        ("mlp.down_proj.weight", 6656) => 3,
+                        ("self_attn.o_proj.weight", 6656) => 4,
+                        ("mlp.down_proj.weight", 6656) => 4,
                         // N=256 K/V는 타일 2개뿐이라 split-K 없이는 2블록만 돈다.
                         ("self_attn.k_proj.weight", 256) => 13,
                         ("self_attn.v_proj.weight", 256) => 13,

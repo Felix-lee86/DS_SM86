@@ -197,8 +197,9 @@ pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
     value != Some("0")
 }
 
-/// 같은 FITQ 입력을 공유하는 투영 묶음: (선두 태그, 구성원).
-/// q+gate+k+v는 AttnNorm 양자화 출력, gate+up은 FfnNorm 양자화 출력을 공유한다.
+/// 같은 FITQ 입력(AttnNorm 양자화 출력)을 공유하는 q+gate+k+v 묶음: (선두 태그, 구성원).
+/// gate+up(N=19968×2)은 312블록이 1웨이브(~246 슬롯)를 넘어 tail-wave로
+/// 170→215 µs 악화(nsys 실측)하므로 묶지 않는다.
 fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag])> {
     const QGKV: [MuseStepTag; 4] = [
         MuseStepTag::QProj,
@@ -206,20 +207,26 @@ fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag
         MuseStepTag::KProj,
         MuseStepTag::VProj,
     ];
-    const GATE_UP: [MuseStepTag; 2] = [MuseStepTag::GateProj, MuseStepTag::UpProj];
     match tag {
         MuseStepTag::QProj
         | MuseStepTag::AttnGateProj
         | MuseStepTag::KProj
         | MuseStepTag::VProj => Some((MuseStepTag::QProj, &QGKV)),
-        MuseStepTag::GateProj | MuseStepTag::UpProj => Some((MuseStepTag::GateProj, &GATE_UP)),
         _ => None,
     }
 }
 
-/// 그룹 split-K 분할 수: 선두 투영의 splitws(int32 누산이라 분할 수와 무관하게 비트 동일).
-fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
-    projs.first().map_or(1, |(fb, _)| fb.splitws.max(1))
+/// q+gate+k+v 그룹 split-K 분할 수. 68타일×3=204블록으로 1웨이브에 맞춘다
+/// (int32 누산이라 분할 수와 무관하게 출력 비트 동일). `DS_FITQ_GROUP_SPLITS`로 재정의.
+fn fitq_group_splits(_projs: &[(FitqProjBinding, u64)]) -> u32 {
+    static SPLITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SPLITS.get_or_init(|| {
+        std::env::var("DS_FITQ_GROUP_SPLITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| (1..=6).contains(&n))
+            .unwrap_or(3)
+    })
 }
 
 /// `fitq_packed_t4_group*_kernel`의 텐서별 디스크립터(커널 `FitqGroupDesc`와 동일 레이아웃).
@@ -7439,9 +7446,8 @@ mod tests {
         let (lead, members) = fitq_group_of(MuseStepTag::VProj).unwrap();
         assert_eq!(lead, MuseStepTag::QProj);
         assert_eq!(members.len(), 4);
-        let (lead, members) = fitq_group_of(MuseStepTag::UpProj).unwrap();
-        assert_eq!(lead, MuseStepTag::GateProj);
-        assert_eq!(members, &[MuseStepTag::GateProj, MuseStepTag::UpProj]);
+        assert!(fitq_group_of(MuseStepTag::GateProj).is_none());
+        assert!(fitq_group_of(MuseStepTag::UpProj).is_none());
         assert!(fitq_group_of(MuseStepTag::OProj).is_none());
         assert!(fitq_group_of(MuseStepTag::DownProj).is_none());
         let cu = include_str!("../../../kernels/sm86/fitq_sm86.cu");
