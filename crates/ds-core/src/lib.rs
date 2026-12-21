@@ -46,5 +46,5 @@ pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
 };
 pub use weight_pack::{
-    convert_safetensors_to_ds86, WeightPack, WeightTensorMeta,
+    convert_basalt_to_ds86, convert_safetensors_to_ds86, WeightPack, WeightTensorMeta,
 };

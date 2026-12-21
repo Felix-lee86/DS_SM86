@@ -1279,10 +1279,43 @@ fn embedded_section_str<'a>(
     }
 }
 
-/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 토크나이저를 찾아 로드한다.
+/// 내장 토크나이저 조각(`tokenizer.json`/`vocab.json`/`merges.txt`)을 해석한다.
 ///
 /// `tokenizer.json`이 완전한 HF JSON(`model.vocab` 포함)이면 그대로 쓰고,
 /// 아니면 `vocab.json` + `merges.txt`(+ 설정 `tokenizer.json`)로 조립한다.
+fn parse_embedded_tokenizer(
+    tokenizer_json: Option<&str>,
+    vocab: Option<&str>,
+    merges: Option<&str>,
+) -> Result<Option<Tokenizer>, String> {
+    let Some(json) = tokenizer_json else {
+        return assemble_split_tokenizer(vocab, merges, None);
+    };
+    let is_hf = serde_json::from_str::<Value>(json)
+        .ok()
+        .is_some_and(|v| v.get("model").and_then(|m| m.get("vocab")).is_some());
+    if is_hf {
+        return Tokenizer::from_json_str(json)
+            .map(Some)
+            .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"));
+    }
+    assemble_split_tokenizer(vocab, merges, Some(json))
+}
+
+fn assemble_split_tokenizer(
+    vocab: Option<&str>,
+    merges: Option<&str>,
+    config_json: Option<&str>,
+) -> Result<Option<Tokenizer>, String> {
+    let (Some(vocab), Some(merges)) = (vocab, merges) else {
+        return Ok(None);
+    };
+    Tokenizer::from_vocab_and_merges(vocab, merges, config_json)
+        .map(Some)
+        .map_err(|e| format!("내장 토크나이저 조립 실패: {e}"))
+}
+
+/// `.basalt` v2 `tokenizer/*` 섹션에서 내장 토크나이저를 찾아 로드한다.
 fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
     let bytes = pack
         .section_bytes("tokenizer/tokenizer.json")
@@ -1295,35 +1328,47 @@ fn embedded_tokenizer(pack: &BasaltPack) -> Result<Option<Tokenizer>, String> {
                 })
                 .and_then(|s| pack.section_bytes(&s.name))
         });
-    let Some(bytes) = bytes else {
-        return embedded_split_tokenizer(pack, None);
+    let json = match bytes {
+        Some(bytes) => Some(
+            std::str::from_utf8(bytes)
+                .map_err(|e| format!("내장 토크나이저 UTF-8 오류: {e}"))?,
+        ),
+        None => None,
     };
-    let json = std::str::from_utf8(bytes)
-        .map_err(|e| format!("내장 토크나이저 UTF-8 오류: {e}"))?;
-    let is_hf = serde_json::from_str::<Value>(json)
-        .ok()
-        .is_some_and(|v| v.get("model").and_then(|m| m.get("vocab")).is_some());
-    if is_hf {
-        return Tokenizer::from_json_str(json)
-            .map(Some)
-            .map_err(|e| format!("내장 토크나이저 파싱 실패: {e}"));
-    }
-    embedded_split_tokenizer(pack, Some(json))
+    let vocab = embedded_section_str(pack, "tokenizer/vocab.json", "vocab.json")?;
+    let merges = embedded_section_str(pack, "tokenizer/merges.txt", "merges.txt")?;
+    parse_embedded_tokenizer(json, vocab, merges)
 }
 
-fn embedded_split_tokenizer(
-    pack: &BasaltPack,
-    config_json: Option<&str>,
+/// `.ds86` 메타데이터의 `tokenizer_sections` 객체에서 내장 토크나이저를 로드한다.
+fn embedded_ds86_tokenizer(
+    reader: &ds_core::Ds86PackReader,
 ) -> Result<Option<Tokenizer>, String> {
-    let Some(vocab) = embedded_section_str(pack, "tokenizer/vocab.json", "vocab.json")? else {
+    let Some(sections) = reader
+        .metadata()
+        .get("tokenizer_sections")
+        .and_then(|v| v.as_object())
+    else {
         return Ok(None);
     };
-    let Some(merges) = embedded_section_str(pack, "tokenizer/merges.txt", "merges.txt")? else {
-        return Ok(None);
+    let get = |name: &str| -> Option<&str> {
+        sections.get(name).and_then(|v| v.as_str())
     };
-    Tokenizer::from_vocab_and_merges(vocab, merges, config_json)
-        .map(Some)
-        .map_err(|e| format!("내장 토크나이저 조립 실패: {e}"))
+    let json = get("tokenizer/tokenizer.json")
+        .or_else(|| get("tokenizer.json"))
+        .or_else(|| {
+            sections
+                .iter()
+                .find(|(name, value)| {
+                    name.starts_with("tokenizer/")
+                        && name.ends_with("tokenizer.json")
+                        && value.is_string()
+                })
+                .and_then(|(_, value)| value.as_str())
+        });
+    let vocab = get("tokenizer/vocab.json").or_else(|| get("vocab.json"));
+    let merges = get("tokenizer/merges.txt").or_else(|| get("merges.txt"));
+    parse_embedded_tokenizer(json, vocab, merges)
 }
 
 fn load_tokenizer(
@@ -1333,8 +1378,13 @@ fn load_tokenizer(
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
-            if let Some(WeightPack::Basalt(pack)) = weight_pack {
-                if let Some(tokenizer) = embedded_tokenizer(pack)? {
+            if let Some(pack) = weight_pack {
+                let embedded = match pack {
+                    WeightPack::Basalt(pack) => embedded_tokenizer(pack)?,
+                    WeightPack::Ds86(reader) => embedded_ds86_tokenizer(reader)?,
+                    WeightPack::Safetensors(_) => None,
+                };
+                if let Some(tokenizer) = embedded {
                     return Ok(tokenizer);
                 }
             }
@@ -1362,6 +1412,16 @@ fn load_tokenizer(
         }
         None => Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
             .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}")),
+    }
+}
+
+fn is_muse_vram_weights_pack(pack: &WeightPack) -> bool {
+    match pack {
+        WeightPack::Basalt(basalt) => {
+            basalt.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
+        }
+        WeightPack::Ds86(_) => true,
+        WeightPack::Safetensors(_) => false,
     }
 }
 
@@ -1397,13 +1457,12 @@ fn load_engine(
     }
     if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
         match weight_pack.as_ref() {
-            Some(pack_ref @ WeightPack::Basalt(basalt))
-                if basalt.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2 =>
-            {
+            Some(pack_ref) if is_muse_vram_weights_pack(pack_ref) => {
                 match engine.load_muse_vram_weights(pack_ref) {
                     Ok(()) => {
                         eprintln!(
-                            "Muse .basalt v2 가중치 VRAM 업로드 완료: {} B",
+                            "Muse 가중치 VRAM 업로드 완료({}): {} B",
+                            LoadedPackInfo::from_weight_pack(pack_ref).format,
                             engine.vram_weights_bytes()
                         );
                         if let Err(err) = engine.warmup_gpu_decode() {
@@ -1426,7 +1485,7 @@ fn load_engine(
             }
             Some(other) => {
                 eprintln!(
-                    "Muse 가중치 VRAM 업로드 생략: .basalt v2 팩이 아닙니다(format={})",
+                    "Muse 가중치 VRAM 업로드 생략: .basalt v2 또는 .ds86 팩이 아닙니다(format={})",
                     LoadedPackInfo::from_weight_pack(other).format
                 );
             }
@@ -2012,6 +2071,39 @@ mod tests {
         assert_eq!(info.format_version, 1);
         assert_eq!(info.tensor_count, 1);
         assert_eq!(info.total_bytes, 8);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_engine_ds86_autoloads_embedded_tokenizer_sections() {
+        use ds_core::{DType, Ds86PackWriter};
+        let path = temp_model_path("model-tok.ds86");
+        let mut writer = Ds86PackWriter::create(
+            &path,
+            json!({
+                "model": "test",
+                "tokenizer_sections": {
+                    "tokenizer/tokenizer.json": BUILTIN_TOKENIZER_JSON,
+                },
+            }),
+        )
+        .unwrap();
+        writer
+            .write_tensor("w.weight", DType::Fp32, &[2], &[0u8; 8])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = 128;
+        cfg.kv_resident = 64;
+        cfg.model_path = Some(path.to_string_lossy().into_owned());
+        let (_, tokenizer) = load_engine(&cfg, ModelKind::Muse).expect("ds86 토크나이저 로드");
+        let expected = Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON).unwrap();
+        assert_eq!(
+            tokenizer.encode("hi").unwrap(),
+            expected.encode("hi").unwrap()
+        );
+        assert_eq!(tokenizer.token_id("<|im_end|>"), Some(8));
         let _ = std::fs::remove_file(&path);
     }
 

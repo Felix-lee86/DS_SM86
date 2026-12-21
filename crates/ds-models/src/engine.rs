@@ -724,13 +724,16 @@ impl InferenceEngine {
                 "CudaSm86 백엔드가 비활성이어서 Muse VRAM 가중치를 적재할 수 없습니다".into(),
             ));
         }
-        let is_basalt_v2 = matches!(
-            pack,
-            WeightPack::Basalt(pack) if pack.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
-        );
-        if !is_basalt_v2 {
+        let is_supported_pack = match pack {
+            WeightPack::Basalt(pack) => {
+                pack.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2
+            }
+            WeightPack::Ds86(_) => true,
+            WeightPack::Safetensors(_) => false,
+        };
+        if !is_supported_pack {
             return Err(EngineError::InvalidPack(
-                "Muse VRAM 가중치 적재에는 .basalt v2 팩이 필요합니다".into(),
+                "Muse VRAM 가중치 적재에는 .basalt v2 또는 .ds86 팩이 필요합니다".into(),
             ));
         }
         let (memory, meta) = match &self.runtime {

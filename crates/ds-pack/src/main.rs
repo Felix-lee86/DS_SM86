@@ -8,7 +8,9 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ds_core::{convert_safetensors_to_ds86, Ds86PackReader, WeightPack};
+use ds_core::{
+    convert_basalt_to_ds86, convert_safetensors_to_ds86, Ds86PackReader, WeightPack,
+};
 use serde_json::json;
 
 const TOP_TENSOR_LIMIT: usize = 10;
@@ -47,7 +49,7 @@ fn print_help() {
          \n\
          사용법:\n\
          \x20 ds-pack inspect <path>                        .ds86/.basalt/.safetensors 팩 검사\n\
-         \x20 ds-pack convert <src> <dst.ds86> --model <name> .safetensors → .ds86 스트리밍 변환"
+         \x20 ds-pack convert <src> <dst.ds86> --model <name> .safetensors/.basalt → .ds86 스트리밍 변환"
     );
 }
 
@@ -146,8 +148,8 @@ fn convert(args: &[String]) -> Result<(), String> {
 
     // 변환 전 소스 메타데이터를 확보해 완료 후 라운드트립 검증에 사용한다.
     let source = WeightPack::open(src).map_err(|e| format!("소스 팩 열기 실패: {e}"))?;
-    if !matches!(source, WeightPack::Safetensors(_)) {
-        return Err("convert 소스는 .safetensors(단일/멀티샤드)여야 합니다".into());
+    if matches!(source, WeightPack::Ds86(_)) {
+        return Err("convert 소스는 .safetensors 또는 .basalt여야 합니다".into());
     }
     let source_meta: Vec<(String, Vec<u64>, u64)> = source
         .tensor_names()
@@ -169,8 +171,12 @@ fn convert(args: &[String]) -> Result<(), String> {
         "format": "ds86",
         "converter": "ds-pack",
     });
-    convert_safetensors_to_ds86(src, dst, metadata)
-        .map_err(|e| format!("변환 실패: {e}"))?;
+    match &source {
+        WeightPack::Safetensors(_) => convert_safetensors_to_ds86(src, dst, metadata),
+        WeightPack::Basalt(_) => convert_basalt_to_ds86(src, dst, metadata),
+        WeightPack::Ds86(_) => unreachable!("위에서 이미 거부됨"),
+    }
+    .map_err(|e| format!("변환 실패: {e}"))?;
 
     verify_roundtrip(dst, model, &source_meta)?;
 

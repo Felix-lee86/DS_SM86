@@ -166,6 +166,73 @@ pub fn convert_safetensors_to_ds86(
     writer.finish()
 }
 
+/// `.basalt`(v1/v2) 팩을 `.ds86`으로 무손실 스트리밍 변환한다.
+///
+/// 각 텐서를 mmap 슬라이스에서 읽어 즉시 [`Ds86PackWriter`]로 기록하므로
+/// 대형 모델에서도 메모리 사용량이 O(1 텐서)에 머문다. `.basalt` v2의 `meta`
+/// JSON에서 `tensors`를 제외한 메타데이터를 보존하고, 내장 토크나이저
+/// (`tokenizer/*` 등 UTF-8 섹션)는 `.ds86` 메타데이터의 `tokenizer_sections`
+/// 객체로 함께 저장해 서버가 `.ds86`만으로 토크나이저를 복원할 수 있게 한다.
+pub fn convert_basalt_to_ds86(
+    src_path: impl AsRef<Path>,
+    dst_path: impl AsRef<Path>,
+    metadata: Value,
+) -> Result<()> {
+    let src = BasaltPack::open(src_path)?;
+    let mut meta_obj = match metadata {
+        Value::Object(obj) => obj,
+        _ => {
+            return Err(EngineError::InvalidConfig(
+                ".ds86 확장 메타데이터는 JSON 객체여야 함".into(),
+            ))
+        }
+    };
+    if let Some(src_meta) = src.metadata().and_then(|v| v.as_object()) {
+        for (key, value) in src_meta {
+            if matches!(key.as_str(), "tensors" | "format" | "version") {
+                continue;
+            }
+            meta_obj
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    let mut tokenizer_sections = serde_json::Map::new();
+    for section in src.sections() {
+        let is_tokenizer_section = section.name.starts_with("tokenizer/")
+            || matches!(
+                section.name.as_str(),
+                "tokenizer.json" | "vocab.json" | "merges.txt"
+            );
+        if !is_tokenizer_section {
+            continue;
+        }
+        if let Some(bytes) = src.section_bytes(&section.name) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                tokenizer_sections.insert(
+                    section.name.clone(),
+                    Value::String(text.to_string()),
+                );
+            }
+        }
+    }
+    if !tokenizer_sections.is_empty() {
+        meta_obj.insert(
+            "tokenizer_sections".into(),
+            Value::Object(tokenizer_sections),
+        );
+    }
+
+    let mut writer = Ds86PackWriter::create(dst_path, Value::Object(meta_obj))?;
+    for t in src.tensors() {
+        let bytes = src.tensor_bytes(&t.name).ok_or_else(|| {
+            EngineError::InvalidPack(format!("텐서 '{}' 데이터 조회 실패", t.name))
+        })?;
+        writer.write_tensor(&t.name, t.dtype, &t.shape, bytes)?;
+    }
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,11 +355,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 최소 `.basalt` v2 팩 버퍼 생성(meta + gguf 섹션, F32 텐서 1개).
+    /// 최소 `.basalt` v2 팩 버퍼 생성(meta + gguf + tokenizer 섹션, F32 텐서 1개).
     fn build_basalt_v2(name: &str, shape: &[u64], data: &[u8]) -> Vec<u8> {
         let gguf_off: usize = 8192;
         let gguf_len: usize = 4096;
         let meta_off: usize = gguf_off + gguf_len;
+        let tokenizer = br#"{"model":{"vocab":{"a":0}}}"#;
         let meta = serde_json::to_vec(&json!({
             "format": "basalt",
             "version": 2,
@@ -309,11 +377,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let total = meta_off + meta.len();
+        let tokenizer_off = meta_off + meta.len();
+        let total = tokenizer_off + tokenizer.len();
         let mut buf = vec![0u8; total];
         buf[0..8].copy_from_slice(&basalt_pack::MAGIC);
         buf[8..12].copy_from_slice(&basalt_pack::FORMAT_VERSION_V2.to_le_bytes());
-        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
         buf[16..24].copy_from_slice(&(total as u64).to_le_bytes());
         buf[32..64].copy_from_slice(&[0x11; 32]);
 
@@ -325,8 +394,16 @@ mod tests {
         };
         write_section(&mut buf, 0, "gguf", gguf_off as u64, gguf_len as u64);
         write_section(&mut buf, 1, "meta", meta_off as u64, meta.len() as u64);
+        write_section(
+            &mut buf,
+            2,
+            "tokenizer/tokenizer.json",
+            tokenizer_off as u64,
+            tokenizer.len() as u64,
+        );
         buf[gguf_off..gguf_off + data.len()].copy_from_slice(data);
-        buf[meta_off..].copy_from_slice(&meta);
+        buf[meta_off..tokenizer_off].copy_from_slice(&meta);
+        buf[tokenizer_off..].copy_from_slice(tokenizer);
         buf
     }
 
@@ -444,6 +521,43 @@ mod tests {
         assert_eq!(pack.get_tensor("blk.0.attn_k.weight").unwrap().shape(), &[4, 12]);
         assert_eq!(pack.get_tensor("blk.0.norm.weight").unwrap().shape(), &[8]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_basalt_v2_to_ds86_preserves_tensors_metadata_and_tokenizer() {
+        let dir = temp_dir("convert_basalt");
+        let src_path = dir.join("model.basalt");
+        let dst_path = dir.join("model.ds86");
+        let data: Vec<u8> = (0..64).map(|i| (i * 5 + 3) as u8).collect();
+        write_file(&src_path, &build_basalt_v2("fc.weight", &[8, 2], &data));
+
+        let metadata = json!({
+            "model": "test-model",
+            "format": "ds86",
+            "converter": "ds-pack",
+        });
+        convert_basalt_to_ds86(&src_path, &dst_path, metadata).unwrap();
+
+        let reader = Ds86PackReader::open(&dst_path).unwrap();
+        assert_eq!(reader.metadata()["model"], "test-model");
+        assert_eq!(reader.metadata()["format"], "ds86");
+        assert_eq!(reader.metadata()["arch"], "testarch");
+        assert_eq!(reader.metadata()["name"], "weight-pack-v2");
+        assert_eq!(
+            reader.metadata()["tokenizer_sections"]["tokenizer/tokenizer.json"],
+            "{\"model\":{\"vocab\":{\"a\":0}}}"
+        );
+        assert_eq!(reader.len(), 1);
+        let t = reader.get_tensor("fc.weight").unwrap();
+        assert_eq!(t.dtype, DType::Fp32);
+        assert_eq!(t.shape, vec![8, 2]);
+        assert_eq!(t.byte_len, 64);
+        assert_eq!(reader.tensor_bytes("fc.weight"), Some(data.as_slice()));
+
+        let pack = WeightPack::open(&dst_path).unwrap();
+        assert!(matches!(pack, WeightPack::Ds86(_)));
+        assert_eq!(pack.tensor_bytes("fc.weight"), Some(data.as_slice()));
         let _ = fs::remove_dir_all(&dir);
     }
 
