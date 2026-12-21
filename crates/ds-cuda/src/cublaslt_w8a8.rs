@@ -29,12 +29,12 @@ pub const W8A8_ALIGN: usize = 16;
 // cuBLASLt / CUDA 상수 (cublasLt.h, cuda_runtime_api.h 기준).
 const CUDA_R_8I: i32 = 3;
 const CUDA_R_32I: i32 = 10;
-const CUBLAS_COMPUTE_32I: i32 = 70;
+const CUBLAS_COMPUTE_32I: i32 = 72;
 const CUBLAS_OP_N: i32 = 0;
 const CUBLAS_OP_T: i32 = 1;
 const CUBLASLT_MATMUL_DESC_TRANSA: i32 = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: i32 = 4;
-const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 = 0;
+const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 = 1;
 const CUBLAS_STATUS_SUCCESS: i32 = 0;
 
 type CublasLtHandle = *mut c_void;
