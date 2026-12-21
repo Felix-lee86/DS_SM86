@@ -17,7 +17,7 @@ use ds_cuda::{
     ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashGpuState, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
-    StepMeta, DEVICE_ALIGN, DFLASH_CAPTURE_ROWS, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_WORKSPACE_BYTES,
 };

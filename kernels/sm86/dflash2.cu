@@ -12,7 +12,7 @@
 //! - `dflash_attn_kernel`: 비인과(non-causal) 블록 슬라이딩 윈도우 GQA 어텐션
 //! - `dflash_selector_topk_kernel`, `dflash_selector_path_kernel`: LM-head top-k
 //!   로그확률 + 저랭크 selector pred/succ 점수 탐욕 경로
-//! - `dflash_bf16_gemm_f32_kernel`: selector.hidden 등 BF16 GEMM
+//! - `dflash_bf16_gemm_rows_kernel`: selector.hidden·conv 투영 BF16 GEMM(가중치 행 1회 로드)
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin dflash2.cu -o dflash2.cubin
 
@@ -328,7 +328,10 @@ extern "C" __global__ void dflash_attn_kernel(
 
 // ------------------------------------------------------------------ BF16 GEMM
 
-extern "C" __global__ void dflash_bf16_gemm_f32_kernel(
+// 블록 1개가 출력 채널 n 1개를 담당한다. 가중치 행 [n][k]을 공유
+// 메모리에 1회만 적재한 뒤 모든 m 행에 재사용해 conv/selector의 중복
+// 가중치 읽기를 없앤다. k <= 8192.
+extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     float* __restrict__ out,
@@ -337,18 +340,25 @@ extern "C" __global__ void dflash_bf16_gemm_f32_kernel(
     int32_t k
 ) {
     __shared__ float red[32];
-    const int32_t m = static_cast<int32_t>(blockIdx.y);
+    __shared__ __nv_bfloat16 wsh[8192];
     const int32_t n = static_cast<int32_t>(blockIdx.x);
-    if (m >= m_rows || n >= n_rows || k <= 0) return;
-    const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (n >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
     const __nv_bfloat16* wr = w + static_cast<int64_t>(n) * k;
-    float sum = 0.0f;
-    for (int i = static_cast<int>(threadIdx.x); i < k; i += static_cast<int>(blockDim.x)) {
-        sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wr[i]), sum);
+    for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
+        wsh[i] = wr[i];
     }
-    sum = dflash_block_sum(sum, red, static_cast<int>(threadIdx.x));
-    if (threadIdx.x == 0) {
-        out[static_cast<int64_t>(m) * n_rows + n] = sum;
+    __syncthreads();
+    for (int32_t m = 0; m < m_rows; ++m) {
+        const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
+        float sum = 0.0f;
+        for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
+            sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wsh[i]), sum);
+        }
+        sum = dflash_block_sum(sum, red, tid);
+        if (tid == 0) {
+            out[static_cast<int64_t>(m) * n_rows + n] = sum;
+        }
     }
 }
 
