@@ -6,7 +6,7 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,7 @@ use ds_models::models::ModelKind;
 use ds_models::{CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
 
@@ -35,6 +36,57 @@ struct Assets;
 const VRAM_TOTAL_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 const RAM_TOTAL_BYTES: u64 = 125 * 1024 * 1024 * 1024;
 const STAGE: &str = "phase-1-server-wire";
+const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
+const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 180;
+
+/// P0 안전장치 설정(환경변수 오버레이, 모두 요청당/전역 상한).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuardConfig {
+    max_queue_depth: usize,
+    max_prompt_tokens: usize,
+    request_timeout: Duration,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
+            request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+        }
+    }
+}
+
+fn env_positive_usize(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                eprintln!("{name}={raw:?} 무시 — 기본값 {default} 사용");
+                default
+            }
+        },
+        Err(_) => default,
+    }
+}
+
+impl GuardConfig {
+    fn from_env() -> Self {
+        let max_queue_depth = env_positive_usize("DS_MAX_QUEUE_DEPTH", DEFAULT_MAX_QUEUE_DEPTH);
+        let max_prompt_tokens =
+            env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS);
+        let timeout_secs = env_positive_usize(
+            "DS_REQUEST_TIMEOUT_SECS",
+            DEFAULT_REQUEST_TIMEOUT_SECS as usize,
+        );
+        Self {
+            max_queue_depth,
+            max_prompt_tokens,
+            request_timeout: Duration::from_secs(timeout_secs as u64),
+        }
+    }
+}
 
 /// 모델 팩 없이도 서버가 기동하도록 제공하는 내장 최소 BPE 토크나이저.
 /// 알 수 없는 문자는 `unk_token`("x"=id 0)로 매핑된다.
@@ -109,6 +161,7 @@ impl Counters {
 
 struct ServerInner {
     engine: Mutex<InferenceEngine>,
+    tokenizer: Tokenizer,
     counters: Counters,
     model_kind: ModelKind,
     model_id: String,
@@ -118,11 +171,29 @@ struct ServerInner {
     pack_info: Option<LoadedPackInfo>,
     weights_loaded: bool,
     vram_weights_bytes: u64,
+    /// 워밍업 스모크 테스트 통과 전에는 false.
+    ready: AtomicBool,
 }
 
 #[derive(Clone)]
 struct AppState {
     inner: Arc<ServerInner>,
+    /// 단일 GPU 아레나·KV 보호를 위한 전역 추론 직렬화 세마포어(용량 1).
+    infer_sem: Arc<Semaphore>,
+    /// 현재 추론 슬롯을 기다리는 요청 수(대기열 상한 판정용).
+    waiting: Arc<AtomicUsize>,
+    guards: GuardConfig,
+}
+
+/// 대기열 카운터를 취소/에러 경로에서도 안전하게 감소시키는 가드.
+struct WaitingGuard {
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AppState {
@@ -132,6 +203,26 @@ impl AppState {
         cfg: EngineConfig,
         lego_on: bool,
     ) -> Self {
+        let tokenizer = Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
+            .expect("내장 테스트 토크나이저 초기화");
+        Self::with_tokenizer(
+            engine,
+            tokenizer,
+            model_kind,
+            cfg,
+            lego_on,
+            GuardConfig::default(),
+        )
+    }
+
+    fn with_tokenizer(
+        engine: InferenceEngine,
+        tokenizer: Tokenizer,
+        model_kind: ModelKind,
+        cfg: EngineConfig,
+        lego_on: bool,
+        guards: GuardConfig,
+    ) -> Self {
         let backend = backend_label(engine.backend());
         let pack_info = engine.pack_info().cloned();
         let weights_loaded = engine.weights_loaded();
@@ -139,6 +230,7 @@ impl AppState {
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
+                tokenizer,
                 counters: Counters::default(),
                 model_kind,
                 model_id: model_id_for(model_kind).to_string(),
@@ -148,8 +240,20 @@ impl AppState {
                 pack_info,
                 weights_loaded,
                 vram_weights_bytes,
+                ready: AtomicBool::new(false),
             }),
+            infer_sem: Arc::new(Semaphore::new(1)),
+            waiting: Arc::new(AtomicUsize::new(0)),
+            guards,
         }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::Acquire)
+    }
+
+    fn mark_ready(&self) {
+        self.inner.ready.store(true, Ordering::Release);
     }
 
     fn model_id(&self) -> &str {
@@ -185,7 +289,7 @@ impl AppState {
         let vram_weights_bytes = self.inner.vram_weights_bytes;
         let vram_used_bytes = vram_weights_bytes.min(VRAM_TOTAL_BYTES);
         json!({
-            "ready": true,
+            "ready": self.is_ready(),
             "stage": STAGE,
             "model": self.inner.model_id,
             "model_kind": self.inner.model_kind.arch_id(),
@@ -218,23 +322,123 @@ impl AppState {
         })
     }
 
-    /// 요청 1건을 실제 추론 엔진으로 실행하고 (토큰 조각들, 완료 통계)를 반환한다.
-    fn run_completion(
+    /// 요청 프롬프트의 토큰 수를 엔진과 동일한 템플릿/토크나이저 규칙으로 계산해 상한을 검사한다.
+    fn prompt_token_count(&self, messages: &[ChatMessage]) -> Result<usize, String> {
+        let template = chat_template_for(self.inner.model_kind, &self.inner.tokenizer);
+        let mut prompt = template
+            .format(messages)
+            .map_err(|e| format!("프롬프트 포맷 실패: {e}"))?;
+        if template == ds_core::ChatTemplate::MuseGlimmer {
+            prompt.push_str(" to=user<|message|>");
+        }
+        let tokens = self
+            .inner
+            .tokenizer
+            .encode(&prompt)
+            .map_err(|e| format!("프롬프트 토큰화 실패: {e}"))?;
+        Ok(tokens.len())
+    }
+
+    fn check_prompt_limit(&self, messages: &[ChatMessage]) -> Result<(), Response> {
+        let count = self
+            .prompt_token_count(messages)
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e))?;
+        if count > self.guards.max_prompt_tokens {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "프롬프트 토큰 {count}개가 최대 허용치 {}개를 초과합니다",
+                    self.guards.max_prompt_tokens
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 전역 추론 직렬화 슬롯을 획득한다. 대기열 상한 초과는 즉시 429로 거부한다.
+    async fn acquire_inference(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, Response> {
+        if let Ok(permit) = self.infer_sem.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let prev = self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _wait_guard = WaitingGuard {
+            waiting: self.waiting.clone(),
+        };
+        if prev >= self.guards.max_queue_depth {
+            return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "추론 대기열이 가득 찼습니다(최대 {}건)",
+                    self.guards.max_queue_depth
+                ),
+            ));
+        }
+        match tokio::time::timeout_at(deadline, self.infer_sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "추론 세마포어가 닫혔습니다",
+            )),
+            Err(_) => Err(json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "추론 대기 시간이 타임아웃을 초과했습니다",
+            )),
+        }
+    }
+
+    /// 안전장치(직렬화·대기열 상한·Wall-clock 타임아웃)를 적용해 추론을 실행한다.
+    ///
+    /// 추론은 `spawn_blocking` 태스크가 세마포어 permit을 소유한 채 실행하므로,
+    /// 핸들러가 타임아웃/클라이언트 단절로 취소되어도 다음 요청은 실제 추론이
+    /// 끝나 permit이 반환된 뒤에만 슬롯을 획득한다.
+    async fn run_completion_guarded(
+        &self,
+        messages: Vec<ChatMessage>,
+        max_tokens: Option<usize>,
+    ) -> Result<(Vec<String>, CompletionStats), Response> {
+        let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
+        let permit = self.acquire_inference(deadline).await?;
+        let inner = self.inner.clone();
+        let mut join = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            inner.run_completion_sync(&messages, max_tokens)
+        });
+        match tokio::time::timeout_at(deadline, &mut join).await {
+            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Err((status, message)))) => Err(json_error(status, &message)),
+            Ok(Err(e)) => Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("추론 태스크 실패: {e}"),
+            )),
+            Err(_) => Err(json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "요청 처리 시간이 타임아웃을 초과했습니다",
+            )),
+        }
+    }
+}
+
+impl ServerInner {
+    /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행한다(블로킹 태스크 전용).
+    fn run_completion_sync(
         &self,
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
-    ) -> Result<(Vec<String>, CompletionStats), Response> {
-        let mut engine = self.inner.engine.lock().map_err(|_| {
-            json_error(
+    ) -> Result<(Vec<String>, CompletionStats), (StatusCode, String)> {
+        let mut engine = self.engine.lock().map_err(|_| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "추론 엔진 잠금 실패",
+                "추론 엔진 잠금 실패".to_string(),
             )
         })?;
         let previous_max = engine.max_new_tokens();
         if let Some(limit) = max_tokens {
             engine.set_max_new_tokens(limit);
         }
-        let allow_approx = self.inner.lego_on && self.inner.cfg.lego_kv_approx;
+        let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let mut pieces = Vec::new();
         let result = engine.run_completion_streaming(
             messages,
@@ -250,13 +454,23 @@ impl AppState {
             engine.set_max_new_tokens(previous_max);
         }
         let stats = result.map_err(|e| {
-            json_error(
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("추론 실패: {e}"),
+                format!("추론 실패: {e}"),
             )
         })?;
-        self.inner.counters.record_stats(&stats);
+        self.counters.record_stats(&stats);
         Ok((pieces, stats))
+    }
+}
+
+fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTemplate {
+    match kind {
+        ModelKind::Muse if tokenizer.token_id("<|message|>").is_some() => {
+            ds_core::ChatTemplate::MuseGlimmer
+        }
+        ModelKind::Muse => ds_core::ChatTemplate::Muse,
+        ModelKind::Mistral5Nano => ds_core::ChatTemplate::Mistral,
     }
 }
 
@@ -308,13 +522,19 @@ async fn index() -> Response {
     }
 }
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
+async fn health(State(state): State<AppState>) -> Response {
     let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
         state.pack_summary();
-    Json(json!({
-        "status": "ok",
+    let ready = state.is_ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({
+        "status": if ready { "ok" } else { "starting" },
         "stage": STAGE,
-        "ready": true,
+        "ready": ready,
         "model": state.model_id(),
         "version": env!("CARGO_PKG_VERSION"),
         "backend": state.backend_name(),
@@ -325,7 +545,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "pack_total_bytes": pack_total_bytes,
         "weights_loaded": state.inner.weights_loaded,
         "vram_weights_bytes": state.inner.vram_weights_bytes,
-    }))
+    });
+    (status, Json(body)).into_response()
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
@@ -337,7 +558,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
     let body = format!(
         "# DS_SM86 Phase 1 server metrics\n\
          ds_sm86_up 1\n\
-         ds_sm86_ready 1\n\
+         ds_sm86_ready {}\n\
          ds_sm86_backend_info{{backend=\"{backend}\"}} 1\n\
          ds_sm86_model_path_info{{path=\"{model_path}\"}} 1\n\
          ds_sm86_pack_info{{format=\"{pack_format_label}\",version=\"{pack_format_version}\"}} 1\n\
@@ -359,6 +580,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
          ds_sm86_cached_tokens_total {}\n\
          ds_sm86_cuda_graph_hits {}\n\
          ds_sm86_cuda_graph_captures {}\n",
+        u64::from(t["ready"].as_bool().unwrap_or(false)),
         u64::from(t["weights_loaded"].as_bool().unwrap_or(false)),
         t["vram_weights_bytes"],
         t["vram_total_bytes"],
@@ -510,7 +732,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let (pieces, stats) = match state.run_completion(&messages, max_tokens) {
+    if let Err(resp) = state.check_prompt_limit(&messages) {
+        return resp;
+    }
+    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -600,7 +825,10 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let (pieces, stats) = match state.run_completion(&messages, max_tokens) {
+    if let Err(resp) = state.check_prompt_limit(&messages) {
+        return resp;
+    }
+    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -906,7 +1134,7 @@ fn load_tokenizer(
 fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
-) -> Result<InferenceEngine, String> {
+) -> Result<(InferenceEngine, Tokenizer), String> {
     let weight_pack = match cfg.model_path.as_deref().map(Path::new) {
         Some(path) if is_weight_pack_path(path) => Some(
             WeightPack::open(path)
@@ -927,6 +1155,7 @@ fn load_engine(
         kv_resident: u32::try_from(cfg.kv_resident)
             .map_err(|_| "kv_resident가 u32 범위를 초과".to_string())?,
     };
+    let engine_tokenizer = tokenizer.clone();
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
     if let Some(pack) = &weight_pack {
@@ -972,7 +1201,7 @@ fn load_engine(
             }
         }
     }
-    Ok(engine)
+    Ok((engine, engine_tokenizer))
 }
 
 const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|nano] [--model-path <path>] [--lego-kv on|off]";
@@ -1008,28 +1237,78 @@ async fn main() {
         None => ModelKind::Muse,
     };
     let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
-    let engine = match load_engine(&cfg, kind) {
+    let (engine, tokenizer) = match load_engine(&cfg, kind) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    let guards = GuardConfig::from_env();
+    let skip_warmup = std::env::var("DS_SKIP_WARMUP").ok().as_deref() == Some("1");
     let addr = cfg.bind_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("주소 바인딩 실패");
     eprintln!(
-        "DS_SM86 server listening on http://{addr} (model={}, kind={}, lego={})",
+        "DS_SM86 server listening on http://{addr} (model={}, kind={}, lego={}, max_queue={}, max_prompt_tokens={}, timeout={}s, skip_warmup={})",
         model_id_for(kind),
         kind.arch_id(),
-        if lego_on { "on" } else { "off" }
+        if lego_on { "on" } else { "off" },
+        guards.max_queue_depth,
+        guards.max_prompt_tokens,
+        guards.request_timeout.as_secs(),
+        skip_warmup
     );
-    let state = AppState::new(engine, kind, cfg, lego_on);
+    let state = AppState::with_tokenizer(engine, tokenizer, kind, cfg, lego_on, guards);
+    let warm_state = state.clone();
+    tokio::spawn(async move {
+        run_warmup(warm_state, skip_warmup).await;
+    });
     axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("서버 실행 실패");
+}
+
+/// 짧은 워밍업 스모크 테스트(1토큰 추론) 통과 후에만 ready=true로 전환한다.
+async fn run_warmup(state: AppState, skip: bool) {
+    if skip {
+        state.mark_ready();
+        eprintln!("DS_SKIP_WARMUP=1 — 워밍업 생략, 즉시 ready=true");
+        return;
+    }
+    let permit = match state.infer_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let inner = state.inner.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let allow_approx = inner.lego_on && inner.cfg.lego_kv_approx;
+        let mut engine = inner
+            .engine
+            .lock()
+            .map_err(|_| "추론 엔진 잠금 실패".to_string())?;
+        let prev = engine.max_new_tokens();
+        engine.set_max_new_tokens(1);
+        let res = engine.run_completion(
+            &[ChatMessage::user("hi")],
+            SamplerConfig::greedy(),
+            allow_approx,
+        );
+        engine.set_max_new_tokens(prev);
+        res.map(|_| ()).map_err(|e| e.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            state.mark_ready();
+            eprintln!("워밍업 완료 — /health ready=true");
+        }
+        Ok(Err(e)) => eprintln!("워밍업 실패 — ready=false 유지: {e}"),
+        Err(e) => eprintln!("워밍업 태스크 실패 — ready=false 유지: {e}"),
+    }
 }
 
 async fn shutdown_signal() {
@@ -1063,24 +1342,44 @@ mod tests {
     }
 
     fn test_state(kind: ModelKind, lego_on: bool) -> AppState {
+        let state = test_state_with_guards(kind, lego_on, GuardConfig::default());
+        state.mark_ready();
+        state
+    }
+
+    fn test_state_with_guards(
+        kind: ModelKind,
+        lego_on: bool,
+        guards: GuardConfig,
+    ) -> AppState {
         let mut cfg = EngineConfig::default();
         cfg.max_context = 128;
         cfg.kv_resident = 64;
         cfg.lego_kv_exact = lego_on;
         cfg.lego_kv_approx = false;
-        AppState::new(test_engine(kind), kind, cfg, lego_on)
+        AppState::with_tokenizer(
+            test_engine(kind),
+            test_tokenizer(),
+            kind,
+            cfg,
+            lego_on,
+            guards,
+        )
     }
 
-    async fn spawn_server_with(kind: ModelKind, lego_on: bool) -> std::net::SocketAddr {
+    async fn spawn_server_with_state(state: AppState) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("바인딩 실패");
         let addr = listener.local_addr().expect("주소 조회 실패");
-        let state = test_state(kind, lego_on);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app(state)).await;
         });
         addr
+    }
+
+    async fn spawn_server_with(kind: ModelKind, lego_on: bool) -> std::net::SocketAddr {
+        spawn_server_with_state(test_state(kind, lego_on)).await
     }
 
     async fn spawn_server() -> std::net::SocketAddr {
@@ -1409,7 +1708,7 @@ mod tests {
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
 
-        let engine = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
+        let (engine, _) = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
         let info = engine.pack_info().expect("팩 메타");
         assert_eq!(info.format, "basalt");
         assert_eq!(info.format_version, 2);
@@ -1473,7 +1772,7 @@ mod tests {
         cfg.max_context = 128;
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
-        let engine = load_engine(&cfg, ModelKind::Muse).expect("ds86 엔진 로드");
+        let (engine, _) = load_engine(&cfg, ModelKind::Muse).expect("ds86 엔진 로드");
         let info = engine.pack_info().expect("팩 메타");
         assert_eq!(info.format, "ds86");
         assert_eq!(info.format_version, 1);
@@ -1523,5 +1822,159 @@ mod tests {
         assert!(metrics.contains("ds_sm86_pack_format_version 2"));
         assert!(metrics.contains("ds_sm86_pack_tensors 3"));
         assert!(metrics.contains("ds_sm86_pack_total_bytes 4096"));
+    }
+
+    #[tokio::test]
+    async fn health_is_503_until_warmup_completes_then_200() {
+        let state = test_state_with_guards(ModelKind::Muse, true, GuardConfig::default());
+        assert!(!state.is_ready());
+        let addr = spawn_server_with_state(state.clone()).await;
+
+        let before = request(addr, &get_req("/health")).await;
+        assert!(before.starts_with("HTTP/1.1 503"), "before={before}");
+        assert!(before.contains("\"ready\":false"));
+
+        let metrics = request(addr, &get_req("/metrics")).await;
+        assert!(metrics.contains("ds_sm86_ready 0"));
+
+        run_warmup(state.clone(), false).await;
+        assert!(state.is_ready());
+
+        let after = request(addr, &get_req("/health")).await;
+        assert!(after.starts_with("HTTP/1.1 200"), "after={after}");
+        assert!(after.contains("\"ready\":true"));
+        let metrics = request(addr, &get_req("/metrics")).await;
+        assert!(metrics.contains("ds_sm86_ready 1"));
+
+        let skipped = test_state_with_guards(ModelKind::Muse, true, GuardConfig::default());
+        run_warmup(skipped.clone(), true).await;
+        assert!(skipped.is_ready());
+    }
+
+    #[tokio::test]
+    async fn prompt_token_limit_rejects_with_400_before_inference() {
+        let base = test_state_with_guards(ModelKind::Muse, true, GuardConfig::default());
+        let prompt_len = base
+            .prompt_token_count(&[ChatMessage::user("hi")])
+            .expect("프롬프트 토큰 수");
+        assert!(prompt_len > 0);
+
+        let too_small = GuardConfig {
+            max_prompt_tokens: prompt_len - 1,
+            ..GuardConfig::default()
+        };
+        let state = test_state_with_guards(ModelKind::Muse, true, too_small);
+        state.mark_ready();
+        let addr = spawn_server_with_state(state).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}]}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 400"), "res={res}");
+        assert!(res.contains("최대 허용치"));
+        let res = request(addr, &post_req("/v1/messages", body)).await;
+        assert!(res.starts_with("HTTP/1.1 400"), "res={res}");
+
+        let exact = GuardConfig {
+            max_prompt_tokens: prompt_len,
+            ..GuardConfig::default()
+        };
+        let state = test_state_with_guards(ModelKind::Muse, true, exact);
+        state.mark_ready();
+        let addr = spawn_server_with_state(state).await;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+    }
+
+    #[tokio::test]
+    async fn inference_is_serialized_until_permit_released() {
+        let state = test_state_with_guards(ModelKind::Muse, true, GuardConfig::default());
+        let addr = spawn_server_with_state(state.clone()).await;
+        let held = state
+            .infer_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("세마포어 획득");
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw = post_req("/v1/chat/completions", body);
+        let mut handle = tokio::spawn(async move { request(addr, &raw).await });
+        for _ in 0..100 {
+            if state.waiting.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.waiting.load(Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut handle)
+                .await
+                .is_err(),
+            "슬롯 대기 요청이 permit 해제 전에 완료되면 안 됩니다"
+        );
+        drop(held);
+        let res = handle.await.expect("요청 태스크");
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        assert_eq!(state.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_depth_overflow_returns_429_and_waiter_completes_after_release() {
+        let guards = GuardConfig {
+            max_queue_depth: 1,
+            request_timeout: Duration::from_secs(5),
+            ..GuardConfig::default()
+        };
+        let state = test_state_with_guards(ModelKind::Muse, true, guards);
+        let addr = spawn_server_with_state(state.clone()).await;
+        let held = state
+            .infer_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("세마포어 획득");
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_a = post_req("/v1/chat/completions", body);
+        let handle_a = tokio::spawn(async move { request(addr, &raw_a).await });
+        for _ in 0..100 {
+            if state.waiting.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.waiting.load(Ordering::SeqCst), 1);
+
+        let raw_b = post_req("/v1/chat/completions", body);
+        let res_b = request(addr, &raw_b).await;
+        assert!(res_b.starts_with("HTTP/1.1 429"), "res_b={res_b}");
+        assert!(res_b.contains("대기열"));
+
+        drop(held);
+        let res_a = handle_a.await.expect("대기 요청 태스크");
+        assert!(res_a.starts_with("HTTP/1.1 200"), "res_a={res_a}");
+        assert_eq!(state.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_returns_504_and_releases_waiting_slot() {
+        let guards = GuardConfig {
+            max_queue_depth: 4,
+            request_timeout: Duration::from_millis(120),
+            ..GuardConfig::default()
+        };
+        let state = test_state_with_guards(ModelKind::Muse, true, guards);
+        let addr = spawn_server_with_state(state.clone()).await;
+        let held = state
+            .infer_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("세마포어 획득");
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}]}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 504"), "res={res}");
+        assert_eq!(state.waiting.load(Ordering::SeqCst), 0);
+
+        drop(held);
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
     }
 }
