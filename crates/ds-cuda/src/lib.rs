@@ -73,10 +73,13 @@ pub use embed_ref::{
     NVFP4_LM_HEAD_WARPS_PER_BLOCK, NVFP4_LM_HEAD_X_TILE_ELEMS,
 };
 pub use gemv_ref::{
-    nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_verify_m17_lut_f32_ref,
-    nvfp4_verify_m17_lut_ref, NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP,
-    NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
-    NVFP4_GEMV_M1_X_TILE_ELEMS, NVFP4_GEMV_MAX_ROWS,
+    e2m1_decode_bf16_branchless, e2m1_decode_bf16_f32, mma_m16n8k16_bf16_f32_ref,
+    nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_mma_m16_bf16_f32_ref,
+    nvfp4_mma_m16_f32_ref, nvfp4_verify_m17_lut_f32_ref, nvfp4_verify_m17_lut_ref,
+    NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP, NVFP4_GEMV_M1_BLOCK_THREADS,
+    NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK, NVFP4_GEMV_M1_X_TILE_ELEMS,
+    NVFP4_GEMV_MAX_ROWS, NVFP4_MMA_M16_BLOCK_THREADS, NVFP4_MMA_M16_MAX_ROWS,
+    NVFP4_MMA_M16_OUT_ROWS, NVFP4_MMA_M16_TOKEN_BLOCKS, NVFP4_MMA_M16_WARPS,
 };
 pub use swiglu_ref::{
     bf16_bits_to_f32, build_e2m1_lut, e2m1_to_f32, f32_to_bf16_bits, nvfp4_dequant_ref,

@@ -45,6 +45,7 @@ use crate::embed_ref::{
 };
 use crate::gemv_ref::{
     NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
+    NVFP4_MMA_M16_MAX_ROWS,
 };
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
@@ -286,6 +287,8 @@ pub enum MuseKernelId {
     Nvfp4GemvM1,
     Nvfp4VerifyM17,
     Nvfp4PrefillM64,
+    Nvfp4MmaM16,
+    Nvfp4MmaM16Softcap,
     QkPrep,
     KvAppendInt8,
     KvStageFar2d,
@@ -325,6 +328,8 @@ impl MuseKernelId {
             Self::Nvfp4GemvM1 => "nvfp4_gemv_m1_lut_kernel",
             Self::Nvfp4PrefillM64 => "nvfp4_prefill_m64_kernel",
             Self::Nvfp4VerifyM17 => "nvfp4_verify_m17_lut_kernel",
+            Self::Nvfp4MmaM16 => "nvfp4_mma_m16_bf16_kernel",
+            Self::Nvfp4MmaM16Softcap => "nvfp4_mma_m16_bf16_softcap_kernel",
             Self::QkPrep => "muse_qk_prep_kernel",
             Self::KvAppendInt8 => "kv_append_int8_kernel",
             Self::KvStageFar2d => "kv_stage_far_2d_kernel",
@@ -362,6 +367,8 @@ impl MuseKernelId {
             | Self::W8A8Projection
             | Self::SwiGluI8DequantRowwise => None,
             Self::Nvfp4GemvM1 | Self::Nvfp4VerifyM17 | Self::Nvfp4PrefillM64 => None,
+            Self::Nvfp4MmaM16 => Some(KernelId::Nvfp4MmaM16Bf16),
+            Self::Nvfp4MmaM16Softcap => Some(KernelId::Nvfp4MmaM16Bf16Softcap),
             Self::QkPrep => None,
             Self::KvAppendInt8 => Some(KernelId::KvAppendInt8),
             Self::KvStageFar2d => Some(KernelId::KvStageFar2d),
@@ -399,6 +406,8 @@ impl MuseKernelId {
             Self::Nvfp4GemvM1
             | Self::Nvfp4VerifyM17
             | Self::Nvfp4PrefillM64
+            | Self::Nvfp4MmaM16
+            | Self::Nvfp4MmaM16Softcap
             | Self::W8A8Projection => &["nvfp4_gemv"],
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
@@ -539,10 +548,11 @@ impl MuseLayerDispatchTrace {
         let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
             || self.contains_kernel(MuseKernelId::W8A8Projection);
         if self.uses_m17_verify {
-            // M17 검증은 이제 느린 verify LUT 대신 m64 커널을 재사용한다.
+            // M=17 소형 검증창은 M<=32 전용 mma.sync m16n8k16 커널을 사용한다.
             if self.valid_rows <= 1
                 || self.valid_rows as usize > MAX_STEP_ROWS
-                || !self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
+                || self.valid_rows as usize > NVFP4_MMA_M16_MAX_ROWS
+                || !self.contains_kernel(MuseKernelId::Nvfp4MmaM16)
                 || self.contains_kernel(MuseKernelId::W8A8Projection)
             {
                 return Err(MuseExecError::InvalidTrace(
@@ -949,10 +959,15 @@ fn push_projection_step(
     n_rows: u32,
     k: u32,
 ) -> Result<(), MuseExecError> {
-    // M17 검증 창도 프리필과 동일한 m64 Tensor Core GEMM을 사용한다
-    // (느린 verify LUT 커널은 L2 900GB 트래픽 병목).
+    // M=1은 GEMV, M=2..32 검증창은 mma.sync m16n8k16 전용 커널,
+    // 레거시 순차 프리필(M<=64)은 기존 m64 커널을 안전 폴백으로 유지한다.
     let kernel = if rows == 1 {
         MuseKernelId::Nvfp4GemvM1
+    } else if trace.uses_m17_verify && rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
+        if n_rows % 16 != 0 || k % 32 != 0 {
+            return Err(MuseExecError::InvalidConfig("M16 MMA 투영 정렬 오류".into()));
+        }
+        MuseKernelId::Nvfp4MmaM16
     } else {
         if n_rows % 16 != 0 || k % 32 != 0 {
             return Err(MuseExecError::InvalidConfig("프리필 투영 정렬 오류".into()));
@@ -2147,6 +2162,8 @@ impl<'a> MuseModules<'a> {
             MuseKernelId::Nvfp4GemvM1
             | MuseKernelId::Nvfp4VerifyM17
             | MuseKernelId::Nvfp4PrefillM64
+            | MuseKernelId::Nvfp4MmaM16
+            | MuseKernelId::Nvfp4MmaM16Softcap
             | MuseKernelId::W8A8Projection => &self.gemv,
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
@@ -2913,10 +2930,16 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 5, vocab as i32);
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
-        // M17 배치 LM-head도 m64 경로(그리드 vocab/16)와 소프트캡을 사용한다.
+        // M<=32 검증 배치 LM-head는 M16 MMA 전용 커널(소프트캡)을 쓰고,
+        // 더 큰 배치는 기존 m64 소프트캡 커널을 안전 폴백으로 유지한다.
+        let lm_symbol = if rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
+            MuseKernelId::Nvfp4MmaM16Softcap.symbol()
+        } else {
+            "nvfp4_lm_head_m64_softcap_kernel"
+        };
         self.launch_symbol(
             &self.modules.gemv,
-            "nvfp4_lm_head_m64_softcap_kernel",
+            lm_symbol,
             [vocab / 16, 1, 1],
             [256, 1, 1],
             0,
@@ -5420,10 +5443,13 @@ mod tests {
             let proj_steps: Vec<&MuseStepTrace> = trace
                 .step_list()
                 .iter()
-                .filter(|s| s.kernel == MuseKernelId::Nvfp4PrefillM64)
+                .filter(|s| s.kernel == MuseKernelId::Nvfp4MmaM16)
                 .collect();
             assert_eq!(proj_steps.len(), 8);
             assert!(proj_steps.iter().all(|s| s.arg_layout().len() == 8));
+            assert!(proj_steps
+                .iter()
+                .all(|s| s.symbol == "nvfp4_mma_m16_bf16_kernel"));
             let attn = trace
                 .step_by_tag(if matches!(kind, MuseLayerKind::Swa { .. }) {
                     MuseStepTag::SwaAttn
@@ -5518,11 +5544,12 @@ mod tests {
         let verify_steps: Vec<&MuseStepTrace> = m17
             .step_list()
             .iter()
-            .filter(|s| s.kernel == MuseKernelId::Nvfp4PrefillM64)
+            .filter(|s| s.kernel == MuseKernelId::Nvfp4MmaM16)
             .collect();
         assert_eq!(verify_steps.len(), 8);
         assert!(verify_steps.iter().all(|s| s.arg_layout().len() == 8));
-        assert_eq!(verify_steps[0].symbol, "nvfp4_prefill_m64_kernel");
+        assert_eq!(verify_steps[0].symbol, "nvfp4_mma_m16_bf16_kernel");
+        assert!(!m17.contains_kernel(MuseKernelId::Nvfp4PrefillM64));
         assert_eq!(verify_steps[0].grid[0], MUSE_Q_DIM / 16);
         assert_eq!(verify_steps[0].block, [256, 1, 1]);
         let attn = m17.step_by_tag(MuseStepTag::GlobalAttn).unwrap();

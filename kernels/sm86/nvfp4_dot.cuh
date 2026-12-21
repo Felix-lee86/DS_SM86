@@ -47,12 +47,35 @@ __device__ __forceinline__ float e2m1_decode_f32_branchless(uint32_t code) {
     return __uint_as_float((sign << 31) | mag);
 }
 
+// E2M1 4-bit 코드를 BF16 16-bit 비트 패턴으로 직접 디코드한다(오차 0).
+// 0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6 열여섯 값 모두 정확히 표현된다.
+__device__ __forceinline__ uint16_t e2m1_decode_bf16_branchless(uint32_t code) {
+    const uint32_t sign = (code >> 3) & 1u;
+    const uint32_t e = (code >> 1) & 0x03u;
+    const uint32_t m = code & 0x01u;
+
+    // BF16 노멀: 1.m * 2^(e - 1), exp field = 126 + e, mantissa 7bit 중 상위 1bit.
+    const uint32_t normal_bits = ((126u + e) << 7) | (m << 6);
+    // BF16 서브노멀(e=0): m * 0.5 -> 0x3F00.
+    const uint32_t sub_bits = 0x3F00u & (0u - m);
+    const uint32_t sub_mask = 0u - static_cast<uint32_t>(e == 0u);
+    const uint32_t mag = (normal_bits & ~sub_mask) | (sub_bits & sub_mask);
+
+    return static_cast<uint16_t>((sign << 15) | mag);
+}
+
+// BF16 비트 두 개를 `__nv_bfloat162`로 조립한다(짝수/홀수 코드 순서 보존).
+__device__ __forceinline__ __nv_bfloat162 bf16_pair_from_bits(uint16_t lo, uint16_t hi) {
+    return __halves2bfloat162(__ushort_as_bfloat16(lo), __ushort_as_bfloat16(hi));
+}
+
 // E2M1 두 개의 곱셈 전 값을 한 번에 읽는다. 유한 E4M3 × E2M1은
 // BF16으로 정확히 표현되므로 BF16 쌍을 곱한 후 FP32에서 누산한다.
 __device__ __forceinline__ void init_pairs(__nv_bfloat162* pairs, __nv_bfloat162* scale) {
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
-        pairs[i] = __floats2bfloat162_rn(e2m1_decode_f32_branchless(i & 15),
-                                    e2m1_decode_f32_branchless(i >> 4));
+        pairs[i] = bf16_pair_from_bits(
+            e2m1_decode_bf16_branchless(i & 15),
+            e2m1_decode_bf16_branchless(i >> 4));
         if (i < 128) scale[i] = __float2bfloat162_rn(e4m3_decode_f32_branchless(i));
     }
     __syncthreads();

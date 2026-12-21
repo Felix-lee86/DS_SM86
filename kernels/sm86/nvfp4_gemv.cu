@@ -248,3 +248,175 @@ extern "C" __global__ void nvfp4_lm_head_m64_softcap_kernel(
 ) {
     prefill_m64_impl<true>(packed, scales, x, out, m, n, k, tensor_scale);
 }
+
+// M=1..32 소형 배치(DFlash2 M=17 검증창 포함) 전용 W4A16 MMA 커널.
+// - 가중치 16출력행 × 16토큰 타일(m16n8k16)을 8워프가 K축으로 분담한다.
+// - 토큰 블록은 8행 단위이며 M<=32이면 최대 4블록만 계산한다(m64의 8블록 낭비 제거).
+// - 가중치는 K 루프에서 1회만 로드·디코드하고 모든 토큰 블록에 재사용한다.
+#define NVFP4_MMA_M16_MAX_ROWS 32
+#define NVFP4_MMA_M16_TOKEN_BLOCKS 4
+
+template <bool Softcap, int TB>
+__device__ __forceinline__ void mma_m16_bf16_impl(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m,
+    int n,
+    int k,
+    float tensor_scale,
+    __nv_bfloat162* pairs,
+    __nv_bfloat162* scale,
+    float (*partial)[NVFP4_MMA_M16_TOKEN_BLOCKS][4][32],
+    int lane,
+    int row,
+    int warp,
+    int r,
+    int c
+) {
+    constexpr int warps = NVFP4_GEMV_WARPS;
+    const int k_words = k >> 3;
+    const uint32_t* packed32 = reinterpret_cast<const uint32_t*>(packed);
+    const uint4* x4_all = reinterpret_cast<const uint4*>(x);
+
+    float acc[TB][4] = {};
+    for (int j = 4 * warp + c; j < k_words; j += 4 * warps) {
+        unsigned a[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = (row + r + i * 8) * k_words + j;
+            const unsigned w = __ldg(packed32 + idx);
+            const __nv_bfloat162 sc = scale[__ldg(scales + (idx >> 1)) & 127];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const __nv_bfloat162 v = __hmul2(pairs[(w >> (8 * t)) & 255], sc);
+                a[i][t] = static_cast<unsigned>(__bfloat16_as_ushort(v.x)) |
+                          (static_cast<unsigned>(__bfloat16_as_ushort(v.y)) << 16);
+            }
+        }
+        unsigned u[TB][4];
+#pragma unroll
+        for (int b = 0; b < TB; ++b) {
+            const int token = b * 8 + r;
+            const uint4 x4 = token < m
+                ? __ldg(x4_all + token * k_words + j)
+                : make_uint4(0, 0, 0, 0);
+            u[b][0] = x4.x;
+            u[b][1] = x4.y;
+            u[b][2] = x4.z;
+            u[b][3] = x4.w;
+        }
+#pragma unroll
+        for (int t = 0; t < 4; t += 2) {
+#pragma unroll
+            for (int b = 0; b < TB; ++b) {
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(acc[b][0]), "+f"(acc[b][1]),
+                      "+f"(acc[b][2]), "+f"(acc[b][3])
+                    : "r"(a[0][t]), "r"(a[1][t]),
+                      "r"(a[0][t + 1]), "r"(a[1][t + 1]),
+                      "r"(u[b][t]), "r"(u[b][t + 1]));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < TB; ++b) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            partial[warp][b][i][lane] = acc[b][i];
+        }
+    }
+    __syncthreads();
+
+    // 출력 워프 `warp`가 토큰 블록 `warp`의 16×8 조각을 합산·기록한다.
+    if (warp < TB) {
+        const int b = warp;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int token = b * 8 + 2 * c + (i & 1);
+            if (token >= m) {
+                continue;
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < warps; ++w) {
+                sum += partial[w][b][i][lane];
+            }
+            const float y = sum * tensor_scale;
+            out[static_cast<size_t>(token) * static_cast<size_t>(n) +
+                static_cast<size_t>(row + r + (i >> 1) * 8)] =
+                Softcap ? lm_head_softcap(y) : y;
+        }
+    }
+}
+
+template <bool Softcap>
+__device__ __forceinline__ void mma_m16_bf16_dispatch(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m,
+    int n,
+    int k,
+    float tensor_scale
+) {
+    if (m < 1 || m > NVFP4_MMA_M16_MAX_ROWS || (k & 31) || (n & 15)) {
+        return;
+    }
+    __shared__ __nv_bfloat162 pairs[256], scale[128];
+    __shared__ float partial[NVFP4_GEMV_WARPS][NVFP4_MMA_M16_TOKEN_BLOCKS][4][32];
+    init_pairs(pairs, scale);
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 16;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (row >= n) {
+        return;
+    }
+    const int r = lane >> 2;
+    const int c = lane & 3;
+    const int num_tb = (m + 7) >> 3;
+    if (num_tb == 1) {
+        mma_m16_bf16_impl<Softcap, 1>(packed, scales, x, out, m, n, k,
+            tensor_scale, pairs, scale, partial, lane, row, warp, r, c);
+    } else if (num_tb == 2) {
+        mma_m16_bf16_impl<Softcap, 2>(packed, scales, x, out, m, n, k,
+            tensor_scale, pairs, scale, partial, lane, row, warp, r, c);
+    } else if (num_tb == 3) {
+        mma_m16_bf16_impl<Softcap, 3>(packed, scales, x, out, m, n, k,
+            tensor_scale, pairs, scale, partial, lane, row, warp, r, c);
+    } else {
+        mma_m16_bf16_impl<Softcap, 4>(packed, scales, x, out, m, n, k,
+            tensor_scale, pairs, scale, partial, lane, row, warp, r, c);
+    }
+}
+
+extern "C" __global__ void nvfp4_mma_m16_bf16_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    mma_m16_bf16_dispatch<false>(packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+}
+
+extern "C" __global__ void nvfp4_mma_m16_bf16_softcap_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    mma_m16_bf16_dispatch<true>(packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+}
