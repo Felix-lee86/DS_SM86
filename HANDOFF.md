@@ -1,20 +1,9 @@
-# HANDOFF — DS_SM86 (Phase 5 디코드 GPU argmax + 4B Pinned D2H)
+# HANDOFF — DS_SM86 (Phase 5-6: W8A8 프리필 1,912 tok/s 돌파 + M17 m64 + GPU argmax 통합)
 
 ## 현재 상태
-- `feat/phase5-gpu-argmax-pinned`에서 greedy Decode 808KB 로짓 D2H 병목 제거 완료.
-  - `kernels/sm86/embed_lmhead.cu`에 1블록 256스레드 `argmax_f32_kernel` 추가(NaN=-inf, 동점 낮은 ID, spill 0 설계).
-  - `crates/ds-cuda`: `KernelId::ArgmaxF32`/`MuseKernelId::ArgmaxF32` 등록, `argmax_f32_ref`·`argmax_f32_launch` 참조/런치 추가.
-  - `MuseGpuSession`: 선할당 4B `argmax_dev` + 4B Pinned `argmax_pinned`, `final_norm_and_lm_head_argmax`·4B D2H 연결.
-  - `crates/ds-models/src/engine.rs`: greedy(`is_greedy`, DS_DEBUG_LOGITS 아님)일 때 GPU argmax + 4B Pinned D2H, stochastic/`DS_DEBUG_LOGITS=1`은 기존 전체 로짓 D2H 유지. prefill 마지막 토큰·eager·CUDA Graph replay 모두 연결.
-- `cargo test --workspace --offline` 전 크레이트 PASS(ds-cuda 134, ds-models 35, ds-pack 2, ds-server 15, 실패 0).
-
-## 확정된 결정
-- argmax 커널은 1블록 256스레드 + 워프/블록 축소(동점 비교는 index 오름차순)로 CPU greedy 계약과 비트 일치.
-- CUDA Graph 캡처는 기존 LM-head까지 유지하고, greedy replay에서만 argmax 커널을 그래프 뒤에 추가 제출해 4B D2H.
-- 투기적 검증(M17) 경로는 기존 전체 로짓 배치 D2H 유지.
-
-## 실패한 시도
-- 없음.
+- **W8A8 `cuBLASLt` 프리필 1,911.94 tok/s 달성** (중문 2,677tok, 직전 341.81 대비 5.59×, 초기 9.51 대비 201×, 피크 VRAM 20,364 MiB, fallback 0건).
+- **Opus 처방 1순위 M17 `m64` 라우팅·softcap·`mask=0`·off-by-one 수정** 통합 완료.
+- **GPU `argmax_f32` + 4B Pinned D2H** 통합 완료.
 
 ## 다음 할 일
-- Linux RTX 3090에서 `scripts/build_sm86_cubins.sh`로 sm_86 cubin 빌드·spill 0 확인 및 Decode 실측 벤치마크.
+- Linux RTX 3090에서 통합 `main` (W8A8 1,912 tok/s + GPU argmax + M17 35× 회복) 4중 격리 최종 실측 후, **실제 `dflash.*` GPU 5층 드래프터 + 창 단위 CUDA Graph**로 Decode `100~150 tok/s` 돌파.

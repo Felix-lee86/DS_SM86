@@ -191,6 +191,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     int k
 ) {
     __shared__ float e4m3_lut[256];
+    __shared__ float e2m1_lut[16];
     __shared__ float warp_max[8];
     const int row = static_cast<int>(blockIdx.x);
     if (row >= n_rows || k <= 0 || (k & 15) != 0) {
@@ -198,6 +199,9 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     }
     for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
         e4m3_lut[i] = e4m3_decode_f32_branchless(i);
+    }
+    if (threadIdx.x < 16u) {
+        e2m1_lut[threadIdx.x] = e2m1_decode_f32_branchless(threadIdx.x);
     }
     __syncthreads();
 
@@ -216,7 +220,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         const uint32_t code =
             (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
         const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_decode_f32_branchless(code) * e4m3_lut[scale_byte];
+        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
         local_max = fmaxf(local_max, fabsf(deq));
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -251,7 +255,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         const uint32_t code =
             (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
         const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_decode_f32_branchless(code) * e4m3_lut[scale_byte];
+        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
         const int32_t q = __float2int_rn(deq * inv_scale);
         const int32_t clamped = q > 127 ? 127 : (q < -127 ? -127 : q);
         orow[ucol] = static_cast<int8_t>(clamped);
@@ -259,7 +263,8 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
 }
 
 // W8A8 INT32 GEMM 결과(열 우선 MxN)를 FP32 스케일 복원해 행 우선 [rows, cols]로 쓴다.
-// 그리드: x=열 블록, y=토큰 행. `padded_rows`는 GEMM M 패딩 차원이다.
+// 32x32 공유메모리 타일로 열 우선 읽기·행 우선 쓰기를 모두 코얼레스드로 수행한다.
+// 그리드: x=행 타일, y=열 타일. `padded_rows`는 GEMM M 패딩 차원이다.
 extern "C" __global__ void w8a8_dequant_f32_kernel(
     const int32_t* __restrict__ c,
     const float* __restrict__ a_scale,
@@ -270,17 +275,38 @@ extern "C" __global__ void w8a8_dequant_f32_kernel(
     int padded_rows,
     float tensor_scale
 ) {
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int row = static_cast<int>(blockIdx.y);
-    if (row >= rows || col >= cols) {
-        return;
+    __shared__ float tile[32][33];
+    const int tx = static_cast<int>(threadIdx.x) & 31;
+    const int ty = static_cast<int>(threadIdx.x) >> 5;
+    const int r0 = static_cast<int>(blockIdx.x) * 32;
+    const int c0 = static_cast<int>(blockIdx.y) * 32;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col_local = ty + j * 8;
+        const int col = c0 + col_local;
+        const int row = r0 + tx;
+        float v = 0.0f;
+        if (row < rows && col < cols) {
+            const int32_t raw = c[row + col * padded_rows];
+            v = static_cast<float>(raw) * a_scale[row] * w_scale[col] * tensor_scale;
+        }
+        tile[col_local][tx] = v;
     }
-    const int32_t raw = c[row + col * padded_rows];
-    const float v = static_cast<float>(raw) * a_scale[row] * w_scale[col] * tensor_scale;
-    out[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] = v;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int row_local = ty + j * 8;
+        const int row = r0 + row_local;
+        const int col = c0 + tx;
+        if (row < rows && col < cols) {
+            out[static_cast<size_t>(row) * static_cast<size_t>(cols) +
+                static_cast<size_t>(col)] = tile[tx][row_local];
+        }
+    }
 }
 
 // 융합 attn_qgkv [Q | gate | K | V] INT32 GEMM 결과를 4개 FP32 대상으로 분배 복원한다.
+// 32x32 타일 전치로 열 우선 GEMM 출력을 코얼레스드로 읽고 행 우선으로 쓴다.
 extern "C" __global__ void w8a8_dequant_qgkv_kernel(
     const int32_t* __restrict__ c,
     const float* __restrict__ a_scale,
@@ -295,28 +321,50 @@ extern "C" __global__ void w8a8_dequant_qgkv_kernel(
     int kv_dim,
     float tensor_scale
 ) {
+    __shared__ float tile[32][33];
+    const int tx = static_cast<int>(threadIdx.x) & 31;
+    const int ty = static_cast<int>(threadIdx.x) >> 5;
+    const int r0 = static_cast<int>(blockIdx.x) * 32;
+    const int c0 = static_cast<int>(blockIdx.y) * 32;
     const int q2 = q_dim * 2;
     const int total_cols = q2 + kv_dim * 2;
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int row = static_cast<int>(blockIdx.y);
-    if (row >= rows || col >= total_cols) {
-        return;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col_local = ty + j * 8;
+        const int col = c0 + col_local;
+        const int row = r0 + tx;
+        float v = 0.0f;
+        if (row < rows && col < total_cols) {
+            const int32_t raw = c[row + col * padded_rows];
+            v = static_cast<float>(raw) * a_scale[row] * w_scale[col] * tensor_scale;
+        }
+        tile[col_local][tx] = v;
     }
-    const int32_t raw = c[row + col * padded_rows];
-    const float v = static_cast<float>(raw) * a_scale[row] * w_scale[col] * tensor_scale;
-    if (col < q_dim) {
-        q_out[static_cast<size_t>(row) * static_cast<size_t>(q_dim) + col] = v;
-    } else if (col < q2) {
-        gate_out[static_cast<size_t>(row) * static_cast<size_t>(q_dim) + (col - q_dim)] = v;
-    } else if (col < q2 + kv_dim) {
-        k_out[static_cast<size_t>(row) * static_cast<size_t>(kv_dim) + (col - q2)] = v;
-    } else {
-        v_out[static_cast<size_t>(row) * static_cast<size_t>(kv_dim) + (col - q2 - kv_dim)] = v;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int row_local = ty + j * 8;
+        const int row = r0 + row_local;
+        const int col = c0 + tx;
+        if (row >= rows || col >= total_cols) {
+            continue;
+        }
+        const float v = tile[tx][row_local];
+        if (col < q_dim) {
+            q_out[static_cast<size_t>(row) * static_cast<size_t>(q_dim) + col] = v;
+        } else if (col < q2) {
+            gate_out[static_cast<size_t>(row) * static_cast<size_t>(q_dim) + (col - q_dim)] = v;
+        } else if (col < q2 + kv_dim) {
+            k_out[static_cast<size_t>(row) * static_cast<size_t>(kv_dim) + (col - q2)] = v;
+        } else {
+            v_out[static_cast<size_t>(row) * static_cast<size_t>(kv_dim) + (col - q2 - kv_dim)] = v;
+        }
     }
 }
 
 // W8A8 Rowwise Gate/Up INT32 → FP32 스케일 복원 → SiLU(gate) * up → BF16.
 // gate/up은 열 우선 `[padded_rows, cols]`, 출력은 행 우선 BF16이다.
+// 32x32 타일 전치로 읽기/쓰기 모두 코얼레스드로 수행한다.
 extern "C" __global__ void swiglu_i8_dequant_rowwise_kernel(
     const int32_t* __restrict__ gate,
     const int32_t* __restrict__ up,
@@ -330,18 +378,38 @@ extern "C" __global__ void swiglu_i8_dequant_rowwise_kernel(
     float gate_tensor_scale,
     float up_tensor_scale
 ) {
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int row = static_cast<int>(blockIdx.y);
-    if (row >= rows || col >= cols) {
-        return;
+    __shared__ __nv_bfloat16 tile[32][33];
+    const int tx = static_cast<int>(threadIdx.x) & 31;
+    const int ty = static_cast<int>(threadIdx.x) >> 5;
+    const int r0 = static_cast<int>(blockIdx.x) * 32;
+    const int c0 = static_cast<int>(blockIdx.y) * 32;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col_local = ty + j * 8;
+        const int col = c0 + col_local;
+        const int row = r0 + tx;
+        __nv_bfloat16 out_val = __float2bfloat16_rn(0.0f);
+        if (row < rows && col < cols) {
+            const int idx = row + col * padded_rows;
+            const float a = a_scale[row];
+            const float g =
+                static_cast<float>(gate[idx]) * a * gate_w_scale[col] * gate_tensor_scale;
+            const float u =
+                static_cast<float>(up[idx]) * a * up_w_scale[col] * up_tensor_scale;
+            const float silu = g / (1.0f + expf(-g));
+            out_val = __float2bfloat16_rn(silu * u);
+        }
+        tile[col_local][tx] = out_val;
     }
-    const int idx = row + col * padded_rows;
-    const float a = a_scale[row];
-    const float g =
-        static_cast<float>(gate[idx]) * a * gate_w_scale[col] * gate_tensor_scale;
-    const float u =
-        static_cast<float>(up[idx]) * a * up_w_scale[col] * up_tensor_scale;
-    const float silu = g / (1.0f + expf(-g));
-    out[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] =
-        __float2bfloat16_rn(silu * u);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int row_local = ty + j * 8;
+        const int row = r0 + row_local;
+        const int col = c0 + tx;
+        if (row < rows && col < cols) {
+            out[static_cast<size_t>(row) * static_cast<size_t>(cols) +
+                static_cast<size_t>(col)] = tile[tx][row_local];
+        }
+    }
 }

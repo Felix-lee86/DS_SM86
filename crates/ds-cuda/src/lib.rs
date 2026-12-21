@@ -20,6 +20,7 @@
 
 pub mod attn_ref;
 pub mod arena;
+pub mod cublas_bf16;
 pub mod cublaslt_w8a8;
 pub mod cubin_registry;
 pub mod driver;
@@ -121,8 +122,7 @@ pub use ops_ref::{
 pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config,
     build_w8a8_prefill_trace, load_default_registry, muse_prefill_w8a8_enabled,
-    muse_w8a8_prefill_eligible, muse_w8a8_weight_tile_rows, qgkv_attn_gate_binding,
-    qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
+    muse_w8a8_prefill_eligible, qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
     MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
     MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan, MuseProjBinding, MuseProjection,
     MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS, MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET,
@@ -131,9 +131,10 @@ pub use muse_gpu_exec::{
     MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS, MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS,
     MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_PREFILL_W8A8_MIN_ROWS, MUSE_PROJECTION_COUNT,
-    MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_W8A8_L2_TILE_BYTES,
-    MUSE_W8A8_WORKSPACE_BYTES, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
-};
+    MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_LEGACY_PREFILL_ROWS,
+    MUSE_ATTN_BF16_MAX_CTX, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    MUSE_W8A8_MAX_WEIGHT_BYTES, MUSE_W8A8_WORKSPACE_BYTES, NVFP4_BLOCK_THREADS,
+    SWIGLU_BLOCK_X,};
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
     MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_ATTN_Q_HEADS,

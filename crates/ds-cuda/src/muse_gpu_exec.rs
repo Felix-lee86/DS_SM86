@@ -21,6 +21,7 @@ use std::fmt;
 use std::ptr;
 
 use crate::arena::GenerationArena;
+use crate::cublas_bf16::CublasBf16;
 use crate::cublaslt_w8a8::CublasLtW8A8;
 use crate::attn_ref::{
     attn_global_nope_i8_launch, attn_swa_decode_i8_launch, GlobalNopeConfig, SwaDecodeConfig,
@@ -89,30 +90,43 @@ pub const MUSE_KV_CELL_BYTES: u32 = 544;
 pub const NVFP4_BLOCK_THREADS: u32 = 256;
 /// SwiGLU 2D 블록의 x 차원 스레드 수.
 pub const SWIGLU_BLOCK_X: u32 = 256;
-/// 순차 프리필은 검증용 StepMeta와 별개로 최대 64행까지 묶는다.
-pub const MUSE_PREFILL_BATCH_ROWS: u32 = 64;
+/// 순차 프리필 최대 배치 행 수(W8A8 1회 호출 포화용).
+/// 레거시 NVFP4 프리필 커널은 64행까지만 지원하므로 `MUSE_LEGACY_PREFILL_ROWS`로 분리한다.
+pub const MUSE_PREFILL_BATCH_ROWS: u32 = 2048;
+/// 레거시 NVFP4 M64 프리필 커널의 최대 행 수.
+pub const MUSE_LEGACY_PREFILL_ROWS: u32 = 64;
 /// 한 행은 디코드용 GEMV가 처리한다.
 pub const MUSE_PREFILL_MIN_BATCH_TOKENS: usize = 2;
 /// W8A8 cuBLASLt 프리필을 사용하는 최소 행 수(M_pad 16 정렬 전).
 pub const MUSE_PREFILL_W8A8_MIN_ROWS: usize = 32;
-/// L2 캐시 상주를 위한 INT8 가중치 언팩 타일 상한(바이트).
-pub const MUSE_W8A8_L2_TILE_BYTES: usize = 4 * 1024 * 1024;
+/// Muse 30B 최대 투영 가중치 1개(Gate/Up/Down: 19968×6656)의 INT8 바이트 수.
+pub const MUSE_W8A8_MAX_WEIGHT_BYTES: usize = 132_907_008;
 /// cuBLASLt GEMM용 선할당 워크스페이스 바이트.
 pub const MUSE_W8A8_WORKSPACE_BYTES: u64 = 8 * 1024 * 1024;
+/// BF16 Tensor Core 프리필 어텐션 최대 컨텍스트(초과 시 SIMT 폴백).
+pub const MUSE_ATTN_BF16_MAX_CTX: usize = 4_096;
+const MUSE_ATTN_BF16_Q_BYTES: u64 = 1_024 * 32 * 128 * 2;
+const MUSE_ATTN_BF16_KV_BYTES: u64 = 4_096 * 2 * 128 * 2;
+const MUSE_ATTN_BF16_SCORE_BYTES: u64 = 128 * 1024 * 1024;
+const MUSE_ATTN_BF16_P_BYTES: u64 = MUSE_ATTN_BF16_SCORE_BYTES / 2;
+const MUSE_ATTN_BF16_O_BYTES: u64 = 1_024 * 32 * 128 * 4;
+const MUSE_ATTN_BF16_L_BYTES: u64 = 1_024 * 32 * 4;
+const fn align256_attn(v: u64) -> u64 {
+    (v + 255) & !255
+}
+const ATTN_BF16_Q_OFF: u64 = 0;
+const ATTN_BF16_K_OFF: u64 = align256_attn(MUSE_ATTN_BF16_Q_BYTES);
+const ATTN_BF16_V_OFF: u64 = align256_attn(ATTN_BF16_K_OFF + MUSE_ATTN_BF16_KV_BYTES);
+const ATTN_BF16_S_OFF: u64 = align256_attn(ATTN_BF16_V_OFF + MUSE_ATTN_BF16_KV_BYTES);
+const ATTN_BF16_P_OFF: u64 = align256_attn(ATTN_BF16_S_OFF + MUSE_ATTN_BF16_SCORE_BYTES);
+const ATTN_BF16_O_OFF: u64 = align256_attn(ATTN_BF16_P_OFF + MUSE_ATTN_BF16_P_BYTES);
+const ATTN_BF16_L_OFF: u64 = align256_attn(ATTN_BF16_O_OFF + MUSE_ATTN_BF16_O_BYTES);
+pub const MUSE_ATTN_BF16_SCRATCH_BYTES: u64 =
+    align256_attn(ATTN_BF16_L_OFF + MUSE_ATTN_BF16_L_BYTES);
 
 /// `DS_PREFILL_W8A8=0`이 아니면 W8A8 프리필이 기본 활성화된다.
 pub fn muse_prefill_w8a8_enabled() -> bool {
     std::env::var("DS_PREFILL_W8A8").ok().as_deref() != Some("0")
-}
-
-/// W8A8 가중치 타일 행 수(N_tile, 16의 배수)를 K 기준으로 계산한다.
-pub fn muse_w8a8_weight_tile_rows(k: usize) -> usize {
-    if k == 0 {
-        return 16;
-    }
-    let raw = MUSE_W8A8_L2_TILE_BYTES / k;
-    let aligned = (raw / 16) * 16;
-    aligned.max(16)
 }
 
 /// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성).
@@ -970,6 +984,11 @@ fn build_trace_mode(
     if prefill && (!(2..=MUSE_PREFILL_BATCH_ROWS).contains(&rows) || cfg.head_dim != 128) {
         return Err(MuseExecError::InvalidConfig("순차 프리필 형상 오류".into()));
     }
+    if prefill && !w8a8 && rows > MUSE_LEGACY_PREFILL_ROWS {
+        return Err(MuseExecError::InvalidConfig(format!(
+            "레거시 NVFP4 프리필은 {MUSE_LEGACY_PREFILL_ROWS}행 초과 불가: {rows}"
+        )));
+    }
     if w8a8 && (!prefill || rows < MUSE_PREFILL_W8A8_MIN_ROWS as u32) {
         return Err(MuseExecError::InvalidConfig("W8A8 프리필 형상 오류".into()));
     }
@@ -1119,6 +1138,25 @@ fn build_trace_mode(
     }
 
     // 6. 어텐션 (SWA 링 또는 Global NoPE)
+    // 순차 프리필(rows>1)은 (행, KV헤드) 그리드 + GQA 그룹 워프로
+    // 같은 KV 셀을 그룹 내 Q 헤드들이 L1에서 공유한다.
+    let prefill_gqa = prefill && rows > 1;
+    let (prefill_grid_y, prefill_block_x) = if prefill_gqa {
+        if cfg.num_kv_heads == 0
+            || cfg.num_q_heads % cfg.num_kv_heads != 0
+            || cfg.head_dim != 128
+        {
+            return Err(MuseExecError::InvalidConfig("프리필 GQA 헤드 형상 오류".into()));
+        }
+        let group = cfg.num_q_heads / cfg.num_kv_heads;
+        let block_x = group
+            .checked_mul(32)
+            .filter(|&b| b > 0 && b <= 1024)
+            .ok_or_else(|| MuseExecError::InvalidConfig("프리필 GQA 블록 크기 오류".into()))?;
+        (cfg.num_kv_heads, block_x)
+    } else {
+        (cfg.num_q_heads, 0)
+    };
     match kind {
         MuseLayerKind::Swa { window } => {
             let swa_cfg = SwaDecodeConfig {
@@ -1135,8 +1173,18 @@ fn build_trace_mode(
                 &mut trace,
                 MuseKernelId::AttnSwaDecodeI8,
                 MuseStepTag::SwaAttn,
-                [rows, launch.grid_y, 1],
-                [if rows == 1 && cfg.head_dim == 128 { 512 } else { launch.block_x }, 1, 1],
+                if prefill_gqa {
+                    [rows, prefill_grid_y, 1]
+                } else {
+                    [rows, launch.grid_y, 1]
+                },
+                if prefill_gqa {
+                    [prefill_block_x, 1, 1]
+                } else if rows == 1 && cfg.head_dim == 128 {
+                    [512, 1, 1]
+                } else {
+                    [launch.block_x, 1, 1]
+                },
                 launch.shared_mem_bytes,
                 &ARGS_ATTN_SWA,
             )?;
@@ -1156,8 +1204,18 @@ fn build_trace_mode(
                 &mut trace,
                 MuseKernelId::AttnGlobalNopeI8,
                 MuseStepTag::GlobalAttn,
-                [rows, launch.grid_y, 1],
-                [if rows == 1 && cfg.head_dim == 128 { 512 } else { launch.block_x }, 1, 1],
+                if prefill_gqa {
+                    [rows, prefill_grid_y, 1]
+                } else {
+                    [rows, launch.grid_y, 1]
+                },
+                if prefill_gqa {
+                    [prefill_block_x, 1, 1]
+                } else if rows == 1 && cfg.head_dim == 128 {
+                    [512, 1, 1]
+                } else {
+                    [launch.block_x, 1, 1]
+                },
                 launch.shared_mem_bytes,
                 &ARGS_ATTN_GLOBAL,
             )?;
@@ -1262,12 +1320,13 @@ fn build_trace_mode(
 
     // 12. SwiGLU (W8A8이면 rowwise INT32 역양자화 융합)
     if w8a8 {
-        let swiglu_grid_x = cfg.intermediate_size.div_ceil(SWIGLU_BLOCK_X);
+        let swiglu_grid_x = rows.div_ceil(32);
+        let swiglu_grid_y = cfg.intermediate_size.div_ceil(32);
         push_step(
             &mut trace,
             MuseKernelId::SwiGluI8DequantRowwise,
             MuseStepTag::SwiGlu,
-            [swiglu_grid_x, rows, 1],
+            [swiglu_grid_x, swiglu_grid_y, 1],
             [SWIGLU_BLOCK_X, 1, 1],
             0,
             &ARGS_SWIGLU_ROWWISE,
@@ -1416,6 +1475,10 @@ pub struct MuseLayerBindings {
     pub w8a8_out2_i32: u64,
     /// cuBLASLt 선할당 워크스페이스.
     pub w8a8_workspace: u64,
+    /// W8A8 실패 시 잔차(`attn_norm_in`) 롤백용 백업 버퍼.
+    pub w8a8_residual_backup: u64,
+    /// BF16 Tensor Core 프리필 어텐션 작업 버퍼(Q/K/V/S/P/O/L).
+    pub attn_bf16_scratch: u64,
     /// `.scale`(weight_scale_2 F32) 디바이스 포인터.
     pub attn_qgkv_scale: u64,
     pub attn_output_scale: u64,
@@ -1483,6 +1546,8 @@ impl Default for MuseLayerBindings {
             w8a8_out_i32: 0,
             w8a8_out2_i32: 0,
             w8a8_workspace: 0,
+            w8a8_residual_backup: 0,
+            attn_bf16_scratch: 0,
             attn_qgkv_scale: 0,
             attn_output_scale: 0,
             ffn_gate_scale: 0,
@@ -1596,6 +1661,8 @@ impl MuseLayerBindings {
             ("w8a8_out_i32", self.w8a8_out_i32),
             ("w8a8_out2_i32", self.w8a8_out2_i32),
             ("w8a8_workspace", self.w8a8_workspace),
+            ("w8a8_residual_backup", self.w8a8_residual_backup),
+            ("attn_bf16_scratch", self.attn_bf16_scratch),
             ("kv_scratch", self.kv_scratch),
         ];
         for (name, ptr) in scratch_ptrs {
@@ -1654,6 +1721,9 @@ impl MuseLayerBindings {
                 "out_i32" => require("w8a8_out_i32", self.w8a8_out_i32),
                 "out2_i32" => require("w8a8_out2_i32", self.w8a8_out2_i32),
                 "workspace" => require("w8a8_workspace", self.w8a8_workspace),
+                "residual_backup" => {
+                    require("w8a8_residual_backup", self.w8a8_residual_backup)
+                }
                 _ => Ok(()),
             }
         };
@@ -1669,6 +1739,7 @@ impl MuseLayerBindings {
                 "out_i32",
                 "out2_i32",
                 "workspace",
+                "residual_backup",
             ] {
                 w8a8_require(name)?;
             }
@@ -2151,6 +2222,8 @@ pub struct MuseGpuSession<'a> {
     argmax_dev: DeviceBuf<'a>,
     /// argmax 토큰 ID D2H(4B)용 선할당 Pinned 호스트 버퍼.
     argmax_pinned: PinnedBuf<'a>,
+    /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
+    cublas_bf16: Option<CublasBf16>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -2166,6 +2239,7 @@ impl<'a> MuseGpuSession<'a> {
         let w8a8 = CublasLtW8A8::load().ok();
         let argmax_dev = executor.driver.mem_alloc(4)?;
         let argmax_pinned = executor.driver.mem_host_alloc(4)?;
+        let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
             context: executor.context,
@@ -2174,6 +2248,7 @@ impl<'a> MuseGpuSession<'a> {
             w8a8,
             argmax_dev,
             argmax_pinned,
+            cublas_bf16,
         })
     }
 
@@ -2193,6 +2268,15 @@ impl<'a> MuseGpuSession<'a> {
     pub fn batch_prefill_capable(&self, rows: usize) -> bool {
         std::env::var("DS_PREFILL_BATCH").ok().as_deref() != Some("0")
             && (MUSE_PREFILL_MIN_BATCH_TOKENS..=MUSE_PREFILL_BATCH_ROWS as usize).contains(&rows)
+    }
+
+    /// 현재 세션의 프리필 청크 상한(W8A8 가용 시 2048, 미가용 시 레거시 64).
+    pub fn prefill_batch_rows(&self) -> usize {
+        if self.w8a8.is_some() && muse_prefill_w8a8_enabled() {
+            MUSE_PREFILL_BATCH_ROWS as usize
+        } else {
+            MUSE_LEGACY_PREFILL_ROWS as usize
+        }
     }
 
     /// 주어진 행 수에서 cuBLASLt W8A8 프리필 경로를 사용할 수 있는지 판정한다.
@@ -2984,21 +3068,133 @@ impl<'a> MuseGpuSession<'a> {
             && cfg.hidden_size <= 1 << 20
             && cfg.intermediate_size <= 1 << 20;
         if dims_ok && self.prefill_w8a8_capable(rows as usize) {
-            let attempt = (|| -> Result<MuseLayerDispatchTrace, MuseExecError> {
-                let trace = build_w8a8_prefill_trace(kind, rows, end - 1, &cfg)?;
-                self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
-                self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
-                Ok(trace)
-            })();
-            if let Ok(trace) = attempt {
-                return Ok(trace);
+            let backup_bytes = u64::from(cfg.hidden_size)
+                .checked_mul(4)
+                .and_then(|v| v.checked_mul(u64::from(rows)))
+                .ok_or_else(|| {
+                    MuseExecError::InvalidConfig("W8A8 잔차 백업 크기 오버플로".into())
+                })?;
+            // 백업 전에 트레이스/바인딩을 검증해 실패 원인을 조기에 걸러낸다.
+            let prepared = build_w8a8_prefill_trace(kind, rows, end - 1, &cfg)
+                .and_then(|trace| bindings.validate_for_layer(kind, &trace).map(|_| trace));
+            match prepared {
+                Ok(trace) => {
+                    let snapshot = (|| -> Result<(), MuseExecError> {
+                        if bindings.w8a8_residual_backup == 0 {
+                            return Err(MuseExecError::InvalidConfig(
+                                "W8A8 잔차 백업 버퍼 미구성".into(),
+                            ));
+                        }
+                        self.driver.memcpy_dtod_async_at(
+                            bindings.w8a8_residual_backup,
+                            bindings.attn_norm_in,
+                            backup_bytes as usize,
+                            &self.stream,
+                        )?;
+                        Ok(())
+                    })();
+                    match snapshot {
+                        Ok(()) => {
+                            let run = (|| -> Result<(), MuseExecError> {
+                                self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+                                self.commit_batch_kv_rows(
+                                    kind,
+                                    start_pos,
+                                    rows,
+                                    cell_bytes,
+                                    bindings,
+                                )?;
+                                Ok(())
+                            })();
+                            match run {
+                                Ok(()) => return Ok(trace),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[w8a8-fallback] layer={kind:?} rows={rows} start={start_pos}: {err}"
+                                    );
+                                    // 실패 전에 enqueue된 커널을 완료한 뒤 잔차를 원상 복구한다.
+                                    self.synchronize()?;
+                                    self.driver.memcpy_dtod_async_at(
+                                        bindings.attn_norm_in,
+                                        bindings.w8a8_residual_backup,
+                                        backup_bytes as usize,
+                                        &self.stream,
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[w8a8-fallback] layer={kind:?} rows={rows} start={start_pos}: 잔차 백업 실패: {err}"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[w8a8-fallback] layer={kind:?} rows={rows} start={start_pos}: {err}"
+                    );
+                }
             }
-            // W8A8 실행 실패 시에도 KV는 아직 커밋 전이므로 기존 경로로 안전 폴백한다.
+            // W8A8 실행/검증 실패 시에도 KV 커밋 전이고 잔차는 원상 복구됐으므로
+            // 기존 NVFP4 경로로 안전 폴백한다.
         }
-        let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
-        self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
-        self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
-        Ok(trace)
+        if rows <= MUSE_LEGACY_PREFILL_ROWS {
+            let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
+            self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+            self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
+            return Ok(trace);
+        }
+        // 레거시 M64 커널은 64행까지만 지원하므로 서브배치로 분할 실행한다.
+        // 다른 중간 버퍼는 레이어 스크래치지만 residual(`attn_norm_in`)만은
+        // 행 오프셋별로 보존해야 하므로 서브배치 residual을 백업 버퍼에 스테이징한다.
+        let staging = bindings.w8a8_residual_backup;
+        if staging == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "레거시 프리필 서브배치 residual 스테이징 버퍼 미구성".into(),
+            ));
+        }
+        let row_bytes = u64::from(cfg.hidden_size) * 4;
+        let mut offset = 0u32;
+        let mut last_trace: Option<MuseLayerDispatchTrace> = None;
+        while offset < rows {
+            let sub_rows = (rows - offset).min(MUSE_LEGACY_PREFILL_ROWS);
+            let sub_start = start_pos.checked_add(offset).ok_or_else(|| {
+                MuseExecError::InvalidConfig("프리필 서브배치 위치 오버플로".into())
+            })?;
+            let sub_bytes = row_bytes
+                .checked_mul(u64::from(sub_rows))
+                .ok_or_else(|| MuseExecError::InvalidConfig("서브배치 residual 크기 오버플로".into()))?;
+            let residual_at = bindings
+                .attn_norm_in
+                .checked_add(u64::from(offset) * row_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("서브배치 residual 오프셋 오버플로".into()))?;
+            self.driver.memcpy_dtod_async_at(
+                staging,
+                residual_at,
+                sub_bytes as usize,
+                &self.stream,
+            )?;
+            let mut sub_bindings = *bindings;
+            sub_bindings.attn_norm_in = staging;
+            let positions: Vec<u32> = (0..sub_rows).map(|i| sub_start + i).collect();
+            self.write_step_positions(&positions, &[], bindings)?;
+            let trace = build_trace(kind, sub_rows, sub_start + sub_rows - 1, true, &cfg)?;
+            self.run_trace(&trace, sub_start, &sub_bindings, &cfg, false)?;
+            self.commit_batch_kv_rows(kind, sub_start, sub_rows, cell_bytes, bindings)?;
+            self.driver.memcpy_dtod_async_at(
+                residual_at,
+                staging,
+                sub_bytes as usize,
+                &self.stream,
+            )?;
+            last_trace = Some(trace);
+            offset += sub_rows;
+        }
+        // 다음 레이어를 위해 전체 배치 positions/RoPE 테이블을 복원한다.
+        let all_positions: Vec<u32> = (0..rows).map(|i| start_pos + i).collect();
+        self.write_step_positions(&all_positions, &[], bindings)?;
+        last_trace.ok_or_else(|| MuseExecError::InvalidConfig("프리필 서브배치 없음".into()))
     }
 
     fn w8a8_tile_convert(
@@ -3063,8 +3259,8 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
-    /// L2 타일 단위로 NVFP4 가중치를 INT8로 변환하고 cuBLASLt GEMM을 실행한다.
-    /// `out_i32`는 열 우선 `[m_pad, n_rows]` 전체 출력 버퍼다.
+    /// 투영 1개 전체를 INT8로 변환한 뒤 cuBLASLt INT8 GEMM 1회로 실행한다.
+    /// L2 4MiB N-타일링을 제거해 cuBLASLt 호출 수를 투영당 1회로 줄인다.
     #[allow(clippy::too_many_arguments)]
     fn w8a8_tiled_gemm(
         &self,
@@ -3077,62 +3273,50 @@ impl<'a> MuseGpuSession<'a> {
         weight_scale_ptr: u64,
         bindings: &MuseLayerBindings,
     ) -> Result<(), MuseExecError> {
+        let weight_elems = n_rows
+            .checked_mul(k)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 가중치 크기 오버플로".into()))?;
+        if weight_elems > MUSE_W8A8_MAX_WEIGHT_BYTES {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "W8A8 투영 가중치 크기 초과: {weight_elems} > {MUSE_W8A8_MAX_WEIGHT_BYTES}"
+            )));
+        }
         let w8a8 = self
             .w8a8
             .as_ref()
             .ok_or_else(|| MuseExecError::InvalidConfig("cuBLASLt W8A8 미가용".into()))?;
-        let tile_cap = muse_w8a8_weight_tile_rows(k);
-        let max_elems = tile_cap
-            .checked_mul(k)
-            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 타일 크기 오버플로".into()))?;
-        if max_elems > MUSE_W8A8_L2_TILE_BYTES + 64 {
-            return Err(MuseExecError::InvalidConfig("W8A8 L2 타일 크기 초과".into()));
-        }
         let workspace_bytes = usize::try_from(MUSE_W8A8_WORKSPACE_BYTES)
             .map_err(|_| MuseExecError::InvalidConfig("W8A8 워크스페이스 크기 오류".into()))?;
+        self.w8a8_tile_convert(
+            packed,
+            scales,
+            n_rows,
+            k,
+            0,
+            n_rows,
+            bindings.w8a8_weight_i8,
+            weight_scale_ptr,
+        )?;
         let stream = self.stream.handle();
-        let mut row_start = 0usize;
-        while row_start < n_rows {
-            let cur_n = tile_cap.min(n_rows - row_start);
-            if cur_n % 16 != 0 {
-                return Err(MuseExecError::InvalidConfig(format!(
-                    "W8A8 타일 N 정렬 오류: {cur_n}"
-                )));
-            }
-            self.w8a8_tile_convert(
-                packed,
-                scales,
+        // SAFETY: 아레나 스크래치 버퍼들은 검증된 크기이며 스트림 순서로 직렬화된다.
+        unsafe {
+            w8a8.gemm_tn_i8(
+                m_pad,
                 n_rows,
                 k,
-                row_start,
-                cur_n,
-                bindings.w8a8_weight_i8,
-                weight_scale_ptr,
+                1,
+                bindings.w8a8_act_i8 as *const i8,
+                k,
+                bindings.w8a8_weight_i8 as *const i8,
+                k,
+                0,
+                out_i32 as *const i32,
+                out_i32 as *mut i32,
+                m_pad,
+                bindings.w8a8_workspace as *mut c_void,
+                workspace_bytes,
+                stream,
             )?;
-            let out_tile = out_i32
-                .checked_add((row_start * m_pad * 4) as u64)
-                .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 출력 타일 오프셋 오버플로".into()))?;
-            // SAFETY: 아레나 스크래치 버퍼들은 검증된 크기이며 스트림 순서로 직렬화된다.
-            unsafe {
-                w8a8.gemm_tn_i8(
-                    m_pad,
-                    cur_n,
-                    k,
-                    1,
-                    bindings.w8a8_act_i8 as *const i8,
-                    k,
-                    bindings.w8a8_weight_i8 as *const i8,
-                    k,
-                    0,
-                    out_tile as *const i32,
-                    out_tile as *mut i32,
-                    m_pad,
-                    bindings.w8a8_workspace as *mut c_void,
-                    workspace_bytes,
-                    stream,
-                )?;
-            }
-            row_start += cur_n;
         }
         Ok(())
     }
@@ -3168,7 +3352,8 @@ impl<'a> MuseGpuSession<'a> {
                     bindings,
                 )?;
                 let total_cols = n_rows;
-                let grid_x = total_cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+                let grid_x = (rows as u32).div_ceil(32);
+                let grid_y = (total_cols as u32).div_ceil(32);
                 let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut words, 0, bindings.w8a8_out_i32);
                 set_ptr(&mut words, 1, bindings.w8a8_act_scale);
@@ -3185,7 +3370,7 @@ impl<'a> MuseGpuSession<'a> {
                 self.launch_symbol(
                     &self.modules.swiglu,
                     "w8a8_dequant_qgkv_kernel",
-                    [grid_x, rows as u32, 1],
+                    [grid_x, grid_y, 1],
                     [SWIGLU_BLOCK_X, 1, 1],
                     0,
                     &mut words,
@@ -3287,7 +3472,8 @@ impl<'a> MuseGpuSession<'a> {
         m_pad: usize,
         tensor_scale: f32,
     ) -> Result<(), MuseExecError> {
-        let grid_x = cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+        let grid_x = (rows as u32).div_ceil(32);
+        let grid_y = (cols as u32).div_ceil(32);
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, c_i32);
         set_ptr(&mut words, 1, a_scale);
@@ -3300,7 +3486,7 @@ impl<'a> MuseGpuSession<'a> {
         self.launch_symbol(
             &self.modules.swiglu,
             "w8a8_dequant_f32_kernel",
-            [grid_x, rows as u32, 1],
+            [grid_x, grid_y, 1],
             [SWIGLU_BLOCK_X, 1, 1],
             0,
             &mut words,
@@ -3392,6 +3578,278 @@ impl<'a> MuseGpuSession<'a> {
             self.launch_step(step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some())?;
         }
         Ok(())
+    }
+
+    /// BF16 Tensor Core 프리필 어텐션(QKᵀ→마스크드 소프트맥스→PV).
+    /// 조건 미충족/라이브러리 미가용/컨텍스트 초과 시 `Ok(false)`로 SIMT 폴백한다.
+    fn try_launch_bf16_attention(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> Result<bool, MuseExecError> {
+        let rows = trace.valid_rows as usize;
+        if rows <= 1
+            || trace.uses_m17_verify
+            || cfg.head_dim != 128
+            || bindings.attn_bf16_scratch == 0
+            || self.cublas_bf16.is_none()
+        {
+            return Ok(false);
+        }
+        let q_heads = cfg.num_q_heads as usize;
+        let kv_heads = cfg.num_kv_heads as usize;
+        if q_heads == 0
+            || kv_heads == 0
+            || q_heads % kv_heads != 0
+            || rows > MUSE_PREFILL_BATCH_ROWS as usize
+            || q_heads > 32
+            || kv_heads > 2
+        {
+            return Ok(false);
+        }
+        let group = q_heads / kv_heads;
+        let committed = start_pos as usize;
+        let ctx_end = committed
+            .checked_add(rows)
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 attention ctx 오버플로".into()))?;
+        let (is_swa, window) = match kind {
+            MuseLayerKind::Swa { window } => (true, window as usize),
+            MuseLayerKind::GlobalNoPe => (false, 0),
+        };
+        let key_start = if is_swa {
+            ctx_end.saturating_sub(window)
+        } else {
+            0
+        };
+        let eff_ctx = ctx_end.saturating_sub(key_start);
+        if eff_ctx == 0 || eff_ctx > MUSE_ATTN_BF16_MAX_CTX {
+            return Ok(false);
+        }
+        let ctx_pad = (eff_ctx + 15) / 16 * 16;
+        if ctx_pad > MUSE_ATTN_BF16_MAX_CTX {
+            return Ok(false);
+        }
+        let score_cap = MUSE_ATTN_BF16_SCORE_BYTES as usize;
+        let denom = q_heads
+            .checked_mul(ctx_pad)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 attention score 크기".into()))?;
+        let max_m = (score_cap / denom) & !15;
+        if max_m < 16 {
+            return Ok(false);
+        }
+        let tile_cap = max_m.min(rows);
+        let max_m_pad = (tile_cap.min(rows) + 15) / 16 * 16;
+        let max_m_pad = max_m_pad.max(16);
+        let q_bytes = q_heads * max_m_pad * 128 * 2;
+        let kv_bytes = kv_heads * ctx_pad * 128 * 2;
+        let p_bytes = q_heads * ctx_pad * max_m_pad * 2;
+        let o_bytes = q_heads * 128 * max_m_pad * 4;
+        let l_bytes = q_heads * max_m_pad * 4;
+        if q_bytes as u64 > MUSE_ATTN_BF16_Q_BYTES
+            || kv_bytes as u64 > MUSE_ATTN_BF16_KV_BYTES
+            || p_bytes as u64 > MUSE_ATTN_BF16_P_BYTES
+            || o_bytes as u64 > MUSE_ATTN_BF16_O_BYTES
+            || l_bytes as u64 > MUSE_ATTN_BF16_L_BYTES
+        {
+            return Ok(false);
+        }
+        let base = bindings.attn_bf16_scratch;
+        if base
+            .checked_add(MUSE_ATTN_BF16_SCRATCH_BYTES)
+            .map_or(true, |end| end > bindings.scratch_end || base < bindings.scratch_base)
+        {
+            return Ok(false);
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let stream = self.stream.handle();
+        let q_buf = base + ATTN_BF16_Q_OFF;
+        let k_buf = base + ATTN_BF16_K_OFF;
+        let v_buf = base + ATTN_BF16_V_OFF;
+        let s_buf = base + ATTN_BF16_S_OFF;
+        let p_buf = base + ATTN_BF16_P_OFF;
+        let o_buf = base + ATTN_BF16_O_OFF;
+        let l_buf = base + ATTN_BF16_L_OFF;
+        let cell_bytes = cfg.kv_cell_bytes()? as i32;
+
+        // 1) 현재 청크가 볼 키 구간을 INT8 셀에서 BF16 K/V로 복원한다.
+        let (hist0, far_ptr, ring_cells, near_cells, is_swa_i32) = match kind {
+            MuseLayerKind::Swa { window } => {
+                (bindings.swa_ring, 0u64, window as i32, 0i32, 1i32)
+            }
+            MuseLayerKind::GlobalNoPe => (
+                bindings.global_near,
+                bindings.far_stage,
+                0i32,
+                cfg.near_cells as i32,
+                0i32,
+            ),
+        };
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, hist0);
+        set_ptr(&mut words, 1, far_ptr);
+        set_ptr(&mut words, 2, bindings.kv_scratch);
+        set_ptr(&mut words, 3, k_buf);
+        set_ptr(&mut words, 4, v_buf);
+        set_i32(&mut words, 5, ctx_pad as i32);
+        set_i32(&mut words, 6, eff_ctx as i32);
+        set_i32(&mut words, 7, key_start as i32);
+        set_i32(&mut words, 8, committed as i32);
+        set_i32(&mut words, 9, kv_heads as i32);
+        set_i32(&mut words, 10, ring_cells);
+        set_i32(&mut words, 11, near_cells);
+        set_i32(&mut words, 12, is_swa_i32);
+        set_i32(&mut words, 13, cell_bytes);
+        self.launch_symbol(
+            &self.modules.attention,
+            "attn_kv_dequant_bf16_kernel",
+            [ctx_pad as u32, kv_heads as u32, 1],
+            [128, 1, 1],
+            0,
+            &mut words,
+            14,
+        )?;
+
+        let cublas = self
+            .cublas_bf16
+            .as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 cuBLAS 미가용".into()))?;
+        let mut sub = 0usize;
+        while sub < rows {
+            let tile_rows = tile_cap.min(rows - sub);
+            let m_pad = (tile_rows + 15) / 16 * 16;
+            // 2) Q BF16 변환(헤드 메이저 [head][m_pad][128]).
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, bindings.q_rope_out);
+            set_ptr(&mut words, 1, q_buf);
+            set_i32(&mut words, 2, sub as i32);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, q_heads as i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_q_to_bf16_kernel",
+                [m_pad as u32, q_heads as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut words,
+                6,
+            )?;
+            // 3) QKᵀ Tensor Core GEMM(GQA 그룹 배치).
+            for h in 0..kv_heads {
+                let q_group_ptr = q_buf
+                    + (h * group * m_pad * 128 * 2) as u64;
+                let k_ptr = k_buf + (h * ctx_pad * 128 * 2) as u64;
+                let s_ptr = s_buf + (h * group * ctx_pad * m_pad * 4) as u64;
+                unsafe {
+                    cublas
+                        .gemm_strided_batched(
+                            1,
+                            0,
+                            m_pad,
+                            ctx_pad,
+                            128,
+                            1.0,
+                            q_group_ptr as *const u8,
+                            128,
+                            (m_pad * 128) as i64,
+                            k_ptr as *const u8,
+                            128,
+                            0,
+                            0.0,
+                            s_ptr as *mut f32,
+                            m_pad,
+                            (ctx_pad * m_pad) as i64,
+                            group,
+                            stream,
+                        )
+                        .map_err(|err| {
+                            MuseExecError::InvalidConfig(format!("BF16 QK GEMM: {err}"))
+                        })?;
+                }
+            }
+            // 4) 마스크드 소프트맥스 → P BF16 + L FP32.
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, s_buf);
+            set_ptr(&mut words, 1, p_buf);
+            set_ptr(&mut words, 2, l_buf);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, ctx_pad as i32);
+            set_i32(&mut words, 6, eff_ctx as i32);
+            set_i32(&mut words, 7, q_heads as i32);
+            set_i32(&mut words, 8, sub as i32);
+            set_i32(&mut words, 9, start_pos as i32);
+            set_i32(&mut words, 10, key_start as i32);
+            set_i32(&mut words, 11, window as i32);
+            set_i32(&mut words, 12, is_swa_i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_softmax_mask_bf16_kernel",
+                [q_heads as u32, ((m_pad + 31) / 32) as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut words,
+                13,
+            )?;
+            // 5) PV Tensor Core GEMM.
+            for h in 0..kv_heads {
+                let p_group_ptr = p_buf
+                    + (h * group * ctx_pad * m_pad * 2) as u64;
+                let v_ptr = v_buf + (h * 128 * ctx_pad * 2) as u64;
+                let o_group_ptr = o_buf
+                    + (h * group * 128 * m_pad * 4) as u64;
+                unsafe {
+                    cublas
+                        .gemm_strided_batched(
+                            0,
+                            0,
+                            m_pad,
+                            128,
+                            ctx_pad,
+                            1.0,
+                            p_group_ptr as *const u8,
+                            m_pad,
+                            (ctx_pad * m_pad) as i64,
+                            v_ptr as *const u8,
+                            ctx_pad,
+                            0,
+                            0.0,
+                            o_group_ptr as *mut f32,
+                            m_pad,
+                            (128 * m_pad) as i64,
+                            group,
+                            stream,
+                        )
+                        .map_err(|err| {
+                            MuseExecError::InvalidConfig(format!("BF16 PV GEMM: {err}"))
+                        })?;
+                }
+            }
+            // 6) 헤드 메이저 O/L → 최종 attn_out 레이아웃.
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, o_buf);
+            set_ptr(&mut words, 1, l_buf);
+            set_ptr(&mut words, 2, bindings.attn_out);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, q_heads as i32);
+            set_i32(&mut words, 6, sub as i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_out_transpose_kernel",
+                [m_pad as u32, q_heads as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut words,
+                7,
+            )?;
+            sub += tile_rows;
+        }
+        Ok(true)
     }
 
     fn launch_step(
@@ -3541,6 +3999,16 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 7, cell_bytes);
             }
             MuseStepTag::SwaAttn => {
+                if trace.valid_rows > 1 {
+                    match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => eprintln!(
+                            "[attn-bf16-fallback] layer={kind:?} rows={} : {err}",
+                            trace.valid_rows
+                        ),
+                    }
+                }
                 let window = match kind {
                     MuseLayerKind::Swa { window } => window as i32,
                     MuseLayerKind::GlobalNoPe => cfg.swa_window as i32,
@@ -3561,6 +4029,16 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 13, cell_bytes);
             }
             MuseStepTag::GlobalAttn => {
+                if trace.valid_rows > 1 {
+                    match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => eprintln!(
+                            "[attn-bf16-fallback] layer={kind:?} rows={} : {err}",
+                            trace.valid_rows
+                        ),
+                    }
+                }
                 set_ptr(&mut words, 0, bindings.q_rope_out);
                 set_ptr(&mut words, 1, bindings.attn_out);
                 set_ptr(&mut words, 2, bindings.global_near);
@@ -3955,6 +4433,7 @@ mod tests {
     #[test]
     fn sequential_prefill_m64_and_tail_keep_tree_abi() {
         let cfg = MuseExecConfig::default();
+        let gqa_group = cfg.num_q_heads / cfg.num_kv_heads;
         for rows in [2, 16, 17, 31, 32, 33, 45, 64] {
             for kind in [MuseLayerKind::Swa { window: 2048 }, MuseLayerKind::GlobalNoPe] {
                 let trace = build_trace(kind, rows, 32760 + rows - 1, true, &cfg).unwrap();
@@ -3962,8 +4441,8 @@ mod tests {
                 assert_eq!(trace.step_by_tag(MuseStepTag::KvAppend).unwrap().grid[1], rows);
                 let attn = trace.step_by_tag(MuseStepTag::SwaAttn)
                     .or_else(|| trace.step_by_tag(MuseStepTag::GlobalAttn)).unwrap();
-                assert_eq!(attn.grid, [rows, 32, 1]);
-                assert_eq!(attn.block, [128, 1, 1]);
+                assert_eq!(attn.grid, [rows, cfg.num_kv_heads, 1]);
+                assert_eq!(attn.block, [gqa_group * 32, 1, 1]);
                 let steps = trace.step_list().iter()
                     .filter(|s| s.kernel == MuseKernelId::Nvfp4PrefillM64);
                 assert_eq!(steps.clone().count(), 8);
@@ -3971,8 +4450,8 @@ mod tests {
                 assert_eq!(trace.step_by_tag(MuseStepTag::DownProj).unwrap().grid[0], 416);
             }
         }
-        for rows in [0, 1, 65] {
-            assert!(build_trace(MuseLayerKind::GlobalNoPe, rows, 64, true, &cfg).is_err());
+        for rows in [0, 1, 65, 1024] {
+            assert!(build_trace(MuseLayerKind::GlobalNoPe, rows, 2048, true, &cfg).is_err());
         }
         assert_eq!(MAX_STEP_ROWS, 17);
     }
@@ -4263,13 +4742,18 @@ mod tests {
     #[test]
     fn w8a8_prefill_trace_uses_five_fused_projections_and_rowwise_swiglu() {
         let cfg = MuseExecConfig::default();
-        for rows in [32u32, 33, 48, 64] {
+        let gqa_group = cfg.num_q_heads / cfg.num_kv_heads;
+        for rows in [32u32, 33, 48, 64, 1024, 2048] {
             for kind in [MuseLayerKind::Swa { window: 2048 }, MuseLayerKind::GlobalNoPe] {
                 let trace = build_w8a8_prefill_trace(kind, rows, 100 + rows - 1, &cfg)
                     .expect("W8A8 트레이스 생성");
                 trace.validate().expect("W8A8 트레이스 검증");
                 assert!(!trace.uses_m17_verify);
                 assert!(!trace.contains_kernel(MuseKernelId::Nvfp4PrefillM64));
+                let attn = trace.step_by_tag(MuseStepTag::SwaAttn)
+                    .or_else(|| trace.step_by_tag(MuseStepTag::GlobalAttn)).unwrap();
+                assert_eq!(attn.grid, [rows, cfg.num_kv_heads, 1]);
+                assert_eq!(attn.block, [gqa_group * 32, 1, 1]);
                 let w8a8_proj = trace
                     .step_list()
                     .iter()
@@ -4299,22 +4783,20 @@ mod tests {
                 assert_eq!(swiglu.arg_layout()[5].name, "up_w_scale");
             }
         }
-        for rows in [0u32, 2, 31, 65] {
+        for rows in [0u32, 2, 31, 2049] {
             assert!(build_w8a8_prefill_trace(MuseLayerKind::GlobalNoPe, rows, 64, &cfg).is_err());
         }
     }
 
     #[test]
-    fn w8a8_l2_tile_rows_fit_cache_budget_and_align() {
-        for k in [4096usize, 6656, 19968] {
-            let tile = muse_w8a8_weight_tile_rows(k);
-            assert_eq!(tile % 16, 0);
-            assert!(tile >= 16);
-            assert!(tile * k <= MUSE_W8A8_L2_TILE_BYTES);
-        }
+    fn w8a8_full_projection_weight_budget_and_eligibility() {
+        assert_eq!(MUSE_W8A8_MAX_WEIGHT_BYTES, 19968 * 6656);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 2048);
+        assert_eq!(MUSE_LEGACY_PREFILL_ROWS, 64);
         assert!(!muse_w8a8_prefill_eligible(31, true));
         assert!(!muse_w8a8_prefill_eligible(64, false));
-        assert!(!muse_w8a8_prefill_eligible(65, true));
+        assert!(muse_w8a8_prefill_eligible(2048, true));
+        assert!(!muse_w8a8_prefill_eligible(2049, true));
         assert_eq!(
             MuseKernelId::RmsNormToI8Centered.symbol(),
             "rmsnorm_to_i8_centered_kernel"
@@ -4335,6 +4817,11 @@ mod tests {
         assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_f32_kernel"));
         assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_qgkv_kernel"));
         assert!(sw.contains("extern \"C\" __global__ void swiglu_i8_dequant_rowwise_kernel"));
+        let attn = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        assert!(attn.contains("extern \"C\" __global__ void attn_q_to_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_kv_dequant_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_softmax_mask_bf16_kernel"));
+        assert!(attn.contains("extern \"C\" __global__ void attn_out_transpose_kernel"));
     }
 
     fn fixture_bindings() -> MuseLayerBindings {
