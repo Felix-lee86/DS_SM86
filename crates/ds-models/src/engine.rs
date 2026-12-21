@@ -758,10 +758,14 @@ impl InferenceEngine {
         sampler_cfg: SamplerConfig,
         allow_approx_lego: bool,
     ) -> Result<CompletionStats> {
-        self.run_completion_with_callback(messages, sampler_cfg, allow_approx_lego, |_| {})
+        self.run_completion_with_callback(messages, sampler_cfg, allow_approx_lego, |_| true)
     }
 
     /// 스트리밍 콜백을 받아 완료 요청을 실행한다.
+    ///
+    /// 확정 텍스트 조각이 나올 때마다 `on_text`를 호출한다. 콜백이 `false`를
+    /// 반환하면(클라이언트 단절/취소) 디코드 루프를 즉시 중단하고 요청 정리
+    /// 가드(`ScopeDropGuard`)를 통해 GPU 스트림 동기화·KV/DFlash 상태를 초기화한다.
     pub fn run_completion_with_callback<F>(
         &mut self,
         messages: &[ChatMessage],
@@ -770,7 +774,7 @@ impl InferenceEngine {
         mut on_text: F,
     ) -> Result<CompletionStats>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) -> bool,
     {
         self.debug_logits_logged = false;
         let graph_before = self.cuda_graph_counters();
@@ -884,6 +888,7 @@ impl InferenceEngine {
         let mut output = String::new();
         let mut decode_toks = 0usize;
         let decode_started = Instant::now();
+        let mut cancelled = false;
 
         while decode_toks < self.max_new_tokens {
             if self.remaining_context() == 0 {
@@ -906,13 +911,18 @@ impl InferenceEngine {
                         decode_toks += 1;
                         if !piece.is_empty() {
                             output.push_str(&piece);
-                            on_text(&piece);
+                            if !on_text(&piece) {
+                                cancelled = true;
+                                break;
+                            }
                         }
                     }
                     TokenFlow::Stop { emitted, reason } => {
                         if !emitted.is_empty() {
                             output.push_str(&emitted);
-                            on_text(&emitted);
+                            if !on_text(&emitted) {
+                                cancelled = true;
+                            }
                         }
                         // 스톱 토큰은 확정 토큰 수에 포함하지 않고, 스톱 시퀀스나
                         // 서킷 브레이커로 소비된 토큰은 1개로 집계한다.
@@ -927,14 +937,16 @@ impl InferenceEngine {
                     break;
                 }
             }
-            if stop_all {
+            if cancelled || stop_all {
                 break;
             }
         }
-        let tail = output_filter.finish();
-        if !tail.is_empty() {
-            output.push_str(&tail);
-            on_text(&tail);
+        if !cancelled {
+            let tail = output_filter.finish();
+            if !tail.is_empty() {
+                output.push_str(&tail);
+                let _ = on_text(&tail);
+            }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
 
@@ -976,9 +988,23 @@ impl InferenceEngine {
         on_text: F,
     ) -> Result<CompletionStats>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) -> bool,
     {
         self.run_completion_with_callback(messages, sampler_cfg, allow_approx_lego, on_text)
+    }
+
+    /// `run_completion_with_callback` 별칭(명세 예시 명칭).
+    pub fn generate_with_callback<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        sampler_cfg: SamplerConfig,
+        allow_approx_lego: bool,
+        on_chunk: F,
+    ) -> Result<CompletionStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.run_completion_with_callback(messages, sampler_cfg, allow_approx_lego, on_chunk)
     }
 
     fn max_context(&self) -> usize {
@@ -2975,6 +3001,7 @@ mod tests {
         let first = engine
             .run_completion_with_callback(&messages, cfg, false, |piece| {
                 streamed.push_str(piece);
+                true
             })
             .expect("1회차 완료");
         assert!(first.prefill_toks > 0);
@@ -3005,6 +3032,54 @@ mod tests {
     }
 
     #[test]
+    fn streaming_callback_is_invoked_progressively_per_decoded_token() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_max_new_tokens(4);
+        let messages = vec![ChatMessage::user("hi")];
+        let mut pieces = Vec::new();
+        let stats = engine
+            .run_completion_streaming(&messages, SamplerConfig::greedy(), false, |piece| {
+                pieces.push(piece.to_string());
+                true
+            })
+            .expect("스트리밍 완료");
+        // 토큰 4개가 일괄 1회가 아니라 토큰마다 순차 조각으로 전달되어야 한다.
+        assert_eq!(pieces, vec!["x", "x", "x", "x"]);
+        assert_eq!(pieces.len(), stats.decode_toks);
+        assert_eq!(stats.output, "xxxx");
+    }
+
+    #[test]
+    fn streaming_callback_false_aborts_early_and_cleans_session_state() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_max_new_tokens(8);
+        let messages = vec![ChatMessage::user("hi")];
+        let mut calls = 0usize;
+        let stats = engine
+            .run_completion_streaming(&messages, SamplerConfig::greedy(), false, |_| {
+                calls += 1;
+                calls < 2
+            })
+            .expect("조기 중단 완료");
+        assert_eq!(calls, 2);
+        assert_eq!(stats.decode_toks, 2);
+        assert_eq!(stats.output, "xx");
+
+        // 취소 후에도 ScopeDropGuard가 세션/KV 상태를 정리해 다음 요청이 정상 동작한다.
+        let next = engine
+            .run_completion(&messages, SamplerConfig::greedy(), false)
+            .expect("취소 후 재요청 완료");
+        assert_eq!(next.decode_toks, 8);
+        assert_eq!(next.output, "xxxxxxxx");
+    }
+
+    #[test]
     fn nano_e2e_static_dispatch_and_exact_cache_hit() {
         let pack = pack_header("Mistral5Nano");
         let mut engine = InferenceEngine::load(
@@ -3031,6 +3106,7 @@ mod tests {
         let first = engine
             .run_completion_streaming(&messages, cfg, false, |piece| {
                 streamed.push_str(piece);
+                true
             })
             .expect("1회차 완료");
         assert!(first.prefill_toks > 0);

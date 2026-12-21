@@ -25,8 +25,8 @@ use ds_models::models::ModelKind;
 use ds_models::{CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_stream::wrappers::IntervalStream;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 
 #[derive(RustEmbed)]
@@ -341,7 +341,7 @@ impl AppState {
         Ok(tokens.len())
     }
 
-    fn check_prompt_limit(&self, messages: &[ChatMessage]) -> Result<(), Response> {
+    fn check_prompt_limit(&self, messages: &[ChatMessage]) -> Result<usize, Response> {
         let count = self
             .prompt_token_count(messages)
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e))?;
@@ -354,7 +354,7 @@ impl AppState {
                 ),
             ));
         }
-        Ok(())
+        Ok(count)
     }
 
     /// 전역 추론 직렬화 슬롯을 획득한다. 대기열 상한 초과는 즉시 429로 거부한다.
@@ -401,7 +401,7 @@ impl AppState {
         messages: Vec<ChatMessage>,
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
-    ) -> Result<(Vec<String>, CompletionStats), Response> {
+    ) -> Result<CompletionStats, Response> {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
@@ -410,7 +410,7 @@ impl AppState {
             inner.run_completion_sync(&messages, max_tokens, sampler)
         });
         match tokio::time::timeout_at(deadline, &mut join).await {
-            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Ok(stats))) => Ok(stats),
             Ok(Ok(Err((status, message)))) => Err(json_error(status, &message)),
             Ok(Err(e)) => Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -424,14 +424,102 @@ impl AppState {
     }
 }
 
+/// 실시간 스트리밍 추론 작업을 `spawn_blocking`으로 띄우고 이벤트 수신자를 반환한다.
+///
+/// 워커는 확정 텍스트 조각마다 `blocking_send`로 즉시 이벤트를 채널(용량 64)에
+/// 밀어 넣는다. HTTP 수신자가 중도에 드롭되면 `blocking_send`가 실패하고,
+/// 엔진 콜백이 `false`를 반환해 디코드 루프를 즉시 중단한 뒤 세마포어 permit을
+/// 반환한다.
+async fn spawn_streaming_response<FDelta, FDone>(
+    state: &AppState,
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<usize>,
+    sampler: SamplerConfig,
+    initial_events: Vec<Event>,
+    mut delta_event: FDelta,
+    done_events: FDone,
+) -> Result<mpsc::Receiver<Event>, Response>
+where
+    FDelta: FnMut(&str) -> Event + Send + 'static,
+    FDone: FnOnce(Result<CompletionStats, (StatusCode, String)>) -> Vec<Event> + Send + 'static,
+{
+    let timeout = state.guards.request_timeout;
+    let started_at = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let worker_deadline = started_at + timeout;
+    let permit = state.acquire_inference(deadline).await?;
+    let (tx, rx) = mpsc::channel::<Event>(64);
+    let inner = state.inner.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        for event in initial_events {
+            if tx.blocking_send(event).is_err() {
+                return;
+            }
+        }
+        let mut timed_out = false;
+        let result = inner.run_completion_streaming_sync(
+            &messages,
+            max_tokens,
+            sampler,
+            |piece| {
+                if std::time::Instant::now() >= worker_deadline {
+                    timed_out = true;
+                    return false;
+                }
+                if piece.is_empty() {
+                    return true;
+                }
+                let event = delta_event(piece);
+                tx.blocking_send(event).is_ok()
+            },
+        );
+        let final_result = if timed_out {
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "요청 처리 시간이 타임아웃을 초과했습니다".to_string(),
+            ))
+        } else {
+            result
+        };
+        for event in done_events(final_result) {
+            if tx.blocking_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(rx)
+}
+
+/// `mpsc::Receiver<Event>`를 axum SSE 응답으로 감싼다(청크 도착 즉시 flush).
+fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
+    Sse::new(ReceiverStream::new(rx).map(|event| Ok::<Event, Infallible>(event)))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 impl ServerInner {
-    /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행한다(블로킹 태스크 전용).
+    /// 엔진 뮤텍스를 잡고 비스트리밍 동기 추론 1건을 실행한다(블로킹 태스크 전용).
     fn run_completion_sync(
         &self,
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
-    ) -> Result<(Vec<String>, CompletionStats), (StatusCode, String)> {
+    ) -> Result<CompletionStats, (StatusCode, String)> {
+        self.run_completion_streaming_sync(messages, max_tokens, sampler, |_| true)
+    }
+
+    /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 확정 조각마다 콜백을 호출한다.
+    fn run_completion_streaming_sync<F>(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: Option<usize>,
+        sampler: SamplerConfig,
+        mut on_text: F,
+    ) -> Result<CompletionStats, (StatusCode, String)>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut engine = self.engine.lock().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -443,14 +531,15 @@ impl ServerInner {
             engine.set_max_new_tokens(limit);
         }
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
-        let mut pieces = Vec::new();
         let result = engine.run_completion_streaming(
             messages,
             sampler,
             allow_approx,
             |piece| {
-                if !piece.is_empty() {
-                    pieces.push(piece.to_string());
+                if piece.is_empty() {
+                    true
+                } else {
+                    on_text(piece)
                 }
             },
         );
@@ -464,7 +553,7 @@ impl ServerInner {
             )
         })?;
         self.counters.record_stats(&stats);
-        Ok((pieces, stats))
+        Ok(stats)
     }
 }
 
@@ -513,6 +602,31 @@ fn stats_json(stats: &CompletionStats) -> Value {
 
 fn prompt_tokens(stats: &CompletionStats) -> usize {
     stats.prefill_toks + stats.cached_toks
+}
+
+fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStats) -> Event {
+    let input_tokens = prompt_tokens(stats);
+    let output_tokens = stats.decode_toks;
+    let done = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+        "ds_sm86": stats_json(stats),
+    });
+    Event::default().event("message").data(done.to_string())
+}
+
+fn sse_error_event(message: &str) -> Event {
+    Event::default()
+        .event("error")
+        .data(json!({ "error": { "message": message } }).to_string())
 }
 
 async fn index() -> Response {
@@ -805,76 +919,79 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     if let Err(resp) = state.check_prompt_limit(&messages) {
         return resp;
     }
-    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens, sampler).await {
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let id = format!("chatcmpl-{}", now_secs());
+
+    if stream {
+        let created = now_secs();
+        let delta_id = id.clone();
+        let delta_model = model.clone();
+        let mut first = true;
+        let delta_event = move |piece: &str| {
+            let delta = if first {
+                first = false;
+                json!({ "role": "assistant", "content": piece })
+            } else {
+                json!({ "content": piece })
+            };
+            let payload = json!({
+                "id": &delta_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": &delta_model,
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": null }],
+            });
+            Event::default().event("message").data(payload.to_string())
+        };
+        let done_id = id;
+        let done_model = model;
+        let done_events = move |result: Result<CompletionStats, (StatusCode, String)>| match result {
+            Ok(stats) => vec![
+                chat_finish_event(&done_id, created, &done_model, &stats),
+                Event::default().data("[DONE]"),
+            ],
+            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+        };
+        return match spawn_streaming_response(
+            &state,
+            messages,
+            max_tokens,
+            sampler,
+            Vec::new(),
+            delta_event,
+            done_events,
+        )
+        .await
+        {
+            Ok(rx) => sse_response(rx),
+            Err(resp) => resp,
+        };
+    }
+
+    let stats = match state.run_completion_guarded(messages, max_tokens, sampler).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let id = format!("chatcmpl-{}", now_secs());
     let input_tokens = prompt_tokens(&stats);
     let output_tokens = stats.decode_toks;
-
-    if stream {
-        let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-        if let Some(first) = pieces.first() {
-            let delta = json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now_secs(),
-                "model": model,
-                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": first }, "finish_reason": null }],
-            });
-            events.push(Ok(Event::default().event("message").data(delta.to_string())));
-        }
-        let rest_start = usize::from(!pieces.is_empty());
-        for piece in pieces.iter().skip(rest_start) {
-            let delta = json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now_secs(),
-                "model": model,
-                "choices": [{ "index": 0, "delta": { "content": piece }, "finish_reason": null }],
-            });
-            events.push(Ok(Event::default().event("message").data(delta.to_string())));
-        }
-        let done = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": now_secs(),
-            "model": model,
-            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
-            "usage": {
-                "prompt_tokens": input_tokens,
-                "completion_tokens": output_tokens,
-                "total_tokens": input_tokens + output_tokens,
-            },
-            "ds_sm86": stats_json(&stats),
-        });
-        events.push(Ok(Event::default().event("message").data(done.to_string())));
-        events.push(Ok(Event::default().data("[DONE]")));
-        Sse::new(tokio_stream::iter(events))
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-            .into_response()
-    } else {
-        Json(json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": now_secs(),
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": { "role": "assistant", "content": stats.output },
-                "finish_reason": "stop",
-            }],
-            "usage": {
-                "prompt_tokens": input_tokens,
-                "completion_tokens": output_tokens,
-                "total_tokens": input_tokens + output_tokens,
-            },
-            "ds_sm86": stats_json(&stats),
-        }))
-        .into_response()
-    }
+    Json(json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": now_secs(),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": stats.output },
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+        "ds_sm86": stats_json(&stats),
+    }))
+    .into_response()
 }
 
 async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Response {
@@ -899,95 +1016,117 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = state.check_prompt_limit(&messages) {
-        return resp;
-    }
-    let (pieces, stats) = match state.run_completion_guarded(messages, max_tokens, sampler).await {
-        Ok(v) => v,
+    let input_tokens_estimate = match state.check_prompt_limit(&messages) {
+        Ok(n) => n,
         Err(resp) => return resp,
     };
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let id = format!("msg_{}", now_secs());
-    let input_tokens = prompt_tokens(&stats);
-    let output_tokens = stats.decode_toks;
 
     if stream {
-        let mut events: Vec<(&str, Value)> = vec![
-            ("message_start", json!({
-                "type": "message_start",
-                "message": {
-                    "id": id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": model,
-                    "content": [],
-                    "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": {
-                        "input_tokens": input_tokens,
-                        "output_tokens": 0,
-                        "cache_read_input_tokens": stats.cached_toks,
+        let initial_events = vec![
+            Event::default().event("message_start").data(
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": &id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": &model,
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {
+                            "input_tokens": input_tokens_estimate,
+                            "output_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                        },
                     },
-                },
-            })),
-            ("content_block_start", json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": { "type": "text", "text": "" },
-            })),
+                })
+                .to_string(),
+            ),
+            Event::default().event("content_block_start").data(
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "text", "text": "" },
+                })
+                .to_string(),
+            ),
         ];
-        for piece in &pieces {
-            events.push((
-                "content_block_delta",
+        let delta_event = |piece: &str| {
+            Event::default().event("content_block_delta").data(
                 json!({
                     "type": "content_block_delta",
                     "index": 0,
                     "delta": { "type": "text_delta", "text": piece },
-                }),
-            ));
-        }
-        events.push(("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })));
-        events.push((
-            "message_delta",
-            json!({
-                "type": "message_delta",
-                "delta": { "stop_reason": "end_turn", "stop_sequence": null },
-                "usage": {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cache_read_input_tokens": stats.cached_toks,
-                },
-                "ds_sm86": stats_json(&stats),
-            }),
-        ));
-        events.push(("message_stop", json!({ "type": "message_stop" })));
-        let mut body = String::new();
-        for (ev, payload) in events {
-            body.push_str(&format!("event: {ev}\ndata: {payload}\n\n"));
-        }
-        (
-            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-            body,
+                })
+                .to_string(),
+            )
+        };
+        let done_events = |result: Result<CompletionStats, (StatusCode, String)>| match result {
+            Ok(stats) => vec![
+                Event::default().event("content_block_stop").data(
+                    json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+                ),
+                Event::default().event("message_delta").data(
+                    json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                        "usage": {
+                            "input_tokens": prompt_tokens(&stats),
+                            "output_tokens": stats.decode_toks,
+                            "cache_read_input_tokens": stats.cached_toks,
+                        },
+                        "ds_sm86": stats_json(&stats),
+                    })
+                    .to_string(),
+                ),
+                Event::default()
+                    .event("message_stop")
+                    .data(json!({ "type": "message_stop" }).to_string()),
+                Event::default().data("[DONE]"),
+            ],
+            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+        };
+        return match spawn_streaming_response(
+            &state,
+            messages,
+            max_tokens,
+            sampler,
+            initial_events,
+            delta_event,
+            done_events,
         )
-            .into_response()
-    } else {
-        Json(json!({
-            "id": id,
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [{ "type": "text", "text": stats.output }],
-            "stop_reason": "end_turn",
-            "stop_sequence": null,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cache_read_input_tokens": stats.cached_toks,
-            },
-            "ds_sm86": stats_json(&stats),
-        }))
-        .into_response()
+        .await
+        {
+            Ok(rx) => sse_response(rx),
+            Err(resp) => resp,
+        };
     }
+
+    let stats = match state.run_completion_guarded(messages, max_tokens, sampler).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let input_tokens = prompt_tokens(&stats);
+    let output_tokens = stats.decode_toks;
+    Json(json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{ "type": "text", "text": stats.output }],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": stats.cached_toks,
+        },
+        "ds_sm86": stats_json(&stats),
+    }))
+    .into_response()
 }
 
 fn app(state: AppState) -> Router {
@@ -2128,6 +2267,56 @@ mod tests {
                 .config,
             SamplerConfig::greedy()
         );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_stream_emits_chunks_finish_and_done_in_order() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        assert!(res.contains("text/event-stream"));
+        assert_eq!(res.matches("chat.completion.chunk").count(), 5);
+        assert_eq!(res.matches("\"content\":\"x\"").count(), 4);
+        assert_eq!(res.matches("\"finish_reason\":null").count(), 4);
+        let finish_pos = res
+            .find("\"finish_reason\":\"stop\"")
+            .expect("finish_reason 청크 누락");
+        let done_pos = res.find("data: [DONE]").expect("[DONE] 누락");
+        assert!(finish_pos < done_pos, "finish_reason 뒤에 [DONE]이어야 합니다");
+        assert!(res.contains("\"decode_toks\":4"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_stream_emits_protocol_events_and_done() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Mistral5Nano, true)).await;
+        let body = r#"{"model":"mistral-5-nano-95b-a7b","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let res = request(addr, &post_req("/v1/messages", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        assert!(res.contains("text/event-stream"));
+        let positions: Vec<usize> = [
+            "event: message_start",
+            "event: content_block_start",
+            "event: content_block_delta",
+            "event: content_block_stop",
+            "event: message_delta",
+            "event: message_stop",
+            "data: [DONE]",
+        ]
+        .iter()
+        .map(|needle| {
+            res.find(needle)
+                .unwrap_or_else(|| panic!("SSE 이벤트 누락: {needle}"))
+        })
+        .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "SSE 이벤트 순서 오류: {positions:?}"
+        );
+        assert_eq!(res.matches("\"type\":\"text_delta\"").count(), 4);
+        assert_eq!(res.matches("\"text\":\"x\"").count(), 4);
+        assert!(res.contains("\"stop_reason\":\"end_turn\""));
+        assert!(res.contains("\"cache_read_input_tokens\""));
     }
 
     #[tokio::test]
