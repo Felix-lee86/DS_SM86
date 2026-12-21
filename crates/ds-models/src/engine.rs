@@ -16,7 +16,7 @@ use ds_cuda::{
     qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver,
     CudaGraphExec, DeviceBuf, GenerationArena, GraphBucket, GraphStateMachine, MuseExecError,
     MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
+    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE,
 };
@@ -232,7 +232,7 @@ impl MuseGpuState {
             })?)
         };
         // 추론 루프 내 GPU/호스트 동적 할당 0회: 토큰 ID와 로짓 버퍼를 여기서 1회 선할당.
-        let token_ids = allocate_device((MAX_STEP_ROWS as u64) * 4, "토큰 ID")?;
+        let token_ids = allocate_device(u64::from(MUSE_PREFILL_BATCH_ROWS) * 4, "토큰 ID")?;
         let logits_bytes = MUSE_VOCAB_SIZE
             .checked_mul(4)
             .ok_or_else(|| "Muse 로짓 버퍼 크기 오버플로".to_string())?;
@@ -916,8 +916,8 @@ impl InferenceEngine {
             )));
         }
         if gpu.weights_loaded() {
-            // 실제 GPU 경로: 16토큰 이상이면 배치 프리필(embed 1회 + M=16 투영)로,
-            // 미가용/잔여 <16이면 기존 M=1 경로로 안전하게 처리한다.
+            // 실제 GPU 경로: 최대 64토큰씩 배치 프리필하며
+            // 비활성화 또는 잔여 1토큰이면 기존 M=1 경로로 안전하게 처리한다.
             let batch_enabled = gpu.session.batch_prefill_capable(
                 MUSE_PREFILL_MIN_BATCH_TOKENS,
             );
@@ -934,6 +934,7 @@ impl InferenceEngine {
                         plan,
                         &chunk_tokens[offset..offset + rows],
                         position,
+                        rows == remaining,
                     )?;
                     offset += rows;
                 } else {
@@ -1060,7 +1061,7 @@ fn compose_layer_bindings(
     plan: &MuseExecutionPlan,
 ) -> Result<MuseLayerBindings> {
     let meta = &plan.meta;
-    let rows = u64::from(meta.spec_verify_rows.max(1));
+    let rows = u64::from(meta.spec_verify_rows.max(MUSE_PREFILL_BATCH_ROWS));
     let hidden = u64::from(meta.hidden_size);
     let intermediate = u64::from(meta.intermediate_size);
     // 실제 `.basalt` v2: Q 헤드 32 × 128 = 4096 (hidden 6656과 별개).
@@ -1100,7 +1101,7 @@ fn compose_layer_bindings(
     let attn_out_off = take(q_dim * 4 * rows)?;
     let ffn_norm_in_off = take(hidden * 4 * rows)?;
     let ffn_norm_q_off = take(hidden * 2 * rows)?;
-    let ffn_norm_scale_off = take(hidden * 4 * rows)?;
+    let rope_table_off = take(64 * 8 * rows)?;
     // 투영과 잔차는 FP32, GEMV 입력 활성화는 BF16이다.
     let gate_i32_off = take(intermediate * 4 * rows)?;
     let up_i32_off = take(intermediate * 4 * rows)?;
@@ -1179,7 +1180,7 @@ fn compose_layer_bindings(
     bindings.attn_out = scratch_ptr(attn_out_off)?;
     bindings.ffn_norm_in = scratch_ptr(ffn_norm_in_off)?;
     bindings.ffn_norm_q = scratch_ptr(ffn_norm_q_off)?;
-    bindings.ffn_norm_scale = scratch_ptr(ffn_norm_scale_off)?;
+    bindings.rope_table = scratch_ptr(rope_table_off)?;
     bindings.gate_i32 = scratch_ptr(gate_i32_off)?;
     bindings.up_i32 = scratch_ptr(up_i32_off)?;
     bindings.swiglu_out = scratch_ptr(swiglu_out_off)?;
@@ -1193,6 +1194,11 @@ fn compose_layer_bindings(
     bindings.far_kv = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far host->stage")?;
     bindings.far_host = bases.pinned + far_off;
 
+    // M=1이면 64행 Q 공간의 앞부분에 [Q | gate | K | V]를 연속 기록한다.
+    if (2 * q_dim + 2 * kv_dim) <= q_dim * rows {
+        bindings.attn_qgkv.input = bindings.attn_norm_out;
+        bindings.attn_qgkv.output = bindings.q_rope_in;
+    }
     bindings.projections[MuseProjection::Q as usize] = qgkv[0];
     bindings.projections[MuseProjection::Q as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::Q as usize].output = bindings.q_rope_in;
@@ -1259,22 +1265,18 @@ pub fn muse_decode_graph_eligible(
     rows == 1 && !far_needed && near_cells > 0 && position < near_cells
 }
 
-/// 배치 프리필 적격 판정: cuBLASLt 기반 가속이 준비되고 16토큰 이상일 때만 사용한다.
+/// 배치 프리필 적격 판정: 두 토큰 이상이고 배치를 허용한 경우에 사용한다.
 pub fn muse_batch_prefill_eligible(remaining_tokens: usize, batch_enabled: bool) -> bool {
     batch_enabled && remaining_tokens >= MUSE_PREFILL_MIN_BATCH_TOKENS
 }
 
-/// `rows`(2..=16) 토큰 순차 프리필 배치 1회 실행.
-///
-/// 임베딩 룩업을 `rows`행으로 1회 런치하고, 52층 각각을 `StepMeta::sequential`
-/// (인과 마스크)로 실행한다. 각 선형 투영은 기존 `nvfp4_verify_m17_lut_kernel`
-/// 배치 GEMV가 `M=rows`로 처리하며, 레이어 종료 시 배치 KV를 확정 저장소로
-/// 커밋한다. 마지막 행의 은닉 상태로 최종 norm → LM-head 로짓을 계산한다.
+/// 최대 64행을 한 번에 투영하고 마지막 배치에서만 로짓을 읽는다.
 fn run_muse_gpu_prefill_batch(
     gpu: &mut MuseGpuState,
     plan: &MuseExecutionPlan,
     chunk_tokens: &[u32],
     start_pos: u32,
+    last_batch: bool,
 ) -> Result<()> {
     let rows = chunk_tokens.len();
     if rows < MUSE_PREFILL_MIN_BATCH_TOKENS || rows > MUSE_PREFILL_BATCH_ROWS as usize {
@@ -1308,16 +1310,14 @@ fn run_muse_gpu_prefill_batch(
             .as_ref()
             .map_or(0, |buf| buf.as_ptr() as u64),
     };
-    let meta = StepMeta::sequential(start_pos, rows_u32);
-    meta.validate()
-        .map_err(|err| EngineError::InvalidConfig(format!("배치 프리필 StepMeta 오류: {err}")))?;
+    let positions: [u32; MUSE_PREFILL_BATCH_ROWS as usize] =
+        std::array::from_fn(|i| start_pos + i as u32);
     let bindings0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
     gpu.session
         .write_step_positions(
-            &meta.pos[..rows],
-            &meta.tree_mask[..rows],
-            bindings0.positions,
-            bindings0.ancestor_mask,
+            &positions[..rows],
+            &[],
+            &bindings0,
         )
         .map_err(|err| EngineError::Gpu(format!("Muse 배치 위치 H2D 실패: {err}")))?;
 
@@ -1382,7 +1382,8 @@ fn run_muse_gpu_prefill_batch(
         gpu.session
             .launch_prefill_layer_batch(
                 layer_plan.kind,
-                &meta,
+                start_pos,
+                rows_u32,
                 &bindings,
                 cell_bytes,
             )
@@ -1391,6 +1392,9 @@ fn run_muse_gpu_prefill_batch(
             })?;
     }
 
+    if !last_batch {
+        return Ok(());
+    }
     // 마지막 토큰 행의 은닉 상태에서 최종 norm → LM-head 로짓을 계산한다.
     let last_row_offset = (rows - 1) as u64 * u64::from(hidden_dim) * 4;
     let hidden_last = bindings0
@@ -1465,9 +1469,8 @@ fn run_muse_gpu_token(
     gpu.session
         .write_step_positions(
             &meta.pos[..1],
-            &meta.tree_mask[..1],
-            bindings0.positions,
-            bindings0.ancestor_mask,
+            &[],
+            &bindings0,
         )
         .map_err(|err| EngineError::Gpu(format!("Muse GPU 위치 H2D 실패: {err}")))?;
 
@@ -1959,14 +1962,14 @@ mod tests {
     }
 
     #[test]
-    fn batch_prefill_eligibility_requires_16_tokens_and_cublaslt() {
+    fn batch_prefill_eligibility_reserves_single_token_for_decode() {
         assert!(muse_batch_prefill_eligible(16, true));
         assert!(muse_batch_prefill_eligible(64, true));
-        assert!(!muse_batch_prefill_eligible(15, true));
+        assert!(!muse_batch_prefill_eligible(1, true));
         assert!(!muse_batch_prefill_eligible(16, false));
         assert!(!muse_batch_prefill_eligible(0, true));
-        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 16);
-        assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 16);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 64);
+        assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 2);
     }
 
     #[test]

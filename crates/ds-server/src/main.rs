@@ -1404,7 +1404,7 @@ mod tests {
         cfg.kv_resident = 64;
         cfg.model_path = Some(path.to_string_lossy().into_owned());
 
-        let mut engine = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
+        let engine = load_engine(&cfg, ModelKind::Muse).expect("v2 팩 엔진 로드");
         let info = engine.pack_info().expect("팩 메타");
         assert_eq!(info.format, "basalt");
         assert_eq!(info.format_version, 2);

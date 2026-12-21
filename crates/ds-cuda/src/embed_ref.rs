@@ -194,8 +194,8 @@ pub fn lm_head_gemv_bf16_launch(
 /// NVFP4 임베딩 룩업 커널의 블록 스레드 수.
 pub const NVFP4_EMBED_BLOCK_THREADS: u32 = 256;
 /// NVFP4 LM-Head GEMV 커널의 블록당 워프 수(워프당 출력 채널 1행).
-pub const NVFP4_LM_HEAD_WARPS_PER_BLOCK: u32 = 4;
-/// NVFP4 LM-Head GEMV 커널의 블록 스레드 수(128스레드).
+pub const NVFP4_LM_HEAD_WARPS_PER_BLOCK: u32 = 8;
+/// NVFP4 LM-Head GEMV 커널의 블록 스레드 수(256스레드).
 pub const NVFP4_LM_HEAD_BLOCK_THREADS: u32 = NVFP4_LM_HEAD_WARPS_PER_BLOCK * 32;
 /// NVFP4 임베딩 룩업 커널의 동적 공유 메모리(정적 LUT 없음).
 pub const NVFP4_EMBED_SHARED_BYTES: u32 = 0;
@@ -583,15 +583,15 @@ mod tests {
         assert_eq!(
             lm,
             KernelLaunch {
-                grid_x: 50_528,
+                grid_x: 25_264,
                 block_x: NVFP4_LM_HEAD_BLOCK_THREADS,
                 shared_mem_bytes: NVFP4_LM_HEAD_SHARED_BYTES,
             }
         );
-        assert_eq!(NVFP4_LM_HEAD_BLOCK_THREADS, 128);
-        // 4의 배수가 아닌 vocab은 마지막 블록에서 남는 워프를 경계 검사로 버린다.
+        assert_eq!(NVFP4_LM_HEAD_BLOCK_THREADS, 256);
+        // 8의 배수가 아닌 vocab은 마지막 블록에서 남는 워프를 경계 검사로 버린다.
         assert_eq!(
-            lm_head_gemv_nvfp4_f32_launch(5, 6_656).unwrap().grid_x,
+            lm_head_gemv_nvfp4_f32_launch(9, 6_656).unwrap().grid_x,
             2
         );
         assert!(lm_head_gemv_nvfp4_f32_launch(0, 6_656).is_err());
@@ -612,9 +612,9 @@ mod tests {
         assert!(src.contains("__shfl_down_sync"));
         assert!(src.contains("__syncthreads()"));
         assert!(src.contains("warp_sums[EMBED_LMHEAD_WARPS]"));
-        assert!(src.contains("embed_e4m3_decode_f32"));
-        assert!(src.contains("embed_e2m1_decode_f32"));
-        assert!(src.contains("LM_HEAD_NVFP4_WARPS_PER_BLOCK 4"));
+        assert!(src.contains("e4m3_decode_f32_branchless"));
+        assert!(src.contains("e2m1_decode_f32_branchless"));
+        assert!(src.contains("nvfp4_dot<true>"));
         assert!(!src.contains(" % "));
     }
 }
