@@ -1,48 +1,33 @@
-# DS_SM86 HANDOFF (FITQ E2E 배선 — `feat/fitq-e2e-wire`)
+# DS_SM86 HANDOFF (FITQ splitws 배선 + A/B 벤치마크 — `feat/fitq-splitws-ab-bench`)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq-e2e-wire` (base `feat/fitq-only` `9f0d7bc`).
-- FITQ E2E 추론 경로 연결 완료:
-  - `crates/ds-cuda/src/fitq_weights.rs`: `.fitq` 타깃/드래프터 VRAM 로더
-    (단일 compact 업로드, lm_head plain8 202112행 패딩, 레이어 pre-norm +1 BF16
-    보정, selector 코드북 plain8→BF16 디코드).
-  - `crates/ds-cuda/src/fitq_gpu_exec.rs`: LM-head logit scale/softcap 상수 및
-    드래프터 스크래치 레이아웃 헬퍼.
-  - `crates/ds-cuda/src/muse_gpu_exec.rs`: `MuseLayerBindings.fitq_enabled`로
-    52L 프로젝션/Norm/SwiGLU 호출을 `fitq_sm86.cu` 7개 커널로 디스패치,
-    기존 SWA/Global/트리 어텐션·KV 경로는 그대로 재사용. `fitq_sm86.cu` 미수정.
-    임베딩(무가중 RMSNorm) 및 LM-head(`output_multiplier`×softcap) 후처리,
-    FITQ DFlash2 드래프터 5L/fc/conv_proj/selector 배선.
-  - `crates/ds-models/src/engine.rs`: `.fitq` 적재, `--drafter-path`/`DS_DRAFTER_PATH`,
-    `DS_EMBED_ON_HOST=1` 호스트 임베딩, `online_collect` verify 훅(try_push).
-  - `crates/ds-server/src/main.rs`: `.fitq` 자동 감지 + sibling tokenizer 로드 +
-    `--drafter-path` CLI.
-- 검증 (Linux 서버 GPU0 RTX 3090):
-  - `cargo test --workspace --offline` 403 PASS, 경고 0.
-  - 실물 `Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq` +
-    `DFlash2-FITQ-t2/drafter.fitq` (VRAM 임베딩) 로드 후 포트 18096에서
-    한국어/JSON/Python T=0 정상 출력, U+FFFD 0.
-  - `DS_EMBED_ON_HOST=1` + `DFlash2-FITQ-t4/drafter.fitq` 조합도 ready/생성 확인.
-  - `DS_ONLINE_COLLECT=1`에서 verify 표본 shard 생성 확인.
-  - `:8096` 운영 서버 원복 완료 (`CUDA_VISIBLE_DEVICES=0 DS_SPEC_DECODE=1`,
-    `/health 200 ready=true`, GPU1 무접촉).
+- 브랜치 `feat/fitq-splitws-ab-bench` (base `feat/fitq-only` `8625776`, origin 푸시 완료).
+- `splitws` 고속 커널 배선 완료:
+  - 타깃 t4: `q_proj`/`attn_gate` N=4096 splits=4, `o_proj`/`down_proj` N=6656 splits=3 (`gate/up` 유지)
+  - 드래프터 t2/t4: `fc`/`ffn_down` splits=6, `attn_q` splits=5 (`gate/up` 유지)
+  - 세션에 워크스페이스(타일×분할×2048×4B)·카운터(1회 0 초기화, 마지막 블록 자동 복원) 선할당/전달
+  - `DS_VERIFY_TREE_SIZE`(2..=32 clamp, 기본 32) 지원, 수집기 종료 시 `dropped_total` 로그 추가
+- 검증: `cargo test --workspace --offline` **403 PASS, 0 FAIL, 경고 0**.
+- A/B 실측(Linux RTX 3090 GPU0 단독, `max_tokens=256`, 3워크로드×T=0/T=0.7):
+  - A1 t4+t2+M=16: code 120.65/107.70, json 29.02/28.66, ko 24.17/22.87 tok/s
+  - A2 t4+t4+M=16: code 119.38/110.24, json 29.17/28.82, ko 22.52/25.13 tok/s
+  - A3 t4+t2+M=32: code 115.14/118.43, json 34.33/31.68, ko 26.24/24.83 tok/s
+  - **승자: DFlash2-FITQ-t2 (t2 확정)** — JSON T=0/T=0.7 수락률 차 0.36/0.21%p(≤1%p) & draft_ms 0.92/0.89ms 절감(≥0.5ms), code T=0 TPS 우위. 전 워크로드 U+FFFD 0.
+  - splitws 효과(임시 OFF 대비 T=0): verify_ms ~3.9ms↓, 1스텝 ~4.1ms↓ (+5~6% TPS)
+- `DS_ONLINE_COLLECT` 게이트: C0 vs C1 최대 |스텝 차| **0.0368ms < 0.05ms**, `dropped_total=0`, 샤드 24개/레코드 340건 JSONL 오류 0, 레코드 수==로그 window 340.
+- 리포트: `/tmp/ds86-fitq-ab/AB_REPORT.md` (서버), 원시 결과 `/tmp/ds86-fitq-ab/results.jsonl`.
+- 운영 `:8096` 원복 완료: NVFP4 ds86 서버 `/health HTTP 200 ready=true`, GPU1 RTX 3060 무접촉.
 
 ## 2. 확정된 결정
-- FITQ GEMM/Norm/SwiGLU는 `fitq_sm86.cu` 원 시그니처만 사용(커널 수정 금지).
-- Muse sandwich pre-norm(1+w)은 적재 시 pre-norm 가중치에 +1 BF16 보정으로 맞춤.
-- LM-head는 plain8 `fitq_plain8_mma_kernel` + `fitq_logit_scale_softcap_kernel`.
-- 드래프터 selector 코드북(plain8 룩업)은 적재 시 CPU에서 BF16으로 디코드.
+- splitws는 `FitqProjBinding.splitws`로 프로젝션별 라우팅(1이면 기존 커널). K/N이 128 배수이고 세션 용량 내일 때만 splitws, 아니면 자동 폴백.
+- 드래프터는 t2 채택(코딩·JSON 규칙 충족, draft_ms 일관 절감). M=32 DDTree는 JSON/KO에는 유리하나 코딩 TPS 하락으로 최종 미채택.
+- T=0.7 벤치마크는 `top_k=20, top_p=0.95, seed=424242`를 보내 GPU Top-K/P 검증 경로를 사용해야 한다(미지정 시 Host 샘플링 폴백).
 
 ## 3. 실패한 시도 (재시도 금지)
-- 호스트 임베딩 경로에서 러프 임베딩만 업로드 → 문맥 붕괴(무가중 RMSNorm 누락).
-  호스트 경로에서도 RMSNorm(eps=1e-5) 적용으로 해결.
-- 트리 eager 경로의 `embed_tokens_device`를 호스트 모드에서 직접 호출 → 주소 1
-  읽기(misaligned). 공용 `engine_embed_tokens`로 통합 후 해결.
-- 드래프터 prefill을 64행으로 두면 탭 캡처 경로(>32행)와 어긋남 →
-  FITQ 세션 배치 프리필 32행 상한으로 조정.
+- T=0.7 요청에 `top_k` 미지정 → `top_k=0`이라 `GpuSampleMode::Host`로 폴백, `DS_DEBUG_SPEC` 창 0개. `top_k` 지정으로 해결.
+- `git reset`/빌드 후 `pkill -f` 패턴이 자기 SSH bash 명령줄과 매칭되어 셸이 종료될 수 있음 → 별도 명령으로 분리.
 
 ## 4. 다음 할 일
-- NVFP4 레거시 경로는 E2E 패리티 확인 후 다음 단계에서 일괄 절단.
-- FITQ decode 성능 최적화(현재 M=1/검증 그래프 경로 스모크 위주).
-- 참조 파일: `crates/ds-cuda/src/fitq_weights.rs`, `fitq_gpu_exec.rs`,
-  `crates/ds-cuda/src/muse_gpu_exec.rs`, `crates/ds-models/src/engine.rs`.
+- FITQ E2E `draft_ms`(~36.7ms)가 NVFP4 B0(~5.6ms) 대비 큰 병목 → 드래프터 FITQ GEMM/런치 오버헤드 프로파일링(nsys) 및 그래프 캡처 확인.
+- FITQ 타깃 `verify_ms`(~42ms) vs B0(~30ms) 갭 원인 규명 및 레거시 NVFP4 절단 이후 최종 FITQ 전환은 팀장 진행.
+- 참조: `crates/ds-cuda/src/fitq_weights.rs`, `muse_gpu_exec.rs`, `crates/ds-models/src/engine.rs`, `scripts/bench_fitq_splitws_ab.py`.
