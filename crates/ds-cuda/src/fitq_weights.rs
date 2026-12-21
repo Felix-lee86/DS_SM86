@@ -368,6 +368,9 @@ impl<'a> FitqVramWeights<'a> {
                         ("self_attn.gate_proj.weight", 4096) => 4,
                         ("self_attn.o_proj.weight", 6656) => 3,
                         ("mlp.down_proj.weight", 6656) => 3,
+                        // N=256 K/V는 타일 2개뿐이라 split-K 없이는 2블록만 돈다.
+                        ("self_attn.k_proj.weight", 256) => 13,
+                        ("self_attn.v_proj.weight", 256) => 13,
                         _ => 1,
                     };
                 }
@@ -566,8 +569,14 @@ impl<'a> FitqDrafterWeights<'a> {
                     &format!("{p}mlp_conv.kernel_projection.weight"),
                 )?,
                 attn_q,
-                attn_k: proj_binding(&file, &ptrs, &format!("{p}self_attn.k_proj.weight"))?,
-                attn_v: proj_binding(&file, &ptrs, &format!("{p}self_attn.v_proj.weight"))?,
+                attn_k: with_splitws(
+                    proj_binding(&file, &ptrs, &format!("{p}self_attn.k_proj.weight"))?,
+                    6,
+                ),
+                attn_v: with_splitws(
+                    proj_binding(&file, &ptrs, &format!("{p}self_attn.v_proj.weight"))?,
+                    6,
+                ),
                 attn_o: proj_binding(&file, &ptrs, &format!("{p}self_attn.o_proj.weight"))?,
                 ffn_gate: proj_binding(&file, &ptrs, &format!("{p}mlp.gate_proj.weight"))?,
                 ffn_up: proj_binding(&file, &ptrs, &format!("{p}mlp.up_proj.weight"))?,
@@ -631,3 +640,11 @@ impl<'a> FitqDrafterWeights<'a> {
 // MUSE_HIDDEN_SIZE/MUSE_INTERMEDIATE_SIZE가 드래프터 계약과 동일함을 컴파일 타임 확인.
 const _: () = assert!(MUSE_HIDDEN_SIZE == 6656);
 const _: () = assert!(MUSE_INTERMEDIATE_SIZE == 19968);
+
+/// plain8이 아닌 투영에 split-K 분할 수를 지정한다(plain8은 split-K 미지원).
+fn with_splitws(mut fb: FitqProjBinding, splits: u32) -> FitqProjBinding {
+    if fb.mode != FITQ_MODE_PLAIN8 {
+        fb.splitws = splits;
+    }
+    fb
+}

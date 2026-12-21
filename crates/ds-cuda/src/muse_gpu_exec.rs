@@ -2533,6 +2533,12 @@ impl<'a> MuseModules<'a> {
             "fitq_packed_t2_mma_splitws_kernel",
             "fitq_plain8_mma_kernel",
             "fitq_i8_row_sum_kernel",
+            "fitq_fast_quant_i8_kernel",
+            "fitq_fast_rmsnorm_quant_i8_kernel",
+            "fitq_fast_swiglu_quant_i8_kernel",
+            "fitq_fast_fht4096_quant_i8_kernel",
+            "fitq_fast_rmsnorm_quant_f32in_kernel",
+            "fitq_fast_swiglu_quant_f32in_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -2654,6 +2660,19 @@ union MuseArgWord {
     i32: i32,
     u32: u32,
     f32: f32,
+}
+
+/// 워프 레지스터 FHT 고속 양자화 커널 블록 크기(`FITQ_FAST_THREADS`와 동일).
+const FITQ_FAST_QUANT_THREADS: u32 = 512;
+
+/// 고속 양자화 경로 적격성: rot_in ≤ 512(2의 거듭제곱), K % 512 == 0, 포인터 16B 정렬.
+fn fitq_fast_quant_eligible(k: u32, rot_in: u32, ptrs: &[u64]) -> bool {
+    rot_in >= 1
+        && rot_in <= 512
+        && rot_in.is_power_of_two()
+        && k > 0
+        && k % 512 == 0
+        && ptrs.iter().all(|&p| p != 0 && p % 16 == 0)
 }
 
 fn set_ptr(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: u64) {
@@ -3619,36 +3638,15 @@ impl<'a> MuseGpuSession<'a> {
             &mut norm_words,
             7,
         )?;
-        let mut qw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-        set_ptr(&mut qw, 0, norm_out);
-        set_ptr(&mut qw, 1, fitq.head.sign_in);
-        set_ptr(&mut qw, 2, fitq.a_i8.as_raw());
-        set_ptr(&mut qw, 3, fitq.amax.as_raw());
-        set_i32(&mut qw, 4, rows as i32);
-        set_i32(&mut qw, 5, hidden_dim as i32);
-        set_i32(&mut qw, 6, fitq.head.rot_in as i32);
-        self.launch_symbol(
-            &self.modules.fitq,
-            "fitq_fht_quant_i8_kernel",
-            [rows, 1, 1],
-            [256, 1, 1],
-            0,
-            &mut qw,
-            7,
-        )?;
-        let mut sw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-        set_ptr(&mut sw, 0, fitq.a_i8.as_raw());
-        set_ptr(&mut sw, 1, fitq.sum_a.as_raw());
-        set_i32(&mut sw, 2, rows as i32);
-        set_i32(&mut sw, 3, hidden_dim as i32);
-        self.launch_symbol(
-            &self.modules.fitq,
-            "fitq_i8_row_sum_kernel",
-            [rows, 1, 1],
-            [256, 1, 1],
-            0,
-            &mut sw,
-            4,
+        self.fitq_quant_fht(
+            norm_out,
+            fitq.head.sign_in,
+            fitq.a_i8.as_raw(),
+            fitq.amax.as_raw(),
+            fitq.sum_a.as_raw(),
+            rows,
+            hidden_dim,
+            fitq.head.rot_in,
         )?;
         let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut gw, 0, fitq.a_i8.as_raw());
@@ -5915,6 +5913,7 @@ impl<'a> MuseGpuSession<'a> {
         sign: u64,
         a: u64,
         amax: u64,
+        sum_a: u64,
         rows: u32,
         k: u32,
         rot_in: u32,
@@ -5926,6 +5925,21 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut w, 3, sign);
         set_ptr(&mut w, 4, a);
         set_ptr(&mut w, 5, amax);
+        if fitq_fast_quant_eligible(k, rot_in, &[x, weight, a]) {
+            set_ptr(&mut w, 6, sum_a);
+            set_i32(&mut w, 7, rows as i32);
+            set_i32(&mut w, 8, k as i32);
+            set_i32(&mut w, 9, rot_in as i32);
+            return self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_fast_rmsnorm_quant_i8_kernel",
+                [rows, 1, 1],
+                [FITQ_FAST_QUANT_THREADS, 1, 1],
+                0,
+                &mut w,
+                10,
+            );
+        }
         set_i32(&mut w, 6, rows as i32);
         set_i32(&mut w, 7, k as i32);
         set_i32(&mut w, 8, rot_in as i32);
@@ -5937,7 +5951,8 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut w,
             9,
-        )
+        )?;
+        self.fitq_row_sum(a, sum_a, rows, k)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5947,6 +5962,7 @@ impl<'a> MuseGpuSession<'a> {
         sign: u64,
         a: u64,
         amax: u64,
+        sum_a: u64,
         rows: u32,
         k: u32,
         rot_in: u32,
@@ -5956,6 +5972,34 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut w, 1, sign);
         set_ptr(&mut w, 2, a);
         set_ptr(&mut w, 3, amax);
+        if k == 4096 && rot_in == 4096 && x != 0 && x % 16 == 0 && a != 0 {
+            set_ptr(&mut w, 4, sum_a);
+            set_i32(&mut w, 5, rows as i32);
+            return self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_fast_fht4096_quant_i8_kernel",
+                [rows, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut w,
+                6,
+            );
+        }
+        if fitq_fast_quant_eligible(k, rot_in, &[x, a]) {
+            set_ptr(&mut w, 4, sum_a);
+            set_i32(&mut w, 5, rows as i32);
+            set_i32(&mut w, 6, k as i32);
+            set_i32(&mut w, 7, rot_in as i32);
+            return self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_fast_quant_i8_kernel",
+                [rows, 1, 1],
+                [FITQ_FAST_QUANT_THREADS, 1, 1],
+                0,
+                &mut w,
+                8,
+            );
+        }
         set_i32(&mut w, 4, rows as i32);
         set_i32(&mut w, 5, k as i32);
         set_i32(&mut w, 6, rot_in as i32);
@@ -5967,7 +6011,8 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut w,
             7,
-        )
+        )?;
+        self.fitq_row_sum(a, sum_a, rows, k)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5978,6 +6023,7 @@ impl<'a> MuseGpuSession<'a> {
         sign: u64,
         a: u64,
         amax: u64,
+        sum_a: u64,
         rows: u32,
         k: u32,
         rot_in: u32,
@@ -5988,6 +6034,21 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut w, 2, sign);
         set_ptr(&mut w, 3, a);
         set_ptr(&mut w, 4, amax);
+        if fitq_fast_quant_eligible(k, rot_in, &[gate, up, a]) {
+            set_ptr(&mut w, 5, sum_a);
+            set_i32(&mut w, 6, rows as i32);
+            set_i32(&mut w, 7, k as i32);
+            set_i32(&mut w, 8, rot_in as i32);
+            return self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_fast_swiglu_quant_i8_kernel",
+                [rows, 1, 1],
+                [FITQ_FAST_QUANT_THREADS, 1, 1],
+                0,
+                &mut w,
+                9,
+            );
+        }
         set_i32(&mut w, 5, rows as i32);
         set_i32(&mut w, 6, k as i32);
         set_i32(&mut w, 7, rot_in as i32);
@@ -5999,6 +6060,51 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut w,
             8,
+        )?;
+        self.fitq_row_sum(a, sum_a, rows, k)
+    }
+
+    /// f32 입력 직결 고속 양자화(RMSNorm: `eps=Some`, 입력 [x, weight] / SwiGLU: [gate, up]).
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_quant_f32in(
+        &self,
+        symbol: &'static str,
+        inputs: [u64; 2],
+        eps: Option<f32>,
+        sign: u64,
+        a: u64,
+        amax: u64,
+        sum_a: u64,
+        rows: u32,
+        k: u32,
+        rot_in: u32,
+    ) -> Result<(), MuseExecError> {
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        let mut i = 0;
+        set_ptr(&mut w, i, inputs[0]);
+        i += 1;
+        set_ptr(&mut w, i, inputs[1]);
+        i += 1;
+        if let Some(eps) = eps {
+            set_f32(&mut w, i, eps);
+            i += 1;
+        }
+        for p in [sign, a, amax, sum_a] {
+            set_ptr(&mut w, i, p);
+            i += 1;
+        }
+        for v in [rows, k, rot_in] {
+            set_i32(&mut w, i, v as i32);
+            i += 1;
+        }
+        self.launch_symbol(
+            &self.modules.fitq,
+            symbol,
+            [rows, 1, 1],
+            [FITQ_FAST_QUANT_THREADS, 1, 1],
+            0,
+            &mut w,
+            i,
         )
     }
 
@@ -6043,7 +6149,9 @@ impl<'a> MuseGpuSession<'a> {
             && self.fitq_splitws_ws.is_some()
             && self.fitq_splitws_counters.is_some()
             && tiles <= self.fitq_splitws_tiles
-            && proj.splitws <= self.fitq_splitws_splits;
+            // 워크스페이스는 tile×splits×2048로 인덱싱하므로 총량만 넘지 않으면 된다.
+            && tiles * proj.splitws as usize
+                <= self.fitq_splitws_tiles * self.fitq_splitws_splits as usize;
         let grid = [gx, gy, if split_ok { proj.splitws } else { 1 }];
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut w, 0, a);
@@ -6140,8 +6248,7 @@ impl<'a> MuseGpuSession<'a> {
         let sum_a = bindings.w8a8_weight_scale;
         if matches!(tag, MuseStepTag::OProj) {
             // AttnGate가 BF16으로 쓴 게이트 출력을 FITQ 입력 회전·양자화한다.
-            self.fitq_quant_fht(proj.input, fb.sign_in, a, amax, rows, fb.k, fb.rot_in)?;
-            self.fitq_row_sum(a, sum_a, rows, fb.k)?;
+            self.fitq_quant_fht(proj.input, fb.sign_in, a, amax, sum_a, rows, fb.k, fb.rot_in)?;
         }
         self.fitq_gemm(fb, a, amax, sum_a, proj.output, rows)
     }
@@ -6222,19 +6329,37 @@ impl<'a> MuseGpuSession<'a> {
                     let elems = rows
                         .checked_mul(cfg.hidden_size as i32)
                         .ok_or_else(|| MuseExecError::InvalidConfig("FITQ norm 크기 오버플로".into()))?;
+                    if fitq_fast_quant_eligible(
+                        cfg.hidden_size,
+                        fb.rot_in,
+                        &[bindings.attn_norm_in, bindings.attn_norm_weight, a],
+                    ) {
+                        return self.fitq_quant_f32in(
+                            "fitq_fast_rmsnorm_quant_f32in_kernel",
+                            [bindings.attn_norm_in, bindings.attn_norm_weight],
+                            Some(eps),
+                            fb.sign_in,
+                            a,
+                            amax,
+                            sum_a,
+                            rows as u32,
+                            cfg.hidden_size,
+                            fb.rot_in,
+                        );
+                    }
                     self.fitq_f32_to_bf16(bindings.attn_norm_in, bindings.attn_norm_out, elems as usize)?;
-                    self.fitq_quant_rmsnorm(
+                    return self.fitq_quant_rmsnorm(
                         bindings.attn_norm_out,
                         bindings.attn_norm_weight,
                         eps,
                         fb.sign_in,
                         a,
                         amax,
+                        sum_a,
                         rows as u32,
                         cfg.hidden_size,
                         fb.rot_in,
-                    )?;
-                    return self.fitq_row_sum(a, sum_a, rows as u32, cfg.hidden_size);
+                    );
                 }
                 if step.kernel == MuseKernelId::RmsNormToI8Centered {
                     set_ptr(&mut words, 0, bindings.attn_norm_in);
@@ -6708,19 +6833,37 @@ impl<'a> MuseGpuSession<'a> {
                     let elems = rows
                         .checked_mul(cfg.hidden_size as i32)
                         .ok_or_else(|| MuseExecError::InvalidConfig("FITQ FFN norm 크기 오버플로".into()))?;
+                    if fitq_fast_quant_eligible(
+                        cfg.hidden_size,
+                        fb.rot_in,
+                        &[bindings.attn_norm_in, bindings.ffn_norm_weight, a],
+                    ) {
+                        return self.fitq_quant_f32in(
+                            "fitq_fast_rmsnorm_quant_f32in_kernel",
+                            [bindings.attn_norm_in, bindings.ffn_norm_weight],
+                            Some(eps),
+                            fb.sign_in,
+                            a,
+                            amax,
+                            sum_a,
+                            rows as u32,
+                            cfg.hidden_size,
+                            fb.rot_in,
+                        );
+                    }
                     self.fitq_f32_to_bf16(bindings.attn_norm_in, bindings.attn_norm_out, elems as usize)?;
-                    self.fitq_quant_rmsnorm(
+                    return self.fitq_quant_rmsnorm(
                         bindings.attn_norm_out,
                         bindings.ffn_norm_weight,
                         eps,
                         fb.sign_in,
                         a,
                         amax,
+                        sum_a,
                         rows as u32,
                         cfg.hidden_size,
                         fb.rot_in,
-                    )?;
-                    return self.fitq_row_sum(a, sum_a, rows as u32, cfg.hidden_size);
+                    );
                 }
                 if step.kernel == MuseKernelId::RmsNormToI8Centered {
                     set_ptr(&mut words, 0, bindings.attn_norm_in);
@@ -6753,20 +6896,39 @@ impl<'a> MuseGpuSession<'a> {
                     let elems = rows
                         .checked_mul(cfg.intermediate_size as i32)
                         .ok_or_else(|| MuseExecError::InvalidConfig("FITQ SwiGLU 크기 오버플로".into()))?;
+                    let down_fb = &bindings.fitq_projs[MuseProjection::Down as usize];
+                    if fitq_fast_quant_eligible(
+                        cfg.intermediate_size,
+                        down_fb.rot_in,
+                        &[gate_f32, up_f32, a],
+                    ) {
+                        return self.fitq_quant_f32in(
+                            "fitq_fast_swiglu_quant_f32in_kernel",
+                            [gate_f32, up_f32],
+                            None,
+                            down_fb.sign_in,
+                            a,
+                            amax,
+                            sum_a,
+                            rows as u32,
+                            cfg.intermediate_size,
+                            down_fb.rot_in,
+                        );
+                    }
                     self.fitq_f32_to_bf16(gate_f32, gate_bf16, elems as usize)?;
                     self.fitq_f32_to_bf16(up_f32, up_bf16, elems as usize)?;
                     let down = &bindings.fitq_projs[MuseProjection::Down as usize];
-                    self.fitq_quant_swiglu(
+                    return self.fitq_quant_swiglu(
                         gate_bf16,
                         up_bf16,
                         down.sign_in,
                         a,
                         amax,
+                        sum_a,
                         rows as u32,
                         cfg.intermediate_size,
                         down.rot_in,
-                    )?;
-                    return self.fitq_row_sum(a, sum_a, rows as u32, cfg.intermediate_size);
+                    );
                 }
                 if step.kernel == MuseKernelId::SwiGluI8DequantRowwise {
                     let m_pad = (rows + 15) / 16 * 16;
@@ -8362,11 +8524,11 @@ impl<'a> DflashGpuState<'a> {
             fb.sign_in,
             a,
             amax,
+            sum_a,
             rows as u32,
             fb.k,
             fb.rot_in,
         )?;
-        session.fitq_row_sum(a, sum_a, rows as u32, fb.k)?;
         session.fitq_gemm(fb, a, amax, sum_a, out, rows as u32)
     }
 
