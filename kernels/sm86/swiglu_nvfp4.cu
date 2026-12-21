@@ -59,11 +59,11 @@ __device__ __forceinline__ float e2m1_decode_f32_branchless(uint32_t code) {
     return __uint_as_float((sign << 31) | mag);
 }
 
-// NVFP4 GEMV(BF16) Gate/Up → FP32 SiLU(gate) * up → BF16.
+// NVFP4 GEMV(FP32) Gate/Up → FP32 SiLU(gate) * up → BF16.
 // 그리드: 1D flat, 블록 256스레드(원소 n개를 grid-stride 없이 1대1 처리).
 extern "C" __global__ void swiglu_bf16_kernel(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
     __nv_bfloat16* __restrict__ out,
     int32_t n
 ) {
@@ -71,17 +71,17 @@ extern "C" __global__ void swiglu_bf16_kernel(
     if (idx >= static_cast<int64_t>(n)) {
         return;
     }
-    const float g = __bfloat162float(gate[idx]);
-    const float u = __bfloat162float(up[idx]);
+    const float g = gate[idx];
+    const float u = up[idx];
     const float silu = g / (1.0f + expf(-g));
     out[idx] = __float2bfloat16_rn(silu * u);
 }
 
 // Muse gated attention 출력 게이트: out = attn * sigmoid(gate).
-// 그리드: 1D flat, 블록 256스레드. `out == attn` 제자리 연산도 안전하다.
+// FP32 어텐션과 BF16 게이트 출력은 서로 다른 버퍼를 쓴다.
 extern "C" __global__ void attn_gate_bf16_kernel(
-    const __nv_bfloat16* __restrict__ attn,
-    const __nv_bfloat16* __restrict__ gate,
+    const float* __restrict__ attn,
+    const float* __restrict__ gate,
     __nv_bfloat16* __restrict__ out,
     int32_t n
 ) {
@@ -89,8 +89,8 @@ extern "C" __global__ void attn_gate_bf16_kernel(
     if (idx >= static_cast<int64_t>(n)) {
         return;
     }
-    const float a = __bfloat162float(attn[idx]);
-    const float g = __bfloat162float(gate[idx]);
+    const float a = attn[idx];
+    const float g = gate[idx];
     const float sig = 1.0f / (1.0f + expf(-g));
     out[idx] = __float2bfloat16_rn(a * sig);
 }

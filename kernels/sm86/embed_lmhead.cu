@@ -160,12 +160,12 @@ __device__ __forceinline__ float embed_e2m1_decode_f32(uint32_t code) {
 __device__ __forceinline__ void embed_store_word8_nvfp4(
     uint32_t word,
     float scale,
-    __nv_bfloat16* __restrict__ dst
+    float* __restrict__ dst
 ) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t code = (word >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
-        dst[i] = __float2bfloat16_rn(embed_e2m1_decode_f32(code) * scale);
+        dst[i] = embed_e2m1_decode_f32(code) * scale;
     }
 }
 
@@ -184,7 +184,7 @@ __device__ __forceinline__ float embed_dot_word8_nvfp4(
     return sum;
 }
 
-// NVFP4 임베딩 룩업: `token_ids[rows]` → `hidden_out[rows, hidden]`(BF16).
+// NVFP4 임베딩 룩업: `token_ids[rows]` → `hidden_out[rows, hidden]`(FP32).
 // 테이블은 `[vocab, hidden/2]` packed + `[vocab, hidden/16]` UE4M3 scales이고
 // 실제 가중치는 `E2M1 * block_scale * tensor_scale`로 복원한다.
 // `.basalt` v2의 128행×4그룹 scale 타일은 VRAM 적재 시 1회 row-major로
@@ -194,7 +194,7 @@ extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
     const int32_t* __restrict__ token_ids,
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ hidden_out,
+    float* __restrict__ hidden_out,
     int32_t rows,
     int32_t vocab,
     int32_t hidden,
@@ -204,10 +204,10 @@ extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
     if (row >= rows || hidden <= 0 || (hidden & 15) != 0) {
         return;
     }
-    __nv_bfloat16* dst = hidden_out + static_cast<int64_t>(row) * hidden;
+    float* dst = hidden_out + static_cast<int64_t>(row) * hidden;
     const int32_t token = token_ids[row];
     if (token < 0 || token >= vocab) {
-        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f);
+        const float zero = 0.0f;
         for (int32_t i = static_cast<int32_t>(threadIdx.x); i < hidden;
              i += static_cast<int32_t>(blockDim.x)) {
             dst[i] = zero;
@@ -224,15 +224,30 @@ extern "C" __global__ void token_embd_lookup_nvfp4_kernel(
         const float scale =
             embed_e4m3_decode_f32(static_cast<uint32_t>(srow[g]) & 0x7Fu) * tensor_scale;
         const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
-        __nv_bfloat16* base = dst + (static_cast<int64_t>(g) << 4);
+        float* base = dst + (static_cast<int64_t>(g) << 4);
         embed_store_word8_nvfp4(v.x, scale, base);
         embed_store_word8_nvfp4(v.y, scale, base + 8);
     }
+    // 임베딩은 스칼라 배율 대신 가중치 없는 RMSNorm을 거친다.
+    __syncthreads();
+    __shared__ float sums[EMBED_LMHEAD_WARPS];
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        ss = fmaf(dst[i], dst[i], ss);
+    for (int d = 16; d; d >>= 1)
+        ss += __shfl_xor_sync(0xffffffffu, ss, d);
+    if (!(threadIdx.x & 31)) sums[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float total = 0.f;
+    for (int w = 0; w < blockDim.x / 32; ++w) total += sums[w];
+    const float inv = 1.f / sqrtf(total / hidden + 1.e-5f);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] *= inv;
 }
 
+
+
 // NVFP4 LM-Head GEMV: BF16 hidden[K] × NVFP4 output_weight[N, K] → FP32 logits[N].
-// 기존 `nvfp4_gemv_m1_lut_kernel`과 동일한 수학이되 샘플러 입력을 위해 FP32
-// 로짓을 그대로 기록한다. 그리드: `blockIdx.x = n`.
+// 텐서 스케일 적용 후 출력 배율과 소프트캡을 적용한다. 블록당 한 행이다.
 extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ scales,
@@ -295,6 +310,7 @@ extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
             total += warp_sums[i];
         }
         total *= tensor_scale;
-        logits[n] = total;
+        // Muse 1.5 팩의 output_multiplier와 final_logit_softcapping.
+        logits[n] = 20.f * tanhf(total * 0.1961161345243454f * 0.05f);
     }
 }

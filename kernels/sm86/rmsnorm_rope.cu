@@ -81,14 +81,15 @@ extern "C" __global__ void rmsnorm_bf16_kernel(
 }
 
 // Muse sandwich-norm용 중심화 BF16 RMSNorm: `weight`는 저장된 w이며
-// 커널이 (1 + w)를 적용한다(converter.storage 계약).
+// 층 내부는 1+w, 최종 출력은 w를 적용한다. 잔차는 FP32로 유지한다.
 extern "C" __global__ void rmsnorm_bf16_centered_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
     int32_t rows,
     int32_t cols,
-    float eps
+    float eps,
+    int32_t centered
 ) {
     __shared__ float scratch[32];
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -100,11 +101,11 @@ extern "C" __global__ void rmsnorm_bf16_centered_kernel(
     const int32_t lane = tid & 31;
     const int32_t wid = tid >> 5;
     const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
-    const __nv_bfloat16* xr = x + static_cast<int64_t>(row) * cols;
+    const float* xr = x + static_cast<int64_t>(row) * cols;
 
     float sum = 0.0f;
     for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
-        const float v = __bfloat162float(xr[i]);
+        const float v = xr[i];
         sum = fmaf(v, v, sum);
     }
     sum = warp_reduce_sum(sum);
@@ -121,11 +122,11 @@ extern "C" __global__ void rmsnorm_bf16_centered_kernel(
     }
     __syncthreads();
 
-    const float inv_rms = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+    const float inv_rms = 1.0f / sqrtf(scratch[0] / static_cast<float>(cols) + eps);
     __nv_bfloat16* orow = out + static_cast<int64_t>(row) * cols;
     for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
-        const float v = __bfloat162float(xr[i]);
-        const float w = 1.0f + __bfloat162float(weight[i]);
+        const float v = xr[i];
+        const float w = float(centered) + __bfloat162float(weight[i]);
         orow[i] = __float2bfloat16_rn(v * inv_rms * w);
     }
 }
@@ -133,8 +134,8 @@ extern "C" __global__ void rmsnorm_bf16_centered_kernel(
 // Muse post-norm + residual add: residual += RMSNorm(branch, 1+w, eps).
 // `residual`는 제자리 갱신되고, `branch`/`weight`와 겹치지 않아야 한다.
 extern "C" __global__ void residual_add_rmsnorm_centered_bf16_kernel(
-    __nv_bfloat16* __restrict__ residual,
-    const __nv_bfloat16* __restrict__ branch,
+    float* __restrict__ residual,
+    const float* __restrict__ branch,
     const __nv_bfloat16* __restrict__ weight,
     int32_t rows,
     int32_t cols,
@@ -150,12 +151,12 @@ extern "C" __global__ void residual_add_rmsnorm_centered_bf16_kernel(
     const int32_t lane = tid & 31;
     const int32_t wid = tid >> 5;
     const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
-    const __nv_bfloat16* br = branch + static_cast<int64_t>(row) * cols;
-    __nv_bfloat16* rr = residual + static_cast<int64_t>(row) * cols;
+    const float* br = branch + static_cast<int64_t>(row) * cols;
+    float* rr = residual + static_cast<int64_t>(row) * cols;
 
     float sum = 0.0f;
     for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
-        const float v = __bfloat162float(br[i]);
+        const float v = br[i];
         sum = fmaf(v, v, sum);
     }
     sum = warp_reduce_sum(sum);
@@ -172,13 +173,11 @@ extern "C" __global__ void residual_add_rmsnorm_centered_bf16_kernel(
     }
     __syncthreads();
 
-    const float inv_rms = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+    const float inv_rms = 1.0f / sqrtf(scratch[0] / static_cast<float>(cols) + eps);
     for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
-        const float v = __bfloat162float(br[i]);
+        const float v = br[i];
         const float w = 1.0f + __bfloat162float(weight[i]);
-        const float normed = v * inv_rms * w;
-        const float res = __bfloat162float(rr[i]);
-        rr[i] = __float2bfloat16_rn(res + normed);
+        rr[i] = fmaf(v * inv_rms, w, rr[i]);
     }
 }
 
@@ -310,4 +309,40 @@ extern "C" __global__ void neox_rope_f16_kernel(
     const float x1 = __bfloat162float(x[base + i + half_dim]);
     out[base + i] = __float2bfloat16_rn(x0 * c - x1 * s);
     out[base + i + half_dim] = __float2bfloat16_rn(x1 * c + x0 * s);
+}
+
+// Muse 전용 Q/K 전처리. 한 워프가 128차원 헤드 하나를 정규화한다.
+// SWA는 64쌍 전체를 회전하고 Global은 theta=0으로 회전만 생략한다.
+extern "C" __global__ void muse_qk_prep_kernel(
+    const float* __restrict__ x, float* __restrict__ out,
+    const int32_t* __restrict__ positions, int rows, int heads, int dim,
+    float theta, float scale
+) {
+    const int h = blockIdx.x;
+    if (h >= rows * heads || dim != 128) return;
+    const int i = threadIdx.x * 4;
+    const int base = h * dim + i;
+    const float4 v = *reinterpret_cast<const float4*>(x + base);
+    const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    const float f = scale / sqrtf(warp_reduce_sum(ss) / dim + 1.e-5f);
+    const float vals[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = vals[j] * f;
+        float y = a;
+        if (theta > 0.f) {
+            const float b = __shfl_xor_sync(0xffffffffu, a, 16);
+            const int d = (i + j) & 63;
+            const double freq = pow(double(theta), -2.0 * d / dim);
+            // 긴 문맥에서도 Basalt와 같이 상위 위치와 하위 8비트의 각을 합성한다.
+            const int pos = positions[h / heads];
+            double sl, cl, sh, ch;
+            sincos((pos & 255) * freq, &sl, &cl);
+            sincos((pos & ~255) * freq, &sh, &ch);
+            const float c = float(ch) * float(cl) - float(sh) * float(sl);
+            const float s = float(sh) * float(cl) + float(ch) * float(sl);
+            y = a * c + (i < 64 ? -b : b) * s;
+        }
+        out[base + j] = y;
+    }
 }

@@ -5,7 +5,7 @@
 //!   2D 그리드(`blockIdx.y` = 레이어, `blockIdx.x` = 셀 묶음)와 워프당 1셀
 //!   구조로 64비트 나눗셈/나머지를 사용하지 않으며, 셀 내부는 16바이트
 //!   `uint4` 벡터 로드/스토어로 복사한다.
-//! - `kv_append_int8_kernel`: 새 토큰의 FP16 K/V를 헤드별(`head_dim` 단위)
+//! - `kv_append_int8_kernel`: 새 토큰의 FP32 K/V를 헤드별(`head_dim` 단위)
 //!   동적 대칭 INT8(`scale = absmax / 127`)로 양자화해 Near VRAM 또는
 //!   Far Pinned 버퍼의 해당 셀에 기록한다.
 //! - `lego_swa_tail_rerope_kernel`: 레고 KV SWA 꼬리 행(Pre-RoPE FP16 K)을
@@ -13,7 +13,7 @@
 //!   링버퍼(`slot = pos % ring_cells`)의 K 영역에 복원한다.
 //!
 //! KV 셀 AoS 레이아웃(`cell_bytes`는 16바이트 배수로 패딩):
-//!   [k_scale: f32 * num_heads][v_scale: f32 * num_heads]
+//!   [k_scale: half2 * num_heads][v_scale: half2 * num_heads]
 //!   [k_q: i8 * num_heads * head_dim][v_q: i8 * num_heads * head_dim]
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin kv_stage.cu -o kv_stage.cubin
@@ -94,12 +94,30 @@ extern "C" __global__ void kv_stage_far_2d_kernel(
     }
 }
 
+// 헤드당 FP16 두 개를 기존 4바이트 메타 영역에 저장한다.
+__device__ __forceinline__ void kv_store_head(
+    const float* src, int8_t* codes, __half* scales, int lane
+) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+        const int i = 64 * group + lane;
+        const float a = src[i], b = src[i + 32];
+        const float maxval = kv_warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+        const __half scale = __float2half_rn(maxval / 127.0f);
+        if (!lane) scales[group] = scale;
+        const float sd = __half2float(scale);
+        const float inv = sd > 0.f ? 1.f / sd : 0.f;
+        codes[i] = kv_quant_i8(a, inv);
+        codes[i + 32] = kv_quant_i8(b, inv);
+    }
+}
+
 // 새 토큰 K/V 헤드별 INT8 양자화 + Near/Far 기록.
 // 그리드: dim3(ceil(num_heads / warps_per_block))
 // 블록: 256스레드(워프 8개), 워프 1개가 헤드 1개의 K와 V를 처리한다.
 extern "C" __global__ void kv_append_int8_kernel(
-    const __nv_bfloat16* __restrict__ k_in,
-    const __nv_bfloat16* __restrict__ v_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
     uint8_t* __restrict__ near_base,
     uint8_t* __restrict__ far_base,
     int32_t pos,
@@ -117,6 +135,11 @@ extern "C" __global__ void kv_append_int8_kernel(
         return;
     }
 
+    // 검증 창은 행마다 별도 셀에 쓰며 확정 이력과 분리한다.
+    pos += blockIdx.y;
+    if (pos >= ctx) return;
+    k_in += blockIdx.y * num_heads * head_dim;
+    v_in += blockIdx.y * num_heads * head_dim;
     uint8_t* dst = nullptr;
     if (pos < far_at) {
         if (pos >= near_cells) {
@@ -138,38 +161,13 @@ extern "C" __global__ void kv_append_int8_kernel(
         return;
     }
 
-    const int32_t n = num_heads * head_dim;
-    const int32_t scale_bytes = num_heads * 4;
-    float* k_scale = reinterpret_cast<float*>(dst);
-    float* v_scale = reinterpret_cast<float*>(dst + scale_bytes);
-    int8_t* k_q = reinterpret_cast<int8_t*>(dst + 2 * scale_bytes);
-    int8_t* v_q = k_q + n;
-
-    const __nv_bfloat16* kh = k_in + static_cast<int64_t>(head) * head_dim;
-    const __nv_bfloat16* vh = v_in + static_cast<int64_t>(head) * head_dim;
-    const int32_t qbase = head * head_dim;
-
-    float k_max = 0.0f;
-    float v_max = 0.0f;
-    for (int32_t i = lane; i < head_dim; i += 32) {
-        k_max = fmaxf(k_max, fabsf(__bfloat162float(kh[i])));
-        v_max = fmaxf(v_max, fabsf(__bfloat162float(vh[i])));
-    }
-    k_max = kv_warp_reduce_max(k_max);
-    v_max = kv_warp_reduce_max(v_max);
-
-    const float k_s = k_max / 127.0f;
-    const float v_s = v_max / 127.0f;
-    if (lane == 0) {
-        k_scale[head] = k_s;
-        v_scale[head] = v_s;
-    }
-    const float k_inv = (k_s > 0.0f) ? (1.0f / k_s) : 0.0f;
-    const float v_inv = (v_s > 0.0f) ? (1.0f / v_s) : 0.0f;
-    for (int32_t i = lane; i < head_dim; i += 32) {
-        k_q[qbase + i] = kv_quant_i8(__bfloat162float(kh[i]), k_inv);
-        v_q[qbase + i] = kv_quant_i8(__bfloat162float(vh[i]), v_inv);
-    }
+    if (head_dim != 128) return;
+    const int base = head * head_dim;
+    __half* scales = reinterpret_cast<__half*>(dst);
+    int8_t* codes = reinterpret_cast<int8_t*>(scales + 4 * num_heads);
+    kv_store_head(k_in + base, codes + base, scales + 2 * head, lane);
+    kv_store_head(v_in + base, codes + num_heads * head_dim + base,
+                  scales + 2 * (num_heads + head), lane);
 }
 
 // 레고 KV SWA 꼬리 Pre-RoPE FP16 K 재회전 + INT8 양자화 + 링버퍼 복원.
@@ -230,23 +228,9 @@ extern "C" __global__ void lego_swa_tail_rerope_kernel(
     }
     __syncwarp();
 
-    float local_max = 0.0f;
-    for (int32_t i = lane; i < head_dim; i += 32) {
-        local_max = fmaxf(local_max, fabsf(warp_buf[i]));
-    }
-    const float absmax = kv_warp_reduce_max(local_max);
-    const float scale = absmax / 127.0f;
-    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-
+    if (head_dim != 128) return;
     uint8_t* dst = ring_base + static_cast<int64_t>(slot) * cell_bytes;
-    const int32_t scale_bytes = num_heads * 4;
-    float* k_scale = reinterpret_cast<float*>(dst);
-    int8_t* k_q = reinterpret_cast<int8_t*>(dst + 2 * scale_bytes);
-    if (lane == 0) {
-        k_scale[head] = scale;
-    }
-    const int32_t qbase = head * head_dim;
-    for (int32_t i = lane; i < head_dim; i += 32) {
-        k_q[qbase + i] = kv_quant_i8(warp_buf[i], inv_scale);
-    }
+    __half* scales = reinterpret_cast<__half*>(dst);
+    int8_t* codes = reinterpret_cast<int8_t*>(scales + 4 * num_heads);
+    kv_store_head(warp_buf, codes + head * head_dim, scales + 2 * head, lane);
 }

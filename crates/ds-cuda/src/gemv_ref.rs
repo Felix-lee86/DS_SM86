@@ -357,7 +357,9 @@ mod tests {
         assert!(src.contains("e2m1_decode_f32_branchless"));
         assert!(src.contains("const uint4 v = *reinterpret_cast<const uint4*>"));
         assert!(src.contains("__nv_bfloat16"));
-        assert!(src.contains("__float2bfloat16_rn"));
+        // 두 경로 모두 곱의 출력을 FP32로 유지하고 다음 GEMV의 입력에서만 반올림한다.
+        assert_eq!(src.matches("float* __restrict__ out,").count(), 2);
+        assert!(!src.contains("__float2bfloat16_rn"));
         assert!(src.contains("__shfl_down_sync"));
         assert!(src.contains("__syncthreads()"));
         // M=17 커널: 가중치 청크 로드/디코드는 k 루프 안에서 1회, M 루프는 누산에만 사용.
