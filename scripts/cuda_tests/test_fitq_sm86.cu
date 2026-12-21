@@ -726,26 +726,237 @@ static void test_gemm() {
 }
 
 // ---------------------------------------------------------------------------
+// 다단계 K(=512, K128x4) GEMM 검증 (t4/t2/plain8, rot_out=1/128)
+// ---------------------------------------------------------------------------
+static void test_multistage() {
+    printf("[3b] FITQ GEMM 다단계 K=512 검증 (t4/t2/plain8, M=16, rot_out=1/128)\n");
+    const int M = 16, N = 256, K = 512;
+    int total = 0, passed = 0;
+    for (int mode = 0; mode < 3; ++mode) {
+        const int W = (mode == 0) ? 32 : 16;
+        for (int ro = 0; ro < 2; ++ro) {
+            const int rot_out = (ro == 0) ? 1 : 128;
+            std::vector<uint32_t> streams;
+            std::vector<uint8_t> u8;
+            if (mode == 2) {
+                u8.resize((size_t)N * K);
+                for (auto& b : u8) b = (uint8_t)xorshift32();
+            } else {
+                streams.resize((size_t)(N / 16) * (K / 16) * W);
+                for (auto& w : streams) w = xorshift32();
+            }
+            std::vector<uint16_t> srow(N);
+            for (int n = 0; n < N; ++n) srow[n] = host_f32_to_f16(frand(0.05f, 0.5f));
+            std::vector<uint32_t> out_signs(rot_out > 1 ? (N + 31) / 32 : 0);
+            for (auto& sg : out_signs) sg = xorshift32();
+            std::vector<int8_t> a((size_t)M * K);
+            std::vector<float> amax(M);
+            std::vector<int32_t> sum_a(M, 0);
+            for (int m = 0; m < M; ++m) {
+                amax[m] = frand(0.5f, 2.0f);
+                int32_t sa = 0;
+                for (int k = 0; k < K; ++k) {
+                    int v = (int)(xorshift32() % 255u) - 127;
+                    a[(size_t)m * K + k] = (int8_t)v;
+                    sa += v;
+                }
+                sum_a[m] = sa;
+            }
+            const float unit_t2 = 0.01878814958035946f;
+            const float unit = (mode == 1) ? unit_t2 : 0.12019883841276169f;
+            std::vector<float> ref((size_t)M * N), gpu((size_t)M * N);
+            cpu_gemm_ref(mode, a.data(), amax.data(), sum_a.data(),
+                         mode == 2 ? nullptr : streams.data(),
+                         mode == 2 ? u8.data() : nullptr,
+                         srow.data(), out_signs.empty() ? nullptr : out_signs.data(),
+                         ref.data(), M, N, K, unit, rot_out);
+            int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow; uint32_t* dsign;
+            CUDA_CHECK(cudaMalloc(&da, (size_t)M * K));
+            CUDA_CHECK(cudaMalloc(&damax, M * 4));
+            CUDA_CHECK(cudaMalloc(&dsum, M * 4));
+            CUDA_CHECK(cudaMalloc(&dout, (size_t)M * N * 4));
+            CUDA_CHECK(cudaMalloc(&dsrow, N * 2));
+            CUDA_CHECK(cudaMalloc(&dsign, (out_signs.empty() ? 1 : out_signs.size()) * 4));
+            CUDA_CHECK(cudaMemcpy(da, a.data(), (size_t)M * K, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dsum, sum_a.data(), M * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dsrow, srow.data(), N * 2, cudaMemcpyHostToDevice));
+            if (!out_signs.empty())
+                CUDA_CHECK(cudaMemcpy(dsign, out_signs.data(), out_signs.size() * 4, cudaMemcpyHostToDevice));
+            dim3 grid((N + 127) / 128, (M + 15) / 16);
+            if (mode == 2) {
+                uint8_t* du8;
+                CUDA_CHECK(cudaMalloc(&du8, (size_t)N * K));
+                CUDA_CHECK(cudaMemcpy(du8, u8.data(), (size_t)N * K, cudaMemcpyHostToDevice));
+                fitq_plain8_mma_kernel<<<grid, 256>>>(
+                    da, damax, dsum, du8, dsrow, out_signs.empty() ? nullptr : dsign,
+                    dout, M, N, K, rot_out);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(du8));
+            } else {
+                uint32_t* dstreams;
+                CUDA_CHECK(cudaMalloc(&dstreams, streams.size() * 4));
+                CUDA_CHECK(cudaMemcpy(dstreams, streams.data(), streams.size() * 4, cudaMemcpyHostToDevice));
+                if (mode == 0)
+                    fitq_packed_t4_mma_kernel<<<grid, 256>>>(
+                        da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                        dout, M, N, K, unit, rot_out);
+                else
+                    fitq_packed_t2_mma_kernel<<<grid, 256>>>(
+                        da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                        dout, M, N, K, unit, rot_out);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(dstreams));
+            }
+            CUDA_CHECK(cudaMemcpy(gpu.data(), dout, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+            float maxabs = 0.0f, maxerr = 0.0f;
+            for (int i = 0; i < M * N; ++i) {
+                maxabs = fmaxf(maxabs, fabsf(ref[i]));
+                maxerr = fmaxf(maxerr, fabsf(gpu[i] - ref[i]));
+            }
+            const float tol = 1e-4f * maxabs + 1e-5f;
+            const bool ok = maxerr <= tol;
+            total++; if (ok) passed++;
+            const char* mname = (mode == 0) ? "t4" : ((mode == 1) ? "t2" : "plain8");
+            printf("  %-6s K=%d rot_out=%3d maxerr=%.3e %s\n", mname, K, rot_out, maxerr, ok ? "PASS" : "FAIL");
+            CUDA_CHECK(cudaFree(da));
+            CUDA_CHECK(cudaFree(damax));
+            CUDA_CHECK(cudaFree(dsum));
+            CUDA_CHECK(cudaFree(dout));
+            CUDA_CHECK(cudaFree(dsrow));
+            CUDA_CHECK(cudaFree(dsign));
+        }
+    }
+    REQUIRE(passed == total);
+    printf("  다단계 GEMM %d/%d PASS\n", passed, total);
+}
+
+// ---------------------------------------------------------------------------
+// split-K workspace 신규 심볼 검증 (t4/t2, K=512, split=2/3, rot_out=1/128)
+// 마지막 블록이 counters를 0으로 복원하므로 재실행도 검증한다.
+// ---------------------------------------------------------------------------
+static void test_splitws() {
+    printf("[3c] FITQ split-K workspace 심볼 검증 (K=512, split=2/3)\n");
+    const int M = 16, N = 256, K = 512;
+    int total = 0, passed = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+        const int W = (mode == 0) ? 32 : 16;
+        for (int ro = 0; ro < 2; ++ro) {
+            const int rot_out = (ro == 0) ? 1 : 128;
+            for (int splits : {2, 3}) {
+                std::vector<uint32_t> streams((size_t)(N / 16) * (K / 16) * W);
+                for (auto& w : streams) w = xorshift32();
+                std::vector<uint16_t> srow(N);
+                for (int n = 0; n < N; ++n) srow[n] = host_f32_to_f16(frand(0.05f, 0.5f));
+                std::vector<uint32_t> out_signs(rot_out > 1 ? (N + 31) / 32 : 0);
+                for (auto& sg : out_signs) sg = xorshift32();
+                std::vector<int8_t> a((size_t)M * K);
+                std::vector<float> amax(M);
+                std::vector<int32_t> sum_a(M, 0);
+                for (int m = 0; m < M; ++m) {
+                    amax[m] = frand(0.5f, 2.0f);
+                    int32_t sa = 0;
+                    for (int k = 0; k < K; ++k) {
+                        int v = (int)(xorshift32() % 255u) - 127;
+                        a[(size_t)m * K + k] = (int8_t)v;
+                        sa += v;
+                    }
+                    sum_a[m] = sa;
+                }
+                const float unit = (mode == 1) ? 0.01878814958035946f : 0.12019883841276169f;
+                std::vector<float> ref((size_t)M * N), gpu((size_t)M * N);
+                cpu_gemm_ref(mode, a.data(), amax.data(), sum_a.data(), streams.data(), nullptr,
+                             srow.data(), out_signs.empty() ? nullptr : out_signs.data(),
+                             ref.data(), M, N, K, unit, rot_out);
+                const int gx = (N + 127) / 128, gy = (M + 15) / 16;
+                const int tiles = gx * gy;
+                int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow;
+                uint32_t *dsign, *dstreams, *dcnt; int32_t* dws;
+                CUDA_CHECK(cudaMalloc(&da, (size_t)M * K));
+                CUDA_CHECK(cudaMalloc(&damax, M * 4));
+                CUDA_CHECK(cudaMalloc(&dsum, M * 4));
+                CUDA_CHECK(cudaMalloc(&dout, (size_t)M * N * 4));
+                CUDA_CHECK(cudaMalloc(&dsrow, N * 2));
+                CUDA_CHECK(cudaMalloc(&dsign, (out_signs.empty() ? 1 : out_signs.size()) * 4));
+                CUDA_CHECK(cudaMalloc(&dstreams, streams.size() * 4));
+                CUDA_CHECK(cudaMalloc(&dws, (size_t)tiles * splits * 2048 * 4));
+                CUDA_CHECK(cudaMalloc(&dcnt, (size_t)tiles * 4));
+                CUDA_CHECK(cudaMemcpy(da, a.data(), (size_t)M * K, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dsum, sum_a.data(), M * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dsrow, srow.data(), N * 2, cudaMemcpyHostToDevice));
+                if (!out_signs.empty())
+                    CUDA_CHECK(cudaMemcpy(dsign, out_signs.data(), out_signs.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dstreams, streams.data(), streams.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemset(dcnt, 0, (size_t)tiles * 4));
+                dim3 grid(gx, gy, splits);
+                for (int rep = 0; rep < 2; ++rep) {
+                    if (mode == 0)
+                        fitq_packed_t4_mma_splitws_kernel<<<grid, 256>>>(
+                            da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                            dout, M, N, K, unit, rot_out, dws, dcnt);
+                    else
+                        fitq_packed_t2_mma_splitws_kernel<<<grid, 256>>>(
+                            da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                            dout, M, N, K, unit, rot_out, dws, dcnt);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                }
+                CUDA_CHECK(cudaMemcpy(gpu.data(), dout, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+                float maxabs = 0.0f, maxerr = 0.0f;
+                for (int i = 0; i < M * N; ++i) {
+                    maxabs = fmaxf(maxabs, fabsf(ref[i]));
+                    maxerr = fmaxf(maxerr, fabsf(gpu[i] - ref[i]));
+                }
+                const float tol = 1e-4f * maxabs + 1e-5f;
+                const bool ok = maxerr <= tol;
+                total++; if (ok) passed++;
+                printf("  %-3s split=%d rot_out=%3d maxerr=%.3e %s\n",
+                       mode == 0 ? "t4" : "t2", splits, rot_out, maxerr, ok ? "PASS" : "FAIL");
+                CUDA_CHECK(cudaFree(da));
+                CUDA_CHECK(cudaFree(damax));
+                CUDA_CHECK(cudaFree(dsum));
+                CUDA_CHECK(cudaFree(dout));
+                CUDA_CHECK(cudaFree(dsrow));
+                CUDA_CHECK(cudaFree(dsign));
+                CUDA_CHECK(cudaFree(dstreams));
+                CUDA_CHECK(cudaFree(dws));
+                CUDA_CHECK(cudaFree(dcnt));
+            }
+        }
+    }
+    REQUIRE(passed == total);
+    printf("  split-K workspace %d/%d PASS\n", passed, total);
+}
+
+// ---------------------------------------------------------------------------
 // RTX 3090 마이크로벤치
 // ---------------------------------------------------------------------------
 static void bench_one(const char* name, int N, int K, int mode, int M, int rot_out) {
     const int W = (mode == 0) ? 32 : 16;
-    size_t stream_words = (size_t)(N / 16) * (K / 16) * W;
-    size_t weight_bytes = stream_words * 4 + (size_t)2 * N + (rot_out > 1 ? (size_t)4 * ((N + 31) / 32) : 0);
-    int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow; uint32_t* dsign; uint32_t* dstreams;
+    size_t stream_words = (mode == 2) ? 0 : (size_t)(N / 16) * (K / 16) * W;
+    size_t weight_bytes = (mode == 2) ? (size_t)N * K : stream_words * 4;
+    weight_bytes += (size_t)2 * N + (rot_out > 1 ? (size_t)4 * ((N + 31) / 32) : 0);
+    int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow; uint32_t* dsign;
+    uint32_t* dstreams = nullptr; uint8_t* du8 = nullptr;
     CUDA_CHECK(cudaMalloc(&da, (size_t)M * K));
     CUDA_CHECK(cudaMalloc(&damax, M * 4));
     CUDA_CHECK(cudaMalloc(&dsum, M * 4));
     CUDA_CHECK(cudaMalloc(&dout, (size_t)M * N * 4));
     CUDA_CHECK(cudaMalloc(&dsrow, N * 2));
     CUDA_CHECK(cudaMalloc(&dsign, (size_t)4 * ((N + 31) / 32)));
-    CUDA_CHECK(cudaMalloc(&dstreams, stream_words * 4));
+    if (mode == 2) {
+        CUDA_CHECK(cudaMalloc(&du8, weight_bytes));
+        CUDA_CHECK(cudaMemset(du8, 0, weight_bytes));
+    } else {
+        CUDA_CHECK(cudaMalloc(&dstreams, stream_words * 4));
+        CUDA_CHECK(cudaMemset(dstreams, 0, stream_words * 4));
+    }
     CUDA_CHECK(cudaMemset(da, 0, (size_t)M * K));
     CUDA_CHECK(cudaMemset(damax, 0, M * 4));
     CUDA_CHECK(cudaMemset(dsum, 0, M * 4));
-    CUDA_CHECK(cudaMemset(dsrow, 0x3C, N * 2)); // 대략 1.0 fp16 (0x3C00)
+    CUDA_CHECK(cudaMemset(dsrow, 0x3C, N * 2));
     CUDA_CHECK(cudaMemset(dsign, 0, (size_t)4 * ((N + 31) / 32)));
-    CUDA_CHECK(cudaMemset(dstreams, 0, stream_words * 4));
+    CUDA_CHECK(cudaMemset(dout, 0, (size_t)M * N * 4));
     float unit = (mode == 1) ? 0.01878814958035946f : 0.12019883841276169f;
     dim3 grid((N + 127) / 128, (M + 15) / 16);
     auto launch = [&]() {
@@ -753,12 +964,16 @@ static void bench_one(const char* name, int N, int K, int mode, int M, int rot_o
             fitq_packed_t4_mma_kernel<<<grid, 256>>>(
                 da, damax, dsum, dstreams, dsrow, rot_out > 1 ? dsign : nullptr,
                 dout, M, N, K, unit, rot_out);
-        else
+        else if (mode == 1)
             fitq_packed_t2_mma_kernel<<<grid, 256>>>(
                 da, damax, dsum, dstreams, dsrow, rot_out > 1 ? dsign : nullptr,
                 dout, M, N, K, unit, rot_out);
+        else
+            fitq_plain8_mma_kernel<<<grid, 256>>>(
+                da, damax, dsum, du8, dsrow, rot_out > 1 ? dsign : nullptr,
+                dout, M, N, K, rot_out);
     };
-    for (int i = 0; i < 3; ++i) launch();
+    for (int i = 3; i > 0; --i) launch();
     CUDA_CHECK(cudaDeviceSynchronize());
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
@@ -782,7 +997,74 @@ static void bench_one(const char* name, int N, int K, int mode, int M, int rot_o
     CUDA_CHECK(cudaFree(dout));
     CUDA_CHECK(cudaFree(dsrow));
     CUDA_CHECK(cudaFree(dsign));
+    if (mode == 2) CUDA_CHECK(cudaFree(du8));
+    else CUDA_CHECK(cudaFree(dstreams));
+}
+
+static void bench_splitws(const char* name, int N, int K, int mode, int M, int rot_out, int splits) {
+    const int W = (mode == 0) ? 32 : 16;
+    size_t stream_words = (size_t)(N / 16) * (K / 16) * W;
+    size_t weight_bytes = stream_words * 4;
+    weight_bytes += (size_t)2 * N + (rot_out > 1 ? (size_t)4 * ((N + 31) / 32) : 0);
+    const int gx = (N + 127) / 128, gy = (M + 15) / 16, tiles = gx * gy;
+    int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow;
+    uint32_t *dsign, *dstreams, *dcnt; int32_t* dws;
+    CUDA_CHECK(cudaMalloc(&da, (size_t)M * K));
+    CUDA_CHECK(cudaMalloc(&damax, M * 4));
+    CUDA_CHECK(cudaMalloc(&dsum, M * 4));
+    CUDA_CHECK(cudaMalloc(&dout, (size_t)M * N * 4));
+    CUDA_CHECK(cudaMalloc(&dsrow, N * 2));
+    CUDA_CHECK(cudaMalloc(&dsign, (size_t)4 * ((N + 31) / 32)));
+    CUDA_CHECK(cudaMalloc(&dstreams, stream_words * 4));
+    CUDA_CHECK(cudaMalloc(&dws, (size_t)tiles * splits * 2048 * 4));
+    CUDA_CHECK(cudaMalloc(&dcnt, (size_t)tiles * 4));
+    CUDA_CHECK(cudaMemset(da, 0, (size_t)M * K));
+    CUDA_CHECK(cudaMemset(damax, 0, M * 4));
+    CUDA_CHECK(cudaMemset(dsum, 0, M * 4));
+    CUDA_CHECK(cudaMemset(dsrow, 0x3C, N * 2));
+    CUDA_CHECK(cudaMemset(dsign, 0, (size_t)4 * ((N + 31) / 32)));
+    CUDA_CHECK(cudaMemset(dstreams, 0, stream_words * 4));
+    CUDA_CHECK(cudaMemset(dout, 0, (size_t)M * N * 4));
+    CUDA_CHECK(cudaMemset(dcnt, 0, (size_t)tiles * 4));
+    float unit = (mode == 1) ? 0.01878814958035946f : 0.12019883841276169f;
+    dim3 grid(gx, gy, splits);
+    auto launch = [&]() {
+        if (mode == 0)
+            fitq_packed_t4_mma_splitws_kernel<<<grid, 256>>>(
+                da, damax, dsum, dstreams, dsrow, rot_out > 1 ? dsign : nullptr,
+                dout, M, N, K, unit, rot_out, dws, dcnt);
+        else
+            fitq_packed_t2_mma_splitws_kernel<<<grid, 256>>>(
+                da, damax, dsum, dstreams, dsrow, rot_out > 1 ? dsign : nullptr,
+                dout, M, N, K, unit, rot_out, dws, dcnt);
+    };
+    for (int i = 3; i > 0; --i) launch();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    const int iters = 20;
+    CUDA_CHECK(cudaEventRecord(ev0));
+    for (int i = 0; i < iters; ++i) launch();
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    ms /= iters;
+    double bw = (double)weight_bytes / (ms * 1e-3) / 1e9;
+    printf("  %-22s N=%5d K=%5d M=%2d split=%d bytes=%7.2fMB time=%7.3fms BW=%7.1f GB/s\n",
+           name, N, K, M, splits, weight_bytes / 1e6, ms, bw);
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaFree(da));
+    CUDA_CHECK(cudaFree(damax));
+    CUDA_CHECK(cudaFree(dsum));
+    CUDA_CHECK(cudaFree(dout));
+    CUDA_CHECK(cudaFree(dsrow));
+    CUDA_CHECK(cudaFree(dsign));
     CUDA_CHECK(cudaFree(dstreams));
+    CUDA_CHECK(cudaFree(dws));
+    CUDA_CHECK(cudaFree(dcnt));
 }
 
 static void run_bench() {
@@ -796,6 +1078,16 @@ static void run_bench() {
     bench_one("t2 gate/up", 19968, 6656, 1, 16, 1);
     bench_one("t2 down", 6656, 19968, 1, 16, 1);
     bench_one("t2 q_proj", 4096, 6656, 1, 16, 1);
+    printf("  -- plain8 lm_head (rot_out=1) --\n");
+    bench_one("plain8 lm_head", 202048, 6656, 2, 16, 1);
+    printf("  -- split-K workspace 신규 심볼 (counters 자동 복원) --\n");
+    bench_splitws("t4 q_proj splitK", 4096, 6656, 0, 16, 128, 4);
+    bench_splitws("t4 gate/up splitK", 19968, 6656, 0, 16, 128, 2);
+    bench_splitws("t4 down splitK", 6656, 19968, 0, 16, 128, 3);
+    bench_splitws("t2 fc splitK", 6656, 33280, 1, 16, 1, 6);
+    bench_splitws("t2 gate/up splitK", 19968, 6656, 1, 16, 1, 2);
+    bench_splitws("t2 down splitK", 6656, 19968, 1, 16, 1, 6);
+    bench_splitws("t2 q_proj splitK", 4096, 6656, 1, 16, 1, 5);
 }
 
 int main(int argc, char** argv) {
@@ -809,6 +1101,8 @@ int main(int argc, char** argv) {
     test_spec_vectors(spec);
     test_fht_quant();
     test_gemm();
+    test_multistage();
+    test_splitws();
     if (bench) run_bench();
     printf("모든 FITQ sm_86 검증 PASS\n");
     return 0;
