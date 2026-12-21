@@ -520,6 +520,39 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// 첫 요청의 커널 지연 로딩·워밍업 비용을 서버 기동 시점에 흡수한다.
+    /// 실제 디코드 경로와 같은 드래프터 초안 및 M=17 검증 커널을 한 번 실행하고
+    /// 세션 상태만 초기화한다(출력·캐시에는 반영하지 않음).
+    pub fn warmup_gpu_decode(&mut self) -> Result<()> {
+        if self.kind != ModelKind::Muse || self.backend != ExecutionBackend::CudaSm86 {
+            return Ok(());
+        }
+        {
+            let Self {
+                muse_gpu,
+                runtime,
+                verifier,
+                ..
+            } = self;
+            let Some(gpu) = muse_gpu.as_deref_mut() else {
+                return Ok(());
+            };
+            if !gpu.weights_loaded() {
+                return Ok(());
+            }
+            let ModelRuntime::Muse { plan, state: _ } = runtime else {
+                return Ok(());
+            };
+            let root = 0u32;
+            let drafts = [0u32; 16];
+            // 드래프터 순전파 → M=17 타깃 검증/LM-head/커밋 경로를 한 번 실행.
+            let _ = gpu_dflash_proposals(gpu, root, 0, drafts.len());
+            let _ = run_muse_gpu_spec_window(gpu, plan, 0, root, &drafts, verifier)?;
+        }
+        self.reset_model_session()?;
+        Ok(())
+    }
+
     /// VRAM 가중치가 실제로 적재되었는지 여부.
     pub fn weights_loaded(&self) -> bool {
         self.muse_gpu
