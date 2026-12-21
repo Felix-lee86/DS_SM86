@@ -2259,7 +2259,7 @@ mod tests {
         assert!(!muse_batch_prefill_eligible(1, true));
         assert!(!muse_batch_prefill_eligible(16, false));
         assert!(!muse_batch_prefill_eligible(0, true));
-        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 1024);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 2048);
         assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 2);
     }
 

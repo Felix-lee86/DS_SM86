@@ -22,7 +22,7 @@ pub const PINNED_HOST_GATE_BYTES: u64 = 7 * GIB;
 pub const SECONDARY_GPU_BUDGET_BYTES: u64 = 0;
 
 /// 디코드/프리필 그래프 작업 공간(W8A8 전체 투영 + BF16 어텐션 버퍼 포함).
-pub const GRAPH_WORKSPACE_BYTES: u64 = 1280 * MIB;
+pub const GRAPH_WORKSPACE_BYTES: u64 = 2048 * MIB;
 /// CUDA 문맥/런타임 예약.
 pub const RUNTIME_RESERVE_BYTES: u64 = 512 * MIB;
 /// Pinned DMA 링 + 고정 StepMeta.

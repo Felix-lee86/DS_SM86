@@ -147,8 +147,8 @@ fn memory_plan_1m_32768_fits_3090_and_pinned_gate() {
     let far_gib_tenths = plan.pinned_far_kv_bytes * 100 / plan::GIB;
     assert_eq!(far_gib_tenths, 669);
 
-    // WindowKvScratch = 52층 × 프리필 최대 배치(1024행) × 544B
-    assert_eq!(plan.window_scratch_bytes, 52 * 1024 * 544);
+    // WindowKvScratch = 52층 × 프리필 최대 배치(2048행) × 544B
+    assert_eq!(plan.window_scratch_bytes, 52 * 2048 * 544);
 
     // RTX 3060 예산 0 B 완전 격리
     assert_eq!(plan.secondary_gpu_bytes, SECONDARY_GPU_BUDGET_BYTES);

@@ -90,7 +90,7 @@ pub const NVFP4_BLOCK_THREADS: u32 = 256;
 pub const SWIGLU_BLOCK_X: u32 = 256;
 /// 순차 프리필 최대 배치 행 수(W8A8 1회 호출 포화용).
 /// 레거시 NVFP4 프리필 커널은 64행까지만 지원하므로 `MUSE_LEGACY_PREFILL_ROWS`로 분리한다.
-pub const MUSE_PREFILL_BATCH_ROWS: u32 = 1024;
+pub const MUSE_PREFILL_BATCH_ROWS: u32 = 2048;
 /// 레거시 NVFP4 M64 프리필 커널의 최대 행 수.
 pub const MUSE_LEGACY_PREFILL_ROWS: u32 = 64;
 /// 한 행은 디코드용 GEMV가 처리한다.
@@ -1306,12 +1306,13 @@ fn build_trace_mode(
 
     // 12. SwiGLU (W8A8이면 rowwise INT32 역양자화 융합)
     if w8a8 {
-        let swiglu_grid_x = cfg.intermediate_size.div_ceil(SWIGLU_BLOCK_X);
+        let swiglu_grid_x = rows.div_ceil(32);
+        let swiglu_grid_y = cfg.intermediate_size.div_ceil(32);
         push_step(
             &mut trace,
             MuseKernelId::SwiGluI8DequantRowwise,
             MuseStepTag::SwiGlu,
-            [swiglu_grid_x, rows, 1],
+            [swiglu_grid_x, swiglu_grid_y, 1],
             [SWIGLU_BLOCK_X, 1, 1],
             0,
             &ARGS_SWIGLU_ROWWISE,
@@ -2242,7 +2243,7 @@ impl<'a> MuseGpuSession<'a> {
             && (MUSE_PREFILL_MIN_BATCH_TOKENS..=MUSE_PREFILL_BATCH_ROWS as usize).contains(&rows)
     }
 
-    /// 현재 세션의 프리필 청크 상한(W8A8 가용 시 1024, 미가용 시 레거시 64).
+    /// 현재 세션의 프리필 청크 상한(W8A8 가용 시 2048, 미가용 시 레거시 64).
     pub fn prefill_batch_rows(&self) -> usize {
         if self.w8a8.is_some() && muse_prefill_w8a8_enabled() {
             MUSE_PREFILL_BATCH_ROWS as usize
@@ -3200,7 +3201,8 @@ impl<'a> MuseGpuSession<'a> {
                     bindings,
                 )?;
                 let total_cols = n_rows;
-                let grid_x = total_cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+                let grid_x = (rows as u32).div_ceil(32);
+                let grid_y = (total_cols as u32).div_ceil(32);
                 let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut words, 0, bindings.w8a8_out_i32);
                 set_ptr(&mut words, 1, bindings.w8a8_act_scale);
@@ -3217,7 +3219,7 @@ impl<'a> MuseGpuSession<'a> {
                 self.launch_symbol(
                     &self.modules.swiglu,
                     "w8a8_dequant_qgkv_kernel",
-                    [grid_x, rows as u32, 1],
+                    [grid_x, grid_y, 1],
                     [SWIGLU_BLOCK_X, 1, 1],
                     0,
                     &mut words,
@@ -3319,7 +3321,8 @@ impl<'a> MuseGpuSession<'a> {
         m_pad: usize,
         tensor_scale: f32,
     ) -> Result<(), MuseExecError> {
-        let grid_x = cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+        let grid_x = (rows as u32).div_ceil(32);
+        let grid_y = (cols as u32).div_ceil(32);
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, c_i32);
         set_ptr(&mut words, 1, a_scale);
@@ -3332,7 +3335,7 @@ impl<'a> MuseGpuSession<'a> {
         self.launch_symbol(
             &self.modules.swiglu,
             "w8a8_dequant_f32_kernel",
-            [grid_x, rows as u32, 1],
+            [grid_x, grid_y, 1],
             [SWIGLU_BLOCK_X, 1, 1],
             0,
             &mut words,
@@ -4574,7 +4577,7 @@ mod tests {
     fn w8a8_prefill_trace_uses_five_fused_projections_and_rowwise_swiglu() {
         let cfg = MuseExecConfig::default();
         let gqa_group = cfg.num_q_heads / cfg.num_kv_heads;
-        for rows in [32u32, 33, 48, 64, 1024] {
+        for rows in [32u32, 33, 48, 64, 1024, 2048] {
             for kind in [MuseLayerKind::Swa { window: 2048 }, MuseLayerKind::GlobalNoPe] {
                 let trace = build_w8a8_prefill_trace(kind, rows, 100 + rows - 1, &cfg)
                     .expect("W8A8 트레이스 생성");
@@ -4614,7 +4617,7 @@ mod tests {
                 assert_eq!(swiglu.arg_layout()[5].name, "up_w_scale");
             }
         }
-        for rows in [0u32, 2, 31, 1025] {
+        for rows in [0u32, 2, 31, 2049] {
             assert!(build_w8a8_prefill_trace(MuseLayerKind::GlobalNoPe, rows, 64, &cfg).is_err());
         }
     }
@@ -4622,12 +4625,12 @@ mod tests {
     #[test]
     fn w8a8_full_projection_weight_budget_and_eligibility() {
         assert_eq!(MUSE_W8A8_MAX_WEIGHT_BYTES, 19968 * 6656);
-        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 1024);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 2048);
         assert_eq!(MUSE_LEGACY_PREFILL_ROWS, 64);
         assert!(!muse_w8a8_prefill_eligible(31, true));
         assert!(!muse_w8a8_prefill_eligible(64, false));
-        assert!(muse_w8a8_prefill_eligible(1024, true));
-        assert!(!muse_w8a8_prefill_eligible(1025, true));
+        assert!(muse_w8a8_prefill_eligible(2048, true));
+        assert!(!muse_w8a8_prefill_eligible(2049, true));
         assert_eq!(
             MuseKernelId::RmsNormToI8Centered.symbol(),
             "rmsnorm_to_i8_centered_kernel"
