@@ -3,6 +3,7 @@
 //! Phase 0-1 최소 골격이며, 후속 Phase에서 CUDA 구현이 이 계약을 채운다.
 
 pub mod arena;
+pub mod chat_template;
 pub mod config;
 pub mod cpu_moe;
 pub mod basalt_pack;
@@ -38,6 +39,9 @@ pub use meta::PackHeader;
 pub use safetensors_pack::{SafeTensorDType, SafeTensorMeta, SafetensorsPack};
 pub use sampler::{
     sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier, VerifyResult,
+};
+pub use chat_template::{
+    ChannelDelta, MuseGlimmerOutputParser, OutputChannel, ReasoningEffort,
 };
 pub use tokenizer::{
     ChatMessage, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,

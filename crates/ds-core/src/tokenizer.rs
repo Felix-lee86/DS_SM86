@@ -12,6 +12,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::chat_template::ReasoningEffort;
 use crate::error::{EngineError, Result};
 
 fn tok_err(msg: impl Into<String>) -> EngineError {
@@ -787,6 +788,8 @@ impl std::str::FromStr for Role {
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// Assistant 이전 턴의 네이티브 Reasoning(`to=self`) 본문.
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -794,7 +797,13 @@ impl ChatMessage {
         Self {
             role,
             content: content.into(),
+            reasoning_content: None,
         }
+    }
+
+    pub fn with_reasoning_content(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning_content = Some(reasoning.into());
+        self
     }
 
     pub fn system(content: impl Into<String>) -> Self {
@@ -828,14 +837,35 @@ impl ChatTemplate {
     ///
     /// - `ChatML`: 마지막에 `<|im_start|>assistant\n` 생성 프롬프트를 항상 붙인다.
     /// - `Muse`/`Mistral`: 마지막 메시지는 `user`여야 하며, system은 맨 앞에만 허용된다.
+    /// - `MuseGlimmer`: 공식 템플릿 기본값(`xhigh`, 강도 512)으로 렌더링한다.
     pub fn format(&self, messages: &[ChatMessage]) -> Result<String> {
+        self.format_internal(messages, None)
+    }
+
+    /// 요청의 Reasoning 수준을 반영해 메시지 배열을 프롬프트로 변환한다.
+    ///
+    /// `MuseGlimmer`는 공식 템플릿의 `reasoning_effort` 맵을 사용한다
+    /// (`None`/`Low`=8, `Medium`=32, `High`=256). 다른 템플릿은 수준을 무시한다.
+    pub fn format_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        effort: ReasoningEffort,
+    ) -> Result<String> {
+        self.format_internal(messages, Some(effort))
+    }
+
+    fn format_internal(
+        &self,
+        messages: &[ChatMessage],
+        effort: Option<ReasoningEffort>,
+    ) -> Result<String> {
         if messages.is_empty() {
             return Err(tok_err("chat template: messages must not be empty"));
         }
         match self {
             Self::ChatML => Self::format_chatml(messages),
             Self::Muse => Self::format_muse(messages),
-            Self::MuseGlimmer => Self::format_glimmer(messages),
+            Self::MuseGlimmer => Self::format_glimmer(messages, effort),
             Self::Mistral => Self::format_mistral(messages),
         }
     }
@@ -853,52 +883,89 @@ impl ChatTemplate {
         Ok(out)
     }
 
-    // 팩의 chat_template.jinja 중 도구 없는 텍스트 대화 경로. 운영 렌더러처럼 호스트 날짜를 포함한다.
-    fn format_glimmer(messages: &[ChatMessage]) -> Result<String> {
+    // 팩의 공식 chat_template.jinja 중 도구 없는 텍스트 대화 경로(100% 대조).
+    // 운영 렌더러처럼 호스트 날짜와 `Reasoning strength: <N>.`을 포함하고,
+    // assistant의 `reasoning_content`는 `to=self` 메시지로 보존한다.
+    fn format_glimmer(
+        messages: &[ChatMessage],
+        effort: Option<ReasoningEffort>,
+    ) -> Result<String> {
         if messages.last().map(|m| m.role) != Some(Role::User) {
             return Err(tok_err("Muse Glimmer의 마지막 메시지는 user여야 합니다"));
         }
-        let escape = |s: &str| s.replace("<|", "< |")
-            .replace("<image>", "< image>").replace("<video>", "< video>");
-        let mut out = String::from(concat!(
-            "<|begin_of_text|><|start|>system<|message|>",
-            "You are an open source large language model trained by Meta Superintelligence Labs\n\n",
-            "Knowledge cutoff: 2026-02-28."
-        ));
-        out.push_str(&format!("\n\nCurrent date: {}.", chrono::Local::now().date_naive()));
+        let escape = |s: &str| {
+            s.replace("<|", "< |")
+                .replace("<image>", "< image>")
+                .replace("<video>", "< video>")
+        };
+        let mut parts = vec![
+            "You are an open source large language model trained by Meta Superintelligence Labs"
+                .to_string(),
+            "Knowledge cutoff: 2026-02-28.".to_string(),
+            format!(
+                "Current date: {}.",
+                chrono::Local::now().date_naive()
+            ),
+        ];
         let mut rest = messages;
+        let mut instructions = String::new();
         if messages[0].role == Role::System {
-            let instructions = escape(&messages[0].content)
+            instructions = escape(&messages[0].content)
                 .replace("Reasoning effort", "Reasoning strength")
                 .replace("Reasoning Effort", "Reasoning Strength")
                 .replace("reasoning effort", "reasoning strength")
                 .replace("REASONING EFFORT", "REASONING STRENGTH");
             if !instructions.is_empty() {
-                out.push_str("\n\n");
-                out.push_str(&instructions);
+                parts.push(instructions.clone());
             }
             rest = &messages[1..];
         }
-        if !out.to_lowercase().contains("reasoning strength:") {
-            out.push_str("\n\nReasoning strength: 512.");
+        if !instructions.to_lowercase().contains("reasoning strength:") {
+            let strength = effort
+                .map(ReasoningEffort::glimmer_strength)
+                .unwrap_or(ReasoningEffort::GLIMMER_DEFAULT_STRENGTH);
+            parts.push(format!("Reasoning strength: {strength}."));
         }
-        out.push_str(concat!(
-            "\n\nUse the appropriate recipient for each message:\n\n",
+        parts.push(concat!(
+            "Use the appropriate recipient for each message:\n\n",
             "- \"self\": private reasoning and tool planning.\n",
             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
             "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
-            "\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
-        ));
+            "\n# Valid recipients: \"self\", \"commentary\", \"user\"."
+        ).to_string());
+        let mut out = String::from("<|begin_of_text|><|start|>system<|message|>");
+        out.push_str(&parts.join("\n\n"));
+        out.push_str("<|eot|>");
         for msg in rest {
-            out.push_str("<|start|>");
-            out.push_str(match msg.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant to=user",
-            });
-            out.push_str("<|message|>");
-            out.push_str(&escape(&msg.content));
-            out.push_str("<|eot|>");
+            match msg.role {
+                Role::System => {
+                    out.push_str("<|start|>system<|message|>");
+                    out.push_str(&escape(&msg.content));
+                    out.push_str("<|eot|>");
+                }
+                Role::User => {
+                    out.push_str("<|start|>user<|message|>");
+                    out.push_str(&escape(&msg.content));
+                    out.push_str("<|eot|>");
+                }
+                Role::Assistant => {
+                    let reasoning = msg
+                        .reasoning_content
+                        .as_deref()
+                        .filter(|value| !value.is_empty());
+                    if let Some(reasoning) = reasoning {
+                        out.push_str("<|start|>assistant to=self<|message|>");
+                        out.push_str(&escape(reasoning));
+                        out.push_str("<|eom|>");
+                    }
+                    let body = escape(&msg.content);
+                    if !body.is_empty() || reasoning.is_none() {
+                        out.push_str("<|start|>assistant to=user<|message|>");
+                        out.push_str(&body);
+                        out.push_str("<|eot|>");
+                    }
+                }
+            }
         }
         out.push_str("<|start|>assistant");
         Ok(out)
@@ -1016,7 +1083,9 @@ impl ChatTemplate {
     /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
     pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
         if matches!(self, Self::MuseGlimmer) {
-            return ["<|eot|>", "<|end_of_text|>", "<|eom|>"].iter()
+            // `<|eot|>`는 턴 종료, `<|end_of_text|>`는 EOS다. `<|eom|>`은 다음 메시지
+            // 구분자이므로 Reasoning 채널 뒤 답변 생성을 계속하려면 stop에서 제외한다.
+            return ["<|eot|>", "<|end_of_text|>"].iter()
                 .map(|name| tokenizer.token_id(name).ok_or_else(|| tok_err(format!("Muse 종료 토큰 누락: {name}"))))
                 .collect();
         }
@@ -1305,9 +1374,59 @@ mod tests {
         assert_eq!(ids, [5, 2, 6, 4, 3, 7]);
         assert_eq!(tok.decode(&ids, false).unwrap(), text);
         assert_eq!(tok.decode(&ids, true).unwrap(), "ab###");
-        assert_eq!(ChatTemplate::MuseGlimmer.stop_token_ids(&tok).unwrap(), [7, 8, 9]);
+        assert_eq!(ChatTemplate::MuseGlimmer.stop_token_ids(&tok).unwrap(), [7, 8]);
         let pattern = regex::Regex::new(r"^(?: ?\p{L}+|\p{N}{1,3}|\s+)").unwrap();
         assert_eq!(muse_pretokenize("  서울1234", &pattern).unwrap(), [" ", " 서울", "123", "4"]);
+    }
+
+    #[test]
+    fn glimmer_reasoning_effort_strength_and_assistant_reasoning_render() {
+        let msg = ChatMessage::user("질문");
+        for (effort, strength) in [
+            (ReasoningEffort::None, 8),
+            (ReasoningEffort::Low, 8),
+            (ReasoningEffort::Medium, 32),
+            (ReasoningEffort::High, 256),
+        ] {
+            let prompt = ChatTemplate::MuseGlimmer
+                .format_with_reasoning(&[msg.clone()], effort)
+                .unwrap();
+            assert!(
+                prompt.contains(&format!("Reasoning strength: {strength}.")),
+                "effort={effort:?} prompt={prompt}"
+            );
+            assert!(prompt.ends_with("<|start|>assistant"));
+        }
+
+        let history = vec![
+            ChatMessage::user("질문"),
+            ChatMessage::assistant("답변").with_reasoning_content("사고<|eom|>"),
+            ChatMessage::user("후속"),
+        ];
+        let prompt = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(&history, ReasoningEffort::High)
+            .unwrap();
+        assert!(prompt.contains(concat!(
+            "<|start|>assistant to=self<|message|>사고< |eom|><|eom|>",
+            "<|start|>assistant to=user<|message|>답변<|eot|>"
+        )));
+        assert!(prompt.ends_with("<|start|>user<|message|>후속<|eot|><|start|>assistant"));
+    }
+
+    #[test]
+    fn glimmer_system_reasoning_effort_rewrite_suppresses_default_strength() {
+        let prompt = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(
+                &[
+                    ChatMessage::system("Reasoning effort: 123."),
+                    ChatMessage::user("hi"),
+                ],
+                ReasoningEffort::High,
+            )
+            .unwrap();
+        assert!(prompt.contains("Reasoning strength: 123."));
+        assert!(!prompt.contains("Reasoning strength: 256."));
+        assert!(!prompt.contains("Reasoning strength: 512."));
     }
 
     #[test]

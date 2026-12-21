@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    BasaltPack, ChatMessage, EngineConfig, PackHeader, Role, SamplerConfig, Tokenizer, WeightPack,
+    BasaltPack, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
+    PackHeader, ReasoningEffort, Role, SamplerConfig, Tokenizer, WeightPack,
 };
 use ds_models::contract::RuntimeConfig;
 use ds_models::models::ModelKind;
@@ -325,12 +326,16 @@ impl AppState {
     }
 
     /// 요청 프롬프트의 토큰 수를 엔진과 동일한 템플릿/토크나이저 규칙으로 계산해 상한을 검사한다.
-    fn prompt_token_count(&self, messages: &[ChatMessage]) -> Result<usize, String> {
+    fn prompt_token_count(
+        &self,
+        messages: &[ChatMessage],
+        reasoning: ReasoningEffort,
+    ) -> Result<usize, String> {
         let template = chat_template_for(self.inner.model_kind, &self.inner.tokenizer);
         let mut prompt = template
-            .format(messages)
+            .format_with_reasoning(messages, reasoning)
             .map_err(|e| format!("프롬프트 포맷 실패: {e}"))?;
-        if template == ds_core::ChatTemplate::MuseGlimmer {
+        if template == ChatTemplate::MuseGlimmer && reasoning == ReasoningEffort::None {
             prompt.push_str(" to=user<|message|>");
         }
         let tokens = self
@@ -341,9 +346,13 @@ impl AppState {
         Ok(tokens.len())
     }
 
-    fn check_prompt_limit(&self, messages: &[ChatMessage]) -> Result<usize, Response> {
+    fn check_prompt_limit(
+        &self,
+        messages: &[ChatMessage],
+        reasoning: ReasoningEffort,
+    ) -> Result<usize, Response> {
         let count = self
-            .prompt_token_count(messages)
+            .prompt_token_count(messages, reasoning)
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e))?;
         if count > self.guards.max_prompt_tokens {
             return Err(json_error(
@@ -401,13 +410,14 @@ impl AppState {
         messages: Vec<ChatMessage>,
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
+        reasoning: ReasoningEffort,
     ) -> Result<CompletionStats, Response> {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            inner.run_completion_sync(&messages, max_tokens, sampler)
+            inner.run_completion_sync(&messages, max_tokens, sampler, reasoning)
         });
         match tokio::time::timeout_at(deadline, &mut join).await {
             Ok(Ok(Ok(stats))) => Ok(stats),
@@ -435,12 +445,13 @@ async fn spawn_streaming_response<FDelta, FDone>(
     messages: Vec<ChatMessage>,
     max_tokens: Option<usize>,
     sampler: SamplerConfig,
+    reasoning: ReasoningEffort,
     initial_events: Vec<Event>,
     mut delta_event: FDelta,
     done_events: FDone,
 ) -> Result<mpsc::Receiver<Event>, Response>
 where
-    FDelta: FnMut(&str) -> Event + Send + 'static,
+    FDelta: FnMut(OutputChannel, &str) -> Vec<Event> + Send + 'static,
     FDone: FnOnce(Result<CompletionStats, (StatusCode, String)>) -> Vec<Event> + Send + 'static,
 {
     let timeout = state.guards.request_timeout;
@@ -457,11 +468,18 @@ where
                 return;
             }
         }
+        let template = chat_template_for(inner.model_kind, &inner.tokenizer);
+        let mut parser = if template == ChatTemplate::MuseGlimmer {
+            Some(MuseGlimmerOutputParser::new(reasoning.is_enabled()))
+        } else {
+            None
+        };
         let mut timed_out = false;
         let result = inner.run_completion_streaming_sync(
             &messages,
             max_tokens,
             sampler,
+            reasoning,
             |piece| {
                 if std::time::Instant::now() >= worker_deadline {
                     timed_out = true;
@@ -470,10 +488,40 @@ where
                 if piece.is_empty() {
                     return true;
                 }
-                let event = delta_event(piece);
-                tx.blocking_send(event).is_ok()
+                let deltas = match parser.as_mut() {
+                    Some(parser) => parser.feed(piece),
+                    None => vec![ds_core::ChannelDelta {
+                        channel: OutputChannel::Content,
+                        text: piece.to_string(),
+                    }],
+                };
+                for delta in deltas {
+                    if delta.text.is_empty() {
+                        continue;
+                    }
+                    for event in delta_event(delta.channel, &delta.text) {
+                        if tx.blocking_send(event).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                true
             },
         );
+        if !timed_out && result.is_ok() {
+            if let Some(parser) = parser.as_mut() {
+                for delta in parser.finish() {
+                    if delta.text.is_empty() {
+                        continue;
+                    }
+                    for event in delta_event(delta.channel, &delta.text) {
+                        if tx.blocking_send(event).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let final_result = if timed_out {
             Err((
                 StatusCode::GATEWAY_TIMEOUT,
@@ -505,8 +553,9 @@ impl ServerInner {
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
+        reasoning: ReasoningEffort,
     ) -> Result<CompletionStats, (StatusCode, String)> {
-        self.run_completion_streaming_sync(messages, max_tokens, sampler, |_| true)
+        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, |_| true)
     }
 
     /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 확정 조각마다 콜백을 호출한다.
@@ -515,6 +564,7 @@ impl ServerInner {
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
+        reasoning: ReasoningEffort,
         mut on_text: F,
     ) -> Result<CompletionStats, (StatusCode, String)>
     where
@@ -530,6 +580,8 @@ impl ServerInner {
         if let Some(limit) = max_tokens {
             engine.set_max_new_tokens(limit);
         }
+        let previous_reasoning = engine.reasoning_effort();
+        engine.set_reasoning_effort(reasoning);
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let result = engine.run_completion_streaming(
             messages,
@@ -546,6 +598,7 @@ impl ServerInner {
         if max_tokens.is_some() {
             engine.set_max_new_tokens(previous_max);
         }
+        engine.set_reasoning_effort(previous_reasoning);
         let stats = result.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -565,6 +618,22 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
         ModelKind::Muse => ds_core::ChatTemplate::Muse,
         ModelKind::Mistral5Nano => ds_core::ChatTemplate::Mistral,
     }
+}
+
+/// Muse Glimmer 원시 출력에서 Reasoning(`to=self`)과 최종 답변을 분리한다.
+fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
+    let mut parser = MuseGlimmerOutputParser::new(thinking);
+    let mut deltas = parser.feed(raw);
+    deltas.extend(parser.finish());
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    for delta in deltas {
+        match delta.channel {
+            OutputChannel::Reasoning => reasoning.push_str(&delta.text),
+            OutputChannel::Content => content.push_str(&delta.text),
+        }
+    }
+    (reasoning, content)
 }
 
 fn backend_label(backend: ExecutionBackend) -> &'static str {
@@ -787,36 +856,20 @@ fn parse_messages(req: &Value) -> Result<Vec<ChatMessage>, Response> {
             }
         };
         let text = content_text(msg.get("content"));
-        out.push(ChatMessage::new(role, text));
+        let mut parsed = ChatMessage::new(role, text);
+        if role == Role::Assistant {
+            let reasoning = msg
+                .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !reasoning.is_empty() {
+                parsed = parsed.with_reasoning_content(reasoning);
+            }
+        }
+        out.push(parsed);
     }
     Ok(out)
-}
-
-/// 요청의 Reasoning 조절 수준. 기본값은 `none`(비활성).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReasoningEffort {
-    None,
-    Low,
-    Medium,
-    High,
-}
-
-impl ReasoningEffort {
-    /// 활성화 시 시스템 지침에 주입할 단계적 사고 안내문.
-    fn instruction(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::Low => Some(
-                "Reasoning effort: low. Think briefly before answering: write your private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
-            ),
-            Self::Medium => Some(
-                "Reasoning effort: medium. Think step by step before answering: write your private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
-            ),
-            Self::High => Some(
-                "Reasoning effort: high. Think thoroughly and verify each step before answering: write your detailed private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
-            ),
-        }
-    }
 }
 
 /// `reasoning_effort`(none|low|medium|high)와 `enable_thinking`(bool)을 해석한다.
@@ -826,18 +879,12 @@ impl ReasoningEffort {
 fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
     let effort = match req.get("reasoning_effort") {
         None | Some(Value::Null) => ReasoningEffort::None,
-        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-            "none" => ReasoningEffort::None,
-            "low" => ReasoningEffort::Low,
-            "medium" => ReasoningEffort::Medium,
-            "high" => ReasoningEffort::High,
-            _ => {
-                return Err(json_error(
-                    StatusCode::BAD_REQUEST,
-                    "reasoning_effort는 none|low|medium|high 중 하나여야 합니다",
-                ))
-            }
-        },
+        Some(Value::String(raw)) => ReasoningEffort::parse(raw).ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "reasoning_effort는 none|low|medium|high 중 하나여야 합니다",
+            )
+        })?,
         Some(_) => {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
@@ -860,22 +907,6 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
     } else {
         effort
     })
-}
-
-/// Reasoning 활성화 시 기존 시스템 메시지에 지침을 병합하거나 맨 앞에 삽입한다.
-/// 템플릿 계약(특히 Muse Glimmer의 `to=user<|message|>` 프리필)은 변경하지 않는다.
-fn apply_reasoning_instruction(messages: &mut Vec<ChatMessage>, effort: ReasoningEffort) {
-    let Some(instruction) = effort.instruction() else {
-        return;
-    };
-    if let Some(system) = messages.iter_mut().find(|m| m.role == Role::System) {
-        if !system.content.trim().is_empty() {
-            system.content.push_str("\n\n");
-        }
-        system.content.push_str(instruction);
-    } else {
-        messages.insert(0, ChatMessage::system(instruction));
-    }
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -1010,7 +1041,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let mut messages = match parse_messages(&req) {
+    let messages = match parse_messages(&req) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1018,7 +1049,6 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    apply_reasoning_instruction(&mut messages, reasoning);
     let max_tokens = match parse_max_tokens(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1027,7 +1057,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = state.check_prompt_limit(&messages) {
+    if let Err(resp) = state.check_prompt_limit(&messages, reasoning) {
         return resp;
     }
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -1038,21 +1068,28 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         let delta_id = id.clone();
         let delta_model = model.clone();
         let mut first = true;
-        let delta_event = move |piece: &str| {
-            let delta = if first {
+        let delta_event = move |channel: OutputChannel, piece: &str| {
+            let mut delta = serde_json::Map::new();
+            if first {
                 first = false;
-                json!({ "role": "assistant", "content": piece })
-            } else {
-                json!({ "content": piece })
-            };
+                delta.insert("role".to_string(), json!("assistant"));
+            }
+            match channel {
+                OutputChannel::Reasoning => {
+                    delta.insert("reasoning_content".to_string(), json!(piece));
+                }
+                OutputChannel::Content => {
+                    delta.insert("content".to_string(), json!(piece));
+                }
+            }
             let payload = json!({
                 "id": &delta_id,
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": &delta_model,
-                "choices": [{ "index": 0, "delta": delta, "finish_reason": null }],
+                "choices": [{ "index": 0, "delta": Value::Object(delta), "finish_reason": null }],
             });
-            Event::default().event("message").data(payload.to_string())
+            vec![Event::default().event("message").data(payload.to_string())]
         };
         let done_id = id;
         let done_model = model;
@@ -1068,6 +1105,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
             messages,
             max_tokens,
             sampler,
+            reasoning,
             Vec::new(),
             delta_event,
             done_events,
@@ -1079,10 +1117,23 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         };
     }
 
-    let stats = match state.run_completion_guarded(messages, max_tokens, sampler).await {
+    let stats = match state
+        .run_completion_guarded(messages, max_tokens, sampler, reasoning)
+        .await
+    {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
+    let (reasoning_text, answer) = if template == ChatTemplate::MuseGlimmer {
+        split_glimmer_output(&stats.output, reasoning.is_enabled())
+    } else {
+        (String::new(), stats.output.clone())
+    };
+    let mut message = json!({ "role": "assistant", "content": answer });
+    if !reasoning_text.is_empty() {
+        message["reasoning_content"] = json!(reasoning_text);
+    }
     let input_tokens = prompt_tokens(&stats);
     let output_tokens = stats.decode_toks;
     Json(json!({
@@ -1092,7 +1143,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         "model": model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": stats.output },
+            "message": message,
             "finish_reason": "stop",
         }],
         "usage": {
@@ -1128,7 +1179,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let input_tokens_estimate = match state.check_prompt_limit(&messages) {
+    let input_tokens_estimate = match state.check_prompt_limit(&messages, ReasoningEffort::None) {
         Ok(n) => n,
         Err(resp) => return resp,
     };
@@ -1166,15 +1217,15 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
                 .to_string(),
             ),
         ];
-        let delta_event = |piece: &str| {
-            Event::default().event("content_block_delta").data(
+        let delta_event = |_channel: OutputChannel, piece: &str| {
+            vec![Event::default().event("content_block_delta").data(
                 json!({
                     "type": "content_block_delta",
                     "index": 0,
                     "delta": { "type": "text_delta", "text": piece },
                 })
                 .to_string(),
-            )
+            )]
         };
         let done_events = |result: Result<CompletionStats, (StatusCode, String)>| match result {
             Ok(stats) => vec![
@@ -1206,6 +1257,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
             messages,
             max_tokens,
             sampler,
+            ReasoningEffort::None,
             initial_events,
             delta_event,
             done_events,
@@ -1217,7 +1269,10 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         };
     }
 
-    let stats = match state.run_completion_guarded(messages, max_tokens, sampler).await {
+    let stats = match state
+        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None)
+        .await
+    {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2294,7 +2349,7 @@ mod tests {
     async fn prompt_token_limit_rejects_with_400_before_inference() {
         let base = test_state_with_guards(ModelKind::Muse, true, GuardConfig::default());
         let prompt_len = base
-            .prompt_token_count(&[ChatMessage::user("hi")])
+            .prompt_token_count(&[ChatMessage::user("hi")], ReasoningEffort::None)
             .expect("프롬프트 토큰 수");
         assert!(prompt_len > 0);
 
@@ -2615,28 +2670,62 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_instruction_injects_thought_contract_without_breaking_glimmer() {
-        let mut messages = vec![ChatMessage::user("hi")];
-        apply_reasoning_instruction(&mut messages, ReasoningEffort::High);
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, Role::System);
-        assert!(messages[0].content.contains("<thought>...</thought>"));
+    fn reasoning_levels_render_native_glimmer_strength_without_fake_thought_instruction() {
+        for (effort, strength) in [
+            (ReasoningEffort::Low, 8),
+            (ReasoningEffort::Medium, 32),
+            (ReasoningEffort::High, 256),
+        ] {
+            let messages = vec![ChatMessage::system("기존 지침"), ChatMessage::user("hi")];
+            let prompt = ChatTemplate::MuseGlimmer
+                .format_with_reasoning(&messages, effort)
+                .unwrap();
+            assert!(prompt.contains(&format!("Reasoning strength: {strength}.")));
+            assert!(!prompt.contains("<thought>"));
+            assert!(prompt.ends_with("<|start|>assistant"));
+        }
 
-        let mut with_system = vec![ChatMessage::system("기존 지침"), ChatMessage::user("hi")];
-        apply_reasoning_instruction(&mut with_system, ReasoningEffort::Low);
-        assert_eq!(with_system.len(), 2);
-        assert!(with_system[0].content.starts_with("기존 지침"));
-        assert!(with_system[0].content.contains("<thought>...</thought>"));
-
-        let prompt =
-            ds_core::ChatTemplate::MuseGlimmer.format(&with_system).unwrap();
-        assert!(prompt.contains("<thought>...</thought>"));
+        let disabled = vec![ChatMessage::user("hi")];
+        let prompt = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(&disabled, ReasoningEffort::None)
+            .unwrap();
+        assert!(prompt.contains("Reasoning strength: 8."));
         assert!(prompt.ends_with("<|start|>assistant"));
+    }
 
-        let mut disabled = vec![ChatMessage::user("hi")];
-        apply_reasoning_instruction(&mut disabled, ReasoningEffort::None);
-        assert_eq!(disabled.len(), 1);
-        assert_eq!(disabled[0].role, Role::User);
+    #[test]
+    fn parse_messages_preserves_assistant_reasoning_content() {
+        let messages = parse_messages(&json!({
+            "messages": [
+                {"role": "user", "content": "질문"},
+                {"role": "assistant", "content": "답변", "reasoning_content": "사고"},
+                {"role": "user", "content": "후속"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(messages[1].content, "답변");
+        assert_eq!(messages[1].reasoning_content.as_deref(), Some("사고"));
+        let prompt = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(&messages, ReasoningEffort::High)
+            .unwrap();
+        assert!(prompt.contains(
+            "<|start|>assistant to=self<|message|>사고<|eom|><|start|>assistant to=user<|message|>답변<|eot|>"
+        ));
+    }
+
+    #[test]
+    fn split_glimmer_output_separates_reasoning_and_answer() {
+        let raw = concat!(
+            " to=self<|message|>사고 과정<|eom|>",
+            "<|start|>assistant to=user<|message|>최종 답변<|eot|>"
+        );
+        let (reasoning, content) = split_glimmer_output(raw, true);
+        assert_eq!(reasoning, "사고 과정");
+        assert_eq!(content, "최종 답변");
+
+        let (reasoning, content) = split_glimmer_output("바로 답변<|eot|>", false);
+        assert!(reasoning.is_empty());
+        assert_eq!(content, "바로 답변");
     }
 
     #[tokio::test]

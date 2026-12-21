@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, GenerationArena as _,
-    LegoKvCache, PackHeader, Result, Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier,
-    Tokenizer, WeightPack,
+    LegoKvCache, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
+    SpeculativeVerifier, Tokenizer, WeightPack,
 };
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
@@ -489,6 +489,8 @@ pub struct InferenceEngine {
     muse_gpu: Option<Box<MuseGpuState>>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
+    /// 현재 요청의 Muse Glimmer Reasoning 수준(요청 시작 전 서버가 설정).
+    reasoning_effort: ReasoningEffort,
     lego: LegoKvCache,
     sampler: CoreSampler,
     verifier: SpeculativeVerifier,
@@ -577,6 +579,7 @@ impl InferenceEngine {
             muse_gpu,
             tokenizer,
             template,
+            reasoning_effort: ReasoningEffort::None,
             lego: LegoKvCache::new(),
             sampler: CoreSampler::new(SamplerConfig::default()),
             verifier: SpeculativeVerifier::new(SamplerConfig::default()),
@@ -615,6 +618,22 @@ impl InferenceEngine {
         let _ = template.stop_token_ids(&self.tokenizer)?;
         self.template = template;
         Ok(self)
+    }
+
+    /// 현재 Reasoning 수준을 반환한다.
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning_effort
+    }
+
+    /// 다음 요청의 Reasoning 수준을 설정한다(서버가 요청 단위로 설정·복원).
+    pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.reasoning_effort = effort;
+    }
+
+    /// Reasoning 수준을 지정해 엔진을 구성한다(테스트·빌더용).
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     /// 요청당 최대 신규 디코드 토큰 수를 설정한다(0이면 디코드 생략).
@@ -909,9 +928,14 @@ impl InferenceEngine {
         self.debug_logits_logged = false;
         let graph_before = self.cuda_graph_counters();
         // 1) 채팅 템플릿 포맷 → 토큰화.
-        let mut prompt = self.template.format(messages)?;
-        if self.template == ChatTemplate::MuseGlimmer {
-            // 텍스트 전용 API는 수신자 헤더까지 프리필한다. 답변 본문은 모델이 생성한다.
+        let mut prompt = self
+            .template
+            .format_with_reasoning(messages, self.reasoning_effort)?;
+        if self.template == ChatTemplate::MuseGlimmer
+            && self.reasoning_effort == ReasoningEffort::None
+        {
+            // Off일 때만 답변 채널(`to=user`)을 프리필해 사고 메시지 없이 바로 답변한다.
+            // On이면 `<|start|>assistant` 뒤에서 모델이 `to=self` → `to=user`를 생성한다.
             prompt.push_str(" to=user<|message|>");
         }
         let prompt_tokens = self.tokenizer.encode(&prompt)?;
@@ -1055,7 +1079,12 @@ impl InferenceEngine {
                 let token_bytes = if output_filter.is_stop_token(token) {
                     None
                 } else {
-                    self.tokenizer.token_bytes(token, true)?
+                    // Muse Glimmer는 `<|eom|>`/`<|start|>`/`<|message|>` 구조 토큰을
+                    // 출력에 보존해야 서버가 사고/답변 채널을 분리할 수 있다.
+                    self.tokenizer.token_bytes(
+                        token,
+                        self.template != ChatTemplate::MuseGlimmer,
+                    )?
                 };
                 match output_filter.push_token(token, token_bytes.as_deref()) {
                     TokenFlow::Continue(piece) => {

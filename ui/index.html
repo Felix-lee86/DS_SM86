@@ -628,7 +628,7 @@
           el.appendChild(body);
         }
         $('messages').appendChild(el);
-        if (role === 'assistant') renderAssistant(el, text || '', !text);
+        if (role === 'assistant') renderAssistant(el, text || '', '', !text);
         scrollMessages();
         return el;
       }
@@ -666,8 +666,22 @@
         };
       }
 
-      function renderAssistant(el, raw, streaming) {
-        const parsed = splitThought(raw);
+      function splitAssistant(rawContent, rawReasoning) {
+        let content = String(rawContent || '');
+        let reasoning = String(rawReasoning || '');
+        if (!reasoning) {
+          const parsed = splitThought(content);
+          reasoning = parsed.reasoning;
+          content = parsed.answer;
+        }
+        return {
+          reasoning: reasoning.trim(),
+          answer: content.replace(/^\s+/, '')
+        };
+      }
+
+      function renderAssistant(el, rawContent, rawReasoning, streaming) {
+        const parsed = splitAssistant(rawContent, rawReasoning);
         let card = el.querySelector('details.thought-card');
         if (parsed.reasoning) {
           if (!card) {
@@ -886,6 +900,7 @@
         const startedAt = performance.now();
         let firstDeltaAt = null;
         let content = '';
+        let reasoning = '';
         let aborted = false;
 
         try {
@@ -917,17 +932,24 @@
             }
             const choice = chunk.choices && chunk.choices[0];
             const delta = choice && choice.delta;
-            if (delta && typeof delta.content === 'string' && delta.content.length > 0) {
-              if (firstDeltaAt === null) {
-                firstDeltaAt = performance.now();
-                const ttft = firstDeltaAt - startedAt;
-                $('status-ttft').textContent = ttft >= 1000
-                  ? (ttft / 1000).toFixed(2) + ' s'
-                  : Math.round(ttft) + ' ms';
+            if (delta) {
+              const rPiece = typeof delta.reasoning_content === 'string'
+                ? delta.reasoning_content
+                : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+              const cPiece = typeof delta.content === 'string' ? delta.content : '';
+              if (rPiece.length > 0 || cPiece.length > 0) {
+                if (firstDeltaAt === null) {
+                  firstDeltaAt = performance.now();
+                  const ttft = firstDeltaAt - startedAt;
+                  $('status-ttft').textContent = ttft >= 1000
+                    ? (ttft / 1000).toFixed(2) + ' s'
+                    : Math.round(ttft) + ' ms';
+                }
+                if (rPiece.length > 0) reasoning += rPiece;
+                if (cPiece.length > 0) content += cPiece;
+                renderAssistant(assistantEl, content, reasoning, true);
+                scrollMessages();
               }
-              content += delta.content;
-              renderAssistant(assistantEl, content, true);
-              scrollMessages();
             }
             if (choice && choice.finish_reason) {
               if (chunk.ds_sm86) finalStats = chunk.ds_sm86;
@@ -951,20 +973,28 @@
             updateResponseStats(ttft, finalStats, finalUsage);
           }
           assistantEl.dataset.raw = content;
-          renderAssistant(assistantEl, content, false);
-          const finalAnswer = splitThought(content).answer.trim();
+          renderAssistant(assistantEl, content, reasoning, false);
+          const parsedFinal = splitAssistant(content, reasoning);
+          const finalAnswer = parsedFinal.answer.trim();
           if (finalAnswer) {
-            chatHistory.push({ role: 'assistant', content: finalAnswer });
+            const entry = { role: 'assistant', content: finalAnswer };
+            if (parsedFinal.reasoning) entry.reasoning_content = parsedFinal.reasoning;
+            chatHistory.push(entry);
           } else if (!content.trim()) {
-            renderAssistant(assistantEl, '(빈 응답)', false);
+            renderAssistant(assistantEl, '', reasoning, false);
           }
         } catch (err) {
           if (err && err.name === 'AbortError') {
             aborted = true;
             assistantEl.dataset.raw = content;
-            renderAssistant(assistantEl, content, false);
-            const partial = splitThought(content).answer.trim();
-            if (partial) chatHistory.push({ role: 'assistant', content: partial });
+            renderAssistant(assistantEl, content, reasoning, false);
+            const parsedPartial = splitAssistant(content, reasoning);
+            const partial = parsedPartial.answer.trim();
+            if (partial) {
+              const entry = { role: 'assistant', content: partial };
+              if (parsedPartial.reasoning) entry.reasoning_content = parsedPartial.reasoning;
+              chatHistory.push(entry);
+            }
             const note = document.createElement('div');
             note.className = 'msg system';
             const body = document.createElement('div');
