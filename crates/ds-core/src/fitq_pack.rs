@@ -1774,7 +1774,7 @@ mod tests {
         assert_eq!(target.header().model_type.as_deref(), Some("muse_glimmer"));
         assert_eq!(
             target.header().config_sha256.as_deref(),
-            Some("31b40c168a3f00c9adc4c4c480733b3329a11223fdd50b95d286350b3098cb30e")
+            Some("31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e")
         );
         assert_eq!(target.header().rotation.had_block_out, Some(128));
         assert_eq!(target.header().rotation.rht, true);
@@ -1822,7 +1822,7 @@ mod tests {
         tf.seek(SeekFrom::Start(16)).unwrap();
         let mut header = vec![0u8; h as usize];
         tf.read_exact(&mut header).unwrap();
-        let old_cfg = b"31b40c168a3f00c9adc4c4c480733b3329a11223fdd50b95d286350b3098cb30e";
+        let old_cfg = b"31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e";
         let new_cfg = b"0000000000000000000000000000000000000000000000000000000000000000";
         let pos = header
             .windows(old_cfg.len())
