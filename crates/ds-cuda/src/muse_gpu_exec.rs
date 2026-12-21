@@ -2914,10 +2914,17 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
         // M17 배치 LM-head도 m64 경로(그리드 vocab/16)와 소프트캡을 사용한다.
+        let (lm_symbol, lm_grid_x) = if rows <= 16 && vocab % 32 == 0 {
+            ("nvfp4_lm_head_m16_n32_softcap_kernel", vocab / 32)
+        } else if rows <= 24 && vocab % 32 == 0 {
+            ("nvfp4_lm_head_m24_n32_softcap_kernel", vocab / 32)
+        } else {
+            ("nvfp4_lm_head_m64_softcap_kernel", vocab / 16)
+        };
         self.launch_symbol(
             &self.modules.gemv,
-            "nvfp4_lm_head_m64_softcap_kernel",
-            [vocab / 16, 1, 1],
+            lm_symbol,
+            [lm_grid_x, 1, 1],
             [256, 1, 1],
             0,
             &mut lm_words,
@@ -3935,8 +3942,32 @@ impl<'a> MuseGpuSession<'a> {
         fused_qgkv: bool,
     ) -> Result<(), MuseExecError> {
         let mut grid = step.grid;
+        let mut symbol_override: Option<&'static str> = None;
         let kind = trace.layer_kind;
         let rows = trace.valid_rows as i32;
+        if step.kernel == MuseKernelId::Nvfp4PrefillM64 {
+            if matches!(
+                step.tag,
+                MuseStepTag::QProj
+                    | MuseStepTag::AttnGateProj
+                    | MuseStepTag::KProj
+                    | MuseStepTag::VProj
+                    | MuseStepTag::OProj
+                    | MuseStepTag::GateProj
+                    | MuseStepTag::UpProj
+                    | MuseStepTag::DownProj
+            ) {
+                let slot = projection_slot(step.tag);
+                let (n_rows, _) = projection_shape(slot, cfg);
+                if rows <= 16 && n_rows % 32 == 0 {
+                    symbol_override = Some("nvfp4_prefill_m16_n32_kernel");
+                    grid[0] = n_rows / 32;
+                } else if rows <= 24 && n_rows % 32 == 0 {
+                    symbol_override = Some("nvfp4_prefill_m24_n32_kernel");
+                    grid[0] = n_rows / 32;
+                }
+            }
+        }
         // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
         // 키당 __syncthreads 2회의 attn_consume_cell_i8 대신 fast causal 경로를 탄다.
         let mask = if cfg.head_dim != 128 {
@@ -4204,8 +4235,13 @@ impl<'a> MuseGpuSession<'a> {
         }
 
         self.launch_symbol(
-            self.modules.module_for(step.kernel), step.symbol, grid, step.block,
-            step.shared_mem_bytes, &mut words, arg_count,
+            self.modules.module_for(step.kernel),
+            symbol_override.unwrap_or(step.symbol),
+            grid,
+            step.block,
+            step.shared_mem_bytes,
+            &mut words,
+            arg_count,
         )
     }
 }
@@ -4468,10 +4504,17 @@ impl<'a> DflashGpuState<'a> {
         set_i32(&mut words, 5, n as i32);
         set_i32(&mut words, 6, k as i32);
         set_f32(&mut words, 7, binding.tensor_scale);
+        let (symbol, grid_x) = if m <= 16 && n % 32 == 0 {
+            ("nvfp4_prefill_m16_n32_kernel", (n / 32) as u32)
+        } else if m <= 24 && n % 32 == 0 {
+            ("nvfp4_prefill_m24_n32_kernel", (n / 32) as u32)
+        } else {
+            (MuseKernelId::Nvfp4PrefillM64.symbol(), (n / 16) as u32)
+        };
         session.launch_symbol(
             &session.modules.gemv,
-            MuseKernelId::Nvfp4PrefillM64.symbol(),
-            [(n / 16) as u32, 1, 1],
+            symbol,
+            [grid_x, 1, 1],
             [256, 1, 1],
             0,
             &mut words,
