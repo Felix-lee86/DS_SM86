@@ -6,9 +6,9 @@
 //!   거절된 초안 행은 `WindowKvScratch`에만 남겨 롤백 오염을 막는다.
 //! - 보너스/교정 토큰은 다음 창의 루트 로짓으로 넘겨 한 창 지연 방출한다.
 //!
-//! 실제 DFlash 5층 드래프터 실행 커널은 후속 단계에서 붙이되, 본 모듈은
-//! 서버 `.basalt` v2에서 확인한 DFlash 구조와 안전한 초안 공급 계약을
-//! 고정해 검증·커밋·롤백 경로가 즉시 동작하도록 한다.
+//! 실제 DFlash2 5층 드래프터는 `ds-cuda`의 [`DflashGpuState`](ds_cuda::DflashGpuState)가
+//! GPU VRAM 상주 가중치로 실행하며, 본 모듈은 그 결과를 검증 창 계약(`1..=16`,
+//! 길이 보정, 안전 폴백)으로 정규화해 엔진에 공급한다.
 
 use ds_core::VerifyResult;
 
@@ -166,6 +166,33 @@ impl DflashDrafter {
         drafts
     }
 
+    /// GPU 드래프터 제안을 받아 길이를 정규화하고, GPU 미가용/실패 시
+    /// 기존 안전 bigram 폴백으로 되돌린다.
+    ///
+    /// - GPU 제안이 비어 있으면 폴백을 사용한다.
+    /// - 제안이 `k`보다 짧으면 마지막 제안(없으면 루트)으로 채운다.
+    /// - `k`를 초과하는 제안은 잘라낸다.
+    pub fn propose_gpu_or_fallback<F>(&self, root_token: u32, k: usize, gpu: F) -> Vec<u32>
+    where
+        F: FnOnce() -> Option<Vec<u32>>,
+    {
+        let k = k.min(MAX_SPEC_DRAFT_TOKENS);
+        if k == 0 {
+            return Vec::new();
+        }
+        if let Some(mut drafts) = gpu() {
+            drafts.truncate(k);
+            if !drafts.is_empty() {
+                let fill = *drafts.last().unwrap_or(&root_token);
+                while drafts.len() < k {
+                    drafts.push(fill);
+                }
+                return drafts;
+            }
+        }
+        self.propose(root_token, k)
+    }
+
     /// 현재 이력(테스트·진단용).
     pub fn history(&self) -> &[u32] {
         &self.history
@@ -252,5 +279,29 @@ mod tests {
         let drafts = drafter.propose(3, 3);
         // 수정 전에는 (1,2) 뒤의 3(루트 자신)을 뽑았으나, 이제는 루트 다음 4,5를 뽑는다.
         assert_eq!(drafts, vec![4, 5, 1]);
+    }
+
+    #[test]
+    fn gpu_proposal_is_clamped_padded_and_falls_back_safely() {
+        let mut drafter = DflashDrafter::default();
+        drafter.record_committed(&[1, 2, 3, 4, 5, 1, 2]);
+        // GPU 제안 3개(요청 8개): 마지막 값으로 채움.
+        let out = drafter.propose_gpu_or_fallback(3, 8, || Some(vec![10, 11, 12]));
+        assert_eq!(out, vec![10, 11, 12, 12, 12, 12, 12, 12]);
+        // GPU 제안 초과분은 절단.
+        let out = drafter.propose_gpu_or_fallback(3, 2, || Some(vec![7, 8, 9]));
+        assert_eq!(out, vec![7, 8]);
+        // GPU 미가용/빈 제안이면 기존 bigram 폴백.
+        let fallback = drafter.propose(3, 3);
+        assert_eq!(drafter.propose_gpu_or_fallback(3, 3, || None), fallback);
+        assert_eq!(drafter.propose_gpu_or_fallback(3, 3, || Some(vec![])), fallback);
+        // k=0은 GPU 호출 없이 빈 벡터.
+        let mut called = false;
+        let none = drafter.propose_gpu_or_fallback(3, 0, || {
+            called = true;
+            Some(vec![1])
+        });
+        assert!(none.is_empty());
+        assert!(!called);
     }
 }

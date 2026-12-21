@@ -13,13 +13,13 @@ use ds_core::{
     Tokenizer, Utf8StreamDecoder, WeightPack,
 };
 use ds_cuda::{
-    qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver,
-    CudaGraphExec, DeviceBuf, GenerationArena, GraphBucket, GraphStateMachine, MuseExecError,
-    MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
+    dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
+    ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashGpuState, GenerationArena,
+    GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
+    MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
+    StepMeta, DEVICE_ALIGN, DFLASH_CAPTURE_ROWS, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
-    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_ATTN_BF16_SCRATCH_BYTES,
-    MUSE_W8A8_WORKSPACE_BYTES,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_WORKSPACE_BYTES,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -133,6 +133,8 @@ struct MuseGpuState {
     graph_capture_failed: bool,
     /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
     drafter: DflashDrafter,
+    /// 실제 `dflash.*` GPU 상주 5층 드래프터(팩에 없으면 `None` → 기존 폴백).
+    dflash: Option<DflashGpuState<'static>>,
     executor: Box<MuseGpuExecutor>,
 }
 
@@ -162,6 +164,7 @@ impl MuseGpuState {
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
             drafter: DflashDrafter::default(),
+            dflash: None,
             executor,
         })
     }
@@ -186,6 +189,7 @@ impl MuseGpuState {
         self.cuda_graph = None;
         self.graph = GraphStateMachine::new();
         self.graph_capture_failed = false;
+        self.dflash = None;
         let map = MuseTensorMap::from_pack(pack)
             .map_err(|err| format!("Muse 텐서 매핑 실패: {err}"))?;
         let config = muse_arena_config(map.total_bytes, &memory)?;
@@ -209,6 +213,13 @@ impl MuseGpuState {
 
         let weights = MuseVramWeights::load_from_pack(driver, context, pack)
             .map_err(|err| format!("Muse VRAM 가중치 업로드 실패: {err}"))?;
+        let dflash = match DflashGpuState::load(driver, context, pack) {
+            Ok(state) => state,
+            Err(err) => {
+                eprintln!("[dflash-fallback] DFlash2 드래프터 적재 실패, 안전 폴백: {err}");
+                None
+            }
+        };
 
         let allocate_device = |bytes: u64,
                                what: &str|
@@ -256,6 +267,7 @@ impl MuseGpuState {
         *self.executor.arena_mut() = arena;
         let vram_bytes = weights.vram_bytes;
         self.weights = Some(weights);
+        self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
         self.pinned_host = pinned_host;
@@ -911,7 +923,11 @@ impl InferenceEngine {
                     && sampler.config.is_greedy()
                     && draft_k > 0;
                 if spec_active {
-                    let drafts = gpu.drafter.propose(next_token, draft_k);
+                    let gpu_drafts =
+                        gpu_dflash_proposals(gpu, next_token, position, draft_k);
+                    let drafts = gpu
+                        .drafter
+                        .propose_gpu_or_fallback(next_token, draft_k, || gpu_drafts);
                     let verified = run_muse_gpu_spec_window(
                         gpu,
                         plan,
@@ -1042,6 +1058,11 @@ impl InferenceEngine {
     }
 
     fn reset_model_session(&mut self) -> Result<()> {
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            if let Some(df) = gpu.dflash.as_mut() {
+                df.reset_session();
+            }
+        }
         let Self {
             weights, runtime, ..
         } = self;
@@ -1391,6 +1412,63 @@ fn compose_muse_gpu_layer(
     compose_layer_bindings(layer, weight_binding, regions, bases, plan)
 }
 
+/// 타깃 52층 중 `target_layers`에서 캡처한 잔차를 DFlash2 드래프터 탭 버퍼로 복사한다.
+fn capture_dflash_layer_tap(gpu: &mut MuseGpuState, layer: u32, rows: u32, residual: u64) {
+    let rows_usize = rows as usize;
+    if rows_usize == 0 || rows_usize > DFLASH_CAPTURE_ROWS {
+        return;
+    }
+    let Some(tap_idx) = dflash_tap_index_for_layer(layer) else {
+        return;
+    };
+    let MuseGpuState {
+        dflash, session, ..
+    } = gpu;
+    if let Some(df) = dflash.as_mut() {
+        if let Err(err) = df.capture_tap(session, tap_idx, residual, rows_usize) {
+            eprintln!("[dflash-fallback] 탭 캡처 실패 layer={layer} rows={rows}: {err}");
+        }
+    }
+}
+
+/// 캡처된 탭을 드래프터 KV 링으로 커밋한다(캡처를 건너쀄 행은 내부에서 무시).
+fn commit_dflash_rows(gpu: &mut MuseGpuState, start_pos: u32, rows: u32) -> Result<()> {
+    let MuseGpuState {
+        dflash, session, ..
+    } = gpu;
+    if let Some(df) = dflash.as_mut() {
+        df.commit_rows(session, start_pos as i64, rows as usize)
+            .map_err(|err| EngineError::Gpu(format!("DFlash 컨텍스트 커밋 실패: {err}")))?;
+    }
+    Ok(())
+}
+
+/// GPU DFlash2 5층 드래프터로 초안을 생성한다. 미적재/오류 시 `None`을 반환해
+/// 호출자가 기존 bigram 폴백을 사용하도록 한다.
+fn gpu_dflash_proposals(
+    gpu: &mut MuseGpuState,
+    anchor: u32,
+    position: u32,
+    max_drafts: usize,
+) -> Option<Vec<u32>> {
+    let MuseGpuState {
+        dflash,
+        session,
+        weights,
+        ..
+    } = gpu;
+    let df = dflash.as_mut()?;
+    let weights = weights.as_ref()?;
+    match df.draft(session, weights, anchor, position, max_drafts) {
+        Ok(proposal) if !proposal.tokens.is_empty() => Some(proposal.tokens),
+        Ok(_) => None,
+        Err(err) => {
+            eprintln!("[dflash-fallback] 드래프터 순전파 실패, bigram 폴백: {err}");
+            None
+        }
+    }
+}
+
 /// CUDA Graph 토글: `DS_CUDA_GRAPH=0`이면 캡처/재생하지 않고 eager로 실행한다.
 fn muse_cuda_graph_enabled() -> bool {
     std::env::var("DS_CUDA_GRAPH").ok().as_deref() != Some("0")
@@ -1532,6 +1610,10 @@ fn run_muse_gpu_prefill_batch(
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 배치 레이어 {layer} 실행 실패: {err}"))
             })?;
+        capture_dflash_layer_tap(gpu, layer, rows_u32, bindings0.attn_norm_in);
+    }
+    if (rows as usize) <= DFLASH_CAPTURE_ROWS {
+        commit_dflash_rows(gpu, start_pos, rows_u32)?;
     }
 
     if !last_batch {
@@ -1689,13 +1771,19 @@ fn run_muse_gpu_token(
                     compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
             }
             let capture_result = {
-                let session = &gpu.session;
-                let token_ids_dev = gpu
-                    .token_ids
+                let MuseGpuState {
+                    session,
+                    dflash,
+                    token_ids,
+                    logits_dev,
+                    ..
+                } = &mut *gpu;
+                let session: &MuseGpuSession<'static> = session;
+                let mut dflash_opt = dflash.as_mut();
+                let token_ids_dev = token_ids
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-                let logits_dev = gpu
-                    .logits_dev
+                let logits_dev = logits_dev
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
                 session.capture_graph(|session| {
@@ -1716,6 +1804,20 @@ fn run_muse_gpu_token(
                             &meta,
                             &layer_bindings[layer as usize],
                         )?;
+                        if let Some(df) = dflash_opt.as_deref_mut() {
+                            if let Some(tap_idx) = dflash_tap_index_for_layer(layer) {
+                                if let Err(err) = df.capture_tap(
+                                    session,
+                                    tap_idx,
+                                    bindings0.attn_norm_in,
+                                    1,
+                                ) {
+                                    eprintln!(
+                                        "[dflash-fallback] 그래프 탭 캡처 실패 layer={layer}: {err}"
+                                    );
+                                }
+                            }
+                        }
                     }
                     session.enqueue_final_norm_and_lm_head_kernels(
                         bindings0.attn_norm_in,
@@ -1797,6 +1899,7 @@ fn run_muse_gpu_token(
                 match launch_result {
                     Ok(()) => {
                         let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
+                        commit_dflash_rows(gpu, position, 1)?;
                         return Ok(());
                     }
                     Err(_) => {
@@ -1851,6 +1954,7 @@ fn run_muse_gpu_token(
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 레이어 {layer} launch_layer 실패: {err}"))
             })?;
+        capture_dflash_layer_tap(gpu, layer, 1, bindings0.attn_norm_in);
         if debug_trace && layer == 0 {
             let stats = gpu
                 .session
@@ -1868,6 +1972,7 @@ fn run_muse_gpu_token(
             .map_err(|err| EngineError::Gpu(format!("Muse 디버그 레이어51 통계 실패: {err}")))?;
         eprintln!("{}", stats.format_line("after_layer51"));
     }
+    commit_dflash_rows(gpu, position, 1)?;
 
     let MuseGpuState {
         session,
@@ -2050,6 +2155,7 @@ fn run_muse_gpu_spec_window(
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 검증 레이어 {layer} 실행 실패: {err}"))
             })?;
+        capture_dflash_layer_tap(gpu, layer, rows, bindings0.attn_norm_in);
     }
 
     let stride = MUSE_VOCAB_SIZE as usize;
@@ -2094,8 +2200,9 @@ fn run_muse_gpu_spec_window(
     };
 
     // 거절 행은 WindowKvScratch에만 남기므로 롤백 복사가 필요 없다.
-    // 수락 경로(루트 + accepted)만 확정 KV로 커밋한다.
+    // 수락 경로(루트 + accepted)만 확정 KV와 드래프터 링에 커밋한다.
     let commit_rows = verified.accepted_len as u32 + 1;
+    commit_dflash_rows(gpu, position, commit_rows)?;
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
         .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
     for layer in 0..MUSE_NUM_LAYERS {
@@ -2819,6 +2926,29 @@ mod tests {
 
         // 실패한 GPU 경로도 초안 수 17은 즉시 거부한다.
         assert!(StepMeta::try_tree_verify(0, 17).is_err());
+    }
+
+    #[test]
+    fn dflash_structure_matches_actual_gpu_contract() {
+        let s = crate::spec_decode::DflashStructure::muse_glimmer_15();
+        assert_eq!(u64::from(s.layers), ds_cuda::DFLASH_LAYERS as u64);
+        assert_eq!(s.block_size, ds_cuda::DFLASH_BLOCK_SIZE);
+        assert_eq!(s.mask_token_id, ds_cuda::DFLASH_MASK_TOKEN_ID);
+        assert_eq!(s.target_layers, ds_cuda::DFLASH_TARGET_LAYERS);
+        assert_eq!(u64::from(s.hidden_size), ds_cuda::DFLASH_HIDDEN_SIZE);
+        assert_eq!(
+            u64::from(s.intermediate_size),
+            ds_cuda::DFLASH_INTERMEDIATE_SIZE
+        );
+        assert_eq!(u64::from(s.num_attention_heads), ds_cuda::DFLASH_NUM_Q_HEADS as u64);
+        assert_eq!(u64::from(s.num_kv_heads), ds_cuda::DFLASH_NUM_KV_HEADS as u64);
+        assert_eq!(u64::from(s.head_dim), ds_cuda::DFLASH_HEAD_DIM as u64);
+        assert_eq!(u64::from(s.vocab_size), ds_cuda::DFLASH_VOCAB_SIZE);
+        assert_eq!(s.selector_rank, ds_cuda::DFLASH_SELECTOR_RANK);
+        assert_eq!(s.selector_top_k, ds_cuda::DFLASH_SELECTOR_TOP_K);
+        assert_eq!(s.sliding_window, ds_cuda::DFLASH_SLIDING_WINDOW);
+        assert_eq!(s.conv_kernel, ds_cuda::DFLASH_CONV_KERNEL);
+        assert_eq!(s.conv_group, ds_cuda::DFLASH_CONV_GROUP);
     }
 
     #[test]

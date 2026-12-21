@@ -1,0 +1,538 @@
+//! sm_86 DFlash2 5층 드래프터 순전파 보조 커널.
+//!
+//! 실제 `dflash.*` 가중치(가중치 NVFP4는 기존 `nvfp4_prefill_m64_kernel` 재사용)를
+//! 대상으로 다음 연산을 제공한다.
+//!
+//! - `dflash_embed_rows_kernel`: 모델 NVFP4 임베딩 행을 정규화 없이 FP32로 복원
+//! - `dflash_rmsnorm_kernel`: BF16 가중치 RMSNorm(FP32/BF16 동시 출력)
+//! - `dflash_f32_to_bf16_kernel`, `dflash_add_f32_kernel`
+//! - `dflash_dyn_conv2_kernel`: 2-tap 그룹 동적 컨볼루션(`[prepare/finish][tap][H]`)
+//! - `dflash_q_prepare_kernel`, `dflash_kv_prepare_kernel`: 헤드 RMSNorm + NeoX RoPE,
+//!   FP16 드래프터 KV 링 저장
+//! - `dflash_attn_kernel`: 비인과(non-causal) 블록 슬라이딩 윈도우 GQA 어텐션
+//! - `dflash_selector_topk_kernel`, `dflash_selector_path_kernel`: LM-head top-k
+//!   로그확률 + 저랭크 selector pred/succ 점수 탐욕 경로
+//! - `dflash_bf16_gemm_f32_kernel`: selector.hidden 등 BF16 GEMM
+//!
+//! 컴파일: nvcc -O3 -arch=sm_86 -cubin dflash2.cu -o dflash2.cubin
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <math.h>
+#include <stdint.h>
+
+#include "nvfp4_dot.cuh"
+
+__device__ __forceinline__ float dflash_warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float dflash_block_sum(float v, float* red, int tid) {
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    v = dflash_warp_sum(v);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) total += red[w];
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float dflash_bf16_at(const __nv_bfloat16* p, int64_t i) {
+    return __bfloat162float(p[i]);
+}
+
+// ------------------------------------------------------------------ 원소 연산
+
+extern "C" __global__ void dflash_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n
+) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<int64_t>(n)) {
+        out[i] = __float2bfloat16_rn(x[i]);
+    }
+}
+
+extern "C" __global__ void dflash_add_f32_kernel(
+    float* __restrict__ acc,
+    const float* __restrict__ src,
+    int32_t n
+) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<int64_t>(n)) {
+        acc[i] += src[i];
+    }
+}
+
+// ------------------------------------------------------------------ RMSNorm
+
+extern "C" __global__ void dflash_rmsnorm_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t rows,
+    int32_t cols,
+    float eps
+) {
+    __shared__ float red[32];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || cols <= 0) return;
+    const float* xr = x + static_cast<int64_t>(row) * cols;
+    float ss = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < cols; i += static_cast<int>(blockDim.x)) {
+        const float v = xr[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = dflash_block_sum(ss, red, static_cast<int>(threadIdx.x));
+    const float inv = rsqrtf(ss / static_cast<float>(cols) + eps);
+    for (int i = static_cast<int>(threadIdx.x); i < cols; i += static_cast<int>(blockDim.x)) {
+        const float y = xr[i] * inv * __bfloat162float(weight[i]);
+        if (out_f32 != nullptr) {
+            out_f32[static_cast<int64_t>(row) * cols + i] = y;
+        }
+        if (out_bf16 != nullptr) {
+            out_bf16[static_cast<int64_t>(row) * cols + i] = __float2bfloat16_rn(y);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 임베딩(무정규화)
+
+extern "C" __global__ void dflash_embed_rows_kernel(
+    const int32_t* __restrict__ token_ids,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t vocab,
+    int32_t hidden,
+    float tensor_scale
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || hidden <= 0 || (hidden & 15) != 0) return;
+    float* dst = out + static_cast<int64_t>(row) * hidden;
+    const int32_t token = token_ids[row];
+    if (token < 0 || token >= vocab) {
+        for (int i = static_cast<int>(threadIdx.x); i < hidden; i += static_cast<int>(blockDim.x)) {
+            dst[i] = 0.0f;
+        }
+        return;
+    }
+    const int32_t groups = hidden >> 4;
+    const uint8_t* wrow = packed + static_cast<int64_t>(token) * (hidden >> 1);
+    const uint8_t* srow = scales + static_cast<int64_t>(token) * groups;
+    for (int32_t g = static_cast<int32_t>(threadIdx.x); g < groups;
+         g += static_cast<int32_t>(blockDim.x)) {
+        const float scale = e4m3_decode_f32_branchless(static_cast<uint32_t>(srow[g]) & 0x7Fu) * tensor_scale;
+        const uint2 v = *reinterpret_cast<const uint2*>(wrow + (static_cast<int64_t>(g) << 3));
+        float* base = dst + (static_cast<int64_t>(g) << 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t code = (v.x >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
+            base[i] = e2m1_decode_f32_branchless(code) * scale;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t code = (v.y >> static_cast<uint32_t>(i * 4)) & 0x0Fu;
+            base[8 + i] = e2m1_decode_f32_branchless(code) * scale;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 2-tap 동적 컨볼루션
+
+extern "C" __global__ void dflash_dyn_conv2_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ dyn,
+    int32_t ld_dyn,
+    const __nv_bfloat16* __restrict__ base,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t hidden,
+    int32_t conv_group,
+    int32_t mode
+) {
+    const int64_t total = static_cast<int64_t>(rows) * hidden;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total || hidden <= 0 || conv_group <= 0) return;
+    const int64_t t = idx / hidden;
+    const int32_t c = static_cast<int32_t>(idx % hidden);
+    const int32_t groups = hidden / conv_group;
+    const float* dr = dyn + t * ld_dyn;
+    const int32_t g = c / conv_group;
+    float acc = (__bfloat162float(base[c]) + dr[g]) * x[idx];
+    if (t > 0) {
+        acc += (__bfloat162float(base[hidden + c]) + dr[groups + g]) * x[idx - hidden];
+    }
+    if (mode == 0) {
+        out[idx] = acc;
+    } else {
+        out[idx] += acc;
+    }
+}
+
+// ------------------------------------------------------------------ Q/K/V 준비
+
+extern "C" __global__ void dflash_q_prepare_kernel(
+    const float* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ q_norm,
+    float* __restrict__ q_out,
+    const int32_t* __restrict__ positions,
+    int32_t rows,
+    int32_t n_head,
+    int32_t head_dim,
+    float eps,
+    float theta
+) {
+    __shared__ float red[32];
+    __shared__ float xs[256];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (row >= rows || head >= n_head || d >= head_dim || head_dim > 256 || head_dim <= 0) return;
+    const int64_t base = (static_cast<int64_t>(row) * n_head + head) * head_dim;
+    const float x = q_in[base + d];
+    float ss = dflash_block_sum(x * x, red, d);
+    const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+    const float y = x * inv * __bfloat162float(q_norm[d]);
+    xs[d] = y;
+    __syncthreads();
+    const int half = head_dim >> 1;
+    const int i = (d < half) ? d : (d - half);
+    float out = y;
+    if (d < head_dim && head_dim >= 2) {
+        const float inv_freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        const float ang = static_cast<float>(positions[row]) * inv_freq;
+        float sn = 0.0f, cs = 1.0f;
+        sincosf(ang, &sn, &cs);
+        if (d < half) {
+            out = y * cs - xs[d + half] * sn;
+        } else {
+            out = y * cs + xs[d - half] * sn;
+        }
+    }
+    q_out[base + d] = out;
+}
+
+extern "C" __global__ void dflash_kv_prepare_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ k_norm,
+    __half* __restrict__ k_ring,
+    __half* __restrict__ v_ring,
+    const int32_t* __restrict__ positions,
+    int32_t rows,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t cells,
+    float eps,
+    float theta
+) {
+    __shared__ float red[32];
+    __shared__ float xs[256];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (row >= rows || head >= n_kv || d >= head_dim || head_dim > 256 || head_dim <= 0 || cells <= 0) return;
+    const int64_t src_base = (static_cast<int64_t>(row) * n_kv + head) * head_dim;
+    const float x = k_in[src_base + d];
+    float ss = dflash_block_sum(x * x, red, d);
+    const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+    const float y = x * inv * __bfloat162float(k_norm[d]);
+    xs[d] = y;
+    __syncthreads();
+    const int half = head_dim >> 1;
+    const int i = (d < half) ? d : (d - half);
+    float out = y;
+    if (d < head_dim && head_dim >= 2) {
+        const float inv_freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        const float ang = static_cast<float>(positions[row]) * inv_freq;
+        float sn = 0.0f, cs = 1.0f;
+        sincosf(ang, &sn, &cs);
+        if (d < half) {
+            out = y * cs - xs[d + half] * sn;
+        } else {
+            out = y * cs + xs[d - half] * sn;
+        }
+    }
+    int32_t pos = positions[row];
+    if (pos < 0) pos = ((pos % cells) + cells) % cells;
+    const int64_t cell = pos % cells;
+    const int64_t dst = (cell * n_kv + head) * head_dim + d;
+    k_ring[dst] = __float2half_rn(out);
+    v_ring[dst] = __float2half_rn(v_in[src_base + d]);
+}
+
+// ------------------------------------------------------------------ 비인과 블록 어텐션
+
+extern "C" __global__ void dflash_attn_kernel(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_ring,
+    const __half* __restrict__ v_ring,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t cells,
+    int32_t window,
+    int32_t min_pos,
+    int32_t block_pos0,
+    int32_t block_rows
+) {
+    __shared__ float red[32];
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t q_head = static_cast<int32_t>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (t >= rows || q_head >= n_head || d >= head_dim || head_dim <= 0 || cells <= 0 || n_kv <= 0) return;
+    const int group = n_head / n_kv;
+    const int kv_head = q_head / group;
+    const float q_val = q[(static_cast<int64_t>(t) * n_head + q_head) * head_dim + d];
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    const int64_t row_pos = static_cast<int64_t>(block_pos0) + t;
+    int64_t lo = static_cast<int64_t>(min_pos);
+    if (window > 0) {
+        const int64_t wlo = row_pos - static_cast<int64_t>(window) + 1;
+        if (wlo > lo) lo = wlo;
+    }
+    if (lo < 0) lo = 0;
+    const int64_t hi = static_cast<int64_t>(block_pos0) + block_rows;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (int64_t p = lo; p < hi; ++p) {
+        const int64_t cell = p % cells;
+        const int64_t off = (cell * n_kv + kv_head) * head_dim + d;
+        const float k = __half2float(k_ring[off]);
+        const float v = __half2float(v_ring[off]);
+        const float score = dflash_block_sum(q_val * k, red, d) * scale;
+        const float next = fmaxf(m, score);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - next);
+        const float prob = expf(score - next);
+        l = l * alpha + prob;
+        acc = acc * alpha + prob * v;
+        m = next;
+    }
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[(static_cast<int64_t>(t) * n_head + q_head) * head_dim + d] = acc * inv;
+}
+
+// ------------------------------------------------------------------ BF16 GEMM
+
+extern "C" __global__ void dflash_bf16_gemm_f32_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ out,
+    int32_t m_rows,
+    int32_t n_rows,
+    int32_t k
+) {
+    __shared__ float red[32];
+    const int32_t m = static_cast<int32_t>(blockIdx.y);
+    const int32_t n = static_cast<int32_t>(blockIdx.x);
+    if (m >= m_rows || n >= n_rows || k <= 0) return;
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
+    const __nv_bfloat16* wr = w + static_cast<int64_t>(n) * k;
+    float sum = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < k; i += static_cast<int>(blockDim.x)) {
+        sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wr[i]), sum);
+    }
+    sum = dflash_block_sum(sum, red, static_cast<int>(threadIdx.x));
+    if (threadIdx.x == 0) {
+        out[static_cast<int64_t>(m) * n_rows + n] = sum;
+    }
+}
+
+// ------------------------------------------------------------------ 셀렉터 top-k / 경로
+
+__device__ __forceinline__ bool dflash_better(float v, int32_t id, float bv, int32_t bi) {
+    return v > bv || (v == bv && id < bi);
+}
+
+__device__ __forceinline__ void dflash_block_best(
+    float& bv, int32_t& bi, float* red_v, int32_t* red_i, int tid
+) {
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (dflash_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        red_v[warp] = bv;
+        red_i[warp] = bi;
+    }
+    __syncthreads();
+    bv = red_v[0];
+    bi = red_i[0];
+    for (int w = 1; w < nwarps; ++w) {
+        if (dflash_better(red_v[w], red_i[w], bv, bi)) {
+            bv = red_v[w];
+            bi = red_i[w];
+        }
+    }
+    __syncthreads();
+}
+
+extern "C" __global__ void dflash_selector_topk_kernel(
+    const float* __restrict__ logits,
+    int32_t rows,
+    int32_t ld,
+    int32_t vocab,
+    int32_t top_k,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_lp
+) {
+    __shared__ float red_v[32];
+    __shared__ int32_t red_i[32];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows || vocab <= 0 || top_k <= 0) return;
+    if (top_k > 64) top_k = 64;
+    const float* src = logits + static_cast<int64_t>(row) * ld;
+    const float neg_inf = -INFINITY;
+    float bv = neg_inf;
+    int32_t bi = 0x7fffffff;
+    for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+        const float v = src[i];
+        const float vv = (v != v) ? neg_inf : v;
+        if (dflash_better(vv, i, bv, bi)) {
+            bv = vv;
+            bi = i;
+        }
+    }
+    dflash_block_best(bv, bi, red_v, red_i, tid);
+    const float mx = bv;
+    float sum = 0.0f;
+    if (isfinite(mx)) {
+        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+            const float v = src[i];
+            const float vv = (v != v) ? neg_inf : v;
+            if (isfinite(vv)) sum += expf(vv - mx);
+        }
+        sum = dflash_block_sum(sum, red_v, tid);
+    } else if (mx > 0.0f) {
+        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+            const float v = src[i];
+            if (v == mx) sum += 1.0f;
+        }
+        sum = dflash_block_sum(sum, red_v, tid);
+    }
+    const float inf_lp = (mx > 0.0f && sum > 0.0f) ? (sum > 1.0f ? -logf(sum) : 0.0f) : neg_inf;
+    float prev_v = INFINITY;
+    int32_t prev_id = -1;
+    for (int j = 0; j < top_k; ++j) {
+        bv = neg_inf;
+        bi = 0x7fffffff;
+        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+            const float v = src[i];
+            const float vv = (v != v) ? neg_inf : v;
+            const bool after = vv < prev_v || (vv == prev_v && i > prev_id);
+            if (after && dflash_better(vv, i, bv, bi)) {
+                bv = vv;
+                bi = i;
+            }
+        }
+        dflash_block_best(bv, bi, red_v, red_i, tid);
+        if (tid == 0) {
+            const bool real = bi < vocab && bi >= 0;
+            out_ids[static_cast<int64_t>(row) * top_k + j] = real ? bi : -1;
+            float lp = neg_inf;
+            if (real) {
+                if (isfinite(mx)) {
+                    lp = bv - (mx + logf(sum));
+                } else if (mx > 0.0f) {
+                    lp = (bv == mx) ? inf_lp : neg_inf;
+                }
+            }
+            out_lp[static_cast<int64_t>(row) * top_k + j] = lp;
+        }
+        prev_v = bv;
+        prev_id = bi;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void dflash_selector_path_kernel(
+    const float* __restrict__ sel,
+    const __nv_bfloat16* __restrict__ pred,
+    const __nv_bfloat16* __restrict__ succ,
+    int32_t rank,
+    const int32_t* __restrict__ top_ids,
+    const float* __restrict__ top_lp,
+    int32_t rows,
+    int32_t top_k,
+    int32_t anchor,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_conf
+) {
+    __shared__ float scores[64];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    if (rows <= 0 || rank <= 0 || top_k <= 0 || top_k > 64) return;
+    for (int p = 0; p < rows; ++p) {
+        const int32_t prev = (p == 0) ? anchor : out_ids[p - 1];
+        for (int k = warp; k < top_k; k += nwarps) {
+            const int32_t cand = top_ids[static_cast<int64_t>(p) * top_k + k];
+            float v = 0.0f;
+            if (cand >= 0 && cand < 0x7fffffff && prev >= 0) {
+                const __nv_bfloat16* pr = pred + static_cast<int64_t>(prev) * rank;
+                const __nv_bfloat16* sr = succ + static_cast<int64_t>(cand) * rank;
+                const float* hr = sel + static_cast<int64_t>(p) * rank;
+                for (int r = lane; r < rank; r += 32) {
+                    const float ph = __fmul_rn(__bfloat162float(pr[r]), hr[r]);
+                    v = __fmaf_rn(ph, __bfloat162float(sr[r]), v);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    v += __shfl_xor_sync(0xffffffffu, v, o);
+                }
+            }
+            if (lane == 0) {
+                scores[k] = (cand >= 0) ? top_lp[static_cast<int64_t>(p) * top_k + k] + v : -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int best = -1;
+            float best_s = -INFINITY;
+            for (int k = 0; k < top_k; ++k) {
+                const int32_t cand = top_ids[static_cast<int64_t>(p) * top_k + k];
+                const float s = scores[k];
+                if (cand < 0 || s != s) continue;
+                if (best < 0 || s > best_s) {
+                    best = k;
+                    best_s = s;
+                }
+            }
+            float z = 0.0f;
+            if (best >= 0 && isfinite(best_s)) {
+                for (int k = 0; k < top_k; ++k) {
+                    if (scores[k] > -INFINITY) z += expf(scores[k] - best_s);
+                }
+            } else {
+                z = 1.0f;
+            }
+            out_ids[p] = (best >= 0) ? top_ids[static_cast<int64_t>(p) * top_k + best] : 0;
+            out_conf[p] = (z > 0.0f) ? 1.0f / z : 0.0f;
+        }
+        __syncthreads();
+    }
+}

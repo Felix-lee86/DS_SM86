@@ -23,6 +23,7 @@ pub mod arena;
 pub mod cublas_bf16;
 pub mod cublaslt_w8a8;
 pub mod cubin_registry;
+pub mod dflash_weights;
 pub mod driver;
 pub mod e4m3;
 pub mod embed_ref;
@@ -121,6 +122,8 @@ pub use ops_ref::{
 };
 pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config,
+    dflash_tap_index_for_layer,
+    DflashDraftProposal, DflashGpuState,
     build_w8a8_prefill_trace, load_default_registry, muse_prefill_w8a8_enabled,
     muse_w8a8_prefill_eligible, qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
     MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
@@ -135,6 +138,17 @@ pub use muse_gpu_exec::{
     MUSE_ATTN_BF16_MAX_CTX, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_W8A8_MAX_WEIGHT_BYTES, MUSE_W8A8_WORKSPACE_BYTES, NVFP4_BLOCK_THREADS,
     SWIGLU_BLOCK_X,};
+pub use dflash_weights::{
+    DflashGlobalBindings, DflashLayerBindings, DflashLayerRegions, DflashNvFp4Binding,
+    DflashScratchLayout, DflashShapeSpec, DflashTensorMap, DflashTensorRegion,
+    DflashTensorStorage, DflashVramWeights, DflashWeightRole, DflashWeightsError,
+    DFLASH_BLOCK_SIZE, DFLASH_CAPTURE_ROWS, DFLASH_CONV_DYN_DIM, DFLASH_CONV_GROUP,
+    DFLASH_CONV_KERNEL, DFLASH_HEAD_DIM, DFLASH_HIDDEN_SIZE, DFLASH_INTERMEDIATE_SIZE,
+    DFLASH_KV_DIM, DFLASH_LAYERS, DFLASH_MASK_TOKEN_ID, DFLASH_MAX_ROWS,
+    DFLASH_NUM_KV_HEADS, DFLASH_NUM_Q_HEADS, DFLASH_Q_DIM, DFLASH_RING_CELLS,
+    DFLASH_RMS_EPS, DFLASH_ROPE_THETA, DFLASH_SELECTOR_RANK, DFLASH_SELECTOR_TOP_K,
+    DFLASH_SLIDING_WINDOW, DFLASH_TARGET_LAYERS, DFLASH_VOCAB_SIZE, DFLASH_VRAM_BUDGET_BYTES,
+};
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
     MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_ATTN_Q_HEADS,
