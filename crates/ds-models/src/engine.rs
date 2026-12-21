@@ -396,6 +396,85 @@ enum SegmentKind {
     Compute,
 }
 
+/// 1-슬롯 Prefix 캐시 LCP 최소 재사용 길이.
+pub const PREFIX_CACHE_MIN_LCP: usize = 16;
+
+/// `DS_PREFIX_CACHE` 값 해석(기본 ON, `0`/`off`/`false` 이면 비활성).
+pub fn prefix_cache_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+/// 환경변수 기반 Prefix 캐시 활성 여부(기본 ON).
+pub fn prefix_cache_enabled() -> bool {
+    prefix_cache_enabled_from(std::env::var("DS_PREFIX_CACHE").ok().as_deref())
+}
+
+/// 두 토큰열의 최장 공통 접두사 길이.
+pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// 직전 정상 완료 요청이 남긴 1-슬롯 Prefix 캐시 상태.
+///
+/// `tokens`는 KV/DFlash2에 정확히 커밋된 토큰열(`prompt + 확정 생성 토큰`)이고
+/// `committed_len`은 그 시점의 실제 KV/DFlash2 커밋 길이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PrefixCacheSlot {
+    valid: bool,
+    tokens: Vec<u32>,
+    committed_len: u32,
+}
+
+/// 새 요청에서 재사용할 프리픽스 길이를 결정한다.
+///
+/// - 활성 상태이고 슬롯이 유효하며 LCP가 최소 16토큰 이상일 때만 히트한다.
+/// - `lcp == prompt_len`이면 마지막 토큰의 로짓을 위해 1토큰을 남긴다.
+/// - Global Near KV(`near_cells`) 범위와 DFlash2 링 보유 범위를 벗어나면 거절한다.
+pub fn plan_prefix_reuse(
+    enabled: bool,
+    slot_valid: bool,
+    prev_tokens: &[u32],
+    prev_committed_len: u32,
+    prompt: &[u32],
+    near_cells: u32,
+    dflash_ring: Option<(i64, i64, usize)>,
+) -> usize {
+    if !enabled || !slot_valid || prompt.len() <= 1 || prev_tokens.is_empty() || near_cells == 0 {
+        return 0;
+    }
+    let committed_cap = (prev_committed_len as usize).min(prev_tokens.len());
+    if committed_cap <= PREFIX_CACHE_MIN_LCP {
+        return 0;
+    }
+    let mut lcp = common_prefix_len(&prev_tokens[..committed_cap], prompt);
+    if lcp == prompt.len() {
+        // 마지막 1토큰은 로짓/샘플링을 위해 다시 계산한다.
+        lcp = prompt.len() - 1;
+    }
+    if lcp < PREFIX_CACHE_MIN_LCP {
+        return 0;
+    }
+    if lcp > near_cells as usize || lcp > prev_committed_len as usize {
+        return 0;
+    }
+    if let Some((ring_from, ring_end, ring_cells)) = dflash_ring {
+        let pos = lcp as i64;
+        if pos < ring_from || pos > ring_end {
+            return 0;
+        }
+        // 직전 세션의 링 용량을 한 바퀴 이상 지나친 프리픽스는 덮어써졌을 수 있다.
+        if ring_cells > 0
+            && (prev_committed_len as usize).saturating_sub(lcp) >= ring_cells
+        {
+            return 0;
+        }
+    }
+    lcp
+}
+
 /// 추론 파이프라인 오케스트레이터.
 pub struct InferenceEngine {
     kind: ModelKind,
@@ -422,6 +501,10 @@ pub struct InferenceEngine {
     spec_debug_proposed: u64,
     spec_debug_draft_ms: f64,
     spec_debug_verify_ms: f64,
+    /// 직전 정상 완료 요청의 1-슬롯 Prefix 캐시 상태.
+    prefix_cache: PrefixCacheSlot,
+    /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
+    prefix_cache_enabled: bool,
 }
 
 impl InferenceEngine {
@@ -503,7 +586,18 @@ impl InferenceEngine {
             spec_debug_proposed: 0,
             spec_debug_draft_ms: 0.0,
             spec_debug_verify_ms: 0.0,
+            prefix_cache: PrefixCacheSlot::default(),
+            prefix_cache_enabled: prefix_cache_enabled(),
         })
+    }
+
+    /// 1-슬롯 Prefix 캐시 활성 여부를 명시적으로 덮어쓴다(테스트·설정용).
+    pub fn with_prefix_cache_enabled(mut self, enabled: bool) -> Self {
+        self.prefix_cache_enabled = enabled;
+        if !enabled {
+            self.prefix_cache = PrefixCacheSlot::default();
+        }
+        self
     }
 
     /// 레고 KV 캐시를 교체한다(테스트·설정용).
@@ -825,15 +919,11 @@ impl InferenceEngine {
             )));
         }
 
-        // 요청별 세션 초기화 후 샘플러/검증기 설정 동기화.
-        self.reset_model_session()?;
-        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
-            gpu.precomputed_token = None;
-        }
         // 정상 반환·오류(`?`)·취소/panic(drop) 어느 경로로 끝나든
-        // 스트림 동기화 완료 후 KV seq_len/DFlash 호스트 캡처 상태를 정리한다.
+        // 스트림 동기화 완료 후 KV/DFlash 상태와 1-슬롯 Prefix 캐시를 정리한다.
+        // 정상 완료 + Prefix 캐시 활성일 때만 마지막에 가드를 disarm한다.
         let engine_ptr: *mut Self = self;
-        let _request_cleanup_guard = ScopeDropGuard::new(move || {
+        let mut request_cleanup_guard = ScopeDropGuard::new(move || {
             // SAFETY: 가드는 이 함수보다 오래 살지 않으며 `self`의 가변 대여가
             // 유효한 동안 스코프 종료 시점에만 `&mut InferenceEngine`을 복원한다.
             unsafe { (&mut *engine_ptr).finish_request_cleanup() };
@@ -846,7 +936,7 @@ impl InferenceEngine {
 
         // 2) 레고 KV 매칭: Exact/Approx 복원·재계산 계획 수립.
         let plan = self.lego.match_prompt(&prompt_tokens, allow_approx_lego);
-        let cached_toks = plan.restored_tokens();
+        let mut cached_toks = plan.restored_tokens();
 
         // 3) 프리필: 복원 세그먼트와 재계산 세그먼트를 위치 순으로 실행.
         let prefill_started = Instant::now();
@@ -868,11 +958,31 @@ impl InferenceEngine {
         }
         segments.sort_by_key(|&(start, _, _)| start);
 
-        let store_mode_for_session = if allow_approx_lego && plan.mode == CacheRestoreMode::Approx {
-            CacheRestoreMode::Approx
+        // 1-슬롯 Prefix 캐시: LCP 히트 시 [0..lcp] 프리필을 건너뛰고 KV/DFlash2를
+        // lcp로 되감은 뒤 잔여 토큰만 계산한다. 히트 실패/비활성 시 세션을 초기화한다.
+        let prefix_lcp = if self.prefix_cache_enabled {
+            self.prefix_reuse_len(&prompt_tokens)
         } else {
-            CacheRestoreMode::Exact
+            0
         };
+        let store_mode_for_session = if prefix_lcp > 0 {
+            self.rewind_model_session_to(prefix_lcp, &prompt_tokens[..prefix_lcp])?;
+            cached_toks = prefix_lcp;
+            segments.clear();
+            segments.push((prefix_lcp, prompt_tokens.len(), SegmentKind::Compute));
+            CacheRestoreMode::Exact
+        } else {
+            self.invalidate_prefix_cache();
+            self.reset_model_session()?;
+            if allow_approx_lego && plan.mode == CacheRestoreMode::Approx {
+                CacheRestoreMode::Approx
+            } else {
+                CacheRestoreMode::Exact
+            }
+        };
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            gpu.precomputed_token = None;
+        }
 
         for (start, end, kind) in segments {
             let slice = &prompt_tokens[start..end];
@@ -918,6 +1028,8 @@ impl InferenceEngine {
         let mut decode_toks = 0usize;
         let decode_started = Instant::now();
         let mut cancelled = false;
+        let mut abnormal = false;
+        let mut committed_tokens = prompt_tokens.clone();
 
         while decode_toks < self.max_new_tokens {
             if self.remaining_context() == 0 {
@@ -925,8 +1037,11 @@ impl InferenceEngine {
             }
             let window = self.step_decode_window()?;
             if window.tokens.is_empty() {
+                // 비유한 로짓/CircuitBreaker 등 비정상 중단으로 간주한다.
+                abnormal = true;
                 break;
             }
+            committed_tokens.extend_from_slice(&window.tokens);
 
             let mut stop_all = false;
             for token in window.tokens {
@@ -958,6 +1073,9 @@ impl InferenceEngine {
                         if reason != StopReason::StopToken {
                             decode_toks += 1;
                         }
+                        if reason == StopReason::CircuitBreaker {
+                            abnormal = true;
+                        }
                         stop_all = true;
                         break;
                     }
@@ -974,7 +1092,9 @@ impl InferenceEngine {
             let tail = output_filter.finish();
             if !tail.is_empty() {
                 output.push_str(&tail);
-                let _ = on_text(&tail);
+                if !on_text(&tail) {
+                    abnormal = true;
+                }
             }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
@@ -983,6 +1103,13 @@ impl InferenceEngine {
         // Approx 복원 세션 결과는 Exact 풀을 오염시키지 않도록 Approx 풀에만 저장한다.
         self.lego
             .store_prompt(&prompt_tokens, store_mode_for_session);
+
+        // 6) 정상 완료 + Prefix 캐시 활성일 때만 1-슬롯과 KV/DFlash2 상태를 보존하고
+        // 정리 가드를 해제한다. 취소/오류/NaN/CircuitBreaker는 가드가 무조건 정리한다.
+        if !cancelled && !abnormal && self.prefix_cache_enabled {
+            self.commit_prefix_cache_after_success(&committed_tokens)?;
+            request_cleanup_guard.disarm();
+        }
 
         let prefill_tps = if prefill_toks > 0 {
             prefill_toks as f64 / prefill_secs.max(1e-9)
@@ -1391,6 +1518,92 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// 직전 정상 완료 요청의 1-슬롯 Prefix 캐시를 무효화한다.
+    fn invalidate_prefix_cache(&mut self) {
+        self.prefix_cache = PrefixCacheSlot::default();
+    }
+
+    /// 현재 런타임의 KV 확정 길이.
+    fn committed_kv_len(&self) -> u32 {
+        match &self.runtime {
+            ModelRuntime::Muse { state, .. } => state.committed_kv_len,
+            ModelRuntime::Mistral5Nano { state, .. } => state.committed_kv_len,
+        }
+    }
+
+    /// 1-슬롯 Prefix 캐시와 새 프롬프트의 LCP 재사용 길이를 계산한다.
+    fn prefix_reuse_len(&self, prompt_tokens: &[u32]) -> usize {
+        let near_cells = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
+            ModelRuntime::Mistral5Nano { plan, .. } => plan.memory.near_cells,
+        };
+        let dflash_ring = self
+            .muse_gpu
+            .as_deref()
+            .and_then(|gpu| gpu.dflash.as_ref())
+            .map(|df| {
+                let (from, end) = df.ring_range();
+                (from, end, df.layout().ring_cells)
+            });
+        plan_prefix_reuse(
+            self.prefix_cache_enabled,
+            self.prefix_cache.valid,
+            &self.prefix_cache.tokens,
+            self.prefix_cache.committed_len,
+            prompt_tokens,
+            near_cells,
+            dflash_ring,
+        )
+    }
+
+    /// 프리픽스 재사용을 위해 KV/DFlash2 상태를 `position`으로 되감는다.
+    fn rewind_model_session_to(
+        &mut self,
+        position: usize,
+        prefix_tokens: &[u32],
+    ) -> Result<()> {
+        let position_u32 = u32::try_from(position)
+            .map_err(|_| EngineError::InvalidConfig("Prefix 되감기 위치 오버플로".into()))?;
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            if let Some(df) = gpu.dflash.as_mut() {
+                if !df.rewind_to(position_u32) {
+                    return Err(EngineError::Gpu(format!(
+                        "DFlash2 링 되감기 범위 오류: position={position_u32}"
+                    )));
+                }
+            }
+            gpu.precomputed_token = None;
+            gpu.drafter.reset();
+            gpu.drafter.record_committed(prefix_tokens);
+        }
+        match &mut self.runtime {
+            ModelRuntime::Muse { state, .. } => state.committed_kv_len = position_u32,
+            ModelRuntime::Mistral5Nano { state, .. } => state.committed_kv_len = position_u32,
+        }
+        Ok(())
+    }
+
+    /// 정상 완료 요청의 커밋 토큰열과 KV/DFlash2 길이를 1-슬롯에 보존한다.
+    fn commit_prefix_cache_after_success(&mut self, committed_tokens: &[u32]) -> Result<()> {
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            gpu.session.synchronize().map_err(|err| {
+                EngineError::Gpu(format!("Muse Prefix 보존 전 스트림 동기화 실패: {err}"))
+            })?;
+            gpu.precomputed_token = None;
+        }
+        let committed_len = self.committed_kv_len();
+        let mut tokens = committed_tokens.to_vec();
+        if tokens.len() > committed_len as usize {
+            tokens.truncate(committed_len as usize);
+        }
+        self.prefix_cache = PrefixCacheSlot {
+            valid: true,
+            tokens,
+            committed_len,
+        };
+        Ok(())
+    }
+
     fn reset_model_session(&mut self) -> Result<()> {
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Some(df) = gpu.dflash.as_mut() {
@@ -1416,12 +1629,15 @@ impl InferenceEngine {
     /// 요청/세션 종료 시 스트림을 완전히 드레인한 뒤 KV 확정 길이와
     /// DFlash2 호스트 탭 캡처 상태를 초기화한다(정상·오류·취소 공통).
     fn finish_request_cleanup(&mut self) {
+        // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
+        self.invalidate_prefix_cache();
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Err(err) = gpu.session.synchronize() {
                 eprintln!("[cancel-safe] cuStreamSynchronize 실패: {err}");
             }
             // 스트림 완료 후 호스트 측 상태를 깨끗이 초기화한다.
             gpu.precomputed_token = None;
+            gpu.drafter.reset();
             if let Some(df) = gpu.dflash.as_mut() {
                 df.reset_session();
             }
@@ -3413,6 +3629,198 @@ mod tests {
             .expect("취소 후 재요청 완료");
         assert_eq!(next.decode_toks, 8);
         assert_eq!(next.output, "xxxxxxxx");
+    }
+
+    fn long_muse_messages(content: &str) -> Vec<ChatMessage> {
+        vec![ChatMessage::user(content)]
+    }
+
+    #[test]
+    fn prefix_cache_lcp_hit_reuses_prefix_and_prefills_remainder() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(1)
+                .with_prefill_chunk_tokens(7);
+        let first_msgs = long_muse_messages(&"h".repeat(24));
+        let first = engine
+            .run_completion(&first_msgs, SamplerConfig::greedy(), false)
+            .expect("1회차 완료");
+        assert_eq!(first.cached_toks, 0);
+        assert_eq!(first.prefill_toks, 27);
+        assert_eq!(first.decode_toks, 1);
+        assert!(engine.prefix_cache.valid);
+        assert_eq!(engine.prefix_cache.committed_len, 28);
+
+        // 24개 h 접두(템플릿 포함 26토큰)만 일치하고 마지막 'i'가 추가된 프롬프트.
+        let second_msgs = long_muse_messages(&format!("{}i", "h".repeat(24)));
+        let second = engine
+            .run_completion(&second_msgs, SamplerConfig::greedy(), false)
+            .expect("2회차 완료");
+        assert_eq!(second.cached_toks, 26);
+        assert_eq!(second.prefill_toks, 2);
+        assert_eq!(second.decode_toks, 1);
+        assert_eq!(second.cached_toks + second.prefill_toks, 28);
+    }
+
+    #[test]
+    fn prefix_cache_full_mismatch_reuses_zero_tokens() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(1);
+        let first = engine
+            .run_completion(&long_muse_messages(&"h".repeat(24)), SamplerConfig::greedy(), false)
+            .expect("1회차 완료");
+        assert_eq!(first.prefill_toks, 27);
+
+        let second = engine
+            .run_completion(&long_muse_messages(&"i".repeat(24)), SamplerConfig::greedy(), false)
+            .expect("불일치 2회차 완료");
+        assert_eq!(second.cached_toks, 0);
+        assert_eq!(second.prefill_toks, 27);
+        assert_eq!(second.decode_toks, 1);
+        // 프리픽스 LCP가 16 미만이면 재사용하지 않는다.
+        assert_eq!(
+            plan_prefix_reuse(true, true, &[1; 32], 32, &[2; 32], 64, None),
+            0
+        );
+    }
+
+    #[test]
+    fn prefix_cache_lcp_equal_prompt_len_is_clamped_for_last_logit_token() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(1);
+        let msgs = long_muse_messages(&"h".repeat(24));
+        let first = engine
+            .run_completion(&msgs, SamplerConfig::greedy(), false)
+            .expect("1회차 완료");
+        assert_eq!(first.prefill_toks, 27);
+
+        let second = engine
+            .run_completion(&msgs, SamplerConfig::greedy(), false)
+            .expect("동일 프롬프트 2회차 완료");
+        // lcp == prompt_len(27)이므로 마지막 1토큰을 남겨 26으로 클램프한다.
+        assert_eq!(second.cached_toks, 26);
+        assert_eq!(second.prefill_toks, 1);
+        assert_eq!(second.decode_toks, 1);
+    }
+
+    #[test]
+    fn prefix_cache_invalidates_on_cancel_circuit_breaker_and_error_cleanup() {
+        let pack = pack_header("Muse");
+        let msgs = long_muse_messages(&"h".repeat(24));
+
+        // (a) 콜백 false(클라이언트 취소) 시 슬롯과 KV 상태를 무효화한다.
+        let mut cancelled_engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(4);
+        let cancelled = cancelled_engine
+            .run_completion_streaming(&msgs, SamplerConfig::greedy(), false, |_| false)
+            .expect("취소 완료");
+        assert_eq!(cancelled.output, "x");
+        assert!(!cancelled_engine.prefix_cache.valid);
+        assert_eq!(cancelled_engine.committed_kv_len(), 0);
+
+        // 취소 전 슬롯이 살아 있었다면 26토큰 LCP 히트가 났을 프롬프트로 검증한다.
+        let extended = long_muse_messages(&format!("{}i", "h".repeat(24)));
+        let after_cancel = cancelled_engine
+            .run_completion(&extended, SamplerConfig::greedy(), false)
+            .expect("취소 후 요청 완료");
+        assert_eq!(after_cancel.cached_toks, 0);
+        assert_eq!(after_cancel.prefill_toks, 28);
+
+        // (b) 반복 토큰 서킷 브레이커(CircuitBreaker)도 비정상 경로로 무효화한다.
+        let mut breaker_engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(100);
+        let broken = breaker_engine
+            .run_completion(&msgs, SamplerConfig::greedy(), false)
+            .expect("서킷 브레이커 완료");
+        assert_eq!(broken.decode_toks, 64);
+        assert!(!breaker_engine.prefix_cache.valid);
+        assert_eq!(breaker_engine.committed_kv_len(), 0);
+
+        // (c) 오류로 `?` 반환 시 Drop 가드가 호출하는 정리 경로도 슬롯을 지운다.
+        let mut cleanup_engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(1);
+        let ok = cleanup_engine
+            .run_completion(&msgs, SamplerConfig::greedy(), false)
+            .expect("정상 완료");
+        assert_eq!(ok.prefill_toks, 27);
+        assert!(cleanup_engine.prefix_cache.valid);
+        cleanup_engine.finish_request_cleanup();
+        assert!(!cleanup_engine.prefix_cache.valid);
+        assert_eq!(cleanup_engine.committed_kv_len(), 0);
+    }
+
+    #[test]
+    fn prefix_cache_disabled_by_env_and_builder() {
+        assert!(prefix_cache_enabled_from(None));
+        assert!(prefix_cache_enabled_from(Some("1")));
+        assert!(prefix_cache_enabled_from(Some("")));
+        assert!(!prefix_cache_enabled_from(Some("0")));
+        assert!(!prefix_cache_enabled_from(Some(" 0 ")));
+        assert!(!prefix_cache_enabled_from(Some("off")));
+        assert!(!prefix_cache_enabled_from(Some("false")));
+
+        let pack = pack_header("Muse");
+        let previous = std::env::var_os("DS_PREFIX_CACHE");
+        std::env::set_var("DS_PREFIX_CACHE", "0");
+        let mut engine = InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+            .expect("Muse 엔진 로드")
+            .with_backend(ExecutionBackend::CpuSim)
+            .with_max_new_tokens(1);
+        match previous {
+            Some(value) => std::env::set_var("DS_PREFIX_CACHE", value),
+            None => std::env::remove_var("DS_PREFIX_CACHE"),
+        }
+        assert!(!engine.prefix_cache_enabled);
+
+        let first = engine
+            .run_completion(&long_muse_messages(&"h".repeat(24)), SamplerConfig::greedy(), false)
+            .expect("비활성 1회차 완료");
+        assert_eq!(first.prefill_toks, 27);
+        assert!(!engine.prefix_cache.valid);
+        assert_eq!(engine.committed_kv_len(), 0);
+
+        let second = engine
+            .run_completion(
+                &long_muse_messages(&format!("{}i", "h".repeat(24))),
+                SamplerConfig::greedy(),
+                false,
+            )
+            .expect("비활성 2회차 완료");
+        assert_eq!(second.cached_toks, 0);
+        assert_eq!(second.prefill_toks, 28);
+
+        // 빌더 오버라이드도 동일하게 비활성화한다.
+        let disabled = InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+            .expect("Muse 엔진 로드")
+            .with_backend(ExecutionBackend::CpuSim)
+            .with_prefix_cache_enabled(false);
+        assert!(!disabled.prefix_cache_enabled);
     }
 
     #[test]

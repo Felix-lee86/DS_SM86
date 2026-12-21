@@ -322,6 +322,11 @@ impl<F: FnMut()> ScopeDropGuard<F> {
             on_drop: Some(on_drop),
         }
     }
+
+    /// 정상 완료 경로에서 정리 콜백을 실행하지 않도록 가드를 해제한다.
+    pub fn disarm(&mut self) {
+        self.on_drop = None;
+    }
 }
 
 impl<F: FnMut()> Drop for ScopeDropGuard<F> {

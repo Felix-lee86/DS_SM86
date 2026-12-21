@@ -5234,6 +5234,24 @@ impl<'a> DflashGpuState<'a> {
         self.prefill_mask = 0;
     }
 
+    /// 1-슬롯 프리픽스 재사용 시 드래프터 링을 `position`으로 되감는다.
+    ///
+    /// 현재 링 커밋 구간 `[ring_from, ring_end]` 안의 위치만 허용하며,
+    /// 캡처/프리필 누적 상태는 초기화하고 링 꼬리만 `position`으로 자른다.
+    /// `position` 이전 셀은 유지되어 잔여 토큰 프리필이 이어서 커밋된다.
+    pub fn rewind_to(&mut self, position: u32) -> bool {
+        let pos = i64::from(position);
+        if pos < self.ring_from || pos > self.ring_end {
+            return false;
+        }
+        self.ring_end = pos;
+        self.captured_rows = 0;
+        self.capture_mask = 0;
+        self.prefill_rows = 0;
+        self.prefill_mask = 0;
+        true
+    }
+
     /// 현재 링이 보유한 유효 위치 구간 `[from, end)`.
     pub fn ring_range(&self) -> (i64, i64) {
         (self.ring_from, self.ring_end)

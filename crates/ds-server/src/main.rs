@@ -593,6 +593,7 @@ fn stats_json(stats: &CompletionStats) -> Value {
         "prefill_toks": stats.prefill_toks,
         "decode_toks": stats.decode_toks,
         "cached_toks": stats.cached_toks,
+        "cached_tokens": stats.cached_toks,
         "prefill_tps": stats.prefill_tps,
         "decode_tps": stats.decode_tps,
         "cuda_graph_hits": stats.cuda_graph_hits,
@@ -617,6 +618,7 @@ fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStat
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
             "total_tokens": input_tokens + output_tokens,
+            "prompt_tokens_details": { "cached_tokens": stats.cached_toks },
         },
         "ds_sm86": stats_json(stats),
     });
@@ -1006,6 +1008,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
             "total_tokens": input_tokens + output_tokens,
+            "prompt_tokens_details": { "cached_tokens": stats.cached_toks },
         },
         "ds_sm86": stats_json(&stats),
     }))

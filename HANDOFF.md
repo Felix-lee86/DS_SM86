@@ -1,21 +1,18 @@
-# DS_SM86 HANDOFF (2026-12-21, feat/drafter-qx-rejection-sampling)
+# DS_SM86 HANDOFF (2026-12-21)
 
 ## 1. 현재 상태
-- **완료 (1순위 A: 드래프터 q(x) 반영 무손실 거절 샘플링):**
-  - `draft_sample_topkp_f32_kernel`(embed_lmhead.cu): temp>0에서 DFlash2 초안 15행의 로짓으로 Top-K(k<=64)+Softmax+Top-P q(x)를 만들고 x~q(x) 샘플링. `(token_id, prob)` Top-K 쌍을 선할당 7,680B VRAM 버퍼(`DflashGpuState.q_pairs`)에 기록, 추론 중 동적 할당 0회.
-  - `lm_head_sample_topkp_f32_kernel`: `sample_cfg[3]` q_valid + q 버퍼 포인터로 `min(1,p(x_d)/q(x_d))` 수락, 거절 시 타깃 Top-K 후보별 q 조회 후 `norm(max(0,p-q))` 재샘플링(합계<=0이면 p 폴백). q 미유효/`temp==0`/기존 폴백 경로는 100% 유지.
-  - verify_graph는 고정 q 포인터 + 16B sample_cfg H2D 갱신만 사용해 재캡처 없음, 68B Pinned D2H 유지. ptxas spill 0 B 확인(`lm_head_sample_topkp_f32_kernel` 36 regs, `draft_sample_topkp_f32_kernel` 40 regs).
-  - CPU 참조(embed_ref.rs): `sample_topkp_verify_pq_ref`, `rejection_residual_probs_ref`, `draft_sample_q_ref` 및 몬테카를로 분포 일치·점질량 대비 수락률 상승 테스트 추가.
-- **검증:** `cargo test --workspace --offline` 전 크레이트 PASS (ds-core 90, ds-cuda 165, ds-models 61, ds-pack 2, ds-server 27; Rust 경고 0).
+- **완료 (1순위 A 드래프터 $q(x)$ 거절 샘플링 + 2순위 C 1-슬롯 Prefix Caching 통합):**
+  - **1순위 A (`16139ba`):** `draft_sample_topkp_f32_kernel` (40 regs/spill 0 B) + `lm_head_sample_topkp_f32_kernel` (36 regs/spill 0 B)에 드래프터 Top-K(<=64) 7,680 B 선할당 버퍼 기반 `min(1, p/q)` 수락 및 `norm(max(0, p-q))` 잔여 재샘플링 적용 (`verify_graph` 재캡처 없음, 68B Pinned D2H 유지).
+  - **2순위 C (`feat/one-slot-prefix-caching`):** 직전 정상 완료 요청과 LCP(`lcp >= 16`) 매칭 시 `[0..lcp]` 프리필 스킵 및 KV·DFlash2 링 재사용(`DS_PREFIX_CACHE=0` 비활성 지원), 비정상 취소·오류·CircuitBreaker 시 `ScopeDropGuard`에서 캐시 슬롯 무조건 무효화.
+- **진행 중:** `main` 통합 테스트·푸시 후 Linux RTX 3090에서 자유 생성(`temp=0.6`) 수락률·속도 상승 및 멀티턴 Prefix Cache TTFT 실측.
 
 ## 2. 확정된 결정
-- 드래프터 q 버퍼는 `DflashGpuState` 로드 시 1회 `mem_alloc(7680)` 선할당하고 `uint2(token_id, prob_bits)` 쌍으로 15×64 고정 레이아웃 사용.
-- q 유효성은 `sample_cfg` 4번째 u32(q_valid)로 전달해 verify_graph 재캡처 없이 점질량/`p/q` 경로를 전환한다.
-- q(x_d)가 0 이하인 비정상 행은 기존 점질량 경로로 안전 폴백한다.
+- `temp > 0` 투기적 검증은 드래프터 분포 $q(x)$ 기반 `min(1, p/q)` 무손실 거절 샘플링을 기본으로 하며, `q` 미유효·greedy·범위 밖 옵션은 기존 경로로 폴백한다.
+- 1-슬롯 Prefix Caching은 정상 완료 시에만 보존하고, 비정상 종료 시 무조건 무효화한다.
 
 ## 3. 실패한 시도 (재시도 금지)
-- 없음(로컬 Windows에는 nvcc가 없어 mock 빌드, cubin/spill 검증은 동일망 Linux 3060에서 nvcc로 수행).
+- 점질량($q=1$) 거절 샘플링은 자유 생성에서 타깃 Top-1 확률 상한에 묶임 — 드래프터 $q(x)$ 반영으로 해결.
 
 ## 4. 다음 할 일
-- Linux RTX 3090에서 `temp=0.6, top_p=0.95, top_k=40`, `DS_SPEC_DECODE=1`로 DFlash2 p/q 수락률·분포 실측 검증.
-- `crates/ds-server` 및 Prefix Caching 작업과 병합 시 q_valid/sample_cfg ABI 충돌 여부 확인.
+- Linux RTX 3090 4중 격리 통합 실측 (`temp=0.6` 자유 생성 512tok + 요약 2K/4K + 멀티턴 4K/8K Prefix Cache Hit TTFT).
+- 3순위 B (M=16 Verify 압축: Split-KV/FlashDecoding + 커널 융합 + DFlash2 CUDA Graph화) 착수.
