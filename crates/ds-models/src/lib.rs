@@ -4,10 +4,17 @@
 
 pub mod contract;
 pub mod engine;
+pub mod guards;
 pub mod models;
 pub mod spec_decode;
 
 pub use engine::{
-    muse_decode_graph_eligible, muse_gpu_available, CompletionStats, ExecutionBackend,
-    InferenceEngine, LoadedPackInfo,
+    muse_decode_graph_eligible, muse_gpu_available, muse_verify_graph_eligible, CompletionStats,
+    ExecutionBackend, InferenceEngine, LoadedPackInfo,
 };
+pub use guards::{
+    first_non_finite_logit, max_repeat_token_limit, parse_max_repeat_token,
+    reject_non_finite_logits, DecodeOutputFilter, RepeatTokenGuard, ScopeDropGuard,
+    StopReason, StopSequenceFilter, TokenFlow, DEFAULT_MAX_REPEAT_TOKEN,
+};
+pub use spec_decode::gpu_spec_verify_enabled;

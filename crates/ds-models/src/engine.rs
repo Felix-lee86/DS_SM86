@@ -10,7 +10,7 @@ use std::time::Instant;
 use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, GenerationArena as _,
     LegoKvCache, PackHeader, Result, Sampler as CoreSampler, SamplerConfig, SpeculativeVerifier,
-    Tokenizer, Utf8StreamDecoder, WeightPack,
+    Tokenizer, WeightPack,
 };
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
@@ -24,12 +24,16 @@ use ds_cuda::{
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
+use crate::guards::{
+    max_repeat_token_limit, reject_non_finite_logits, DecodeOutputFilter, ScopeDropGuard,
+    StopReason, TokenFlow,
+};
 use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionState};
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::spec_decode::{
-    committed_spec_tokens, effective_draft_tokens, spec_decode_enabled,
+    committed_spec_tokens, effective_draft_tokens, gpu_spec_verify_enabled, spec_decode_enabled,
     verify_greedy_argmax_ids, DflashDrafter,
 };
 
@@ -403,6 +407,8 @@ pub struct InferenceEngine {
     model_sampler: ContractSampler,
     max_new_tokens: usize,
     prefill_chunk_tokens: usize,
+    /// 요청별 스톱 문자열 시퀀스(빈 문자열은 무시).
+    stop_sequences: Vec<String>,
     /// 첫 디코드 스텝 로짓 진단 로그(`DS_DEBUG_LOGITS=1`)를 이미 출력했는지.
     debug_logits_logged: bool,
     /// `DS_DEBUG_SPEC=1` 창별 누적 통계(수락률·초안/검증 시간).
@@ -485,6 +491,7 @@ impl InferenceEngine {
             model_sampler: ContractSampler::default(),
             max_new_tokens: 16,
             prefill_chunk_tokens: 2048,
+            stop_sequences: Vec::new(),
             debug_logits_logged: false,
             spec_debug_windows: 0,
             spec_debug_accepted: 0,
@@ -516,6 +523,38 @@ impl InferenceEngine {
     /// 현재 기본 최대 신규 토큰 수.
     pub fn max_new_tokens(&self) -> usize {
         self.max_new_tokens
+    }
+
+    /// 요청별 스톱 문자열 시퀀스를 설정한다(빈 시퀀스는 무시).
+    pub fn with_stop_sequences<I, S>(mut self, sequences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.stop_sequences = sequences
+            .into_iter()
+            .map(Into::into)
+            .filter(|sequence| !sequence.is_empty())
+            .collect();
+        self
+    }
+
+    /// 스톱 문자열 시퀀스를 런타임에 교체한다.
+    pub fn set_stop_sequences<I, S>(&mut self, sequences: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.stop_sequences = sequences
+            .into_iter()
+            .map(Into::into)
+            .filter(|sequence| !sequence.is_empty())
+            .collect();
+    }
+
+    /// 현재 스톱 문자열 시퀀스.
+    pub fn stop_sequences(&self) -> &[String] {
+        &self.stop_sequences
     }
 
     /// 요청별 최대 신규 토큰 수를 덮어쓴다.
@@ -615,6 +654,11 @@ impl InferenceEngine {
         if self.kind != ModelKind::Muse || self.backend != ExecutionBackend::CudaSm86 {
             return Ok(());
         }
+        let engine_ptr: *mut Self = self;
+        let _warmup_cleanup_guard = ScopeDropGuard::new(move || {
+            // SAFETY: 가드는 이 함수 스코프 안에서만 살며, 종료 시점에만 self를 복원한다.
+            unsafe { (&mut *engine_ptr).finish_request_cleanup() };
+        });
         {
             let Self {
                 muse_gpu,
@@ -637,7 +681,6 @@ impl InferenceEngine {
             let _ = gpu_dflash_proposals(gpu, root, 0, drafts.len());
             let _ = run_muse_gpu_spec_window(gpu, plan, 0, root, &drafts, verifier)?;
         }
-        self.reset_model_session()?;
         Ok(())
     }
 
@@ -698,7 +741,13 @@ impl InferenceEngine {
     }
 
     /// 로짓을 현재 샘플러 설정으로 샘플링한다.
+    ///
+    /// NaN/Inf 로짓이면 경고를 남기고 생성을 중단하는 대신 안전 토큰 `0`을
+    /// 반환한다(디코드 루프는 [`reject_non_finite_logits`]로 즉시 중단한다).
     pub fn sample_logits(&mut self, logits: &mut [f32]) -> u32 {
+        if reject_non_finite_logits("sample_logits", logits) {
+            return 0;
+        }
         self.sampler.sample(logits)
     }
 
@@ -748,6 +797,14 @@ impl InferenceEngine {
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             gpu.precomputed_token = None;
         }
+        // 정상 반환·오류(`?`)·취소/panic(drop) 어느 경로로 끝나든
+        // 스트림 동기화 완료 후 KV seq_len/DFlash 호스트 캡처 상태를 정리한다.
+        let engine_ptr: *mut Self = self;
+        let _request_cleanup_guard = ScopeDropGuard::new(move || {
+            // SAFETY: 가드는 이 함수보다 오래 살지 않으며 `self`의 가변 대여가
+            // 유효한 동안 스코프 종료 시점에만 `&mut InferenceEngine`을 복원한다.
+            unsafe { (&mut *engine_ptr).finish_request_cleanup() };
+        });
         self.sampler = CoreSampler::new(sampler_cfg);
         self.verifier = SpeculativeVerifier::new(sampler_cfg);
         self.model_sampler = ContractSampler {
@@ -817,9 +874,13 @@ impl InferenceEngine {
         }
         let prefill_secs = prefill_started.elapsed().as_secs_f64();
 
-        // 4) 디코드 루프: 스텝 창 확정 → 스톱 검사 → UTF-8 스트리밍 방출.
+        // 4) 디코드 루프: 스텝 창 확정 → 순차 스톱/UTF-8 필터 → 스트리밍 방출.
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
-        let mut decoder = Utf8StreamDecoder::new();
+        let mut output_filter = DecodeOutputFilter::new(
+            stop_ids,
+            self.stop_sequences.clone(),
+            max_repeat_token_limit(),
+        );
         let mut output = String::new();
         let mut decode_toks = 0usize;
         let decode_started = Instant::now();
@@ -833,30 +894,44 @@ impl InferenceEngine {
                 break;
             }
 
-            let mut hit_stop = false;
+            let mut stop_all = false;
             for token in window.tokens {
-                if stop_ids.contains(&token) {
-                    hit_stop = true;
-                    break;
-                }
-                let token_bytes = self.tokenizer.token_bytes(token, true)?;
-                decode_toks += 1;
-                if let Some(bytes) = token_bytes {
-                    let piece = decoder.push(&bytes);
-                    if !piece.is_empty() {
-                        output.push_str(&piece);
-                        on_text(&piece);
+                let token_bytes = if output_filter.is_stop_token(token) {
+                    None
+                } else {
+                    self.tokenizer.token_bytes(token, true)?
+                };
+                match output_filter.push_token(token, token_bytes.as_deref()) {
+                    TokenFlow::Continue(piece) => {
+                        decode_toks += 1;
+                        if !piece.is_empty() {
+                            output.push_str(&piece);
+                            on_text(&piece);
+                        }
+                    }
+                    TokenFlow::Stop { emitted, reason } => {
+                        if !emitted.is_empty() {
+                            output.push_str(&emitted);
+                            on_text(&emitted);
+                        }
+                        // 스톱 토큰은 확정 토큰 수에 포함하지 않고, 스톱 시퀀스나
+                        // 서킷 브레이커로 소비된 토큰은 1개로 집계한다.
+                        if reason != StopReason::StopToken {
+                            decode_toks += 1;
+                        }
+                        stop_all = true;
+                        break;
                     }
                 }
                 if decode_toks >= self.max_new_tokens {
                     break;
                 }
             }
-            if hit_stop {
+            if stop_all {
                 break;
             }
         }
-        let tail = decoder.finish();
+        let tail = output_filter.finish();
         if !tail.is_empty() {
             output.push_str(&tail);
             on_text(&tail);
@@ -1016,6 +1091,16 @@ impl InferenceEngine {
                         "Muse GPU 로짓 버퍼가 비어 있음".into(),
                     ));
                 }
+                let argmax_fast = gpu_argmax_fast_path(&sampler.config);
+                if !argmax_fast
+                    && reject_non_finite_logits(
+                        "muse_decode_sample",
+                        &gpu.logits_host[..sample_len],
+                    )
+                {
+                    // 비유한 로짓은 회로 차단기로 즉시 생성을 중단한다(토큰 미확정).
+                    return Ok(ds_core::CommittedWindow::default());
+                }
                 let debug_env_enabled = debug_logits_env_enabled();
                 let debug_env = !*debug_logits_logged && debug_env_enabled;
                 let debug_snapshot = if debug_env {
@@ -1023,7 +1108,6 @@ impl InferenceEngine {
                 } else {
                     None
                 };
-                let argmax_fast = gpu_argmax_fast_path(&sampler.config);
                 let next_token = if argmax_fast {
                     match gpu.precomputed_token.take() {
                         Some(token) => token,
@@ -1058,7 +1142,7 @@ impl InferenceEngine {
                 )
                 .min(15);
                 let spec_active = spec_decode_enabled()
-                    && sampler.config.is_greedy()
+                    && gpu_spec_verify_enabled(&sampler.config)
                     && draft_k > 0;
                 if spec_active {
                     let draft_started = Instant::now();
@@ -1069,14 +1153,17 @@ impl InferenceEngine {
                         .propose_gpu_or_fallback(next_token, draft_k, || gpu_drafts);
                     let draft_ms = draft_started.elapsed().as_secs_f64() * 1000.0;
                     let verify_started = Instant::now();
-                    let verified = run_muse_gpu_spec_window(
+                    let verified = match run_muse_gpu_spec_window(
                         gpu,
                         plan,
                         position,
                         next_token,
                         &drafts,
                         verifier,
-                    )?;
+                    )? {
+                        Some(verified) => verified,
+                        None => return Ok(ds_core::CommittedWindow::default()),
+                    };
                     let verify_ms = verify_started.elapsed().as_secs_f64() * 1000.0;
                     let committed = committed_spec_tokens(next_token, &verified);
                     let commit_rows = verified.accepted_len as u32 + 1;
@@ -1243,6 +1330,33 @@ impl InferenceEngine {
             _ => Err(EngineError::InvalidConfig(
                 "모델 가중치와 실행 계획 불일치".into(),
             )),
+        }
+    }
+
+    /// 요청/세션 종료 시 스트림을 완전히 드레인한 뒤 KV 확정 길이와
+    /// DFlash2 호스트 탭 캡처 상태를 초기화한다(정상·오류·취소 공통).
+    fn finish_request_cleanup(&mut self) {
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            if let Err(err) = gpu.session.synchronize() {
+                eprintln!("[cancel-safe] cuStreamSynchronize 실패: {err}");
+            }
+            // 스트림 완료 후 호스트 측 상태를 깨끗이 초기화한다.
+            gpu.precomputed_token = None;
+            if let Some(df) = gpu.dflash.as_mut() {
+                df.reset_session();
+            }
+        }
+        match &mut self.runtime {
+            ModelRuntime::Muse { state, .. } => {
+                if let Err(err) = <MuseGlimmer as ModelArch>::reset_session(state) {
+                    eprintln!("[cancel-safe] Muse KV 세션 초기화 실패: {err}");
+                }
+            }
+            ModelRuntime::Mistral5Nano { state, .. } => {
+                if let Err(err) = <Mistral5Nano as ModelArch>::reset_session(state) {
+                    eprintln!("[cancel-safe] Nano KV 세션 초기화 실패: {err}");
+                }
+            }
         }
     }
 }
@@ -1687,6 +1801,16 @@ fn muse_cuda_graph_enabled() -> bool {
     std::env::var("DS_CUDA_GRAPH").ok().as_deref() != Some("0")
 }
 
+/// Near KV 구간의 `[position, position + rows)`가 경계 밖으로 넘치지 않는지.
+fn near_kv_window_in_bounds(position: u32, near_cells: u32, rows: u32) -> bool {
+    if near_cells == 0 || position >= near_cells {
+        return false;
+    }
+    position
+        .checked_add(rows)
+        .is_some_and(|end| end <= near_cells)
+}
+
 /// Near KV 구간의 M=1 디코드 스텝이 그래프 캡처/재생 대상인지 판정한다.
 pub fn muse_decode_graph_eligible(
     position: u32,
@@ -1694,17 +1818,22 @@ pub fn muse_decode_graph_eligible(
     rows: u32,
     far_needed: bool,
 ) -> bool {
-    rows == 1 && !far_needed && near_cells > 0 && position < near_cells
+    rows == 1 && !far_needed && near_kv_window_in_bounds(position, near_cells, rows)
 }
 
 /// Near KV 구간의 M=16 검증창이 전용 CUDA Graph 캡처/재생 대상인지 판정한다.
+///
+/// `position + rows > near_cells`(예: `pos + 16 > 32768`)이면 그래프 진입을
+/// 차단해 즉시 Far KV/eager 경로로 폴백한다.
 pub fn muse_verify_graph_eligible(
     position: u32,
     near_cells: u32,
     rows: u32,
     far_needed: bool,
 ) -> bool {
-    rows == MUSE_VERIFY_GRAPH_ROWS && !far_needed && near_cells > 0 && position < near_cells
+    rows == MUSE_VERIFY_GRAPH_ROWS
+        && !far_needed
+        && near_kv_window_in_bounds(position, near_cells, rows)
 }
 
 /// 배치 프리필 적격 판정: 두 토큰 이상이고 배치를 허용한 경우에 사용한다.
@@ -1969,7 +2098,8 @@ fn run_muse_gpu_token(
     };
 
     let near_cells = bindings0.far_at;
-    let far_needed = meta.max_pos >= near_cells;
+    let far_needed = meta.max_pos >= near_cells
+        || !near_kv_window_in_bounds(position, near_cells, meta.valid_rows);
     let graph_eligible = !debug_trace
         && muse_cuda_graph_enabled()
         && !gpu.graph_capture_failed
@@ -2286,7 +2416,7 @@ fn run_muse_gpu_spec_window(
     root_token: u32,
     drafts: &[u32],
     verifier: &SpeculativeVerifier,
-) -> Result<ds_core::VerifyResult> {
+) -> Result<Option<ds_core::VerifyResult>> {
     if !gpu.weights_loaded() {
         return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
     }
@@ -2364,7 +2494,8 @@ fn run_muse_gpu_spec_window(
     // DS_DEBUG_LOGITS 진단 모드에서는 기존 전체 로짓 D2H 경로를 유지한다.
     let greedy_argmax = verifier.config.is_greedy() && !debug_logits_env_enabled();
     let near_cells = bindings0.far_at;
-    let far_needed = meta.max_pos >= near_cells;
+    let far_needed = meta.max_pos >= near_cells
+        || !near_kv_window_in_bounds(position, near_cells, rows);
     let verify_graph_eligible = greedy_argmax
         && muse_cuda_graph_enabled()
         && !gpu.verify_graph_capture_failed
@@ -2647,6 +2778,12 @@ fn run_muse_gpu_spec_window(
                     &gpu.logits_host[start..start + sample_len]
                 })
                 .collect();
+            if reject_non_finite_logits(
+                "muse_verify_logits_batch",
+                &gpu.logits_host[..host_len],
+            ) {
+                return Ok(None);
+            }
             verifier.verify_greedy(&target_logits, drafts)
         }
     };
@@ -2687,7 +2824,7 @@ fn run_muse_gpu_spec_window(
         gpu.logits_host.copy_within(src..src + stride, 0);
         gpu.precomputed_token = None;
     }
-    Ok(verified)
+    Ok(Some(verified))
 }
 
 fn validate_muse_gpu_layers(position: u32) -> Result<()> {
@@ -2963,11 +3100,103 @@ mod tests {
     fn verify_graph_eligibility_is_near_m16_only() {
         assert!(muse_verify_graph_eligible(0, 32_768, 16, false));
         assert!(muse_verify_graph_eligible(32_752, 32_768, 16, false));
+        // pos + 16 > near_kv_limit(32,768) 경계는 그래프 진입을 차단한다.
+        assert!(!muse_verify_graph_eligible(32_753, 32_768, 16, false));
+        assert!(!muse_verify_graph_eligible(32_760, 32_768, 16, false));
+        assert!(!muse_verify_graph_eligible(u32::MAX - 1, u32::MAX, 16, false));
         assert!(!muse_verify_graph_eligible(32_768, 32_768, 16, true));
         assert!(!muse_verify_graph_eligible(10, 32_768, 1, false));
         assert!(!muse_verify_graph_eligible(10, 32_768, 15, false));
         assert!(!muse_verify_graph_eligible(10, 32_768, 17, false));
         assert!(!muse_verify_graph_eligible(10, 0, 16, false));
+    }
+
+    #[test]
+    fn repeat_token_circuit_breaker_stops_decode_after_64_repeats() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_max_new_tokens(100);
+        let stats = engine
+            .run_completion(&[ChatMessage::user("hi")], SamplerConfig::greedy(), false)
+            .expect("반복 서킷 브레이커 완료");
+        let limit = crate::guards::DEFAULT_MAX_REPEAT_TOKEN.min(engine.max_context());
+        assert_eq!(stats.decode_toks, limit);
+        assert_eq!(stats.output.len(), limit);
+        assert_eq!(stats.output, "x".repeat(limit));
+    }
+
+    #[test]
+    fn stop_sequence_stops_multi_token_window_and_flushes_unmatched_pending_tail() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_max_new_tokens(10)
+                .with_stop_sequences(["xx"]);
+        assert_eq!(engine.stop_sequences(), &["xx".to_string()]);
+        let stats = engine
+            .run_completion(&[ChatMessage::user("hi")], SamplerConfig::greedy(), false)
+            .expect("스톱 시퀀스 완료");
+        assert_eq!(stats.output, "");
+        assert_eq!(stats.decode_toks, 2);
+
+        // 스톱 접두가 매칭되지 않고 끝나면 보류분을 잃지 않고 방출한다.
+        let mut pending_engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_max_new_tokens(2)
+                .with_stop_sequences(["xxy"]);
+        let stats = pending_engine
+            .run_completion(&[ChatMessage::user("hi")], SamplerConfig::greedy(), false)
+            .expect("보류분 방출 완료");
+        assert_eq!(stats.output, "xx");
+        assert_eq!(stats.decode_toks, 2);
+        pending_engine.set_stop_sequences(Vec::<String>::new());
+        assert!(pending_engine.stop_sequences().is_empty());
+    }
+
+    #[test]
+    fn non_finite_logits_are_rejected_at_sampling_stage() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드");
+        let mut nan_logits = vec![f32::NAN, 10.0, 1.0];
+        assert_eq!(engine.sample_logits(&mut nan_logits), 0);
+        let mut inf_logits = vec![1.0, f32::INFINITY, 2.0];
+        assert_eq!(engine.sample_logits(&mut inf_logits), 0);
+        let mut finite = vec![0.1, 0.9, 0.2];
+        assert_eq!(engine.sample_logits(&mut finite), 1);
+    }
+
+    #[test]
+    fn cancel_safe_cleanup_and_spec_sync_guards_are_wired() {
+        let src = include_str!("engine.rs");
+        assert!(src.contains("ScopeDropGuard::new"));
+        assert!(src.contains("finish_request_cleanup"));
+        assert!(src.contains("gpu.session.synchronize()"));
+        assert!(src.contains("df.reset_session()"));
+        // 동기화 완료 후 KV/DFlash 상태가 정리되는 순서인지 확인한다.
+        let fn_start = src.find("fn finish_request_cleanup").unwrap();
+        let fn_end = src[fn_start..]
+            .find("\n}")
+            .map(|off| fn_start + off)
+            .unwrap();
+        let body = &src[fn_start..fn_end];
+        let sync_pos = body.find("gpu.session.synchronize()").unwrap();
+        let dflash_pos = body.find("df.reset_session()").unwrap();
+        let kv_pos = body.find("<MuseGlimmer as ModelArch>::reset_session").unwrap();
+        assert!(sync_pos < dflash_pos && sync_pos < kv_pos);
+        assert!(src.contains("reject_non_finite_logits"));
+        assert!(src.contains("gpu_spec_verify_enabled"));
+        assert!(src.contains("near_kv_window_in_bounds"));
+        let cuda_src = include_str!("../../ds-cuda/src/muse_gpu_exec.rs");
+        assert!(cuda_src.contains("self.stream.synchronize()?;"));
     }
 
     #[test]

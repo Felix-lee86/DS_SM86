@@ -28,6 +28,15 @@ pub fn spec_decode_enabled() -> bool {
     spec_decode_enabled_from(std::env::var("DS_SPEC_DECODE").ok().as_deref())
 }
 
+/// GPU M=16 검증창(그래프 argmax 투기적 디코드) 활성 정책.
+///
+/// 분포 왜곡 없이 무손실 검증이 가능한 greedy(argmax)에서만 활성화한다.
+/// `temperature > 0`(또는 비유한 온도)은 투기적 검증을 비활성화하고
+/// 단일 토큰 무손실 샘플링 경로로 안전 폴백한다.
+pub fn gpu_spec_verify_enabled(config: &ds_core::SamplerConfig) -> bool {
+    config.is_greedy()
+}
+
 /// 요청 초안 수를 모델 계약(최대 16)과 남은 컨텍스트 범위로 제한한다.
 ///
 /// `position`은 현재 확정 KV 길이(루트 위치)이며, 검증 배치의 마지막 위치는
@@ -375,5 +384,65 @@ mod tests {
         // 대상 행이 초안 수+1보다 짧으면 안전하게 None.
         assert!(verify_greedy_argmax_ids(&drafts, &[3, 4, 5, 6]).is_none());
         assert!(verify_greedy_argmax_ids(&[], &[7]).is_some());
+    }
+
+    #[test]
+    fn temp_gt_zero_disables_gpu_spec_window_and_keeps_lossless_randomized_fallback() {
+        use ds_core::{sample_logits, SamplerConfig, SamplerRng, SpeculativeVerifier};
+
+        // greedy만 GPU M=16 검증창을 활성화한다(비유한 온도는 코어 계약상 greedy).
+        assert!(gpu_spec_verify_enabled(&SamplerConfig::greedy()));
+        for temperature in [0.01f32, 0.7, 1.0, 100.0] {
+            let cfg = SamplerConfig {
+                temperature,
+                top_k: 0,
+                top_p: 1.0,
+                seed: 1,
+            };
+            assert!(!gpu_spec_verify_enabled(&cfg), "temperature={temperature}");
+        }
+
+        // temp > 0의 손실 없는 rejection sampling 계약을 몬테카를로로 회귀 검증한다.
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 17,
+        };
+        let verifier = SpeculativeVerifier::new(config);
+        // 타깃 분포 p = [1/6, 2/6, 3/6].
+        let target_pos = vec![0.0f32, 2.0f32.ln(), 3.0f32.ln()];
+        let bonus = vec![0.0f32; 3];
+        let target = vec![target_pos.clone(), bonus];
+        // 초안 분포 q = [4/6, 1/6, 1/6].
+        let draft = vec![vec![4.0f32.ln(), 0.0, 0.0]];
+
+        let samples = 24_000usize;
+        let mut counts = [0usize; 3];
+        let mut rng = config.rng();
+        let mut draft_rng = SamplerRng::from_seed(991);
+        for _ in 0..samples {
+            let mut draft_logits = draft[0].clone();
+            let draft_token = sample_logits(&mut draft_logits, &config, &mut draft_rng);
+            let result = verifier.verify_stochastic(&target, &draft, &[draft_token], &mut rng);
+            let first_token = if result.accepted_len > 0 {
+                result.accepted_tokens[0]
+            } else {
+                result.bonus_token
+            };
+            counts[first_token as usize] += 1;
+        }
+        let expected = [
+            samples as f64 / 6.0,
+            samples as f64 * 2.0 / 6.0,
+            samples as f64 * 3.0 / 6.0,
+        ];
+        let tolerance = samples as f64 * 0.03;
+        for i in 0..3 {
+            assert!(
+                (counts[i] as f64 - expected[i]).abs() <= tolerance,
+                "토큰 {i} 분포 왜곡: counts={counts:?}, expected={expected:?}"
+            );
+        }
     }
 }
