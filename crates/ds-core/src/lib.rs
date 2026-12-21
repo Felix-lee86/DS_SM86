@@ -8,6 +8,7 @@ pub mod config;
 pub mod cpu_moe;
 pub mod basalt_pack;
 pub mod ds86_pack;
+pub mod fitq_pack;
 pub mod error;
 pub mod gguf_pack;
 pub mod lego_kv;
