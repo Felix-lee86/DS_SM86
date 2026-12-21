@@ -712,3 +712,367 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
         out[q_idx] = acc * inv_l;
     }
 }
+
+// ===== Split-KV(FlashDecoding) 검증/디코드 어텐션 =====
+// M=1..16, head_dim=128, GQA 그룹(1..32)에서 KV 시퀀스를 16개 split으로
+// 나눠 여러 CTA가 부분 (m_i, l_i, o_i)를 계산하고 리덕션 커널이 합산한다.
+// 한 CTA가 (row, kv_head, split)을 맡고, GQA 그룹의 Q 헤드마다 워프 1개가
+// 같은 KV 셀을 읽어 L1에서 KV 트래픽을 공유한다. 선할당 스크래치 레이아웃은
+// Rust `attn_ref.rs`의 상수와 1:1로 맞춘다.
+
+#define ATTN_SPLITKV_MAX_ROWS 16
+#define ATTN_SPLITKV_MAX_Q_HEADS 32
+#define ATTN_SPLITKV_SPLITS 16
+#define ATTN_SPLITKV_MIN_KV_LEN 512
+#define ATTN_SPLITKV_HEAD_DIM 128
+#define ATTN_SPLITKV_O_FLOATS \
+    (ATTN_SPLITKV_MAX_ROWS * ATTN_SPLITKV_MAX_Q_HEADS * ATTN_SPLITKV_SPLITS * ATTN_SPLITKV_HEAD_DIM)
+#define ATTN_SPLITKV_STATS_FLOATS \
+    (ATTN_SPLITKV_MAX_ROWS * ATTN_SPLITKV_MAX_Q_HEADS * ATTN_SPLITKV_SPLITS)
+
+__device__ __forceinline__ void attn_splitkv_range(
+    int64_t kv_len, int32_t split, int64_t& start, int64_t& end
+) {
+    if (kv_len < ATTN_SPLITKV_MIN_KV_LEN) {
+        if (split == 0) {
+            start = 0;
+            end = kv_len;
+        } else {
+            start = 0;
+            end = 0;
+        }
+        return;
+    }
+    const int64_t per =
+        (kv_len + static_cast<int64_t>(ATTN_SPLITKV_SPLITS) - 1) /
+        static_cast<int64_t>(ATTN_SPLITKV_SPLITS);
+    start = static_cast<int64_t>(split) * per;
+    if (start > kv_len) {
+        start = kv_len;
+    }
+    end = start + per;
+    if (end > kv_len) {
+        end = kv_len;
+    }
+}
+
+template <bool Ring>
+__device__ __forceinline__ const uint8_t* attn_splitkv_cell(
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    int32_t rows,
+    int32_t committed,
+    int64_t valid_end,
+    int64_t near_cells,
+    int64_t far_stage_cells,
+    int64_t ring_cells,
+    int64_t j,
+    int32_t cell_bytes
+) {
+    if (Ring) {
+        if (scratch != nullptr && j >= static_cast<int64_t>(committed)) {
+            const int64_t idx = j - static_cast<int64_t>(committed);
+            if (idx < 0 || idx >= static_cast<int64_t>(rows)) {
+                return nullptr;
+            }
+            return scratch + idx * static_cast<int64_t>(cell_bytes);
+        }
+        if (j < 0 || j >= static_cast<int64_t>(committed)) {
+            return nullptr;
+        }
+        return hist0 + (j % ring_cells) * static_cast<int64_t>(cell_bytes);
+    }
+    if (j < valid_end) {
+        if (j < near_cells) {
+            if (hist0 == nullptr) {
+                return nullptr;
+            }
+            return hist0 + j * static_cast<int64_t>(cell_bytes);
+        }
+        if (j < near_cells + far_stage_cells) {
+            if (far == nullptr) {
+                return nullptr;
+            }
+            return far + (j - near_cells) * static_cast<int64_t>(cell_bytes);
+        }
+        return nullptr;
+    }
+    if (scratch != nullptr && j >= static_cast<int64_t>(committed)) {
+        const int64_t idx = j - static_cast<int64_t>(committed);
+        if (idx < 0 || idx >= static_cast<int64_t>(rows)) {
+            return nullptr;
+        }
+        return scratch + idx * static_cast<int64_t>(cell_bytes);
+    }
+    return nullptr;
+}
+
+template <bool Ring>
+__device__ __forceinline__ void attn_splitkv_scan(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    const int32_t* __restrict__ positions,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t ring_cells,
+    int32_t swa_window,
+    int32_t near_cells,
+    int32_t far_stage_cells,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    const int32_t split = static_cast<int32_t>(blockIdx.x);
+    const int32_t kv_head = static_cast<int32_t>(blockIdx.y);
+    const int32_t row = static_cast<int32_t>(blockIdx.z);
+    if (split >= ATTN_SPLITKV_SPLITS || row >= rows || row >= ATTN_SPLITKV_MAX_ROWS ||
+        kv_head < 0 || kv_head >= num_kv_heads || num_q_heads <= 0 ||
+        num_q_heads > ATTN_SPLITKV_MAX_Q_HEADS ||
+        (num_q_heads % num_kv_heads) != 0 || positions == nullptr || partials == nullptr) {
+        return;
+    }
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+    const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+    const int32_t group = num_q_heads / num_kv_heads;
+    if (warp >= group) {
+        return;
+    }
+    const int32_t q_head = kv_head * group + warp;
+    if (q_head >= num_q_heads) {
+        return;
+    }
+    const int32_t pos = positions[row];
+    if (pos < 0) {
+        return;
+    }
+    // CUDA Graph 호환: committed_len == -1이면 device positions에서 유도한다.
+    const int32_t committed = (committed_len < 0)
+        ? ((rows > 1) ? positions[0] : pos + 1)
+        : committed_len;
+
+    int64_t key_start = 0;
+    int64_t key_end = -1;
+    if (Ring) {
+        int64_t lo = static_cast<int64_t>(pos) - static_cast<int64_t>(swa_window) + 1;
+        if (lo < 0) {
+            lo = 0;
+        }
+        int64_t ring_lo =
+            static_cast<int64_t>(committed) - static_cast<int64_t>(ring_cells);
+        if (ring_lo < 0) {
+            ring_lo = 0;
+        }
+        if (lo < ring_lo) {
+            lo = ring_lo;
+        }
+        key_start = lo;
+        key_end = static_cast<int64_t>(pos);
+    } else {
+        const int64_t capacity =
+            static_cast<int64_t>(near_cells) + static_cast<int64_t>(far_stage_cells);
+        int64_t valid_end = static_cast<int64_t>(committed);
+        const int64_t causal_end = static_cast<int64_t>(pos) + 1;
+        if (valid_end > causal_end) {
+            valid_end = causal_end;
+        }
+        if (valid_end > capacity) {
+            valid_end = capacity;
+        }
+        if (valid_end < 0) {
+            valid_end = 0;
+        }
+        key_start = 0;
+        if (scratch != nullptr && pos >= committed) {
+            key_end = static_cast<int64_t>(pos);
+        } else {
+            key_end = valid_end - 1;
+        }
+    }
+    const int64_t kv_len = (key_end >= key_start) ? (key_end - key_start + 1) : 0;
+    int64_t range_start = 0;
+    int64_t range_end = 0;
+    attn_splitkv_range(kv_len, split, range_start, range_end);
+
+    const int64_t head_idx =
+        (static_cast<int64_t>(row) * num_q_heads + q_head) * ATTN_SPLITKV_SPLITS + split;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m = -INFINITY;
+    float l = 0.0f;
+    if (range_start < range_end) {
+        const int64_t q_vec_idx =
+            (static_cast<int64_t>(row) * num_q_heads + q_head) * 32 + lane;
+        const float4 query = reinterpret_cast<const float4*>(q)[q_vec_idx];
+        const int32_t sg = kv_head * 2 + (lane >> 4);
+        const int32_t offset = 8 * num_kv_heads + kv_head * ATTN_SPLITKV_HEAD_DIM + 4 * lane;
+        int64_t valid_end = 0;
+        if (!Ring) {
+            valid_end = static_cast<int64_t>(committed);
+            const int64_t causal_end = static_cast<int64_t>(pos) + 1;
+            if (valid_end > causal_end) {
+                valid_end = causal_end;
+            }
+            const int64_t capacity =
+                static_cast<int64_t>(near_cells) + static_cast<int64_t>(far_stage_cells);
+            if (valid_end > capacity) {
+                valid_end = capacity;
+            }
+            if (valid_end < 0) {
+                valid_end = 0;
+            }
+        }
+        const int64_t ring_cells_i64 = static_cast<int64_t>(ring_cells);
+        const int64_t near_cells_i64 = static_cast<int64_t>(near_cells);
+        const int64_t far_stage_i64 = static_cast<int64_t>(far_stage_cells);
+        for (int64_t k = range_start; k < range_end; ++k) {
+            const int64_t j = key_start + k;
+            const uint8_t* cell = attn_splitkv_cell<Ring>(
+                hist0, far, scratch, rows, committed, valid_end, near_cells_i64,
+                far_stage_i64, ring_cells_i64, j, cell_bytes);
+            if (cell == nullptr) {
+                continue;
+            }
+            const __half* scales = reinterpret_cast<const __half*>(cell);
+            const float sk = __half2float(scales[sg]);
+            const float sv = __half2float(scales[2 * num_kv_heads + sg]);
+            const char4 kc = *reinterpret_cast<const char4*>(cell + offset);
+            const char4 vc =
+                *reinterpret_cast<const char4*>(cell + offset + ATTN_SPLITKV_HEAD_DIM * num_kv_heads);
+            const float score = attn_warp_reduce_sum(
+                (query.x * kc.x + query.y * kc.y + query.z * kc.z + query.w * kc.w) * sk);
+            const float next = fmaxf(m, score);
+            const float alpha = __expf(m - next);
+            const float prob = __expf(score - next);
+            l = l * alpha + prob;
+            const float beta = prob * sv;
+            v.x = v.x * alpha + beta * static_cast<float>(vc.x);
+            v.y = v.y * alpha + beta * static_cast<float>(vc.y);
+            v.z = v.z * alpha + beta * static_cast<float>(vc.z);
+            v.w = v.w * alpha + beta * static_cast<float>(vc.w);
+            m = next;
+        }
+    }
+    float* p_o = partials + head_idx * ATTN_SPLITKV_HEAD_DIM;
+    reinterpret_cast<float4*>(p_o)[lane] = v;
+    if (lane == 0) {
+        float* p_m = partials + ATTN_SPLITKV_O_FLOATS + head_idx;
+        float* p_l =
+            partials + ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + head_idx;
+        *p_m = m;
+        *p_l = l;
+    }
+}
+
+extern "C" __global__ void attn_swa_splitkv_i8_kernel(
+    const float* __restrict__ q,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ kv_ring,
+    const uint8_t* __restrict__ kv_scratch,
+    const int32_t* __restrict__ positions,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t ring_cells,
+    int32_t swa_window,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    if (out == nullptr || kv_ring == nullptr || head_dim != ATTN_SPLITKV_HEAD_DIM ||
+        ring_cells <= 0 || swa_window <= 0 || cell_bytes <= 0 || (cell_bytes & 15) != 0) {
+        return;
+    }
+    attn_splitkv_scan<true>(
+        q, kv_ring, nullptr, kv_scratch, positions, partials, rows, num_q_heads,
+        num_kv_heads, ring_cells, swa_window, 0, 0, committed_len, cell_bytes);
+}
+
+extern "C" __global__ void attn_global_splitkv_i8_kernel(
+    const float* __restrict__ q,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ kv_near,
+    const uint8_t* __restrict__ kv_far_staged,
+    const uint8_t* __restrict__ kv_scratch,
+    const int32_t* __restrict__ positions,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t near_cells,
+    int32_t far_stage_cells,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    if (out == nullptr || head_dim != ATTN_SPLITKV_HEAD_DIM || near_cells < 0 ||
+        far_stage_cells < 0 || cell_bytes <= 0 || (cell_bytes & 15) != 0) {
+        return;
+    }
+    attn_splitkv_scan<false>(
+        q, kv_near, kv_far_staged, kv_scratch, positions, partials, rows, num_q_heads,
+        num_kv_heads, 0, 0, near_cells, far_stage_cells, committed_len, cell_bytes);
+}
+
+extern "C" __global__ void attn_splitkv_reduce_kernel(
+    const float* __restrict__ partials,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t head_dim
+) {
+    const int32_t q_head = static_cast<int32_t>(blockIdx.x);
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x);
+    if (partials == nullptr || out == nullptr || row >= rows ||
+        row >= ATTN_SPLITKV_MAX_ROWS || q_head >= num_q_heads ||
+        num_q_heads <= 0 || num_q_heads > ATTN_SPLITKV_MAX_Q_HEADS ||
+        head_dim != ATTN_SPLITKV_HEAD_DIM || lane >= 32) {
+        return;
+    }
+    const int64_t head_base =
+        (static_cast<int64_t>(row) * num_q_heads + q_head) * ATTN_SPLITKV_SPLITS;
+    const float* pm = partials + ATTN_SPLITKV_O_FLOATS + head_base;
+    const float* pl =
+        partials + ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + head_base;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int32_t s = 0; s < ATTN_SPLITKV_SPLITS; ++s) {
+        if (pl[s] > 0.0f) {
+            peak = fmaxf(peak, pm[s]);
+        }
+    }
+    const int64_t out_vec_idx =
+        (static_cast<int64_t>(row) * num_q_heads + q_head) * 32 + lane;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (peak == -INFINITY) {
+        reinterpret_cast<float4*>(out)[out_vec_idx] = acc;
+        return;
+    }
+    float denom = 0.0f;
+#pragma unroll
+    for (int32_t s = 0; s < ATTN_SPLITKV_SPLITS; ++s) {
+        const float ls = pl[s];
+        if (ls <= 0.0f) {
+            continue;
+        }
+        const float w = __expf(pm[s] - peak);
+        denom += ls * w;
+        const float4 o =
+            reinterpret_cast<const float4*>(
+                partials + (head_base + s) * ATTN_SPLITKV_HEAD_DIM)[lane];
+        acc.x += o.x * w;
+        acc.y += o.y * w;
+        acc.z += o.z * w;
+        acc.w += o.w * w;
+    }
+    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    acc.x *= inv;
+    acc.y *= inv;
+    acc.z *= inv;
+    acc.w *= inv;
+    reinterpret_cast<float4*>(out)[out_vec_idx] = acc;
+}

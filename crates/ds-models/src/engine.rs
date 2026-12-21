@@ -18,7 +18,7 @@ use ds_cuda::{
     GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
-    StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
     MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS,
@@ -1878,6 +1878,7 @@ fn compose_layer_bindings(
             })?,
     )?;
     let attn_bf16_scratch_off = take(MUSE_ATTN_BF16_SCRATCH_BYTES)?;
+    let attn_splitkv_scratch_off = take(ATTN_SPLITKV_SCRATCH_BYTES)?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
         checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
@@ -1966,6 +1967,7 @@ fn compose_layer_bindings(
     bindings.w8a8_workspace = scratch_ptr(w8a8_workspace_off)?;
     bindings.w8a8_residual_backup = scratch_ptr(w8a8_residual_backup_off)?;
     bindings.attn_bf16_scratch = scratch_ptr(attn_bf16_scratch_off)?;
+    bindings.attn_splitkv_scratch = scratch_ptr(attn_splitkv_scratch_off)?;
     bindings.ctx = plan.memory.max_context;
     bindings.far_at = plan.memory.near_cells;
     bindings.kv_scratch = scratch_ptr(u64::from(layer) * rows * cell_bytes)?;
@@ -4344,6 +4346,8 @@ mod tests {
         assert!(bindings.swa_ring > bindings.near_kv);
         assert!(bindings.far_stage > bindings.swa_ring);
         assert_eq!(bindings.kv_scratch, bases.scratch);
+        assert!(bindings.attn_splitkv_scratch > bases.scratch);
+        assert!(bindings.attn_splitkv_scratch < bases.scratch + regions.scratch.size);
         assert_eq!(bindings.far_host, bases.pinned);
         assert!(bindings.attn_norm_in >= bases.scratch);
         assert!(

@@ -1,26 +1,18 @@
-# DS_SM86 HANDOFF (2026-12-21, Phase7 3순위 B-1)
+# DS_SM86 HANDOFF (2026-12-21)
 
 ## 1. 현재 상태
-- **완료 (DFlash2 드래프터 단일 CUDA Graph 캡처·재생, `feat/phase7-dflash2-cuda-graph`):**
-  - `DflashGpuState`에 `draft_params_dev`(32B 선할당)와 greedy/topkp 모드별 `draft_graphs: [DflashDraftGraphSlot; 2]` 슬롯 추가.
-  - `draft()`는 매 창 `anchor`/`position`/`ring_min_pos`와 샘플링 RNG·설정을 그래프 밖에서 async H2D로 갱신한 뒤, 5층 순전파 전체(임베딩→5층→최종 norm→LM-head→샘플링/셀렉터)를 단일 그래프로 `cuGraphLaunch` 재생하고 D2H만 그래프 밖에서 수행.
-  - `dflash2.cu`의 `dflash_attn_kernel`(`params[0]=block_pos0`, `params[1]=min_pos`)·`dflash_selector_path_kernel`(`params[2]=anchor`)이 동적 스칼라를 디바이스 포인터에서 읽도록 변경.
-  - `DS_DFLASH_GRAPH=0` 또는 `DS_CUDA_GRAPH=0`이면 eager 유지. 캡처/재생 실패 시 모드별 `capture_failed` 래치 후 eager 폴백.
-  - `reset_session()`은 그래프 인스턴스 유지(링·탭 상태만 초기화). 가중치 재적재(`load_vram_weights`)에서만 `clear_draft_graphs()`로 해제.
-- **검증:**
-  - 원격 RTX 3090 서버 `/usr/local/cuda/bin/nvcc -O3 -arch=sm_86 -cubin --ptxas-options=-v`로 `dflash2.cu` 12개 커널 전부 `0 bytes spill stores/loads` 확인.
-  - 로컬 `cargo test --workspace --offline` 전 크레이트 PASS: ds-core 90, ds-cuda 166, ds-models 67, ds-pack 2, ds-server 27 (실패 0, 코드 경고 0).
-    - 신규 테스트: `dflash_draft_graph_contract_and_dynamic_params`, `dflash_draft_graph_is_cleared_only_on_weight_reload`.
-  - 로컬 Windows에는 `nvcc`가 없어 cubin은 build.rs mock 경고만 발생(소스 경고 아님).
+- **완료 (Phase 7: 3순위 B — DFlash2 CUDA Graph화 + M=16 Split-KV FlashDecoding 통합):**
+  - **B-1 DFlash2 CUDA Graph (`458b376`):** `draft_params_dev`(32B) + greedy/topkp 2모드 `draft_graphs` 슬롯, 5층 순전파 전체 단일 `cuGraphLaunch` 재생(`DS_DFLASH_GRAPH=0` 폴백, 12커널 `spill 0 B`).
+  - **B-2 M=16 Split-KV FlashDecoding (`2b4756c`):** `attn_swa_splitkv_i8_kernel` / `attn_global_splitkv_i8_kernel` / `attn_splitkv_reduce_kernel` (3커널 `spill 0 B`), 16-split 병렬 + GQA 16:1 공유 KV 로드, `ATTN_SPLITKV_SCRATCH_BYTES`(4.26MB) 고정 선할당, `verify_graph` 호환(`DS_SPLIT_KV=0` 폴백).
+  - **이전 완료:** P0 안전장치 8건, 실시간 SSE(`mpsc`), W8A8 잔차 보정(에코 0), 랜덤 시드, 드래프터 $q(x)$ 반영 거절 샘플링, 1-슬롯 Prefix Caching(4K 9.1× / 8K 14.3× TTFT 단축).
+- **진행 중:** `main` 통합 테스트·푸시 후 Linux RTX 3090에서 Phase 7 통합 체감 실측(`draft_ms`, `verify_ms`, 2K/4K/8K/16K Decode).
 
 ## 2. 확정된 결정
-- 그래프 슬롯은 greedy/topkp 2모드로 분리하고, 타깃 임베딩/LM-head 포인터·스케일 `DraftGraphKey`가 바뀌면 자동 재캡처한다.
-- H2D/D2H·동기화는 그래프에 넣지 않고 스트림 순서로 그래프 앞뒤에 배치해 캡처 제약과 재생 안전성을 지킨다.
-- 그래프 실패는 세션을 중단하지 않고 해당 모드만 eager로 폴백한다(재시도 금지 래치).
+- DFlash2 그래프와 M=16 Split-KV는 모두 추론 중 동적 GPU 할당 0회(선할당 버퍼) 및 환경변수(`DS_DFLASH_GRAPH=0`, `DS_SPLIT_KV=0`) 안전 폴백을 유지한다.
 
-## 3. 실패한 시도
-- 없음.
+## 3. 실패한 시도 (재시도 금지)
+- 점질량($q=1$) 거절 샘플링(자유 생성 상한 제한), 4MiB L2 N-타일 W8A8 분할 — 모두 해결됨.
 
 ## 4. 다음 할 일
-- RTX 3090에서 `draft()` 그래프 ON/OFF 지연(목표 4~5ms)과 디코드 tok/s 비교 실측.
-- `DS_DFLASH_GRAPH=0` 및 greedy/topkp 양쪽 회귀 확인 후 main 통합.
+- Linux RTX 3090 4중 격리 통합 실측(`temp=0.6` 자유 생성 512tok + 2K/4K/8K/16K 요약 + 4K/8K Prefix Cache + `draft_ms`/`verify_ms` 비교).
+- 실측 통과 시 실운영(`:8096`) 교체 검토.
