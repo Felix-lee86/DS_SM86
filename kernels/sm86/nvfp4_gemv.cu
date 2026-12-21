@@ -163,15 +163,21 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
 // 각 4레인이 K 32개를 8개씩 읽고 양쪽 피연산자의 K 순서를 똑같이
 // 바꿔 두 번의 MMA로 소비한다. 마지막 청크의 빈 행은 읽거나 쓰지 않는다.
 // `Softcap=true`이면 LM-head용으로 출력에 소프트캡을 적용한다.
+struct PrefillShared {
+    __nv_bfloat162 pairs[256];
+    __nv_bfloat162 scale[128];
+    float partial[8][8][4][32];
+};
+
 template <int NB, bool Softcap>
 __device__ __forceinline__ void prefill_m_tiled_impl(
+    PrefillShared* sh,
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
     static_assert(NB >= 1 && NB <= 8, "NB range");
-    __shared__ __nv_bfloat162 pairs[256], scale[128];
-    init_pairs(pairs, scale);
+    init_pairs(sh->pairs, sh->scale);
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 16;
     const int warp = threadIdx.x >> 5;
@@ -186,10 +192,10 @@ __device__ __forceinline__ void prefill_m_tiled_impl(
         for (int i = 0; i < 2; ++i) {
             const int idx = (row + r + i*8) * (k / 8) + j;
             const unsigned w = __ldg(reinterpret_cast<const unsigned*>(packed) + idx);
-            const __nv_bfloat162 sc = scale[__ldg(scales + (idx >> 1)) & 127];
+            const __nv_bfloat162 sc = sh->scale[__ldg(scales + (idx >> 1)) & 127];
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const __nv_bfloat162 v = __hmul2(pairs[(w >> (8*t)) & 255], sc);
+                const __nv_bfloat162 v = __hmul2(sh->pairs[(w >> (8*t)) & 255], sc);
                 a[i][t] = __bfloat16_as_ushort(v.x) | (unsigned(__bfloat16_as_ushort(v.y)) << 16);
             }
         }
@@ -212,7 +218,7 @@ __device__ __forceinline__ void prefill_m_tiled_impl(
     }
     // K를 8분할해 N이 작은 Down/K/V 투영도 병렬화한다.
     // 워프가 쓴 32개 레인 값을 연속해서 읽어 별도 축소 커널을 피한다.
-    __shared__ float partial[warps][8][4][32];
+    float (*partial)[8][4][32] = sh->partial;
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
 #pragma unroll
@@ -235,19 +241,20 @@ __device__ __forceinline__ void prefill_m_tiled_impl(
 
 template <bool Softcap>
 __device__ __forceinline__ void prefill_m64_impl(
+    PrefillShared* sh,
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
     if (m < 1 || m > 64 || (k & 31) || (n & 15)) return;
-    if (m <= 8) prefill_m_tiled_impl<1, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 16) prefill_m_tiled_impl<2, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 24) prefill_m_tiled_impl<3, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 32) prefill_m_tiled_impl<4, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 40) prefill_m_tiled_impl<5, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 48) prefill_m_tiled_impl<6, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else if (m <= 56) prefill_m_tiled_impl<7, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
-    else prefill_m_tiled_impl<8, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    if (m <= 8) prefill_m_tiled_impl<1, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 16) prefill_m_tiled_impl<2, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 24) prefill_m_tiled_impl<3, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 32) prefill_m_tiled_impl<4, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 40) prefill_m_tiled_impl<5, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 48) prefill_m_tiled_impl<6, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 56) prefill_m_tiled_impl<7, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else prefill_m_tiled_impl<8, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 extern "C" __global__ void nvfp4_prefill_m64_kernel(
@@ -255,7 +262,8 @@ extern "C" __global__ void nvfp4_prefill_m64_kernel(
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    prefill_m64_impl<false>(packed, scales, x, out, m, n, k, tensor_scale);
+    __shared__ PrefillShared sh;
+    prefill_m64_impl<false>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 // M17 배치 LM-head 전용 m64 경로(그리드 `vocab/16`). 동일 ABI에 소프트캡 적용.
@@ -264,5 +272,6 @@ extern "C" __global__ void nvfp4_lm_head_m64_softcap_kernel(
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    prefill_m64_impl<true>(packed, scales, x, out, m, n, k, tensor_scale);
+    __shared__ PrefillShared sh;
+    prefill_m64_impl<true>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
