@@ -38,14 +38,19 @@ pub mod ops_ref;
 pub mod swiglu_ref;
 
 pub use attn_ref::{
-    attn_global_nope_i8_launch, attn_global_nope_i8_ref, attn_swa_decode_i8_launch,
-    attn_swa_decode_i8_ref, flash_attn2_key_tile_range, flash_attn2_prefill_bf16_launch,
-    flash_attn2_prefill_bf16_ref, write_i8_kv_cell, AttnLaunch, FlashAttn2Launch,
-    FlashAttn2PrefillConfig, GlobalNopeConfig, I8KvCellLayout, SwaDecodeConfig,
-    ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, FLASH_ATTN2_BC, FLASH_ATTN2_BLOCK_THREADS,
-    FLASH_ATTN2_BR, FLASH_ATTN2_DYNAMIC_SHARED_BYTES, FLASH_ATTN2_HEAD_DIM,
-    FLASH_ATTN2_SHARED_BYTES, FLASH_ATTN2_WARPS,
-    MUSE_SWA_WINDOW,
+    attn_global_nope_i8_launch, attn_global_nope_i8_ref,
+    attn_global_nope_i8_splitkv_ref, attn_splitkv_launch, attn_splitkv_split_range,
+    attn_swa_decode_i8_launch, attn_swa_decode_i8_ref,
+    attn_swa_decode_i8_splitkv_ref, flash_attn2_key_tile_range,
+    flash_attn2_prefill_bf16_launch, flash_attn2_prefill_bf16_ref, write_i8_kv_cell,
+    AttnLaunch, FlashAttn2Launch, FlashAttn2PrefillConfig, GlobalNopeConfig,
+    I8KvCellLayout, SplitKvLaunch, SwaDecodeConfig,
+    ATTN_MAX_HEAD_DIM, ATTN_MAX_ROWS, ATTN_SHARED_BYTES, ATTN_SPLITKV_HEAD_DIM,
+    ATTN_SPLITKV_MAX_GROUP, ATTN_SPLITKV_MAX_Q_HEADS, ATTN_SPLITKV_MAX_ROWS,
+    ATTN_SPLITKV_MIN_KV_LEN, ATTN_SPLITKV_O_FLOATS, ATTN_SPLITKV_SCRATCH_BYTES,
+    ATTN_SPLITKV_SPLITS, ATTN_SPLITKV_STATS_FLOATS, FLASH_ATTN2_BC,
+    FLASH_ATTN2_BLOCK_THREADS, FLASH_ATTN2_BR, FLASH_ATTN2_DYNAMIC_SHARED_BYTES,
+    FLASH_ATTN2_HEAD_DIM, FLASH_ATTN2_SHARED_BYTES, FLASH_ATTN2_WARPS, MUSE_SWA_WINDOW,
 };
 pub use cublaslt_w8a8::{
     gemm_tn_i8_ref, CublasLtError, CublasLtW8A8, CUBLASLT_LIB_LINUX, CUBLASLT_LIB_WINDOWS,
@@ -141,7 +146,7 @@ pub use muse_gpu_exec::{
     dflash_tap_index_for_layer,
     DflashDraftProposal, DflashDraftSampling, DflashGpuState,
     build_w8a8_prefill_trace, load_default_registry, muse_flash_attn2_enabled,
-    muse_prefill_w8a8_enabled,
+    muse_prefill_w8a8_enabled, muse_split_kv_enabled, muse_split_kv_enabled_from,
     muse_w8a8_two_stream_budget_ok, muse_w8a8_two_stream_enabled,
     muse_w8a8_two_stream_enabled_from,
     muse_w8a8_prefill_eligible, qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,

@@ -24,8 +24,9 @@ use crate::arena::GenerationArena;
 use crate::cublas_bf16::CublasBf16;
 use crate::cublaslt_w8a8::CublasLtW8A8;
 use crate::attn_ref::{
-    attn_global_nope_i8_launch, attn_swa_decode_i8_launch, flash_attn2_prefill_bf16_launch,
-    FlashAttn2PrefillConfig, GlobalNopeConfig, SwaDecodeConfig, ATTN_MAX_HEAD_DIM,
+    attn_global_nope_i8_launch, attn_splitkv_launch, attn_swa_decode_i8_launch,
+    flash_attn2_prefill_bf16_launch, FlashAttn2PrefillConfig, GlobalNopeConfig, SwaDecodeConfig,
+    ATTN_MAX_HEAD_DIM, ATTN_SPLITKV_MIN_KV_LEN, ATTN_SPLITKV_SCRATCH_BYTES,
 };
 use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
@@ -147,6 +148,16 @@ pub fn muse_prefill_w8a8_enabled() -> bool {
 /// SRAM `flash_attn2_prefill_bf16_kernel`을 사용한다(실패 시 안전 폴백).
 pub fn muse_flash_attn2_enabled() -> bool {
     std::env::var("DS_FLASH_ATTN2").ok().as_deref() != Some("0")
+}
+
+/// `DS_SPLIT_KV=0`이 아니면 M=1..16 검증/디코드 Split-KV가 기본 활성화된다.
+pub fn muse_split_kv_enabled() -> bool {
+    muse_split_kv_enabled_from(std::env::var("DS_SPLIT_KV").ok().as_deref())
+}
+
+/// 환경변수 `DS_SPLIT_KV` 값 기반 토글(기본 활성, `0`이면 기존 경로 폴백).
+pub fn muse_split_kv_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
 }
 
 /// `DS_W8A8_2STREAM=0`이 아니면 W8A8 2-Stream 더블 버퍼 겹치기가 활성화된다.
@@ -1576,6 +1587,8 @@ pub struct MuseLayerBindings {
     pub far_host: u64,
     pub far_stage: u64,
     pub kv_scratch: u64,
+    /// Split-KV 부분 결과 `(m_i, l_i, o_i)` 선할당 스크래치.
+    pub attn_splitkv_scratch: u64,
     /// 어텐션 sigmoid 게이트 투영(`attn_qgkv`의 gate 행 슬라이스) 출력.
     pub attn_gate_out: u64,
     pub attn_out: u64,
@@ -1664,6 +1677,7 @@ impl Default for MuseLayerBindings {
             far_host: 0,
             far_stage: 0,
             kv_scratch: 0,
+            attn_splitkv_scratch: 0,
             attn_gate_out: 0,
             attn_out: 0,
             ffn_norm_in: 0,
@@ -1805,6 +1819,7 @@ impl MuseLayerBindings {
             ("w8a8_residual_backup", self.w8a8_residual_backup),
             ("attn_bf16_scratch", self.attn_bf16_scratch),
             ("kv_scratch", self.kv_scratch),
+            ("attn_splitkv_scratch", self.attn_splitkv_scratch),
         ];
         for (name, ptr) in scratch_ptrs {
             check_range(name, ptr, self.scratch_base, self.scratch_end)?;
@@ -2272,7 +2287,13 @@ impl<'a> MuseModules<'a> {
         ] {
             let _ = self.kv.function(sym)?;
         }
-        for sym in ["attn_swa_decode_i8_kernel", "attn_global_nope_i8_kernel"] {
+        for sym in [
+            "attn_swa_decode_i8_kernel",
+            "attn_global_nope_i8_kernel",
+            "attn_swa_splitkv_i8_kernel",
+            "attn_global_splitkv_i8_kernel",
+            "attn_splitkv_reduce_kernel",
+        ] {
             let _ = self.attention.function(sym)?;
         }
         for sym in [
@@ -4395,6 +4416,156 @@ impl<'a> MuseGpuSession<'a> {
         loop_result
     }
 
+    /// Split-KV(FlashDecoding) 검증/디코드 어텐션(`rows=1..16`).
+    ///
+    /// SWA/Global 모두 KV 시퀀스를 고정 16분할해 부분 `(m_i, l_i, o_i)`를
+    /// 선할당 스크래치에 기록하고 리덕션 커널로 합산한다. CUDA Graph 캡처
+    /// 중에는 `committed_len=-1`을 넘겨 `positions[0]` 기반 동적 `kv_len`을
+    /// 커널이 계산한다. 형상 미적격/스크래치 부족/`DS_SPLIT_KV=0`이면 `Ok(false)`로
+    /// 기존 경로에 안전 폴백한다.
+    fn try_launch_splitkv_attention(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        dynamic_pos: bool,
+    ) -> Result<bool, MuseExecError> {
+        if !muse_split_kv_enabled() {
+            return Ok(false);
+        }
+        let rows = trace.valid_rows as usize;
+        let q_heads = cfg.num_q_heads as usize;
+        let kv_heads = cfg.num_kv_heads as usize;
+        let head_dim = cfg.head_dim as usize;
+        let launch = match attn_splitkv_launch(rows, q_heads, kv_heads, head_dim) {
+            Ok(launch) => launch,
+            Err(_) => return Ok(false),
+        };
+        let partials = bindings.attn_splitkv_scratch;
+        if partials == 0
+            || partials
+                .checked_add(ATTN_SPLITKV_SCRATCH_BYTES)
+                .map_or(true, |end| {
+                    end > bindings.scratch_end || partials < bindings.scratch_base
+                })
+        {
+            return Ok(false);
+        }
+        if bindings.q_rope_out == 0 || bindings.attn_out == 0 || bindings.positions == 0 {
+            return Ok(false);
+        }
+        let (is_swa, window) = match kind {
+            MuseLayerKind::Swa { window } => (true, window as usize),
+            MuseLayerKind::GlobalNoPe => (false, 0),
+        };
+        let committed = if rows == 1 { start_pos + 1 } else { start_pos };
+        let far_at = cfg.near_cells;
+        let far_cells = if is_swa {
+            0
+        } else {
+            committed.saturating_sub(far_at) as usize
+        };
+        if !dynamic_pos {
+            let static_len = if is_swa {
+                (start_pos as usize + rows).min(window)
+            } else if rows == 1 {
+                (start_pos as usize + rows).min(cfg.near_cells as usize + far_cells)
+            } else {
+                start_pos as usize + rows
+            };
+            if static_len < ATTN_SPLITKV_MIN_KV_LEN {
+                return Ok(false);
+            }
+        } else if is_swa && window < ATTN_SPLITKV_MIN_KV_LEN {
+            return Ok(false);
+        } else if !is_swa && (cfg.near_cells as usize) < ATTN_SPLITKV_MIN_KV_LEN {
+            return Ok(false);
+        }
+        let scratch = if rows == 1 { 0 } else { bindings.kv_scratch };
+        if rows > 1 && scratch == 0 {
+            return Ok(false);
+        }
+        let cell_bytes = cfg.kv_cell_bytes()? as i32;
+        let committed_len = if dynamic_pos {
+            -1
+        } else {
+            i32::try_from(committed)
+                .map_err(|_| MuseExecError::InvalidConfig("committed i32 오버플로".into()))?
+        };
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        let (symbol, arg_count) = if is_swa {
+            if bindings.swa_ring == 0 {
+                return Ok(false);
+            }
+            set_ptr(&mut words, 0, bindings.q_rope_out);
+            set_ptr(&mut words, 1, bindings.attn_out);
+            set_ptr(&mut words, 2, bindings.swa_ring);
+            set_ptr(&mut words, 3, scratch);
+            set_ptr(&mut words, 4, bindings.positions);
+            set_ptr(&mut words, 5, partials);
+            set_i32(&mut words, 6, rows as i32);
+            set_i32(&mut words, 7, q_heads as i32);
+            set_i32(&mut words, 8, kv_heads as i32);
+            set_i32(&mut words, 9, head_dim as i32);
+            set_i32(&mut words, 10, window as i32);
+            set_i32(&mut words, 11, window as i32);
+            set_i32(&mut words, 12, committed_len);
+            set_i32(&mut words, 13, cell_bytes);
+            ("attn_swa_splitkv_i8_kernel", 14usize)
+        } else {
+            if bindings.global_near == 0 {
+                return Ok(false);
+            }
+            if far_cells > 0 && bindings.far_stage == 0 {
+                return Ok(false);
+            }
+            set_ptr(&mut words, 0, bindings.q_rope_out);
+            set_ptr(&mut words, 1, bindings.attn_out);
+            set_ptr(&mut words, 2, bindings.global_near);
+            set_ptr(&mut words, 3, bindings.far_stage);
+            set_ptr(&mut words, 4, scratch);
+            set_ptr(&mut words, 5, bindings.positions);
+            set_ptr(&mut words, 6, partials);
+            set_i32(&mut words, 7, rows as i32);
+            set_i32(&mut words, 8, q_heads as i32);
+            set_i32(&mut words, 9, kv_heads as i32);
+            set_i32(&mut words, 10, head_dim as i32);
+            set_i32(&mut words, 11, cfg.near_cells as i32);
+            set_i32(&mut words, 12, far_cells as i32);
+            set_i32(&mut words, 13, committed_len);
+            set_i32(&mut words, 14, cell_bytes);
+            ("attn_global_splitkv_i8_kernel", 15usize)
+        };
+        self.launch_symbol(
+            &self.modules.attention,
+            symbol,
+            launch.split_grid,
+            launch.block,
+            0,
+            &mut words,
+            arg_count,
+        )?;
+        let mut red = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut red, 0, partials);
+        set_ptr(&mut red, 1, bindings.attn_out);
+        set_i32(&mut red, 2, rows as i32);
+        set_i32(&mut red, 3, q_heads as i32);
+        set_i32(&mut red, 4, head_dim as i32);
+        self.launch_symbol(
+            &self.modules.attention,
+            "attn_splitkv_reduce_kernel",
+            launch.reduce_grid,
+            [32, 1, 1],
+            0,
+            &mut red,
+            5,
+        )?;
+        Ok(true)
+    }
+
     /// SRAM 기반 FlashAttention-2 프리필 어텐션(`rows > 1`).
     ///
     /// 성공 시 cuBLAS/Strided-Batched나 SIMT 경로를 대체해 `attn_out`을 직접
@@ -4948,6 +5119,16 @@ impl<'a> MuseGpuSession<'a> {
                         ),
                     }
                 }
+                match self.try_launch_splitkv_attention(
+                    kind, trace, start_pos, bindings, cfg, dynamic_pos,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "[attn-splitkv-fallback] layer={kind:?} rows={} : {err}",
+                        trace.valid_rows
+                    ),
+                }
                 let window = match kind {
                     MuseLayerKind::Swa { window } => window as i32,
                     MuseLayerKind::GlobalNoPe => cfg.swa_window as i32,
@@ -4987,6 +5168,16 @@ impl<'a> MuseGpuSession<'a> {
                             trace.valid_rows
                         ),
                     }
+                }
+                match self.try_launch_splitkv_attention(
+                    kind, trace, start_pos, bindings, cfg, dynamic_pos,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "[attn-splitkv-fallback] layer={kind:?} rows={} : {err}",
+                        trace.valid_rows
+                    ),
                 }
                 set_ptr(&mut words, 0, bindings.q_rope_out);
                 set_ptr(&mut words, 1, bindings.attn_out);
@@ -7230,6 +7421,26 @@ mod tests {
     }
 
     #[test]
+    fn split_kv_toggle_and_launch_contract() {
+        assert!(muse_split_kv_enabled_from(None));
+        assert!(muse_split_kv_enabled_from(Some("1")));
+        assert!(!muse_split_kv_enabled_from(Some("0")));
+        let launch = crate::attn_ref::attn_splitkv_launch(16, 32, 2, 128).unwrap();
+        assert_eq!(launch.split_grid, [16, 2, 16]);
+        assert_eq!(launch.reduce_grid, [32, 16, 1]);
+        assert_eq!(launch.block, [512, 1, 1]);
+        let attn = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        assert!(attn.contains("attn_swa_splitkv_i8_kernel"));
+        assert!(attn.contains("attn_global_splitkv_i8_kernel"));
+        assert!(attn.contains("attn_splitkv_reduce_kernel"));
+        assert!(attn.contains("positions[0]"));
+        let src = include_str!("muse_gpu_exec.rs");
+        assert!(src.contains("try_launch_splitkv_attention"));
+        assert!(src.contains("DS_SPLIT_KV"));
+        assert!(src.contains("attn_splitkv_scratch"));
+    }
+
+    #[test]
     fn w8a8_residual_rows_fit_the_reused_up_and_output_buffers() {
         let swa = MuseLayerKind::Swa { window: MUSE_SWA_WINDOW };
         let global = MuseLayerKind::GlobalNoPe;
@@ -7314,6 +7525,7 @@ mod tests {
         b.up_i32 = s(15);
         b.swiglu_out = s(16);
         b.kv_scratch = b.scratch_base;
+        b.attn_splitkv_scratch = b.scratch_base + 0x8000;
         b.near_kv = b.kv_base + 0x100;
         b.global_near = b.kv_base + 0x200;
         b.swa_ring = b.kv_base + 0x300;

@@ -30,6 +30,30 @@ pub const ATTN_SHARED_BYTES: u32 = ATTN_SHARED_RED_FLOATS * 4;
 /// CUDA 블록 최대 스레드 수.
 pub const ATTN_MAX_BLOCK_THREADS: u32 = 1_024;
 
+/// Split-KV(FlashDecoding) 검증/디코드 지원 최대 행 수.
+pub const ATTN_SPLITKV_MAX_ROWS: usize = 16;
+/// Split-KV 분할 수(고정 그리드, CUDA Graph 호환).
+pub const ATTN_SPLITKV_SPLITS: usize = 16;
+/// Split-KV 병렬 분할을 시작하는 최소 KV 길이.
+pub const ATTN_SPLITKV_MIN_KV_LEN: usize = 512;
+/// Split-KV가 지원하는 최대 Q 헤드 수(Muse 32헤드).
+pub const ATTN_SPLITKV_MAX_Q_HEADS: usize = 32;
+/// Split-KV가 지원하는 최대 GQA 그룹 크기(블록 스레드 상한 1024).
+pub const ATTN_SPLITKV_MAX_GROUP: usize = 32;
+/// Split-KV 헤드 차원(고정 128).
+pub const ATTN_SPLITKV_HEAD_DIM: usize = 128;
+/// 부분 출력 `o_i` 플로트 수(최대 형상 기준 고정 레이아웃).
+pub const ATTN_SPLITKV_O_FLOATS: usize = ATTN_SPLITKV_MAX_ROWS
+    * ATTN_SPLITKV_MAX_Q_HEADS
+    * ATTN_SPLITKV_SPLITS
+    * ATTN_SPLITKV_HEAD_DIM;
+/// 부분 통계 `m_i` 또는 `l_i` 플로트 수.
+pub const ATTN_SPLITKV_STATS_FLOATS: usize =
+    ATTN_SPLITKV_MAX_ROWS * ATTN_SPLITKV_MAX_Q_HEADS * ATTN_SPLITKV_SPLITS;
+/// Split-KV 선할당 스크래치 바이트(부분 O + m + l, 256B 정렬).
+pub const ATTN_SPLITKV_SCRATCH_BYTES: u64 =
+    ((ATTN_SPLITKV_O_FLOATS + 2 * ATTN_SPLITKV_STATS_FLOATS) * 4) as u64;
+
 fn err(message: impl Into<String>) -> KernelError {
     KernelError {
         message: message.into(),
@@ -552,6 +576,319 @@ pub fn attn_global_nope_i8_ref(
         }
     }
     Ok(out)
+}
+
+/// Split-KV 분할 1개가 담당하는 논리 키 인덱스 범위 `[start, end)`.
+///
+/// `kv_len < ATTN_SPLITKV_MIN_KV_LEN`이면 split 0이 전체를 처리하고 나머지는
+/// 빈 범위를 받는다. CUDA 커널과 동일한 규칙을 CPU 검증에도 사용한다.
+pub fn attn_splitkv_split_range(kv_len: usize, split: usize) -> (usize, usize) {
+    if split >= ATTN_SPLITKV_SPLITS {
+        return (0, 0);
+    }
+    if kv_len < ATTN_SPLITKV_MIN_KV_LEN {
+        return if split == 0 { (0, kv_len) } else { (0, 0) };
+    }
+    let per = kv_len.div_ceil(ATTN_SPLITKV_SPLITS);
+    let start = (split * per).min(kv_len);
+    let end = (start + per).min(kv_len);
+    (start, end)
+}
+
+/// Split-KV 부분 결과를 온라인 소프트맥스 병합 규칙으로 합산한다.
+fn reduce_splitkv_partials(partials: &[(f32, f32, Vec<f32>)], head_dim: usize) -> Vec<f32> {
+    let mut peak = f32::NEG_INFINITY;
+    for (m, l, _) in partials {
+        if *l > 0.0 {
+            peak = peak.max(*m);
+        }
+    }
+    if peak == f32::NEG_INFINITY {
+        return vec![0.0; head_dim];
+    }
+    let mut denom = 0.0_f32;
+    let mut acc = vec![0.0_f32; head_dim];
+    for (m, l, o) in partials {
+        if *l <= 0.0 {
+            continue;
+        }
+        let w = (*m - peak).exp();
+        denom += *l * w;
+        for d in 0..head_dim {
+            acc[d] += o[d] * w;
+        }
+    }
+    let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+    for v in &mut acc {
+        *v *= inv;
+    }
+    acc
+}
+
+/// Split-KV SWA CPU 참조 구현(분할 스캔 + 리덕션).
+///
+/// 기존 [`attn_swa_decode_i8_ref`]와 동일한 셀/마스크 규칙을 사용하되,
+/// 키 범위를 `ATTN_SPLITKV_SPLITS`개로 나눠 부분 `(m, l, o)`를 만든 뒤
+/// 하나의 리덕션으로 합산한다. `kv_len < ATTN_SPLITKV_MIN_KV_LEN`이면
+/// split 0이 전체를 처리한다.
+pub fn attn_swa_decode_i8_splitkv_ref(
+    q: &[f32],
+    kv_ring: &[u8],
+    kv_scratch: &[u8],
+    positions: &[i32],
+    ancestor_mask: &[u32],
+    cfg: SwaDecodeConfig,
+) -> Result<Vec<f32>, KernelError> {
+    let layout = validate_swa_config(&cfg)?;
+    let q_len = checked_mul(
+        checked_mul(cfg.rows, cfg.num_q_heads, "rows * num_q_heads")?,
+        cfg.head_dim,
+        "rows * num_q_heads * head_dim",
+    )?;
+    if q.len() != q_len {
+        return Err(err(format!(
+            "q 길이({})가 rows*num_q_heads*head_dim({q_len})와 다릅니다",
+            q.len()
+        )));
+    }
+    validate_gqa_mask_inputs(positions, ancestor_mask, cfg.rows)?;
+    let ring_len = checked_mul(cfg.ring_cells, layout.cell_bytes, "ring_cells * cell_bytes")?;
+    if kv_ring.len() != ring_len {
+        return Err(err(format!(
+            "kv_ring 길이({})가 ring_cells*cell_bytes({ring_len})와 다릅니다",
+            kv_ring.len()
+        )));
+    }
+    let scratch_len = checked_mul(cfg.rows, layout.cell_bytes, "rows * cell_bytes")?;
+    if kv_scratch.len() != scratch_len {
+        return Err(err(format!(
+            "kv_scratch 길이({})가 rows*cell_bytes({scratch_len})와 다릅니다",
+            kv_scratch.len()
+        )));
+    }
+
+    let group = cfg.num_q_heads / cfg.num_kv_heads;
+    let ring_cells_i64 = cfg.ring_cells as i64;
+    let swa_window_i64 = cfg.swa_window as i64;
+    let committed_i64 = cfg.committed_len as i64;
+    let mut out = vec![0.0_f32; q_len];
+
+    for row in 0..cfg.rows {
+        let pos = i64::from(positions[row]);
+        let ring_lo = (committed_i64 - ring_cells_i64).max(0);
+        let lo = (pos - swa_window_i64 + 1).max(0).max(ring_lo);
+        let hi = (committed_i64 - 1).min(pos);
+        let ring_count = if hi >= lo { (hi - lo + 1) as usize } else { 0 };
+        let scratch_lo = pos - swa_window_i64 + 1;
+        let mask = ancestor_mask[row];
+        let mut scratch_rows = Vec::new();
+        for j in 0..cfg.rows {
+            if (mask >> j) & 1 == 0 {
+                continue;
+            }
+            let pj = i64::from(positions[j]);
+            if pj < 0 || pj > pos || pj < scratch_lo {
+                continue;
+            }
+            scratch_rows.push(j);
+        }
+        let kv_len = ring_count + scratch_rows.len();
+        for q_head in 0..cfg.num_q_heads {
+            let kv_head = q_head / group;
+            let q_base = (row * cfg.num_q_heads + q_head) * cfg.head_dim;
+            let q_slice = &q[q_base..q_base + cfg.head_dim];
+            let mut partials = Vec::with_capacity(ATTN_SPLITKV_SPLITS);
+            for split in 0..ATTN_SPLITKV_SPLITS {
+                let (rs, re) = attn_splitkv_split_range(kv_len, split);
+                let mut soft = OnlineSoftmax::new(cfg.head_dim);
+                for k in rs..re {
+                    let cell = if k < ring_count {
+                        let p = lo + k as i64;
+                        let slot = (p as usize) % cfg.ring_cells;
+                        &kv_ring[slot * layout.cell_bytes..(slot + 1) * layout.cell_bytes]
+                    } else {
+                        let idx = scratch_rows[k - ring_count];
+                        &kv_scratch
+                            [idx * layout.cell_bytes..(idx + 1) * layout.cell_bytes]
+                    };
+                    soft.consume(cell, &layout, kv_head, q_slice);
+                }
+                partials.push((soft.m, soft.l, soft.acc));
+            }
+            let reduced = reduce_splitkv_partials(&partials, cfg.head_dim);
+            out[q_base..q_base + cfg.head_dim].copy_from_slice(&reduced);
+        }
+    }
+    Ok(out)
+}
+
+/// Split-KV Global NoPE CPU 참조 구현(분할 스캔 + 리덕션).
+pub fn attn_global_nope_i8_splitkv_ref(
+    q: &[f32],
+    kv_near: &[u8],
+    kv_far_staged: &[u8],
+    kv_scratch: &[u8],
+    positions: &[i32],
+    ancestor_mask: &[u32],
+    cfg: GlobalNopeConfig,
+) -> Result<Vec<f32>, KernelError> {
+    let layout = validate_global_config(&cfg)?;
+    let q_len = checked_mul(
+        checked_mul(cfg.rows, cfg.num_q_heads, "rows * num_q_heads")?,
+        cfg.head_dim,
+        "rows * num_q_heads * head_dim",
+    )?;
+    if q.len() != q_len {
+        return Err(err(format!(
+            "q 길이({})가 rows*num_q_heads*head_dim({q_len})와 다릅니다",
+            q.len()
+        )));
+    }
+    validate_gqa_mask_inputs(positions, ancestor_mask, cfg.rows)?;
+    let near_len = checked_mul(cfg.near_cells, layout.cell_bytes, "near_cells * cell_bytes")?;
+    if kv_near.len() != near_len {
+        return Err(err(format!(
+            "kv_near 길이({})가 near_cells*cell_bytes({near_len})와 다릅니다",
+            kv_near.len()
+        )));
+    }
+    let far_len = checked_mul(
+        cfg.far_stage_cells,
+        layout.cell_bytes,
+        "far_stage_cells * cell_bytes",
+    )?;
+    if kv_far_staged.len() != far_len {
+        return Err(err(format!(
+            "kv_far_staged 길이({})가 far_stage_cells*cell_bytes({far_len})와 다릅니다",
+            kv_far_staged.len()
+        )));
+    }
+    let scratch_len = checked_mul(cfg.rows, layout.cell_bytes, "rows * cell_bytes")?;
+    if kv_scratch.len() != scratch_len {
+        return Err(err(format!(
+            "kv_scratch 길이({})가 rows*cell_bytes({scratch_len})와 다릅니다",
+            kv_scratch.len()
+        )));
+    }
+
+    let group = cfg.num_q_heads / cfg.num_kv_heads;
+    let near_cells_i64 = cfg.near_cells as i64;
+    let capacity = near_cells_i64 + cfg.far_stage_cells as i64;
+    let committed_i64 = cfg.committed_len as i64;
+    let mut out = vec![0.0_f32; q_len];
+
+    for row in 0..cfg.rows {
+        let pos = i64::from(positions[row]);
+        let mut valid_end = committed_i64.min(pos + 1).min(capacity);
+        if valid_end < 0 {
+            valid_end = 0;
+        }
+        let committed_count = valid_end as usize;
+        let mask = ancestor_mask[row];
+        let mut scratch_rows = Vec::new();
+        for j in 0..cfg.rows {
+            if (mask >> j) & 1 == 0 {
+                continue;
+            }
+            let pj = i64::from(positions[j]);
+            if pj < 0 || pj > pos {
+                continue;
+            }
+            scratch_rows.push(j);
+        }
+        let kv_len = committed_count + scratch_rows.len();
+        for q_head in 0..cfg.num_q_heads {
+            let kv_head = q_head / group;
+            let q_base = (row * cfg.num_q_heads + q_head) * cfg.head_dim;
+            let q_slice = &q[q_base..q_base + cfg.head_dim];
+            let mut partials = Vec::with_capacity(ATTN_SPLITKV_SPLITS);
+            for split in 0..ATTN_SPLITKV_SPLITS {
+                let (rs, re) = attn_splitkv_split_range(kv_len, split);
+                let mut soft = OnlineSoftmax::new(cfg.head_dim);
+                for k in rs..re {
+                    let cell = if k < committed_count {
+                        let j = k as i64;
+                        if j < near_cells_i64 {
+                            let idx = j as usize;
+                            &kv_near
+                                [idx * layout.cell_bytes..(idx + 1) * layout.cell_bytes]
+                        } else {
+                            let idx = (j - near_cells_i64) as usize;
+                            &kv_far_staged
+                                [idx * layout.cell_bytes..(idx + 1) * layout.cell_bytes]
+                        }
+                    } else {
+                        let idx = scratch_rows[k - committed_count];
+                        &kv_scratch
+                            [idx * layout.cell_bytes..(idx + 1) * layout.cell_bytes]
+                    };
+                    soft.consume(cell, &layout, kv_head, q_slice);
+                }
+                partials.push((soft.m, soft.l, soft.acc));
+            }
+            let reduced = reduce_splitkv_partials(&partials, cfg.head_dim);
+            out[q_base..q_base + cfg.head_dim].copy_from_slice(&reduced);
+        }
+    }
+    Ok(out)
+}
+
+/// Split-KV 커널 2종(분할 + 리덕션)의 런치 파라미터.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitKvLaunch {
+    pub split_grid: [u32; 3],
+    pub reduce_grid: [u32; 3],
+    pub block: [u32; 3],
+}
+
+/// Split-KV 형상 적격성 및 런치 파라미터 계산.
+///
+/// `rows=1..=16`, `head_dim=128`, GQA 그룹 크기 `1..=32`(블록 ≤1024스레드)만
+/// 지원한다. 그리드는 `(splits, num_kv_heads, rows)`이며 각 워프가 GQA 그룹의
+/// Q 헤드 1개를 담당해 같은 KV 셀을 블록 내에서 공유한다.
+pub fn attn_splitkv_launch(
+    rows: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<SplitKvLaunch, KernelError> {
+    if rows == 0 || rows > ATTN_SPLITKV_MAX_ROWS {
+        return Err(err(format!(
+            "Split-KV rows({rows})는 1..={ATTN_SPLITKV_MAX_ROWS} 범위여야 합니다"
+        )));
+    }
+    if head_dim != ATTN_SPLITKV_HEAD_DIM {
+        return Err(err(format!(
+            "Split-KV head_dim({head_dim})은 {ATTN_SPLITKV_HEAD_DIM}이어야 합니다"
+        )));
+    }
+    if num_q_heads == 0 || num_q_heads > ATTN_SPLITKV_MAX_Q_HEADS {
+        return Err(err(format!(
+            "Split-KV num_q_heads({num_q_heads})는 1..={ATTN_SPLITKV_MAX_Q_HEADS} 범위여야 합니다"
+        )));
+    }
+    if num_kv_heads == 0 || num_q_heads % num_kv_heads != 0 {
+        return Err(err("Split-KV num_q_heads가 num_kv_heads의 배수가 아닙니다"));
+    }
+    let group = num_q_heads / num_kv_heads;
+    if group == 0 || group > ATTN_SPLITKV_MAX_GROUP {
+        return Err(err(format!(
+            "Split-KV GQA 그룹({group})이 1..={ATTN_SPLITKV_MAX_GROUP} 범위를 벗어났습니다"
+        )));
+    }
+    let block_x = (group * 32) as u32;
+    if block_x == 0 || block_x > ATTN_MAX_BLOCK_THREADS {
+        return Err(err("Split-KV 블록 스레드 수 범위 오류"));
+    }
+    Ok(SplitKvLaunch {
+        split_grid: [
+            ATTN_SPLITKV_SPLITS as u32,
+            num_kv_heads as u32,
+            rows as u32,
+        ],
+        reduce_grid: [num_q_heads as u32, rows as u32, 1],
+        block: [block_x, 1, 1],
+    })
 }
 
 /// 어텐션 커널 런치 파라미터(2D 그리드 + 블록 + 공유메모리).
@@ -1957,5 +2294,293 @@ mod tests {
         assert!(FLASH_ATTN2_SHARED_BYTES <= 48 * 1024);
         // 정적 smem은 컴파일 산출물에 포함되므로 런치는 0이어야 한다.
         assert_eq!(FLASH_ATTN2_DYNAMIC_SHARED_BYTES, 0);
+    }
+
+    // ===== Split-KV(FlashDecoding) 검증 =====
+
+    fn fill_splitkv_cell(
+        cell: &mut [u8],
+        layout: &I8KvCellLayout,
+        kv_head: usize,
+        seed: usize,
+    ) {
+        let k_q: Vec<i8> = (0..layout.head_dim)
+            .map(|d| (((seed * 13 + d * 7 + kv_head * 5) % 19) as i32 - 9) as i8)
+            .collect();
+        let v_q: Vec<i8> = (0..layout.head_dim)
+            .map(|d| (((seed * 11 + d * 5 + kv_head * 3) % 17) as i32 - 8) as i8)
+            .collect();
+        write_i8_kv_cell(
+            cell,
+            layout,
+            kv_head,
+            0.125 + (seed % 5) as f32 * 0.03,
+            0.2 + (seed % 7) as f32 * 0.02,
+            &k_q,
+            &v_q,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn splitkv_swa_matches_reference_with_window_wrap_and_causal_boundary() {
+        // GQA 16:1, 행 4(검증 체인), 창/링 512 경계에서 kv_len>=512 분할을 검증.
+        let cfg = SwaDecodeConfig {
+            rows: 4,
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 8,
+            ring_cells: 512,
+            swa_window: 512,
+            committed_len: 700,
+        };
+        let layout = I8KvCellLayout::new(cfg.num_kv_heads, cfg.head_dim).unwrap();
+        let mut ring = vec![0u8; cfg.ring_cells * layout.cell_bytes];
+        for pos in 0..cfg.committed_len {
+            let slot = pos % cfg.ring_cells;
+            fill_splitkv_cell(
+                &mut ring[slot * layout.cell_bytes..(slot + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                pos,
+            );
+        }
+        let mut scratch = vec![0u8; cfg.rows * layout.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_splitkv_cell(
+                &mut scratch[r * layout.cell_bytes..(r + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                700 + r,
+            );
+        }
+        let positions = [700i32, 701, 702, 703];
+        let masks = [0b1u32, 0b11, 0b111, 0b1111];
+        let q: Vec<f32> = (0..cfg.rows * cfg.num_q_heads * cfg.head_dim)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 100.0)
+            .collect();
+
+        let want = attn_swa_decode_i8_ref(
+            &q,
+            &ring,
+            &scratch,
+            &positions,
+            &masks,
+            cfg,
+        )
+        .unwrap();
+        let got = attn_swa_decode_i8_splitkv_ref(
+            &q,
+            &ring,
+            &scratch,
+            &positions,
+            &masks,
+            cfg,
+        )
+        .unwrap();
+        assert_vec_close(&got, &want, 1e-3);
+
+        // 짧은 KV(<512)는 split 0이 전체를 처리해도 동일해야 한다.
+        let short = SwaDecodeConfig {
+            committed_len: 2,
+            ..cfg
+        };
+        let short_positions = [2i32, 3, 4, 5];
+        let short_masks = [0b1u32, 0b11, 0b111, 0b1111];
+        let mut short_ring = vec![0u8; cfg.ring_cells * layout.cell_bytes];
+        for pos in 0..2usize {
+            fill_splitkv_cell(
+                &mut short_ring[pos * layout.cell_bytes..(pos + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                pos,
+            );
+        }
+        let mut short_scratch = vec![0u8; cfg.rows * layout.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_splitkv_cell(
+                &mut short_scratch[r * layout.cell_bytes..(r + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                2 + r,
+            );
+        }
+        let want_short = attn_swa_decode_i8_ref(
+            &q,
+            &short_ring,
+            &short_scratch,
+            &short_positions,
+            &short_masks,
+            short,
+        )
+        .unwrap();
+        let got_short = attn_swa_decode_i8_splitkv_ref(
+            &q,
+            &short_ring,
+            &short_scratch,
+            &short_positions,
+            &short_masks,
+            short,
+        )
+        .unwrap();
+        assert_vec_close(&got_short, &want_short, 1e-3);
+    }
+
+    #[test]
+    fn splitkv_global_matches_reference_with_near_far_and_scratch() {
+        // near 256 + far 384 + scratch 4, GQA 16:1, kv_len>=512 분할 검증.
+        let cfg = GlobalNopeConfig {
+            rows: 4,
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 8,
+            near_cells: 256,
+            far_stage_cells: 384,
+            committed_len: 600,
+        };
+        let layout = I8KvCellLayout::new(cfg.num_kv_heads, cfg.head_dim).unwrap();
+        let mut near = vec![0u8; cfg.near_cells * layout.cell_bytes];
+        for pos in 0..cfg.near_cells {
+            fill_splitkv_cell(
+                &mut near[pos * layout.cell_bytes..(pos + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                pos,
+            );
+        }
+        let mut far = vec![0u8; cfg.far_stage_cells * layout.cell_bytes];
+        for rel in 0..(cfg.committed_len - cfg.near_cells) {
+            fill_splitkv_cell(
+                &mut far[rel * layout.cell_bytes..(rel + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                cfg.near_cells + rel,
+            );
+        }
+        let mut scratch = vec![0u8; cfg.rows * layout.cell_bytes];
+        for r in 0..cfg.rows {
+            fill_splitkv_cell(
+                &mut scratch[r * layout.cell_bytes..(r + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                600 + r,
+            );
+        }
+        let positions = [600i32, 601, 602, 603];
+        let masks = [0b1u32, 0b11, 0b111, 0b1111];
+        let q: Vec<f32> = (0..cfg.rows * cfg.num_q_heads * cfg.head_dim)
+            .map(|i| (((i * 29 + 7) % 97) as f32 - 48.0) / 100.0)
+            .collect();
+
+        let want = attn_global_nope_i8_ref(
+            &q,
+            &near,
+            &far,
+            &scratch,
+            &positions,
+            &masks,
+            cfg,
+        )
+        .unwrap();
+        let got = attn_global_nope_i8_splitkv_ref(
+            &q,
+            &near,
+            &far,
+            &scratch,
+            &positions,
+            &masks,
+            cfg,
+        )
+        .unwrap();
+        assert_vec_close(&got, &want, 1e-3);
+
+        // 단일 행 디코드(scratch 미사용, committed=pos+1)도 동일.
+        let single = GlobalNopeConfig {
+            rows: 1,
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 8,
+            near_cells: 512,
+            far_stage_cells: 0,
+            committed_len: 512,
+        };
+        let mut near1 = vec![0u8; single.near_cells * layout.cell_bytes];
+        for pos in 0..single.near_cells {
+            fill_splitkv_cell(
+                &mut near1[pos * layout.cell_bytes..(pos + 1) * layout.cell_bytes],
+                &layout,
+                0,
+                pos,
+            );
+        }
+        let scratch1 = vec![0u8; layout.cell_bytes];
+        let q1: Vec<f32> = (0..single.num_q_heads * single.head_dim)
+            .map(|i| (((i * 17) % 53) as f32 - 26.0) / 50.0)
+            .collect();
+        let want1 = attn_global_nope_i8_ref(
+            &q1,
+            &near1,
+            &[],
+            &scratch1,
+            &[511],
+            &[0],
+            single,
+        )
+        .unwrap();
+        let got1 = attn_global_nope_i8_splitkv_ref(
+            &q1,
+            &near1,
+            &[],
+            &scratch1,
+            &[511],
+            &[0],
+            single,
+        )
+        .unwrap();
+        assert_vec_close(&got1, &want1, 1e-3);
+    }
+
+    #[test]
+    fn splitkv_launch_contract_and_range_coverage() {
+        let launch = attn_splitkv_launch(16, 32, 2, 128).unwrap();
+        assert_eq!(launch.split_grid, [16, 2, 16]);
+        assert_eq!(launch.reduce_grid, [32, 16, 1]);
+        assert_eq!(launch.block, [512, 1, 1]);
+        assert_eq!(ATTN_SPLITKV_SCRATCH_BYTES, 4_259_840);
+        assert_eq!(ATTN_SPLITKV_SCRATCH_BYTES % 256, 0);
+        assert!(attn_splitkv_launch(17, 32, 2, 128).is_err());
+        assert!(attn_splitkv_launch(16, 32, 2, 64).is_err());
+        assert!(attn_splitkv_launch(16, 33, 1, 128).is_err());
+        assert!(attn_splitkv_launch(16, 32, 3, 128).is_err());
+
+        // 짧은 KV는 split 0만, 512 이상은 16분할 전체 커버리지.
+        assert_eq!(attn_splitkv_split_range(100, 0), (0, 100));
+        assert_eq!(attn_splitkv_split_range(100, 1), (0, 0));
+        let mut covered = vec![0usize; 2048];
+        for split in 0..ATTN_SPLITKV_SPLITS {
+            let (s, e) = attn_splitkv_split_range(2048, split);
+            assert!(s <= e);
+            for slot in &mut covered[s..e] {
+                *slot += 1;
+            }
+        }
+        assert!(covered.iter().all(|&c| c == 1));
+    }
+
+    #[test]
+    fn splitkv_cuda_source_contract_present() {
+        let src = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        for sym in [
+            "attn_swa_splitkv_i8_kernel",
+            "attn_global_splitkv_i8_kernel",
+            "attn_splitkv_reduce_kernel",
+        ] {
+            assert!(src.contains(sym), "누락 심볼: {sym}");
+        }
+        assert!(src.contains("ATTN_SPLITKV_SPLITS"));
+        assert!(src.contains("ATTN_SPLITKV_MIN_KV_LEN"));
+        assert!(src.contains("ATTN_SPLITKV_O_FLOATS"));
+        assert!(src.contains("(rows > 1) ? positions[0] : pos + 1"));
+        assert!(src.contains("attn_splitkv_reduce_kernel"));
     }
 }
