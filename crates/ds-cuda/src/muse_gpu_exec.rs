@@ -98,8 +98,9 @@ pub const MUSE_GLOBAL_LAYER_STRIDE: u32 = 4;
 pub const MUSE_KV_CELL_BYTES: u32 = 544;
 /// Muse Near KV 검증창 CUDA Graph가 전용으로 캡처하는 행 수(루트 1 + 초안 15).
 pub const MUSE_VERIFY_GRAPH_ROWS: u32 = 16;
-/// 동적 DDTree M=32 검증창 CUDA Graph 행 수(최대 32노드).
-pub const MUSE_TREE_VERIFY_GRAPH_ROWS: u32 = 32;
+/// DDTree 검증창 CUDA Graph 행 수: basalt `candidate_tree`와 같이 드래프터 블록 크기(16)만큼의
+/// 노드(루트 1 + 초안 15)를 검증한다(선형 M=16 검증과 같은 행 수·비용).
+pub const MUSE_TREE_VERIFY_GRAPH_ROWS: u32 = 16;
 /// M=32 트리 검증 노드별 Top-K VRAM 스크래치(32행 × 64쌍 × 8B = 16 KB).
 pub const TREE_TOPK_MAX_K: usize = 64;
 pub const TREE_TOPK_MAX_ROWS: usize = 32;
@@ -8819,7 +8820,7 @@ mod tests {
         assert_eq!(TREE_VERIFY_PATH_OFFSET_BYTES, 8);
         assert_eq!(TREE_VERIFY_TOKENS_OFFSET_BYTES, 72);
         assert_eq!(TREE_TOPK_SCRATCH_BYTES, 16 * 1024);
-        assert_eq!(MUSE_TREE_VERIFY_GRAPH_ROWS, 32);
+        assert_eq!(MUSE_TREE_VERIFY_GRAPH_ROWS, 16);
 
         let mut meta = TreeVerifyMeta::default();
         meta.valid_rows = 32;
@@ -8856,7 +8857,7 @@ mod tests {
             "TREE_META_NODE_Q_WORD 130u",
             "TREE_RESULT_PATH_WORD 2u",
             "TREE_RESULT_TOKENS_WORD 18u",
-            "tree_residual_prob",
+            "tree_sample_p_dist",
             "tree_parent_of",
             "tree_next_f32",
         ] {

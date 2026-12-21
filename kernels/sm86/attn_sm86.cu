@@ -108,6 +108,36 @@ __device__ __forceinline__ void attn_consume_cell_i8(
     m = new_m;
 }
 
+// 워프별 부분 softmax (m, l, acc)를 병합해 out[idx]에 기록한다(선형·트리 검증 공용).
+__device__ __forceinline__ void attn_merge_warps(float4 v, float m, float l, float* out, int idx) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    __shared__ float4 partial[16][32];
+    __shared__ float2 stats[16];
+    partial[warp][lane] = v;
+    if (!lane) stats[warp] = make_float2(m, l);
+    __syncthreads();
+    if (warp) return;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) peak = fmaxf(peak, stats[i].x);
+    float4 result = {};
+    float denominator = 0;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) {
+        const float factor = __expf(stats[i].x - peak);
+        denominator += stats[i].y * factor;
+        const float4 a = partial[i][lane];
+        result.x += a.x * factor;
+        result.y += a.y * factor;
+        result.z += a.z * factor;
+        result.w += a.w * factor;
+    }
+    const float inv = 1.f / denominator;
+    reinterpret_cast<float4*>(out)[idx] = make_float4(
+        result.x*inv, result.y*inv, result.z*inv, result.w*inv);
+}
+
 // 순차 경로는 키를 워프에 나누고 끝에서 한 번만 부분 softmax를 병합한다.
 // 128차원 헤드에서 레인당 네 원소를 처리한다. 검증 트리는 기존 마스크를 쓴다.
 template<bool Ring>
@@ -167,30 +197,68 @@ __device__ __forceinline__ void causal_attention(
         else cell = far + (j - capacity)*stride;
         consume(cell);
     }
-    __shared__ float4 partial[16][32];
-    __shared__ float2 stats[16];
-    partial[warp][lane] = v;
-    if (!lane) stats[warp] = make_float2(m, l);
-    __syncthreads();
-    if (warp) return;
-    float peak = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < warps; ++i) peak = fmaxf(peak, stats[i].x);
-    float4 result = {};
-    float denominator = 0;
-#pragma unroll
-    for (int i = 0; i < warps; ++i) {
-        const float factor = __expf(stats[i].x - peak);
-        denominator += stats[i].y * factor;
-        const float4 a = partial[i][lane];
-        result.x += a.x * factor;
-        result.y += a.y * factor;
-        result.z += a.z * factor;
-        result.w += a.w * factor;
+    attn_merge_warps(v, m, l, out, idx);
+}
+
+// 트리 검증(DDTree): causal_attention과 같은 워프 분할 온라인 소프트맥스로 읽되,
+// 창 내부 위치는 조상 비트마스크로 고른 노드 셀(WindowKvScratch 행 t)로 치환한다.
+// 키당 블록 리덕션(__syncthreads 2회) 경로를 대체해 M=16 선형 검증과 같은 비용을 낸다.
+template<bool Ring>
+__device__ __forceinline__ void tree_attention(
+    const float* q, float* out, const uint8_t* near, const uint8_t* far,
+    const uint8_t* scratch, const int32_t* positions, uint32_t mask, int rows,
+    int pos, int heads, int kv_heads, int capacity, int window, int committed, int stride
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int h = blockIdx.y / (heads / kv_heads);
+    const int idx = (blockIdx.x * heads + blockIdx.y) * 32 + lane;
+    const float4 query = reinterpret_cast<const float4*>(q)[idx];
+    float4 v = {};
+    float m = -INFINITY, l = 0;
+    const int group = h*2 + (lane >> 4);
+    const int offset = 8*kv_heads + h*128 + 4*lane;
+    auto consume = [&](const uint8_t* cell) {
+        const __half* scales = reinterpret_cast<const __half*>(cell);
+        const float sk = __half2float(scales[group]);
+        const float sv = __half2float(scales[2*kv_heads + group]);
+        const char4 k = *reinterpret_cast<const char4*>(cell + offset);
+        const char4 value = *reinterpret_cast<const char4*>(cell + offset + 128*kv_heads);
+        const float score = attn_warp_reduce_sum(
+            (query.x*k.x + query.y*k.y + query.z*k.z + query.w*k.w) * sk);
+        const float next = fmaxf(m, score);
+        const float alpha = __expf(m - next), prob = __expf(score - next);
+        l = l*alpha + prob;
+        const float beta = prob*sv;
+        v.x = v.x*alpha + beta*value.x;
+        v.y = v.y*alpha + beta*value.y;
+        v.z = v.z*alpha + beta*value.z;
+        v.w = v.w*alpha + beta*value.w;
+        m = next;
+    };
+    // 위치 순서대로 워프 분할해 causal_attention(선형 검증·M=1 디코드)과 같은 순서로
+    // 키를 소비한다. 확정 위치는 KV 캐시, 창 위치 j(>= committed)는 위치가 j인 조상
+    // 노드의 WindowKvScratch 행을 읽으므로 같은 경로의 선형 창과 비트 단위로 같다.
+    int start = 0;
+    if (Ring) start = max(max(0, pos + 1 - window), committed - capacity);
+    for (int j = start + warp; j <= pos; j += warps) {
+        const uint8_t* cell = nullptr;
+        if (j < committed) {
+            if (Ring) cell = near + (j % capacity)*stride;
+            else if (j < capacity) cell = near + j*stride;
+            else cell = far + (j - capacity)*stride;
+        } else {
+            for (int t = 0; t < rows; ++t) {
+                if ((mask & (1u << t)) != 0u && positions[t] == j) {
+                    cell = scratch + t*stride;
+                    break;
+                }
+            }
+            if (cell == nullptr) continue;
+        }
+        consume(cell);
     }
-    const float inv = 1.f / denominator;
-    reinterpret_cast<float4*>(out)[idx] = make_float4(
-        result.x*inv, result.y*inv, result.z*inv, result.w*inv);
+    attn_merge_warps(v, m, l, out, idx);
 }
 
 // 프리필 GQA: 한 블록이 (행 1개, KV 헤드 1개)를 맡고, 워프 수 = GQA 그룹 크기.
@@ -293,6 +361,22 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
             causal_attention<true>(q, out, kv_ring, nullptr, kv_scratch, pos,
                 num_q_heads, num_kv_heads, ring_cells, swa_window,
                 committed, cell_bytes);
+        }
+        return;
+    }
+    // DDTree 검증(조상 마스크): 확정 문맥은 워프 분할 고속 루프, 창 노드만 마스크.
+    if (head_dim == 128 && ancestor_mask && kv_scratch && kv_ring && q && out && positions
+        && rows > 1 && rows <= 32 && row < rows && q_head < num_q_heads
+        && blockDim.x >= 32 && blockDim.x <= 512 && (blockDim.x & 31) == 0
+        && num_kv_heads > 0 && num_q_heads >= num_kv_heads && (num_q_heads % num_kv_heads) == 0
+        && ring_cells > 0 && swa_window > 0 && committed_len >= -1 && cell_bytes > 0
+        && (cell_bytes & 15) == 0) {
+        const int32_t pos = positions[row];
+        const int32_t committed = (committed_len < 0) ? positions[0] : committed_len;
+        if (pos >= 0 && committed >= 0) {
+            tree_attention<true>(q, out, kv_ring, nullptr, kv_scratch, positions,
+                ancestor_mask[row], rows, pos, num_q_heads, num_kv_heads, ring_cells,
+                swa_window, committed, cell_bytes);
         }
         return;
     }
@@ -614,6 +698,25 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
         if (pos >= 0) {
             causal_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, pos,
                 num_q_heads, num_kv_heads, near_cells, 0, committed, cell_bytes);
+        }
+        return;
+    }
+    // DDTree 검증(조상 마스크): 확정 문맥은 워프 분할 고속 루프, 창 노드만 마스크.
+    if (head_dim == 128 && ancestor_mask && kv_scratch && q && out && positions
+        && rows > 1 && rows <= 32 && row < rows && q_head < num_q_heads
+        && blockDim.x >= 32 && blockDim.x <= 512 && (blockDim.x & 31) == 0
+        && num_kv_heads > 0 && num_q_heads >= num_kv_heads && (num_q_heads % num_kv_heads) == 0
+        && committed_len >= -1 && cell_bytes > 0 && (cell_bytes & 15) == 0
+        && near_cells >= 0 && far_stage_cells >= 0
+        && (near_cells == 0 || kv_near != nullptr)
+        && (far_stage_cells == 0 || kv_far_staged != nullptr)) {
+        const int32_t pos = positions[row];
+        int32_t committed = (committed_len < 0) ? positions[0] : committed_len;
+        if (committed > near_cells + far_stage_cells) committed = near_cells + far_stage_cells;
+        if (pos >= 0 && committed >= 0) {
+            tree_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, positions,
+                ancestor_mask[row], rows, pos, num_q_heads, num_kv_heads, near_cells,
+                0, committed, cell_bytes);
         }
         return;
     }

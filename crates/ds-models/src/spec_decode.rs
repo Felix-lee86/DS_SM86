@@ -33,11 +33,12 @@ pub const MAX_TREE_NODES: usize = 32;
 /// DDTree 최대 깊이(루트 깊이 0 기준, RoPE 위치 `p0 + depth`).
 pub const MAX_TREE_DEPTH: u32 = 16;
 
-/// `DS_DDTREE=1`일 때만 동적 `M=32` DDTree 검증을 활성화한다(기본 OFF: GPU 트리 샘플링·CUDA Graph 완료 전까지 opt-in).
+/// basalt와 같이 기본으로 드래프터 블록 크기(16노드) DDTree 검증을 쓴다.
+/// `DS_DDTREE=0`(`false`/`off`)이면 M=16 직선 체인 검증으로 폴백한다.
 pub fn ddtree_enabled_from(raw: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         raw.map(str::trim),
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
     )
 }
 
@@ -140,56 +141,23 @@ impl DdTree {
     }
 }
 
-struct HeapEntry {
-    parent_idx: usize,
-    depth: u32,
-    token_id: u32,
-    q: f32,
-    score: f32,
-    serial: u64,
-}
-
-impl PartialEq for HeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.score == other.score
-            && self.depth == other.depth
-            && self.token_id == other.token_id
-            && self.parent_idx == other.parent_idx
-            && self.serial == other.serial
-    }
-}
-impl Eq for HeapEntry {}
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // BinaryHeap은 최대 힙: 점수 높은 순, 동점이면 얕은 깊이(저확신 구간 폭 확장),
-        // 그다음 낮은 토큰 ID/부모 인덱스/생성 순으로 결정적 정렬한다.
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| other.depth.cmp(&self.depth))
-            .then_with(|| other.token_id.cmp(&self.token_id))
-            .then_with(|| other.parent_idx.cmp(&self.parent_idx))
-            .then_with(|| other.serial.cmp(&self.serial))
-    }
-}
-
-/// 32노드 DDTree에서 Top-1 직선 체인에 무조건 예약하는 깊이 1~15 노드 수.
-pub const DDTREE_SPINE_RESERVED_NODES: usize = 15;
+/// basalt `candidate_tree`의 간선 점수 배율(`1 / kTreeTemp`, kTreeTemp = 1/0.6).
+///
+/// 드래프터가 말하는 확률은 과신 경향이 있어(0.6으로 말한 간선이 실제로는 약 1/3만
+/// 수락됨), 점수를 부드럽게 해 루트 근처 대안에 노드를 더 배분한다.
+pub const DDTREE_EDGE_SCALE: f32 = 0.6;
 
 /// DFlash2 1회 포워드의 깊이별 Top-K 후보와 pairwise selector 점수로
-/// 척추 보존형 Best-First 최대 힙 동적 DDTree를 구성한다.
+/// basalt `candidate_tree_kernel`과 1:1 동일한 Best-First 트리를 구성한다.
 ///
-/// - 루트(노드 0)는 `root_token`, 깊이 0, `ancestor_mask=1`.
-/// - `depth_sets[d-1]`은 깊이 `d` 후보 집합이며 최대 깊이 16까지만 확장한다.
-/// - 먼저 깊이 1~15의 Top-1 후보를 직선 체인(척추)으로 무조건 예약해
-///   JSON/코드처럼 고확신 구간의 연속 수락 경로가 퇴행하지 않게 한다.
-/// - 남은 슬롯은 앞단 고엔트로피 구간(깊이 1 Top-4~5, 깊이 2 유력 브랜치,
-///   깊이 3~4 보조 분기)을 Best-First 힙으로 배분한다.
-/// - 노드 수는 `max_nodes`(최대 32)로 제한하며 부모 인덱스는 항상 자식보다 작다.
+/// - 루트(노드 0)는 `root_token`, 깊이 0. 깊이 `d` 노드의 자식은 `depth_sets[d]`
+///   (행 `d`)의 후보이며, 행 후보 집합은 부모와 무관하다(드래프터 블록 행별 Top-K).
+/// - 노드를 펼칠 때 각 후보의 간선 점수는 `s_k = 0.6 * (logprob_k + dot_k)`
+///   (`dot`은 `compat(부모, 후보, 깊이)` selector 점수), 풀 점수는
+///   `부모 누적 점수 + s_k - logsumexp_k(s)`이다.
+/// - 매 단계 활성 풀 전체에서 최고 점수(동점은 낮은 풀 인덱스 = 먼저 펼친 부모·낮은 후보
+///   순위)를 노드로 채택하고, 깊이가 행 수 미만이면 곧바로 펼친다.
+/// - 노드 수는 `max_nodes`(루트 포함, 최대 32)로 제한하며 부모 인덱스는 항상 자식보다 작다.
 pub fn build_ddtree<F>(
     root_token: u32,
     depth_sets: &[DepthCandidateSet],
@@ -210,125 +178,90 @@ where
         node_q: vec![1.0],
         node_score: vec![0.0],
     };
-    if limit <= 1 {
+    let rows = depth_sets.len().min(MAX_TREE_DEPTH as usize);
+    if limit <= 1 || rows == 0 {
         return tree;
     }
-    let depth_count = depth_sets.len().min(MAX_TREE_DEPTH as usize);
-    if depth_count == 0 {
-        return tree;
+    // 풀: 펼친 노드 순서대로 (부모 노드, 후보, 누적 점수), 채택되면 비활성화한다.
+    struct PoolEntry {
+        parent_idx: usize,
+        token_id: u32,
+        score: f32,
+        active: bool,
     }
-
-    // 1) 깊이 1~15 Top-1 직선 체인을 먼저 무조건 예약한다.
-    let spine_len = (limit - 1)
-        .min(DDTREE_SPINE_RESERVED_NODES)
-        .min(depth_count);
-    for d in 1..=spine_len {
-        let cands = &depth_sets[d - 1].candidates;
-        let top1 = cands
+    let mut pool: Vec<PoolEntry> = Vec::new();
+    let expand = |tree: &DdTree, node_idx: usize, pool: &mut Vec<PoolEntry>| {
+        let node = &tree.nodes[node_idx];
+        let row = node.depth as usize;
+        if row >= rows {
+            return;
+        }
+        let cands = &depth_sets[row].candidates;
+        let edges: Vec<f32> = cands
             .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.logprob.is_nan() && !c.prob.is_nan() && c.logprob.is_finite())
-            .max_by(|a, b| {
-                a.1.logprob
-                    .total_cmp(&b.1.logprob)
-                    .then_with(|| b.0.cmp(&a.0))
-            });
-        let Some((_, cand)) = top1 else {
-            break;
+            .map(|c| {
+                let dot = compat(node, c, node.depth + 1);
+                let s = DDTREE_EDGE_SCALE * c.logprob + DDTREE_EDGE_SCALE * dot;
+                if s.is_nan() {
+                    f32::NEG_INFINITY
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let m = edges.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = if m.is_finite() {
+            let z: f32 = edges
+                .iter()
+                .filter(|e| e.is_finite())
+                .map(|e| (e - m).exp())
+                .sum();
+            if z > 0.0 {
+                m + z.ln()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
-        let parent_idx = tree.nodes.len() - 1;
-        let parent = tree.nodes[parent_idx].clone();
-        let bonus = compat(&parent, cand, d as u32);
-        let bonus = if bonus.is_finite() { bonus } else { 0.0 };
-        let mut score = tree.node_score[parent_idx] + cand.logprob + bonus;
-        if !score.is_finite() {
-            score = tree.node_score[parent_idx] + cand.logprob;
-        }
-        let idx = tree.nodes.len();
-        let ancestor_mask = parent.ancestor_mask | (1u32 << idx);
-        tree.nodes.push(DdTreeNode {
-            token_id: cand.token_id,
-            parent_idx,
-            depth: d as u32,
-            ancestor_mask,
-        });
-        tree.node_q.push(cand.prob.max(0.0));
-        tree.node_score.push(score);
-    }
-
-    // 2) 척추 노드(루트 포함)의 모든 자식 후보를 Best-First 힙에 올린다.
-    let mut heap = std::collections::BinaryHeap::new();
-    let mut serial = 0u64;
-    let has_child = |tree: &DdTree, parent_idx: usize, token_id: u32| -> bool {
-        tree.nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .any(|(idx, n)| n.parent_idx == parent_idx && n.token_id == token_id && idx > 0)
-    };
-    let push_children = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
-                             tree: &DdTree,
-                             parent_idx: usize,
-                             serial: &mut u64| {
-        let parent = &tree.nodes[parent_idx];
-        let child_depth = parent.depth + 1;
-        if child_depth > MAX_TREE_DEPTH {
-            return;
-        }
-        let d = child_depth as usize;
-        if d > depth_sets.len() {
-            return;
-        }
-        let parent_score = tree.node_score[parent_idx];
-        for cand in &depth_sets[d - 1].candidates {
-            if cand.logprob.is_nan() || cand.prob.is_nan() || !cand.logprob.is_finite() {
-                continue;
-            }
-            if has_child(tree, parent_idx, cand.token_id) {
-                continue;
-            }
-            let bonus = compat(parent, cand, child_depth);
-            if !bonus.is_finite() {
-                continue;
-            }
-            let score = parent_score + cand.logprob + bonus;
-            if !score.is_finite() {
-                continue;
-            }
-            heap.push(HeapEntry {
-                parent_idx,
-                depth: child_depth,
-                token_id: cand.token_id,
-                q: cand.prob.max(0.0),
-                score,
-                serial: *serial,
+        let base = tree.node_score[node_idx];
+        for (c, &e) in cands.iter().zip(&edges) {
+            pool.push(PoolEntry {
+                parent_idx: node_idx,
+                token_id: c.token_id,
+                score: base + (e - lse),
+                active: e.is_finite(),
             });
-            *serial += 1;
         }
     };
-    for parent_idx in 0..tree.nodes.len() {
-        push_children(&mut heap, &tree, parent_idx, &mut serial);
-    }
-
-    // 3) 남은 슬롯을 Best-First로 채운다(동점은 얕은 깊이 우선 → 앞단 분기).
+    expand(&tree, 0, &mut pool);
     while tree.nodes.len() < limit {
-        let Some(entry) = heap.pop() else {
+        let mut best: Option<usize> = None;
+        for (i, e) in pool.iter().enumerate() {
+            if e.active && best.map_or(true, |b| e.score > pool[b].score) {
+                best = Some(i);
+            }
+        }
+        let Some(b) = best else {
             break;
         };
-        if has_child(&tree, entry.parent_idx, entry.token_id) {
-            continue;
-        }
+        pool[b].active = false;
+        let parent_idx = pool[b].parent_idx;
         let idx = tree.nodes.len();
-        let parent_mask = tree.nodes[entry.parent_idx].ancestor_mask;
-        tree.nodes.push(DdTreeNode {
-            token_id: entry.token_id,
-            parent_idx: entry.parent_idx,
-            depth: entry.depth,
-            ancestor_mask: parent_mask | (1u32 << idx),
-        });
-        tree.node_q.push(entry.q);
-        tree.node_score.push(entry.score);
-        push_children(&mut heap, &tree, idx, &mut serial);
+        let parent = &tree.nodes[parent_idx];
+        let node = DdTreeNode {
+            token_id: pool[b].token_id,
+            parent_idx,
+            depth: parent.depth + 1,
+            ancestor_mask: parent.ancestor_mask | (1u32 << idx),
+        };
+        tree.nodes.push(node);
+        // basalt `edge_p`: 부모 대비 누적 점수의 지수(부드러운 간선 확률).
+        tree.node_q.push((pool[b].score - tree.node_score[parent_idx]).exp());
+        tree.node_score.push(pool[b].score);
+        if tree.nodes.len() < limit {
+            expand(&tree, idx, &mut pool);
+        }
     }
     tree
 }
@@ -365,12 +298,12 @@ fn sample_from_probs_f32(probs: &[f32], u: f32) -> u32 {
     }
 }
 
-/// 루트에서 시작해 타깃 분포 `p(x)`와 해당 부모의 자식 후보 분포 `q(x)`로
-/// 형제 후보를 거절 샘플링하고 수락된 경로만 반환한다(분포 무손실).
+/// basalt `tree_window` 방식의 무손실 트리 샘플링 검증(GPU `tree_verify_sample_kernel` 참조).
 ///
-/// 각 단계에서 자식 후보의 `q`를 정규화해 제안하고, `min(1, p(x)/q(x))`로
-/// 수락한다. 거절 시 `norm(max(0, p - q))` 잔여 분포에서 보너스 토큰을 뽑는다.
-/// 따라서 첫 출력 토큰의 주변 분포는 정확히 타깃 `p`와 일치한다.
+/// 루트에서 시작해 현재 노드 행의 타깃 분포 `p`에서 토큰을 직접 뽑고, 같은 토큰의
+/// 자식이 있으면 수락하고 내려가며, 없으면 그 토큰을 보너스로 반환한다.
+/// 출력 토큰열의 분포는 드래프트와 무관하게 정확히 타깃 `p`이며(무손실),
+/// 한 단계 수락 확률은 `Σ p(자식)`이다.
 pub fn sample_tree_rejection<T>(
     tree: &DdTree,
     target_logits: &[T],
@@ -391,76 +324,24 @@ where
         if p.is_empty() {
             return None;
         }
-        let children: Vec<usize> = (1..tree.nodes.len())
-            .filter(|&idx| tree.nodes[idx].parent_idx == current)
-            .collect();
-        if children.is_empty() {
-            let bonus = sample_from_probs_f32(&p, rng.next_f32());
-            return Some(TreeSampleResult {
-                path_nodes,
-                accepted_tokens,
-                bonus_token: bonus,
-            });
-        }
-        let q_sum: f32 = children
-            .iter()
-            .map(|&idx| tree.node_q[idx].max(0.0))
-            .sum();
-        let uniform = 1.0 / children.len() as f32;
-        let q_norm: Vec<f32> = children
-            .iter()
-            .map(|&idx| {
-                if q_sum > 0.0 && q_sum.is_finite() {
-                    tree.node_q[idx].max(0.0) / q_sum
-                } else {
-                    uniform
-                }
-            })
-            .collect();
-        // q 제안 분포에서 자식 1개를 뽑는다.
-        let mut cum = 0.0f32;
-        let u_prop = rng.next_f32();
-        let mut pick_pos = children.len() - 1;
-        for (pos, &q) in q_norm.iter().enumerate() {
-            cum += q;
-            if u_prop < cum {
-                pick_pos = pos;
-                break;
-            }
-        }
-        let child_idx = children[pick_pos];
-        let token = tree.nodes[child_idx].token_id as usize;
-        let p_child = p.get(token).copied().unwrap_or(0.0).max(0.0);
-        let q_child = q_norm[pick_pos].max(1e-30);
-        let accept_prob = (p_child / q_child).min(1.0);
-        if rng.next_f32() < accept_prob {
-            path_nodes.push(child_idx);
-            accepted_tokens.push(tree.nodes[child_idx].token_id);
-            current = child_idx;
-            continue;
-        }
-        // 거절: 잔여 분포 norm(max(0, p - q))에서 보너스 토큰을 샘플링한다.
-        let mut residual = p.clone();
-        for (pos, &c_idx) in children.iter().enumerate() {
-            let t = tree.nodes[c_idx].token_id as usize;
-            if let Some(slot) = residual.get_mut(t) {
-                *slot = (*slot - q_norm[pos]).max(0.0);
-            }
-        }
-        let total: f32 = residual.iter().sum();
-        let bonus = if total > 0.0 && total.is_finite() {
-            for r in &mut residual {
-                *r /= total;
-            }
-            sample_from_probs_f32(&residual, rng.next_f32())
-        } else {
-            sample_from_probs_f32(&p, rng.next_f32())
-        };
-        return Some(TreeSampleResult {
-            path_nodes,
-            accepted_tokens,
-            bonus_token: bonus,
+        let drawn = sample_from_probs_f32(&p, rng.next_f32());
+        let child = (1..tree.nodes.len()).find(|&idx| {
+            tree.nodes[idx].parent_idx == current && tree.nodes[idx].token_id == drawn
         });
+        match child {
+            Some(idx) if accepted_tokens.len() < MAX_TREE_DEPTH as usize - 1 => {
+                path_nodes.push(idx);
+                accepted_tokens.push(drawn);
+                current = idx;
+            }
+            _ => {
+                return Some(TreeSampleResult {
+                    path_nodes,
+                    accepted_tokens,
+                    bonus_token: drawn,
+                });
+            }
+        }
     }
 }
 
@@ -1095,18 +976,10 @@ mod tests {
         let wide = build_ddtree(1, &uncertain, |_, _, _| 0.0, MAX_TREE_NODES);
         assert!(wide.validate());
         assert_eq!(wide.nodes.len(), MAX_TREE_NODES);
-        // 척추(깊이 1~15 Top-1)는 저확신 구간에서도 무조건 예약된다.
-        for depth in 1..=DDTREE_SPINE_RESERVED_NODES as u32 {
-            assert!(
-                wide.nodes.iter().any(|n| n.depth == depth),
-                "척추 깊이 {depth} 누락"
-            );
-        }
-        for depth in 1..=2u32 {
-            let count = wide.nodes.iter().filter(|n| n.depth == depth).count();
-            assert!(count >= 2, "깊이 {depth} 분기 부족: {count}");
-        }
-        assert!(wide.max_depth() >= DDTREE_SPINE_RESERVED_NODES as u32);
+        // 동점 후보는 루트 근처부터 너비 우선으로 채운다(깊이1 4개, 깊이2 16개, 깊이3 11개).
+        assert_eq!(wide.nodes.iter().filter(|n| n.depth == 1).count(), 4);
+        assert_eq!(wide.nodes.iter().filter(|n| n.depth == 2).count(), 16);
+        assert_eq!(wide.max_depth(), 3);
         // 깊이 16을 넘는 후보 집합은 확장하지 않는다.
         let mut over = sets.clone();
         over.push(DepthCandidateSet {
@@ -1230,7 +1103,7 @@ mod tests {
 
     #[test]
     fn ddtree_env_toggle_defaults_on_and_zero_falls_back_to_chain() {
-        assert!(!ddtree_enabled_from(None));
+        assert!(ddtree_enabled_from(None));
         assert!(ddtree_enabled_from(Some("1")));
         assert!(ddtree_enabled_from(Some("on")));
         assert!(!ddtree_enabled_from(Some("0")));
@@ -1239,54 +1112,57 @@ mod tests {
     }
 
     #[test]
-    fn ddtree_spine_is_reserved_and_extra_slots_fill_front_branches() {
-        // 깊이 1~15마다 Top-1(로그확률 0) + 낮은 후보 3개(로그확률 -3).
-        let sets: Vec<DepthCandidateSet> = (0..15usize)
-            .map(|d| {
-                let mut candidates = vec![TreeCandidate {
-                    token_id: 10_000 + d as u32,
-                    prob: 0.7,
-                    logprob: 0.0,
-                }];
-                for k in 1..4u32 {
-                    candidates.push(TreeCandidate {
-                        token_id: 20_000 + d as u32 * 10 + k,
-                        prob: 0.1,
-                        logprob: -3.0,
-                    });
-                }
-                DepthCandidateSet { candidates }
-            })
-            .collect();
-        let tree = build_ddtree(7, &sets, |_, _, _| 0.0, MAX_TREE_NODES);
+    fn ddtree_matches_basalt_candidate_tree_best_first() {
+        // 행0 [A=-0.1, B=-2.0], 행1 [C=-0.5, D=-1.0], selector 점수 0.
+        let cand = |token_id: u32, logprob: f32| TreeCandidate {
+            token_id,
+            prob: logprob.exp(),
+            logprob,
+        };
+        let sets = vec![
+            DepthCandidateSet {
+                candidates: vec![cand(10, -0.1), cand(11, -2.0)],
+            },
+            DepthCandidateSet {
+                candidates: vec![cand(20, -0.5), cand(21, -1.0)],
+            },
+        ];
+        // basalt: 간선 s = 0.6*(lp + dot), 풀 점수 = 부모 + s - lse(s).
+        let lse = |a: f32, b: f32| a.max(b) + (1.0 + (-(a - b).abs()).exp()).ln();
+        let s_a = 0.6 * -0.1 - lse(0.6 * -0.1, 0.6 * -2.0);
+        let s_b = 0.6 * -2.0 - lse(0.6 * -0.1, 0.6 * -2.0);
+        let l1 = lse(0.6 * -0.5, 0.6 * -1.0);
+        let s_c = s_a + 0.6 * -0.5 - l1;
+        let s_d = s_a + 0.6 * -1.0 - l1;
+        assert!(s_d > s_b);
+        let tree = build_ddtree(7, &sets, |_, _, _| 0.0, 5);
         assert!(tree.validate());
-        assert_eq!(tree.nodes.len(), MAX_TREE_NODES);
-        // 깊이 1..15 척추가 정확히 Top-1 토큰으로 연결되어야 한다.
-        let mut parent = 0usize;
-        for depth in 1..=15u32 {
-            let idx = tree
-                .nodes
-                .iter()
-                .enumerate()
-                .find(|(_, n)| n.parent_idx == parent && n.depth == depth)
-                .map(|(i, _)| i)
-                .unwrap_or_else(|| panic!("척추 깊이 {depth} 누락"));
-            assert_eq!(tree.nodes[idx].token_id, 10_000 + (depth - 1));
-            // 척추 자식은 부모 인덱스보다 뒤이며 조상 비트마스크가 체인을 포함한다.
-            assert!(tree.nodes[idx].ancestor_mask & (1u32 << parent) != 0);
-            assert!(tree.nodes[idx].ancestor_mask & (1u32 << idx) != 0);
-            parent = idx;
-        }
-        // 남은 16개 슬롯은 앞단 분기에 우선 배분된다(깊이 1~4에 추가 분기 존재).
-        let branch_front = tree
+        let got: Vec<(u32, usize, u32)> = tree
             .nodes
             .iter()
-            .skip(16)
-            .filter(|n| n.depth <= 4)
-            .count();
-        assert!(branch_front >= 4, "앞단 분기 배분 부족: {branch_front}");
-        let depth1 = tree.nodes.iter().filter(|n| n.depth == 1).count();
-        assert!((2..=5).contains(&depth1), "깊이1 분기 수 {depth1}");
+            .map(|n| (n.token_id, n.parent_idx, n.depth))
+            .collect();
+        assert_eq!(got, vec![(7, 0, 0), (10, 0, 1), (20, 1, 2), (21, 1, 2), (11, 0, 1)]);
+        for (i, want) in [0.0, s_a, s_c, s_d, s_b].into_iter().enumerate() {
+            assert!((tree.node_score[i] - want).abs() < 1e-5, "노드 {i} 점수");
+        }
+        // edge_p = exp(자식 점수 - 부모 점수)
+        assert!((tree.node_q[2] - (s_c - s_a).exp()).abs() < 1e-5);
+
+        // selector 점수가 B를 밀어 올리면 B가 먼저 채택된다(행0 B에만 +3).
+        let boosted = build_ddtree(
+            7,
+            &sets,
+            |parent, c, depth| {
+                if depth == 1 && parent.depth == 0 && c.token_id == 11 {
+                    3.0
+                } else {
+                    0.0
+                }
+            },
+            2,
+        );
+        assert_eq!(boosted.nodes[1].token_id, 11);
     }
 
     #[test]

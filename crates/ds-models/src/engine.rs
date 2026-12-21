@@ -1491,7 +1491,11 @@ impl InferenceEngine {
                         gpu_proposal
                             .as_ref()
                             .and_then(|p| p.tree.as_ref())
-                            .and_then(|tc| build_engine_ddtree(next_token, tc, MAX_TREE_NODES))
+                            .and_then(|tc| {
+                                // basalt: 블록 B(=후보 행 수 + 1)개 노드, 최대 32(kTreeNodes).
+                                let nodes = (tc.depth_tokens.len() + 1).min(MAX_TREE_NODES);
+                                build_engine_ddtree(next_token, tc, nodes)
+                            })
                     } else {
                         None
                     };
@@ -3759,7 +3763,7 @@ fn run_muse_gpu_tree_window(
     tree_meta.valid_rows = rows as u32;
     tree_meta.root_pos = position;
     tree_meta.pos = meta.pos;
-    tree_meta.depths.copy_from_slice(&depths[..rows]);
+    tree_meta.depths[..rows].copy_from_slice(&depths[..rows]);
     for (i, node) in tree.nodes.iter().enumerate() {
         tree_meta.tokens[i] = node.token_id;
         tree_meta.ancestor_mask[i] = node.ancestor_mask;
