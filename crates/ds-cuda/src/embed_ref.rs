@@ -28,6 +28,12 @@ pub const LM_HEAD_WARPS: u32 = LM_HEAD_BLOCK_THREADS / 32;
 pub const LM_HEAD_SHARED_BYTES: u32 = LM_HEAD_WARPS * 4;
 /// LM-Head GEMV의 uint4 16B 정렬을 위한 `hidden_dim` 배수.
 pub const LM_HEAD_VECTOR_WIDTH: usize = 8;
+/// FP32 argmax 커널의 블록 스레드 수.
+pub const ARGMAX_BLOCK_THREADS: u32 = 256;
+/// FP32 argmax 커널의 워프 수.
+pub const ARGMAX_WARPS_PER_BLOCK: u32 = ARGMAX_BLOCK_THREADS / 32;
+/// FP32 argmax 커널의 공유 메모리 바이트(워프별 max f32 + idx u32).
+pub const ARGMAX_SHARED_BYTES: u32 = ARGMAX_WARPS_PER_BLOCK * 8;
 
 fn validate_lookup_shape(
     rows: usize,
@@ -378,6 +384,46 @@ pub fn lm_head_gemv_nvfp4_f32_launch(
     })
 }
 
+/// `argmax_f32_kernel`의 CPU 참조 구현.
+///
+/// CPU greedy 계약과 동일하게 NaN은 `-inf`로 취급하고, 동점은 더 작은
+/// 토큰 ID를 유지한다. 빈 슬라이스 또는 유효한 최대값이 없으면 0을 돌려준다.
+pub fn argmax_f32_ref(logits: &[f32]) -> u32 {
+    let mut best_idx = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &raw) in logits.iter().enumerate() {
+        let val = if raw.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            raw
+        };
+        if val > best_val {
+            best_val = val;
+            best_idx = idx as u32;
+        }
+    }
+    best_idx
+}
+
+/// `argmax_f32_kernel` 런치 파라미터 계산기(1블록 256스레드).
+pub fn argmax_f32_launch(vocab: usize) -> Result<KernelLaunch, KernelError> {
+    if vocab == 0 {
+        return Err(KernelError {
+            message: "vocab은 1 이상이어야 합니다".to_string(),
+        });
+    }
+    if vocab > u32::MAX as usize {
+        return Err(KernelError {
+            message: "vocab이 uint32 범위를 초과했습니다".to_string(),
+        });
+    }
+    Ok(KernelLaunch {
+        grid_x: 1,
+        block_x: ARGMAX_BLOCK_THREADS,
+        shared_mem_bytes: ARGMAX_SHARED_BYTES,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,12 +645,50 @@ mod tests {
     }
 
     #[test]
+    fn argmax_ref_matches_cpu_greedy_contract_ties_and_boundaries() {
+        // 경계값: 빈 입력, 단일 원소, 첫/마지막 위치 최대.
+        assert_eq!(argmax_f32_ref(&[]), 0);
+        assert_eq!(argmax_f32_ref(&[f32::NAN]), 0);
+        assert_eq!(argmax_f32_ref(&[-1.0]), 0);
+        assert_eq!(argmax_f32_ref(&[f32::NEG_INFINITY, f32::NEG_INFINITY]), 0);
+        assert_eq!(argmax_f32_ref(&[f32::NAN, f32::NAN, f32::NEG_INFINITY]), 0);
+        assert_eq!(argmax_f32_ref(&[5.0, 1.0, 2.0]), 0);
+        assert_eq!(argmax_f32_ref(&[1.0, 2.0, 5.0]), 2);
+
+        // 동점은 낮은 토큰 ID 우선.
+        assert_eq!(argmax_f32_ref(&[1.0, 3.0, 3.0, 2.0]), 1);
+        assert_eq!(argmax_f32_ref(&[-0.0, 0.0, 0.0]), 0);
+
+        // NaN은 -inf로 취급하고 유한 최대값을 선택한다.
+        assert_eq!(argmax_f32_ref(&[f32::NAN, -2.0, f32::NAN, -1.5]), 3);
+        assert_eq!(argmax_f32_ref(&[f32::INFINITY, 1.0]), 0);
+        assert_eq!(argmax_f32_ref(&[1.0, f32::INFINITY, f32::INFINITY]), 1);
+    }
+
+    #[test]
+    fn argmax_launch_covers_vocab_boundaries() {
+        let launch = argmax_f32_launch(202_112).unwrap();
+        assert_eq!(
+            launch,
+            KernelLaunch {
+                grid_x: 1,
+                block_x: ARGMAX_BLOCK_THREADS,
+                shared_mem_bytes: ARGMAX_SHARED_BYTES,
+            }
+        );
+        assert_eq!(ARGMAX_BLOCK_THREADS, 256);
+        assert!(argmax_f32_launch(1).is_ok());
+        assert!(argmax_f32_launch(0).is_err());
+    }
+
+    #[test]
     fn cuda_kernel_source_contract_present() {
         let src = include_str!("../../../kernels/sm86/embed_lmhead.cu");
         assert!(src.contains("extern \"C\" __global__ void token_embd_lookup_bf16_kernel"));
         assert!(src.contains("extern \"C\" __global__ void lm_head_gemv_bf16_kernel"));
         assert!(src.contains("extern \"C\" __global__ void token_embd_lookup_nvfp4_kernel"));
         assert!(src.contains("extern \"C\" __global__ void lm_head_gemv_nvfp4_f32_kernel"));
+        assert!(src.contains("extern \"C\" __global__ void argmax_f32_kernel"));
         assert!(src.contains("__nv_bfloat16"));
         assert!(src.contains("__float2bfloat16_rn"));
         assert!(src.contains("uint4"));
