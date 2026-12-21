@@ -12,7 +12,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/Felix-lee86/DS_SM86"
 
 [workspace.dependencies]
 ds-core = { path = "crates/ds-core" }

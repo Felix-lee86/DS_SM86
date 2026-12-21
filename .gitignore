@@ -3,4 +3,10 @@ build/
 **/*.rs.bk
 *.pdb
 *.cubin
+*.basalt
+*.ds86
+*.safetensors
+*.gguf
+.env
+*.log
 .DS_Store
