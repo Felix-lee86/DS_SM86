@@ -561,3 +561,337 @@ extern "C" __global__ void nvfp4_mma_m16_bf16_softcap_kernel(
 ) {
     mma_m16_bf16_dispatch<true>(packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
 }
+
+// ------------------------------------------------------------------ N64/K256 cp.async 더블버퍼 커널
+// - 블록이 출력 64행(N_tile) × M<=16 토큰을 담당한다.
+// - warp_n=warp>>1 (0..3, 16행 전담), warp_k=warp&1 (0..1, K_tile 256을 128씩 분담).
+// - packed/scales/x를 2-stage cp.async로 SMEM에 적재하고 prmt 레지스터 디코드로
+//   소비해 LUT 뱅크 충돌과 전역 x 재읽기를 최소화한다.
+__device__ __forceinline__ void cp_async_cg_16(void* smem, const void* gmem) {
+    const unsigned smem_addr =
+        static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem));
+}
+
+__device__ __forceinline__ void cp_async_ca_16(void* smem, const void* gmem) {
+    const unsigned smem_addr =
+        static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.wait_group 0;\n" ::);
+}
+
+__device__ __forceinline__ void cp_async_wait_one() {
+    asm volatile("cp.async.wait_group 1;\n" ::);
+}
+
+struct N64Shared {
+    // 행 보폭 32워드(128B) + 청크 XOR 스위즐로 LDS.128 뱅크 충돌 제거.
+    // scales는 단일 버퍼(1KB)로 두고 compute 직전 레지스터로 복사해 33KB/3블록을 달성.
+    uint32_t s_packed[2][64][32];
+    uint8_t s_scales[2][64][16];
+    uint4 s_x[2][16][32];
+};
+
+__device__ __forceinline__ int n64_swz_col(int j, int token) {
+    // 5bit(j)를 rotate-right 2해 q를 하위 3bit로 옮기고, 토큰 홀짝으로 bit2 XOR.
+    const int base = ((j & 3) << 3) | (j >> 2);
+    return base ^ ((token & 1) << 2);
+}
+
+__device__ __forceinline__ int n64_swz_packed_chunk(int q, int row_local) {
+    return q ^ ((row_local & 1) << 2);
+}
+
+__device__ __forceinline__ void n64_issue_load(
+    N64Shared* sh,
+    int stage,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    int block_row0,
+    int tile,
+    int m,
+    int k
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t packed_row = static_cast<size_t>(k >> 1);
+    const size_t scale_row = static_cast<size_t>(k >> 4);
+    const size_t x_row = static_cast<size_t>(k) * 2u;
+    const size_t packed_tile = static_cast<size_t>(tile) * 128u;
+    const size_t scale_tile = static_cast<size_t>(tile) * 16u;
+    const size_t x_tile = static_cast<size_t>(tile) * 512u;
+
+    for (int idx = tid; idx < 64 * 8; idx += 256) {
+        const int row = idx >> 3;
+        const int chunk = idx & 7;
+        const uint8_t* src = packed +
+            static_cast<size_t>(block_row0 + row) * packed_row + packed_tile +
+            static_cast<size_t>(chunk) * 16u;
+        const int swz = n64_swz_packed_chunk(chunk, row);
+        uint32_t* dst = &sh->s_packed[stage][row][swz * 4];
+        cp_async_cg_16(dst, src);
+    }
+    if (tid < 64) {
+        const int row = tid;
+        const uint8_t* src = scales +
+            static_cast<size_t>(block_row0 + row) * scale_row + scale_tile;
+        cp_async_ca_16(&sh->s_scales[stage][row][0], src);
+    }
+    const int x_chunks = m * 32;
+    for (int idx = tid; idx < x_chunks; idx += 256) {
+        const int token = idx >> 5;
+        const int chunk = idx & 31;
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(x) +
+            static_cast<size_t>(token) * x_row + x_tile +
+            static_cast<size_t>(chunk) * 16u;
+        const int swz = n64_swz_col(chunk, token);
+        uint4* dst = &sh->s_x[stage][token][swz];
+        cp_async_ca_16(dst, src);
+    }
+}
+
+template <bool Softcap, int TB>
+__device__ __forceinline__ void n64_compute_stage(
+    N64Shared* sh,
+    int stage,
+    float acc[TB][4],
+    int warp_n,
+    int warp_k,
+    int r,
+    int c,
+    int m
+) {
+    const int q = warp_k * 4 + c;
+    const int scale_off = q * 2;
+
+    uint4 wv[2];
+    uint32_t scv[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int row_local = warp_n * 16 + r + i * 8;
+        const int swz_chunk = n64_swz_packed_chunk(q, row_local);
+        wv[i] = *reinterpret_cast<const uint4*>(
+            &sh->s_packed[stage][row_local][swz_chunk * 4]);
+        const uint8_t* srow = &sh->s_scales[stage][row_local][scale_off];
+        scv[i][0] = decode_e4m3_bf16x2_bits(static_cast<uint32_t>(srow[0]));
+        scv[i][1] = decode_e4m3_bf16x2_bits(static_cast<uint32_t>(srow[1]));
+    }
+
+    const uint4* xrow[TB];
+    int xcol[TB];
+    bool xvalid[TB];
+#pragma unroll
+    for (int b = 0; b < TB; ++b) {
+        const int token = b * 8 + r;
+        xvalid[b] = token < m;
+        xrow[b] = &sh->s_x[stage][token][0];
+        xcol[b] = q ^ ((token & 1) << 2);
+    }
+
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        unsigned u[TB][4];
+#pragma unroll
+        for (int b = 0; b < TB; ++b) {
+            if (xvalid[b]) {
+                const uint4 x4 = xrow[b][xcol[b] + (t << 3)];
+                u[b][0] = x4.x;
+                u[b][1] = x4.y;
+                u[b][2] = x4.z;
+                u[b][3] = x4.w;
+            } else {
+                u[b][0] = 0;
+                u[b][1] = 0;
+                u[b][2] = 0;
+                u[b][3] = 0;
+            }
+        }
+
+        uint32_t a[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t w = (t == 0) ? wv[i].x :
+                               (t == 1) ? wv[i].y :
+                               (t == 2) ? wv[i].z : wv[i].w;
+            uint32_t p01, p23, p45, p67;
+            dequant_e2m1x4_bf16x2(w, p01, p23);
+            dequant_e2m1x4_bf16x2(w >> 16, p45, p67);
+            const uint32_t sc = scv[i][t >> 1];
+            a[i][0] = bf16x2_mul_bits(p01, sc);
+            a[i][1] = bf16x2_mul_bits(p23, sc);
+            a[i][2] = bf16x2_mul_bits(p45, sc);
+            a[i][3] = bf16x2_mul_bits(p67, sc);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int b = 0; b < TB; ++b) {
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(acc[b][0]), "+f"(acc[b][1]),
+                      "+f"(acc[b][2]), "+f"(acc[b][3])
+                    : "r"(a[0][2 * h]), "r"(a[1][2 * h]),
+                      "r"(a[0][2 * h + 1]), "r"(a[1][2 * h + 1]),
+                      "r"(u[b][2 * h]), "r"(u[b][2 * h + 1]));
+            }
+        }
+    }
+}
+
+template <bool Softcap, int TB>
+__device__ __forceinline__ void nvfp4_mma_m16_n64_impl(
+    N64Shared* shp,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m,
+    int n,
+    int k,
+    float tensor_scale
+) {
+    if (m < 1 || m > 16 || (n & 63) || (k & 255)) {
+        return;
+    }
+    N64Shared& sh = *shp;
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warp_n = warp >> 1;
+    const int warp_k = warp & 1;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+
+    const int block_row0 = static_cast<int>(blockIdx.x) * 64;
+    const int split_k = static_cast<int>(gridDim.y);
+    const int num_tiles = k >> 8;
+    const int slice = static_cast<int>(blockIdx.y);
+    const int tile_start = (num_tiles * slice) / split_k;
+    const int tile_end = (num_tiles * (slice + 1)) / split_k;
+    if (tile_start >= tile_end) {
+        return;
+    }
+
+    float acc[TB][4] = {};
+
+    n64_issue_load(&sh, 0, packed, scales, x, block_row0, tile_start, m, k);
+    cp_async_commit();
+    int stage = 0;
+    for (int tile = tile_start; tile < tile_end; ++tile) {
+        if (tile + 1 < tile_end) {
+            n64_issue_load(&sh, stage ^ 1, packed, scales, x,
+                           block_row0, tile + 1, m, k);
+            cp_async_commit();
+            cp_async_wait_one();
+        } else {
+            cp_async_wait_all();
+        }
+        __syncthreads();
+        n64_compute_stage<Softcap, TB>(&sh, stage, acc,
+            warp_n, warp_k, r, c, m);
+        __syncthreads();
+        stage ^= 1;
+    }
+
+    float* part = reinterpret_cast<float*>(&sh.s_packed[0][0][0]);
+    if (warp_k == 1) {
+#pragma unroll
+        for (int b = 0; b < TB; ++b) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                part[((warp_n * 32 + lane) * TB + b) * 4 + i] = acc[b][i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_k == 0) {
+        const bool direct = (split_k == 1);
+#pragma unroll
+        for (int b = 0; b < TB; ++b) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int token = b * 8 + 2 * c + (i & 1);
+                if (token >= m) {
+                    continue;
+                }
+                const int row =
+                    block_row0 + warp_n * 16 + r + (i >> 1) * 8;
+                const float sum = acc[b][i] +
+                    part[((warp_n * 32 + lane) * TB + b) * 4 + i];
+                float y = sum * tensor_scale;
+                if (Softcap) {
+                    y = lm_head_softcap(y);
+                }
+                const size_t off =
+                    static_cast<size_t>(token) * static_cast<size_t>(n) +
+                    static_cast<size_t>(row);
+                if (direct) {
+                    out[off] = y;
+                } else {
+                    atomicAdd(&out[off], y);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_m16_n64_bf16_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    __shared__ N64Shared sh;
+    const int num_tb = (m_rows + 7) >> 3;
+    if (num_tb <= 1) {
+        nvfp4_mma_m16_n64_impl<false, 1>(
+            &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+    } else {
+        nvfp4_mma_m16_n64_impl<false, 2>(
+            &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_m16_n64_bf16_softcap_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    __shared__ N64Shared sh;
+    const int num_tb = (m_rows + 7) >> 3;
+    if (num_tb <= 1) {
+        nvfp4_mma_m16_n64_impl<true, 1>(
+            &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+    } else {
+        nvfp4_mma_m16_n64_impl<true, 2>(
+            &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+    }
+}
+
+// split_k>1 N64 커널의 atomicAdd 전 출력 버퍼를 0으로 초기화한다.
+extern "C" __global__ void nvfp4_zero_f32_kernel(float* __restrict__ out, int count) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < count) {
+        out[i] = 0.0f;
+    }
+}
