@@ -317,6 +317,12 @@ pub struct InferenceEngine {
     prefill_chunk_tokens: usize,
     /// 첫 디코드 스텝 로짓 진단 로그(`DS_DEBUG_LOGITS=1`)를 이미 출력했는지.
     debug_logits_logged: bool,
+    /// `DS_DEBUG_SPEC=1` 창별 누적 통계(수락률·초안/검증 시간).
+    spec_debug_windows: u64,
+    spec_debug_accepted: u64,
+    spec_debug_proposed: u64,
+    spec_debug_draft_ms: f64,
+    spec_debug_verify_ms: f64,
 }
 
 impl InferenceEngine {
@@ -392,6 +398,11 @@ impl InferenceEngine {
             max_new_tokens: 16,
             prefill_chunk_tokens: 2048,
             debug_logits_logged: false,
+            spec_debug_windows: 0,
+            spec_debug_accepted: 0,
+            spec_debug_proposed: 0,
+            spec_debug_draft_ms: 0.0,
+            spec_debug_verify_ms: 0.0,
         })
     }
 
@@ -865,6 +876,11 @@ impl InferenceEngine {
                     verifier,
                     tokenizer,
                     debug_logits_logged,
+                    spec_debug_windows,
+                    spec_debug_accepted,
+                    spec_debug_proposed,
+                    spec_debug_draft_ms,
+                    spec_debug_verify_ms,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -923,11 +939,14 @@ impl InferenceEngine {
                     && sampler.config.is_greedy()
                     && draft_k > 0;
                 if spec_active {
+                    let draft_started = Instant::now();
                     let gpu_drafts =
                         gpu_dflash_proposals(gpu, next_token, position, draft_k);
                     let drafts = gpu
                         .drafter
                         .propose_gpu_or_fallback(next_token, draft_k, || gpu_drafts);
+                    let draft_ms = draft_started.elapsed().as_secs_f64() * 1000.0;
+                    let verify_started = Instant::now();
                     let verified = run_muse_gpu_spec_window(
                         gpu,
                         plan,
@@ -936,8 +955,34 @@ impl InferenceEngine {
                         &drafts,
                         verifier,
                     )?;
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1000.0;
                     let committed = committed_spec_tokens(next_token, &verified);
                     let commit_rows = verified.accepted_len as u32 + 1;
+                    if debug_spec_env_enabled() {
+                        *spec_debug_windows += 1;
+                        *spec_debug_accepted += verified.accepted_len as u64;
+                        *spec_debug_proposed += drafts.len() as u64;
+                        *spec_debug_draft_ms += draft_ms;
+                        *spec_debug_verify_ms += verify_ms;
+                        let avg_accepted =
+                            *spec_debug_accepted as f64 / *spec_debug_windows as f64;
+                        let avg_draft_ms =
+                            *spec_debug_draft_ms / *spec_debug_windows as f64;
+                        let avg_verify_ms =
+                            *spec_debug_verify_ms / *spec_debug_windows as f64;
+                        eprintln!(
+                            "DS_DEBUG_SPEC window={} accepted={} proposed={} tokens={} avg_accepted={:.3} draft_ms={:.3} verify_ms={:.3} avg_draft_ms={:.3} avg_verify_ms={:.3}",
+                            *spec_debug_windows,
+                            verified.accepted_len,
+                            drafts.len(),
+                            committed.len(),
+                            avg_accepted,
+                            draft_ms,
+                            verify_ms,
+                            avg_draft_ms,
+                            avg_verify_ms
+                        );
+                    }
                     state.committed_kv_len = state
                         .committed_kv_len
                         .checked_add(commit_rows)
@@ -1415,7 +1460,7 @@ fn compose_muse_gpu_layer(
 /// 타깃 52층 중 `target_layers`에서 캡처한 잔차를 DFlash2 드래프터 탭 버퍼로 복사한다.
 fn capture_dflash_layer_tap(gpu: &mut MuseGpuState, layer: u32, rows: u32, residual: u64) {
     let rows_usize = rows as usize;
-    if rows_usize == 0 || rows_usize > DFLASH_CAPTURE_ROWS {
+    if rows_usize == 0 {
         return;
     }
     let Some(tap_idx) = dflash_tap_index_for_layer(layer) else {
@@ -1612,9 +1657,7 @@ fn run_muse_gpu_prefill_batch(
             })?;
         capture_dflash_layer_tap(gpu, layer, rows_u32, bindings0.attn_norm_in);
     }
-    if (rows as usize) <= DFLASH_CAPTURE_ROWS {
-        commit_dflash_rows(gpu, start_pos, rows_u32)?;
-    }
+    commit_dflash_rows(gpu, start_pos, rows_u32)?;
 
     if !last_batch {
         return Ok(());
@@ -2295,6 +2338,13 @@ fn debug_logits_snapshot(logits: &[f32]) -> DebugLogitsSnapshot {
 
 fn debug_logits_env_enabled() -> bool {
     std::env::var("DS_DEBUG_LOGITS").ok().as_deref() == Some("1")
+}
+
+fn debug_spec_env_enabled() -> bool {
+    matches!(
+        std::env::var("DS_DEBUG_SPEC").ok().as_deref().map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+    )
 }
 
 /// greedy && DS_DEBUG_LOGITS 아님일 때만 GPU argmax + 4B Pinned D2H를 사용한다.
