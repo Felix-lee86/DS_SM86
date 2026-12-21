@@ -247,7 +247,7 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
     // 순차 프리필(rows > 1, 연속 위치): (행, KV헤드) 블록 + GQA 그룹 워프.
     if (head_dim == 128 && !ancestor_mask && rows > 1 && rows <= 2048 && kv_scratch
-        && committed_len >= 0 && q && out && positions && num_kv_heads > 0
+        && committed_len >= -1 && q && out && positions && num_kv_heads > 0
         && num_q_heads >= num_kv_heads && (num_q_heads % num_kv_heads) == 0
         && blockDim.x <= 1024
         && static_cast<int32_t>(blockDim.x) == (num_q_heads / num_kv_heads) * 32
@@ -255,19 +255,27 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
         && row < rows && kv_ring && ring_cells > 0 && swa_window > 0
         && cell_bytes > 0 && (cell_bytes & 15) == 0) {
         const int32_t pos = positions[row];
-        if (pos >= 0) {
+        const int32_t committed = (committed_len < 0) ? positions[0] : committed_len;
+        if (pos >= 0 && committed >= 0) {
             causal_attention_prefill_gqa<true>(q, out, kv_ring, nullptr, kv_scratch,
                 row, q_head, num_q_heads, num_kv_heads, ring_cells, swa_window,
-                committed_len, cell_bytes, pos);
+                committed, cell_bytes, pos);
         }
         return;
     }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
     if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
-        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= 0))) {
-        causal_attention<true>(q, out, kv_ring, nullptr, kv_scratch, positions[row],
-            num_q_heads, num_kv_heads, ring_cells, swa_window, committed_len, cell_bytes);
+        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= -1))) {
+        const int32_t pos = positions[row];
+        const int32_t committed = (committed_len < 0)
+            ? ((rows > 1) ? positions[0] : pos + 1)
+            : committed_len;
+        if (pos >= 0) {
+            causal_attention<true>(q, out, kv_ring, nullptr, kv_scratch, pos,
+                num_q_heads, num_kv_heads, ring_cells, swa_window,
+                committed, cell_bytes);
+        }
         return;
     }
     if (rows <= 0 || rows > 32 || row >= rows || q_head < 0 || q_head >= num_q_heads) {
@@ -314,8 +322,11 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
         return;
     }
     // committed_len == -1: CUDA Graph 재생용으로 device positions에서 유도한다.
-    const int64_t committed =
-        (committed_len < 0) ? static_cast<int64_t>(pos) + 1 : static_cast<int64_t>(committed_len);
+    // rows>1 검증창은 첫 행 위치(기확정 길이)가 커밋 경계다.
+    const int64_t committed = (committed_len < 0)
+        ? ((rows > 1) ? static_cast<int64_t>(positions[0])
+                      : static_cast<int64_t>(pos) + 1)
+        : static_cast<int64_t>(committed_len);
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -556,7 +567,7 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
     // 순차 프리필(rows > 1, 연속 위치): (행, KV헤드) 블록 + GQA 그룹 워프.
     if (head_dim == 128 && !ancestor_mask && rows > 1 && rows <= 2048 && kv_scratch
-        && committed_len >= 0 && q && out && positions
+        && committed_len >= -1 && q && out && positions
         && num_kv_heads > 0 && num_q_heads >= num_kv_heads
         && (num_q_heads % num_kv_heads) == 0 && blockDim.x <= 1024
         && static_cast<int32_t>(blockDim.x) == (num_q_heads / num_kv_heads) * 32
@@ -566,19 +577,26 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
         && (near_cells == 0 || kv_near != nullptr)
         && (far_stage_cells == 0 || kv_far_staged != nullptr)) {
         const int32_t pos = positions[row];
-        if (pos >= 0) {
+        const int32_t committed = (committed_len < 0) ? positions[0] : committed_len;
+        if (pos >= 0 && committed >= 0) {
             causal_attention_prefill_gqa<false>(q, out, kv_near, kv_far_staged, kv_scratch,
                 row, q_head, num_q_heads, num_kv_heads, near_cells, 0,
-                committed_len, cell_bytes, pos);
+                committed, cell_bytes, pos);
         }
         return;
     }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
     if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
-        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= 0))) {
-        causal_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, positions[row],
-            num_q_heads, num_kv_heads, near_cells, 0, committed_len, cell_bytes);
+        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= -1))) {
+        const int32_t pos = positions[row];
+        const int32_t committed = (committed_len < 0)
+            ? ((rows > 1) ? positions[0] : pos + 1)
+            : committed_len;
+        if (pos >= 0) {
+            causal_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, pos,
+                num_q_heads, num_kv_heads, near_cells, 0, committed, cell_bytes);
+        }
         return;
     }
     if (rows <= 0 || rows > 32 || row >= rows || q_head < 0 || q_head >= num_q_heads) {
@@ -628,8 +646,11 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
         return;
     }
     // committed_len == -1: CUDA Graph 재생용으로 device positions에서 유도한다.
-    const int64_t committed =
-        (committed_len < 0) ? static_cast<int64_t>(pos) + 1 : static_cast<int64_t>(committed_len);
+    // rows>1 검증창은 첫 행 위치(기확정 길이)가 커밋 경계다.
+    const int64_t committed = (committed_len < 0)
+        ? ((rows > 1) ? static_cast<int64_t>(positions[0])
+                      : static_cast<int64_t>(pos) + 1)
+        : static_cast<int64_t>(committed_len);
 
     float m = -INFINITY;
     float l = 0.0f;

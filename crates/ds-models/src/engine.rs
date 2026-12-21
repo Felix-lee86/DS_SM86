@@ -19,7 +19,8 @@ use ds_cuda::{
     MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
     StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
-    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_WORKSPACE_BYTES,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
+    MUSE_W8A8_WORKSPACE_BYTES,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -28,7 +29,8 @@ use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::spec_decode::{
-    committed_spec_tokens, effective_draft_tokens, spec_decode_enabled, DflashDrafter,
+    committed_spec_tokens, effective_draft_tokens, spec_decode_enabled,
+    verify_greedy_argmax_ids, DflashDrafter,
 };
 
 /// 추론 엔진 실행 백엔드.
@@ -137,6 +139,10 @@ struct MuseGpuState {
     graph: GraphStateMachine,
     /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
     graph_capture_failed: bool,
+    /// Near KV M=16 검증창 전용 그래프 상태 머신(세션 `verify_graph` 슬롯 연동).
+    verify_graph_state: GraphStateMachine,
+    /// 검증창 그래프 캡처 실패 후 eager 경로를 유지한다.
+    verify_graph_capture_failed: bool,
     /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
     drafter: DflashDrafter,
     /// 실제 `dflash.*` GPU 상주 5층 드래프터(팩에 없으면 `None` → 기존 폴백).
@@ -173,6 +179,8 @@ impl MuseGpuState {
             cuda_graph: None,
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
+            verify_graph_state: GraphStateMachine::new(),
+            verify_graph_capture_failed: false,
             drafter: DflashDrafter::default(),
             dflash: None,
             executor,
@@ -200,6 +208,9 @@ impl MuseGpuState {
         self.cuda_graph = None;
         self.graph = GraphStateMachine::new();
         self.graph_capture_failed = false;
+        self.session.clear_verify_graph();
+        self.verify_graph_state = GraphStateMachine::new();
+        self.verify_graph_capture_failed = false;
         self.dflash = None;
         self.w8a8_extra = None;
         self.w8a8_extra_ptrs = None;
@@ -1678,6 +1689,16 @@ pub fn muse_decode_graph_eligible(
     rows == 1 && !far_needed && near_cells > 0 && position < near_cells
 }
 
+/// Near KV 구간의 M=16 검증창이 전용 CUDA Graph 캡처/재생 대상인지 판정한다.
+pub fn muse_verify_graph_eligible(
+    position: u32,
+    near_cells: u32,
+    rows: u32,
+    far_needed: bool,
+) -> bool {
+    rows == MUSE_VERIFY_GRAPH_ROWS && !far_needed && near_cells > 0 && position < near_cells
+}
+
 /// 배치 프리필 적격 판정: 두 토큰 이상이고 배치를 허용한 경우에 사용한다.
 pub fn muse_batch_prefill_eligible(remaining_tokens: usize, batch_enabled: bool) -> bool {
     batch_enabled && remaining_tokens >= MUSE_PREFILL_MIN_BATCH_TOKENS
@@ -2231,11 +2252,13 @@ fn run_muse_gpu_token(
 /// Muse DFlash 투기적 검증 창(`루트 1 + 초안 K`, `M=K+1 <= 17`)을 1회 배치로 실행한다.
 ///
 /// - 고정 `StepMeta::tree_verify`와 선할당 `WindowKvScratch`만 사용한다.
-/// - 모든 레이어를 `nvfp4_verify_m17_lut_kernel` 경로로 1회 포워드한 뒤,
-///   `nvfp4_verify_m17_lut_kernel` LM-head로 `M`행 로짓을 한 번에 계산한다.
+/// - greedy 검증은 배치 `argmax_f32_kernel`로 행별 토큰 ID만 계산해
+///   `rows * 4B`(M=16이면 64B) Pinned D2H만 수행한다(13MB 로짓 D2H 제거).
+/// - Near KV + `rows == 16`인 검증창은 `embed_tokens(16) → 52층 mma_m16 →
+///   output_norm → lm_head(mma_m16) → argmax_f32_batch(16)` 전체를 세션의
+///   전용 CUDA Graph 슬롯으로 캡처/재생한다(`DS_CUDA_GRAPH=0`이면 eager 폴백).
 /// - 거절 초안 행은 스크래치에만 존재하며 커밋하지 않는다(롤백 복사 0회).
-/// - 수락 행(`루트 + accepted`)만 각 레이어 확정 KV로 커밋하고,
-///   다음 창 루트 분포를 위해 `accepted` 위치의 타깃 로짓을 0행으로 옮긴다.
+/// - 수락 행(`루트 + accepted`)만 각 레이어 확정 KV로 커밋한다.
 fn run_muse_gpu_spec_window(
     gpu: &mut MuseGpuState,
     plan: &MuseExecutionPlan,
@@ -2316,79 +2339,281 @@ fn run_muse_gpu_spec_window(
     for (slot, &token) in token_ids[1..].iter_mut().zip(drafts.iter()) {
         *slot = token as i32;
     }
-    {
-        let token_ids_dev = gpu
-            .token_ids
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-        gpu.session
-            .embed_tokens(
-                &token_ids[..rows as usize],
-                token_ids_dev,
-                embed_packed,
-                embed_scales,
-                bindings0.attn_norm_in,
-                vocab,
-                hidden_dim,
-                embed_tensor_scale,
-            )
-            .map_err(|err| EngineError::Gpu(format!("Muse 검증 임베딩 실패: {err}")))?;
+
+    // greedy 검증은 GPU 배치 argmax + rows*4B Pinned D2H를 사용한다.
+    // DS_DEBUG_LOGITS 진단 모드에서는 기존 전체 로짓 D2H 경로를 유지한다.
+    let greedy_argmax = verifier.config.is_greedy() && !debug_logits_env_enabled();
+    let near_cells = bindings0.far_at;
+    let far_needed = meta.max_pos >= near_cells;
+    let verify_graph_eligible = greedy_argmax
+        && muse_cuda_graph_enabled()
+        && !gpu.verify_graph_capture_failed
+        && muse_verify_graph_eligible(position, near_cells, rows, far_needed);
+
+    let mut graph_verified: Option<ds_core::VerifyResult> = None;
+    if verify_graph_eligible {
+        {
+            let token_ids_dev = gpu
+                .token_ids
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .upload_token_ids(&token_ids[..rows as usize], token_ids_dev)
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 토큰 ID H2D 실패: {err}"))
+                })?;
+        }
+
+        if !gpu.session.has_verify_graph() {
+            let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
+            for layer in 1..MUSE_NUM_LAYERS {
+                layer_bindings[layer as usize] =
+                    compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
+            }
+            let capture_result = {
+                let MuseGpuState {
+                    session,
+                    dflash,
+                    token_ids,
+                    logits_dev,
+                    ..
+                } = &mut *gpu;
+                let token_ids_dev = token_ids
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+                let logits_dev = logits_dev
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+                let mut dflash_opt = dflash.as_mut();
+                session.capture_verify_graph(|session| {
+                    session.embed_tokens_device(
+                        rows as usize,
+                        token_ids_dev,
+                        embed_packed,
+                        embed_scales,
+                        bindings0.attn_norm_in,
+                        vocab,
+                        hidden_dim,
+                        embed_tensor_scale,
+                    )?;
+                    for layer in 0..MUSE_NUM_LAYERS {
+                        let layer_plan = MuseLayerPlan::from_index(layer);
+                        session.launch_layer_graph_safe(
+                            layer_plan.kind,
+                            &meta,
+                            &layer_bindings[layer as usize],
+                        )?;
+                        if let Some(df) = dflash_opt.as_deref_mut() {
+                            if let Some(tap_idx) = dflash_tap_index_for_layer(layer) {
+                                if let Err(err) = df.capture_tap(
+                                    session,
+                                    tap_idx,
+                                    bindings0.attn_norm_in,
+                                    rows as usize,
+                                ) {
+                                    eprintln!(
+                                        "[dflash-fallback] 검증 그래프 탭 캡처 실패 layer={layer}: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    session.enqueue_final_norm_and_lm_head_batch_kernels(
+                        bindings0.attn_norm_in,
+                        output_norm_ptr,
+                        bindings0.attn_norm_out,
+                        lm_head_ptr,
+                        lm_head_scales_ptr,
+                        logits_dev,
+                        rows,
+                        hidden_dim,
+                        vocab,
+                        bindings0.eps,
+                        lm_head_tensor_scale,
+                    )?;
+                    session.enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)?;
+                    Ok(())
+                })
+            };
+            match capture_result {
+                Ok(()) => {
+                    let generation = gpu.executor.arena().generation();
+                    if gpu
+                        .verify_graph_state
+                        .capture(GraphBucket::M17, generation)
+                        .is_err()
+                    {
+                        gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.session.clear_verify_graph();
+                        gpu.verify_graph_capture_failed = true;
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[cuda-graph-fallback] Muse 검증창 그래프 캡처 실패, eager 폴백: {err}"
+                    );
+                    gpu.session.clear_verify_graph();
+                    gpu.verify_graph_state = GraphStateMachine::new();
+                    gpu.verify_graph_capture_failed = true;
+                }
+            }
+        }
+
+        if gpu.session.has_verify_graph() {
+            let generation = gpu.executor.arena().generation();
+            if gpu
+                .verify_graph_state
+                .begin_replay(GraphBucket::M17, generation, &meta)
+                .is_ok()
+            {
+                let launch_result = (|| -> std::result::Result<Vec<u32>, String> {
+                    gpu.session
+                        .launch_verify_graph()
+                        .map_err(|err| format!("Muse 검증 CUDA Graph 실행 실패: {err}"))?;
+                    gpu.session
+                        .read_argmax_tokens_and_sync(rows)
+                        .map_err(|err| format!("Muse 검증 argmax D2H 실패: {err}"))
+                })();
+                match launch_result {
+                    Ok(ids) => {
+                        let _ = gpu
+                            .verify_graph_state
+                            .finish_replay(generation, GraphBucket::M17);
+                        graph_verified = verify_greedy_argmax_ids(drafts, &ids);
+                        if graph_verified.is_none() {
+                            return Err(EngineError::Gpu(
+                                "Muse 검증 그래프 argmax 결과 행 수 불일치".into(),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[cuda-graph-fallback] Muse 검증 그래프 재생 실패, eager 폴백: {err}"
+                        );
+                        let _ = gpu
+                            .verify_graph_state
+                            .finish_replay(generation, GraphBucket::M17);
+                        gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.session.clear_verify_graph();
+                        gpu.verify_graph_capture_failed = true;
+                    }
+                }
+            } else {
+                gpu.verify_graph_state = GraphStateMachine::new();
+                gpu.session.clear_verify_graph();
+            }
+        }
     }
 
-    for layer in 0..MUSE_NUM_LAYERS {
-        let layer_plan = MuseLayerPlan::from_index(layer);
-        let bindings = if layer == 0 {
-            bindings0
+    let verified = if let Some(verified) = graph_verified {
+        verified
+    } else {
+        {
+            let token_ids_dev = gpu
+                .token_ids
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .embed_tokens(
+                    &token_ids[..rows as usize],
+                    token_ids_dev,
+                    embed_packed,
+                    embed_scales,
+                    bindings0.attn_norm_in,
+                    vocab,
+                    hidden_dim,
+                    embed_tensor_scale,
+                )
+                .map_err(|err| EngineError::Gpu(format!("Muse 검증 임베딩 실패: {err}")))?;
+        }
+        for layer in 0..MUSE_NUM_LAYERS {
+            let layer_plan = MuseLayerPlan::from_index(layer);
+            let bindings = if layer == 0 {
+                bindings0
+            } else {
+                compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+            };
+            gpu.session
+                .launch_layer(layer_plan.kind, &meta, &bindings)
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 레이어 {layer} 실행 실패: {err}"))
+                })?;
+            capture_dflash_layer_tap(gpu, layer, rows, bindings0.attn_norm_in);
+        }
+
+        if greedy_argmax {
+            let logits_dev = gpu
+                .logits_dev
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .enqueue_final_norm_and_lm_head_batch_kernels(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    rows,
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}"))
+                })?;
+            gpu.session
+                .enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)
+                .map_err(|err| EngineError::Gpu(format!("Muse 검증 argmax 실패: {err}")))?;
+            let ids = gpu
+                .session
+                .read_argmax_tokens_and_sync(rows)
+                .map_err(|err| EngineError::Gpu(format!("Muse 검증 argmax D2H 실패: {err}")))?;
+            verify_greedy_argmax_ids(drafts, &ids).ok_or_else(|| {
+                EngineError::Gpu("Muse 검증 argmax 결과 행 수 불일치".into())
+            })?
         } else {
-            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
-        };
-        gpu.session
-            .launch_layer(layer_plan.kind, &meta, &bindings)
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse 검증 레이어 {layer} 실행 실패: {err}"))
+            let stride = MUSE_VOCAB_SIZE as usize;
+            let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(stride);
+            let host_len = (rows as usize).checked_mul(stride).ok_or_else(|| {
+                EngineError::InvalidConfig("Muse 검증 로짓 호스트 크기 오버플로".into())
             })?;
-        capture_dflash_layer_tap(gpu, layer, rows, bindings0.attn_norm_in);
-    }
-
-    let stride = MUSE_VOCAB_SIZE as usize;
-    let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(stride);
-    let host_len = (rows as usize)
-        .checked_mul(stride)
-        .ok_or_else(|| EngineError::InvalidConfig("Muse 검증 로짓 호스트 크기 오버플로".into()))?;
-    if gpu.logits_host.len() < host_len {
-        return Err(EngineError::Gpu("Muse 검증 로짓 호스트 버퍼 부족".into()));
-    }
-    {
-        let logits_dev = gpu
-            .logits_dev
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-        gpu.session
-            .final_norm_and_lm_head_batch(
-                bindings0.attn_norm_in,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                &mut gpu.logits_host[..host_len],
-                rows,
-                hidden_dim,
-                vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-            )
-            .map_err(|err| EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}")))?;
-    }
-
-    let verified = {
-        let target_logits: Vec<&[f32]> = (0..rows as usize)
-            .map(|row| {
-                let start = row * stride;
-                &gpu.logits_host[start..start + sample_len]
-            })
-            .collect();
-        verifier.verify_greedy(&target_logits, drafts)
+            if gpu.logits_host.len() < host_len {
+                return Err(EngineError::Gpu("Muse 검증 로짓 호스트 버퍼 부족".into()));
+            }
+            {
+                let logits_dev = gpu
+                    .logits_dev
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+                gpu.session
+                    .final_norm_and_lm_head_batch(
+                        bindings0.attn_norm_in,
+                        output_norm_ptr,
+                        bindings0.attn_norm_out,
+                        lm_head_ptr,
+                        lm_head_scales_ptr,
+                        logits_dev,
+                        &mut gpu.logits_host[..host_len],
+                        rows,
+                        hidden_dim,
+                        vocab,
+                        bindings0.eps,
+                        lm_head_tensor_scale,
+                    )
+                    .map_err(|err| {
+                        EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}"))
+                    })?;
+            }
+            let target_logits: Vec<&[f32]> = (0..rows as usize)
+                .map(|row| {
+                    let start = row * stride;
+                    &gpu.logits_host[start..start + sample_len]
+                })
+                .collect();
+            verifier.verify_greedy(&target_logits, drafts)
+        }
     };
 
     // 거절 행은 WindowKvScratch에만 남기므로 롤백 복사가 필요 없다.
@@ -2417,10 +2642,16 @@ fn run_muse_gpu_spec_window(
             })?;
     }
 
-    // 다음 창은 accepted 위치의 보너스/교정 로짓을 루트 분포로 사용한다.
-    let src = verified.accepted_len * stride;
-    gpu.logits_host.copy_within(src..src + stride, 0);
-    gpu.precomputed_token = None;
+    if greedy_argmax {
+        // 다음 창 루트 토큰은 GPU argmax가 고른 보너스/교정 토큰을 재사용한다.
+        gpu.precomputed_token = Some(verified.bonus_token);
+    } else {
+        // 다음 창은 accepted 위치의 보너스/교정 로짓을 루트 분포로 사용한다.
+        let stride = MUSE_VOCAB_SIZE as usize;
+        let src = verified.accepted_len * stride;
+        gpu.logits_host.copy_within(src..src + stride, 0);
+        gpu.precomputed_token = None;
+    }
     Ok(verified)
 }
 
@@ -2691,6 +2922,36 @@ mod tests {
         assert!(!muse_decode_graph_eligible(10, 32_768, 17, false));
         assert!(!muse_decode_graph_eligible(10, 32_768, 1, true));
         assert!(!muse_decode_graph_eligible(0, 0, 1, false));
+    }
+
+    #[test]
+    fn verify_graph_eligibility_is_near_m16_only() {
+        assert!(muse_verify_graph_eligible(0, 32_768, 16, false));
+        assert!(muse_verify_graph_eligible(32_752, 32_768, 16, false));
+        assert!(!muse_verify_graph_eligible(32_768, 32_768, 16, true));
+        assert!(!muse_verify_graph_eligible(10, 32_768, 1, false));
+        assert!(!muse_verify_graph_eligible(10, 32_768, 15, false));
+        assert!(!muse_verify_graph_eligible(10, 32_768, 17, false));
+        assert!(!muse_verify_graph_eligible(10, 0, 16, false));
+    }
+
+    #[test]
+    fn batch_argmax_and_verify_graph_wiring_contract_present() {
+        let src = include_str!("engine.rs");
+        assert!(src.contains("enqueue_argmax_f32_batch_kernel"));
+        assert!(src.contains("enqueue_final_norm_and_lm_head_batch_kernels"));
+        assert!(src.contains("capture_verify_graph"));
+        assert!(src.contains("launch_verify_graph"));
+        assert!(src.contains("read_argmax_tokens_and_sync"));
+        assert!(src.contains("verify_greedy_argmax_ids"));
+        // greedy 검증 경로는 전체 로짓 D2H를 호출하지 않는다.
+        let fn_start = src.find("fn run_muse_gpu_spec_window").unwrap();
+        let fn_end = src[fn_start..]
+            .find("\nfn validate_muse_gpu_layers")
+            .map(|off| fn_start + off)
+            .unwrap();
+        let body = &src[fn_start..fn_end];
+        assert!(!body.contains("copy_logits_rows_d2h_and_sync"));
     }
 
     #[test]

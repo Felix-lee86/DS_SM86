@@ -68,7 +68,8 @@ pub use arena::{
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use embed_ref::{
-    argmax_f32_launch, argmax_f32_ref, lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,
+    argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_launch, argmax_f32_ref,
+    lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,
     lm_head_gemv_nvfp4_f32_launch, lm_head_gemv_nvfp4_f32_ref, token_embd_lookup_bf16_launch,
     token_embd_lookup_bf16_ref, token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref,
     ARGMAX_BLOCK_THREADS, ARGMAX_SHARED_BYTES, ARGMAX_WARPS_PER_BLOCK,
@@ -144,6 +145,7 @@ pub use muse_gpu_exec::{
     MUSE_KV_CELL_BYTES, MUSE_KV_META_BYTES, MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS,
     MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS, MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS,
     MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PREFILL_BATCH_ROWS,
+    MUSE_VERIFY_GRAPH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_PREFILL_W8A8_MIN_ROWS, MUSE_PROJECTION_COUNT,
     MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_LEGACY_PREFILL_ROWS,
     MUSE_ATTN_BF16_MAX_CTX, MUSE_ATTN_BF16_SCRATCH_BYTES,

@@ -6,9 +6,10 @@
 //! - `lm_head_gemv_bf16_kernel`: `hidden[K]`(BF16) ×
 //!   `output_weight[N, K]`(BF16) → `logits[N]`(FP32). 출력 채널당 1블록,
 //!   256스레드가 128-bit 벡터(8 BF16)로 가중치/활성을 읽고 워프 합산한다.
-//! - `argmax_f32_kernel`: `logits[vocab]`(FP32) → 최대 토큰 ID 1개.
-//!   1블록 256스레드가 스트라이드 스캔 후 워프/블록 축소하며, NaN은 -inf로
-//!   취급하고 동점은 CPU greedy 계약과 동일하게 낮은 토큰 ID를 우선한다.
+//! - `argmax_f32_kernel`: `logits[rows, vocab]`(FP32) → 행별 최대 토큰 ID.
+//!   그리드 `blockIdx.x = row`, 블록당 256스레드가 행을 스트라이드 스캔 후
+//!   워프/블록 축소하며, NaN은 -inf로 취급하고 동점은 CPU greedy 계약과 동일하게
+//!   낮은 토큰 ID를 우선한다. `rows == 1`이면 기존 단일 행 argmax와 동일하다.
 //!
 //! 계약:
 //! - `hidden_dim`(K)은 8의 배수여야 한다(uint4 16B 정렬).
@@ -215,31 +216,38 @@ extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     nvfp4_dot<true>(packed, scales, hidden, logits, vocab, hidden_dim, tensor_scale);
 }
 
-// FP32 로짓 벡터 `logits[vocab]`의 argmax 토큰 ID를 `out_id[0]`에 기록한다.
-// 1블록 256스레드가 스트라이드 스캔한 뒤 워프/블록 축소로 정확히 1개 ID를
-// 선택한다. CPU greedy와 동일하게 NaN은 -inf로 취급하고, 동점은 더 작은
-// 토큰 ID를 유지한다. 로짓이 모두 -inf/NaN이거나 vocab==0이면 0을 기록한다.
+// FP32 로짓 행렬 `logits[rows, vocab]`의 행별 argmax 토큰 ID를 `out_ids[row]`에
+// 기록한다. 그리드 `blockIdx.x = row`, 1블록 256스레드가 행을 스트라이드 스캔한
+// 뒤 워프/블록 축소로 정확히 1개 ID를 선택한다. CPU greedy와 동일하게 NaN은
+// -inf로 취급하고, 동점은 더 작은 토큰 ID를 유지한다. 로짓이 모두 -inf/NaN이거나
+// vocab==0이면 해당 행에 0을 기록한다.
 extern "C" __global__ void argmax_f32_kernel(
     const float* __restrict__ logits,
     uint32_t vocab,
-    uint32_t* __restrict__ out_id
+    uint32_t* __restrict__ out_ids,
+    int32_t rows
 ) {
     __shared__ float warp_vals[EMBED_LMHEAD_WARPS];
     __shared__ uint32_t warp_idxs[EMBED_LMHEAD_WARPS];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row < 0 || row >= rows) {
+        return;
+    }
     const uint32_t tid = threadIdx.x;
     if (vocab == 0u) {
         if (tid == 0u) {
-            out_id[0] = 0u;
+            out_ids[row] = 0u;
         }
         return;
     }
 
+    const float* row_logits = logits + static_cast<int64_t>(row) * static_cast<int64_t>(vocab);
     const float neg_inf = __int_as_float(0xff800000);
     float best_val = neg_inf;
     uint32_t best_idx = 0xFFFFFFFFu;
     const uint32_t stride = blockDim.x;
     for (uint64_t i = tid; i < static_cast<uint64_t>(vocab); i += stride) {
-        const float raw = logits[i];
+        const float raw = row_logits[i];
         const float val = (raw != raw) ? neg_inf : raw;
         if (val > best_val) {
             best_val = val;
@@ -280,7 +288,7 @@ extern "C" __global__ void argmax_f32_kernel(
             }
         }
         if (lane == 0u) {
-            out_id[0] = (block_idx == 0xFFFFFFFFu) ? 0u : block_idx;
+            out_ids[row] = (block_idx == 0xFFFFFFFFu) ? 0u : block_idx;
         }
     }
 }
