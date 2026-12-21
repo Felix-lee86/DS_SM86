@@ -792,6 +792,92 @@ fn parse_messages(req: &Value) -> Result<Vec<ChatMessage>, Response> {
     Ok(out)
 }
 
+/// 요청의 Reasoning 조절 수준. 기본값은 `none`(비활성).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// 활성화 시 시스템 지침에 주입할 단계적 사고 안내문.
+    fn instruction(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Low => Some(
+                "Reasoning effort: low. Think briefly before answering: write your private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
+            ),
+            Self::Medium => Some(
+                "Reasoning effort: medium. Think step by step before answering: write your private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
+            ),
+            Self::High => Some(
+                "Reasoning effort: high. Think thoroughly and verify each step before answering: write your detailed private reasoning inside <thought>...</thought> tags, close the tags, then give the final answer outside the tags.",
+            ),
+        }
+    }
+}
+
+/// `reasoning_effort`(none|low|medium|high)와 `enable_thinking`(bool)을 해석한다.
+///
+/// `enable_thinking: true`만 지정된 경우 기본 `medium` 수준으로 활성화한다.
+/// 잘못된 타입/값은 400으로 거부한다.
+fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
+    let effort = match req.get("reasoning_effort") {
+        None | Some(Value::Null) => ReasoningEffort::None,
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => ReasoningEffort::None,
+            "low" => ReasoningEffort::Low,
+            "medium" => ReasoningEffort::Medium,
+            "high" => ReasoningEffort::High,
+            _ => {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "reasoning_effort는 none|low|medium|high 중 하나여야 합니다",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "reasoning_effort는 문자열이어야 합니다",
+            ))
+        }
+    };
+    let enable_thinking = match req.get("enable_thinking") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "enable_thinking은 불리언이어야 합니다",
+            ))
+        }
+    };
+    Ok(if enable_thinking && effort == ReasoningEffort::None {
+        ReasoningEffort::Medium
+    } else {
+        effort
+    })
+}
+
+/// Reasoning 활성화 시 기존 시스템 메시지에 지침을 병합하거나 맨 앞에 삽입한다.
+/// 템플릿 계약(특히 Muse Glimmer의 `to=user<|message|>` 프리필)은 변경하지 않는다.
+fn apply_reasoning_instruction(messages: &mut Vec<ChatMessage>, effort: ReasoningEffort) {
+    let Some(instruction) = effort.instruction() else {
+        return;
+    };
+    if let Some(system) = messages.iter_mut().find(|m| m.role == Role::System) {
+        if !system.content.trim().is_empty() {
+            system.content.push_str("\n\n");
+        }
+        system.content.push_str(instruction);
+    } else {
+        messages.insert(0, ChatMessage::system(instruction));
+    }
+}
+
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": { "message": message } }))).into_response()
 }
@@ -924,10 +1010,15 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let messages = match parse_messages(&req) {
+    let mut messages = match parse_messages(&req) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    let reasoning = match parse_reasoning_effort(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    apply_reasoning_instruction(&mut messages, reasoning);
     let max_tokens = match parse_max_tokens(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1618,7 +1709,7 @@ mod tests {
         Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON).expect("테스트 토크나이저")
     }
 
-    fn test_engine(kind: ModelKind) -> InferenceEngine {
+    fn test_engine_with_context(kind: ModelKind, max_context: u32) -> InferenceEngine {
         let pack = PackHeader {
             magic: *b"BASALTMF",
             format_version: 1,
@@ -1626,12 +1717,34 @@ mod tests {
             sha256: [0xAB; 32],
         };
         let cfg = RuntimeConfig {
-            max_context: 128,
+            max_context,
             kv_resident: 64,
         };
         InferenceEngine::load(kind, &pack, cfg, test_tokenizer())
             .expect("테스트 엔진 로드")
             .with_max_new_tokens(4)
+    }
+
+    fn test_engine(kind: ModelKind) -> InferenceEngine {
+        test_engine_with_context(kind, 128)
+    }
+
+    fn test_state_with_context(kind: ModelKind, max_context: u32) -> AppState {
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = max_context as usize;
+        cfg.kv_resident = 64;
+        cfg.lego_kv_exact = true;
+        cfg.lego_kv_approx = false;
+        let state = AppState::with_tokenizer(
+            test_engine_with_context(kind, max_context),
+            test_tokenizer(),
+            kind,
+            cfg,
+            true,
+            GuardConfig::default(),
+        );
+        state.mark_ready();
+        state
     }
 
     fn test_state(kind: ModelKind, lego_on: bool) -> AppState {
@@ -2449,6 +2562,99 @@ mod tests {
         assert_eq!(res.matches("\"text\":\"x\"").count(), 4);
         assert!(res.contains("\"stop_reason\":\"end_turn\""));
         assert!(res.contains("\"cache_read_input_tokens\""));
+    }
+
+    #[test]
+    fn parse_reasoning_effort_accepts_levels_and_enable_thinking() {
+        assert_eq!(parse_reasoning_effort(&json!({})).unwrap(), ReasoningEffort::None);
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "none"})).unwrap(),
+            ReasoningEffort::None
+        );
+        for (raw, expected) in [
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            (" HIGH ", ReasoningEffort::High),
+        ] {
+            assert_eq!(
+                parse_reasoning_effort(&json!({"reasoning_effort": raw})).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_reasoning_effort(&json!({"enable_thinking": true})).unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"enable_thinking": false})).unwrap(),
+            ReasoningEffort::None
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "high", "enable_thinking": true}))
+                .unwrap(),
+            ReasoningEffort::High
+        );
+    }
+
+    #[test]
+    fn parse_reasoning_effort_rejects_invalid_values() {
+        for bad in [
+            json!({"reasoning_effort": "extreme"}),
+            json!({"reasoning_effort": ""}),
+            json!({"reasoning_effort": 1}),
+            json!({"reasoning_effort": true}),
+            json!({"enable_thinking": "true"}),
+            json!({"enable_thinking": 1}),
+        ] {
+            assert!(
+                parse_reasoning_effort(&bad).is_err(),
+                "잘못된 Reasoning 요청이 허용됨: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_instruction_injects_thought_contract_without_breaking_glimmer() {
+        let mut messages = vec![ChatMessage::user("hi")];
+        apply_reasoning_instruction(&mut messages, ReasoningEffort::High);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::System);
+        assert!(messages[0].content.contains("<thought>...</thought>"));
+
+        let mut with_system = vec![ChatMessage::system("기존 지침"), ChatMessage::user("hi")];
+        apply_reasoning_instruction(&mut with_system, ReasoningEffort::Low);
+        assert_eq!(with_system.len(), 2);
+        assert!(with_system[0].content.starts_with("기존 지침"));
+        assert!(with_system[0].content.contains("<thought>...</thought>"));
+
+        let prompt =
+            ds_core::ChatTemplate::MuseGlimmer.format(&with_system).unwrap();
+        assert!(prompt.contains("<thought>...</thought>"));
+        assert!(prompt.ends_with("<|start|>assistant"));
+
+        let mut disabled = vec![ChatMessage::user("hi")];
+        apply_reasoning_instruction(&mut disabled, ReasoningEffort::None);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_rejects_invalid_reasoning_fields_with_400() {
+        let addr = spawn_server().await;
+        for body in [
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"extreme"}"#,
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"reasoning_effort":2}"#,
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"enable_thinking":"yes"}"#,
+        ] {
+            let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+            assert!(res.starts_with("HTTP/1.1 400"), "body={body} res={res}");
+        }
+
+        let ok_body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"reasoning_effort":"high"}"#;
+        let ok_addr = spawn_server_with_state(test_state_with_context(ModelKind::Muse, 2048)).await;
+        let res = request(ok_addr, &post_req("/v1/chat/completions", ok_body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
     }
 
     #[tokio::test]

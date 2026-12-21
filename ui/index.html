@@ -5,114 +5,562 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DS_SM86 내장 UI</title>
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12;
+      --panel: #12151d;
+      --panel-2: #171b26;
+      --border: #262c3a;
+      --text: #e6e9f0;
+      --muted: #8b93a7;
+      --accent: #4c8dff;
+      --accent-2: #7c5cff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+      --radius: 12px;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, "Malgun Gothic", sans-serif; background: #0f1115; color: #e6e6e6; }
-    header { padding: 12px 20px; background: #171a21; border-bottom: 1px solid #2a2f3a; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-    header h1 { font-size: 1.15rem; margin: 0; }
-    .badge { font-size: .78rem; padding: 2px 8px; border-radius: 999px; background: #1f2937; color: #9ca3af; }
-    .badge.ok { background: #12351f; color: #3fb950; }
-    .badge.warn { background: #3a2a10; color: #d29922; }
-    .telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; padding: 12px 20px; background: #12151b; border-bottom: 1px solid #2a2f3a; }
-    .meter { background: #171a21; border: 1px solid #2a2f3a; border-radius: 8px; padding: 8px 10px; }
-    .meter .label { font-size: .75rem; color: #8b949e; display: flex; justify-content: space-between; }
-    .meter .value { font-family: ui-monospace, monospace; font-size: .9rem; margin-top: 2px; }
-    .bar { height: 6px; background: #262c36; border-radius: 3px; margin-top: 6px; overflow: hidden; }
-    .bar > i { display: block; height: 100%; width: 0%; background: #1f6feb; transition: width .3s ease; }
-    main { max-width: 860px; margin: 0 auto; padding: 16px 20px 32px; }
-    #model-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: .85rem; color: #8b949e; }
-    select, textarea, button { font: inherit; }
-    select { background: #171a21; color: #e6e6e6; border: 1px solid #2a2f3a; border-radius: 6px; padding: 4px 8px; }
-    #messages { display: flex; flex-direction: column; gap: 10px; min-height: 240px; max-height: 55vh; overflow-y: auto; padding: 12px; background: #12151b; border: 1px solid #2a2f3a; border-radius: 8px; }
-    .msg { padding: 8px 12px; border-radius: 8px; max-width: 85%; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
-    .msg.user { align-self: flex-end; background: #1f6feb; color: #fff; }
-    .msg.assistant { align-self: flex-start; background: #1c212b; border: 1px solid #2a2f3a; }
-    .msg.system { align-self: center; background: #2a2113; color: #d29922; font-size: .82rem; }
-    .composer { display: flex; gap: 8px; margin-top: 12px; }
-    textarea { flex: 1; min-height: 52px; resize: vertical; background: #171a21; color: #e6e6e6; border: 1px solid #2a2f3a; border-radius: 8px; padding: 8px 10px; }
-    button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer; }
-    button:disabled { opacity: .5; cursor: default; }
-    .note { color: #8b949e; font-size: .78rem; margin-top: 10px; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: system-ui, "Segoe UI", "Malgun Gothic", sans-serif;
+      background: radial-gradient(1200px 600px at 20% -10%, #1a2040 0%, transparent 60%), var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+
+    /* 상단 실시간 상태 바 */
+    header.topbar {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 10px 18px;
+      background: rgba(18, 21, 29, .92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      flex-wrap: wrap;
+      z-index: 5;
+    }
+    .brand {
+      font-weight: 800;
+      font-size: 1.05rem;
+      letter-spacing: .02em;
+      background: linear-gradient(90deg, #8ab4ff, #c4a7ff);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      white-space: nowrap;
+    }
+    .status-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      flex-wrap: wrap;
+    }
+    .stat {
+      display: flex;
+      flex-direction: column;
+      padding: 4px 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      min-width: 92px;
+    }
+    .stat label {
+      font-size: .66rem;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .stat b {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .82rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 190px;
+    }
+    .badges { display: flex; gap: 6px; align-items: center; }
+    .badge {
+      font-size: .72rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: #1f2937;
+      color: #9ca3af;
+      white-space: nowrap;
+    }
+    .badge.ok { background: #12351f; color: var(--ok); }
+    .badge.warn { background: #3a2a10; color: var(--warn); }
+
+    /* 레이아웃 */
+    .layout {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+    aside.sidebar {
+      width: 310px;
+      flex-shrink: 0;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .side-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .side-head h2 {
+      margin: 0;
+      font-size: .9rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .section-title {
+      font-size: .7rem;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      color: var(--muted);
+      margin: 4px 0 0;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label {
+      font-size: .78rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .field .hint { font-size: .68rem; color: #667085; }
+    select, input[type="number"], input[type="text"], textarea {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      outline: none;
+      width: 100%;
+    }
+    select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+    textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .meter { margin-top: 2px; }
+    .meter-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: .74rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .bar { height: 6px; background: #222838; border-radius: 3px; overflow: hidden; }
+    .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .3s ease; }
+    .server-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      font-family: ui-monospace, monospace;
+      font-size: .76rem;
+    }
+    .server-grid div {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .server-grid span { color: var(--muted); font-family: system-ui, sans-serif; font-size: .66rem; }
+
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 9px;
+      padding: 9px 14px;
+      cursor: pointer;
+      font-weight: 600;
+      transition: filter .15s ease, opacity .15s ease;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.1); }
+    button:disabled { opacity: .45; cursor: default; }
+    button.ghost {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 500;
+    }
+    button.danger { background: var(--danger); }
+    button.full { width: 100%; }
+
+    /* 채팅 영역 */
+    main.chat-pane {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 16px 20px 18px;
+      gap: 12px;
+      max-width: 1180px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    #messages {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 16px;
+      background: rgba(18, 21, 29, .65);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      scroll-behavior: smooth;
+    }
+    #messages:empty::before {
+      content: "메시지를 입력해 대화를 시작하세요.";
+      color: var(--muted);
+      font-size: .86rem;
+      margin: auto;
+    }
+    .msg { max-width: 88%; line-height: 1.58; word-break: break-word; font-size: .93rem; }
+    .msg .role-tag {
+      font-size: .68rem;
+      font-weight: 700;
+      letter-spacing: .05em;
+      text-transform: uppercase;
+      opacity: .75;
+      margin-bottom: 4px;
+    }
+    .msg .body { white-space: pre-wrap; }
+    .msg.user {
+      align-self: flex-end;
+      background: linear-gradient(135deg, #2456b8, #3b6fe0);
+      color: #fff;
+      padding: 9px 13px;
+      border-radius: 14px 14px 4px 14px;
+      box-shadow: 0 4px 14px rgba(36, 86, 184, .22);
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 14px 14px 14px 4px;
+      padding: 11px 13px;
+      width: min(100%, 820px);
+    }
+    .msg.system {
+      align-self: center;
+      background: #211c10;
+      border: 1px solid #3a2e16;
+      color: var(--warn);
+      font-size: .8rem;
+      padding: 6px 12px;
+      border-radius: 999px;
+      max-width: 95%;
+      text-align: center;
+    }
+    .msg.system .body { white-space: pre-wrap; }
+
+    /* 생각 과정 아코디언 */
+    details.thought-card {
+      background: #141a28;
+      border: 1px solid #2c3654;
+      border-radius: 10px;
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    details.thought-card summary {
+      cursor: pointer;
+      padding: 8px 11px;
+      font-size: .78rem;
+      font-weight: 600;
+      color: #9db4ff;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      user-select: none;
+    }
+    details.thought-card summary::-webkit-details-marker { display: none; }
+    details.thought-card summary::before {
+      content: "▸";
+      font-size: .8rem;
+      transition: transform .15s ease;
+      display: inline-block;
+    }
+    details.thought-card[open] summary::before { transform: rotate(90deg); }
+    .thought-body {
+      margin: 0;
+      padding: 10px 12px 12px;
+      border-top: 1px solid #2c3654;
+      white-space: pre-wrap;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .78rem;
+      line-height: 1.55;
+      color: #b9c2da;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+
+    /* 마크다운 */
+    .md code.inline {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .85em;
+      background: #0d111a;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 5px;
+    }
+    .code-block {
+      margin: 10px 0;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0a0e16;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 10px;
+      background: #141a26;
+      border-bottom: 1px solid var(--border);
+      font-size: .7rem;
+      color: var(--muted);
+      font-family: ui-monospace, monospace;
+    }
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: #aab3c7;
+      padding: 2px 8px;
+      font-size: .68rem;
+      font-weight: 500;
+      border-radius: 6px;
+    }
+    .code-block pre {
+      margin: 0;
+      padding: 11px 12px;
+      overflow-x: auto;
+    }
+    .code-block code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .82rem;
+      line-height: 1.55;
+      white-space: pre;
+    }
+    .md-line { min-height: 1.2em; }
+    .md-gap { height: .55em; }
+    .md ul, .md ol { margin: 6px 0; padding-left: 22px; }
+    .md li { margin: 2px 0; }
+    .md strong { color: #fff; }
+    .cursor {
+      display: inline-block;
+      width: 7px;
+      height: 1em;
+      background: var(--accent);
+      vertical-align: text-bottom;
+      margin-left: 2px;
+      animation: blink 1s steps(1) infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    /* 입력창 */
+    .composer {
+      display: flex;
+      gap: 9px;
+      align-items: flex-end;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px;
+    }
+    #input {
+      flex: 1;
+      min-height: 46px;
+      max-height: 180px;
+      resize: vertical;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      line-height: 1.45;
+    }
+    #input:focus { outline: none; border-color: var(--accent); }
+    .composer-actions { display: flex; flex-direction: column; gap: 6px; }
+    .note { color: var(--muted); font-size: .72rem; text-align: center; }
+
+    @media (max-width: 860px) {
+      .layout { flex-direction: column-reverse; }
+      aside.sidebar {
+        width: 100%;
+        max-height: 42vh;
+        border-right: 0;
+        border-top: 1px solid var(--border);
+      }
+      main.chat-pane { padding: 10px; }
+      .msg { max-width: 96%; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>DS_SM86</h1>
-    <span class="badge" id="conn-badge">텔레메트리 연결 중…</span>
-    <span class="badge" id="ready-badge">준비 상태 확인 중…</span>
-    <span class="badge" id="stage-badge">단계 -</span>
+  <header class="topbar">
+    <div class="brand">DS_SM86</div>
+    <div class="status-bar" aria-label="실시간 상태">
+      <div class="stat"><label>모델</label><b id="status-model">-</b></div>
+      <div class="stat"><label>포맷</label><b id="status-format">-</b></div>
+      <div class="stat"><label>VRAM</label><b id="status-vram">-</b></div>
+      <div class="stat"><label>TTFT</label><b id="status-ttft">-</b></div>
+      <div class="stat"><label>tok/s</label><b id="status-tps">-</b></div>
+      <div class="stat"><label>cached_toks</label><b id="status-cached">-</b></div>
+    </div>
+    <div class="badges">
+      <span class="badge" id="conn-badge">연결 중…</span>
+      <span class="badge" id="ready-badge">확인 중…</span>
+    </div>
   </header>
 
-  <section class="telemetry" aria-label="실시간 텔레메트리">
-    <div class="meter">
-      <div class="label"><span>VRAM</span><span id="vram-pct">0%</span></div>
-      <div class="value" id="vram-text">- / -</div>
-      <div class="bar"><i id="vram-bar"></i></div>
-    </div>
-    <div class="meter">
-      <div class="label"><span>시스템 RAM</span><span id="ram-pct">0%</span></div>
-      <div class="value" id="ram-text">- / -</div>
-      <div class="bar"><i id="ram-bar"></i></div>
-    </div>
-    <div class="meter">
-      <div class="label"><span>프리필 처리량</span></div>
-      <div class="value" id="prefill-tps">- t/s</div>
-    </div>
-    <div class="meter">
-      <div class="label"><span>디코드 처리량</span></div>
-      <div class="value" id="decode-tps">- t/s</div>
-    </div>
-  </section>
+  <div class="layout">
+    <aside class="sidebar" aria-label="설정 패널">
+      <div class="side-head">
+        <h2>설정</h2>
+        <button id="new-chat" class="ghost" type="button">+ 새 대화</button>
+      </div>
 
-  <main>
-    <div id="model-row">
-      <label for="model-select">모델</label>
-      <select id="model-select"><option value="ds-sm86-stub">ds-sm86-stub</option></select>
-      <span id="model-status">상태 확인 중…</span>
-    </div>
-    <div id="messages" aria-live="polite"></div>
-    <div class="composer">
-      <textarea id="input" placeholder="메시지를 입력하세요 (Ctrl+Enter 전송)"></textarea>
-      <button id="send" type="button">전송</button>
-    </div>
-    <p class="note">외부 CDN 요청 없음 · 오프라인 내장 UI · 동일 출처(/v1/chat/completions, /admin/events)만 사용</p>
-  </main>
+      <div class="field">
+        <label for="model-select">모델</label>
+        <select id="model-select"><option value="muse-glimmer-1.5">muse-glimmer-1.5</option></select>
+      </div>
+
+      <p class="section-title">Reasoning 조절</p>
+      <div class="field">
+        <label for="reasoning">Reasoning <span class="hint">단계적 사고</span></label>
+        <select id="reasoning">
+          <option value="none" selected>Off</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+      </div>
+
+      <p class="section-title">샘플링</p>
+      <div class="grid-2">
+        <div class="field">
+          <label for="temperature">Temperature</label>
+          <input id="temperature" type="number" min="0" max="2" step="0.05" value="0.6">
+        </div>
+        <div class="field">
+          <label for="top-p">Top-P</label>
+          <input id="top-p" type="number" min="0" max="1" step="0.01" value="0.95">
+        </div>
+        <div class="field">
+          <label for="top-k">Top-K</label>
+          <input id="top-k" type="number" min="0" step="1" value="40">
+        </div>
+        <div class="field">
+          <label for="max-tokens">Max Tokens</label>
+          <input id="max-tokens" type="number" min="1" step="1" value="2048">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="system-prompt">System Prompt</label>
+        <textarea id="system-prompt" placeholder="시스템 지침을 입력하세요 (선택)"></textarea>
+      </div>
+
+      <p class="section-title">서버 상태</p>
+      <div class="meter">
+        <div class="meter-row"><span>VRAM</span><span id="vram-pct">0%</span></div>
+        <div class="bar"><i id="vram-bar"></i></div>
+      </div>
+      <div class="server-grid">
+        <div><span>프리필</span><b id="prefill-tps">- t/s</b></div>
+        <div><span>디코드</span><b id="decode-tps">- t/s</b></div>
+        <div><span>RAM</span><b id="ram-text">-</b></div>
+        <div><span>단계</span><b id="stage-text">-</b></div>
+      </div>
+    </aside>
+
+    <main class="chat-pane">
+      <div id="messages" aria-live="polite"></div>
+      <div class="composer">
+        <textarea id="input" placeholder="메시지를 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
+        <div class="composer-actions">
+          <button id="send" type="button">전송</button>
+          <button id="stop" type="button" class="danger" disabled>중단</button>
+        </div>
+      </div>
+      <p class="note">외부 CDN 없음 · 오프라인 단일 HTML UI · 동일 출처 API만 사용</p>
+    </main>
+  </div>
 
   <script>
     (function () {
+      'use strict';
       const $ = (id) => document.getElementById(id);
       const GIB = 1024 * 1024 * 1024;
+      const chatHistory = [];
+      let controller = null;
+      let generating = false;
 
       function fmtBytes(bytes) {
         if (typeof bytes !== 'number' || !isFinite(bytes)) return '-';
         const gib = bytes / GIB;
-        return gib >= 1 ? gib.toFixed(1) + ' GiB' : (bytes / (1024 * 1024)).toFixed(0) + ' MiB';
+        if (gib >= 1) return gib.toFixed(1) + ' GiB';
+        return (bytes / (1024 * 1024)).toFixed(0) + ' MiB';
       }
 
-      function updateMeter(used, total, textEl, barEl, pctEl) {
-        const pct = total > 0 ? Math.min(100, Math.max(0, used / total * 100)) : 0;
-        textEl.textContent = fmtBytes(used) + ' / ' + fmtBytes(total);
-        barEl.style.width = pct.toFixed(1) + '%';
-        pctEl.textContent = pct.toFixed(1) + '%';
+      function escapeHtml(text) {
+        return String(text).replace(/[&<>"']/g, (ch) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[ch]));
       }
 
+      /* ---------- 텔레메트리 ---------- */
       function applyTelemetry(t) {
-        updateMeter(t.vram_used_bytes, t.vram_total_bytes, $('vram-text'), $('vram-bar'), $('vram-pct'));
-        updateMeter(t.ram_used_bytes, t.ram_total_bytes, $('ram-text'), $('ram-bar'), $('ram-pct'));
+        if (t.model) {
+          $('status-model').textContent = t.model;
+          $('status-model').title = t.model;
+        }
+        if (t.pack_format) {
+          $('status-format').textContent = t.pack_format;
+        } else if (t.model_kind) {
+          $('status-format').textContent = t.model_kind;
+        }
+        const total = Number(t.vram_total_bytes || 0);
+        const used = Number(t.vram_used_bytes || 0);
+        const pct = total > 0 ? Math.min(100, Math.max(0, used / total * 100)) : 0;
+        $('status-vram').textContent = fmtBytes(used) + ' / ' + fmtBytes(total);
+        $('status-vram').title = pct.toFixed(1) + '%';
+        $('vram-pct').textContent = pct.toFixed(1) + '%';
+        $('vram-bar').style.width = pct.toFixed(1) + '%';
         $('prefill-tps').textContent = Number(t.prefill_tps || 0).toFixed(1) + ' t/s';
         $('decode-tps').textContent = Number(t.decode_tps || 0).toFixed(1) + ' t/s';
-        $('ready-badge').textContent = t.ready ? '준비됨' : '미준비';
-        $('ready-badge').className = 'badge ' + (t.ready ? 'ok' : 'warn');
-        $('stage-badge').textContent = '단계 ' + (t.stage || '-');
-        if (t.model) {
-          $('model-status').textContent = '활성 모델: ' + t.model;
-        }
+        $('ram-text').textContent = t.ram_total_bytes ? fmtBytes(t.ram_total_bytes) : '-';
+        $('stage-text').textContent = t.stage || '-';
+        const ready = !!t.ready;
+        $('ready-badge').textContent = ready ? '준비됨' : '미준비';
+        $('ready-badge').className = 'badge ' + (ready ? 'ok' : 'warn');
       }
 
       function connectEvents() {
         const badge = $('conn-badge');
         if (!window.EventSource) {
           badge.textContent = 'EventSource 미지원';
+          badge.className = 'badge warn';
           return;
         }
         const es = new EventSource('/admin/events');
@@ -121,12 +569,10 @@
           badge.className = 'badge ok';
         };
         es.onmessage = (ev) => {
-          try {
-            applyTelemetry(JSON.parse(ev.data));
-          } catch (_) { /* 무시 */ }
+          try { applyTelemetry(JSON.parse(ev.data)); } catch (_) { /* 무시 */ }
         };
         es.onerror = () => {
-          badge.textContent = '텔레메트리 재연결 중…';
+          badge.textContent = '재연결 중…';
           badge.className = 'badge warn';
         };
       }
@@ -136,6 +582,7 @@
           const res = await fetch('/v1/models', { cache: 'no-store' });
           const data = await res.json();
           const select = $('model-select');
+          const current = select.value;
           select.textContent = '';
           (data.data || []).forEach((m) => {
             const opt = document.createElement('option');
@@ -143,8 +590,12 @@
             opt.textContent = m.id;
             select.appendChild(opt);
           });
+          if (current && Array.from(select.options).some((o) => o.value === current)) {
+            select.value = current;
+          }
+          if (select.value) $('status-model').textContent = select.value;
         } catch (_) {
-          $('model-status').textContent = '모델 목록을 불러오지 못했습니다';
+          addMessage('system', '모델 목록을 불러오지 못했습니다');
         }
       }
 
@@ -152,53 +603,297 @@
         try {
           const res = await fetch('/health', { cache: 'no-store' });
           const data = await res.json();
-          $('ready-badge').textContent = data.ready ? '준비됨' : '미준비';
-          $('ready-badge').className = 'badge ' + (data.ready ? 'ok' : 'warn');
-          $('stage-badge').textContent = '단계 ' + (data.stage || '-');
-        } catch (err) {
-          $('ready-badge').textContent = '헬스 확인 실패';
+          if (data.model) $('status-model').textContent = data.model;
+          if (data.pack_format) $('status-format').textContent = data.pack_format;
+          const ready = !!data.ready;
+          $('ready-badge').textContent = ready ? '준비됨' : '미준비';
+          $('ready-badge').className = 'badge ' + (ready ? 'ok' : 'warn');
+          if (data.stage) $('stage-text').textContent = data.stage;
+        } catch (_) {
+          $('ready-badge').textContent = '헬스 실패';
           $('ready-badge').className = 'badge warn';
         }
       }
 
+      /* ---------- 메시지 렌더링 ---------- */
       function addMessage(role, text) {
         const el = document.createElement('div');
         el.className = 'msg ' + role;
-        el.textContent = text;
+        if (role === 'assistant') {
+          el.dataset.raw = text || '';
+        } else {
+          const body = document.createElement('div');
+          body.className = 'body';
+          body.textContent = text || '';
+          el.appendChild(body);
+        }
         $('messages').appendChild(el);
-        $('messages').scrollTop = $('messages').scrollHeight;
+        if (role === 'assistant') renderAssistant(el, text || '', !text);
+        scrollMessages();
         return el;
       }
 
-      const chatHistory = [];
+      function scrollMessages() {
+        const box = $('messages');
+        box.scrollTop = box.scrollHeight;
+      }
+
+      /* <thought>/<think> 블록 분리 */
+      function splitThought(raw) {
+        const text = String(raw || '');
+        const thoughts = [];
+        let answer = '';
+        let pos = 0;
+        const openRe = /<(thought|think)>/i;
+        while (pos < text.length) {
+          const rest = text.slice(pos);
+          const m = openRe.exec(rest);
+          if (!m) { answer += rest; break; }
+          const start = pos + m.index;
+          answer += text.slice(pos, start);
+          const tag = m[1].toLowerCase();
+          const bodyStart = start + m[0].length;
+          const afterOpen = text.slice(bodyStart);
+          const closeRe = new RegExp('</' + tag + '>', 'i');
+          const cm = closeRe.exec(afterOpen);
+          if (!cm) { thoughts.push(afterOpen); break; }
+          thoughts.push(afterOpen.slice(0, cm.index));
+          pos = bodyStart + cm.index + cm[0].length;
+        }
+        return {
+          reasoning: thoughts.join('\n\n').trim(),
+          answer: answer.replace(/^\s+/, '')
+        };
+      }
+
+      function renderAssistant(el, raw, streaming) {
+        const parsed = splitThought(raw);
+        let card = el.querySelector('details.thought-card');
+        if (parsed.reasoning) {
+          if (!card) {
+            card = document.createElement('details');
+            card.className = 'thought-card';
+            card.open = true;
+            const summary = document.createElement('summary');
+            summary.textContent = '생각 과정 (Reasoning)';
+            const pre = document.createElement('pre');
+            pre.className = 'thought-body';
+            card.appendChild(summary);
+            card.appendChild(pre);
+            el.appendChild(card);
+          }
+          card.querySelector('pre').textContent = parsed.reasoning;
+        } else if (card) {
+          card.remove();
+        }
+        let answerEl = el.querySelector('.answer');
+        if (!answerEl) {
+          answerEl = document.createElement('div');
+          answerEl.className = 'answer md';
+          el.appendChild(answerEl);
+        }
+        const html = parsed.answer ? renderMarkdown(parsed.answer) : (streaming ? '' : '(빈 응답)');
+        answerEl.innerHTML = html + (streaming ? '<span class="cursor" aria-hidden="true"></span>' : '');
+      }
+
+      /* 경량 인라인 마크다운 (XSS 방지 이스케이프 선행) */
+      function renderMarkdown(src) {
+        let text = String(src).replace(/\r\n/g, '\n');
+        const blocks = [];
+
+        text = text.replace(/```([\w+-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
+          const clean = code.replace(/\n$/, '');
+          const idx = blocks.length;
+          blocks.push(
+            '<div class="code-block"><div class="code-head"><span>' +
+            escapeHtml(lang || 'code') +
+            '</span><button class="copy-btn" type="button" data-copy>복사</button></div>' +
+            '<pre><code>' + escapeHtml(clean) + '</code></pre></div>'
+          );
+          return '\u0000CB' + idx + '\u0000';
+        });
+
+        const inlineCodes = [];
+        text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+          const idx = inlineCodes.length;
+          inlineCodes.push('<code class="inline">' + escapeHtml(code) + '</code>');
+          return '\u0000IC' + idx + '\u0000';
+        });
+
+        text = escapeHtml(text);
+        text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+
+        const lines = text.split('\n');
+        const out = [];
+        let listType = '';
+        const closeList = () => {
+          if (listType) { out.push('</' + listType + '>'); listType = ''; }
+        };
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            closeList();
+            out.push('<div class="md-gap"></div>');
+            continue;
+          }
+          const ul = /^[-*+]\s+(.+)$/.exec(trimmed);
+          const ol = /^\d+\.\s+(.+)$/.exec(trimmed);
+          if (ul || ol) {
+            const type = ul ? 'ul' : 'ol';
+            if (listType !== type) {
+              closeList();
+              out.push('<' + type + '>');
+              listType = type;
+            }
+            out.push('<li>' + (ul ? ul[1] : ol[1]) + '</li>');
+            continue;
+          }
+          closeList();
+          if (/^\u0000CB\d+\u0000$/.test(trimmed)) {
+            out.push(trimmed);
+          } else {
+            out.push('<div class="md-line">' + line + '</div>');
+          }
+        }
+        closeList();
+        let html = out.join('');
+        html = html.replace(/\u0000CB(\d+)\u0000/g, (_, i) => blocks[Number(i)] || '');
+        html = html.replace(/\u0000IC(\d+)\u0000/g, (_, i) => inlineCodes[Number(i)] || '');
+        return html;
+      }
+
+      function copyText(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(text);
+        }
+        return new Promise((resolve, reject) => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+
+      $('messages').addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-copy]');
+        if (!btn) return;
+        const block = btn.closest('.code-block');
+        const code = block && block.querySelector('code');
+        if (!code) return;
+        copyText(code.textContent || '').then(() => {
+          const prev = btn.textContent;
+          btn.textContent = '복사됨!';
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+        }).catch(() => {
+          btn.textContent = '복사 실패';
+          setTimeout(() => { btn.textContent = '복사'; }, 1200);
+        });
+      });
+
+      /* ---------- 상태 지표 ---------- */
+      function setGenerating(active) {
+        generating = active;
+        $('send').disabled = active;
+        $('stop').disabled = !active;
+        $('new-chat').disabled = false;
+      }
+
+      function updateResponseStats(ttftMs, stats, usage) {
+        if (typeof ttftMs === 'number' && isFinite(ttftMs)) {
+          $('status-ttft').textContent = ttftMs >= 1000
+            ? (ttftMs / 1000).toFixed(2) + ' s'
+            : Math.round(ttftMs) + ' ms';
+        }
+        const ds = stats || {};
+        const tps = Number(ds.decode_tps);
+        if (isFinite(tps) && tps > 0) {
+          $('status-tps').textContent = tps.toFixed(2);
+        }
+        const cached = ds.cached_toks != null
+          ? ds.cached_toks
+          : (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens);
+        if (cached != null && isFinite(Number(cached))) {
+          $('status-cached').textContent = String(Number(cached));
+        }
+      }
+
+      /* ---------- 대화 전송 ---------- */
+      function readNumber(id, fallback, opts) {
+        const raw = Number($(id).value);
+        if (!isFinite(raw)) return fallback;
+        let v = raw;
+        if (opts && opts.int) v = Math.round(v);
+        if (opts && opts.min != null) v = Math.max(opts.min, v);
+        if (opts && opts.max != null) v = Math.min(opts.max, v);
+        return v;
+      }
+
+      function buildMessages() {
+        const list = [];
+        const sys = $('system-prompt').value.trim();
+        if (sys) list.push({ role: 'system', content: sys });
+        for (const m of chatHistory) list.push(m);
+        return list;
+      }
+
+      function newChat() {
+        if (controller) controller.abort();
+        chatHistory.length = 0;
+        $('messages').textContent = '';
+        $('status-ttft').textContent = '-';
+        $('status-tps').textContent = '-';
+        $('status-cached').textContent = '-';
+        addMessage('system', '새 대화가 시작되었습니다.');
+        $('input').focus();
+      }
 
       async function sendMessage() {
+        if (generating) return;
         const input = $('input');
         const text = input.value.trim();
         if (!text) return;
+
         input.value = '';
         addMessage('user', text);
         chatHistory.push({ role: 'user', content: text });
-        const assistantEl = addMessage('assistant', '…');
-        const sendBtn = $('send');
-        sendBtn.disabled = true;
+
+        const assistantEl = addMessage('assistant', '', true);
+        const ctrl = new AbortController();
+        controller = ctrl;
+        setGenerating(true);
 
         const model = $('model-select').value || 'muse-glimmer-1.5';
         const payload = {
           model: model,
           stream: true,
-          max_tokens: 1024,
-          temperature: 0.6,
-          top_p: 0.95,
-          top_k: 40,
-          messages: chatHistory,
+          max_tokens: readNumber('max-tokens', 2048, { int: true, min: 1 }),
+          temperature: readNumber('temperature', 0.6, { min: 0 }),
+          top_p: readNumber('top-p', 0.95, { min: 0, max: 1 }),
+          top_k: readNumber('top-k', 40, { int: true, min: 0 }),
+          reasoning_effort: $('reasoning').value || 'none',
+          messages: buildMessages()
         };
+
+        const startedAt = performance.now();
+        let firstDeltaAt = null;
+        let content = '';
+        let aborted = false;
 
         try {
           const res = await fetch('/v1/chat/completions', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
+            signal: ctrl.signal
           });
           if (!res.ok) {
             const errText = await res.text();
@@ -207,23 +902,37 @@
           const reader = res.body.getReader();
           const decoder = new TextDecoder('utf-8');
           let buffer = '';
-          let content = '';
-          let first = true;
+          let finalStats = null;
+          let finalUsage = null;
 
           function handleLine(line) {
-            if (!line.startsWith('data:')) return;
-            const data = line.slice(5).trim();
+            const clean = line.replace(/\r$/, '');
+            if (!clean.startsWith('data:')) return;
+            const data = clean.slice(5).trim();
             if (!data || data === '[DONE]') return;
-            try {
-              const chunk = JSON.parse(data);
-              const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
-              if (delta && typeof delta.content === 'string') {
-                content += delta.content;
-                if (first) { assistantEl.textContent = ''; first = false; }
-                assistantEl.textContent = content;
-                $('messages').scrollTop = $('messages').scrollHeight;
+            let chunk;
+            try { chunk = JSON.parse(data); } catch (_) { return; }
+            if (chunk.error) {
+              throw new Error(chunk.error.message || '서버 오류');
+            }
+            const choice = chunk.choices && chunk.choices[0];
+            const delta = choice && choice.delta;
+            if (delta && typeof delta.content === 'string' && delta.content.length > 0) {
+              if (firstDeltaAt === null) {
+                firstDeltaAt = performance.now();
+                const ttft = firstDeltaAt - startedAt;
+                $('status-ttft').textContent = ttft >= 1000
+                  ? (ttft / 1000).toFixed(2) + ' s'
+                  : Math.round(ttft) + ' ms';
               }
-            } catch (_) { /* 부분 청크 무시 */ }
+              content += delta.content;
+              renderAssistant(assistantEl, content, true);
+              scrollMessages();
+            }
+            if (choice && choice.finish_reason) {
+              if (chunk.ds_sm86) finalStats = chunk.ds_sm86;
+              if (chunk.usage) finalUsage = chunk.usage;
+            }
           }
 
           while (true) {
@@ -231,27 +940,66 @@
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
-            buffer = lines.pop();
+            buffer = lines.pop() || '';
             lines.forEach(handleLine);
           }
-          if (buffer) handleLine(buffer);
-          if (first) {
-            assistantEl.textContent = '(빈 응답)';
-          } else {
-            chatHistory.push({ role: 'assistant', content: content });
+          buffer += decoder.decode();
+          if (buffer.trim()) handleLine(buffer);
+
+          if (finalStats || finalUsage) {
+            const ttft = firstDeltaAt !== null ? firstDeltaAt - startedAt : null;
+            updateResponseStats(ttft, finalStats, finalUsage);
+          }
+          assistantEl.dataset.raw = content;
+          renderAssistant(assistantEl, content, false);
+          const finalAnswer = splitThought(content).answer.trim();
+          if (finalAnswer) {
+            chatHistory.push({ role: 'assistant', content: finalAnswer });
+          } else if (!content.trim()) {
+            renderAssistant(assistantEl, '(빈 응답)', false);
           }
         } catch (err) {
-          assistantEl.textContent = '오류: ' + err.message;
-          assistantEl.className = 'msg system';
+          if (err && err.name === 'AbortError') {
+            aborted = true;
+            assistantEl.dataset.raw = content;
+            renderAssistant(assistantEl, content, false);
+            const partial = splitThought(content).answer.trim();
+            if (partial) chatHistory.push({ role: 'assistant', content: partial });
+            const note = document.createElement('div');
+            note.className = 'msg system';
+            const body = document.createElement('div');
+            body.className = 'body';
+            body.textContent = '생성이 중단되었습니다.';
+            note.appendChild(body);
+            $('messages').appendChild(note);
+            scrollMessages();
+          } else {
+            const errNote = document.createElement('div');
+            errNote.className = 'msg system';
+            const body = document.createElement('div');
+            body.className = 'body';
+            body.textContent = '오류: ' + (err && err.message ? err.message : String(err));
+            errNote.appendChild(body);
+            $('messages').appendChild(errNote);
+            assistantEl.remove();
+            // 마지막 user 메시지는 이력에 남기되 실패 안내 후 재시도 가능
+            scrollMessages();
+          }
         } finally {
-          sendBtn.disabled = false;
-          input.focus();
+          if (controller === ctrl) controller = null;
+          setGenerating(false);
+          if (!aborted) input.focus();
         }
       }
 
+      /* ---------- 이벤트 연결 ---------- */
       $('send').addEventListener('click', sendMessage);
+      $('stop').addEventListener('click', () => {
+        if (controller) controller.abort();
+      });
+      $('new-chat').addEventListener('click', newChat);
       $('input').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
           sendMessage();
         }
@@ -260,7 +1008,7 @@
       loadModels();
       loadHealth();
       connectEvents();
-      addMessage('system', 'DS_SM86 서버에 연결되었습니다. (권장 샘플링 temp=0.6 · top_p=0.95 · top_k=40 · max_tokens=1024)');
+      addMessage('system', 'DS_SM86 서버에 연결되었습니다. 설정 패널에서 Reasoning과 샘플링 값을 조절할 수 있습니다.');
     })();
   </script>
 </body>
