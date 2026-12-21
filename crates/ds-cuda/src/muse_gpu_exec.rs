@@ -91,6 +91,34 @@ pub const SWIGLU_BLOCK_X: u32 = 256;
 pub const MUSE_PREFILL_BATCH_ROWS: u32 = 64;
 /// 한 행은 디코드용 GEMV가 처리한다.
 pub const MUSE_PREFILL_MIN_BATCH_TOKENS: usize = 2;
+/// W8A8 cuBLASLt 프리필을 사용하는 최소 행 수(M_pad 16 정렬 전).
+pub const MUSE_PREFILL_W8A8_MIN_ROWS: usize = 32;
+/// L2 캐시 상주를 위한 INT8 가중치 언팩 타일 상한(바이트).
+pub const MUSE_W8A8_L2_TILE_BYTES: usize = 4 * 1024 * 1024;
+/// cuBLASLt GEMM용 선할당 워크스페이스 바이트.
+pub const MUSE_W8A8_WORKSPACE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `DS_PREFILL_W8A8=0`이 아니면 W8A8 프리필이 기본 활성화된다.
+pub fn muse_prefill_w8a8_enabled() -> bool {
+    std::env::var("DS_PREFILL_W8A8").ok().as_deref() != Some("0")
+}
+
+/// W8A8 가중치 타일 행 수(N_tile, 16의 배수)를 K 기준으로 계산한다.
+pub fn muse_w8a8_weight_tile_rows(k: usize) -> usize {
+    if k == 0 {
+        return 16;
+    }
+    let raw = MUSE_W8A8_L2_TILE_BYTES / k;
+    let aligned = (raw / 16) * 16;
+    aligned.max(16)
+}
+
+/// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성).
+pub fn muse_w8a8_prefill_eligible(rows: usize, w8a8_available: bool) -> bool {
+    w8a8_available
+        && muse_prefill_w8a8_enabled()
+        && (MUSE_PREFILL_W8A8_MIN_ROWS..=MUSE_PREFILL_BATCH_ROWS as usize).contains(&rows)
+}
 /// 트레이스에 담을 수 있는 최대 커널 스텝 수.
 pub const MAX_LAYER_STEPS: usize = 20;
 /// 한 커널의 최대 인자 수(`attn_global_nope_i8_kernel` 15개 + 여유).
@@ -169,6 +197,8 @@ pub enum MuseExecError {
     MissingCubinImage(String),
     /// 디스패치 트레이스 검증 실패.
     InvalidTrace(String),
+    /// cuBLASLt W8A8 GEMM 오류.
+    Cublas(crate::cublaslt_w8a8::CublasLtError),
 }
 
 impl fmt::Display for MuseExecError {
@@ -182,11 +212,18 @@ impl fmt::Display for MuseExecError {
             Self::NoDevice => write!(f, "CUDA 디바이스가 없습니다"),
             Self::MissingCubinImage(stem) => write!(f, "cubin 이미지 누락: {stem}"),
             Self::InvalidTrace(msg) => write!(f, "디스패치 트레이스 오류: {msg}"),
+            Self::Cublas(err) => write!(f, "cuBLASLt W8A8 오류: {err}"),
         }
     }
 }
 
 impl std::error::Error for MuseExecError {}
+
+impl From<crate::cublaslt_w8a8::CublasLtError> for MuseExecError {
+    fn from(err: crate::cublaslt_w8a8::CublasLtError) -> Self {
+        Self::Cublas(err)
+    }
+}
 
 impl From<CudaError> for MuseExecError {
     fn from(err: CudaError) -> Self {
@@ -211,6 +248,10 @@ impl From<KernelError> for MuseExecError {
 pub enum MuseKernelId {
     RmsNormBf16,
     RmsNormToI8,
+    RmsNormToI8Centered,
+    QuantBf16ToI8,
+    W8A8Projection,
+    SwiGluI8DequantRowwise,
     Nvfp4GemvM1,
     Nvfp4VerifyM17,
     Nvfp4PrefillM64,
@@ -234,6 +275,10 @@ impl MuseKernelId {
         match self {
             Self::RmsNormBf16 => "rmsnorm_bf16_kernel",
             Self::RmsNormToI8 => "rmsnorm_to_i8_kernel",
+            Self::RmsNormToI8Centered => "rmsnorm_to_i8_centered_kernel",
+            Self::QuantBf16ToI8 => "quant_bf16_to_i8_kernel",
+            Self::W8A8Projection => "w8a8_projection",
+            Self::SwiGluI8DequantRowwise => "swiglu_i8_dequant_rowwise_kernel",
             Self::Nvfp4GemvM1 => "nvfp4_gemv_m1_lut_kernel",
             Self::Nvfp4PrefillM64 => "nvfp4_prefill_m64_kernel",
             Self::Nvfp4VerifyM17 => "nvfp4_verify_m17_lut_kernel",
@@ -257,6 +302,10 @@ impl MuseKernelId {
         match self {
             Self::RmsNormBf16 => Some(KernelId::RmsNormBf16),
             Self::RmsNormToI8 => Some(KernelId::RmsNormToI8),
+            Self::RmsNormToI8Centered
+            | Self::QuantBf16ToI8
+            | Self::W8A8Projection
+            | Self::SwiGluI8DequantRowwise => None,
             Self::Nvfp4GemvM1 | Self::Nvfp4VerifyM17 | Self::Nvfp4PrefillM64 => None,
             Self::QkPrep => None,
             Self::KvAppendInt8 => Some(KernelId::KvAppendInt8),
@@ -275,11 +324,18 @@ impl MuseKernelId {
     /// 로드할 cubin 산출물 stem 그룹(첫 항목이 표준).
     pub const fn artifact_stems(self) -> &'static [&'static str] {
         match self {
-            Self::RmsNormBf16 | Self::RmsNormToI8 | Self::QkPrep => &["rmsnorm_rope"],
-            Self::Nvfp4GemvM1 | Self::Nvfp4VerifyM17 | Self::Nvfp4PrefillM64 => &["nvfp4_gemv"],
+            Self::RmsNormBf16
+            | Self::RmsNormToI8
+            | Self::RmsNormToI8Centered
+            | Self::QuantBf16ToI8
+            | Self::QkPrep => &["rmsnorm_rope"],
+            Self::Nvfp4GemvM1
+            | Self::Nvfp4VerifyM17
+            | Self::Nvfp4PrefillM64
+            | Self::W8A8Projection => &["nvfp4_gemv"],
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
-            Self::SwiGluI8Dequant => &["swiglu_nvfp4"],
+            Self::SwiGluI8Dequant | Self::SwiGluI8DequantRowwise => &["swiglu_nvfp4"],
             Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 => &["embed_lmhead"],
             Self::RmsNormBf16Centered | Self::ResidualAddRmsNormBf16 => &["rmsnorm_rope"],
             Self::SwiGluBf16 | Self::AttnGateBf16 => &["swiglu_nvfp4"],
@@ -400,7 +456,8 @@ impl MuseLayerDispatchTrace {
                 self.valid_rows
             )));
         }
-        let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64);
+        let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
+            || self.contains_kernel(MuseKernelId::W8A8Projection);
         if self.uses_m17_verify != (self.valid_rows > 1 && !prefill)
             || (self.uses_m17_verify && self.valid_rows as usize > MAX_STEP_ROWS)
         {
@@ -608,6 +665,42 @@ const ARGS_GEMV_M17: [MuseArgSpec; 8] = [
     MuseArgSpec::new("n_rows", MuseArgType::I32),
     MuseArgSpec::new("k", MuseArgType::I32),
     MuseArgSpec::new("tensor_scale", MuseArgType::F32),
+];
+
+const ARGS_RMSNORM_TO_I8: [MuseArgSpec; 8] = [
+    MuseArgSpec::new("x", MuseArgType::Ptr),
+    MuseArgSpec::new("weight", MuseArgType::Ptr),
+    MuseArgSpec::new("out_q", MuseArgType::Ptr),
+    MuseArgSpec::new("out_scale", MuseArgType::Ptr),
+    MuseArgSpec::new("rows", MuseArgType::I32),
+    MuseArgSpec::new("cols", MuseArgType::I32),
+    MuseArgSpec::new("eps", MuseArgType::F32),
+    MuseArgSpec::new("centered", MuseArgType::I32),
+];
+
+const ARGS_W8A8_PROJ: [MuseArgSpec; 8] = [
+    MuseArgSpec::new("packed", MuseArgType::Ptr),
+    MuseArgSpec::new("scales", MuseArgType::Ptr),
+    MuseArgSpec::new("input", MuseArgType::Ptr),
+    MuseArgSpec::new("output", MuseArgType::Ptr),
+    MuseArgSpec::new("m_rows", MuseArgType::I32),
+    MuseArgSpec::new("n_rows", MuseArgType::I32),
+    MuseArgSpec::new("k", MuseArgType::I32),
+    MuseArgSpec::new("tensor_scale", MuseArgType::F32),
+];
+
+const ARGS_SWIGLU_ROWWISE: [MuseArgSpec; 11] = [
+    MuseArgSpec::new("gate", MuseArgType::Ptr),
+    MuseArgSpec::new("up", MuseArgType::Ptr),
+    MuseArgSpec::new("out", MuseArgType::Ptr),
+    MuseArgSpec::new("a_scale", MuseArgType::Ptr),
+    MuseArgSpec::new("gate_w_scale", MuseArgType::Ptr),
+    MuseArgSpec::new("up_w_scale", MuseArgType::Ptr),
+    MuseArgSpec::new("rows", MuseArgType::I32),
+    MuseArgSpec::new("cols", MuseArgType::I32),
+    MuseArgSpec::new("padded_rows", MuseArgType::I32),
+    MuseArgSpec::new("gate_tensor_scale", MuseArgType::F32),
+    MuseArgSpec::new("up_tensor_scale", MuseArgType::F32),
 ];
 
 const ARGS_QK: [MuseArgSpec; 8] = [
@@ -839,8 +932,32 @@ fn build_trace(
     prefill: bool,
     cfg: &MuseExecConfig,
 ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+    build_trace_mode(kind, rows, max_pos, prefill, false, cfg)
+}
+
+/// W8A8 cuBLASLt 프리필 1레이어 트레이스를 생성·검증한다.
+pub fn build_w8a8_prefill_trace(
+    kind: MuseLayerKind,
+    rows: u32,
+    max_pos: u32,
+    cfg: &MuseExecConfig,
+) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+    build_trace_mode(kind, rows, max_pos, true, true, cfg)
+}
+
+fn build_trace_mode(
+    kind: MuseLayerKind,
+    rows: u32,
+    max_pos: u32,
+    prefill: bool,
+    w8a8: bool,
+    cfg: &MuseExecConfig,
+) -> Result<MuseLayerDispatchTrace, MuseExecError> {
     if prefill && (!(2..=MUSE_PREFILL_BATCH_ROWS).contains(&rows) || cfg.head_dim != 128) {
         return Err(MuseExecError::InvalidConfig("순차 프리필 형상 오류".into()));
+    }
+    if w8a8 && (!prefill || rows < MUSE_PREFILL_W8A8_MIN_ROWS as u32) {
+        return Err(MuseExecError::InvalidConfig("W8A8 프리필 형상 오류".into()));
     }
     let cell_bytes = cfg.kv_cell_bytes()?;
     // 16바이트 정렬 KV 셀 레이아웃 검증(참조 계산기와 동일 규칙).
@@ -864,54 +981,83 @@ fn build_trace(
         step_count: 0,
         steps: [EMPTY_STEP; MAX_LAYER_STEPS],
     };
+    let q_dim = cfg.num_q_heads * cfg.head_dim;
+    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    let push_w8a8_proj = |trace: &mut MuseLayerDispatchTrace,
+                          tag: MuseStepTag|
+     -> Result<(), MuseExecError> {
+        push_step(
+            trace,
+            MuseKernelId::W8A8Projection,
+            tag,
+            [1, 1, 1],
+            [256, 1, 1],
+            0,
+            &ARGS_W8A8_PROJ,
+        )
+    };
 
-    // 1. attn pre-RMSNorm (BF16, centered 1+w)
+    // 1. attn pre-RMSNorm (W8A8이면 FP32 잔차 → 동적 INT8 양자화)
     let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
         rows as usize,
         cfg.hidden_size as usize,
         cfg.eps,
     )?);
-    push_step(
-        &mut trace,
-        MuseKernelId::RmsNormBf16Centered,
-        MuseStepTag::AttnNorm,
-        g,
-        b,
-        sh,
-        &ARGS_RMSNORM,
-    )?;
+    if w8a8 {
+        push_step(
+            &mut trace,
+            MuseKernelId::RmsNormToI8Centered,
+            MuseStepTag::AttnNorm,
+            g,
+            b,
+            sh,
+            &ARGS_RMSNORM_TO_I8,
+        )?;
+    } else {
+        push_step(
+            &mut trace,
+            MuseKernelId::RmsNormBf16Centered,
+            MuseStepTag::AttnNorm,
+            g,
+            b,
+            sh,
+            &ARGS_RMSNORM,
+        )?;
+    }
 
-    // 2. Q/G/K/V NVFP4 GEMV(M=1) 또는 verify(M=17)
-    let q_dim = cfg.num_q_heads * cfg.head_dim;
-    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::QProj,
-        rows,
-        q_dim,
-        cfg.hidden_size,
-    )?;
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::AttnGateProj,
-        rows,
-        q_dim,
-        cfg.hidden_size,
-    )?;
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::KProj,
-        rows,
-        kv_dim,
-        cfg.hidden_size,
-    )?;
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::VProj,
-        rows,
-        kv_dim,
-        cfg.hidden_size,
-    )?;
+    // 2. Q/G/K/V 투영: W8A8은 융합 attn_qgkv 1회, 기존은 4개 슬라이스.
+    if w8a8 {
+        push_w8a8_proj(&mut trace, MuseStepTag::QProj)?;
+    } else {
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::QProj,
+            rows,
+            q_dim,
+            cfg.hidden_size,
+        )?;
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::AttnGateProj,
+            rows,
+            q_dim,
+            cfg.hidden_size,
+        )?;
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::KProj,
+            rows,
+            kv_dim,
+            cfg.hidden_size,
+        )?;
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::VProj,
+            rows,
+            kv_dim,
+            cfg.hidden_size,
+        )?;
+    }
 
     // 모든 층에서 Q/K를 헤드별로 정규화하고 SWA에서만 회전한다.
     for (tag, heads) in [(MuseStepTag::PrepQ, cfg.num_q_heads), (MuseStepTag::PrepK, cfg.num_kv_heads)] {
@@ -1023,13 +1169,17 @@ fn build_trace(
     )?;
 
     // 8. O-proj (gated attention -> hidden branch)
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::OProj,
-        rows,
-        cfg.hidden_size,
-        q_dim,
-    )?;
+    if w8a8 {
+        push_w8a8_proj(&mut trace, MuseStepTag::OProj)?;
+    } else {
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::OProj,
+            rows,
+            cfg.hidden_size,
+            q_dim,
+        )?;
+    }
 
     // 9. post_attention_norm(branch, post_eps, 1+w) + residual add
     let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
@@ -1047,64 +1197,98 @@ fn build_trace(
         &ARGS_RESIDUAL_POSTNORM,
     )?;
 
-    // 10. FFN pre-RMSNorm (BF16, centered 1+w)
+    // 10. FFN pre-RMSNorm (W8A8이면 Gate/Up 공유 INT8 양자화)
     let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
         rows as usize,
         cfg.hidden_size as usize,
         cfg.eps,
     )?);
-    push_step(
-        &mut trace,
-        MuseKernelId::RmsNormBf16Centered,
-        MuseStepTag::FfnNorm,
-        g,
-        b,
-        sh,
-        &ARGS_RMSNORM,
-    )?;
+    if w8a8 {
+        push_step(
+            &mut trace,
+            MuseKernelId::RmsNormToI8Centered,
+            MuseStepTag::FfnNorm,
+            g,
+            b,
+            sh,
+            &ARGS_RMSNORM_TO_I8,
+        )?;
+    } else {
+        push_step(
+            &mut trace,
+            MuseKernelId::RmsNormBf16Centered,
+            MuseStepTag::FfnNorm,
+            g,
+            b,
+            sh,
+            &ARGS_RMSNORM,
+        )?;
+    }
 
-    // 11. Gate/Up NVFP4 GEMV -> FP32
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::GateProj,
-        rows,
-        cfg.intermediate_size,
-        cfg.hidden_size,
-    )?;
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::UpProj,
-        rows,
-        cfg.intermediate_size,
-        cfg.hidden_size,
-    )?;
+    // 11. Gate/Up 투영
+    if w8a8 {
+        push_w8a8_proj(&mut trace, MuseStepTag::GateProj)?;
+        push_w8a8_proj(&mut trace, MuseStepTag::UpProj)?;
+    } else {
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::GateProj,
+            rows,
+            cfg.intermediate_size,
+            cfg.hidden_size,
+        )?;
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::UpProj,
+            rows,
+            cfg.intermediate_size,
+            cfg.hidden_size,
+        )?;
+    }
 
-    // 12. FP32 입력, BF16 출력 SwiGLU (SiLU(gate) * up)
-    let swiglu_elems = rows.checked_mul(cfg.intermediate_size).ok_or_else(|| {
-        MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
-    })?;
-    let swiglu_grid_x = swiglu_elems
-        .checked_add(SWIGLU_BLOCK_X - 1)
-        .ok_or_else(|| MuseExecError::InvalidConfig("SwiGLU grid 오버플로".into()))?
-        / SWIGLU_BLOCK_X;
-    push_step(
-        &mut trace,
-        MuseKernelId::SwiGluBf16,
-        MuseStepTag::SwiGlu,
-        [swiglu_grid_x, 1, 1],
-        [SWIGLU_BLOCK_X, 1, 1],
-        0,
-        &ARGS_SWIGLU_BF16,
-    )?;
+    // 12. SwiGLU (W8A8이면 rowwise INT32 역양자화 융합)
+    if w8a8 {
+        let swiglu_grid_x = cfg.intermediate_size.div_ceil(SWIGLU_BLOCK_X);
+        push_step(
+            &mut trace,
+            MuseKernelId::SwiGluI8DequantRowwise,
+            MuseStepTag::SwiGlu,
+            [swiglu_grid_x, rows, 1],
+            [SWIGLU_BLOCK_X, 1, 1],
+            0,
+            &ARGS_SWIGLU_ROWWISE,
+        )?;
+    } else {
+        let swiglu_elems = rows.checked_mul(cfg.intermediate_size).ok_or_else(|| {
+            MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
+        })?;
+        let swiglu_grid_x = swiglu_elems
+            .checked_add(SWIGLU_BLOCK_X - 1)
+            .ok_or_else(|| MuseExecError::InvalidConfig("SwiGLU grid 오버플로".into()))?
+            / SWIGLU_BLOCK_X;
+        push_step(
+            &mut trace,
+            MuseKernelId::SwiGluBf16,
+            MuseStepTag::SwiGlu,
+            [swiglu_grid_x, 1, 1],
+            [SWIGLU_BLOCK_X, 1, 1],
+            0,
+            &ARGS_SWIGLU_BF16,
+        )?;
+    }
 
     // 13. Down-proj -> hidden branch
-    push_projection_step(
-        &mut trace,
-        MuseStepTag::DownProj,
-        rows,
-        cfg.hidden_size,
-        cfg.intermediate_size,
-    )?;
+    if w8a8 {
+        push_w8a8_proj(&mut trace, MuseStepTag::DownProj)?;
+    } else {
+        push_projection_step(
+            &mut trace,
+            MuseStepTag::DownProj,
+            rows,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+        )?;
+    }
 
     // 14. post_ffw_norm(branch, post_eps, 1+w) + residual add
     let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
@@ -1200,6 +1384,24 @@ pub struct MuseLayerBindings {
     pub gate_i32: u64,
     pub up_i32: u64,
     pub swiglu_out: u64,
+    /// W8A8 L2 타일 INT8 가중치 스크래치(L2 상주 크기).
+    pub w8a8_weight_i8: u64,
+    /// 현재 투영 출력 채널별 FP32 가중치 양자화 스케일.
+    pub w8a8_weight_scale: u64,
+    /// ffn_gate 출력 채널별 스케일(Up 변환 후에도 SwiGLU까지 보존).
+    pub w8a8_gate_weight_scale: u64,
+    /// ffn_up 출력 채널별 스케일.
+    pub w8a8_up_weight_scale: u64,
+    /// W8A8 입력 INT8 활성화 버퍼([M_pad, K] 행 우선).
+    pub w8a8_act_i8: u64,
+    /// W8A8 입력 토큰별 FP32 스케일([M_pad]).
+    pub w8a8_act_scale: u64,
+    /// cuBLASLt INT32 GEMM 출력 0([M_pad, N] 열 우선).
+    pub w8a8_out_i32: u64,
+    /// cuBLASLt INT32 GEMM 출력 1(Gate/Up 동시 보존).
+    pub w8a8_out2_i32: u64,
+    /// cuBLASLt 선할당 워크스페이스.
+    pub w8a8_workspace: u64,
     /// `.scale`(weight_scale_2 F32) 디바이스 포인터.
     pub attn_qgkv_scale: u64,
     pub attn_output_scale: u64,
@@ -1258,6 +1460,15 @@ impl Default for MuseLayerBindings {
             gate_i32: 0,
             up_i32: 0,
             swiglu_out: 0,
+            w8a8_weight_i8: 0,
+            w8a8_weight_scale: 0,
+            w8a8_gate_weight_scale: 0,
+            w8a8_up_weight_scale: 0,
+            w8a8_act_i8: 0,
+            w8a8_act_scale: 0,
+            w8a8_out_i32: 0,
+            w8a8_out2_i32: 0,
+            w8a8_workspace: 0,
             attn_qgkv_scale: 0,
             attn_output_scale: 0,
             ffn_gate_scale: 0,
@@ -1362,6 +1573,15 @@ impl MuseLayerBindings {
             ("gate_i32", self.gate_i32),
             ("up_i32", self.up_i32),
             ("swiglu_out", self.swiglu_out),
+            ("w8a8_weight_i8", self.w8a8_weight_i8),
+            ("w8a8_weight_scale", self.w8a8_weight_scale),
+            ("w8a8_gate_weight_scale", self.w8a8_gate_weight_scale),
+            ("w8a8_up_weight_scale", self.w8a8_up_weight_scale),
+            ("w8a8_act_i8", self.w8a8_act_i8),
+            ("w8a8_act_scale", self.w8a8_act_scale),
+            ("w8a8_out_i32", self.w8a8_out_i32),
+            ("w8a8_out2_i32", self.w8a8_out2_i32),
+            ("w8a8_workspace", self.w8a8_workspace),
             ("kv_scratch", self.kv_scratch),
         ];
         for (name, ptr) in scratch_ptrs {
@@ -1409,14 +1629,60 @@ impl MuseLayerBindings {
             }
             Ok(())
         };
+        let w8a8_require = |name: &str| -> Result<(), MuseExecError> {
+            match name {
+                "weight_i8" => require("w8a8_weight_i8", self.w8a8_weight_i8),
+                "weight_scale" => require("w8a8_weight_scale", self.w8a8_weight_scale),
+                "gate_scale" => require("w8a8_gate_weight_scale", self.w8a8_gate_weight_scale),
+                "up_scale" => require("w8a8_up_weight_scale", self.w8a8_up_weight_scale),
+                "act_i8" => require("w8a8_act_i8", self.w8a8_act_i8),
+                "act_scale" => require("w8a8_act_scale", self.w8a8_act_scale),
+                "out_i32" => require("w8a8_out_i32", self.w8a8_out_i32),
+                "out2_i32" => require("w8a8_out2_i32", self.w8a8_out2_i32),
+                "workspace" => require("w8a8_workspace", self.w8a8_workspace),
+                _ => Ok(()),
+            }
+        };
+        let w8a8_proj_check = |slot: MuseProjection| -> Result<(), MuseExecError> {
+            proj_check(slot)?;
+            for name in [
+                "weight_i8",
+                "weight_scale",
+                "gate_scale",
+                "up_scale",
+                "act_i8",
+                "act_scale",
+                "out_i32",
+                "out2_i32",
+                "workspace",
+            ] {
+                w8a8_require(name)?;
+            }
+            Ok(())
+        };
         for step in trace.step_list() {
             match step.tag {
                 MuseStepTag::AttnNorm => {
-                    require("attn_norm_in", self.attn_norm_in)?;
-                    require("attn_norm_weight", self.attn_norm_weight)?;
-                    require("attn_norm_out", self.attn_norm_out)?;
+                    if step.kernel == MuseKernelId::RmsNormToI8Centered {
+                        require("attn_norm_in", self.attn_norm_in)?;
+                        require("attn_norm_weight", self.attn_norm_weight)?;
+                        w8a8_require("act_i8")?;
+                        w8a8_require("act_scale")?;
+                    } else {
+                        require("attn_norm_in", self.attn_norm_in)?;
+                        require("attn_norm_weight", self.attn_norm_weight)?;
+                        require("attn_norm_out", self.attn_norm_out)?;
+                    }
                 }
-                MuseStepTag::QProj => proj_check(MuseProjection::Q)?,
+                MuseStepTag::QProj => {
+                    if step.kernel == MuseKernelId::W8A8Projection {
+                        require("attn_qgkv.packed", self.attn_qgkv.packed)?;
+                        require("attn_qgkv.scales", self.attn_qgkv.scales)?;
+                        w8a8_proj_check(MuseProjection::Q)?;
+                    } else {
+                        proj_check(MuseProjection::Q)?
+                    }
+                }
                 MuseStepTag::AttnGateProj => proj_check(MuseProjection::AttnGate)?,
                 MuseStepTag::KProj => proj_check(MuseProjection::K)?,
                 MuseStepTag::VProj => proj_check(MuseProjection::V)?,
@@ -1431,7 +1697,11 @@ impl MuseLayerBindings {
                 }
                 MuseStepTag::OProj => {
                     require("attn_out", self.attn_out)?;
-                    proj_check(MuseProjection::O)?
+                    if step.kernel == MuseKernelId::W8A8Projection {
+                        w8a8_proj_check(MuseProjection::O)?
+                    } else {
+                        proj_check(MuseProjection::O)?
+                    }
                 }
                 MuseStepTag::PostAttnNorm => {
                     require("attn_norm_in", self.attn_norm_in)?;
@@ -1481,15 +1751,47 @@ impl MuseLayerBindings {
                 MuseStepTag::FfnNorm => {
                     require("attn_norm_in", self.attn_norm_in)?;
                     require("ffn_norm_weight", self.ffn_norm_weight)?;
-                    require("ffn_norm_q", self.ffn_norm_q)?;
+                    if step.kernel == MuseKernelId::RmsNormToI8Centered {
+                        w8a8_require("act_i8")?;
+                        w8a8_require("act_scale")?;
+                    } else {
+                        require("ffn_norm_q", self.ffn_norm_q)?;
+                    }
                 }
-                MuseStepTag::GateProj => proj_check(MuseProjection::Gate)?,
-                MuseStepTag::UpProj => proj_check(MuseProjection::Up)?,
-                MuseStepTag::DownProj => proj_check(MuseProjection::Down)?,
+                MuseStepTag::GateProj => {
+                    if step.kernel == MuseKernelId::W8A8Projection {
+                        w8a8_proj_check(MuseProjection::Gate)?
+                    } else {
+                        proj_check(MuseProjection::Gate)?
+                    }
+                }
+                MuseStepTag::UpProj => {
+                    if step.kernel == MuseKernelId::W8A8Projection {
+                        w8a8_proj_check(MuseProjection::Up)?
+                    } else {
+                        proj_check(MuseProjection::Up)?
+                    }
+                }
+                MuseStepTag::DownProj => {
+                    if step.kernel == MuseKernelId::W8A8Projection {
+                        w8a8_proj_check(MuseProjection::Down)?
+                    } else {
+                        proj_check(MuseProjection::Down)?
+                    }
+                }
                 MuseStepTag::SwiGlu => {
-                    require("gate_i32", self.gate_i32)?;
-                    require("up_i32", self.up_i32)?;
-                    require("swiglu_out", self.swiglu_out)?;
+                    if step.kernel == MuseKernelId::SwiGluI8DequantRowwise {
+                        w8a8_require("out_i32")?;
+                        w8a8_require("out2_i32")?;
+                        w8a8_require("act_scale")?;
+                        w8a8_require("gate_scale")?;
+                        w8a8_require("up_scale")?;
+                        require("swiglu_out", self.swiglu_out)?;
+                    } else {
+                        require("gate_i32", self.gate_i32)?;
+                        require("up_i32", self.up_i32)?;
+                        require("swiglu_out", self.swiglu_out)?;
+                    }
                 }
                 MuseStepTag::PostFfwNorm => {
                     require("attn_norm_in", self.attn_norm_in)?;
@@ -1691,13 +1993,19 @@ impl<'a> MuseModules<'a> {
         match kernel {
             MuseKernelId::RmsNormBf16
             | MuseKernelId::RmsNormToI8
+            | MuseKernelId::RmsNormToI8Centered
+            | MuseKernelId::QuantBf16ToI8
             | MuseKernelId::QkPrep
             | MuseKernelId::RmsNormBf16Centered
             | MuseKernelId::ResidualAddRmsNormBf16 => &self.rmsnorm,
-            MuseKernelId::Nvfp4GemvM1 | MuseKernelId::Nvfp4VerifyM17 | MuseKernelId::Nvfp4PrefillM64 => &self.gemv,
+            MuseKernelId::Nvfp4GemvM1
+            | MuseKernelId::Nvfp4VerifyM17
+            | MuseKernelId::Nvfp4PrefillM64
+            | MuseKernelId::W8A8Projection => &self.gemv,
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
             MuseKernelId::SwiGluI8Dequant
+            | MuseKernelId::SwiGluI8DequantRowwise
             | MuseKernelId::SwiGluBf16
             | MuseKernelId::AttnGateBf16 => &self.swiglu,
             MuseKernelId::TokenEmbdLookupNvfp4 | MuseKernelId::LmHeadGemvNvfp4F32 => {
@@ -1858,6 +2166,17 @@ impl<'a> MuseGpuSession<'a> {
     pub fn batch_prefill_capable(&self, rows: usize) -> bool {
         std::env::var("DS_PREFILL_BATCH").ok().as_deref() != Some("0")
             && (MUSE_PREFILL_MIN_BATCH_TOKENS..=MUSE_PREFILL_BATCH_ROWS as usize).contains(&rows)
+    }
+
+    /// 주어진 행 수에서 cuBLASLt W8A8 프리필 경로를 사용할 수 있는지 판정한다.
+    /// 라이브러리 미가용 시 false가 되어 기존 BF16 배치 프리필로 폴백한다.
+    pub fn prefill_w8a8_capable(&self, rows: usize) -> bool {
+        muse_w8a8_prefill_eligible(rows, self.w8a8.is_some())
+    }
+
+    /// `prefill_w8a8_capable`의 별칭.
+    pub fn w8a8_prefill_capable(&self, rows: usize) -> bool {
+        self.prefill_w8a8_capable(rows)
     }
 
     /// 스트림 동기화(`cuStreamSynchronize`).
@@ -2537,10 +2856,335 @@ impl<'a> MuseGpuSession<'a> {
         let end = start_pos.checked_add(rows)
             .filter(|&end| end <= bindings.ctx && rows >= 2)
             .ok_or_else(|| MuseExecError::InvalidConfig("순차 프리필 위치 오류".into()))?;
+        let dims_ok = cfg.hidden_size % 16 == 0
+            && cfg.intermediate_size % 16 == 0
+            && (cfg.num_q_heads * cfg.head_dim) % 16 == 0
+            && (cfg.num_kv_heads * cfg.head_dim) % 16 == 0
+            && cfg.hidden_size <= 1 << 20
+            && cfg.intermediate_size <= 1 << 20;
+        if dims_ok && self.prefill_w8a8_capable(rows as usize) {
+            let attempt = (|| -> Result<MuseLayerDispatchTrace, MuseExecError> {
+                let trace = build_w8a8_prefill_trace(kind, rows, end - 1, &cfg)?;
+                self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+                self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
+                Ok(trace)
+            })();
+            if let Ok(trace) = attempt {
+                return Ok(trace);
+            }
+            // W8A8 실행 실패 시에도 KV는 아직 커밋 전이므로 기존 경로로 안전 폴백한다.
+        }
         let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
         self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
         self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
         Ok(trace)
+    }
+
+    fn w8a8_tile_convert(
+        &self,
+        packed: u64,
+        scales: u64,
+        _n_rows: usize,
+        k: usize,
+        row_start: usize,
+        tile_rows: usize,
+        out_i8: u64,
+        out_scale: u64,
+    ) -> Result<(), MuseExecError> {
+        let packed_tile = packed
+            .checked_add((row_start * (k / 2)) as u64)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 packed 타일 오프셋 오버플로".into()))?;
+        let scales_tile = scales
+            .checked_add((row_start * (k / 16)) as u64)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 scales 타일 오프셋 오버플로".into()))?;
+        let scale_out = out_scale
+            .checked_add((row_start * 4) as u64)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 scale 타일 오프셋 오버플로".into()))?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, packed_tile);
+        set_ptr(&mut words, 1, scales_tile);
+        set_ptr(&mut words, 2, out_i8);
+        set_ptr(&mut words, 3, scale_out);
+        set_i32(&mut words, 4, tile_rows as i32);
+        set_i32(&mut words, 5, k as i32);
+        self.launch_symbol(
+            &self.modules.swiglu,
+            "nvfp4_to_i8_lut_rowwise_kernel",
+            [tile_rows as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            6,
+        )
+    }
+
+    fn w8a8_quant_bf16(
+        &self,
+        x: u64,
+        rows: usize,
+        cols: usize,
+        bindings: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, x);
+        set_ptr(&mut words, 1, bindings.w8a8_act_i8);
+        set_ptr(&mut words, 2, bindings.w8a8_act_scale);
+        set_i32(&mut words, 3, rows as i32);
+        set_i32(&mut words, 4, cols as i32);
+        self.launch_symbol(
+            &self.modules.rmsnorm,
+            "quant_bf16_to_i8_kernel",
+            [rows as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            5,
+        )
+    }
+
+    /// L2 타일 단위로 NVFP4 가중치를 INT8로 변환하고 cuBLASLt GEMM을 실행한다.
+    /// `out_i32`는 열 우선 `[m_pad, n_rows]` 전체 출력 버퍼다.
+    #[allow(clippy::too_many_arguments)]
+    fn w8a8_tiled_gemm(
+        &self,
+        packed: u64,
+        scales: u64,
+        n_rows: usize,
+        k: usize,
+        m_pad: usize,
+        out_i32: u64,
+        weight_scale_ptr: u64,
+        bindings: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        let w8a8 = self
+            .w8a8
+            .as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("cuBLASLt W8A8 미가용".into()))?;
+        let tile_cap = muse_w8a8_weight_tile_rows(k);
+        let max_elems = tile_cap
+            .checked_mul(k)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 타일 크기 오버플로".into()))?;
+        if max_elems > MUSE_W8A8_L2_TILE_BYTES + 64 {
+            return Err(MuseExecError::InvalidConfig("W8A8 L2 타일 크기 초과".into()));
+        }
+        let workspace_bytes = usize::try_from(MUSE_W8A8_WORKSPACE_BYTES)
+            .map_err(|_| MuseExecError::InvalidConfig("W8A8 워크스페이스 크기 오류".into()))?;
+        let stream = self.stream.handle();
+        let mut row_start = 0usize;
+        while row_start < n_rows {
+            let cur_n = tile_cap.min(n_rows - row_start);
+            if cur_n % 16 != 0 {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "W8A8 타일 N 정렬 오류: {cur_n}"
+                )));
+            }
+            self.w8a8_tile_convert(
+                packed,
+                scales,
+                n_rows,
+                k,
+                row_start,
+                cur_n,
+                bindings.w8a8_weight_i8,
+                weight_scale_ptr,
+            )?;
+            let out_tile = out_i32
+                .checked_add((row_start * m_pad * 4) as u64)
+                .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 출력 타일 오프셋 오버플로".into()))?;
+            // SAFETY: 아레나 스크래치 버퍼들은 검증된 크기이며 스트림 순서로 직렬화된다.
+            unsafe {
+                w8a8.gemm_tn_i8(
+                    m_pad,
+                    cur_n,
+                    k,
+                    1,
+                    bindings.w8a8_act_i8 as *const i8,
+                    k,
+                    bindings.w8a8_weight_i8 as *const i8,
+                    k,
+                    0,
+                    out_tile as *const i32,
+                    out_tile as *mut i32,
+                    m_pad,
+                    bindings.w8a8_workspace as *mut c_void,
+                    workspace_bytes,
+                    stream,
+                )?;
+            }
+            row_start += cur_n;
+        }
+        Ok(())
+    }
+
+    fn launch_w8a8_projection(
+        &self,
+        tag: MuseStepTag,
+        trace: &MuseLayerDispatchTrace,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> Result<(), MuseExecError> {
+        let rows = trace.valid_rows as usize;
+        let m_pad = (rows + 15) / 16 * 16;
+        if m_pad > MUSE_PREFILL_BATCH_ROWS as usize || m_pad % 16 != 0 {
+            return Err(MuseExecError::InvalidConfig("W8A8 M 패딩 오류".into()));
+        }
+        let q_dim = (cfg.num_q_heads * cfg.head_dim) as usize;
+        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        let hidden = cfg.hidden_size as usize;
+        let inter = cfg.intermediate_size as usize;
+        match tag {
+            MuseStepTag::QProj => {
+                let n_rows = 2 * q_dim + 2 * kv_dim;
+                let proj = bindings.attn_qgkv;
+                self.w8a8_tiled_gemm(
+                    proj.packed,
+                    proj.scales,
+                    n_rows,
+                    hidden,
+                    m_pad,
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_weight_scale,
+                    bindings,
+                )?;
+                let total_cols = n_rows;
+                let grid_x = total_cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, bindings.w8a8_out_i32);
+                set_ptr(&mut words, 1, bindings.w8a8_act_scale);
+                set_ptr(&mut words, 2, bindings.w8a8_weight_scale);
+                set_ptr(&mut words, 3, bindings.q_rope_in);
+                set_ptr(&mut words, 4, bindings.attn_gate_out);
+                set_ptr(&mut words, 5, bindings.k_rope_in);
+                set_ptr(&mut words, 6, bindings.v_in);
+                set_i32(&mut words, 7, rows as i32);
+                set_i32(&mut words, 8, m_pad as i32);
+                set_i32(&mut words, 9, q_dim as i32);
+                set_i32(&mut words, 10, kv_dim as i32);
+                set_f32(&mut words, 11, proj.tensor_scale);
+                self.launch_symbol(
+                    &self.modules.swiglu,
+                    "w8a8_dequant_qgkv_kernel",
+                    [grid_x, rows as u32, 1],
+                    [SWIGLU_BLOCK_X, 1, 1],
+                    0,
+                    &mut words,
+                    12,
+                )?;
+            }
+            MuseStepTag::OProj => {
+                let proj = bindings.proj(MuseProjection::O);
+                self.w8a8_quant_bf16(proj.input, rows, q_dim, bindings)?;
+                self.w8a8_tiled_gemm(
+                    proj.packed,
+                    proj.scales,
+                    hidden,
+                    q_dim,
+                    m_pad,
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_weight_scale,
+                    bindings,
+                )?;
+                self.w8a8_dequant_f32(
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_act_scale,
+                    bindings.w8a8_weight_scale,
+                    proj.output,
+                    rows,
+                    hidden,
+                    m_pad,
+                    proj.tensor_scale,
+                )?;
+            }
+            MuseStepTag::GateProj => {
+                let proj = bindings.proj(MuseProjection::Gate);
+                self.w8a8_tiled_gemm(
+                    proj.packed,
+                    proj.scales,
+                    inter,
+                    hidden,
+                    m_pad,
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_gate_weight_scale,
+                    bindings,
+                )?;
+            }
+            MuseStepTag::UpProj => {
+                let proj = bindings.proj(MuseProjection::Up);
+                self.w8a8_tiled_gemm(
+                    proj.packed,
+                    proj.scales,
+                    inter,
+                    hidden,
+                    m_pad,
+                    bindings.w8a8_out2_i32,
+                    bindings.w8a8_up_weight_scale,
+                    bindings,
+                )?;
+            }
+            MuseStepTag::DownProj => {
+                let proj = bindings.proj(MuseProjection::Down);
+                self.w8a8_quant_bf16(proj.input, rows, inter, bindings)?;
+                self.w8a8_tiled_gemm(
+                    proj.packed,
+                    proj.scales,
+                    hidden,
+                    inter,
+                    m_pad,
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_weight_scale,
+                    bindings,
+                )?;
+                self.w8a8_dequant_f32(
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_act_scale,
+                    bindings.w8a8_weight_scale,
+                    proj.output,
+                    rows,
+                    hidden,
+                    m_pad,
+                    proj.tensor_scale,
+                )?;
+            }
+            other => {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "W8A8 투영 태그 오류: {other:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w8a8_dequant_f32(
+        &self,
+        c_i32: u64,
+        a_scale: u64,
+        w_scale: u64,
+        out: u64,
+        rows: usize,
+        cols: usize,
+        m_pad: usize,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        let grid_x = cols.div_ceil(SWIGLU_BLOCK_X as usize) as u32;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, c_i32);
+        set_ptr(&mut words, 1, a_scale);
+        set_ptr(&mut words, 2, w_scale);
+        set_ptr(&mut words, 3, out);
+        set_i32(&mut words, 4, rows as i32);
+        set_i32(&mut words, 5, cols as i32);
+        set_i32(&mut words, 6, m_pad as i32);
+        set_f32(&mut words, 7, tensor_scale);
+        self.launch_symbol(
+            &self.modules.swiglu,
+            "w8a8_dequant_f32_kernel",
+            [grid_x, rows as u32, 1],
+            [SWIGLU_BLOCK_X, 1, 1],
+            0,
+            &mut words,
+            8,
+        )
     }
 
     /// 1레이어 커널 디스패치 시퀀스를 실제 `cuLaunchKernel`로 실행한다.
@@ -2673,13 +3317,24 @@ impl<'a> MuseGpuSession<'a> {
         let arg_count = step.arg_count as usize;
         match step.tag {
             MuseStepTag::AttnNorm => {
-                set_ptr(&mut words, 0, bindings.attn_norm_in);
-                set_ptr(&mut words, 1, bindings.attn_norm_weight);
-                set_ptr(&mut words, 2, bindings.attn_norm_out);
-                set_i32(&mut words, 3, rows);
-                set_i32(&mut words, 4, cfg.hidden_size as i32);
-                set_f32(&mut words, 5, eps);
-                set_i32(&mut words, 6, 1);
+                if step.kernel == MuseKernelId::RmsNormToI8Centered {
+                    set_ptr(&mut words, 0, bindings.attn_norm_in);
+                    set_ptr(&mut words, 1, bindings.attn_norm_weight);
+                    set_ptr(&mut words, 2, bindings.w8a8_act_i8);
+                    set_ptr(&mut words, 3, bindings.w8a8_act_scale);
+                    set_i32(&mut words, 4, rows);
+                    set_i32(&mut words, 5, cfg.hidden_size as i32);
+                    set_f32(&mut words, 6, eps);
+                    set_i32(&mut words, 7, 1);
+                } else {
+                    set_ptr(&mut words, 0, bindings.attn_norm_in);
+                    set_ptr(&mut words, 1, bindings.attn_norm_weight);
+                    set_ptr(&mut words, 2, bindings.attn_norm_out);
+                    set_i32(&mut words, 3, rows);
+                    set_i32(&mut words, 4, cfg.hidden_size as i32);
+                    set_f32(&mut words, 5, eps);
+                    set_i32(&mut words, 6, 1);
+                }
             }
             MuseStepTag::QProj
             | MuseStepTag::AttnGateProj
@@ -2689,6 +3344,9 @@ impl<'a> MuseGpuSession<'a> {
             | MuseStepTag::GateProj
             | MuseStepTag::UpProj
             | MuseStepTag::DownProj => {
+                if step.kernel == MuseKernelId::W8A8Projection {
+                    return self.launch_w8a8_projection(step.tag, trace, bindings, cfg);
+                }
                 let slot = projection_slot(step.tag);
                 let (proj, n_rows, k) = if fused_qgkv && slot == MuseProjection::Q {
                     let n = 2 * (cfg.num_q_heads + cfg.num_kv_heads) * cfg.head_dim;
@@ -2817,24 +3475,50 @@ impl<'a> MuseGpuSession<'a> {
                 set_f32(&mut words, 5, cfg.post_norm_eps);
             }
             MuseStepTag::FfnNorm => {
-                set_ptr(&mut words, 0, bindings.attn_norm_in);
-                set_ptr(&mut words, 1, bindings.ffn_norm_weight);
-                set_ptr(&mut words, 2, bindings.ffn_norm_q);
-                set_i32(&mut words, 3, rows);
-                set_i32(&mut words, 4, cfg.hidden_size as i32);
-                set_f32(&mut words, 5, eps);
-                set_i32(&mut words, 6, 1);
+                if step.kernel == MuseKernelId::RmsNormToI8Centered {
+                    set_ptr(&mut words, 0, bindings.attn_norm_in);
+                    set_ptr(&mut words, 1, bindings.ffn_norm_weight);
+                    set_ptr(&mut words, 2, bindings.w8a8_act_i8);
+                    set_ptr(&mut words, 3, bindings.w8a8_act_scale);
+                    set_i32(&mut words, 4, rows);
+                    set_i32(&mut words, 5, cfg.hidden_size as i32);
+                    set_f32(&mut words, 6, eps);
+                    set_i32(&mut words, 7, 1);
+                } else {
+                    set_ptr(&mut words, 0, bindings.attn_norm_in);
+                    set_ptr(&mut words, 1, bindings.ffn_norm_weight);
+                    set_ptr(&mut words, 2, bindings.ffn_norm_q);
+                    set_i32(&mut words, 3, rows);
+                    set_i32(&mut words, 4, cfg.hidden_size as i32);
+                    set_f32(&mut words, 5, eps);
+                    set_i32(&mut words, 6, 1);
+                }
             }
             MuseStepTag::SwiGlu => {
-                let elems = rows
-                    .checked_mul(cfg.intermediate_size as i32)
-                    .ok_or_else(|| {
-                        MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
-                    })?;
-                set_ptr(&mut words, 0, bindings.gate_i32);
-                set_ptr(&mut words, 1, bindings.up_i32);
-                set_ptr(&mut words, 2, bindings.swiglu_out);
-                set_i32(&mut words, 3, elems);
+                if step.kernel == MuseKernelId::SwiGluI8DequantRowwise {
+                    let m_pad = (rows + 15) / 16 * 16;
+                    set_ptr(&mut words, 0, bindings.w8a8_out_i32);
+                    set_ptr(&mut words, 1, bindings.w8a8_out2_i32);
+                    set_ptr(&mut words, 2, bindings.swiglu_out);
+                    set_ptr(&mut words, 3, bindings.w8a8_act_scale);
+                    set_ptr(&mut words, 4, bindings.w8a8_gate_weight_scale);
+                    set_ptr(&mut words, 5, bindings.w8a8_up_weight_scale);
+                    set_i32(&mut words, 6, rows);
+                    set_i32(&mut words, 7, cfg.intermediate_size as i32);
+                    set_i32(&mut words, 8, m_pad);
+                    set_f32(&mut words, 9, bindings.proj(MuseProjection::Gate).tensor_scale);
+                    set_f32(&mut words, 10, bindings.proj(MuseProjection::Up).tensor_scale);
+                } else {
+                    let elems = rows
+                        .checked_mul(cfg.intermediate_size as i32)
+                        .ok_or_else(|| {
+                            MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
+                        })?;
+                    set_ptr(&mut words, 0, bindings.gate_i32);
+                    set_ptr(&mut words, 1, bindings.up_i32);
+                    set_ptr(&mut words, 2, bindings.swiglu_out);
+                    set_i32(&mut words, 3, elems);
+                }
             }
             MuseStepTag::PostFfwNorm => {
                 set_ptr(&mut words, 0, bindings.attn_norm_in);
@@ -3438,6 +4122,83 @@ mod tests {
         assert!(embed.contains("srow[g]) & 0x7Fu"));
         let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
         assert!(kv.contains("extern \"C\" __global__ void kv_commit_batch_kernel"));
+    }
+
+    #[test]
+    fn w8a8_prefill_trace_uses_five_fused_projections_and_rowwise_swiglu() {
+        let cfg = MuseExecConfig::default();
+        for rows in [32u32, 33, 48, 64] {
+            for kind in [MuseLayerKind::Swa { window: 2048 }, MuseLayerKind::GlobalNoPe] {
+                let trace = build_w8a8_prefill_trace(kind, rows, 100 + rows - 1, &cfg)
+                    .expect("W8A8 트레이스 생성");
+                trace.validate().expect("W8A8 트레이스 검증");
+                assert!(!trace.uses_m17_verify);
+                assert!(!trace.contains_kernel(MuseKernelId::Nvfp4PrefillM64));
+                let w8a8_proj = trace
+                    .step_list()
+                    .iter()
+                    .filter(|s| s.kernel == MuseKernelId::W8A8Projection)
+                    .count();
+                assert_eq!(w8a8_proj, 5);
+                assert_eq!(
+                    trace
+                        .step_list()
+                        .iter()
+                        .filter(|s| s.kernel == MuseKernelId::RmsNormToI8Centered)
+                        .count(),
+                    2
+                );
+                assert!(trace.contains_kernel(MuseKernelId::SwiGluI8DequantRowwise));
+                for tag in [
+                    MuseStepTag::QProj,
+                    MuseStepTag::OProj,
+                    MuseStepTag::GateProj,
+                    MuseStepTag::UpProj,
+                    MuseStepTag::DownProj,
+                ] {
+                    assert_eq!(trace.step_by_tag(tag).unwrap().kernel, MuseKernelId::W8A8Projection);
+                }
+                let swiglu = trace.step_by_tag(MuseStepTag::SwiGlu).unwrap();
+                assert_eq!(swiglu.arg_layout().len(), 11);
+                assert_eq!(swiglu.arg_layout()[5].name, "up_w_scale");
+            }
+        }
+        for rows in [0u32, 2, 31, 65] {
+            assert!(build_w8a8_prefill_trace(MuseLayerKind::GlobalNoPe, rows, 64, &cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn w8a8_l2_tile_rows_fit_cache_budget_and_align() {
+        for k in [4096usize, 6656, 19968] {
+            let tile = muse_w8a8_weight_tile_rows(k);
+            assert_eq!(tile % 16, 0);
+            assert!(tile >= 16);
+            assert!(tile * k <= MUSE_W8A8_L2_TILE_BYTES);
+        }
+        assert!(!muse_w8a8_prefill_eligible(31, true));
+        assert!(!muse_w8a8_prefill_eligible(64, false));
+        assert!(!muse_w8a8_prefill_eligible(65, true));
+        assert_eq!(
+            MuseKernelId::RmsNormToI8Centered.symbol(),
+            "rmsnorm_to_i8_centered_kernel"
+        );
+        assert_eq!(
+            MuseKernelId::SwiGluI8DequantRowwise.symbol(),
+            "swiglu_i8_dequant_rowwise_kernel"
+        );
+    }
+
+    #[test]
+    fn w8a8_kernel_symbols_exist_in_cuda_sources() {
+        let rms = include_str!("../../../kernels/sm86/rmsnorm_rope.cu");
+        assert!(rms.contains("extern \"C\" __global__ void rmsnorm_to_i8_centered_kernel"));
+        assert!(rms.contains("extern \"C\" __global__ void quant_bf16_to_i8_kernel"));
+        let sw = include_str!("../../../kernels/sm86/swiglu_nvfp4.cu");
+        assert!(sw.contains("extern \"C\" __global__ void nvfp4_to_i8_lut_rowwise_kernel"));
+        assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_f32_kernel"));
+        assert!(sw.contains("extern \"C\" __global__ void w8a8_dequant_qgkv_kernel"));
+        assert!(sw.contains("extern \"C\" __global__ void swiglu_i8_dequant_rowwise_kernel"));
     }
 
     fn fixture_bindings() -> MuseLayerBindings {

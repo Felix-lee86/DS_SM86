@@ -301,6 +301,189 @@ extern "C" __global__ void rmsnorm_to_i8_kernel(
     }
 }
 
+// Muse centered RMSNorm(FP32 잔차 입력, BF16 가중치) + 토큰별 동적 INT8 양자화.
+// `centered != 0`이면 내부 가중치를 `1 + weight`로 적용한다.
+extern "C" __global__ void rmsnorm_to_i8_centered_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    int8_t* __restrict__ out_q,
+    float* __restrict__ out_scale,
+    int32_t rows,
+    int32_t cols,
+    float eps,
+    int32_t centered
+) {
+    __shared__ float scratch[32];
+    __shared__ float red[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || cols <= 0) {
+        return;
+    }
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid = tid >> 5;
+    const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
+    const float* xr = x + static_cast<int64_t>(row) * cols;
+    int8_t* qrow = out_q + static_cast<int64_t>(row) * cols;
+
+    if (cols == 6656 && blockDim.x == 256) {
+        const int32_t base = row * 6656 + tid;
+        float v[26];
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 26; ++i) {
+            v[i] = x[base + 256 * i];
+            sum = fmaf(v[i], v[i], sum);
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            red[wid] = sum;
+        }
+        __syncthreads();
+        const float total = warp_reduce_sum(lane < 8 ? red[lane] : 0.0f);
+        const float inv_rms = rsqrtf(total / 6656.0f + eps);
+
+        float local_max = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 26; ++i) {
+            const float w =
+                static_cast<float>(centered) + __bfloat162float(weight[tid + 256 * i]);
+            const float y = v[i] * inv_rms * w;
+            local_max = fmaxf(local_max, fabsf(y));
+        }
+        local_max = warp_reduce_max(local_max);
+        __syncthreads();
+        if (lane == 0) {
+            red[wid] = local_max;
+        }
+        __syncthreads();
+        const float absmax = warp_reduce_max(lane < 8 ? red[lane] : 0.0f);
+        const float scale = absmax / 127.0f;
+        if (tid == 0) {
+            out_scale[row] = scale;
+        }
+        const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 26; ++i) {
+            const float w =
+                static_cast<float>(centered) + __bfloat162float(weight[tid + 256 * i]);
+            const float y = v[i] * inv_rms * w;
+            int32_t q = __float2int_rn(y * inv_scale);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            qrow[tid + 256 * i] = static_cast<int8_t>(q);
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = xr[i];
+        sum = fmaf(v, v, sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        scratch[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float block_sum = (lane < nwarps) ? scratch[lane] : 0.0f;
+        block_sum = warp_reduce_sum(block_sum);
+        if (lane == 0) {
+            scratch[0] = block_sum;
+        }
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+
+    float local_max = 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float w =
+            static_cast<float>(centered) + __bfloat162float(weight[i]);
+        const float y = xr[i] * inv_rms * w;
+        local_max = fmaxf(local_max, fabsf(y));
+    }
+    local_max = warp_reduce_max(local_max);
+    __syncthreads();
+    if (lane == 0) {
+        scratch[wid] = local_max;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float block_max = (lane < nwarps) ? scratch[lane] : 0.0f;
+        block_max = warp_reduce_max(block_max);
+        if (lane == 0) {
+            scratch[0] = block_max;
+        }
+    }
+    __syncthreads();
+    const float absmax = scratch[0];
+    const float scale = absmax / 127.0f;
+    if (tid == 0) {
+        out_scale[row] = scale;
+    }
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float w =
+            static_cast<float>(centered) + __bfloat162float(weight[i]);
+        const float y = xr[i] * inv_rms * w;
+        int32_t q = __float2int_rn(y * inv_scale);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        qrow[i] = static_cast<int8_t>(q);
+    }
+}
+
+// BF16 활성 행렬을 토큰별 동적 대칭 INT8로 양자화한다.
+// `out_scale[row] = absmax / 127.0f`, `q = clamp(rint(x / scale), -127, 127)`.
+extern "C" __global__ void quant_bf16_to_i8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    int8_t* __restrict__ out_q,
+    float* __restrict__ out_scale,
+    int32_t rows,
+    int32_t cols
+) {
+    __shared__ float scratch[32];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows || cols <= 0) {
+        return;
+    }
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid = tid >> 5;
+    const int32_t nwarps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(row) * cols;
+
+    float local_max = 0.0f;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(xr[i])));
+    }
+    local_max = warp_reduce_max(local_max);
+    if (lane == 0) {
+        scratch[wid] = local_max;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float block_max = (lane < nwarps) ? scratch[lane] : 0.0f;
+        block_max = warp_reduce_max(block_max);
+        if (lane == 0) {
+            scratch[0] = block_max;
+        }
+    }
+    __syncthreads();
+    const float absmax = scratch[0];
+    const float scale = absmax / 127.0f;
+    if (tid == 0) {
+        out_scale[row] = scale;
+    }
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    int8_t* qrow = out_q + static_cast<int64_t>(row) * cols;
+    for (int32_t i = tid; i < cols; i += static_cast<int32_t>(blockDim.x)) {
+        const float v = __bfloat162float(xr[i]);
+        int32_t q = __float2int_rn(v * inv_scale);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        qrow[i] = static_cast<int8_t>(q);
+    }
+}
+
 // NeoX 절반 분할 RoPE(BF16). 각 (token, head, pair i)에 대해
 //   out[i]        = x[i] * cos - x[i + half] * sin
 //   out[i + half] = x[i + half] * cos + x[i] * sin

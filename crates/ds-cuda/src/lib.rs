@@ -118,17 +118,20 @@ pub use ops_ref::{
     ROPE_BLOCK_THREADS, ROPE_DEFAULT_THETA,
 };
 pub use muse_gpu_exec::{
-    build_layer_dispatch_trace, build_layer_dispatch_trace_with_config, load_default_registry,
-    qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
+    build_layer_dispatch_trace, build_layer_dispatch_trace_with_config,
+    build_w8a8_prefill_trace, load_default_registry, muse_prefill_w8a8_enabled,
+    muse_w8a8_prefill_eligible, muse_w8a8_weight_tile_rows, qgkv_attn_gate_binding,
+    qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
     MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
     MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan, MuseProjBinding, MuseProjection,
     MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS, MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET,
     MUSE_GLOBAL_LAYER_STRIDE, MUSE_HEAD_DIM, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE,
     MUSE_KV_CELL_BYTES, MUSE_KV_META_BYTES, MUSE_MAX_CONTEXT, MUSE_NEAR_CELLS,
     MUSE_NUM_GLOBAL_LAYERS, MUSE_NUM_LAYERS, MUSE_NUM_KV_HEADS, MUSE_NUM_Q_HEADS,
-    MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PROJECTION_COUNT, MUSE_Q_DIM,
-    MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_PREFILL_BATCH_ROWS,
-    MUSE_PREFILL_MIN_BATCH_TOKENS, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
+    MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PREFILL_BATCH_ROWS,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_PREFILL_W8A8_MIN_ROWS, MUSE_PROJECTION_COUNT,
+    MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_W8A8_L2_TILE_BYTES,
+    MUSE_W8A8_WORKSPACE_BYTES, NVFP4_BLOCK_THREADS, SWIGLU_BLOCK_X,
 };
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
