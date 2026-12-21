@@ -187,9 +187,9 @@ pub fn muse_w8a8_two_stream_enabled() -> bool {
     muse_w8a8_two_stream_enabled_from(value.as_deref())
 }
 
-/// `DS_DFLASH_GRAPH=1`이고 `DS_CUDA_GRAPH!=0`일 때만 드래프터 CUDA Graph를 켠다(기본 비활성).
+/// `DS_DFLASH_GRAPH=0` 또는 `DS_CUDA_GRAPH=0`이면 드래프터 CUDA Graph를 끈다(기본 활성).
 pub fn muse_dflash_graph_enabled_from(dflash: Option<&str>, cuda: Option<&str>) -> bool {
-    dflash == Some("1") && cuda != Some("0")
+    dflash != Some("0") && cuda != Some("0")
 }
 
 /// DFlash2 드래프터 CUDA Graph 토글(기본 활성).
@@ -8747,11 +8747,11 @@ mod tests {
 
     #[test]
     fn dflash_draft_graph_contract_and_dynamic_params() {
-        // 환경 토글: 기본 비활성(opt-in), DS_DFLASH_GRAPH=1 && DS_CUDA_GRAPH!=0일 때 활성.
-        assert!(!muse_dflash_graph_enabled_from(None, None));
+        // 환경 토글: 기본 활성, DS_DFLASH_GRAPH=0 또는 DS_CUDA_GRAPH=0이면 비활성.
+        assert!(muse_dflash_graph_enabled_from(None, None));
         assert!(muse_dflash_graph_enabled_from(Some("1"), Some("1")));
         assert!(!muse_dflash_graph_enabled_from(Some("0"), None));
-        assert!(!muse_dflash_graph_enabled_from(Some("1"), Some("0")));
+        assert!(!muse_dflash_graph_enabled_from(None, Some("0")));
 
         // 동적 파라미터 32B 직렬화(리틀엔디언, 나머지 0 패딩).
         let bytes = encode_draft_params(4242, -7, 123);
