@@ -614,8 +614,14 @@ pub const FLASH_ATTN2_BC: usize = 32;
 pub const FLASH_ATTN2_WARPS: usize = 4;
 /// 커널 블록 스레드 수.
 pub const FLASH_ATTN2_BLOCK_THREADS: u32 = 128;
-/// 커널 정적 공유메모리 크기(패딩 포함 Q/K/V/P 타일).
+/// 커널이 `__shared__`로 **정적으로** 선언한 공유메모리 크기(패딩 포함 Q/K/V/P 타일).
+///
+/// 이 크기는 cubin의 정적 smem에 이미 반영되므로 `cuLaunchKernel`의 동적
+/// `sharedMemBytes` 인자로 다시 전달하면(`!= 0`) static+dynamic 합산이
+/// 48KB 기본 한도를 넘어 `CUDA_ERROR_INVALID_VALUE(1)`로 실패한다.
 pub const FLASH_ATTN2_SHARED_BYTES: u32 = 39_168;
+/// FlashAttention-2 커널 런치 시 전달할 동적 공유메모리 크기(정적 선언만 사용).
+pub const FLASH_ATTN2_DYNAMIC_SHARED_BYTES: u32 = 0;
 
 /// FlashAttention-2 프리필 커널 설정.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,7 +718,8 @@ pub fn flash_attn2_prefill_bf16_launch(
     Ok(FlashAttn2Launch {
         grid: [grid_x, grid_y, grid_z],
         block: [FLASH_ATTN2_BLOCK_THREADS, 1, 1],
-        shared_mem_bytes: FLASH_ATTN2_SHARED_BYTES,
+        // 커널이 정적 `__shared__`만 사용하므로 동적 smem은 0이어야 한다.
+        shared_mem_bytes: FLASH_ATTN2_DYNAMIC_SHARED_BYTES,
     })
 }
 
@@ -1748,7 +1755,8 @@ mod tests {
         let launch = flash_attn2_prefill_bf16_launch(&cfg).unwrap();
         assert_eq!(launch.grid, [128, 2, 4]);
         assert_eq!(launch.block, [128, 1, 1]);
-        assert_eq!(launch.shared_mem_bytes, FLASH_ATTN2_SHARED_BYTES);
+        assert_eq!(launch.shared_mem_bytes, 0);
+        assert_eq!(launch.shared_mem_bytes, FLASH_ATTN2_DYNAMIC_SHARED_BYTES);
 
         // 첫 쿼리 타일(pos 6144..6159)의 유효 창은 4097..6159.
         let (first, last) = flash_attn2_key_tile_range(&cfg, 0).unwrap();
@@ -1936,5 +1944,18 @@ mod tests {
         assert!(src.contains("first_tile") && src.contains("last_tile"));
         assert!(src.contains("kv_scratch") || src.contains("scratch"));
         assert!(src.contains("FLASH_ATTN2") || src.contains("flash_attn2"));
+        // 정적 __shared__만 사용해야 한다(동적 smem 중복 전달 금지).
+        assert!(src.contains("__shared__ __nv_bfloat16 sQ"));
+        assert!(!src.contains("extern __shared__"));
+    }
+
+    #[test]
+    fn flash_attn2_static_shared_matches_declared_buffers() {
+        // FA2_Q/K/V/P_STRIDE와 FA2_WARPS/BR/BC/HEAD_DIM 기준 바이트 합산.
+        let static_bytes = (4 * 16 * 136 + 32 * 136 + 128 * 34 + 4 * 16 * 34) * 2;
+        assert_eq!(static_bytes as u32, FLASH_ATTN2_SHARED_BYTES);
+        assert!(FLASH_ATTN2_SHARED_BYTES <= 48 * 1024);
+        // 정적 smem은 컴파일 산출물에 포함되므로 런치는 0이어야 한다.
+        assert_eq!(FLASH_ATTN2_DYNAMIC_SHARED_BYTES, 0);
     }
 }
