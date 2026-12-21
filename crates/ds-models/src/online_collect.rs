@@ -282,6 +282,12 @@ impl Drop for OnlineCollector {
             state.cv.notify_all();
             let _ = handle.join();
         }
+        if self.is_enabled() {
+            eprintln!(
+                "[online-collect] shutdown dropped_total={} flushed",
+                self.dropped_total()
+            );
+        }
     }
 }
 
