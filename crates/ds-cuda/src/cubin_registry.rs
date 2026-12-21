@@ -46,10 +46,11 @@ pub enum KernelId {
     ArgmaxF32 = 14,
     Nvfp4MmaM16Bf16 = 15,
     Nvfp4MmaM16Bf16Softcap = 16,
+    FlashAttn2PrefillBf16 = 17,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 17;
+pub const KERNEL_COUNT: usize = 18;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -168,6 +169,12 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "nvfp4_gemv",
         symbol: "nvfp4_mma_m16_bf16_softcap_kernel",
     },
+    KernelSpec {
+        id: KernelId::FlashAttn2PrefillBf16,
+        source_file: "flash_attn2_sm86.cu",
+        artifact_stem: "flash_attn2_sm86",
+        symbol: "flash_attn2_prefill_bf16_kernel",
+    },
 ];
 
 impl KernelId {
@@ -190,6 +197,7 @@ impl KernelId {
         KernelId::ArgmaxF32,
         KernelId::Nvfp4MmaM16Bf16,
         KernelId::Nvfp4MmaM16Bf16Softcap,
+        KernelId::FlashAttn2PrefillBf16,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
