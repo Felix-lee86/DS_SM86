@@ -155,9 +155,9 @@ pub fn muse_split_kv_enabled() -> bool {
     muse_split_kv_enabled_from(std::env::var("DS_SPLIT_KV").ok().as_deref())
 }
 
-/// 환경변수 `DS_SPLIT_KV` 값 기반 토글(기본 활성, `0`이면 기존 경로 폴백).
+/// 환경변수 `DS_SPLIT_KV` 값 기반 토글(기본 비활성, `1`이면 Split-KV 활성).
 pub fn muse_split_kv_enabled_from(value: Option<&str>) -> bool {
-    value != Some("0")
+    value == Some("1")
 }
 
 /// `DS_W8A8_2STREAM=0`이 아니면 W8A8 2-Stream 더블 버퍼 겹치기가 활성화된다.
@@ -171,9 +171,9 @@ pub fn muse_w8a8_two_stream_enabled() -> bool {
     muse_w8a8_two_stream_enabled_from(value.as_deref())
 }
 
-/// `DS_DFLASH_GRAPH=0` 또는 `DS_CUDA_GRAPH=0`이면 드래프터 CUDA Graph를 끈다.
+/// `DS_DFLASH_GRAPH=1`이고 `DS_CUDA_GRAPH!=0`일 때만 드래프터 CUDA Graph를 켠다(기본 비활성).
 pub fn muse_dflash_graph_enabled_from(dflash: Option<&str>, cuda: Option<&str>) -> bool {
-    dflash != Some("0") && cuda != Some("0")
+    dflash == Some("1") && cuda != Some("0")
 }
 
 /// DFlash2 드래프터 CUDA Graph 토글(기본 활성).
@@ -7589,7 +7589,7 @@ mod tests {
 
     #[test]
     fn split_kv_toggle_and_launch_contract() {
-        assert!(muse_split_kv_enabled_from(None));
+        assert!(!muse_split_kv_enabled_from(None));
         assert!(muse_split_kv_enabled_from(Some("1")));
         assert!(!muse_split_kv_enabled_from(Some("0")));
         let launch = crate::attn_ref::attn_splitkv_launch(16, 32, 2, 128).unwrap();
@@ -7786,11 +7786,11 @@ mod tests {
 
     #[test]
     fn dflash_draft_graph_contract_and_dynamic_params() {
-        // 환경 토글: DS_DFLASH_GRAPH/DS_CUDA_GRAPH 중 하나라도 0이면 비활성.
-        assert!(muse_dflash_graph_enabled_from(None, None));
+        // 환경 토글: 기본 비활성(opt-in), DS_DFLASH_GRAPH=1 && DS_CUDA_GRAPH!=0일 때 활성.
+        assert!(!muse_dflash_graph_enabled_from(None, None));
         assert!(muse_dflash_graph_enabled_from(Some("1"), Some("1")));
         assert!(!muse_dflash_graph_enabled_from(Some("0"), None));
-        assert!(!muse_dflash_graph_enabled_from(None, Some("0")));
+        assert!(!muse_dflash_graph_enabled_from(Some("1"), Some("0")));
 
         // 동적 파라미터 32B 직렬화(리틀엔디언, 나머지 0 패딩).
         let bytes = encode_draft_params(4242, -7, 123);
