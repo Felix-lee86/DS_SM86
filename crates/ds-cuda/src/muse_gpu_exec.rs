@@ -29,8 +29,8 @@ use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
 };
 use crate::driver::{
-    CudaDriver, CudaError, CudaModule, CudaResult, CudaStream, DeviceBuf, CUcontext,
-    CU_STREAM_NON_BLOCKING,
+    CudaDriver, CudaError, CudaGraphExec, CudaModule, CudaResult, CudaStream, DeviceBuf,
+    StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch};
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
@@ -608,7 +608,7 @@ const ARGS_QK: [MuseArgSpec; 8] = [
     MuseArgSpec::new("scale", MuseArgType::F32),
 ];
 
-const ARGS_KV_APPEND: [MuseArgSpec; 11] = [
+const ARGS_KV_APPEND: [MuseArgSpec; 12] = [
     MuseArgSpec::new("k_in", MuseArgType::Ptr),
     MuseArgSpec::new("v_in", MuseArgType::Ptr),
     MuseArgSpec::new("near_base", MuseArgType::Ptr),
@@ -620,6 +620,7 @@ const ARGS_KV_APPEND: [MuseArgSpec; 11] = [
     MuseArgSpec::new("num_heads", MuseArgType::I32),
     MuseArgSpec::new("head_dim", MuseArgType::I32),
     MuseArgSpec::new("cell_bytes", MuseArgType::I32),
+    MuseArgSpec::new("positions", MuseArgType::Ptr),
 ];
 
 const ARGS_KV_STAGE_FAR: [MuseArgSpec; 8] = [
@@ -1787,6 +1788,36 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.stream_synchronize(&self.stream)
     }
 
+    /// 스트림 캡처로 커널 시퀀스를 그래프로 기록하고 실행 핸들을 인스턴스화한다.
+    ///
+    /// 캡처 중에는 H2D/D2H 동기화나 호스트 스칼라 변경을 수행하지 않는다.
+    pub fn capture_graph<F>(&self, build: F) -> Result<CudaGraphExec<'a>, MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.stream.begin_capture(StreamCaptureMode::ThreadLocal)?;
+        let build_result = build(self);
+        let graph_result = self.stream.end_capture();
+        let graph = match (build_result, graph_result) {
+            (Err(err), Ok(graph)) => {
+                drop(graph);
+                return Err(err);
+            }
+            (Err(err), Err(_)) => return Err(err),
+            (Ok(()), Err(err)) => return Err(err.into()),
+            (Ok(()), Ok(graph)) => graph,
+        };
+        Ok(graph.instantiate(0)?)
+    }
+
+    /// 인스턴스화된 그래프를 세션 스트림에 제출한다(non-blocking).
+    pub fn launch_graph(&self, exec: &CudaGraphExec<'a>) -> Result<(), MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        exec.launch(&self.stream)?;
+        Ok(())
+    }
+
     /// `DS_DEBUG_LOGITS=1` 진단용: 디바이스 FP32/BF16 텐서 `elems`개를 읽어 통계를 낸다.
     ///
     /// 커널 실행 중간 상태를 동기화해 읽어야 하므로 진단 시에만 호출한다.
@@ -1885,11 +1916,40 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
-    /// NVFP4 `token_embd.weight`에서 `token_ids` 행을 역양자화하고 정규화한 FP32 잔차를 만든다.
-    #[allow(clippy::too_many_arguments)]
-    pub fn embed_tokens(
+    /// 고정 디바이스 `token_ids_dev` 버퍼로 토큰 ID를 비동기 H2D 복사한다.
+    pub fn upload_token_ids(
         &self,
         token_ids: &[i32],
+        token_ids_dev: &DeviceBuf<'_>,
+    ) -> Result<(), MuseExecError> {
+        let rows = token_ids.len();
+        if rows == 0 || rows > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "임베딩 행 수 오류: {rows}"
+            )));
+        }
+        if token_ids_dev.len() < rows * 4 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "토큰 ID 디바이스 버퍼 부족: {} < {}",
+                token_ids_dev.len(),
+                rows * 4
+            )));
+        }
+        let mut id_bytes = [0u8; MAX_STEP_ROWS * 4];
+        for (i, &id) in token_ids.iter().enumerate() {
+            id_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver
+            .memcpy_h2d_async(token_ids_dev, &id_bytes[..rows * 4], &self.stream)?;
+        Ok(())
+    }
+
+    /// 이미 업로드된 `token_ids_dev`로 NVFP4 임베딩 커널만 실행한다(그래프 캡처용).
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_tokens_device(
+        &self,
+        rows: usize,
         token_ids_dev: &DeviceBuf<'_>,
         embedding_packed: u64,
         embedding_scales: u64,
@@ -1898,7 +1958,6 @@ impl<'a> MuseGpuSession<'a> {
         hidden: u32,
         tensor_scale: f32,
     ) -> Result<(), MuseExecError> {
-        let rows = token_ids.len();
         if rows == 0 || rows > MAX_STEP_ROWS {
             return Err(MuseExecError::InvalidConfig(format!(
                 "임베딩 행 수 오류: {rows}"
@@ -1921,13 +1980,7 @@ impl<'a> MuseGpuSession<'a> {
             ));
         }
         let launch = token_embd_lookup_nvfp4_launch(rows, vocab as usize, hidden as usize)?;
-        let mut id_bytes = [0u8; MAX_STEP_ROWS * 4];
-        for (i, &id) in token_ids.iter().enumerate() {
-            id_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
-        }
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        self.driver
-            .memcpy_h2d_async(token_ids_dev, &id_bytes[..rows * 4], &self.stream)?;
 
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, token_ids_dev.as_raw());
@@ -1949,12 +2002,35 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
-    /// 최종 RMSNorm(`output_norm.weight`) → NVFP4 LM-head GEMV → FP32 logits D2H.
-    ///
-    /// GPU 할당을 수행하지 않으며, 호출자가 선할당한 디바이스 로짓 버퍼와 호스트
-    /// 로짓 슬라이스에 결과를 채운다.
+    /// NVFP4 `token_embd.weight`에서 `token_ids` 행을 역양자화하고 정규화한 FP32 잔차를 만든다.
     #[allow(clippy::too_many_arguments)]
-    pub fn final_norm_and_lm_head(
+    pub fn embed_tokens(
+        &self,
+        token_ids: &[i32],
+        token_ids_dev: &DeviceBuf<'_>,
+        embedding_packed: u64,
+        embedding_scales: u64,
+        hidden_out: u64,
+        vocab: u32,
+        hidden: u32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        self.upload_token_ids(token_ids, token_ids_dev)?;
+        self.embed_tokens_device(
+            token_ids.len(),
+            token_ids_dev,
+            embedding_packed,
+            embedding_scales,
+            hidden_out,
+            vocab,
+            hidden,
+            tensor_scale,
+        )
+    }
+
+    /// 최종 RMSNorm → LM-head GEMV 커널만 스트림에 제출한다(D2H/동기화 없음).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_final_norm_and_lm_head_kernels(
         &self,
         hidden_in: u64,
         output_norm_weight: u64,
@@ -1962,7 +2038,6 @@ impl<'a> MuseGpuSession<'a> {
         output_packed: u64,
         output_scales: u64,
         logits_dev: &DeviceBuf<'_>,
-        logits_host: &mut [f32],
         hidden_dim: u32,
         vocab: u32,
         eps: f32,
@@ -1972,13 +2047,11 @@ impl<'a> MuseGpuSession<'a> {
         let logits_bytes = vocab_usize.checked_mul(4).ok_or_else(|| {
             MuseExecError::InvalidConfig("로짓 바이트 크기 오버플로".into())
         })?;
-        if logits_dev.len() < logits_bytes || logits_host.len() < vocab_usize {
+        if logits_dev.len() < logits_bytes {
             return Err(MuseExecError::InvalidConfig(format!(
-                "로짓 버퍼 부족: dev {} < {}, host {} < {}",
+                "로짓 디바이스 버퍼 부족: {} < {}",
                 logits_dev.len(),
-                logits_bytes,
-                logits_host.len(),
-                vocab_usize
+                logits_bytes
             )));
         }
         if hidden_in == 0
@@ -2031,7 +2104,30 @@ impl<'a> MuseGpuSession<'a> {
             &mut lm_words,
             7,
         )?;
+        Ok(())
+    }
 
+    /// 제출된 로짓을 디바이스에서 호스트로 비동기 D2H 후 스트림을 동기화한다.
+    pub fn copy_logits_d2h_and_sync(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        logits_host: &mut [f32],
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let vocab_usize = vocab as usize;
+        let logits_bytes = vocab_usize.checked_mul(4).ok_or_else(|| {
+            MuseExecError::InvalidConfig("로짓 바이트 크기 오버플로".into())
+        })?;
+        if logits_dev.len() < logits_bytes || logits_host.len() < vocab_usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "로짓 버퍼 부족: dev {} < {}, host {} < {}",
+                logits_dev.len(),
+                logits_bytes,
+                logits_host.len(),
+                vocab_usize
+            )));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
         // SAFETY: logits_host 길이를 vocab 이상으로 위에서 검증했고, f32 배열을
         // 그대로 바이트 뷰로 넘긴다(호스트는 리틀엔디언).
         let dst_bytes = unsafe {
@@ -2046,6 +2142,40 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// 최종 RMSNorm(`output_norm.weight`) → NVFP4 LM-head GEMV → FP32 logits D2H.
+    ///
+    /// GPU 할당을 수행하지 않으며, 호출자가 선할당한 디바이스 로짓 버퍼와 호스트
+    /// 로짓 슬라이스에 결과를 채운다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_norm_and_lm_head(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        output_packed: u64,
+        output_scales: u64,
+        logits_dev: &DeviceBuf<'_>,
+        logits_host: &mut [f32],
+        hidden_dim: u32,
+        vocab: u32,
+        eps: f32,
+        tensor_scale: f32,
+    ) -> Result<(), MuseExecError> {
+        self.enqueue_final_norm_and_lm_head_kernels(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            output_packed,
+            output_scales,
+            logits_dev,
+            hidden_dim,
+            vocab,
+            eps,
+            tensor_scale,
+        )?;
+        self.copy_logits_d2h_and_sync(logits_dev, logits_host, vocab)
+    }
+
     /// 1레이어 커널 디스패치 시퀀스를 실제 `cuLaunchKernel`로 실행한다.
     pub fn launch_layer(
         &self,
@@ -2053,6 +2183,39 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        self.launch_layer_inner(kind, step_meta, bindings, false)
+    }
+
+    /// CUDA Graph 캡처용 1레이어 실행: 위치/확정 길이를 device `positions`에서
+    /// 읽도록 커널에 센티널을 넘긴다(M=1 Near KV 구간 전용).
+    pub fn launch_layer_graph_safe(
+        &self,
+        kind: MuseLayerKind,
+        step_meta: &StepMeta,
+        bindings: &MuseLayerBindings,
+    ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        self.launch_layer_inner(kind, step_meta, bindings, true)
+    }
+
+    fn launch_layer_inner(
+        &self,
+        kind: MuseLayerKind,
+        step_meta: &StepMeta,
+        bindings: &MuseLayerBindings,
+        dynamic_pos: bool,
+    ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        if dynamic_pos {
+            if step_meta.valid_rows != 1 {
+                return Err(MuseExecError::InvalidConfig(
+                    "CUDA Graph 동적 위치 모드는 valid_rows=1 전용".into(),
+                ));
+            }
+            if step_meta.max_pos >= bindings.far_at {
+                return Err(MuseExecError::InvalidConfig(
+                    "CUDA Graph 동적 위치 모드는 Near KV 구간 전용".into(),
+                ));
+            }
+        }
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let cfg = MuseExecConfig {
             near_cells: bindings.far_at,
@@ -2063,9 +2226,14 @@ impl<'a> MuseGpuSession<'a> {
             return Err(MuseExecError::InvalidConfig("Muse KV 위치가 컨텍스트 범위를 벗어남".into()));
         }
         let trace = build_layer_dispatch_trace_with_config(kind, step_meta, &cfg)?;
+        if dynamic_pos && trace.uses_far_stage {
+            return Err(MuseExecError::InvalidConfig(
+                "CUDA Graph 동적 위치 모드에서는 far stage 미지원".into(),
+            ));
+        }
         bindings.validate_for_layer(kind, &trace)?;
         for step in trace.step_list() {
-            self.launch_step(step, kind, step_meta, bindings, &cfg)?;
+            self.launch_step(step, kind, step_meta, bindings, &cfg, dynamic_pos)?;
         }
         Ok(trace)
     }
@@ -2077,6 +2245,7 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
         cfg: &MuseExecConfig,
+        dynamic_pos: bool,
     ) -> Result<(), MuseExecError> {
         let rows = step_meta.valid_rows as i32;
         let cell_bytes = cfg.kv_cell_bytes()? as i32;
@@ -2166,13 +2335,14 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut words, 1, bindings.v_in);
                 set_ptr(&mut words, 2, dst);
                 set_ptr(&mut words, 3, 0);
-                set_i32(&mut words, 4, slot);
+                set_i32(&mut words, 4, if dynamic_pos { -1 } else { slot });
                 set_i32(&mut words, 5, capacity);
                 set_i32(&mut words, 6, capacity);
                 set_i32(&mut words, 7, capacity);
                 set_i32(&mut words, 8, cfg.num_kv_heads as i32);
                 set_i32(&mut words, 9, cfg.head_dim as i32);
                 set_i32(&mut words, 10, cell_bytes);
+                set_ptr(&mut words, 11, bindings.positions);
             }
             MuseStepTag::KvStageFar => {
                 set_ptr(&mut words, 0, bindings.far_host);
@@ -2201,7 +2371,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 9, cfg.head_dim as i32);
                 set_i32(&mut words, 10, window);
                 set_i32(&mut words, 11, window);
-                set_i32(&mut words, 12, committed);
+                set_i32(&mut words, 12, if dynamic_pos { -1 } else { committed });
                 set_i32(&mut words, 13, cell_bytes);
             }
             MuseStepTag::GlobalAttn => {
@@ -2218,7 +2388,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 10, cfg.head_dim as i32);
                 set_i32(&mut words, 11, cfg.near_cells as i32);
                 set_i32(&mut words, 12, far_cells);
-                set_i32(&mut words, 13, committed);
+                set_i32(&mut words, 13, if dynamic_pos { -1 } else { committed });
                 set_i32(&mut words, 14, cell_bytes);
             }
             MuseStepTag::AttnGate => {
@@ -2457,7 +2627,8 @@ mod tests {
 
         let kv_append = swa.step_by_tag(MuseStepTag::KvAppend).unwrap();
         assert_eq!(kv_append.block, [KV_STAGE_BLOCK_THREADS, 1, 1]);
-        assert_eq!(kv_append.arg_layout().len(), 11);
+        assert_eq!(kv_append.arg_layout().len(), 12);
+        assert_eq!(kv_append.arg_layout()[11].name, "positions");
     }
 
     #[test]
@@ -2728,7 +2899,7 @@ mod tests {
                 | MuseStepTag::UpProj
                 | MuseStepTag::DownProj => 7,
                 MuseStepTag::PrepQ | MuseStepTag::PrepK => 8,
-                MuseStepTag::KvAppend => 11,
+                MuseStepTag::KvAppend => 12,
                 MuseStepTag::KvStageFar => 8,
                 MuseStepTag::SwaAttn => 14,
                 MuseStepTag::GlobalAttn => 15,
@@ -2765,6 +2936,16 @@ mod tests {
             KernelId::LmHeadGemvNvfp4F32.symbol(),
             "lm_head_gemv_nvfp4_f32_kernel"
         );
+    }
+
+    #[test]
+    fn cuda_graph_dynamic_position_kernel_contract_present() {
+        let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
+        assert!(kv.contains("const int32_t* __restrict__ positions"));
+        assert!(kv.contains("abs_pos % near_cells"));
+        let attn = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        assert!(attn.contains("committed_len < -1"));
+        assert!(attn.contains("(committed_len < 0) ? static_cast<int64_t>(pos) + 1"));
     }
 
     #[test]

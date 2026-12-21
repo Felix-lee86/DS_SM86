@@ -1133,6 +1133,12 @@ pub struct CudaGraphExec<'a> {
     _marker: PhantomData<&'a CudaGraph<'a>>,
 }
 
+// SAFETY: `CudaGraphExec`는 CUDA 그래프 실행 핸들의 단일 소유자이며, 실제
+// `cuGraphLaunch` 호출은 항상 실행 스레드가 Primary Context를 바인딩한 뒤
+// `&self`로 직렬 수행한다(동시 접근 없음). `MuseGpuSession::capture_graph`와
+// 동일한 소유 이동 전제로 스레드 간 전달을 허용한다.
+unsafe impl Send for CudaGraphExec<'_> {}
+
 impl<'a> CudaGraphExec<'a> {
     /// 원시 실행 그래프 핸들.
     pub fn handle(&self) -> CUgraphExec {

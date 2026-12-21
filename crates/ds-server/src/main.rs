@@ -66,6 +66,8 @@ struct Counters {
     tokens_total: AtomicU64,
     prompt_tokens_total: AtomicU64,
     cached_tokens_total: AtomicU64,
+    cuda_graph_hits: AtomicU64,
+    cuda_graph_captures: AtomicU64,
     prefill_tps_milli: AtomicU64,
     decode_tps_milli: AtomicU64,
     last_prefill_toks: AtomicU64,
@@ -84,6 +86,10 @@ impl Counters {
         );
         self.cached_tokens_total
             .fetch_add(stats.cached_toks as u64, Ordering::Relaxed);
+        self.cuda_graph_hits
+            .fetch_add(stats.cuda_graph_hits, Ordering::Relaxed);
+        self.cuda_graph_captures
+            .fetch_add(stats.cuda_graph_captures, Ordering::Relaxed);
         self.prefill_tps_milli.store(
             (stats.prefill_tps * 1000.0).round().max(0.0) as u64,
             Ordering::Relaxed,
@@ -204,6 +210,8 @@ impl AppState {
             "tokens_total": c.tokens_total.load(Ordering::Relaxed),
             "prompt_tokens_total": c.prompt_tokens_total.load(Ordering::Relaxed),
             "cached_tokens_total": c.cached_tokens_total.load(Ordering::Relaxed),
+            "cuda_graph_hits": c.cuda_graph_hits.load(Ordering::Relaxed),
+            "cuda_graph_captures": c.cuda_graph_captures.load(Ordering::Relaxed),
             "last_prefill_toks": c.last_prefill_toks.load(Ordering::Relaxed),
             "last_decode_toks": c.last_decode_toks.load(Ordering::Relaxed),
             "last_cached_toks": c.last_cached_toks.load(Ordering::Relaxed),
@@ -280,6 +288,8 @@ fn stats_json(stats: &CompletionStats) -> Value {
         "cached_toks": stats.cached_toks,
         "prefill_tps": stats.prefill_tps,
         "decode_tps": stats.decode_tps,
+        "cuda_graph_hits": stats.cuda_graph_hits,
+        "cuda_graph_captures": stats.cuda_graph_captures,
     })
 }
 
@@ -346,7 +356,9 @@ async fn metrics(State(state): State<AppState>) -> Response {
          ds_sm86_requests_total {}\n\
          ds_sm86_tokens_total {}\n\
          ds_sm86_prompt_tokens_total {}\n\
-         ds_sm86_cached_tokens_total {}\n",
+         ds_sm86_cached_tokens_total {}\n\
+         ds_sm86_cuda_graph_hits {}\n\
+         ds_sm86_cuda_graph_captures {}\n",
         u64::from(t["weights_loaded"].as_bool().unwrap_or(false)),
         t["vram_weights_bytes"],
         t["vram_total_bytes"],
@@ -360,6 +372,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
         t["tokens_total"],
         t["prompt_tokens_total"],
         t["cached_tokens_total"],
+        t["cuda_graph_hits"],
+        t["cuda_graph_captures"],
         backend = state.backend_name(),
     );
     (
@@ -1123,6 +1137,8 @@ mod tests {
         assert!(metrics.contains("ds_sm86_up 1"));
         assert!(metrics.contains("ds_sm86_decode_tps"));
         assert!(metrics.contains("ds_sm86_cached_tokens_total"));
+        assert!(metrics.contains("ds_sm86_cuda_graph_hits"));
+        assert!(metrics.contains("ds_sm86_cuda_graph_captures"));
     }
 
     async fn assert_chat_and_messages(kind: ModelKind, model_id: &str) {
