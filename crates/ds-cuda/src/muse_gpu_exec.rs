@@ -5037,7 +5037,7 @@ impl<'a> DflashGpuState<'a> {
                     session,
                     MuseKernelId::DflashAttn,
                     [b as u32, shape.num_q_heads, 1],
-                    [shape.head_dim, 1, 1],
+                    [32, 1, 1],
                     &mut w,
                     13,
                 )?;
