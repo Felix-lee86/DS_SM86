@@ -170,21 +170,28 @@
         return el;
       }
 
+      const chatHistory = [];
+
       async function sendMessage() {
         const input = $('input');
         const text = input.value.trim();
         if (!text) return;
         input.value = '';
         addMessage('user', text);
+        chatHistory.push({ role: 'user', content: text });
         const assistantEl = addMessage('assistant', '…');
         const sendBtn = $('send');
         sendBtn.disabled = true;
 
-        const model = $('model-select').value || 'ds-sm86-stub';
+        const model = $('model-select').value || 'muse-glimmer-1.5';
         const payload = {
           model: model,
           stream: true,
-          messages: [{ role: 'user', content: text }],
+          max_tokens: 1024,
+          temperature: 0.6,
+          top_p: 0.95,
+          top_k: 40,
+          messages: chatHistory,
         };
 
         try {
@@ -228,7 +235,11 @@
             lines.forEach(handleLine);
           }
           if (buffer) handleLine(buffer);
-          if (first) assistantEl.textContent = '(빈 응답)';
+          if (first) {
+            assistantEl.textContent = '(빈 응답)';
+          } else {
+            chatHistory.push({ role: 'assistant', content: content });
+          }
         } catch (err) {
           assistantEl.textContent = '오류: ' + err.message;
           assistantEl.className = 'msg system';
@@ -249,7 +260,7 @@
       loadModels();
       loadHealth();
       connectEvents();
-      addMessage('system', 'DS_SM86 Phase 0 스텁 서버에 연결되었습니다. 메시지를 입력해 보세요.');
+      addMessage('system', 'DS_SM86 서버에 연결되었습니다. (권장 샘플링 temp=0.6 · top_p=0.95 · top_k=40 · max_tokens=1024)');
     })();
   </script>
 </body>
