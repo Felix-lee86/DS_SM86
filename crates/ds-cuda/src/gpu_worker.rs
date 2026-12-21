@@ -92,6 +92,30 @@ impl StepMeta {
         meta
     }
 
+    /// 투기적 검증 체인(`루트 1 + 초안 draft_count`, 최대 16)용 메타 생성.
+    ///
+    /// 행 0은 현재 위치의 루트 토큰이고, 행 `i+1`은 위치 `root_pos+1+i`의
+    /// 초안 토큰이다. 각 행의 조상 마스크는 체인 접두 `[0..=i]`를 허용한다.
+    /// `draft_count`가 16을 넘으면 안전하게 16으로 제한한다.
+    pub fn tree_verify(root_pos: u32, draft_count: u32) -> Self {
+        let clamped = draft_count.min((MAX_STEP_ROWS - 1) as u32);
+        Self::sequential(root_pos, clamped + 1)
+    }
+
+    /// `tree_verify`의 엄격 검증 버전(초안이 16개를 넘으면 오류).
+    pub fn try_tree_verify(root_pos: u32, draft_count: u32) -> Result<Self> {
+        if draft_count > (MAX_STEP_ROWS - 1) as u32 {
+            return Err(EngineError::InvalidConfig(format!(
+                "투기적 초안 수 {} > 최대 {}",
+                draft_count,
+                MAX_STEP_ROWS - 1
+            )));
+        }
+        let meta = Self::tree_verify(root_pos, draft_count);
+        meta.validate()?;
+        Ok(meta)
+    }
+
     /// `StepParams`(ds-core ABI)에서 변환.
     pub fn from_step_params(p: StepParams) -> Self {
         Self {
@@ -655,6 +679,26 @@ mod tests {
         bad_mask.pos[1] = 1;
         bad_mask.tree_mask[1] = 0b10;
         assert!(bad_mask.validate().is_err());
+    }
+
+    #[test]
+    fn tree_verify_meta_covers_full_spec16_chain_and_rejects_overflow() {
+        for k in 0..=16u32 {
+            let meta = StepMeta::try_tree_verify(100, k).unwrap();
+            meta.validate().unwrap();
+            assert_eq!(meta.valid_rows, k + 1);
+            assert_eq!(meta.pos[0], 100);
+            assert_eq!(meta.max_pos, 100 + k);
+            assert_eq!(meta.pos[k as usize], 100 + k);
+            for i in 0..=k as usize {
+                assert_eq!(meta.tree_mask[i], (1u32 << (i + 1)) - 1);
+            }
+        }
+        assert!(StepMeta::try_tree_verify(0, 17).is_err());
+        // tree_verify는 16으로 안전하게 클램프한다.
+        let clamped = StepMeta::tree_verify(50, 99);
+        assert_eq!(clamped.valid_rows, MAX_STEP_ROWS as u32);
+        clamped.validate().unwrap();
     }
 
     #[test]

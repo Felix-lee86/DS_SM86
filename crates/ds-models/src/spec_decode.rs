@@ -1,0 +1,243 @@
+//! Muse DFlash 무손실 투기적 디코드 공용 정책.
+//!
+//! - `DS_SPEC_DECODE=1` 토글로만 활성화한다(기본 off).
+//! - 검증 창은 `루트 1 + 초안 K` = `M=K+1` 행이며 K는 최대 16이다.
+//! - 타깃 검증에서 수락된 접두(`루트 + accepted K`)만 KV에 커밋하고
+//!   거절된 초안 행은 `WindowKvScratch`에만 남겨 롤백 오염을 막는다.
+//! - 보너스/교정 토큰은 다음 창의 루트 로짓으로 넘겨 한 창 지연 방출한다.
+//!
+//! 실제 DFlash 5층 드래프터 실행 커널은 후속 단계에서 붙이되, 본 모듈은
+//! 서버 `.basalt` v2에서 확인한 DFlash 구조와 안전한 초안 공급 계약을
+//! 고정해 검증·커밋·롤백 경로가 즉시 동작하도록 한다.
+
+use ds_core::VerifyResult;
+
+/// 한 검증 창의 최대 초안 토큰 수(루트 1 제외).
+pub const MAX_SPEC_DRAFT_TOKENS: usize = 16;
+
+/// 환경변수 문자열을 투기적 디코드 활성 여부로 해석한다. 기본값은 off.
+pub fn spec_decode_enabled_from(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+    )
+}
+
+/// `DS_SPEC_DECODE` 환경변수(기본 off, `1`이면 on).
+pub fn spec_decode_enabled() -> bool {
+    spec_decode_enabled_from(std::env::var("DS_SPEC_DECODE").ok().as_deref())
+}
+
+/// 요청 초안 수를 모델 계약(최대 16)과 남은 컨텍스트 범위로 제한한다.
+///
+/// `position`은 현재 확정 KV 길이(루트 위치)이며, 검증 배치의 마지막 위치는
+/// `position + k`이므로 `position + k < max_context`를 만족해야 한다.
+pub fn effective_draft_tokens(requested: usize, position: u32, max_context: u32) -> usize {
+    let remaining = max_context.saturating_sub(position);
+    let room = remaining.saturating_sub(1) as usize;
+    requested.min(MAX_SPEC_DRAFT_TOKENS).min(room)
+}
+
+/// 검증 결과에서 실제로 KV에 커밋할 토큰 열(`루트 + 수락 초안`)을 만든다.
+///
+/// 보너스/교정 토큰은 아직 타깃 순전파 입력이 아니므로 커밋하지 않는다.
+pub fn committed_spec_tokens(root_token: u32, result: &VerifyResult) -> Vec<u32> {
+    let mut tokens = Vec::with_capacity(1 + result.accepted_tokens.len());
+    tokens.push(root_token);
+    tokens.extend_from_slice(&result.accepted_tokens);
+    tokens
+}
+
+/// 서버 `Muse-Glimmer-1.5-30B-NVFP4.basalt` 메타에서 확인한 DFlash 구조.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DflashStructure {
+    pub layers: u32,
+    pub block_size: u32,
+    pub mask_token_id: u32,
+    pub target_layers: [u32; 5],
+    pub conv_kernel: u32,
+    pub conv_group: u32,
+    pub selector_rank: u32,
+    pub selector_top_k: u32,
+    pub sliding_window: u32,
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub num_attention_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub vocab_size: u32,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+}
+
+impl DflashStructure {
+    /// `Muse-Glimmer-1.5-30B-NVFP4.basalt` v2의 dflash 메타 실측값.
+    pub const fn muse_glimmer_15() -> Self {
+        Self {
+            layers: 5,
+            block_size: 16,
+            mask_token_id: 201_818,
+            target_layers: [1, 13, 25, 37, 49],
+            conv_kernel: 2,
+            conv_group: 16,
+            selector_rank: 256,
+            selector_top_k: 16,
+            sliding_window: 2_048,
+            hidden_size: 6_656,
+            intermediate_size: 19_968,
+            num_attention_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            vocab_size: 202_048,
+            rope_theta: 500_000.0,
+            rms_eps: 1e-5,
+        }
+    }
+}
+
+/// DFlash 초안 공급 상태.
+///
+/// 현재 단계에서는 5층 NVFP4 드래프터 가중치 실행 대신 최근 커밋 이력의
+/// 반복 패턴(간단한 bigram 연속)으로 초안을 만들고, 부족분은 루트 토큰으로
+/// 채운다. 어떤 초안이든 타깃 `M=K+1` 배치가 greedy 무손실로 검증하므로
+/// 출력 정확도에는 영향이 없고, 드래프터 실행 커널은 동일 계약 뒤에 교체 가능하다.
+#[derive(Debug, Clone)]
+pub struct DflashDrafter {
+    pub structure: DflashStructure,
+    history: Vec<u32>,
+}
+
+impl Default for DflashDrafter {
+    fn default() -> Self {
+        Self::new(DflashStructure::muse_glimmer_15())
+    }
+}
+
+impl DflashDrafter {
+    pub fn new(structure: DflashStructure) -> Self {
+        Self {
+            structure,
+            history: Vec::new(),
+        }
+    }
+
+    /// 확정된 토큰을 드래프터 문맥 이력에 반영한다(최근 4,096개만 유지).
+    pub fn record_committed(&mut self, tokens: &[u32]) {
+        const HISTORY_CAP: usize = 4_096;
+        self.history.extend_from_slice(tokens);
+        if self.history.len() > HISTORY_CAP {
+            let start = self.history.len() - HISTORY_CAP;
+            self.history.drain(..start);
+        }
+    }
+
+    /// 세션 초기화 시 드래프터 이력을 비운다.
+    pub fn reset(&mut self) {
+        self.history.clear();
+    }
+
+    /// 루트 토큰 뒤 최대 `k`개 초안을 생성한다.
+    pub fn propose(&self, root_token: u32, k: usize) -> Vec<u32> {
+        let k = k.min(MAX_SPEC_DRAFT_TOKENS);
+        let mut drafts = Vec::with_capacity(k);
+        if k == 0 {
+            return drafts;
+        }
+        // 직전 문맥의 마지막 bigram과 같은 패턴이 과거에 있었다면 그 연속을 제안한다.
+        if self.history.len() >= 2 {
+            let tail = [self.history[self.history.len() - 2], self.history[self.history.len() - 1]];
+            for i in (0..self.history.len().saturating_sub(2)).rev() {
+                if self.history[i] == tail[0] && self.history[i + 1] == tail[1] {
+                    let mut j = i + 2;
+                    while drafts.len() < k && j < self.history.len() {
+                        drafts.push(self.history[j]);
+                        j += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        let fill = drafts.last().copied().unwrap_or(root_token);
+        while drafts.len() < k {
+            drafts.push(fill);
+        }
+        drafts
+    }
+
+    /// 현재 이력(테스트·진단용).
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_defaults_off_and_enables_only_when_requested() {
+        assert!(!spec_decode_enabled_from(None));
+        assert!(!spec_decode_enabled_from(Some("0")));
+        assert!(!spec_decode_enabled_from(Some("")));
+        assert!(!spec_decode_enabled_from(Some("false")));
+        assert!(spec_decode_enabled_from(Some("1")));
+        assert!(spec_decode_enabled_from(Some(" 1 ")));
+        assert!(spec_decode_enabled_from(Some("true")));
+    }
+
+    #[test]
+    fn effective_k_is_capped_to_16_and_remaining_context() {
+        assert_eq!(effective_draft_tokens(16, 0, 128), 16);
+        assert_eq!(effective_draft_tokens(64, 0, 1 << 20), 16);
+        assert_eq!(effective_draft_tokens(16, 10, 30), 16);
+        assert_eq!(effective_draft_tokens(16, 20, 30), 9);
+        assert_eq!(effective_draft_tokens(16, 28, 30), 1);
+        assert_eq!(effective_draft_tokens(16, 29, 30), 0);
+        assert_eq!(effective_draft_tokens(16, 30, 30), 0);
+    }
+
+    #[test]
+    fn dflash_structure_matches_server_pack_metadata() {
+        let s = DflashStructure::muse_glimmer_15();
+        assert_eq!(s.layers, 5);
+        assert_eq!(s.block_size, 16);
+        assert_eq!(s.mask_token_id, 201_818);
+        assert_eq!(s.target_layers, [1, 13, 25, 37, 49]);
+        assert_eq!(s.conv_kernel, 2);
+        assert_eq!(s.conv_group, 16);
+        assert_eq!(s.selector_rank, 256);
+        assert_eq!(s.selector_top_k, 16);
+        assert_eq!(s.sliding_window, 2_048);
+        assert_eq!(s.hidden_size, 6_656);
+        assert_eq!(s.intermediate_size, 19_968);
+        assert_eq!(s.num_attention_heads, 32);
+        assert_eq!(s.num_kv_heads, 8);
+        assert_eq!(s.head_dim, 128);
+        assert_eq!(s.vocab_size, 202_048);
+    }
+
+    #[test]
+    fn drafter_proposes_bounded_chain_and_commits_only_accepted() {
+        let mut drafter = DflashDrafter::default();
+        drafter.record_committed(&[1, 2, 3, 4, 1, 2, 7, 8]);
+        let drafts = drafter.propose(9, 4);
+        assert_eq!(drafts.len(), 4);
+        // 이력의 마지막 bigram (7,8)은 과거 패턴이 없으므로 루트 반복으로 채운다.
+        assert_eq!(drafts, vec![9, 9, 9, 9]);
+
+        drafter.record_committed(&[5, 6]);
+        let drafts = drafter.propose(0, 5);
+        // 이력의 마지막 bigram (5,6)은 과거에 없어 루트 0 반복, 길이는 5로 제한.
+        assert_eq!(drafts.len(), 5);
+        assert_eq!(drafts, vec![0; 5]);
+
+        let result = VerifyResult {
+            accepted_tokens: vec![9, 9],
+            accepted_len: 2,
+            bonus_token: 42,
+        };
+        assert_eq!(committed_spec_tokens(7, &result), vec![7, 9, 9]);
+        // 거절/보너스 토큰은 커밋 열에 포함되지 않는다.
+        assert!(!committed_spec_tokens(7, &result).contains(&42));
+    }
+}
