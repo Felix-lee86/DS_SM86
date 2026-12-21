@@ -17,7 +17,8 @@ use ds_cuda::{
     CudaGraphExec, DeviceBuf, GenerationArena, GraphBucket, GraphStateMachine, MuseExecError,
     MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
     MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
-    MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_VOCAB_SIZE,
+    MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -915,12 +916,30 @@ impl InferenceEngine {
             )));
         }
         if gpu.weights_loaded() {
-            // 실제 GPU 경로: 각 프롬프트 토큰을 순차 embed → 52층 → 최종 norm/LM-head로 통과시킨다.
-            for (offset, &token) in chunk_tokens.iter().enumerate() {
+            // 실제 GPU 경로: 16토큰 이상이면 배치 프리필(embed 1회 + M=16 투영)로,
+            // 미가용/잔여 <16이면 기존 M=1 경로로 안전하게 처리한다.
+            let batch_enabled = gpu.session.batch_prefill_capable(
+                MUSE_PREFILL_MIN_BATCH_TOKENS,
+            );
+            let mut offset = 0usize;
+            while offset < chunk_tokens.len() {
                 let position = start_pos
                     .checked_add(offset as u32)
                     .ok_or_else(|| EngineError::InvalidConfig("프리필 토큰 위치 오버플로".into()))?;
-                run_muse_gpu_token(gpu, plan, token, position, false)?;
+                let remaining = chunk_tokens.len() - offset;
+                if muse_batch_prefill_eligible(remaining, batch_enabled) {
+                    let rows = (MUSE_PREFILL_BATCH_ROWS as usize).min(remaining);
+                    run_muse_gpu_prefill_batch(
+                        gpu,
+                        plan,
+                        &chunk_tokens[offset..offset + rows],
+                        position,
+                    )?;
+                    offset += rows;
+                } else {
+                    run_muse_gpu_token(gpu, plan, chunk_tokens[offset], position, false)?;
+                    offset += 1;
+                }
             }
         } else {
             let position = end.saturating_sub(1) as u32;
@@ -1238,6 +1257,177 @@ pub fn muse_decode_graph_eligible(
     far_needed: bool,
 ) -> bool {
     rows == 1 && !far_needed && near_cells > 0 && position < near_cells
+}
+
+/// 배치 프리필 적격 판정: cuBLASLt 기반 가속이 준비되고 16토큰 이상일 때만 사용한다.
+pub fn muse_batch_prefill_eligible(remaining_tokens: usize, batch_enabled: bool) -> bool {
+    batch_enabled && remaining_tokens >= MUSE_PREFILL_MIN_BATCH_TOKENS
+}
+
+/// `rows`(2..=16) 토큰 순차 프리필 배치 1회 실행.
+///
+/// 임베딩 룩업을 `rows`행으로 1회 런치하고, 52층 각각을 `StepMeta::sequential`
+/// (인과 마스크)로 실행한다. 각 선형 투영은 기존 `nvfp4_verify_m17_lut_kernel`
+/// 배치 GEMV가 `M=rows`로 처리하며, 레이어 종료 시 배치 KV를 확정 저장소로
+/// 커밋한다. 마지막 행의 은닉 상태로 최종 norm → LM-head 로짓을 계산한다.
+fn run_muse_gpu_prefill_batch(
+    gpu: &mut MuseGpuState,
+    plan: &MuseExecutionPlan,
+    chunk_tokens: &[u32],
+    start_pos: u32,
+) -> Result<()> {
+    let rows = chunk_tokens.len();
+    if rows < MUSE_PREFILL_MIN_BATCH_TOKENS || rows > MUSE_PREFILL_BATCH_ROWS as usize {
+        return Err(EngineError::InvalidConfig(format!(
+            "Muse 배치 프리필 행 수 오류: {rows}"
+        )));
+    }
+    let rows_u32 = rows as u32;
+    let end = (start_pos as u64)
+        .checked_add(rows as u64)
+        .ok_or_else(|| EngineError::InvalidConfig("배치 프리필 위치 오버플로".into()))?;
+    if end > u64::from(plan.memory.max_context) {
+        return Err(EngineError::InvalidConfig(format!(
+            "배치 프리필 범위 {} > max_context {}",
+            end, plan.memory.max_context
+        )));
+    }
+    if !gpu.weights_loaded() {
+        return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
+    }
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu
+            .pinned_host
+            .as_ref()
+            .map_or(0, |buf| buf.as_ptr() as u64),
+    };
+    let meta = StepMeta::sequential(start_pos, rows_u32);
+    meta.validate()
+        .map_err(|err| EngineError::InvalidConfig(format!("배치 프리필 StepMeta 오류: {err}")))?;
+    let bindings0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+    gpu.session
+        .write_step_positions(
+            &meta.pos[..rows],
+            &meta.tree_mask[..rows],
+            bindings0.positions,
+            bindings0.ancestor_mask,
+        )
+        .map_err(|err| EngineError::Gpu(format!("Muse 배치 위치 H2D 실패: {err}")))?;
+
+    let hidden_dim = plan.meta.hidden_size;
+    let vocab = MUSE_VOCAB_SIZE as u32;
+    let (
+        embed_packed,
+        embed_scales,
+        embed_tensor_scale,
+        output_norm_ptr,
+        lm_head_ptr,
+        lm_head_scales_ptr,
+        lm_head_tensor_scale,
+    ) = {
+        let weights = gpu
+            .weights
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
+        (
+            weights.embedding_ptr,
+            weights.embedding_scales_ptr,
+            weights.embedding_tensor_scale,
+            weights.output_norm_ptr,
+            weights.lm_head_ptr,
+            weights.lm_head_scales_ptr,
+            weights.lm_head_tensor_scale,
+        )
+    };
+
+    let mut token_ids = [0i32; MUSE_PREFILL_BATCH_ROWS as usize];
+    for (slot, &token) in token_ids.iter_mut().zip(chunk_tokens.iter()) {
+        *slot = token as i32;
+    }
+    {
+        let token_ids_dev = gpu
+            .token_ids
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+        gpu.session
+            .embed_tokens(
+                &token_ids[..rows],
+                token_ids_dev,
+                embed_packed,
+                embed_scales,
+                bindings0.attn_norm_in,
+                vocab,
+                hidden_dim,
+                embed_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse 배치 임베딩 룩업 실패: {err}")))?;
+    }
+
+    let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
+        .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let bindings = if layer == 0 {
+            bindings0
+        } else {
+            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+        };
+        gpu.session
+            .launch_prefill_layer_batch(
+                layer_plan.kind,
+                &meta,
+                &bindings,
+                cell_bytes,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse 배치 레이어 {layer} 실행 실패: {err}"))
+            })?;
+    }
+
+    // 마지막 토큰 행의 은닉 상태에서 최종 norm → LM-head 로짓을 계산한다.
+    let last_row_offset = (rows - 1) as u64 * u64::from(hidden_dim) * 4;
+    let hidden_last = bindings0
+        .attn_norm_in
+        .checked_add(last_row_offset)
+        .ok_or_else(|| EngineError::InvalidConfig("Muse 배치 마지막 행 포인터 오버플로".into()))?;
+    let MuseGpuState {
+        session,
+        logits_dev,
+        logits_host,
+        ..
+    } = gpu;
+    let logits_dev = logits_dev
+        .as_ref()
+        .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+    let logits_len = MUSE_VOCAB_SIZE as usize;
+    if logits_host.len() < logits_len {
+        return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
+    }
+    session
+        .final_norm_and_lm_head(
+            hidden_last,
+            output_norm_ptr,
+            bindings0.attn_norm_out,
+            lm_head_ptr,
+            lm_head_scales_ptr,
+            logits_dev,
+            &mut logits_host[..logits_len],
+            hidden_dim,
+            vocab,
+            bindings0.eps,
+            lm_head_tensor_scale,
+        )
+        .map_err(|err| {
+            EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head 실패: {err}"))
+        })?;
+    Ok(())
 }
 
 /// 1토큰 전체 실제 GPU 경로: 임베딩 룩업 → 52층 `launch_layer` → 최종 RMSNorm
@@ -1766,6 +1956,17 @@ mod tests {
             .expect("캐시 히트 완료");
         assert!(cached.cached_toks > 0);
         assert_eq!(cached.prefill_toks, 0);
+    }
+
+    #[test]
+    fn batch_prefill_eligibility_requires_16_tokens_and_cublaslt() {
+        assert!(muse_batch_prefill_eligible(16, true));
+        assert!(muse_batch_prefill_eligible(64, true));
+        assert!(!muse_batch_prefill_eligible(15, true));
+        assert!(!muse_batch_prefill_eligible(16, false));
+        assert!(!muse_batch_prefill_eligible(0, true));
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 16);
+        assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 16);
     }
 
     #[test]

@@ -75,6 +75,23 @@ impl StepMeta {
         meta
     }
 
+    /// 순차 프리필 배치(`rows`개 연속 토큰)용 메타 생성.
+    ///
+    /// 각 행은 자기 위치 `start_pos + i`를 가지며, 조상 마스크는 인과 순서
+    /// `[0..=i]`만 허용한다(`(1 << (i + 1)) - 1`). 루트 비트 0을 포함하므로
+    /// 기존 트리 검증 계약(`StepMeta::validate`)도 그대로 통과한다.
+    pub fn sequential(start_pos: u32, rows: u32) -> Self {
+        let mut meta = Self::default();
+        let clamped = rows.min(MAX_STEP_ROWS as u32);
+        meta.valid_rows = clamped;
+        meta.max_pos = start_pos.saturating_add(clamped.saturating_sub(1));
+        for i in 0..clamped as usize {
+            meta.pos[i] = start_pos.saturating_add(i as u32);
+            meta.tree_mask[i] = (1u32 << (i + 1)) - 1;
+        }
+        meta
+    }
+
     /// `StepParams`(ds-core ABI)에서 변환.
     pub fn from_step_params(p: StepParams) -> Self {
         Self {
