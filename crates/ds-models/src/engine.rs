@@ -544,7 +544,7 @@ impl InferenceEngine {
                 return Ok(());
             };
             let root = 0u32;
-            let drafts = [0u32; 16];
+            let drafts = [0u32; 15];
             // 드래프터 순전파 → M=17 타깃 검증/LM-head/커밋 경로를 한 번 실행.
             let _ = gpu_dflash_proposals(gpu, root, 0, drafts.len());
             let _ = run_muse_gpu_spec_window(gpu, plan, 0, root, &drafts, verifier)?;
@@ -967,7 +967,8 @@ impl InferenceEngine {
                     plan.meta.spec_draft_tokens as usize,
                     position,
                     plan.memory.max_context,
-                );
+                )
+                .min(15);
                 let spec_active = spec_decode_enabled()
                     && sampler.config.is_greedy()
                     && draft_k > 0;
