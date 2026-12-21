@@ -199,8 +199,10 @@ pub const NVFP4_LM_HEAD_WARPS_PER_BLOCK: u32 = 4;
 pub const NVFP4_LM_HEAD_BLOCK_THREADS: u32 = NVFP4_LM_HEAD_WARPS_PER_BLOCK * 32;
 /// NVFP4 임베딩 룩업 커널의 동적 공유 메모리(정적 LUT 없음).
 pub const NVFP4_EMBED_SHARED_BYTES: u32 = 0;
-/// NVFP4 LM-Head GEMV 커널의 동적 공유 메모리(공유 메모리/LUT 미사용).
-pub const NVFP4_LM_HEAD_SHARED_BYTES: u32 = 0;
+/// NVFP4 LM-Head GEMV 커널이 공유메모리에 캐시하는 BF16 x 타일 원소 수.
+pub const NVFP4_LM_HEAD_X_TILE_ELEMS: u32 = 4096;
+/// NVFP4 LM-Head GEMV 커널의 동적 공유 메모리(x 타일 BF16 4096원소 = 8KB).
+pub const NVFP4_LM_HEAD_SHARED_BYTES: u32 = NVFP4_LM_HEAD_X_TILE_ELEMS * 2;
 
 fn validate_lookup_nvfp4_shape(
     rows: usize,

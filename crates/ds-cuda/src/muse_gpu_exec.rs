@@ -33,7 +33,9 @@ use crate::driver::{
     StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch};
-use crate::gemv_ref::{NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_WARPS_PER_BLOCK};
+use crate::gemv_ref::{
+    NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_SHARED_BYTES, NVFP4_GEMV_M1_WARPS_PER_BLOCK,
+};
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
 use crate::ops_ref::{
@@ -765,14 +767,15 @@ fn push_projection_step(
     } else {
         &ARGS_GEMV_M17
     };
-    let (grid_x, block_x) = if rows == 1 {
+    let (grid_x, block_x, shared_mem_bytes) = if rows == 1 {
         let warps = NVFP4_GEMV_M1_WARPS_PER_BLOCK as u32;
         (
             (n_rows + warps - 1) / warps,
             NVFP4_GEMV_M1_BLOCK_THREADS as u32,
+            NVFP4_GEMV_M1_SHARED_BYTES,
         )
     } else {
-        (n_rows, NVFP4_BLOCK_THREADS)
+        (n_rows, NVFP4_BLOCK_THREADS, 0)
     };
     push_step(
         trace,
@@ -780,7 +783,7 @@ fn push_projection_step(
         tag,
         [grid_x, 1, 1],
         [block_x, 1, 1],
-        0,
+        shared_mem_bytes,
         args,
     )
 }
