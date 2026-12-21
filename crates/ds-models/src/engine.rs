@@ -13,10 +13,10 @@ use ds_core::{
     Tokenizer, Utf8StreamDecoder, WeightPack,
 };
 use ds_cuda::{
-    qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver, DeviceBuf, GenerationArena,
-    MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan,
-    MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN,
-    MAX_STEP_ROWS, MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS,
+    qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig, ArenaRegions, CudaDriver,
+    DeviceBuf, GenerationArena, MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseLayerBindings,
+    MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta,
+    DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS,
     MUSE_VOCAB_SIZE,
 };
 
@@ -271,6 +271,8 @@ pub struct InferenceEngine {
     model_sampler: ContractSampler,
     max_new_tokens: usize,
     prefill_chunk_tokens: usize,
+    /// 첫 디코드 스텝 로짓 진단 로그(`DS_DEBUG_LOGITS=1`)를 이미 출력했는지.
+    debug_logits_logged: bool,
 }
 
 impl InferenceEngine {
@@ -344,6 +346,7 @@ impl InferenceEngine {
             model_sampler: ContractSampler::default(),
             max_new_tokens: 16,
             prefill_chunk_tokens: 2048,
+            debug_logits_logged: false,
         })
     }
 
@@ -364,6 +367,16 @@ impl InferenceEngine {
     pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
         self.max_new_tokens = max_new_tokens;
         self
+    }
+
+    /// 현재 기본 최대 신규 토큰 수.
+    pub fn max_new_tokens(&self) -> usize {
+        self.max_new_tokens
+    }
+
+    /// 요청별 최대 신규 토큰 수를 덮어쓴다.
+    pub fn set_max_new_tokens(&mut self, max_new_tokens: usize) {
+        self.max_new_tokens = max_new_tokens;
     }
 
     /// 프리필 청크 크기를 설정한다(최소 1토큰).
@@ -523,6 +536,7 @@ impl InferenceEngine {
     where
         F: FnMut(&str),
     {
+        self.debug_logits_logged = false;
         // 1) 채팅 템플릿 포맷 → 토큰화.
         let prompt = self.template.format(messages)?;
         let prompt_tokens = self.tokenizer.encode(&prompt)?;
@@ -771,6 +785,8 @@ impl InferenceEngine {
                     muse_gpu,
                     runtime,
                     sampler,
+                    tokenizer,
+                    debug_logits_logged,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -785,7 +801,32 @@ impl InferenceEngine {
                         "Muse GPU 로짓 버퍼가 비어 있음".into(),
                     ));
                 }
+                let debug_env = !*debug_logits_logged
+                    && std::env::var("DS_DEBUG_LOGITS").ok().as_deref() == Some("1");
+                let debug_snapshot = if debug_env {
+                    Some(debug_logits_snapshot(&gpu.logits_host[..sample_len]))
+                } else {
+                    None
+                };
                 let next_token = sampler.sample(&mut gpu.logits_host[..sample_len]);
+                if let Some(snapshot) = debug_snapshot {
+                    let decoded = tokenizer
+                        .token_bytes(next_token, false)
+                        .ok()
+                        .flatten()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_else(|| "<decode-error>".to_string());
+                    eprintln!(
+                        "DS_DEBUG_LOGITS step=first top5_token_ids={:?} logits_min={:.6} logits_max={:.6} nan_count={} token_id={} decoded={:?}",
+                        snapshot.top5,
+                        snapshot.min,
+                        snapshot.max,
+                        snapshot.nan_count,
+                        next_token,
+                        decoded
+                    );
+                    *debug_logits_logged = true;
+                }
                 run_muse_gpu_token(gpu, plan, next_token, position)?;
                 state.committed_kv_len = state
                     .committed_kv_len
@@ -999,14 +1040,16 @@ fn compose_layer_bindings(
     let k_rope_in_off = take(kv_dim * 2 * rows)?;
     let k_rope_out_off = take(kv_dim * 2 * rows)?;
     let v_in_off = take(kv_dim * 2 * rows)?;
-    let attn_q_off = take(q_dim * 2 * rows)?;
+    let attn_gate_out_off = take(q_dim * 2 * rows)?;
     let attn_out_off = take(q_dim * 2 * rows)?;
     let ffn_norm_in_off = take(hidden * 2 * rows)?;
     let ffn_norm_q_off = take(hidden * 2 * rows)?;
     let ffn_norm_scale_off = take(hidden * 4 * rows)?;
+    // gate/up GEMV는 BF16 출력이며(필요 2B/원소) 기존 4B 슬롯을 재사용한다.
     let gate_i32_off = take(intermediate * 4 * rows)?;
     let up_i32_off = take(intermediate * 4 * rows)?;
-    let swiglu_out_off = take(hidden * 2 * rows)?;
+    // SwiGLU 출력은 intermediate 폭의 BF16이다(기존 hidden 크기는 underflow 원인).
+    let swiglu_out_off = take(intermediate * 2 * rows)?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
         checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
@@ -1071,6 +1114,12 @@ fn compose_layer_bindings(
         kv_dim as u32,
     )
     .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+    let attn_gate = qgkv_attn_gate_binding(
+        &weight_binding.attn_qgkv,
+        meta.hidden_size,
+        q_dim as u32,
+    )
+    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
     bindings.positions = scratch_ptr(positions_off)?;
     bindings.ancestor_mask = scratch_ptr(ancestor_off)?;
     bindings.attn_norm_in = scratch_ptr(attn_norm_in_off)?;
@@ -1080,7 +1129,7 @@ fn compose_layer_bindings(
     bindings.k_rope_in = scratch_ptr(k_rope_in_off)?;
     bindings.k_rope_out = scratch_ptr(k_rope_out_off)?;
     bindings.v_in = scratch_ptr(v_in_off)?;
-    bindings.attn_q = scratch_ptr(attn_q_off)?;
+    bindings.attn_gate_out = scratch_ptr(attn_gate_out_off)?;
     bindings.attn_out = scratch_ptr(attn_out_off)?;
     bindings.ffn_norm_in = scratch_ptr(ffn_norm_in_off)?;
     bindings.ffn_norm_q = scratch_ptr(ffn_norm_q_off)?;
@@ -1105,6 +1154,9 @@ fn compose_layer_bindings(
     bindings.projections[MuseProjection::V as usize] = qgkv[2];
     bindings.projections[MuseProjection::V as usize].input = bindings.attn_norm_out;
     bindings.projections[MuseProjection::V as usize].output = bindings.v_in;
+    bindings.projections[MuseProjection::AttnGate as usize] = attn_gate;
+    bindings.projections[MuseProjection::AttnGate as usize].input = bindings.attn_norm_out;
+    bindings.projections[MuseProjection::AttnGate as usize].output = bindings.attn_gate_out;
     bindings.projections[MuseProjection::O as usize].input = bindings.attn_out;
     bindings.projections[MuseProjection::O as usize].output = bindings.ffn_norm_in;
     bindings.projections[MuseProjection::Gate as usize].input = bindings.ffn_norm_q;
@@ -1112,7 +1164,8 @@ fn compose_layer_bindings(
     bindings.projections[MuseProjection::Up as usize].input = bindings.ffn_norm_q;
     bindings.projections[MuseProjection::Up as usize].output = bindings.up_i32;
     bindings.projections[MuseProjection::Down as usize].input = bindings.swiglu_out;
-    bindings.projections[MuseProjection::Down as usize].output = bindings.attn_norm_in;
+    // Down-proj 결과는 post_ffw_norm을 거쳐 residual(attn_norm_in)에 더해진다.
+    bindings.projections[MuseProjection::Down as usize].output = bindings.ffn_norm_in;
     bindings.scratch_base = bases.scratch;
     bindings.scratch_end = checked_add_u64(bases.scratch, regions.scratch.size, "스크래치 끝")
         .map_err(EngineError::InvalidConfig)?;
@@ -1280,6 +1333,53 @@ fn validate_muse_gpu_layers(position: u32) -> Result<()> {
             .map_err(|err| EngineError::Gpu(format!("Muse GPU 트레이스 검증 실패: {err}")))?;
     }
     Ok(())
+}
+
+struct DebugLogitsSnapshot {
+    top5: Vec<u32>,
+    min: f32,
+    max: f32,
+    nan_count: usize,
+}
+
+fn debug_logits_snapshot(logits: &[f32]) -> DebugLogitsSnapshot {
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(6);
+    let mut nan_count = 0usize;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for (idx, &raw) in logits.iter().enumerate() {
+        if raw.is_nan() {
+            nan_count += 1;
+            continue;
+        }
+        if raw < min {
+            min = raw;
+        }
+        if raw > max {
+            max = raw;
+        }
+        if top.len() == 5 && raw <= top[4].0 {
+            continue;
+        }
+        let pos = top
+            .iter()
+            .position(|&(value, _)| raw > value)
+            .unwrap_or(top.len());
+        top.insert(pos, (raw, idx as u32));
+        if top.len() > 5 {
+            top.pop();
+        }
+    }
+    if nan_count == logits.len() {
+        min = f32::NAN;
+        max = f32::NAN;
+    }
+    DebugLogitsSnapshot {
+        top5: top.into_iter().map(|(_, id)| id).collect(),
+        min,
+        max,
+        nan_count,
+    }
 }
 
 fn temperature_milli(cfg: &SamplerConfig) -> u32 {
@@ -1616,7 +1716,9 @@ mod tests {
 
         let mut weight_binding = MuseLayerBindings::default();
         weight_binding.attn_norm_weight = 0x1111_0000;
+        weight_binding.post_attention_norm_weight = 0x1111_1000;
         weight_binding.ffn_norm_weight = 0x2222_0000;
+        weight_binding.post_ffw_norm_weight = 0x2222_2000;
         weight_binding.attn_qgkv.packed = 0x3000_0000;
         weight_binding.attn_qgkv.scales = 0x4000_0000;
         weight_binding.attn_qgkv.tensor_scale = 0.25;
@@ -1634,7 +1736,15 @@ mod tests {
             compose_layer_bindings(&weight_binding, &regions, bases, &plan).expect("바인딩 조합");
 
         assert_eq!(bindings.attn_norm_weight, weight_binding.attn_norm_weight);
+        assert_eq!(
+            bindings.post_attention_norm_weight,
+            weight_binding.post_attention_norm_weight
+        );
         assert_eq!(bindings.ffn_norm_weight, weight_binding.ffn_norm_weight);
+        assert_eq!(
+            bindings.post_ffw_norm_weight,
+            weight_binding.post_ffw_norm_weight
+        );
         let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(meta.head_dim);
         let kv_dim = u64::from(meta.num_kv_heads) * u64::from(meta.head_dim);
         let hidden = u64::from(meta.hidden_size);
@@ -1652,7 +1762,7 @@ mod tests {
         assert_eq!(q.tensor_scale, 0.25);
         assert_eq!(k.tensor_scale, 0.25);
         assert_eq!(v.tensor_scale, 0.25);
-        for slot in 3..ds_cuda::MUSE_PROJECTION_COUNT {
+        for slot in 3..MuseProjection::AttnGate as usize {
             assert_eq!(
                 bindings.projections[slot].packed,
                 weight_binding.projections[slot].packed
@@ -1666,6 +1776,10 @@ mod tests {
                 weight_binding.projections[slot].tensor_scale
             );
         }
+        let attn_gate = &bindings.projections[MuseProjection::AttnGate as usize];
+        assert_eq!(attn_gate.packed, 0x3000_0000 + q_dim * packed_row);
+        assert_eq!(attn_gate.scales, 0x4000_0000 + q_dim * scale_row);
+        assert_eq!(attn_gate.tensor_scale, 0.25);
         assert_eq!(bindings.scratch_base, bases.scratch);
         assert_eq!(bindings.kv_base, bases.kv);
         assert_eq!(bindings.pinned_base, bases.pinned);
@@ -1695,6 +1809,14 @@ mod tests {
             bindings.q_rope_in
         );
         assert_eq!(
+            bindings.projections[MuseProjection::AttnGate as usize].input,
+            bindings.attn_norm_out
+        );
+        assert_eq!(
+            bindings.projections[MuseProjection::AttnGate as usize].output,
+            bindings.attn_gate_out
+        );
+        assert_eq!(
             bindings.projections[MuseProjection::K as usize].output,
             bindings.k_rope_in
         );
@@ -1716,8 +1838,22 @@ mod tests {
         );
         assert_eq!(
             bindings.projections[MuseProjection::Down as usize].output,
-            bindings.attn_norm_in
+            bindings.ffn_norm_in
         );
+    }
+
+    #[test]
+    fn debug_logits_snapshot_collects_top5_and_nan_stats() {
+        let logits = vec![0.5_f32, f32::NAN, -2.0, 3.0, 1.0, 2.0, 0.75];
+        let snap = debug_logits_snapshot(&logits);
+        assert_eq!(snap.top5, vec![3, 5, 4, 6, 0]);
+        assert_eq!(snap.nan_count, 1);
+        assert_eq!(snap.min, -2.0);
+        assert_eq!(snap.max, 3.0);
+        let all_nan = debug_logits_snapshot(&[f32::NAN, f32::NAN]);
+        assert_eq!(all_nan.nan_count, 2);
+        assert!(all_nan.min.is_nan() && all_nan.max.is_nan());
+        assert!(all_nan.top5.is_empty());
     }
 
     #[test]

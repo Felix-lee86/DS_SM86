@@ -5,11 +5,13 @@
 //! 시퀀스를 제로-할당 고정 배열 트레이스로 구성하고, CUDA 드라이버가 로드된
 //! 환경에서는 실제 `cuLaunchKernel`로 실행한다.
 //!
-//! 1레이어 시퀀스:
-//! `rmsnorm_bf16` → Q/K/V `nvfp4_gemv`/`nvfp4_verify_m17` → (SWA) `neox_rope_f16`
-//! → `kv_append_int8` → (Global+far) `kv_stage_far_2d` → `attn_swa_decode_i8` /
-//! `attn_global_nope_i8` → O-proj → `rmsnorm_to_i8` → Gate/Up →
-//! `swiglu_i8_dequant` → Down.
+//! 1레이어 시퀀스(실제 Muse Glimmer 1.5 샌드위치 노름·게이트 어텐션):
+//! 중심화 `rmsnorm_bf16_centered` → Q/G/K/V `nvfp4_gemv`/`nvfp4_verify_m17`
+//! → (SWA) `neox_rope_f16` → `kv_append_int8` → (Global+far) `kv_stage_far_2d`
+//! → `attn_swa_decode_i8` / `attn_global_nope_i8` → `attn_gate_bf16`(sigmoid)
+//! → O-proj → `residual_add_rmsnorm_centered_bf16`(post_attention_norm + residual)
+//! → 중심화 FFN norm → Gate/Up → `swiglu_bf16` → Down
+//! → `residual_add_rmsnorm_centered_bf16`(post_ffw_norm + residual).
 //!
 //! 드라이버가 없는 환경(로컬 Windows/CI)에서는 `MuseGpuExecutor::new`가
 //! `MuseExecError::Driver(DriverUnavailable)`을 안전하게 반환한다.
@@ -34,7 +36,7 @@ use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_la
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
 use crate::ops_ref::{
-    neox_rope_f16_launch, rmsnorm_bf16_launch, rmsnorm_to_i8_launch, KernelError, KernelLaunch,
+    neox_rope_f16_launch, rmsnorm_bf16_launch, KernelError, KernelLaunch,
     RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES,
 };
 
@@ -65,9 +67,11 @@ pub const MUSE_NEAR_CELLS: u32 = 32_768;
 /// Muse KV 셀 메타데이터 바이트.
 pub const MUSE_KV_META_BYTES: u32 = 32;
 /// Muse RoPE 기준 주파수 θ.
-pub const MUSE_ROPE_THETA: f32 = 1_000_000.0;
-/// Muse RMSNorm 엡실론 기본값.
+pub const MUSE_ROPE_THETA: f32 = 500_000.0;
+/// Muse RMSNorm 엡실론 기본값(pre-norm).
 pub const MUSE_RMSNORM_EPS: f32 = 1e-5;
+/// Muse post-norm 엡실론 기본값(post_attention/post_ffw norm).
+pub const MUSE_POST_NORM_EPS: f32 = 1e-8;
 /// Global 레이어 배치 주기(3, 7, 11, ...).
 pub const MUSE_GLOBAL_LAYER_OFFSET: u32 = 3;
 /// Global 레이어 배치 간격.
@@ -80,7 +84,7 @@ pub const NVFP4_BLOCK_THREADS: u32 = 256;
 /// SwiGLU 2D 블록의 x 차원 스레드 수.
 pub const SWIGLU_BLOCK_X: u32 = 256;
 /// 트레이스에 담을 수 있는 최대 커널 스텝 수.
-pub const MAX_LAYER_STEPS: usize = 14;
+pub const MAX_LAYER_STEPS: usize = 20;
 /// 한 커널의 최대 인자 수(`attn_global_nope_i8_kernel` 15개 + 여유).
 pub const MAX_KERNEL_ARGS: usize = 16;
 
@@ -209,6 +213,10 @@ pub enum MuseKernelId {
     SwiGluI8Dequant,
     TokenEmbdLookupNvfp4,
     LmHeadGemvNvfp4F32,
+    RmsNormBf16Centered,
+    ResidualAddRmsNormBf16,
+    SwiGluBf16,
+    AttnGateBf16,
 }
 
 impl MuseKernelId {
@@ -227,6 +235,10 @@ impl MuseKernelId {
             Self::SwiGluI8Dequant => "swiglu_i8_dequant_kernel",
             Self::TokenEmbdLookupNvfp4 => "token_embd_lookup_nvfp4_kernel",
             Self::LmHeadGemvNvfp4F32 => "lm_head_gemv_nvfp4_f32_kernel",
+            Self::RmsNormBf16Centered => "rmsnorm_bf16_centered_kernel",
+            Self::ResidualAddRmsNormBf16 => "residual_add_rmsnorm_centered_bf16_kernel",
+            Self::SwiGluBf16 => "swiglu_bf16_kernel",
+            Self::AttnGateBf16 => "attn_gate_bf16_kernel",
         }
     }
 
@@ -243,6 +255,10 @@ impl MuseKernelId {
             Self::SwiGluI8Dequant => Some(KernelId::SwiGluI8Dequant),
             Self::TokenEmbdLookupNvfp4 => Some(KernelId::TokenEmbdLookupNvfp4),
             Self::LmHeadGemvNvfp4F32 => Some(KernelId::LmHeadGemvNvfp4F32),
+            Self::RmsNormBf16Centered
+            | Self::ResidualAddRmsNormBf16
+            | Self::SwiGluBf16
+            | Self::AttnGateBf16 => None,
         }
     }
 
@@ -255,6 +271,8 @@ impl MuseKernelId {
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
             Self::SwiGluI8Dequant => &["swiglu_nvfp4"],
             Self::TokenEmbdLookupNvfp4 | Self::LmHeadGemvNvfp4F32 => &["embed_lmhead"],
+            Self::RmsNormBf16Centered | Self::ResidualAddRmsNormBf16 => &["rmsnorm_rope"],
+            Self::SwiGluBf16 | Self::AttnGateBf16 => &["swiglu_nvfp4"],
         }
     }
 }
@@ -290,6 +308,7 @@ impl MuseArgSpec {
 pub enum MuseStepTag {
     AttnNorm,
     QProj,
+    AttnGateProj,
     KProj,
     VProj,
     RopeQ,
@@ -298,12 +317,15 @@ pub enum MuseStepTag {
     KvStageFar,
     SwaAttn,
     GlobalAttn,
+    AttnGate,
     OProj,
+    PostAttnNorm,
     FfnNorm,
     GateProj,
     UpProj,
     SwiGlu,
     DownProj,
+    PostFfwNorm,
 }
 
 /// 1개 커널 디스패치 스텝(고정 크기, 힙 할당 없음).
@@ -451,6 +473,7 @@ pub struct MuseExecConfig {
     pub kv_meta_bytes: u32,
     pub rope_theta: f32,
     pub eps: f32,
+    pub post_norm_eps: f32,
     pub swa_window: u32,
 }
 
@@ -467,6 +490,7 @@ impl Default for MuseExecConfig {
             kv_meta_bytes: MUSE_KV_META_BYTES,
             rope_theta: MUSE_ROPE_THETA,
             eps: MUSE_RMSNORM_EPS,
+            post_norm_eps: MUSE_POST_NORM_EPS,
             swa_window: MUSE_SWA_WINDOW,
         }
     }
@@ -509,6 +533,9 @@ impl MuseExecConfig {
         if !self.eps.is_finite() || self.eps < 0.0 {
             return err("rmsnorm eps는 0 이상의 유한값");
         }
+        if !self.post_norm_eps.is_finite() || self.post_norm_eps < 0.0 {
+            return err("post_norm_eps는 0 이상의 유한값");
+        }
         if let MuseLayerKind::Swa { window } = kind {
             if window == 0 {
                 return err("SWA window는 1 이상");
@@ -544,16 +571,6 @@ const ARGS_RMSNORM: [MuseArgSpec; 6] = [
     MuseArgSpec::new("x", MuseArgType::Ptr),
     MuseArgSpec::new("weight", MuseArgType::Ptr),
     MuseArgSpec::new("out", MuseArgType::Ptr),
-    MuseArgSpec::new("rows", MuseArgType::I32),
-    MuseArgSpec::new("cols", MuseArgType::I32),
-    MuseArgSpec::new("eps", MuseArgType::F32),
-];
-
-const ARGS_RMSNORM_I8: [MuseArgSpec; 7] = [
-    MuseArgSpec::new("x", MuseArgType::Ptr),
-    MuseArgSpec::new("weight", MuseArgType::Ptr),
-    MuseArgSpec::new("out_q", MuseArgType::Ptr),
-    MuseArgSpec::new("out_scale", MuseArgType::Ptr),
     MuseArgSpec::new("rows", MuseArgType::I32),
     MuseArgSpec::new("cols", MuseArgType::I32),
     MuseArgSpec::new("eps", MuseArgType::F32),
@@ -651,14 +668,27 @@ const ARGS_ATTN_GLOBAL: [MuseArgSpec; 15] = [
     MuseArgSpec::new("cell_bytes", MuseArgType::I32),
 ];
 
-const ARGS_SWIGLU: [MuseArgSpec; 7] = [
+const ARGS_RESIDUAL_POSTNORM: [MuseArgSpec; 6] = [
+    MuseArgSpec::new("residual", MuseArgType::Ptr),
+    MuseArgSpec::new("branch", MuseArgType::Ptr),
+    MuseArgSpec::new("weight", MuseArgType::Ptr),
+    MuseArgSpec::new("rows", MuseArgType::I32),
+    MuseArgSpec::new("cols", MuseArgType::I32),
+    MuseArgSpec::new("eps", MuseArgType::F32),
+];
+
+const ARGS_ATTN_GATE: [MuseArgSpec; 4] = [
+    MuseArgSpec::new("attn", MuseArgType::Ptr),
+    MuseArgSpec::new("gate", MuseArgType::Ptr),
+    MuseArgSpec::new("out", MuseArgType::Ptr),
+    MuseArgSpec::new("n", MuseArgType::I32),
+];
+
+const ARGS_SWIGLU_BF16: [MuseArgSpec; 4] = [
     MuseArgSpec::new("gate", MuseArgType::Ptr),
     MuseArgSpec::new("up", MuseArgType::Ptr),
     MuseArgSpec::new("out", MuseArgType::Ptr),
-    MuseArgSpec::new("rows", MuseArgType::I32),
-    MuseArgSpec::new("cols", MuseArgType::I32),
-    MuseArgSpec::new("s_a", MuseArgType::F32),
-    MuseArgSpec::new("s_w", MuseArgType::F32),
+    MuseArgSpec::new("n", MuseArgType::I32),
 ];
 
 const EMPTY_STEP: MuseStepTrace = MuseStepTrace {
@@ -792,28 +822,35 @@ pub fn build_layer_dispatch_trace_with_config(
         steps: [EMPTY_STEP; MAX_LAYER_STEPS],
     };
 
-    // 1. attn RMSNorm (BF16)
-    let (g, b, s) = launch_1d(rmsnorm_bf16_launch(
+    // 1. attn pre-RMSNorm (BF16, centered 1+w)
+    let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
         rows as usize,
         cfg.hidden_size as usize,
         cfg.eps,
     )?);
     push_step(
         &mut trace,
-        MuseKernelId::RmsNormBf16,
+        MuseKernelId::RmsNormBf16Centered,
         MuseStepTag::AttnNorm,
         g,
         b,
-        s,
+        sh,
         &ARGS_RMSNORM,
     )?;
 
-    // 2. Q/K/V NVFP4 GEMV(M=1) 또는 verify(M=17)
+    // 2. Q/G/K/V NVFP4 GEMV(M=1) 또는 verify(M=17)
     let q_dim = cfg.num_q_heads * cfg.head_dim;
     let kv_dim = cfg.num_kv_heads * cfg.head_dim;
     push_projection_step(
         &mut trace,
         MuseStepTag::QProj,
+        rows,
+        q_dim,
+        cfg.hidden_size,
+    )?;
+    push_projection_step(
+        &mut trace,
+        MuseStepTag::AttnGateProj,
         rows,
         q_dim,
         cfg.hidden_size,
@@ -833,7 +870,7 @@ pub fn build_layer_dispatch_trace_with_config(
         cfg.hidden_size,
     )?;
 
-    // 3. SWA 레이어: Q/K NeoX RoPE (FP16)
+    // 3. SWA 레이어: Q/K NeoX RoPE (BF16)
     if let MuseLayerKind::Swa { window } = kind {
         let _ = window;
         let (gq, bq, sq) = launch_1d(neox_rope_f16_launch(
@@ -948,7 +985,25 @@ pub fn build_layer_dispatch_trace_with_config(
         }
     }
 
-    // 7. O-proj
+    // 7. Gated attention: attn_out *= sigmoid(attn_gate_out)
+    let gate_elems = rows
+        .checked_mul(q_dim)
+        .ok_or_else(|| MuseExecError::InvalidConfig("attn gate 원소 수 오버플로".into()))?;
+    let gate_grid = gate_elems
+        .checked_add(SWIGLU_BLOCK_X - 1)
+        .ok_or_else(|| MuseExecError::InvalidConfig("attn gate grid 오버플로".into()))?
+        / SWIGLU_BLOCK_X;
+    push_step(
+        &mut trace,
+        MuseKernelId::AttnGateBf16,
+        MuseStepTag::AttnGate,
+        [gate_grid, 1, 1],
+        [SWIGLU_BLOCK_X, 1, 1],
+        0,
+        &ARGS_ATTN_GATE,
+    )?;
+
+    // 8. O-proj (gated attention -> hidden branch)
     push_projection_step(
         &mut trace,
         MuseStepTag::OProj,
@@ -957,23 +1012,39 @@ pub fn build_layer_dispatch_trace_with_config(
         q_dim,
     )?;
 
-    // 8. FFN RMSNorm → INT8
-    let (g, b, s) = launch_1d(rmsnorm_to_i8_launch(
+    // 9. post_attention_norm(branch, post_eps, 1+w) + residual add
+    let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
+        rows as usize,
+        cfg.hidden_size as usize,
+        cfg.post_norm_eps,
+    )?);
+    push_step(
+        &mut trace,
+        MuseKernelId::ResidualAddRmsNormBf16,
+        MuseStepTag::PostAttnNorm,
+        g,
+        b,
+        sh,
+        &ARGS_RESIDUAL_POSTNORM,
+    )?;
+
+    // 10. FFN pre-RMSNorm (BF16, centered 1+w)
+    let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
         rows as usize,
         cfg.hidden_size as usize,
         cfg.eps,
     )?);
     push_step(
         &mut trace,
-        MuseKernelId::RmsNormToI8,
+        MuseKernelId::RmsNormBf16Centered,
         MuseStepTag::FfnNorm,
         g,
         b,
-        s,
-        &ARGS_RMSNORM_I8,
+        sh,
+        &ARGS_RMSNORM,
     )?;
 
-    // 9. Gate/Up
+    // 11. Gate/Up NVFP4 GEMV -> BF16
     push_projection_step(
         &mut trace,
         MuseStepTag::GateProj,
@@ -989,29 +1060,47 @@ pub fn build_layer_dispatch_trace_with_config(
         cfg.hidden_size,
     )?;
 
-    // 10. SwiGLU INT8 dequant → BF16
-    let swiglu_grid_x = cfg
-        .intermediate_size
+    // 12. BF16 SwiGLU (SiLU(gate) * up)
+    let swiglu_elems = rows.checked_mul(cfg.intermediate_size).ok_or_else(|| {
+        MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
+    })?;
+    let swiglu_grid_x = swiglu_elems
         .checked_add(SWIGLU_BLOCK_X - 1)
         .ok_or_else(|| MuseExecError::InvalidConfig("SwiGLU grid 오버플로".into()))?
         / SWIGLU_BLOCK_X;
     push_step(
         &mut trace,
-        MuseKernelId::SwiGluI8Dequant,
+        MuseKernelId::SwiGluBf16,
         MuseStepTag::SwiGlu,
-        [swiglu_grid_x, rows, 1],
+        [swiglu_grid_x, 1, 1],
         [SWIGLU_BLOCK_X, 1, 1],
         0,
-        &ARGS_SWIGLU,
+        &ARGS_SWIGLU_BF16,
     )?;
 
-    // 11. Down-proj
+    // 13. Down-proj -> hidden branch
     push_projection_step(
         &mut trace,
         MuseStepTag::DownProj,
         rows,
         cfg.hidden_size,
         cfg.intermediate_size,
+    )?;
+
+    // 14. post_ffw_norm(branch, post_eps, 1+w) + residual add
+    let (g, b, sh) = launch_1d(rmsnorm_bf16_launch(
+        rows as usize,
+        cfg.hidden_size as usize,
+        cfg.post_norm_eps,
+    )?);
+    push_step(
+        &mut trace,
+        MuseKernelId::ResidualAddRmsNormBf16,
+        MuseStepTag::PostFfwNorm,
+        g,
+        b,
+        sh,
+        &ARGS_RESIDUAL_POSTNORM,
     )?;
 
     trace.validate()?;
@@ -1051,10 +1140,11 @@ pub enum MuseProjection {
     Gate = 4,
     Up = 5,
     Down = 6,
+    AttnGate = 7,
 }
 
 /// 투영 슬롯 수.
-pub const MUSE_PROJECTION_COUNT: usize = 7;
+pub const MUSE_PROJECTION_COUNT: usize = 8;
 
 /// 1레이어 실행에 필요한 디바이스 포인터/스칼라 바인딩.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1080,7 +1170,8 @@ pub struct MuseLayerBindings {
     pub far_host: u64,
     pub far_stage: u64,
     pub kv_scratch: u64,
-    pub attn_q: u64,
+    /// 어텐션 sigmoid 게이트 투영(`attn_qgkv`의 gate 행 슬라이스) 출력.
+    pub attn_gate_out: u64,
     pub attn_out: u64,
     pub ffn_norm_in: u64,
     pub ffn_norm_weight: u64,
@@ -1138,7 +1229,7 @@ impl Default for MuseLayerBindings {
             far_host: 0,
             far_stage: 0,
             kv_scratch: 0,
-            attn_q: 0,
+            attn_gate_out: 0,
             attn_out: 0,
             ffn_norm_in: 0,
             ffn_norm_weight: 0,
@@ -1205,7 +1296,7 @@ impl MuseLayerBindings {
             ("k_rope_in", self.k_rope_in),
             ("k_rope_out", self.k_rope_out),
             ("v_in", self.v_in),
-            ("attn_q", self.attn_q),
+            ("attn_gate_out", self.attn_gate_out),
             ("attn_out", self.attn_out),
             ("ffn_norm_in", self.ffn_norm_in),
             ("ffn_norm_q", self.ffn_norm_q),
@@ -1268,11 +1359,21 @@ impl MuseLayerBindings {
                     require("attn_norm_out", self.attn_norm_out)?;
                 }
                 MuseStepTag::QProj => proj_check(MuseProjection::Q)?,
+                MuseStepTag::AttnGateProj => proj_check(MuseProjection::AttnGate)?,
                 MuseStepTag::KProj => proj_check(MuseProjection::K)?,
                 MuseStepTag::VProj => proj_check(MuseProjection::V)?,
+                MuseStepTag::AttnGate => {
+                    require("attn_out", self.attn_out)?;
+                    require("attn_gate_out", self.attn_gate_out)?;
+                }
                 MuseStepTag::OProj => {
                     require("attn_out", self.attn_out)?;
                     proj_check(MuseProjection::O)?
+                }
+                MuseStepTag::PostAttnNorm => {
+                    require("attn_norm_in", self.attn_norm_in)?;
+                    require("ffn_norm_in", self.ffn_norm_in)?;
+                    require("post_attention_norm_weight", self.post_attention_norm_weight)?;
                 }
                 MuseStepTag::RopeQ => {
                     require("q_rope_in", self.q_rope_in)?;
@@ -1317,10 +1418,9 @@ impl MuseLayerBindings {
                     require("ancestor_mask", self.ancestor_mask)?;
                 }
                 MuseStepTag::FfnNorm => {
-                    require("ffn_norm_in", self.ffn_norm_in)?;
+                    require("attn_norm_in", self.attn_norm_in)?;
                     require("ffn_norm_weight", self.ffn_norm_weight)?;
                     require("ffn_norm_q", self.ffn_norm_q)?;
-                    require("ffn_norm_scale", self.ffn_norm_scale)?;
                 }
                 MuseStepTag::GateProj => proj_check(MuseProjection::Gate)?,
                 MuseStepTag::UpProj => proj_check(MuseProjection::Up)?,
@@ -1329,6 +1429,11 @@ impl MuseLayerBindings {
                     require("gate_i32", self.gate_i32)?;
                     require("up_i32", self.up_i32)?;
                     require("swiglu_out", self.swiglu_out)?;
+                }
+                MuseStepTag::PostFfwNorm => {
+                    require("attn_norm_in", self.attn_norm_in)?;
+                    require("ffn_norm_in", self.ffn_norm_in)?;
+                    require("post_ffw_norm_weight", self.post_ffw_norm_weight)?;
                 }
             }
         }
@@ -1351,8 +1456,6 @@ pub fn qgkv_projection_bindings(
             "attn_qgkv 차원 계약 오류".into(),
         ));
     }
-    let packed_row = u64::from(hidden_size) / 2;
-    let scale_row = u64::from(hidden_size) / 16;
     let starts = [
         0u64,
         2u64 * u64::from(q_dim),
@@ -1360,22 +1463,50 @@ pub fn qgkv_projection_bindings(
     ];
     let mut out = [*base; 3];
     for (idx, row_start) in starts.into_iter().enumerate() {
-        let packed_off = row_start
-            .checked_mul(packed_row)
-            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv packed 오프셋 오버플로".into()))?;
-        let scale_off = row_start
-            .checked_mul(scale_row)
-            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv scale 오프셋 오버플로".into()))?;
-        out[idx].packed = base
-            .packed
-            .checked_add(packed_off)
-            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv packed 포인터 오버플로".into()))?;
-        out[idx].scales = base
-            .scales
-            .checked_add(scale_off)
-            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv scales 포인터 오버플로".into()))?;
+        out[idx] = projection_binding_at_row(base, hidden_size, row_start)?;
     }
     Ok(out)
+}
+
+/// 융합 `attn_qgkv` 행 스택 `[Q | gate | K | V]`에서 attention gate(G) 투영
+/// 바인딩을 `row_start = q_dim`으로 분리한다.
+pub fn qgkv_attn_gate_binding(
+    base: &MuseProjBinding,
+    hidden_size: u32,
+    q_dim: u32,
+) -> Result<MuseProjBinding, MuseExecError> {
+    if hidden_size == 0 || hidden_size % 16 != 0 || q_dim == 0 {
+        return Err(MuseExecError::InvalidConfig(
+            "attn_qgkv gate 차원 계약 오류".into(),
+        ));
+    }
+    projection_binding_at_row(base, hidden_size, u64::from(q_dim))
+}
+
+fn projection_binding_at_row(
+    base: &MuseProjBinding,
+    hidden_size: u32,
+    row_start: u64,
+) -> Result<MuseProjBinding, MuseExecError> {
+    let packed_row = u64::from(hidden_size) / 2;
+    let scale_row = u64::from(hidden_size) / 16;
+    let packed_off = row_start
+        .checked_mul(packed_row)
+        .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv packed 오프셋 오버플로".into()))?;
+    let scale_off = row_start
+        .checked_mul(scale_row)
+        .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv scale 오프셋 오버플로".into()))?;
+    Ok(MuseProjBinding {
+        packed: base
+            .packed
+            .checked_add(packed_off)
+            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv packed 포인터 오프셋 오버플로".into()))?,
+        scales: base
+            .scales
+            .checked_add(scale_off)
+            .ok_or_else(|| MuseExecError::InvalidConfig("attn_qgkv scales 포인터 오프셋 오버플로".into()))?,
+        ..*base
+    })
 }
 
 fn binding_in_range(ptr: u64, base: u64, end: u64) -> bool {
@@ -1499,11 +1630,15 @@ impl<'a> MuseModules<'a> {
         match kernel {
             MuseKernelId::RmsNormBf16
             | MuseKernelId::RmsNormToI8
-            | MuseKernelId::NeoXRoPeF16 => &self.rmsnorm,
+            | MuseKernelId::NeoXRoPeF16
+            | MuseKernelId::RmsNormBf16Centered
+            | MuseKernelId::ResidualAddRmsNormBf16 => &self.rmsnorm,
             MuseKernelId::Nvfp4GemvM1 | MuseKernelId::Nvfp4VerifyM17 => &self.gemv,
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
-            MuseKernelId::SwiGluI8Dequant => &self.swiglu,
+            MuseKernelId::SwiGluI8Dequant
+            | MuseKernelId::SwiGluBf16
+            | MuseKernelId::AttnGateBf16 => &self.swiglu,
             MuseKernelId::TokenEmbdLookupNvfp4 | MuseKernelId::LmHeadGemvNvfp4F32 => {
                 &self.embed_lmhead
             }
@@ -1886,6 +2021,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_f32(&mut words, 5, eps);
             }
             MuseStepTag::QProj
+            | MuseStepTag::AttnGateProj
             | MuseStepTag::KProj
             | MuseStepTag::VProj
             | MuseStepTag::OProj
@@ -1989,23 +2125,52 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 13, step_meta.max_pos as i32);
                 set_i32(&mut words, 14, cell_bytes);
             }
+            MuseStepTag::AttnGate => {
+                let elems = rows
+                    .checked_mul(cfg.num_q_heads as i32)
+                    .and_then(|v| v.checked_mul(cfg.head_dim as i32))
+                    .ok_or_else(|| {
+                        MuseExecError::InvalidConfig("attn gate 원소 수 오버플로".into())
+                    })?;
+                set_ptr(&mut words, 0, bindings.attn_out);
+                set_ptr(&mut words, 1, bindings.attn_gate_out);
+                set_ptr(&mut words, 2, bindings.attn_out);
+                set_i32(&mut words, 3, elems);
+            }
+            MuseStepTag::PostAttnNorm => {
+                set_ptr(&mut words, 0, bindings.attn_norm_in);
+                set_ptr(&mut words, 1, bindings.ffn_norm_in);
+                set_ptr(&mut words, 2, bindings.post_attention_norm_weight);
+                set_i32(&mut words, 3, rows);
+                set_i32(&mut words, 4, cfg.hidden_size as i32);
+                set_f32(&mut words, 5, cfg.post_norm_eps);
+            }
             MuseStepTag::FfnNorm => {
-                set_ptr(&mut words, 0, bindings.ffn_norm_in);
+                set_ptr(&mut words, 0, bindings.attn_norm_in);
                 set_ptr(&mut words, 1, bindings.ffn_norm_weight);
                 set_ptr(&mut words, 2, bindings.ffn_norm_q);
-                set_ptr(&mut words, 3, bindings.ffn_norm_scale);
-                set_i32(&mut words, 4, rows);
-                set_i32(&mut words, 5, cfg.hidden_size as i32);
-                set_f32(&mut words, 6, eps);
+                set_i32(&mut words, 3, rows);
+                set_i32(&mut words, 4, cfg.hidden_size as i32);
+                set_f32(&mut words, 5, eps);
             }
             MuseStepTag::SwiGlu => {
+                let elems = rows
+                    .checked_mul(cfg.intermediate_size as i32)
+                    .ok_or_else(|| {
+                        MuseExecError::InvalidConfig("SwiGLU 원소 수 오버플로".into())
+                    })?;
                 set_ptr(&mut words, 0, bindings.gate_i32);
                 set_ptr(&mut words, 1, bindings.up_i32);
                 set_ptr(&mut words, 2, bindings.swiglu_out);
+                set_i32(&mut words, 3, elems);
+            }
+            MuseStepTag::PostFfwNorm => {
+                set_ptr(&mut words, 0, bindings.attn_norm_in);
+                set_ptr(&mut words, 1, bindings.ffn_norm_in);
+                set_ptr(&mut words, 2, bindings.post_ffw_norm_weight);
                 set_i32(&mut words, 3, rows);
-                set_i32(&mut words, 4, cfg.intermediate_size as i32);
-                set_f32(&mut words, 5, bindings.s_a);
-                set_f32(&mut words, 6, bindings.s_w);
+                set_i32(&mut words, 4, cfg.hidden_size as i32);
+                set_f32(&mut words, 5, cfg.post_norm_eps);
             }
         }
 
@@ -2035,6 +2200,7 @@ impl<'a> MuseGpuSession<'a> {
 fn projection_slot(tag: MuseStepTag) -> MuseProjection {
     match tag {
         MuseStepTag::QProj => MuseProjection::Q,
+        MuseStepTag::AttnGateProj => MuseProjection::AttnGate,
         MuseStepTag::KProj => MuseProjection::K,
         MuseStepTag::VProj => MuseProjection::V,
         MuseStepTag::OProj => MuseProjection::O,
@@ -2047,7 +2213,9 @@ fn projection_slot(tag: MuseStepTag) -> MuseProjection {
 
 fn projection_shape(slot: MuseProjection, cfg: &MuseExecConfig) -> (u32, u32) {
     match slot {
-        MuseProjection::Q => (cfg.num_q_heads * cfg.head_dim, cfg.hidden_size),
+        MuseProjection::Q | MuseProjection::AttnGate => {
+            (cfg.num_q_heads * cfg.head_dim, cfg.hidden_size)
+        }
         MuseProjection::K | MuseProjection::V => {
             (cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size)
         }
@@ -2140,42 +2308,48 @@ mod tests {
         )
         .unwrap();
         swa.validate().unwrap();
-        assert_eq!(swa.step_count as usize, 14);
-        assert!(swa.contains_kernel(MuseKernelId::RmsNormBf16));
+        assert_eq!(swa.step_count as usize, 18);
+        assert!(swa.contains_kernel(MuseKernelId::RmsNormBf16Centered));
         assert!(swa.contains_kernel(MuseKernelId::Nvfp4GemvM1));
         assert!(swa.contains_kernel(MuseKernelId::NeoXRoPeF16));
         assert!(swa.contains_kernel(MuseKernelId::KvAppendInt8));
         assert!(swa.contains_kernel(MuseKernelId::AttnSwaDecodeI8));
-        assert!(swa.contains_kernel(MuseKernelId::RmsNormToI8));
-        assert!(swa.contains_kernel(MuseKernelId::SwiGluI8Dequant));
+        assert!(swa.contains_kernel(MuseKernelId::AttnGateBf16));
+        assert!(swa.contains_kernel(MuseKernelId::ResidualAddRmsNormBf16));
+        assert!(swa.contains_kernel(MuseKernelId::SwiGluBf16));
         assert!(!swa.contains_kernel(MuseKernelId::KvStageFar2d));
         assert!(!swa.contains_kernel(MuseKernelId::AttnGlobalNopeI8));
 
-        // 단계 순서: norm → QKV → RoPE → kv_append → attn → O → ffn_norm → Gate/Up → SwiGLU → Down
+        // 단계 순서: pre-norm → Q/G/K/V → RoPE → kv_append → attn → gate → O
+        // → post_attn_norm+residual → ffn_norm → Gate/Up → SwiGLU → Down → post_ffw_norm+residual
         let tags: Vec<MuseStepTag> = swa.step_list().iter().map(|s| s.tag).collect();
         assert_eq!(
             tags,
             vec![
                 MuseStepTag::AttnNorm,
                 MuseStepTag::QProj,
+                MuseStepTag::AttnGateProj,
                 MuseStepTag::KProj,
                 MuseStepTag::VProj,
                 MuseStepTag::RopeQ,
                 MuseStepTag::RopeK,
                 MuseStepTag::KvAppend,
                 MuseStepTag::SwaAttn,
+                MuseStepTag::AttnGate,
                 MuseStepTag::OProj,
+                MuseStepTag::PostAttnNorm,
                 MuseStepTag::FfnNorm,
                 MuseStepTag::GateProj,
                 MuseStepTag::UpProj,
                 MuseStepTag::SwiGlu,
                 MuseStepTag::DownProj,
+                MuseStepTag::PostFfwNorm,
             ]
         );
 
         let global_near = build_layer_dispatch_trace(MuseLayerKind::GlobalNoPe, &meta).unwrap();
         global_near.validate().unwrap();
-        assert_eq!(global_near.step_count as usize, 12);
+        assert_eq!(global_near.step_count as usize, 16);
         assert!(global_near.contains_kernel(MuseKernelId::AttnGlobalNopeI8));
         assert!(!global_near.contains_kernel(MuseKernelId::NeoXRoPeF16));
         assert!(!global_near.contains_kernel(MuseKernelId::KvStageFar2d));
@@ -2183,7 +2357,7 @@ mod tests {
 
         // 커널 인자 레이아웃 확인
         let norm = swa.step_by_tag(MuseStepTag::AttnNorm).unwrap();
-        assert_eq!(norm.symbol, "rmsnorm_bf16_kernel");
+        assert_eq!(norm.symbol, "rmsnorm_bf16_centered_kernel");
         assert_eq!(norm.arg_layout().len(), 6);
         assert_eq!(norm.block, [RMSNORM_BLOCK_THREADS, 1, 1]);
         assert_eq!(norm.shared_mem_bytes, RMSNORM_SHARED_BYTES);
@@ -2207,7 +2381,7 @@ mod tests {
         let near_meta = StepMeta::single(MUSE_NEAR_CELLS - 1);
         let near = build_layer_dispatch_trace(MuseLayerKind::GlobalNoPe, &near_meta).unwrap();
         assert!(!near.uses_far_stage);
-        assert_eq!(near.step_count as usize, 12);
+        assert_eq!(near.step_count as usize, 16);
         assert!(!near.contains_kernel(MuseKernelId::KvStageFar2d));
         let attn_near = near.step_by_tag(MuseStepTag::GlobalAttn).unwrap();
         assert_eq!(attn_near.grid, [1, MUSE_NUM_Q_HEADS, 1]);
@@ -2223,14 +2397,14 @@ mod tests {
         )
         .unwrap();
         assert!(boundary.uses_far_stage);
-        assert_eq!(boundary.step_count as usize, 13);
+        assert_eq!(boundary.step_count as usize, 17);
 
         // 256K: far stage 활성, 고정 capacity 그리드
         let far_meta = StepMeta::single(262_144 - 1);
         let far = build_layer_dispatch_trace(MuseLayerKind::GlobalNoPe, &far_meta).unwrap();
         far.validate().unwrap();
         assert!(far.uses_far_stage);
-        assert_eq!(far.step_count as usize, 13);
+        assert_eq!(far.step_count as usize, 17);
         let stage = far.step_by_tag(MuseStepTag::KvStageFar).unwrap();
         assert_eq!(stage.kernel, MuseKernelId::KvStageFar2d);
         assert_eq!(stage.symbol, "kv_stage_far_2d_kernel");
@@ -2262,14 +2436,15 @@ mod tests {
             .iter()
             .filter(|s| s.kernel == MuseKernelId::Nvfp4GemvM1)
             .collect();
-        assert_eq!(proj_steps.len(), 7);
+        assert_eq!(proj_steps.len(), 8);
         assert_eq!(proj_steps[0].grid, [MUSE_Q_DIM, 1, 1]); // Q
-        assert_eq!(proj_steps[1].grid, [256, 1, 1]); // K
-        assert_eq!(proj_steps[2].grid, [256, 1, 1]); // V
-        assert_eq!(proj_steps[3].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // O
-        assert_eq!(proj_steps[4].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Gate
-        assert_eq!(proj_steps[5].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Up
-        assert_eq!(proj_steps[6].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // Down
+        assert_eq!(proj_steps[1].grid, [MUSE_Q_DIM, 1, 1]); // AttnGate
+        assert_eq!(proj_steps[2].grid, [256, 1, 1]); // K
+        assert_eq!(proj_steps[3].grid, [256, 1, 1]); // V
+        assert_eq!(proj_steps[4].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // O
+        assert_eq!(proj_steps[5].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Gate
+        assert_eq!(proj_steps[6].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Up
+        assert_eq!(proj_steps[7].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // Down
         assert!(proj_steps.iter().all(|s| s.arg_layout().len() == 7));
         assert_eq!(proj_steps[0].symbol, "nvfp4_gemv_m1_lut_kernel");
 
@@ -2285,7 +2460,7 @@ mod tests {
             .iter()
             .filter(|s| s.kernel == MuseKernelId::Nvfp4VerifyM17)
             .collect();
-        assert_eq!(verify_steps.len(), 7);
+        assert_eq!(verify_steps.len(), 8);
         assert!(verify_steps.iter().all(|s| s.arg_layout().len() == 8));
         assert_eq!(verify_steps[0].symbol, "nvfp4_verify_m17_lut_kernel");
         let attn = m17.step_by_tag(MuseStepTag::GlobalAttn).unwrap();
@@ -2372,6 +2547,10 @@ mod tests {
         );
         assert_eq!(out[1].packed + u64::from(kv_dim) * packed_row, out[2].packed);
         assert!(out.iter().all(|p| p.tensor_scale == 0.75));
+        let gate = qgkv_attn_gate_binding(&base, hidden, q_dim).unwrap();
+        assert_eq!(gate.packed, base.packed + u64::from(q_dim) * packed_row);
+        assert_eq!(gate.scales, base.scales + u64::from(q_dim) * scale_row);
+        assert_eq!(gate.tensor_scale, 0.75);
         // 실제 attn_qgkv [6656,8704] byte_len 경계와 일치(16B 그룹 정렬).
         assert_eq!(u64::from(kv_dim) * packed_row, 256 * 3328);
         assert_eq!(u64::from(kv_dim) * scale_row, 256 * 416);
@@ -2435,8 +2614,12 @@ mod tests {
         .unwrap();
         for step in swa.step_list() {
             let expected = match step.tag {
-                MuseStepTag::AttnNorm => 6,
+                MuseStepTag::AttnNorm
+                | MuseStepTag::PostAttnNorm
+                | MuseStepTag::FfnNorm
+                | MuseStepTag::PostFfwNorm => 6,
                 MuseStepTag::QProj
+                | MuseStepTag::AttnGateProj
                 | MuseStepTag::KProj
                 | MuseStepTag::VProj
                 | MuseStepTag::OProj
@@ -2448,8 +2631,7 @@ mod tests {
                 MuseStepTag::KvStageFar => 8,
                 MuseStepTag::SwaAttn => 14,
                 MuseStepTag::GlobalAttn => 15,
-                MuseStepTag::FfnNorm => 7,
-                MuseStepTag::SwiGlu => 7,
+                MuseStepTag::AttnGate | MuseStepTag::SwiGlu => 4,
             };
             assert_eq!(step.arg_count as usize, expected, "tag {:?}", step.tag);
         }
@@ -2484,6 +2666,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_muse_kernel_symbols_exist_in_cuda_sources() {
+        let rms = include_str!("../../../kernels/sm86/rmsnorm_rope.cu");
+        assert!(rms.contains("extern \"C\" __global__ void rmsnorm_bf16_centered_kernel"));
+        assert!(rms.contains(
+            "extern \"C\" __global__ void residual_add_rmsnorm_centered_bf16_kernel"
+        ));
+        let sw = include_str!("../../../kernels/sm86/swiglu_nvfp4.cu");
+        assert!(sw.contains("extern \"C\" __global__ void swiglu_bf16_kernel"));
+        assert!(sw.contains("extern \"C\" __global__ void attn_gate_bf16_kernel"));
+        let embed = include_str!("../../../kernels/sm86/embed_lmhead.cu");
+        assert!(embed.contains("srow[g]) & 0x7Fu"));
+    }
+
     fn fixture_bindings() -> MuseLayerBindings {
         let mut b = MuseLayerBindings::default();
         b.scratch_base = 0x2_0000_0000;
@@ -2502,7 +2698,7 @@ mod tests {
         b.k_rope_in = s(6);
         b.k_rope_out = s(7);
         b.v_in = s(8);
-        b.attn_q = s(9);
+        b.attn_gate_out = s(9);
         b.attn_out = s(10);
         b.ffn_norm_in = s(11);
         b.ffn_norm_q = s(12);
@@ -2518,7 +2714,9 @@ mod tests {
         b.far_kv = b.kv_base + 0x500;
         b.far_host = b.pinned_base + 0x100;
         b.attn_norm_weight = 0x4_0000_0000;
+        b.post_attention_norm_weight = 0x4_0000_0080;
         b.ffn_norm_weight = 0x4_0000_0100;
+        b.post_ffw_norm_weight = 0x4_0000_0180;
         for slot in 0..MUSE_PROJECTION_COUNT {
             b.projections[slot].packed = 0x5_0000_0000 + slot as u64 * 0x1000;
             b.projections[slot].scales = 0x6_0000_0000 + slot as u64 * 0x1000;

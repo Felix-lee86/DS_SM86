@@ -37,9 +37,9 @@ use crate::driver::{
     CUcontext, CudaDriver, CudaError, CudaStream, DeviceBuf, CU_STREAM_NON_BLOCKING,
 };
 use crate::muse_gpu_exec::{
-    qgkv_projection_bindings, MuseLayerBindings, MuseProjBinding, MuseProjection, MUSE_HEAD_DIM,
-    MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE, MUSE_NUM_KV_HEADS, MUSE_NUM_LAYERS,
-    MUSE_PROJECTION_COUNT,
+    qgkv_attn_gate_binding, qgkv_projection_bindings, MuseLayerBindings, MuseProjBinding,
+    MuseProjection, MUSE_HEAD_DIM, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE, MUSE_NUM_KV_HEADS,
+    MUSE_NUM_LAYERS, MUSE_PROJECTION_COUNT,
 };
 
 /// Muse Glimmer 1.5 임베딩/LM-head 행 수(논리 어휘 202,048을 128행 타일로 0 패딩).
@@ -294,12 +294,15 @@ pub struct MuseLayerTensors {
 }
 
 impl MuseLayerTensors {
-    /// 투영 슬롯(`Q/K/V/O/Gate/Up/Down`)에 대응하는 텐서 매핑.
+    /// 투영 슬롯(`Q/gate/K/V/O/Gate/Up/Down`)에 대응하는 텐서 매핑.
     ///
-    /// 실제 스키마에서 `Q/K/V`는 `attn_qgkv.weight` 하나로 융합되어 있다.
+    /// 실제 스키마에서 `Q/gate/K/V`는 `attn_qgkv.weight` 하나로 융합되어 있다.
     pub fn projection(&self, slot: MuseProjection) -> &MuseTensorRegion {
         match slot {
-            MuseProjection::Q | MuseProjection::K | MuseProjection::V => &self.attn_qgkv,
+            MuseProjection::Q
+            | MuseProjection::AttnGate
+            | MuseProjection::K
+            | MuseProjection::V => &self.attn_qgkv,
             MuseProjection::O => &self.attn_output,
             MuseProjection::Gate => &self.ffn_gate,
             MuseProjection::Up => &self.ffn_up,
@@ -885,10 +888,93 @@ fn load_region<'a>(
     let alloc = usize::try_from(region.vram_bytes)
         .map_err(|_| MuseWeightsError::AllocationTooLarge(region.vram_bytes))?;
     let buf = driver.mem_alloc(alloc)?;
-    buf.copy_from_host(&bytes[..needed], stream)?;
     let ptr = buf.as_raw();
+    match region.storage {
+        MuseTensorStorage::NvFp4 => {
+            let payload_len = usize::try_from(region.payload_bytes).map_err(|_| {
+                MuseWeightsError::AllocationTooLarge(region.payload_bytes)
+            })?;
+            let scales_len = usize::try_from(region.scales_bytes).map_err(|_| {
+                MuseWeightsError::AllocationTooLarge(region.scales_bytes)
+            })?;
+            let rows = *region.shape.last().ok_or_else(|| {
+                MuseWeightsError::InvalidSpec(format!("{}: NVFP4 shape 누락", region.name))
+            })?;
+            let k = *region.shape.first().ok_or_else(|| {
+                MuseWeightsError::InvalidSpec(format!("{}: NVFP4 K 차원 누락", region.name))
+            })?;
+            if k % 16 != 0 {
+                return Err(MuseWeightsError::InvalidSpec(format!(
+                    "{}: NVFP4 K={k}가 그룹 16의 배수가 아님",
+                    region.name
+                )));
+            }
+            let untiled =
+                untile_nvfp4_scales(&bytes[payload_len..needed], rows, k / 16, &region.name)?;
+            if untiled.len() != scales_len || payload_len + scales_len != needed {
+                return Err(MuseWeightsError::InvalidSpec(format!(
+                    "{}: NVFP4 payload/scale 크기 불일치",
+                    region.name
+                )));
+            }
+            buf.copy_from_host(&bytes[..payload_len], stream)?;
+            driver.memcpy_h2d_async_at(ptr + region.payload_bytes, &untiled, stream)?;
+        }
+        MuseTensorStorage::Bf16 | MuseTensorStorage::F32 => {
+            buf.copy_from_host(&bytes[..needed], stream)?;
+        }
+    }
     buffers.push(buf);
     Ok(ptr)
+}
+
+/// `.basalt` v2 `NVFP4_PLANES`의 128행×4그룹 타일 scale을 row-major
+/// `[rows, groups]`로 1회 선형화한다.
+///
+/// 타일 저장 순서는 `convert/checkpoint_museglimmer.py::scale_tiles`와 같다:
+/// `(row_block, group_block, r % 32, (r % 128) / 32, g % 4)`.
+fn untile_nvfp4_scales(
+    tiled: &[u8],
+    rows: u64,
+    groups: u64,
+    name: &str,
+) -> Result<Vec<u8>, MuseWeightsError> {
+    if rows == 0 || groups == 0 || rows % MUSE_SCALE_TILE_ROWS != 0 || groups % MUSE_SCALE_TILE_GROUPS != 0 {
+        return Err(MuseWeightsError::InvalidSpec(format!(
+            "{name}: NVFP4 scale 타일 차원 오류(rows={rows}, groups={groups})"
+        )));
+    }
+    let expected = rows
+        .checked_mul(groups)
+        .ok_or_else(|| MuseWeightsError::Overflow("NVFP4 scale 크기".into()))?;
+    if expected != tiled.len() as u64 {
+        return Err(MuseWeightsError::InvalidSpec(format!(
+            "{name}: NVFP4 scale 바이트 불일치(기대 {expected}, 실제 {})",
+            tiled.len()
+        )));
+    }
+    let rows_usize = usize::try_from(rows).map_err(|_| {
+        MuseWeightsError::AllocationTooLarge(rows)
+    })?;
+    let groups_usize = usize::try_from(groups).map_err(|_| {
+        MuseWeightsError::AllocationTooLarge(groups)
+    })?;
+    let group_blocks = groups_usize / 4;
+    let tile_row_block_bytes = group_blocks * 512;
+    let mut out = vec![0u8; rows_usize * groups_usize];
+    for r in 0..rows_usize {
+        let rb = r / 128;
+        let a = (r % 128) / 32;
+        let b = r % 32;
+        let tile_row_base = rb * tile_row_block_bytes + b * 16 + a * 4;
+        let dst_row = &mut out[r * groups_usize..(r + 1) * groups_usize];
+        for gb in 0..group_blocks {
+            let src = tile_row_base + gb * 512;
+            let dst = &mut dst_row[gb * 4..gb * 4 + 4];
+            dst.copy_from_slice(&tiled[src..src + 4]);
+        }
+    }
+    Ok(out)
 }
 
 /// F32 스칼라 scale 텐서(`<name>.scale`, `<name>.input_scale`) 값을 읽는다.
@@ -1088,13 +1174,14 @@ impl<'a> MuseVramWeights<'a> {
             )?;
 
             let qgkv_binding = proj_binding(qgkv_ptr, qgkv_scales_ptr, qgkv_scale);
-            let qgkv_projs = qgkv_projection_bindings(
-                &qgkv_binding,
-                MUSE_HIDDEN_SIZE,
-                MUSE_ATTN_Q_HEADS * MUSE_HEAD_DIM,
-                MUSE_NUM_KV_HEADS * MUSE_HEAD_DIM,
-            )
-            .map_err(|err| MuseWeightsError::InvalidSpec(err.to_string()))?;
+            let q_dim = MUSE_ATTN_Q_HEADS * MUSE_HEAD_DIM;
+            let kv_dim = MUSE_NUM_KV_HEADS * MUSE_HEAD_DIM;
+            let qgkv_projs =
+                qgkv_projection_bindings(&qgkv_binding, MUSE_HIDDEN_SIZE, q_dim, kv_dim)
+                    .map_err(|err| MuseWeightsError::InvalidSpec(err.to_string()))?;
+            let attn_gate_binding =
+                qgkv_attn_gate_binding(&qgkv_binding, MUSE_HIDDEN_SIZE, q_dim)
+                    .map_err(|err| MuseWeightsError::InvalidSpec(err.to_string()))?;
             let o_binding =
                 proj_binding(attn_output_ptr, attn_output_scales_ptr, attn_output_scale);
             let gate_binding = proj_binding(gate_ptr, gate_scales_ptr, gate_scale);
@@ -1123,6 +1210,7 @@ impl<'a> MuseVramWeights<'a> {
                 gate_binding,
                 up_binding,
                 down_binding,
+                attn_gate_binding,
             ];
             bindings.projections = projections;
             layers.push(bindings);
@@ -1506,6 +1594,38 @@ mod tests {
         )
         .expect_err("scale 바이트 부족은 거부");
         assert!(matches!(err, MuseWeightsError::ByteLenTooSmall { .. }));
+    }
+
+    #[test]
+    fn nvfp4_scale_tiles_are_linearized_row_major() {
+        // converter `scale_tiles`와 동일한 순서로 타일을 만든 뒤 역변환 검증.
+        let rows = 256usize;
+        let groups = 8usize;
+        let mut orig = vec![0u8; rows * groups];
+        for r in 0..rows {
+            for g in 0..groups {
+                orig[r * groups + g] = ((r * 13 + g * 7 + 1) & 0xFF) as u8;
+            }
+        }
+        let group_blocks = groups / 4;
+        let mut tiled = vec![0u8; rows * groups];
+        for r in 0..rows {
+            let rb = r / 128;
+            let a = (r % 128) / 32;
+            let b = r % 32;
+            for g in 0..groups {
+                let gb = g / 4;
+                let c = g % 4;
+                let idx = ((((rb * group_blocks + gb) * 32 + b) * 4 + a) * 4) + c;
+                tiled[idx] = orig[r * groups + g];
+            }
+        }
+        let got = untile_nvfp4_scales(&tiled, rows as u64, groups as u64, "test").unwrap();
+        assert_eq!(got, orig);
+        // 타일 정렬이 아닌 형상은 거부한다.
+        assert!(untile_nvfp4_scales(&tiled[..tiled.len() - 1], rows as u64, groups as u64, "bad").is_err());
+        assert!(untile_nvfp4_scales(&tiled, 64, groups as u64, "bad_rows").is_err());
+        assert!(untile_nvfp4_scales(&tiled, rows as u64, 2, "bad_groups").is_err());
     }
 
     #[test]
