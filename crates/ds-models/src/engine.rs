@@ -902,6 +902,7 @@ impl InferenceEngine {
                     top_k: verifier.config.top_k,
                     temperature: verifier.config.temperature,
                     top_p: verifier.config.top_p,
+                    min_p: verifier.config.min_p,
                 }
             });
             let proposal =
@@ -1468,6 +1469,7 @@ impl InferenceEngine {
                             top_k: sampler.config.top_k,
                             temperature: sampler.config.temperature,
                             top_p: sampler.config.top_p,
+                            min_p: sampler.config.min_p,
                         }
                     });
                     let gpu_proposal = gpu_dflash_proposals(
@@ -2606,6 +2608,7 @@ fn run_muse_gpu_prefill_batch(
                 sampler_cfg.top_k,
                 sampler_cfg.temperature,
                 sampler_cfg.top_p,
+                sampler_cfg.min_p,
             )
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head topkp 샘플 실패: {err}"))
@@ -2863,6 +2866,7 @@ fn run_muse_gpu_token(
                                     sampler_cfg.top_k,
                                     sampler_cfg.temperature,
                                     sampler_cfg.top_p,
+                                    sampler_cfg.min_p,
                                     false,
                                 )
                                 .map_err(|err| {
@@ -3044,6 +3048,7 @@ fn run_muse_gpu_token(
                     sampler_cfg.top_k,
                     sampler_cfg.temperature,
                     sampler_cfg.top_p,
+                    sampler_cfg.min_p,
                 )
                 .map_err(|err| {
                     EngineError::Gpu(format!(
@@ -3092,12 +3097,12 @@ fn run_muse_gpu_token(
 /// - 고정 `StepMeta::tree_verify`와 선할당 `WindowKvScratch`만 사용한다.
 /// - greedy 검증은 배치 `argmax_f32_kernel`로 행별 토큰 ID만 계산해
 ///   `rows * 4B`(M=16이면 64B) Pinned D2H만 수행한다(13MB 로짓 D2H 제거).
-/// - `temp > 0`(공식 `top_k<=64`, `0<top_p<=1`) 검증은 GPU Top-K/Top-P +
+/// `temp > 0`(공식 `top_k<=64`, `0<top_p<=1`, `0<=min_p<=1`) 검증은 GPU Top-K/Top-P +
 ///   거절 샘플링 커널로 68B Pinned D2H만 수행한다(13MB 로짓 D2H 제거).
 /// - Near KV + `rows == 16`인 검증창은 `embed_tokens(16) → 52층 mma_m16 →
 ///   output_norm → lm_head(mma_m16) → argmax/topkp 샘플(16)` 전체를 세션의
 ///   전용 CUDA Graph 슬롯으로 캡처/재생한다(`DS_CUDA_GRAPH=0`이면 eager 폴백).
-///   RNG seed/step 및 샘플 설정은 선할당 16B 디바이스 버퍼로 H2D 갱신해
+///   RNG seed/step 및 샘플 설정은 선할당 20B 디바이스 버퍼로 H2D 갱신해
 ///   그래프 재캡처 없이 재생한다.
 /// - 거절 초안 행은 스크래치에만 존재하며 커밋하지 않는다(롤백 복사 0회).
 /// - 수락 행(`루트 + accepted`)만 각 레이어 확정 KV로 커밋한다.
@@ -3346,7 +3351,7 @@ fn run_muse_gpu_spec_window(
             {
                 if topkp_sampling {
                     // 그래프 내부 샘플링 커널이 최신 seed/step/설정을 읽도록
-                    // 재생 직전에 선할당 16B 디바이스 버퍼만 H2D 갱신한다.
+                    // 재생 직전에 선할당 20B 디바이스 버퍼만 H2D 갱신한다.
                     gpu.session
                         .upload_sample_params(
                             verifier.config.seed,
@@ -3354,6 +3359,7 @@ fn run_muse_gpu_spec_window(
                             verifier.config.top_k,
                             verifier.config.temperature,
                             verifier.config.top_p,
+                            verifier.config.min_p,
                             draft_q_valid,
                         )
                         .map_err(|err| {
@@ -3502,6 +3508,7 @@ fn run_muse_gpu_spec_window(
                     verifier.config.top_k,
                     verifier.config.temperature,
                     verifier.config.top_p,
+                    verifier.config.min_p,
                     draft_q_valid,
                 )
                 .map_err(|err| {
@@ -3767,6 +3774,7 @@ fn run_muse_gpu_tree_window(
                 verifier.config.top_k,
                 verifier.config.temperature,
                 verifier.config.top_p,
+                verifier.config.min_p,
                 false,
             )
             .map_err(|err| {
@@ -4648,6 +4656,7 @@ mod tests {
             temperature: 0.7,
             top_k: 16,
             top_p: 0.9,
+            min_p: 0.0,
             seed: 42,
         };
 

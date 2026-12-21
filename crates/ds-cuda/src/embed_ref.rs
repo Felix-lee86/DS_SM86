@@ -552,6 +552,7 @@ fn topkp_validate_params(
     temperature: f32,
     top_k: u32,
     top_p: f32,
+    min_p: f32,
 ) -> Result<(), KernelError> {
     if rows == 0 || rows > SAMPLE_TOPK_MAX_ROWS as usize {
         return Err(KernelError {
@@ -583,10 +584,15 @@ fn topkp_validate_params(
             message: format!("top_p는 (0, 1] 구간이어야 합니다: {top_p}"),
         });
     }
+    if !(min_p.is_finite() && min_p >= 0.0 && min_p <= 1.0) {
+        return Err(KernelError {
+            message: format!("min_p는 [0, 1] 구간이어야 합니다: {min_p}"),
+        });
+    }
     Ok(())
 }
 
-/// 단일 로짓 행에 Temperature + Top-K + Top-P를 적용한 후보/확률 참조 구현.
+/// 단일 로짓 행에 Temperature + Top-K + Min-P + Top-P를 적용한 후보/확률 참조 구현.
 ///
 /// GPU 커널과 동일하게 NaN 로짓은 `-inf`, 점수 동점은 낮은 토큰 ID를 우선한다.
 pub fn topkp_filtered_row_ref(
@@ -594,6 +600,7 @@ pub fn topkp_filtered_row_ref(
     temperature: f32,
     top_k: u32,
     top_p: f32,
+    min_p: f32,
 ) -> Result<TopkpFilteredRow, KernelError> {
     let vocab = logits.len();
     if vocab == 0 || vocab > i32::MAX as usize {
@@ -614,6 +621,11 @@ pub fn topkp_filtered_row_ref(
     if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
         return Err(KernelError {
             message: format!("top_p는 (0, 1] 구간이어야 합니다: {top_p}"),
+        });
+    }
+    if !(min_p.is_finite() && min_p >= 0.0 && min_p <= 1.0) {
+        return Err(KernelError {
+            message: format!("min_p는 [0, 1] 구간이어야 합니다: {min_p}"),
         });
     }
     let inv_temp = 1.0_f32 / temperature;
@@ -679,14 +691,29 @@ pub fn topkp_filtered_row_ref(
             probs: Vec::new(),
         });
     }
-    let mut keep = scores.len();
-    if top_p > 0.0 && top_p < 1.0 {
-        let mut cumulative = 0.0_f32;
-        for (pos, &p) in probs.iter().enumerate() {
-            cumulative += p;
-            if cumulative / total >= top_p {
-                keep = pos + 1;
+    if min_p > 0.0 {
+        let threshold = probs[0] * min_p;
+        let mut cut = 1usize;
+        for &p in &probs[1..] {
+            if p < threshold {
                 break;
+            }
+            cut += 1;
+        }
+        probs.truncate(cut);
+        ids.truncate(cut);
+    }
+    let mut keep = probs.len();
+    if top_p > 0.0 && top_p < 1.0 {
+        let kept_total: f32 = probs.iter().sum();
+        if kept_total > 0.0 && kept_total.is_finite() {
+            let mut cumulative = 0.0_f32;
+            for (pos, &p) in probs.iter().enumerate() {
+                cumulative += p;
+                if cumulative / kept_total >= top_p {
+                    keep = pos + 1;
+                    break;
+                }
             }
         }
     }
@@ -789,6 +816,7 @@ pub fn sample_topkp_verify_ref(
     temperature: f32,
     top_k: u32,
     top_p: f32,
+    min_p: f32,
 ) -> Result<TopkpVerifyRefOutput, KernelError> {
     topkp_validate_params(
         rows,
@@ -797,6 +825,7 @@ pub fn sample_topkp_verify_ref(
         temperature,
         top_k,
         top_p,
+        min_p,
     )?;
     let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
         message: "rows * vocab 오버플로".to_string(),
@@ -813,7 +842,7 @@ pub fn sample_topkp_verify_ref(
     let mut flags = vec![false; rows];
     for row in 0..rows {
         let row_logits = &logits[row * vocab..(row + 1) * vocab];
-        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p)?;
+        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p, min_p)?;
         let mut state = topkp_row_rng_init(seed, step, row as u32);
         if filtered.ids.is_empty() {
             tokens[row] = 0;
@@ -902,6 +931,7 @@ pub fn sample_topkp_verify_pq_ref(
     temperature: f32,
     top_k: u32,
     top_p: f32,
+    min_p: f32,
 ) -> Result<TopkpVerifyRefOutput, KernelError> {
     topkp_validate_params(
         rows,
@@ -910,6 +940,7 @@ pub fn sample_topkp_verify_pq_ref(
         temperature,
         top_k,
         top_p,
+        min_p,
     )?;
     if draft_q.len() < rows.saturating_sub(1) {
         return Err(KernelError {
@@ -935,7 +966,7 @@ pub fn sample_topkp_verify_pq_ref(
     let mut flags = vec![false; rows];
     for row in 0..rows {
         let row_logits = &logits[row * vocab..(row + 1) * vocab];
-        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p)?;
+        let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p, min_p)?;
         let mut state = topkp_row_rng_init(seed, step, row as u32);
         if filtered.ids.is_empty() {
             tokens[row] = 0;
@@ -1391,7 +1422,7 @@ mod tests {
             (0.05_f32).ln(),
             (0.01_f32).ln(),
         ];
-        let full = topkp_filtered_row_ref(&logits, 1.0, 3, 1.0).unwrap();
+        let full = topkp_filtered_row_ref(&logits, 1.0, 3, 1.0, 0.0).unwrap();
         assert_eq!(full.ids.len(), 3);
         assert_eq!(full.ids[0], 0);
         assert_eq!(full.ids[1], 1);
@@ -1399,28 +1430,77 @@ mod tests {
         assert!((full.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
 
         // top_p=0.75: 상위 0.5+0.3=0.8가 처음으로 0.75를 넘으므로 2개 유지.
-        let nucleus = topkp_filtered_row_ref(&logits, 1.0, 5, 0.75).unwrap();
+        let nucleus = topkp_filtered_row_ref(&logits, 1.0, 5, 0.75, 0.0).unwrap();
         assert_eq!(nucleus.ids.len(), 2);
         assert_eq!(nucleus.ids, vec![0, 1]);
         assert!((nucleus.probs[0] - 0.5 / 0.8).abs() < 1e-5);
         assert!((nucleus.probs[1] - 0.3 / 0.8).abs() < 1e-5);
 
         // k=1은 항상 argmax, p=1.0은 Top-K 전체 유지.
-        let top1 = topkp_filtered_row_ref(&logits, 1.0, 1, 1.0).unwrap();
+        let top1 = topkp_filtered_row_ref(&logits, 1.0, 1, 1.0, 0.0).unwrap();
         assert_eq!(top1.ids, vec![0]);
         assert!((top1.probs[0] - 1.0).abs() < 1e-6);
-        let all = topkp_filtered_row_ref(&logits, 1.0, 5, 1.0).unwrap();
+        let all = topkp_filtered_row_ref(&logits, 1.0, 5, 1.0, 0.0).unwrap();
         assert_eq!(all.ids.len(), 5);
 
         // NaN은 -inf로 취급되어 선택되지 않는다.
         let with_nan = vec![f32::NAN, 1.0, f32::NAN, 2.0];
-        let filtered = topkp_filtered_row_ref(&with_nan, 1.0, 2, 1.0).unwrap();
+        let filtered = topkp_filtered_row_ref(&with_nan, 1.0, 2, 1.0, 0.0).unwrap();
         assert_eq!(filtered.ids, vec![3, 1]);
 
         // 모든 로짓이 NaN이면 후보가 비어 안전 폴백 토큰 0을 반환한다.
         let all_nan = vec![f32::NAN, f32::NAN, f32::NAN];
-        let empty = topkp_filtered_row_ref(&all_nan, 1.0, 2, 1.0).unwrap();
+        let empty = topkp_filtered_row_ref(&all_nan, 1.0, 2, 1.0, 0.0).unwrap();
         assert!(empty.ids.is_empty());
+    }
+
+    #[test]
+    fn min_p_filtering_matches_gpu_contract_and_ds_core() {
+        let logits = vec![
+            (0.5_f32).ln(),
+            (0.3_f32).ln(),
+            (0.15_f32).ln(),
+            (0.05_f32).ln(),
+        ];
+        // min_p=0.5: 임계값 0.5*0.5=0.25 → [0.5, 0.3] 유지 후 재정규화.
+        let filtered = topkp_filtered_row_ref(&logits, 1.0, 4, 1.0, 0.5).unwrap();
+        assert_eq!(filtered.ids, vec![0, 1]);
+        assert!((filtered.probs[0] - 0.625).abs() < 1e-5);
+        assert!((filtered.probs[1] - 0.375).abs() < 1e-5);
+        // min_p 재정규화 후 Top-P: 0.625 >= 0.6 → 토큰 0만 유지.
+        let nucleus = topkp_filtered_row_ref(&logits, 1.0, 4, 0.6, 0.5).unwrap();
+        assert_eq!(nucleus.ids, vec![0]);
+        assert!((nucleus.probs[0] - 1.0).abs() < 1e-6);
+        // min_p=1.0: Top-1 보존, 동점 최대 확률은 함께 유지.
+        let top1 = topkp_filtered_row_ref(&logits, 1.0, 4, 1.0, 1.0).unwrap();
+        assert_eq!(top1.ids, vec![0]);
+        let tied = topkp_filtered_row_ref(&[0.0, 0.0], 1.0, 2, 1.0, 1.0).unwrap();
+        assert_eq!(tied.ids, vec![0, 1]);
+        assert!((tied.probs[0] - 0.5).abs() < 1e-6);
+        // min_p=0.0은 기존 동작과 동일.
+        let disabled = topkp_filtered_row_ref(&logits, 1.0, 4, 1.0, 0.0).unwrap();
+        assert_eq!(disabled.ids.len(), 4);
+        // ds-core 샘플러와 확률 계약 일치.
+        let cfg = ds_core::SamplerConfig {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            min_p: 0.5,
+            seed: 0,
+        };
+        let core = ds_core::filtered_probs_f32(&logits, &cfg);
+        for (&id, &p) in filtered.ids.iter().zip(filtered.probs.iter()) {
+            assert!((core[id as usize] - p).abs() < 1e-5, "토큰 {id} 확률 불일치");
+        }
+        // 범위 밖/비유한 min_p는 계약 위반으로 거부한다.
+        for bad in [-0.1_f32, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(topkp_filtered_row_ref(&logits, 1.0, 4, 1.0, bad).is_err());
+            assert!(
+                sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 4, 1.0, bad).is_err()
+            );
+        }
+        let out = sample_topkp_verify_ref(&logits, 1, 4, &[], 7, 3, 1.0, 4, 1.0, 0.5).unwrap();
+        assert!(out.tokens[0] == 0 || out.tokens[0] == 1);
     }
 
     #[test]
@@ -1438,6 +1518,7 @@ mod tests {
             temperature,
             top_k,
             top_p,
+            min_p: 0.0,
             seed: 123,
         };
         let mut rng = SamplerRng::from_seed(123);
@@ -1459,14 +1540,13 @@ mod tests {
                 step,
                 temperature,
                 top_k,
-                top_p,
-            )
+                top_p, 0.0)
             .expect("Top-K/Top-P 참조");
             gpu_counts[out.tokens[0] as usize] += 1;
         }
 
         // 지원 집합 밖 토큰은 0이어야 한다.
-        let filtered = topkp_filtered_row_ref(&logits, temperature, top_k, top_p).unwrap();
+        let filtered = topkp_filtered_row_ref(&logits, temperature, top_k, top_p, 0.0).unwrap();
         for (id, &count) in gpu_counts.iter().enumerate() {
             if !filtered.ids.contains(&(id as u32)) {
                 assert_eq!(count, 0, "지원 밖 토큰 {id} 샘플링");
@@ -1512,8 +1592,7 @@ mod tests {
                 step,
                 1.0,
                 4,
-                1.0,
-            )
+                1.0, 0.0)
             .expect("거절 샘플링 참조");
             counts[out.tokens[0] as usize] += 1;
             if out.accepted_count == 1 {
@@ -1538,8 +1617,7 @@ mod tests {
 
         // 지원 밖 초안(p=0)은 항상 거절되고 잔여 분포는 p 그대로다.
         let top2_only = sample_topkp_verify_ref(
-            &logits, 2, 4, &[2], 5, 1, 1.0, 2, 1.0,
-        )
+            &logits, 2, 4, &[2], 5, 1, 1.0, 2, 1.0, 0.0)
         .unwrap();
         assert_eq!(top2_only.accepted_count, 0);
         assert_ne!(top2_only.tokens[0], 2);
@@ -1550,7 +1628,7 @@ mod tests {
     fn topkp_boundaries_nan_k1_p1_and_determinism() {
         // NaN만 있는 행: 안전 폴백 0, 수락 0.
         let nan_logits = vec![f32::NAN; 8];
-        let out = sample_topkp_verify_ref(&nan_logits, 2, 4, &[1], 9, 0, 1.0, 4, 1.0)
+        let out = sample_topkp_verify_ref(&nan_logits, 2, 4, &[1], 9, 0, 1.0, 4, 1.0, 0.0)
             .unwrap();
         assert_eq!(out.tokens, vec![0, 0]);
         assert_eq!(out.accepted_count, 0);
@@ -1559,26 +1637,26 @@ mod tests {
         let row_logits = vec![0.5_f32, 3.0, 1.0, -2.0];
         let mut logits = row_logits.clone();
         logits.extend_from_slice(&row_logits);
-        let out = sample_topkp_verify_ref(&logits, 2, 4, &[2], 11, 5, 1.0, 1, 1.0)
+        let out = sample_topkp_verify_ref(&logits, 2, 4, &[2], 11, 5, 1.0, 1, 1.0, 0.0)
             .unwrap();
         assert_eq!(out.tokens[0], 1);
         assert_eq!(out.accepted_count, 0);
-        let row = topkp_filtered_row_ref(&row_logits, 1.0, 1, 1.0).unwrap();
+        let row = topkp_filtered_row_ref(&row_logits, 1.0, 1, 1.0, 0.0).unwrap();
         assert_eq!(row.ids, vec![1]);
         assert!((row.probs[0] - 1.0).abs() < 1e-6);
 
         // p=1.0: top_k 후보 전체가 유지되고 정규화 합은 1.
-        let full = topkp_filtered_row_ref(&row_logits, 1.0, 3, 1.0).unwrap();
+        let full = topkp_filtered_row_ref(&row_logits, 1.0, 3, 1.0, 0.0).unwrap();
         assert_eq!(full.ids.len(), 3);
         assert!((full.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
 
         // 동일 seed/step은 결정론적으로 동일하다.
-        let a = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9).unwrap();
-        let b = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9).unwrap();
+        let a = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9, 0.0).unwrap();
+        let b = sample_topkp_verify_ref(&logits, 2, 4, &[2], 42, 7, 0.8, 3, 0.9, 0.0).unwrap();
         assert_eq!(a, b);
 
         // 초안 확률이 1이면 항상 수락한다(top_k=1 + draft=argmax).
-        let acc = sample_topkp_verify_ref(&logits, 2, 4, &[1], 3, 2, 1.0, 1, 1.0)
+        let acc = sample_topkp_verify_ref(&logits, 2, 4, &[1], 3, 2, 1.0, 1, 1.0, 0.0)
             .unwrap();
         assert_eq!(acc.tokens[0], 1);
         assert_eq!(acc.accepted_count, 1);
@@ -1587,16 +1665,16 @@ mod tests {
     #[test]
     fn topkp_validation_and_launch_boundaries() {
         let logits = vec![0.0_f32; 4];
-        assert!(sample_topkp_verify_ref(&logits, 0, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 17, 4, &[0; 16], 1, 0, 1.0, 2, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 2, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 0.0, 2, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, f32::NAN, 2, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 0, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 65, 1.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 0.0).is_err());
-        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 1.01).is_err());
-        assert!(sample_topkp_verify_ref(&logits[..3], 1, 4, &[], 1, 0, 1.0, 2, 1.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 0, 4, &[], 1, 0, 1.0, 2, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 17, 4, &[0; 16], 1, 0, 1.0, 2, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 2, 4, &[], 1, 0, 1.0, 2, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 0.0, 2, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, f32::NAN, 2, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 0, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 65, 1.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 0.0, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits, 1, 4, &[], 1, 0, 1.0, 2, 1.01, 0.0).is_err());
+        assert!(sample_topkp_verify_ref(&logits[..3], 1, 4, &[], 1, 0, 1.0, 2, 1.0, 0.0).is_err());
 
         let launch = sample_topkp_verify_launch(16, 202_112).unwrap();
         assert_eq!(launch.grid_x, 16);
@@ -1662,8 +1740,8 @@ mod tests {
         let q_probs = [0.45_f32, 0.35, 0.15, 0.05];
         let p_logits: Vec<f32> = p_probs.iter().map(|&v| v.ln()).collect();
         let q_logits: Vec<f32> = q_probs.iter().map(|&v| v.ln()).collect();
-        let p_row = topkp_filtered_row_ref(&p_logits, 1.0, 4, 1.0).unwrap();
-        let q_row = topkp_filtered_row_ref(&q_logits, 1.0, 4, 1.0).unwrap();
+        let p_row = topkp_filtered_row_ref(&p_logits, 1.0, 4, 1.0, 0.0).unwrap();
+        let q_row = topkp_filtered_row_ref(&q_logits, 1.0, 4, 1.0, 0.0).unwrap();
         let mut logits = p_logits.clone();
         logits.extend_from_slice(&p_logits);
         let trials = 30_000usize;
@@ -1682,8 +1760,7 @@ mod tests {
                 step,
                 1.0,
                 4,
-                1.0,
-            )
+                1.0, 0.0)
             .expect("p/q 거절 샘플링 참조");
             counts[out.tokens[0] as usize] += 1;
             if out.accepted_count == 1 {
@@ -1691,8 +1768,7 @@ mod tests {
                 pq_accepted += 1;
             }
             let pm = sample_topkp_verify_ref(
-                &logits, 2, 4, &[draft], 321, step, 1.0, 4, 1.0,
-            )
+                &logits, 2, 4, &[draft], 321, step, 1.0, 4, 1.0, 0.0)
             .expect("점질량 거절 샘플링 참조");
             if pm.accepted_count == 1 {
                 pm_accepted += 1;
@@ -1744,8 +1820,7 @@ mod tests {
         };
         for step in 0..24 {
             let pm = sample_topkp_verify_ref(
-                &logits, 2, 4, &[1], 9, step, 1.0, 4, 1.0,
-            )
+                &logits, 2, 4, &[1], 9, step, 1.0, 4, 1.0, 0.0)
             .unwrap();
             let pq = sample_topkp_verify_pq_ref(
                 &logits,
@@ -1757,15 +1832,13 @@ mod tests {
                 step,
                 1.0,
                 4,
-                1.0,
-            )
+                1.0, 0.0)
             .unwrap();
             assert_eq!(pq, pm);
         }
         // draft_q 길이가 부족하면 오류.
         assert!(sample_topkp_verify_pq_ref(
-            &logits, 2, 4, &[1], &[], 9, 0, 1.0, 4, 1.0
-        )
+            &logits, 2, 4, &[1], &[], 9, 0, 1.0, 4, 1.0, 0.0)
         .is_err());
         assert_eq!(DRAFT_Q_BUFFER_BYTES, 15 * 64 * 8);
         assert_eq!(DRAFT_Q_BUFFER_BYTES, 7_680);
@@ -1792,6 +1865,8 @@ mod tests {
         assert!(src.contains("sample_draft_row_rng_init"));
         assert!(src.contains("const uint2* __restrict__ draft_q_pairs"));
         assert!(src.contains("sample_cfg[3]"));
+        assert!(src.contains("sample_cfg[4]"));
+        assert!(src.contains("sample_filter_probs"));
         assert!(src.contains("residual[SAMPLE_TOPK_MAX_K]"));
         assert!(src.contains("sample_splitmix64_next"));
         assert!(src.contains("0x9E3779B97F4A7C15ULL"));

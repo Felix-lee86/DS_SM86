@@ -502,7 +502,7 @@ pub fn greedy_tree_result(
     }
 }
 
-/// GPU Top-K/Top-P + 거절 샘플링 검증창 활성 범위 판정.
+/// GPU Top-K/Top-P/Min-P + 거절 샘플링 검증창 활성 범위 판정.
 ///
 /// `temperature > 0`(유한) && `1 <= top_k <= 64` && `0 < top_p <= 1.0`이면
 /// GPU 샘플링 커널로 손실 없는 투기적 검증을 수행할 수 있다. `top_k == 0`
@@ -514,14 +514,17 @@ pub fn gpu_topkp_sampling_supported(config: &ds_core::SamplerConfig) -> bool {
         && config.top_p.is_finite()
         && config.top_p > 0.0
         && config.top_p <= 1.0
+        && config.min_p.is_finite()
+        && config.min_p >= 0.0
+        && config.min_p <= 1.0
 }
 
 /// GPU M=16 검증창(그래프 argmax 또는 GPU Top-K/Top-P 거절 샘플링) 활성 정책.
 ///
 /// - greedy(argmax)은 기존 정확 일치 검증을 사용한다.
-/// - `temperature > 0`은 공식 권장 범위(`top_k <= 64`, `0 < top_p <= 1.0`)에서
-///   GPU 샘플링 + 거절 샘플링으로 무손실 검증한다.
-/// - 그 밖의 온도/top_k/top_p(또는 `DS_DEBUG_LOGITS=1`)는 단일 토큰 호스트
+/// - `temperature > 0`은 공식 권장 범위(`top_k <= 64`, `0 < top_p <= 1.0`,
+///   `0 <= min_p <= 1.0`)에서 GPU 샘플링 + 거절 샘플링으로 무손실 검증한다.
+/// - 그 밖의 온도/top_k/top_p/min_p(또는 `DS_DEBUG_LOGITS=1`)는 단일 토큰 호스트
 ///   샘플링 경로로 안전 폴백한다.
 pub fn gpu_spec_verify_enabled(config: &ds_core::SamplerConfig) -> bool {
     config.is_greedy() || gpu_topkp_sampling_supported(config)
@@ -885,43 +888,54 @@ mod tests {
             temperature: 0.6,
             top_k: 40,
             top_p: 0.95,
+            min_p: 0.05,
             seed: 1,
         };
         assert!(gpu_topkp_sampling_supported(&official));
         assert!(gpu_spec_verify_enabled(&official));
 
-        // 경계값 허용: top_k=1/64, top_p=0.0<->1.0.
-        for (top_k, top_p) in [(1u32, 1.0f32), (64, 0.5), (40, 1.0), (40, 1e-6)] {
-            let cfg = SamplerConfig {
-                temperature: 0.6,
-                top_k,
-                top_p,
-                seed: 1,
-            };
-            assert!(
-                gpu_spec_verify_enabled(&cfg),
-                "top_k={top_k} top_p={top_p}"
-            );
-        }
-
-        // 범위 밖은 호스트 샘플링 폴백.
-        for (top_k, top_p) in [
-            (0u32, 1.0f32),
-            (65, 0.95),
-            (40, 0.0),
-            (40, -0.1),
-            (40, 1.0001),
-            (40, f32::NAN),
+        // 경계값 허용: top_k=1/64, top_p=0.0<->1.0, min_p=[0, 1].
+        for (top_k, top_p, min_p) in [
+            (1u32, 1.0f32, 0.0f32),
+            (64, 0.5, 1.0),
+            (40, 1.0, 0.05),
+            (40, 1e-6, 0.0),
         ] {
             let cfg = SamplerConfig {
                 temperature: 0.6,
                 top_k,
                 top_p,
+                min_p,
+                seed: 1,
+            };
+            assert!(
+                gpu_spec_verify_enabled(&cfg),
+                "top_k={top_k} top_p={top_p} min_p={min_p}"
+            );
+        }
+
+        // 범위 밖은 호스트 샘플링 폴백.
+        for (top_k, top_p, min_p) in [
+            (0u32, 1.0f32, 0.0f32),
+            (65, 0.95, 0.0),
+            (40, 0.0, 0.0),
+            (40, -0.1, 0.0),
+            (40, 1.0001, 0.0),
+            (40, f32::NAN, 0.0),
+            (40, 0.95, -0.01),
+            (40, 0.95, 1.0001),
+            (40, 0.95, f32::NAN),
+        ] {
+            let cfg = SamplerConfig {
+                temperature: 0.6,
+                top_k,
+                top_p,
+                min_p,
                 seed: 1,
             };
             assert!(
                 !gpu_spec_verify_enabled(&cfg),
-                "범위 밖 설정이 허용됨: top_k={top_k} top_p={top_p}"
+                "범위 밖 설정이 허용됨: top_k={top_k} top_p={top_p} min_p={min_p}"
             );
         }
         for temperature in [f32::NAN, f32::INFINITY, -1.0] {
@@ -929,6 +943,7 @@ mod tests {
                 temperature,
                 top_k: 40,
                 top_p: 0.95,
+                min_p: 0.0,
                 seed: 1,
             };
             // 비유한/음수 온도는 코어 계약상 greedy로 간주되어 기존 argmax 경로.
@@ -947,6 +962,7 @@ mod tests {
                 temperature,
                 top_k: 0,
                 top_p: 1.0,
+                min_p: 0.0,
                 seed: 1,
             };
             assert!(!gpu_spec_verify_enabled(&cfg), "temperature={temperature}");
@@ -957,6 +973,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 17,
         };
         let verifier = SpeculativeVerifier::new(config);
@@ -1121,6 +1138,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 17,
         };
         // 타깃 p = [1/6, 2/6, 3/6].

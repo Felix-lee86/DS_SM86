@@ -300,11 +300,13 @@ extern "C" __global__ void argmax_f32_kernel(
 // `lm_head_sample_topkp_f32_kernel`:
 //   - 입력: `logits[rows, vocab]`(FP32), `draft_ids[rows-1]`(제안 토큰 ID),
 //     RNG 파라미터(16B: seed u64 + step u32 + reserve u32),
-//     샘플링 설정(16B: top_k u32 + temperature f32 비트 + top_p f32 비트 + reserve).
+//     샘플링 설정(20B: top_k u32 + temperature f32 비트 + top_p f32 비트 +
+//     q_valid u32 + min_p f32 비트).
 //   - 각 블록(grid.x = row, block = 256)은 그리드 행을 독립적으로 처리한다.
 //     1) temperature 스케일 → NaN은 -inf.
 //     2) 스레드별 후보 캐시 + 선택 비트셋으로 정확한 Top-K(1..=64)를 고른다.
-//     3) Top-K 후보에 Softmax → Top-P(nucleus) 절단/정규화.
+//     3) Top-K 후보에 Softmax → Min-P(p < p_max*min_p 제거, Top-1 보존,
+//        재정규화) → Top-P(nucleus) 절단/정규화.
 //     4) SplitMix64(seed ^ step ^ row) RNG로 결정론적 균등 난수를 만든다.
 //     5) 드래프터 초안은 점질량(point-mass) 제안이므로 p(draft_id) 확률로
 //        수락하고, 거절 시 `norm(max(0, p-q)) = p \ {draft}`에서 재샘플링한다.
@@ -518,6 +520,77 @@ __device__ __forceinline__ void sample_select_topk(
     }
 }
 
+// Top-K 후보의 Softmax → Min-P → Top-P → 정규화를 수행하고 유지 개수를 반환한다.
+// `min_p <= 0`/비유한 값이면 기존 Top-P 동작과 완전히 같다.
+__device__ __forceinline__ uint32_t sample_filter_probs(
+    const float* sel_val,
+    float* probs,
+    uint32_t k,
+    float top_p,
+    float min_p
+) {
+    const float neg_inf = __int_as_float(0xff800000);
+    const float pos_inf = __int_as_float(0x7f800000);
+    const float max_score = sel_val[0];
+    if (max_score == neg_inf) {
+        return 0u;
+    }
+    float total = 0.0f;
+    for (uint32_t j = 0u; j < k; ++j) {
+        const float sc = sel_val[j];
+        float w;
+        if (max_score == pos_inf) {
+            w = (sc == pos_inf) ? 1.0f : 0.0f;
+        } else {
+            w = expf(sc - max_score);
+        }
+        probs[j] = w;
+        total += w;
+    }
+    if (!(total > 0.0f && sample_is_finite(total))) {
+        return 0u;
+    }
+    uint32_t keep = k;
+    if (min_p > 0.0f && sample_is_finite(min_p)) {
+        const float threshold = probs[0] * min_p;
+        uint32_t cut = 1u;
+        for (uint32_t j = 1u; j < k; ++j) {
+            if (probs[j] < threshold) {
+                break;
+            }
+            cut = j + 1u;
+        }
+        keep = cut;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float kept_total = 0.0f;
+        for (uint32_t j = 0u; j < keep; ++j) {
+            kept_total += probs[j];
+        }
+        if (kept_total > 0.0f && sample_is_finite(kept_total)) {
+            float cum = 0.0f;
+            for (uint32_t j = 0u; j < keep; ++j) {
+                cum += probs[j];
+                if (cum / kept_total >= top_p) {
+                    keep = j + 1u;
+                    break;
+                }
+            }
+        }
+    }
+    float included = 0.0f;
+    for (uint32_t j = 0u; j < keep; ++j) {
+        included += probs[j];
+    }
+    if (!(included > 0.0f && sample_is_finite(included))) {
+        return 0u;
+    }
+    for (uint32_t j = 0u; j < keep; ++j) {
+        probs[j] /= included;
+    }
+    return keep;
+}
+
 extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ draft_ids,
@@ -549,6 +622,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const uint32_t top_k_cfg = sample_cfg[0];
     const float temperature_raw = __uint_as_float(sample_cfg[1]);
     const float top_p = __uint_as_float(sample_cfg[2]);
+    const float min_p = __uint_as_float(sample_cfg[4]);
     const float temperature =
         (temperature_raw > 0.0f && sample_is_finite(temperature_raw))
             ? temperature_raw
@@ -557,8 +631,6 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
 
     const float* row_logits =
         logits + static_cast<int64_t>(row) * static_cast<int64_t>(vocab);
-    const float neg_inf = __int_as_float(0xff800000);
-    const float pos_inf = __int_as_float(0x7f800000);
 
     uint32_t k = top_k_cfg;
     if (k < 1u) {
@@ -574,47 +646,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     sample_select_topk(row_logits, vocab, k, inv_temp, sel_bits, sel_val, sel_id);
 
     if (tid == 0u) {
-        uint32_t keep = 0u;
-        const float max_score = sel_val[0];
-        if (max_score != neg_inf) {
-            float total = 0.0f;
-            for (uint32_t j = 0u; j < k; ++j) {
-                const float sc = sel_val[j];
-                float w;
-                if (max_score == pos_inf) {
-                    w = (sc == pos_inf) ? 1.0f : 0.0f;
-                } else {
-                    w = expf(sc - max_score);
-                }
-                probs[j] = w;
-                total += w;
-            }
-            if (total > 0.0f && sample_is_finite(total)) {
-                keep = k;
-                if (top_p > 0.0f && top_p < 1.0f) {
-                    float cum = 0.0f;
-                    for (uint32_t j = 0u; j < k; ++j) {
-                        cum += probs[j];
-                        if (cum / total >= top_p) {
-                            keep = j + 1u;
-                            break;
-                        }
-                    }
-                }
-                float included = 0.0f;
-                for (uint32_t j = 0u; j < keep; ++j) {
-                    included += probs[j];
-                }
-                if (included > 0.0f && sample_is_finite(included)) {
-                    for (uint32_t j = 0u; j < keep; ++j) {
-                        probs[j] /= included;
-                    }
-                } else {
-                    keep = 0u;
-                }
-            }
-        }
-        keep_count = keep;
+        keep_count = sample_filter_probs(sel_val, probs, k, top_p, min_p);
     }
     __syncthreads();
 
@@ -756,6 +788,7 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
     const uint32_t top_k_cfg = sample_cfg[0];
     const float temperature_raw = __uint_as_float(sample_cfg[1]);
     const float top_p = __uint_as_float(sample_cfg[2]);
+    const float min_p = __uint_as_float(sample_cfg[4]);
     const float temperature =
         (temperature_raw > 0.0f && sample_is_finite(temperature_raw))
             ? temperature_raw
@@ -764,8 +797,6 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
 
     const float* row_logits =
         logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
-    const float neg_inf = __int_as_float(0xff800000);
-    const float pos_inf = __int_as_float(0x7f800000);
 
     uint32_t k = top_k_cfg;
     if (k < 1u) {
@@ -781,47 +812,7 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
     sample_select_topk(row_logits, vocab, k, inv_temp, sel_bits, sel_val, sel_id);
 
     if (tid == 0u) {
-        uint32_t keep = 0u;
-        const float max_score = sel_val[0];
-        if (max_score != neg_inf) {
-            float total = 0.0f;
-            for (uint32_t j = 0u; j < k; ++j) {
-                const float sc = sel_val[j];
-                float w;
-                if (max_score == pos_inf) {
-                    w = (sc == pos_inf) ? 1.0f : 0.0f;
-                } else {
-                    w = expf(sc - max_score);
-                }
-                probs[j] = w;
-                total += w;
-            }
-            if (total > 0.0f && sample_is_finite(total)) {
-                keep = k;
-                if (top_p > 0.0f && top_p < 1.0f) {
-                    float cum = 0.0f;
-                    for (uint32_t j = 0u; j < k; ++j) {
-                        cum += probs[j];
-                        if (cum / total >= top_p) {
-                            keep = j + 1u;
-                            break;
-                        }
-                    }
-                }
-                float included = 0.0f;
-                for (uint32_t j = 0u; j < keep; ++j) {
-                    included += probs[j];
-                }
-                if (included > 0.0f && sample_is_finite(included)) {
-                    for (uint32_t j = 0u; j < keep; ++j) {
-                        probs[j] /= included;
-                    }
-                } else {
-                    keep = 0u;
-                }
-            }
-        }
-        keep_count = keep;
+        keep_count = sample_filter_probs(sel_val, probs, k, top_p, min_p);
     }
     __syncthreads();
 
@@ -911,6 +902,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
     const uint32_t top_k_cfg = sample_cfg[0];
     const float temperature_raw = __uint_as_float(sample_cfg[1]);
     const float top_p = __uint_as_float(sample_cfg[2]);
+    const float min_p = __uint_as_float(sample_cfg[4]);
     const float temperature =
         (temperature_raw > 0.0f && sample_is_finite(temperature_raw))
             ? temperature_raw
@@ -928,48 +920,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
                        sel_bits, sel_val, sel_id);
 
     if (tid == 0u) {
-        uint32_t keep = 0u;
-        const float neg_inf = __int_as_float(0xff800000);
-        const float pos_inf = __int_as_float(0x7f800000);
-        const float max_score = sel_val[0];
-        if (max_score != neg_inf) {
-            float total = 0.0f;
-            for (uint32_t j = 0u; j < k; ++j) {
-                const float sc = sel_val[j];
-                float w;
-                if (max_score == pos_inf) {
-                    w = (sc == pos_inf) ? 1.0f : 0.0f;
-                } else {
-                    w = expf(sc - max_score);
-                }
-                probs[j] = w;
-                total += w;
-            }
-            if (total > 0.0f && sample_is_finite(total)) {
-                keep = k;
-                if (top_p > 0.0f && top_p < 1.0f) {
-                    float cum = 0.0f;
-                    for (uint32_t j = 0u; j < k; ++j) {
-                        cum += probs[j];
-                        if (cum / total >= top_p) {
-                            keep = j + 1u;
-                            break;
-                        }
-                    }
-                }
-                float included = 0.0f;
-                for (uint32_t j = 0u; j < keep; ++j) {
-                    included += probs[j];
-                }
-                if (included > 0.0f && sample_is_finite(included)) {
-                    for (uint32_t j = 0u; j < keep; ++j) {
-                        probs[j] /= included;
-                    }
-                } else {
-                    keep = 0u;
-                }
-            }
-        }
+        const uint32_t keep = sample_filter_probs(sel_val, probs, k, top_p, min_p);
         uint2* row_out =
             out_pairs + static_cast<int64_t>(row) * static_cast<int64_t>(TREE_TOPK_MAX_K);
         for (uint32_t j = 0u; j < keep; ++j) {

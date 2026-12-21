@@ -1,11 +1,11 @@
-//! Greedy / Temperature / Top-K / Top-P 샘플러와 결정론적 시드 RNG.
+//! Greedy / Temperature / Top-K / Top-P / Min-P 샘플러와 결정론적 시드 RNG.
 //!
 //! `docs/DESIGN_SPEC.md` Phase 0-10 공통 코어로, 디코드 루프와 투기적 검증기가
 //! 동일한 분포 변환 규칙을 공유하도록 한다.
 //!
 //! - `temperature <= 0.0`(또는 비유한 값)이면 결정론적 argmax를 사용하며,
 //!   동점은 항상 작은 토큰 ID를 우선한다.
-//! - `temperature > 0.0`이면 온도 스케일링 후 Top-K, Top-P(nucleus)를 적용한다.
+//! - `temperature > 0.0`이면 온도 스케일링 후 Top-K, Min-P, Top-P(nucleus)를 적용한다.
 //! - RNG는 SplitMix64로 시드를 확장하고 xorshift64*로 난수를 생성한다.
 //! - `SpeculativeVerifier`는 Greedy 정확 일치 검증과 무손실 Rejection Sampling
 //!   (`min(1, p/q)` 수락 + `norm(max(0, p-q))` 보정)을 제공한다.
@@ -19,12 +19,14 @@ const XORSHIFT_STAR_MUL: u64 = 0x2545_F491_4F6C_DD1D;
 /// - `temperature`: `0.0` 이하이거나 비유한 값이면 Greedy(argmax) 모드.
 /// - `top_k`: `0`이면 비활성, `1` 이상이면 상위 K개 토큰만 유지.
 /// - `top_p`: `(0.0, 1.0)` 구간이면 nucleus 샘플링 적용, 그 외에는 비활성.
+/// - `min_p`: `(0.0, 1.0]` 구간이면 최대 확률 대비 상대 임계값 필터 적용, `<= 0`이면 비활성.
 /// - `seed`: `Sampler::new` / `SamplerConfig::rng`가 사용하는 결정론적 시드.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: u32,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
 }
 
@@ -34,6 +36,7 @@ impl Default for SamplerConfig {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 0,
         }
     }
@@ -46,6 +49,7 @@ impl SamplerConfig {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 0,
         }
     }
@@ -178,7 +182,7 @@ fn cmp_score_desc(a_score: f64, a_id: usize, b_score: f64, b_id: usize) -> Order
 }
 
 /// Temperature + Top-K + Top-P를 적용한 정규화 확률 분포를 만든다.
-/// `SamplerConfig`의 Temperature/Top-K/Top-P 필터를 적용한 정규화 확률을
+/// `SamplerConfig`의 Temperature/Top-K/Min-P/Top-P 필터를 적용한 정규화 확률을
 /// `f32`로 반환한다. 투기적 트리 거절 샘플링 등 호스트 검증 경로에서 사용한다.
 pub fn filtered_probs_f32(logits: &[f32], config: &SamplerConfig) -> Vec<f32> {
     filtered_probs(logits, config)
@@ -236,9 +240,11 @@ fn filtered_probs(logits: &[f32], config: &SamplerConfig) -> Vec<f64> {
     };
     let top_p = config.top_p;
     let apply_top_p = top_p.is_finite() && top_p > 0.0 && top_p < 1.0;
+    let min_p = config.min_p as f64;
+    let apply_min_p = min_p.is_finite() && min_p > 0.0;
 
     // 필터가 없으면 정렬·인덱스 벡터 없이 한 패스로 끝낸다.
-    if top_k == n && !apply_top_p {
+    if top_k == n && !apply_top_p && !apply_min_p {
         let mut sum = 0.0;
         for (idx, &score) in scores.iter().enumerate() {
             let w = weight(score);
@@ -272,20 +278,35 @@ fn filtered_probs(logits: &[f32], config: &SamplerConfig) -> Vec<f64> {
         return probs;
     }
 
-    let keep = if apply_top_p {
-        let threshold = top_p as f64;
-        let mut cumulative = 0.0;
+    let keep = {
         let mut keep = candidates.len();
-        for (pos, &idx) in candidates.iter().enumerate() {
-            cumulative += probs[idx];
-            if cumulative / total >= threshold {
-                keep = pos + 1;
-                break;
+        if apply_min_p {
+            // Softmax 직후 최대 확률 대비 상대 임계값 미만 후보를 제거한다(Top-1 보존).
+            let threshold = probs[candidates[0]] * min_p;
+            let mut cut = 1usize;
+            for &idx in &candidates[1..] {
+                if probs[idx] < threshold {
+                    break;
+                }
+                cut += 1;
+            }
+            keep = cut;
+        }
+        if apply_top_p {
+            let kept_sum: f64 = candidates[..keep].iter().map(|&idx| probs[idx]).sum();
+            let threshold = top_p as f64;
+            let mut cumulative = 0.0;
+            if kept_sum > 0.0 && kept_sum.is_finite() {
+                for (pos, &idx) in candidates[..keep].iter().enumerate() {
+                    cumulative += probs[idx];
+                    if cumulative / kept_sum >= threshold {
+                        keep = pos + 1;
+                        break;
+                    }
+                }
             }
         }
         keep
-    } else {
-        candidates.len()
     };
 
     for &idx in &candidates[keep..] {
@@ -531,6 +552,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed,
         }
     }
@@ -604,6 +626,7 @@ mod tests {
             temperature: 1.0,
             top_k: 2,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 9,
         };
         let mut rng = SamplerRng::from_seed(9);
@@ -617,6 +640,7 @@ mod tests {
             temperature: 1.0,
             top_k: 1,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 9,
         };
         for _ in 0..100 {
@@ -631,6 +655,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 0.1,
+            min_p: 0.0,
             seed: 3,
         };
         let mut rng = SamplerRng::from_seed(3);
@@ -652,12 +677,14 @@ mod tests {
             temperature: 0.01,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 5,
         };
         let high = SamplerConfig {
             temperature: 100.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 5,
         };
         let logits = vec![0.0, 1.0, 2.0];
@@ -666,6 +693,71 @@ mod tests {
         assert!(low_probs[2] > 0.999);
         assert!((high_probs.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(high_probs[0] > low_probs[0]);
+    }
+
+    #[test]
+    fn min_p_filters_relative_to_max_and_renormalizes_before_top_p() {
+        // 확률 [0.5, 0.3, 0.15, 0.05] (Top-K 비활성).
+        let logits = vec![
+            (0.5_f32).ln(),
+            (0.3_f32).ln(),
+            (0.15_f32).ln(),
+            (0.05_f32).ln(),
+        ];
+        let base = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.5,
+            seed: 7,
+        };
+        let probs = filtered_probs(&logits, &base);
+        // 임계값 0.5*0.5=0.25: 0.5, 0.3만 유지 후 재정규화.
+        assert!(probs[3] == 0.0);
+        assert!((probs[0] - 0.5 / 0.8).abs() < 1e-6);
+        assert!((probs[1] - 0.3 / 0.8).abs() < 1e-6);
+        assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        // min_p 필터 후 재정규화된 분포에 Top-P 적용: 0.625 >= 0.6 → 토큰 0만.
+        let with_top_p = SamplerConfig { top_p: 0.6, ..base };
+        let probs = filtered_probs(&logits, &with_top_p);
+        assert!((probs[0] - 1.0).abs() < 1e-12);
+        assert_eq!(probs[1], 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+
+        // min_p=1.0은 Top-1만 유지한다.
+        let top1 = SamplerConfig { min_p: 1.0, ..base };
+        let probs = filtered_probs(&logits, &top1);
+        assert!((probs[0] - 1.0).abs() < 1e-12);
+        assert_eq!(probs[1], 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+
+        // min_p <= 0/비유한 값은 비활성(Top-P=1이면 전체 유지).
+        for min_p in [0.0_f32, -0.5, f32::NAN] {
+            let cfg = SamplerConfig { min_p, ..base };
+            let probs = filtered_probs(&logits, &cfg);
+            assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+            assert!(probs[3] > 0.0, "min_p={min_p}에서 후보가 제거됨");
+        }
+
+        // 샘플링 지원 집합은 min_p 유지 후보로 제한된다.
+        let mut rng = SamplerRng::from_seed(7);
+        for _ in 0..200 {
+            let token = sample_logits(&mut logits.clone(), &base, &mut rng);
+            assert!(token == 0 || token == 1, "unexpected token {token}");
+        }
+
+        // Greedy/비양수 온도에서는 min_p가 무시된다(argmax).
+        let greedy = SamplerConfig { temperature: 0.0, min_p: 1.0, ..base };
+        let mut rng = SamplerRng::from_seed(7);
+        assert_eq!(sample_logits(&mut logits.clone(), &greedy, &mut rng), 0);
+        // 동점 최대 확률은 min_p=1.0에서도 모두 보존된다.
+        let tied = vec![0.0_f32, 0.0];
+        let probs = filtered_probs(&tied, &top1);
+        assert!((probs[0] - 0.5).abs() < 1e-12);
+        assert!((probs[1] - 0.5).abs() < 1e-12);
     }
 
     #[test]
@@ -746,6 +838,7 @@ mod tests {
             temperature: 1.0,
             top_k: 1,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 11,
         };
         let verifier = SpeculativeVerifier::new(config);

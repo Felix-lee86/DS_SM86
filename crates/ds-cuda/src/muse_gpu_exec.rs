@@ -2729,7 +2729,8 @@ pub struct MuseGpuSession<'a> {
     argmax_pinned: PinnedBuf<'a>,
     /// RNG 파라미터(16B: seed u64 + step u32 + reserve u32) 선할당 디바이스 버퍼.
     sample_rng_dev: DeviceBuf<'a>,
-    /// 샘플링 설정(16B: top_k u32 + temperature f32 + top_p f32 + reserve) 디바이스 버퍼.
+    /// 샘플링 설정(20B: top_k u32 + temperature f32 + top_p f32 + q_valid u32 +
+    /// min_p f32) 디바이스 버퍼.
     sample_cfg_dev: DeviceBuf<'a>,
     /// DDTree 수락 경로 노드 인덱스(`MAX_STEP_ROWS * 4` B) 선할당 디바이스 버퍼.
     tree_path_nodes_dev: DeviceBuf<'a>,
@@ -2767,7 +2768,7 @@ impl<'a> MuseGpuSession<'a> {
         let argmax_dev = executor.driver.mem_alloc(argmax_bytes)?;
         let argmax_pinned = executor.driver.mem_host_alloc(argmax_bytes)?;
         let sample_rng_dev = executor.driver.mem_alloc(16)?;
-        let sample_cfg_dev = executor.driver.mem_alloc(16)?;
+        let sample_cfg_dev = executor.driver.mem_alloc(20)?;
         let tree_path_nodes_dev = executor.driver.mem_alloc(MAX_STEP_ROWS * 4)?;
         let tree_meta_dev = executor.driver.mem_alloc(TREE_VERIFY_META_BYTES)?;
         let tree_topk_dev = executor.driver.mem_alloc(TREE_TOPK_SCRATCH_BYTES)?;
@@ -3582,13 +3583,14 @@ impl<'a> MuseGpuSession<'a> {
         Ok(tokens)
     }
 
-    /// GPU 샘플링 RNG/설정 파라미터를 선할당 16B×2 디바이스 버퍼로 H2D 갱신한다.
+    /// GPU 샘플링 RNG(16B)/설정(20B) 파라미터를 선할당 디바이스 버퍼로 H2D 갱신한다.
     ///
     /// - `sample_rng_dev`: `[u64 seed][u32 step][u32 reserve]`
-    /// - `sample_cfg_dev`: `[u32 top_k][f32 temperature][f32 top_p][u32 q_valid]`
+    /// - `sample_cfg_dev`: `[u32 top_k][f32 temperature][f32 top_p][u32 q_valid][f32 min_p]`
     ///
     /// 스트림 순서상 후속 커널보다 먼저 복사되므로 `verify_graph` 재캡처 없이
     /// 그래프를 재생할 수 있다.
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_sample_params(
         &self,
         seed: u64,
@@ -3596,6 +3598,7 @@ impl<'a> MuseGpuSession<'a> {
         top_k: u32,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         q_valid: bool,
     ) -> Result<(), MuseExecError> {
         if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
@@ -3613,14 +3616,20 @@ impl<'a> MuseGpuSession<'a> {
                 "GPU top_p는 (0, 1] 구간이어야 합니다: {top_p}"
             )));
         }
+        if !(min_p.is_finite() && min_p >= 0.0 && min_p <= 1.0) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU min_p는 [0, 1] 구간이어야 합니다: {min_p}"
+            )));
+        }
         let mut rng_bytes = [0u8; 16];
         rng_bytes[0..8].copy_from_slice(&seed.to_le_bytes());
         rng_bytes[8..12].copy_from_slice(&step.to_le_bytes());
-        let mut cfg_bytes = [0u8; 16];
+        let mut cfg_bytes = [0u8; 20];
         cfg_bytes[0..4].copy_from_slice(&top_k.to_le_bytes());
         cfg_bytes[4..8].copy_from_slice(&temperature.to_bits().to_le_bytes());
         cfg_bytes[8..12].copy_from_slice(&top_p.to_bits().to_le_bytes());
         cfg_bytes[12..16].copy_from_slice(&(q_valid as u32).to_le_bytes());
+        cfg_bytes[16..20].copy_from_slice(&min_p.to_bits().to_le_bytes());
         self.driver.ctx_set_current(self.context as CUcontext)?;
         self.driver
             .memcpy_h2d_async_at(self.sample_rng_dev.as_raw(), &rng_bytes, &self.stream)?;
@@ -3782,6 +3791,7 @@ impl<'a> MuseGpuSession<'a> {
         top_k: u32,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
     ) -> Result<u32, MuseExecError> {
         self.enqueue_final_norm_and_lm_head_kernels(
             hidden_in,
@@ -3795,7 +3805,7 @@ impl<'a> MuseGpuSession<'a> {
             eps,
             tensor_scale,
         )?;
-        self.upload_sample_params(seed, step, top_k, temperature, top_p, false)?;
+        self.upload_sample_params(seed, step, top_k, temperature, top_p, min_p, false)?;
         self.enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, 1, vocab, 0)?;
         let (tokens, _accepted) = self.read_topkp_sample_and_sync(1)?;
         tokens.first().copied().ok_or_else(|| {
@@ -5941,6 +5951,7 @@ pub struct DflashDraftSampling {
     pub top_k: u32,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
 }
 
 /// DFlash 탭 캡처 호스트 상태(최대 행 수·완료 탭 비트마스크)를 병합한다.
@@ -6048,7 +6059,7 @@ pub struct DflashGpuState<'a> {
     q_pairs: DeviceBuf<'a>,
     /// 드래프터 q 샘플링 RNG 파라미터(16B) 선할당 디바이스 버퍼.
     draft_rng_dev: DeviceBuf<'a>,
-    /// 드래프터 q 샘플링 설정(16B) 선할당 디바이스 버퍼.
+    /// 드래프터 q 샘플링 설정(20B) 선할당 디바이스 버퍼.
     draft_cfg_dev: DeviceBuf<'a>,
     /// 매 창 바뀌는 커널 스칼라(`position`/`ring_min_pos`/`anchor`) 32B 선할당 버퍼.
     draft_params_dev: DeviceBuf<'a>,
@@ -6090,7 +6101,7 @@ impl<'a> DflashGpuState<'a> {
         let pinned_out = driver.mem_host_alloc(DFLASH_PINNED_OUT_BYTES)?;
         let q_pairs = driver.mem_alloc(DRAFT_Q_BUFFER_BYTES)?;
         let draft_rng_dev = driver.mem_alloc(16)?;
-        let draft_cfg_dev = driver.mem_alloc(16)?;
+        let draft_cfg_dev = driver.mem_alloc(20)?;
         let draft_params_dev = driver.mem_alloc(DFLASH_DRAFT_PARAMS_BYTES)?;
         let compat_dev = driver.mem_alloc(DFLASH_COMPAT_MAX_BYTES)?;
         let prefill_capacity_rows = MUSE_PREFILL_BATCH_ROWS as usize;
@@ -6845,10 +6856,11 @@ impl<'a> DflashGpuState<'a> {
             let mut rng_bytes = [0u8; 16];
             rng_bytes[0..8].copy_from_slice(&sampling.seed.to_le_bytes());
             rng_bytes[8..12].copy_from_slice(&sampling.step.to_le_bytes());
-            let mut cfg_bytes = [0u8; 16];
+            let mut cfg_bytes = [0u8; 20];
             cfg_bytes[0..4].copy_from_slice(&sampling.top_k.to_le_bytes());
             cfg_bytes[4..8].copy_from_slice(&sampling.temperature.to_bits().to_le_bytes());
             cfg_bytes[8..12].copy_from_slice(&sampling.top_p.to_bits().to_le_bytes());
+            cfg_bytes[16..20].copy_from_slice(&sampling.min_p.to_bits().to_le_bytes());
             session.driver.memcpy_h2d_async_at(
                 self.draft_rng_dev.as_raw(),
                 &rng_bytes,

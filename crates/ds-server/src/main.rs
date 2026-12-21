@@ -983,14 +983,21 @@ fn next_sampler_seed() -> u64 {
     .fetch_add(1, Ordering::Relaxed)
 }
 
-/// 요청의 샘플링 파라미터(`temperature`·`top_p`·`top_k`·`seed`)를 해석한다.
+/// 요청의 샘플링 파라미터(`temperature`·`top_p`·`top_k`·`min_p`·`seed`)를 해석한다.
 ///
-/// 미지정 필드는 기존 서버 기본값인 greedy(`temperature=0`, `top_p=1`, `top_k=0`)를
-/// 유지한다.
+/// 미지정 필드는 기존 서버 기본값인 greedy(`temperature=0`, `top_p=1`, `top_k=0`,
+/// `min_p=0`)를 유지한다.
 fn parse_sampler_config(req: &Value) -> Result<SamplerConfig, Response> {
     let defaults = SamplerConfig::greedy();
     let temperature = parse_optional_finite_f32(req, "temperature", defaults.temperature)?;
     let top_p = parse_optional_finite_f32(req, "top_p", defaults.top_p)?;
+    let min_p = parse_optional_finite_f32(req, "min_p", defaults.min_p)?;
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "min_p는 0.0 이상 1.0 이하여야 합니다",
+        ));
+    }
     let top_k = match req.get("top_k") {
         None => defaults.top_k,
         Some(Value::Null) => defaults.top_k,
@@ -1020,6 +1027,7 @@ fn parse_sampler_config(req: &Value) -> Result<SamplerConfig, Response> {
         temperature,
         top_k,
         top_p,
+        min_p,
         seed,
     })
 }
@@ -2479,7 +2487,7 @@ mod tests {
             SamplerConfig::greedy()
         );
         assert_eq!(
-            parse_sampler_config(&json!({"temperature": null, "top_p": null, "top_k": null}))
+            parse_sampler_config(&json!({"temperature": null, "top_p": null, "top_k": null, "min_p": null}))
                 .expect("null 필드 기본값"),
             SamplerConfig::greedy()
         );
@@ -2487,12 +2495,14 @@ mod tests {
         let cfg = parse_sampler_config(&json!({
             "temperature": 0.6,
             "top_p": 0.95,
-            "top_k": 40
+            "top_k": 40,
+            "min_p": 0.05
         }))
         .expect("샘플링 파라미터 파싱");
         assert_eq!(cfg.temperature, 0.6);
         assert_eq!(cfg.top_p, 0.95);
         assert_eq!(cfg.top_k, 40);
+        assert_eq!(cfg.min_p, 0.05);
         assert!(!cfg.is_greedy());
 
         // 일부 필드만 지정해도 나머지는 기존 greedy 기본값을 유지한다.
@@ -2500,6 +2510,16 @@ mod tests {
         assert_eq!(partial.temperature, 0.7);
         assert_eq!(partial.top_p, 1.0);
         assert_eq!(partial.top_k, 0);
+        assert_eq!(partial.min_p, 0.0);
+        // min_p 경계값 0.0/1.0 허용.
+        assert_eq!(
+            parse_sampler_config(&json!({"min_p": 0.0})).unwrap().min_p,
+            0.0
+        );
+        assert_eq!(
+            parse_sampler_config(&json!({"min_p": 1.0})).unwrap().min_p,
+            1.0
+        );
     }
 
     #[test]
@@ -2530,6 +2550,10 @@ mod tests {
             json!({"top_k": -1}),
             json!({"top_k": 1.5}),
             json!({"top_k": 4_294_967_296u64}),
+            json!({"min_p": "0.5"}),
+            json!({"min_p": true}),
+            json!({"min_p": -0.01}),
+            json!({"min_p": 1.01}),
         ] {
             assert!(
                 parse_sampler_config(&bad).is_err(),
@@ -2542,13 +2566,14 @@ mod tests {
     async fn chat_completions_wires_sampling_params_to_engine() {
         let state = test_state(ModelKind::Muse, true);
         let addr = spawn_server_with_state(state.clone()).await;
-        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.6,"top_p":0.95,"top_k":40}"#;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.6,"top_p":0.95,"top_k":40,"min_p":0.05}"#;
         let res = request(addr, &post_req("/v1/chat/completions", body)).await;
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         let cfg = state.inner.engine.lock().expect("엔진 잠금").sampler().config;
         assert_eq!(cfg.temperature, 0.6);
         assert_eq!(cfg.top_p, 0.95);
         assert_eq!(cfg.top_k, 40);
+        assert_eq!(cfg.min_p, 0.05);
         assert!(!cfg.is_greedy());
 
         // 샘플링 필드가 없는 요청은 기존 greedy 설정을 유지한다.
@@ -2750,12 +2775,28 @@ mod tests {
     async fn anthropic_messages_wires_sampling_params_to_engine() {
         let state = test_state(ModelKind::Muse, true);
         let addr = spawn_server_with_state(state.clone()).await;
-        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.3,"top_p":0.8,"top_k":5}"#;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.3,"top_p":0.8,"top_k":5,"min_p":0.05}"#;
         let res = request(addr, &post_req("/v1/messages", body)).await;
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         let cfg = state.inner.engine.lock().expect("엔진 잠금").sampler().config;
         assert_eq!(cfg.temperature, 0.3);
         assert_eq!(cfg.top_p, 0.8);
         assert_eq!(cfg.top_k, 5);
+        assert_eq!(cfg.min_p, 0.05);
+    }
+
+    #[tokio::test]
+    async fn sampling_min_p_out_of_range_returns_400() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        for body in [
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"min_p":-0.01}"#,
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"min_p":1.01}"#,
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"min_p":"0.05"}"#,
+        ] {
+            let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+            assert!(res.starts_with("HTTP/1.1 400"), "body={body} res={res}");
+            let res = request(addr, &post_req("/v1/messages", body)).await;
+            assert!(res.starts_with("HTTP/1.1 400"), "body={body} res={res}");
+        }
     }
 }
