@@ -130,8 +130,9 @@ Anthropic 호환 엔드포인트는 `POST /v1/messages`를 사용합니다.
 # 팩 검사
 ./target/release/ds-pack inspect /path/to/model.basalt
 
-# safetensors → .ds86 변환
+# safetensors/.basalt → .ds86 스트리밍 변환
 ./target/release/ds-pack convert /path/to/model.safetensors /path/to/model.ds86 --model muse
+./target/release/ds-pack convert /path/to/model.basalt /path/to/model.ds86 --model muse
 ```
 
 ## 테스트
