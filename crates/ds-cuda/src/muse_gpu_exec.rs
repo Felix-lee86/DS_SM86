@@ -1701,6 +1701,53 @@ fn set_f32(words: &mut [MuseArgWord; MAX_KERNEL_ARGS], idx: usize, value: f32) {
     words[idx] = MuseArgWord { f32: value };
 }
 
+/// 디버그용 BF16 텐서 통계(앞 몇 원소 + 전체 min/max/nonzero).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MuseBf16Stats {
+    pub first: Vec<f32>,
+    pub min: f32,
+    pub max: f32,
+    pub nonzero: usize,
+    pub count: usize,
+}
+
+impl MuseBf16Stats {
+    /// 1줄 진단 로그 형식.
+    pub fn format_line(&self, label: &str) -> String {
+        format!(
+            "DS_DEBUG_LOGITS trace={} first4={:?} min={:.6} max={:.6} nonzero={}/{}",
+            label, self.first, self.min, self.max, self.nonzero, self.count
+        )
+    }
+}
+
+/// 디버그 BF16 바이트열을 FP32 통계로 변환한다(앞 4원소 + 전체 min/max/nonzero).
+fn bf16_stats_from_bytes(bytes: &[u8]) -> (Vec<f32>, f32, f32, usize, usize) {
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut nonzero = 0usize;
+    let mut first = Vec::new();
+    let mut count = 0usize;
+    for chunk in bytes.chunks_exact(2) {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let v = f32::from_bits(u32::from(bits) << 16);
+        if count < 4 {
+            first.push(v);
+        }
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        if v != 0.0 {
+            nonzero += 1;
+        }
+        count += 1;
+    }
+    (first, min, max, nonzero, count)
+}
+
 /// CUDA 스트림 + 로드된 커널 모듈을 보유한 Muse GPU 세션.
 pub struct MuseGpuSession<'a> {
     driver: &'a CudaDriver,
@@ -1736,6 +1783,36 @@ impl<'a> MuseGpuSession<'a> {
     pub fn synchronize(&self) -> CudaResult<()> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         self.driver.stream_synchronize(&self.stream)
+    }
+
+    /// `DS_DEBUG_LOGITS=1` 진단용: 디바이스 BF16 텐서 `elems`개를 읽어 통계를 낸다.
+    ///
+    /// 커널 실행 중간 상태를 동기화해 읽어야 하므로 진단 시에만 호출한다.
+    pub fn debug_bf16_stats(
+        &self,
+        device_ptr: u64,
+        elems: u32,
+    ) -> Result<MuseBf16Stats, MuseExecError> {
+        if device_ptr == 0 || elems == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "debug_bf16_stats 인자 오류".into(),
+            ));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver.stream_synchronize(&self.stream)?;
+        let elems_usize = elems as usize;
+        let mut bytes = vec![0u8; elems_usize * 2];
+        self.driver
+            .memcpy_d2h_async_at(&mut bytes, device_ptr, &self.stream)?;
+        self.driver.stream_synchronize(&self.stream)?;
+        let (first, min, max, nonzero, count) = bf16_stats_from_bytes(&bytes);
+        Ok(MuseBf16Stats {
+            first,
+            min,
+            max,
+            nonzero,
+            count,
+        })
     }
 
     fn launch_symbol(
@@ -2725,5 +2802,27 @@ mod tests {
             b.projections[slot].tensor_scale = 1.0;
         }
         b
+    }
+
+    #[test]
+    fn debug_bf16_stats_decodes_min_max_nonzero_and_first4() {
+        let bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let mut bytes = Vec::new();
+        for v in [0.0f32, 1.5, -2.0, 0.0, 3.0] {
+            bytes.extend_from_slice(&bf16(v).to_le_bytes());
+        }
+        let (first, min, max, nonzero, count) = bf16_stats_from_bytes(&bytes);
+        assert_eq!(count, 5);
+        assert_eq!(first, vec![0.0, 1.5, -2.0, 0.0]);
+        assert_eq!(min, -2.0);
+        assert_eq!(max, 3.0);
+        assert_eq!(nonzero, 3);
+        let zero_bytes = [0u8; 8];
+        let (first, min, max, nonzero, count) = bf16_stats_from_bytes(&zero_bytes);
+        assert_eq!(count, 4);
+        assert_eq!(first, vec![0.0; 4]);
+        assert_eq!(min, 0.0);
+        assert_eq!(max, 0.0);
+        assert_eq!(nonzero, 0);
     }
 }
