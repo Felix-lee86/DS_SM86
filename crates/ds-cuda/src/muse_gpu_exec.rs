@@ -21,6 +21,7 @@ use std::fmt;
 use std::ptr;
 
 use crate::arena::GenerationArena;
+use crate::cublas_bf16::CublasBf16;
 use crate::cublaslt_w8a8::CublasLtW8A8;
 use crate::attn_ref::{
     attn_global_nope_i8_launch, attn_swa_decode_i8_launch, GlobalNopeConfig, SwaDecodeConfig,
@@ -100,6 +101,26 @@ pub const MUSE_PREFILL_W8A8_MIN_ROWS: usize = 32;
 pub const MUSE_W8A8_MAX_WEIGHT_BYTES: usize = 132_907_008;
 /// cuBLASLt GEMM용 선할당 워크스페이스 바이트.
 pub const MUSE_W8A8_WORKSPACE_BYTES: u64 = 8 * 1024 * 1024;
+/// BF16 Tensor Core 프리필 어텐션 최대 컨텍스트(초과 시 SIMT 폴백).
+pub const MUSE_ATTN_BF16_MAX_CTX: usize = 4_096;
+const MUSE_ATTN_BF16_Q_BYTES: u64 = 1_024 * 32 * 128 * 2;
+const MUSE_ATTN_BF16_KV_BYTES: u64 = 4_096 * 2 * 128 * 2;
+const MUSE_ATTN_BF16_SCORE_BYTES: u64 = 128 * 1024 * 1024;
+const MUSE_ATTN_BF16_P_BYTES: u64 = MUSE_ATTN_BF16_SCORE_BYTES / 2;
+const MUSE_ATTN_BF16_O_BYTES: u64 = 1_024 * 32 * 128 * 4;
+const MUSE_ATTN_BF16_L_BYTES: u64 = 1_024 * 32 * 4;
+const fn align256_attn(v: u64) -> u64 {
+    (v + 255) & !255
+}
+const ATTN_BF16_Q_OFF: u64 = 0;
+const ATTN_BF16_K_OFF: u64 = align256_attn(MUSE_ATTN_BF16_Q_BYTES);
+const ATTN_BF16_V_OFF: u64 = align256_attn(ATTN_BF16_K_OFF + MUSE_ATTN_BF16_KV_BYTES);
+const ATTN_BF16_S_OFF: u64 = align256_attn(ATTN_BF16_V_OFF + MUSE_ATTN_BF16_KV_BYTES);
+const ATTN_BF16_P_OFF: u64 = align256_attn(ATTN_BF16_S_OFF + MUSE_ATTN_BF16_SCORE_BYTES);
+const ATTN_BF16_O_OFF: u64 = align256_attn(ATTN_BF16_P_OFF + MUSE_ATTN_BF16_P_BYTES);
+const ATTN_BF16_L_OFF: u64 = align256_attn(ATTN_BF16_O_OFF + MUSE_ATTN_BF16_O_BYTES);
+pub const MUSE_ATTN_BF16_SCRATCH_BYTES: u64 =
+    align256_attn(ATTN_BF16_L_OFF + MUSE_ATTN_BF16_L_BYTES);
 
 /// `DS_PREFILL_W8A8=0`이 아니면 W8A8 프리필이 기본 활성화된다.
 pub fn muse_prefill_w8a8_enabled() -> bool {
@@ -1441,6 +1462,8 @@ pub struct MuseLayerBindings {
     pub w8a8_workspace: u64,
     /// W8A8 실패 시 잔차(`attn_norm_in`) 롤백용 백업 버퍼.
     pub w8a8_residual_backup: u64,
+    /// BF16 Tensor Core 프리필 어텐션 작업 버퍼(Q/K/V/S/P/O/L).
+    pub attn_bf16_scratch: u64,
     /// `.scale`(weight_scale_2 F32) 디바이스 포인터.
     pub attn_qgkv_scale: u64,
     pub attn_output_scale: u64,
@@ -1509,6 +1532,7 @@ impl Default for MuseLayerBindings {
             w8a8_out2_i32: 0,
             w8a8_workspace: 0,
             w8a8_residual_backup: 0,
+            attn_bf16_scratch: 0,
             attn_qgkv_scale: 0,
             attn_output_scale: 0,
             ffn_gate_scale: 0,
@@ -1623,6 +1647,7 @@ impl MuseLayerBindings {
             ("w8a8_out2_i32", self.w8a8_out2_i32),
             ("w8a8_workspace", self.w8a8_workspace),
             ("w8a8_residual_backup", self.w8a8_residual_backup),
+            ("attn_bf16_scratch", self.attn_bf16_scratch),
             ("kv_scratch", self.kv_scratch),
         ];
         for (name, ptr) in scratch_ptrs {
@@ -2173,6 +2198,8 @@ pub struct MuseGpuSession<'a> {
     /// cuBLASLt W8A8 INT8 GEMM 래퍼(라이브러리 미가용 환경에서는 `None`).
     /// 배치 프리필 가속 가능 여부를 판정하는 기반이며, 미가용 시 M=1 폴백한다.
     w8a8: Option<CublasLtW8A8>,
+    /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
+    cublas_bf16: Option<CublasBf16>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -2186,12 +2213,14 @@ impl<'a> MuseGpuSession<'a> {
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let w8a8 = CublasLtW8A8::load().ok();
+        let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
             context: executor.context,
             stream,
             modules,
             w8a8,
+            cublas_bf16,
         })
     }
 
@@ -3397,6 +3426,278 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// BF16 Tensor Core 프리필 어텐션(QKᵀ→마스크드 소프트맥스→PV).
+    /// 조건 미충족/라이브러리 미가용/컨텍스트 초과 시 `Ok(false)`로 SIMT 폴백한다.
+    fn try_launch_bf16_attention(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> Result<bool, MuseExecError> {
+        let rows = trace.valid_rows as usize;
+        if rows <= 1
+            || trace.uses_m17_verify
+            || cfg.head_dim != 128
+            || bindings.attn_bf16_scratch == 0
+            || self.cublas_bf16.is_none()
+        {
+            return Ok(false);
+        }
+        let q_heads = cfg.num_q_heads as usize;
+        let kv_heads = cfg.num_kv_heads as usize;
+        if q_heads == 0
+            || kv_heads == 0
+            || q_heads % kv_heads != 0
+            || rows > MUSE_PREFILL_BATCH_ROWS as usize
+            || q_heads > 32
+            || kv_heads > 2
+        {
+            return Ok(false);
+        }
+        let group = q_heads / kv_heads;
+        let committed = start_pos as usize;
+        let ctx_end = committed
+            .checked_add(rows)
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 attention ctx 오버플로".into()))?;
+        let (is_swa, window) = match kind {
+            MuseLayerKind::Swa { window } => (true, window as usize),
+            MuseLayerKind::GlobalNoPe => (false, 0),
+        };
+        let key_start = if is_swa {
+            ctx_end.saturating_sub(window)
+        } else {
+            0
+        };
+        let eff_ctx = ctx_end.saturating_sub(key_start);
+        if eff_ctx == 0 || eff_ctx > MUSE_ATTN_BF16_MAX_CTX {
+            return Ok(false);
+        }
+        let ctx_pad = (eff_ctx + 15) / 16 * 16;
+        if ctx_pad > MUSE_ATTN_BF16_MAX_CTX {
+            return Ok(false);
+        }
+        let score_cap = MUSE_ATTN_BF16_SCORE_BYTES as usize;
+        let denom = q_heads
+            .checked_mul(ctx_pad)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 attention score 크기".into()))?;
+        let max_m = (score_cap / denom) & !15;
+        if max_m < 16 {
+            return Ok(false);
+        }
+        let tile_cap = max_m.min(rows);
+        let max_m_pad = (tile_cap.min(rows) + 15) / 16 * 16;
+        let max_m_pad = max_m_pad.max(16);
+        let q_bytes = q_heads * max_m_pad * 128 * 2;
+        let kv_bytes = kv_heads * ctx_pad * 128 * 2;
+        let p_bytes = q_heads * ctx_pad * max_m_pad * 2;
+        let o_bytes = q_heads * 128 * max_m_pad * 4;
+        let l_bytes = q_heads * max_m_pad * 4;
+        if q_bytes as u64 > MUSE_ATTN_BF16_Q_BYTES
+            || kv_bytes as u64 > MUSE_ATTN_BF16_KV_BYTES
+            || p_bytes as u64 > MUSE_ATTN_BF16_P_BYTES
+            || o_bytes as u64 > MUSE_ATTN_BF16_O_BYTES
+            || l_bytes as u64 > MUSE_ATTN_BF16_L_BYTES
+        {
+            return Ok(false);
+        }
+        let base = bindings.attn_bf16_scratch;
+        if base
+            .checked_add(MUSE_ATTN_BF16_SCRATCH_BYTES)
+            .map_or(true, |end| end > bindings.scratch_end || base < bindings.scratch_base)
+        {
+            return Ok(false);
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let stream = self.stream.handle();
+        let q_buf = base + ATTN_BF16_Q_OFF;
+        let k_buf = base + ATTN_BF16_K_OFF;
+        let v_buf = base + ATTN_BF16_V_OFF;
+        let s_buf = base + ATTN_BF16_S_OFF;
+        let p_buf = base + ATTN_BF16_P_OFF;
+        let o_buf = base + ATTN_BF16_O_OFF;
+        let l_buf = base + ATTN_BF16_L_OFF;
+        let cell_bytes = cfg.kv_cell_bytes()? as i32;
+
+        // 1) 현재 청크가 볼 키 구간을 INT8 셀에서 BF16 K/V로 복원한다.
+        let (hist0, far_ptr, ring_cells, near_cells, is_swa_i32) = match kind {
+            MuseLayerKind::Swa { window } => {
+                (bindings.swa_ring, 0u64, window as i32, 0i32, 1i32)
+            }
+            MuseLayerKind::GlobalNoPe => (
+                bindings.global_near,
+                bindings.far_stage,
+                0i32,
+                cfg.near_cells as i32,
+                0i32,
+            ),
+        };
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, hist0);
+        set_ptr(&mut words, 1, far_ptr);
+        set_ptr(&mut words, 2, bindings.kv_scratch);
+        set_ptr(&mut words, 3, k_buf);
+        set_ptr(&mut words, 4, v_buf);
+        set_i32(&mut words, 5, ctx_pad as i32);
+        set_i32(&mut words, 6, eff_ctx as i32);
+        set_i32(&mut words, 7, key_start as i32);
+        set_i32(&mut words, 8, committed as i32);
+        set_i32(&mut words, 9, kv_heads as i32);
+        set_i32(&mut words, 10, ring_cells);
+        set_i32(&mut words, 11, near_cells);
+        set_i32(&mut words, 12, is_swa_i32);
+        set_i32(&mut words, 13, cell_bytes);
+        self.launch_symbol(
+            &self.modules.attention,
+            "attn_kv_dequant_bf16_kernel",
+            [ctx_pad as u32, kv_heads as u32, 1],
+            [128, 1, 1],
+            0,
+            &mut words,
+            14,
+        )?;
+
+        let cublas = self
+            .cublas_bf16
+            .as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("BF16 cuBLAS 미가용".into()))?;
+        let mut sub = 0usize;
+        while sub < rows {
+            let tile_rows = tile_cap.min(rows - sub);
+            let m_pad = (tile_rows + 15) / 16 * 16;
+            // 2) Q BF16 변환(헤드 메이저 [head][m_pad][128]).
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, bindings.q_rope_out);
+            set_ptr(&mut words, 1, q_buf);
+            set_i32(&mut words, 2, sub as i32);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, q_heads as i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_q_to_bf16_kernel",
+                [m_pad as u32, q_heads as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut words,
+                6,
+            )?;
+            // 3) QKᵀ Tensor Core GEMM(GQA 그룹 배치).
+            for h in 0..kv_heads {
+                let q_group_ptr = q_buf
+                    + (h * group * m_pad * 128 * 2) as u64;
+                let k_ptr = k_buf + (h * ctx_pad * 128 * 2) as u64;
+                let s_ptr = s_buf + (h * group * ctx_pad * m_pad * 4) as u64;
+                unsafe {
+                    cublas
+                        .gemm_strided_batched(
+                            1,
+                            0,
+                            m_pad,
+                            ctx_pad,
+                            128,
+                            1.0,
+                            q_group_ptr as *const u8,
+                            128,
+                            (m_pad * 128) as i64,
+                            k_ptr as *const u8,
+                            128,
+                            0,
+                            0.0,
+                            s_ptr as *mut f32,
+                            m_pad,
+                            (ctx_pad * m_pad) as i64,
+                            group,
+                            stream,
+                        )
+                        .map_err(|err| {
+                            MuseExecError::InvalidConfig(format!("BF16 QK GEMM: {err}"))
+                        })?;
+                }
+            }
+            // 4) 마스크드 소프트맥스 → P BF16 + L FP32.
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, s_buf);
+            set_ptr(&mut words, 1, p_buf);
+            set_ptr(&mut words, 2, l_buf);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, ctx_pad as i32);
+            set_i32(&mut words, 6, eff_ctx as i32);
+            set_i32(&mut words, 7, q_heads as i32);
+            set_i32(&mut words, 8, sub as i32);
+            set_i32(&mut words, 9, start_pos as i32);
+            set_i32(&mut words, 10, key_start as i32);
+            set_i32(&mut words, 11, window as i32);
+            set_i32(&mut words, 12, is_swa_i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_softmax_mask_bf16_kernel",
+                [q_heads as u32, ((m_pad + 31) / 32) as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut words,
+                13,
+            )?;
+            // 5) PV Tensor Core GEMM.
+            for h in 0..kv_heads {
+                let p_group_ptr = p_buf
+                    + (h * group * ctx_pad * m_pad * 2) as u64;
+                let v_ptr = v_buf + (h * 128 * ctx_pad * 2) as u64;
+                let o_group_ptr = o_buf
+                    + (h * group * 128 * m_pad * 4) as u64;
+                unsafe {
+                    cublas
+                        .gemm_strided_batched(
+                            0,
+                            0,
+                            m_pad,
+                            128,
+                            ctx_pad,
+                            1.0,
+                            p_group_ptr as *const u8,
+                            m_pad,
+                            (ctx_pad * m_pad) as i64,
+                            v_ptr as *const u8,
+                            ctx_pad,
+                            0,
+                            0.0,
+                            o_group_ptr as *mut f32,
+                            m_pad,
+                            (128 * m_pad) as i64,
+                            group,
+                            stream,
+                        )
+                        .map_err(|err| {
+                            MuseExecError::InvalidConfig(format!("BF16 PV GEMM: {err}"))
+                        })?;
+                }
+            }
+            // 6) 헤드 메이저 O/L → 최종 attn_out 레이아웃.
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, o_buf);
+            set_ptr(&mut words, 1, l_buf);
+            set_ptr(&mut words, 2, bindings.attn_out);
+            set_i32(&mut words, 3, tile_rows as i32);
+            set_i32(&mut words, 4, m_pad as i32);
+            set_i32(&mut words, 5, q_heads as i32);
+            set_i32(&mut words, 6, sub as i32);
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_out_transpose_kernel",
+                [m_pad as u32, q_heads as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut words,
+                7,
+            )?;
+            sub += tile_rows;
+        }
+        Ok(true)
+    }
+
     fn launch_step(
         &self,
         step: &MuseStepTrace,
@@ -3542,6 +3843,16 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 7, cell_bytes);
             }
             MuseStepTag::SwaAttn => {
+                if trace.valid_rows > 1 {
+                    match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => eprintln!(
+                            "[attn-bf16-fallback] layer={kind:?} rows={} : {err}",
+                            trace.valid_rows
+                        ),
+                    }
+                }
                 let window = match kind {
                     MuseLayerKind::Swa { window } => window as i32,
                     MuseLayerKind::GlobalNoPe => cfg.swa_window as i32,
@@ -3562,6 +3873,16 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 13, cell_bytes);
             }
             MuseStepTag::GlobalAttn => {
+                if trace.valid_rows > 1 {
+                    match self.try_launch_bf16_attention(kind, trace, start_pos, bindings, cfg) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => eprintln!(
+                            "[attn-bf16-fallback] layer={kind:?} rows={} : {err}",
+                            trace.valid_rows
+                        ),
+                    }
+                }
                 set_ptr(&mut words, 0, bindings.q_rope_out);
                 set_ptr(&mut words, 1, bindings.attn_out);
                 set_ptr(&mut words, 2, bindings.global_near);

@@ -18,7 +18,8 @@ use ds_cuda::{
     MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
     MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
-    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_WORKSPACE_BYTES,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    MUSE_W8A8_WORKSPACE_BYTES,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -1192,6 +1193,7 @@ fn compose_layer_bindings(
                 EngineError::InvalidConfig("Muse W8A8 잔차 백업 크기 오버플로".into())
             })?,
     )?;
+    let attn_bf16_scratch_off = take(MUSE_ATTN_BF16_SCRATCH_BYTES)?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
         checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
@@ -1279,6 +1281,7 @@ fn compose_layer_bindings(
     bindings.w8a8_out2_i32 = scratch_ptr(w8a8_out2_i32_off)?;
     bindings.w8a8_workspace = scratch_ptr(w8a8_workspace_off)?;
     bindings.w8a8_residual_backup = scratch_ptr(w8a8_residual_backup_off)?;
+    bindings.attn_bf16_scratch = scratch_ptr(attn_bf16_scratch_off)?;
     bindings.ctx = plan.memory.max_context;
     bindings.far_at = plan.memory.near_cells;
     bindings.kv_scratch = scratch_ptr(u64::from(layer) * rows * cell_bytes)?;

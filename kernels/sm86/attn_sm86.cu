@@ -22,6 +22,7 @@
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin attn_sm86.cu -o attn_sm86.cubin
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
@@ -378,6 +379,156 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         out[q_idx] = acc * inv_l;
     }
+}
+
+// ===== 프리필 BF16 Tensor Core 어텐션 보조 커널 =====
+// Q FP32 [rows, heads, 128] → BF16 head-major [heads, m_pad, 128].
+extern "C" __global__ void attn_q_to_bf16_kernel(
+    const float* __restrict__ q, __nv_bfloat16* __restrict__ out,
+    int32_t row_start, int32_t tile_rows, int32_t m_pad, int32_t num_heads
+) {
+    const int32_t m = static_cast<int32_t>(blockIdx.x);
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    const int32_t d = static_cast<int32_t>(threadIdx.x);
+    if (m >= m_pad || head >= num_heads || d >= 128) return;
+    __nv_bfloat16* dst =
+        out + (static_cast<size_t>(head) * m_pad + m) * 128 + d;
+    if (m < tile_rows) {
+        const size_t src =
+            (static_cast<size_t>(row_start + m) * num_heads + head) * 128 + d;
+        *dst = __float2bfloat16_rn(q[src]);
+    } else {
+        *dst = __float2bfloat16_rn(0.0f);
+    }
+}
+
+// INT8 KV 셀 → BF16. K는 [head][ctx_pad][128], V는 [head][128][ctx_pad] 레이아웃.
+extern "C" __global__ void attn_kv_dequant_bf16_kernel(
+    const uint8_t* __restrict__ hist0, const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch, __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out, int32_t ctx_pad, int32_t eff_ctx,
+    int32_t key_start, int32_t committed, int32_t num_kv_heads,
+    int32_t ring_cells, int32_t near_cells, int32_t is_swa, int32_t cell_bytes
+) {
+    const int32_t n = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    const int32_t d = static_cast<int32_t>(threadIdx.x);
+    if (n >= ctx_pad || h >= num_kv_heads || d >= 128) return;
+    const size_t k_idx = (static_cast<size_t>(h) * ctx_pad + n) * 128 + d;
+    const size_t v_idx = (static_cast<size_t>(h) * 128 + d) * ctx_pad + n;
+    if (n >= eff_ctx) {
+        k_out[k_idx] = __float2bfloat16_rn(0.0f);
+        v_out[v_idx] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+    const int64_t abs_j = static_cast<int64_t>(key_start) + n;
+    const uint8_t* cell;
+    if (abs_j >= committed) {
+        cell = scratch + (abs_j - committed) * cell_bytes;
+    } else if (is_swa != 0) {
+        cell = hist0 + (abs_j % ring_cells) * cell_bytes;
+    } else if (abs_j < near_cells) {
+        cell = hist0 + abs_j * cell_bytes;
+    } else {
+        cell = far + (abs_j - near_cells) * cell_bytes;
+    }
+    const __half* scales = reinterpret_cast<const __half*>(cell);
+    const int group = d >> 6;
+    const float ks = __half2float(scales[h * 2 + group]);
+    const float vs = __half2float(scales[2 * num_kv_heads + h * 2 + group]);
+    const int8_t* kq = reinterpret_cast<const int8_t*>(
+        cell + 8 * num_kv_heads + h * 128);
+    const int8_t* vq = kq + num_kv_heads * 128;
+    k_out[k_idx] = __float2bfloat16_rn(static_cast<float>(kq[d]) * ks);
+    v_out[v_idx] = __float2bfloat16_rn(static_cast<float>(vq[d]) * vs);
+}
+
+// 컬럼메이저 S[head][ctx_pad][m_pad] FP32 → 마스크드 소프트맥스 → P BF16.
+// L[head][m_pad]에는 정규화 분모(합)를 기록한다.
+extern "C" __global__ void attn_softmax_mask_bf16_kernel(
+    const float* __restrict__ s, __nv_bfloat16* __restrict__ p,
+    float* __restrict__ l_out, int32_t tile_rows, int32_t m_pad,
+    int32_t ctx_pad, int32_t eff_ctx, int32_t num_heads, int32_t row_start,
+    int32_t start_pos, int32_t key_start, int32_t swa_window, int32_t is_swa
+) {
+    __shared__ float red[8][32];
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t mx = tid & 31;
+    const int32_t ky = tid >> 5;
+    const int32_t head = static_cast<int32_t>(blockIdx.x);
+    const int32_t m = static_cast<int32_t>(blockIdx.y) * 32 + mx;
+    const bool m_ok = m < m_pad && head < num_heads;
+    const bool row_valid = m < tile_rows && m_ok;
+    const int32_t pos_row = start_pos + row_start + m;
+    const size_t base =
+        static_cast<size_t>(head) * static_cast<size_t>(ctx_pad) * m_pad + m;
+    float local_max = -INFINITY;
+    if (m_ok) {
+        for (int32_t k = ky; k < ctx_pad; k += 8) {
+            float sv = -INFINITY;
+            if (row_valid && k < eff_ctx) {
+                const int32_t abs_key = key_start + k;
+                bool valid = abs_key <= pos_row;
+                if (valid && is_swa != 0) {
+                    valid = abs_key >= pos_row + 1 - swa_window;
+                }
+                if (valid) sv = s[base + static_cast<size_t>(k) * m_pad];
+            }
+            local_max = fmaxf(local_max, sv);
+        }
+    }
+    red[ky][mx] = local_max;
+    __syncthreads();
+    float row_max = -INFINITY;
+    if (m_ok) {
+#pragma unroll
+        for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, red[w][mx]);
+    }
+    __syncthreads();
+    float local_sum = 0.0f;
+    if (m_ok) {
+        for (int32_t k = ky; k < ctx_pad; k += 8) {
+            float pv = 0.0f;
+            if (row_valid && k < eff_ctx) {
+                const int32_t abs_key = key_start + k;
+                bool valid = abs_key <= pos_row;
+                if (valid && is_swa != 0) {
+                    valid = abs_key >= pos_row + 1 - swa_window;
+                }
+                if (valid) {
+                    const float sv = s[base + static_cast<size_t>(k) * m_pad];
+                    pv = __expf(sv - row_max);
+                }
+            }
+            p[base + static_cast<size_t>(k) * m_pad] = __float2bfloat16_rn(pv);
+            local_sum += pv;
+        }
+    }
+    red[ky][mx] = local_sum;
+    __syncthreads();
+    if (ky == 0 && m_ok) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += red[w][mx];
+        l_out[static_cast<size_t>(head) * m_pad + m] = row_valid ? sum : 0.0f;
+    }
+}
+
+// PV 결과 O[head][128][m_pad] FP32 + L → 최종 attn_out[rows, heads, 128].
+extern "C" __global__ void attn_out_transpose_kernel(
+    const float* __restrict__ o, const float* __restrict__ l_in,
+    float* __restrict__ out, int32_t tile_rows, int32_t m_pad,
+    int32_t num_heads, int32_t row_start
+) {
+    const int32_t m = static_cast<int32_t>(blockIdx.x);
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    const int32_t d = static_cast<int32_t>(threadIdx.x);
+    if (m >= tile_rows || head >= num_heads || d >= 128) return;
+    const float l = l_in[static_cast<size_t>(head) * m_pad + m];
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const float val =
+        o[(static_cast<size_t>(head) * 128 + d) * m_pad + m] * inv;
+    out[(static_cast<size_t>(row_start + m) * num_heads + head) * 128 + d] = val;
 }
 
 // Muse Global 13층용 NoPE INT8 KV 어텐션(near VRAM + far_staged VRAM 통합 스캔).

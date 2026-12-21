@@ -20,6 +20,7 @@
 
 pub mod attn_ref;
 pub mod arena;
+pub mod cublas_bf16;
 pub mod cublaslt_w8a8;
 pub mod cubin_registry;
 pub mod driver;
@@ -130,9 +131,9 @@ pub use muse_gpu_exec::{
     MUSE_NUM_SWA_LAYERS, MUSE_POST_NORM_EPS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_PREFILL_W8A8_MIN_ROWS, MUSE_PROJECTION_COUNT,
     MUSE_Q_DIM, MUSE_ROPE_THETA, MUSE_RMSNORM_EPS, MUSE_LEGACY_PREFILL_ROWS,
+    MUSE_ATTN_BF16_MAX_CTX, MUSE_ATTN_BF16_SCRATCH_BYTES,
     MUSE_W8A8_MAX_WEIGHT_BYTES, MUSE_W8A8_WORKSPACE_BYTES, NVFP4_BLOCK_THREADS,
-    SWIGLU_BLOCK_X,
-};
+    SWIGLU_BLOCK_X,};
 pub use muse_weights::{
     MuseLayerTensors, MuseShapeSpec, MuseTensorMap, MuseTensorRegion, MuseTensorStorage,
     MuseVramWeights, MuseWeightRole, MuseWeightsError, MUSE_ATTN_Q_HEADS,
