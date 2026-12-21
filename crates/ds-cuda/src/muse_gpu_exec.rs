@@ -33,6 +33,7 @@ use crate::driver::{
     StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch};
+use crate::gemv_ref::{NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_WARPS_PER_BLOCK};
 use crate::gpu_worker::{StepMeta, MAX_STEP_ROWS};
 use crate::kv_ref::{kv_append_int8_launch, kv_stage_far_2d_launch, KvCellLayout};
 use crate::ops_ref::{
@@ -79,7 +80,7 @@ pub const MUSE_GLOBAL_LAYER_STRIDE: u32 = 4;
 /// Muse INT8 KV 셀 바이트(544 = K/V 256*2 + 메타 32).
 pub const MUSE_KV_CELL_BYTES: u32 = 544;
 
-/// NVFP4 GEMV 블록 스레드 수(커널 계약 256).
+/// NVFP4 verify(M17) 블록 스레드 수(커널 계약 256).
 pub const NVFP4_BLOCK_THREADS: u32 = 256;
 /// SwiGLU 2D 블록의 x 차원 스레드 수.
 pub const SWIGLU_BLOCK_X: u32 = 256;
@@ -764,12 +765,21 @@ fn push_projection_step(
     } else {
         &ARGS_GEMV_M17
     };
+    let (grid_x, block_x) = if rows == 1 {
+        let warps = NVFP4_GEMV_M1_WARPS_PER_BLOCK as u32;
+        (
+            (n_rows + warps - 1) / warps,
+            NVFP4_GEMV_M1_BLOCK_THREADS as u32,
+        )
+    } else {
+        (n_rows, NVFP4_BLOCK_THREADS)
+    };
     push_step(
         trace,
         kernel,
         tag,
-        [n_rows, 1, 1],
-        [NVFP4_BLOCK_THREADS, 1, 1],
+        [grid_x, 1, 1],
+        [block_x, 1, 1],
         0,
         args,
     )
@@ -2709,15 +2719,19 @@ mod tests {
             .filter(|s| s.kernel == MuseKernelId::Nvfp4GemvM1)
             .collect();
         assert_eq!(proj_steps.len(), 8);
-        assert_eq!(proj_steps[0].grid, [MUSE_Q_DIM, 1, 1]); // Q
-        assert_eq!(proj_steps[1].grid, [MUSE_Q_DIM, 1, 1]); // AttnGate
-        assert_eq!(proj_steps[2].grid, [256, 1, 1]); // K
-        assert_eq!(proj_steps[3].grid, [256, 1, 1]); // V
-        assert_eq!(proj_steps[4].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // O
-        assert_eq!(proj_steps[5].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Gate
-        assert_eq!(proj_steps[6].grid, [MUSE_INTERMEDIATE_SIZE, 1, 1]); // Up
-        assert_eq!(proj_steps[7].grid, [MUSE_HIDDEN_SIZE, 1, 1]); // Down
+        // 워프당 1행, 블록당 4워프(128스레드) 기준 ceil(N / 4) 그리드.
+        assert_eq!(proj_steps[0].grid, [MUSE_Q_DIM / 4, 1, 1]); // Q
+        assert_eq!(proj_steps[1].grid, [MUSE_Q_DIM / 4, 1, 1]); // AttnGate
+        assert_eq!(proj_steps[2].grid, [64, 1, 1]); // K (256 / 4)
+        assert_eq!(proj_steps[3].grid, [64, 1, 1]); // V (256 / 4)
+        assert_eq!(proj_steps[4].grid, [MUSE_HIDDEN_SIZE / 4, 1, 1]); // O
+        assert_eq!(proj_steps[5].grid, [MUSE_INTERMEDIATE_SIZE / 4, 1, 1]); // Gate
+        assert_eq!(proj_steps[6].grid, [MUSE_INTERMEDIATE_SIZE / 4, 1, 1]); // Up
+        assert_eq!(proj_steps[7].grid, [MUSE_HIDDEN_SIZE / 4, 1, 1]); // Down
         assert!(proj_steps.iter().all(|s| s.arg_layout().len() == 7));
+        assert!(proj_steps
+            .iter()
+            .all(|s| s.block == [NVFP4_GEMV_M1_BLOCK_THREADS as u32, 1, 1]));
         assert_eq!(proj_steps[0].symbol, "nvfp4_gemv_m1_lut_kernel");
 
         let meta17 = full_meta(17, 262_144);

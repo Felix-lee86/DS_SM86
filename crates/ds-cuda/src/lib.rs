@@ -66,11 +66,12 @@ pub use embed_ref::{
     token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref, EMBED_LOOKUP_BLOCK_THREADS,
     EMBED_LOOKUP_SHARED_BYTES, LM_HEAD_BLOCK_THREADS, LM_HEAD_SHARED_BYTES,
     LM_HEAD_VECTOR_WIDTH, LM_HEAD_WARPS, NVFP4_EMBED_BLOCK_THREADS, NVFP4_EMBED_SHARED_BYTES,
-    NVFP4_LM_HEAD_BLOCK_THREADS, NVFP4_LM_HEAD_SHARED_BYTES,
+    NVFP4_LM_HEAD_BLOCK_THREADS, NVFP4_LM_HEAD_SHARED_BYTES, NVFP4_LM_HEAD_WARPS_PER_BLOCK,
 };
 pub use gemv_ref::{
     nvfp4_gemv_m1_lut_f32_ref, nvfp4_gemv_m1_lut_ref, nvfp4_verify_m17_lut_f32_ref,
-    nvfp4_verify_m17_lut_ref, NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP, NVFP4_GEMV_MAX_ROWS,
+    nvfp4_verify_m17_lut_ref, NVFP4_GEMV_BLOCK_THREADS, NVFP4_GEMV_GROUP,
+    NVFP4_GEMV_M1_BLOCK_THREADS, NVFP4_GEMV_M1_WARPS_PER_BLOCK, NVFP4_GEMV_MAX_ROWS,
 };
 pub use swiglu_ref::{
     bf16_bits_to_f32, build_e2m1_lut, e2m1_to_f32, f32_to_bf16_bits, nvfp4_dequant_ref,
