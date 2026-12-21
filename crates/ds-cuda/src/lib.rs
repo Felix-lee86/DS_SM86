@@ -73,13 +73,15 @@ pub use arena::{
 };
 pub use e4m3::{build_e4m3_lut, convert_e4m3_row_lut, e4m3_to_f32, E4M3_LUT_LEN};
 pub use embed_ref::{
-    argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_launch, argmax_f32_ref,
-    lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,
+    argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_batch_strided_ref,
+    argmax_f32_launch, argmax_f32_ref, lm_head_gemv_bf16_f32_ref, lm_head_gemv_bf16_launch,
     draft_sample_q_ref, lm_head_gemv_nvfp4_f32_launch, lm_head_gemv_nvfp4_f32_ref,
     rejection_residual_probs_ref, sample_topkp_bitset_bytes, sample_topkp_verify_launch,
-    sample_topkp_verify_pq_ref, sample_topkp_verify_ref, token_embd_lookup_bf16_launch,
-    token_embd_lookup_bf16_ref, token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref,
-    topkp_filtered_row_ref, topkp_finalize_launch, TopkpFilteredRow, TopkpVerifyRefOutput,
+    sample_topkp_verify_pq_ref, sample_topkp_verify_ref, sample_topkp_verify_strided_ref,
+    token_embd_lookup_bf16_launch, token_embd_lookup_bf16_ref,
+    token_embd_lookup_nvfp4_launch, token_embd_lookup_nvfp4_ref,
+    topkp_filtered_row_ref, topkp_filtered_row_strided_ref, topkp_finalize_launch,
+    TopkpFilteredRow, TopkpVerifyRefOutput,
     ARGMAX_BLOCK_THREADS, ARGMAX_SHARED_BYTES, ARGMAX_WARPS_PER_BLOCK, DRAFT_Q_BUFFER_BYTES,
     DRAFT_Q_MAX_ROWS, DRAFT_Q_PAIR_BYTES, DRAFT_Q_RNG_ROW_TAG, DRAFT_Q_TOPK_MAX_K,
     EMBED_LOOKUP_BLOCK_THREADS, EMBED_LOOKUP_SHARED_BYTES, LM_HEAD_BLOCK_THREADS,

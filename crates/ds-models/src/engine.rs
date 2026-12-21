@@ -2473,6 +2473,7 @@ fn run_muse_gpu_prefill_batch(
 
     let hidden_dim = plan.meta.hidden_size;
     let vocab = MUSE_VOCAB_SIZE as u32;
+    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
     let (
         embed_packed,
         embed_scales,
@@ -2576,6 +2577,7 @@ fn run_muse_gpu_prefill_batch(
                 logits_dev,
                 hidden_dim,
                 vocab,
+                sample_vocab,
                 bindings0.eps,
                 lm_head_tensor_scale,
             )
@@ -2601,6 +2603,7 @@ fn run_muse_gpu_prefill_batch(
                 token_ids_dev,
                 hidden_dim,
                 vocab,
+                sample_vocab,
                 bindings0.eps,
                 lm_head_tensor_scale,
                 sampler_cfg.seed,
@@ -2689,6 +2692,7 @@ fn run_muse_gpu_token(
 
     let hidden_dim = plan.meta.hidden_size;
     let vocab = MUSE_VOCAB_SIZE as u32;
+    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
     let (
         embed_packed,
         embed_scales,
@@ -2848,7 +2852,7 @@ fn run_muse_gpu_token(
                     match sample_mode {
                         GpuSampleMode::Argmax => {
                             session
-                                .enqueue_argmax_f32_kernel(logits_dev, vocab)
+                                .enqueue_argmax_f32_kernel(logits_dev, sample_vocab)
                                 .map_err(|err| format!("Muse GPU argmax 커널 실패: {err}"))?;
                             let token_id = session
                                 .read_argmax_token_and_sync()
@@ -2878,6 +2882,7 @@ fn run_muse_gpu_token(
                                     token_ids_dev,
                                     1,
                                     vocab,
+                                    sample_vocab,
                                     0,
                                 )
                                 .map_err(|err| {
@@ -3018,6 +3023,7 @@ fn run_muse_gpu_token(
                     logits_dev,
                     hidden_dim,
                     vocab,
+                    sample_vocab,
                     bindings0.eps,
                     lm_head_tensor_scale,
                 )
@@ -3041,6 +3047,7 @@ fn run_muse_gpu_token(
                     token_ids_dev,
                     hidden_dim,
                     vocab,
+                    sample_vocab,
                     bindings0.eps,
                     lm_head_tensor_scale,
                     sampler_cfg.seed,
@@ -3158,6 +3165,7 @@ fn run_muse_gpu_spec_window(
 
     let hidden_dim = plan.meta.hidden_size;
     let vocab = MUSE_VOCAB_SIZE as u32;
+    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
     let (
         embed_packed,
         embed_scales,
@@ -3298,13 +3306,19 @@ fn run_muse_gpu_spec_window(
                         lm_head_tensor_scale,
                     )?;
                     if greedy_argmax {
-                        session.enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)?;
+                        session.enqueue_argmax_f32_batch_kernel(
+                            logits_dev,
+                            rows,
+                            vocab,
+                            sample_vocab,
+                        )?;
                     } else {
                         session.enqueue_topkp_sample_verify_kernel(
                             logits_dev,
                             token_ids_dev,
                             rows,
                             vocab,
+                            sample_vocab,
                             draft_q_ptr,
                         )?;
                     }
@@ -3483,7 +3497,7 @@ fn run_muse_gpu_spec_window(
                     EngineError::Gpu(format!("Muse 검증 LM-head 배치 실패: {err}"))
                 })?;
             gpu.session
-                .enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab)
+                .enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab, sample_vocab)
                 .map_err(|err| EngineError::Gpu(format!("Muse 검증 argmax 실패: {err}")))?;
             let ids = gpu
                 .session
@@ -3537,6 +3551,7 @@ fn run_muse_gpu_spec_window(
                     token_ids_dev,
                     rows,
                     vocab,
+                    sample_vocab,
                     draft_q_ptr,
                 )
                 .map_err(|err| {
@@ -3710,6 +3725,7 @@ fn run_muse_gpu_tree_window(
 
     let hidden_dim = plan.meta.hidden_size;
     let vocab = MUSE_VOCAB_SIZE as u32;
+    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
     let (
         embed_packed,
         embed_scales,
@@ -3872,9 +3888,15 @@ fn run_muse_gpu_tree_window(
                             logits_dev,
                             rows as u32,
                             vocab,
+                            sample_vocab,
                         )?;
                     } else {
-                        session.enqueue_tree_topk_kernel(logits_dev, rows as u32, vocab)?;
+                        session.enqueue_tree_topk_kernel(
+                            logits_dev,
+                            rows as u32,
+                            vocab,
+                            sample_vocab,
+                        )?;
                         session.enqueue_tree_verify_sample_kernel(rows as u32)?;
                     }
                     Ok(())
@@ -4045,7 +4067,12 @@ fn run_muse_gpu_tree_window(
             })?;
         if greedy_argmax {
             gpu.session
-                .enqueue_argmax_f32_batch_kernel(logits_dev, rows as u32, vocab)
+                .enqueue_argmax_f32_batch_kernel(
+                    logits_dev,
+                    rows as u32,
+                    vocab,
+                    sample_vocab,
+                )
                 .map_err(|err| EngineError::Gpu(format!("Muse DDTree argmax 실패: {err}")))?;
             let ids = gpu
                 .session
@@ -4061,7 +4088,12 @@ fn run_muse_gpu_tree_window(
             (result, path, path_ptr, path_len)
         } else {
             gpu.session
-                .enqueue_tree_topk_kernel(logits_dev, rows as u32, vocab)
+                .enqueue_tree_topk_kernel(
+                    logits_dev,
+                    rows as u32,
+                    vocab,
+                    sample_vocab,
+                )
                 .map_err(|err| EngineError::Gpu(format!("Muse DDTree Top-K 실패: {err}")))?;
             gpu.session
                 .enqueue_tree_verify_sample_kernel(rows as u32)

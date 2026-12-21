@@ -405,6 +405,45 @@ pub fn argmax_f32_ref(logits: &[f32]) -> u32 {
     best_idx
 }
 
+/// `argmax_f32_kernel`의 배치 CPU 참조 구현(`logits[rows, ld]` 행 우선).
+///
+/// 각 행의 앞 `vocab`열만 스캔해 패딩 행(`vocab..ld`)을 무시하고
+/// [`argmax_f32_ref`]와 동일한 규칙으로 토큰 ID를 선택한다.
+pub fn argmax_f32_batch_strided_ref(
+    logits: &[f32],
+    rows: usize,
+    ld: usize,
+    vocab: usize,
+) -> Result<Vec<u32>, KernelError> {
+    if rows == 0 {
+        return Err(KernelError {
+            message: "rows는 1 이상이어야 합니다".to_string(),
+        });
+    }
+    if vocab == 0 || ld < vocab {
+        return Err(KernelError {
+            message: format!("vocab/ld 범위 오류: vocab={vocab}, ld={ld}"),
+        });
+    }
+    let total = rows.checked_mul(ld).ok_or_else(|| KernelError {
+        message: "rows * ld 오버플로".to_string(),
+    })?;
+    if logits.len() != total {
+        return Err(KernelError {
+            message: format!(
+                "logits 길이({})가 rows*ld({total})와 다릅니다",
+                logits.len()
+            ),
+        });
+    }
+    Ok((0..rows)
+        .map(|row| {
+            let start = row * ld;
+            argmax_f32_ref(&logits[start..start + vocab])
+        })
+        .collect())
+}
+
 /// `argmax_f32_kernel`의 배치 CPU 참조 구현(`logits[rows, vocab]` 행 우선).
 ///
 /// 각 행에서 [`argmax_f32_ref`]와 동일한 규칙으로 토큰 ID를 선택한다.
@@ -413,31 +452,7 @@ pub fn argmax_f32_batch_ref(
     rows: usize,
     vocab: usize,
 ) -> Result<Vec<u32>, KernelError> {
-    if rows == 0 {
-        return Err(KernelError {
-            message: "rows는 1 이상이어야 합니다".to_string(),
-        });
-    }
-    if vocab == 0 {
-        return Err(KernelError {
-            message: "vocab은 1 이상이어야 합니다".to_string(),
-        });
-    }
-    let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
-        message: "rows * vocab 오버플로".to_string(),
-    })?;
-    if logits.len() != total {
-        return Err(KernelError {
-            message: format!(
-                "logits 길이({})가 rows*vocab({total})와 다릅니다",
-                logits.len()
-            ),
-        });
-    }
-    Ok(logits
-        .chunks_exact(vocab)
-        .map(argmax_f32_ref)
-        .collect())
+    argmax_f32_batch_strided_ref(logits, rows, vocab, vocab)
 }
 
 /// `argmax_f32_kernel` 단일 행 런치 파라미터 계산기(그리드 1블록, 256스레드).
@@ -503,6 +518,36 @@ pub const DRAFT_Q_BUFFER_BYTES: usize =
     DRAFT_Q_MAX_ROWS * DRAFT_Q_TOPK_MAX_K * DRAFT_Q_PAIR_BYTES;
 /// 드래프터 초안 샘플링 RNG 행 태그(타깃 검증 RNG와 독립).
 pub const DRAFT_Q_RNG_ROW_TAG: u32 = 0x10000;
+
+/// 패딩 포함 로짓 행(`ld >= vocab`)에서 앞 `vocab`열만 필터링하는 참조 구현.
+///
+/// `logits`는 최소 `ld`개 원소(또는 단일 행 버퍼)여야 하며, `vocab..ld`
+/// 패딩 영역의 값은 Softmax/Top-K/Min-P/Top-P 어디에도 섞이지 않는다.
+pub fn topkp_filtered_row_strided_ref(
+    logits: &[f32],
+    ld: usize,
+    vocab: usize,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+) -> Result<TopkpFilteredRow, KernelError> {
+    if vocab == 0 || ld < vocab || logits.len() < ld {
+        return Err(KernelError {
+            message: format!(
+                "strided row 범위 오류: len={}, ld={ld}, vocab={vocab}",
+                logits.len()
+            ),
+        });
+    }
+    topkp_filtered_row_ref(
+        &logits[..vocab],
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+    )
+}
 
 /// `lm_head_sample_topkp_f32_kernel`의 Top-K/Top-P 필터 결과(점수 내림차순).
 #[derive(Debug, Clone, PartialEq)]
@@ -818,6 +863,39 @@ pub fn sample_topkp_verify_ref(
     top_p: f32,
     min_p: f32,
 ) -> Result<TopkpVerifyRefOutput, KernelError> {
+    sample_topkp_verify_strided_ref(
+        logits,
+        rows,
+        vocab,
+        vocab,
+        draft_ids,
+        seed,
+        step,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+    )
+}
+
+/// `lm_head_sample_topkp_f32_kernel` + finalize CPU 참조(패딩 포함 `ld` 행 간격).
+///
+/// 각 행의 앞 `vocab`열만 스캔하므로 `vocab..ld` 패딩 행 값은 수락/거절
+/// 샘플링에 절대 섞이지 않는다.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_topkp_verify_strided_ref(
+    logits: &[f32],
+    rows: usize,
+    ld: usize,
+    vocab: usize,
+    draft_ids: &[u32],
+    seed: u64,
+    step: u32,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+) -> Result<TopkpVerifyRefOutput, KernelError> {
     topkp_validate_params(
         rows,
         vocab,
@@ -827,13 +905,18 @@ pub fn sample_topkp_verify_ref(
         top_p,
         min_p,
     )?;
-    let total = rows.checked_mul(vocab).ok_or_else(|| KernelError {
-        message: "rows * vocab 오버플로".to_string(),
+    if ld < vocab {
+        return Err(KernelError {
+            message: format!("ld({ld})가 vocab({vocab})보다 작습니다"),
+        });
+    }
+    let total = rows.checked_mul(ld).ok_or_else(|| KernelError {
+        message: "rows * ld 오버플로".to_string(),
     })?;
     if logits.len() != total {
         return Err(KernelError {
             message: format!(
-                "logits 길이({})가 rows*vocab({total})와 다릅니다",
+                "logits 길이({})가 rows*ld({total})와 다릅니다",
                 logits.len()
             ),
         });
@@ -841,7 +924,7 @@ pub fn sample_topkp_verify_ref(
     let mut tokens = vec![0_u32; rows];
     let mut flags = vec![false; rows];
     for row in 0..rows {
-        let row_logits = &logits[row * vocab..(row + 1) * vocab];
+        let row_logits = &logits[row * ld..row * ld + vocab];
         let filtered = topkp_filtered_row_ref(row_logits, temperature, top_k, top_p, min_p)?;
         let mut state = topkp_row_rng_init(seed, step, row as u32);
         if filtered.ids.is_empty() {
@@ -1410,6 +1493,61 @@ mod tests {
         assert!(argmax_f32_batch_ref(&logits[..7], rows, vocab).is_err());
         assert!(argmax_f32_batch_ref(&logits, 0, vocab).is_err());
         assert!(argmax_f32_batch_ref(&logits, rows, 0).is_err());
+    }
+
+    #[test]
+    fn vocab_scan_clamp_ignores_padded_rows_with_huge_values() {
+        let vocab = 8usize;
+        let ld = 16usize;
+        let rows = 2usize;
+        let mut logits = vec![-20.0f32; rows * ld];
+        for row in 0..rows {
+            let base = row * ld;
+            logits[base + 3] = 0.0;
+            for slot in &mut logits[base + vocab..base + ld] {
+                *slot = 1.0e6;
+            }
+        }
+
+        // argmax: 패딩 행의 1e6이 아니라 실제 vocab 안의 토큰 3을 선택해야 한다.
+        let got = argmax_f32_batch_strided_ref(&logits, rows, ld, vocab).unwrap();
+        assert_eq!(got, vec![3, 3]);
+
+        // 타깃 topkp 검증 샘플링: 패딩 행이 max_logit/Softmax/Top-K/Min-P에
+        // 섞이지 않아야 하며 초안 3이 수락되고 토큰 ID는 항상 vocab 미만이다.
+        let out = sample_topkp_verify_strided_ref(
+            &logits,
+            rows,
+            ld,
+            vocab,
+            &[3],
+            17,
+            5,
+            1.0,
+            4,
+            0.95,
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(out.tokens[0], 3);
+        assert_eq!(out.accepted_count, 1);
+        assert!(out.tokens.iter().all(|&id| (id as usize) < vocab));
+
+        // 드래프터 q(x) 필터/샘플링: 패딩 행의 1e6이 후보에 들지 않아야 한다.
+        let q = topkp_filtered_row_strided_ref(
+            &logits[..ld],
+            ld,
+            vocab,
+            1.0,
+            4,
+            0.95,
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(q.ids[0], 3);
+        assert!(q.ids.iter().all(|&id| (id as usize) < vocab));
+        let draft = draft_sample_q_ref(&q, 23, 1, 0);
+        assert!((draft as usize) < vocab);
     }
 
     #[test]

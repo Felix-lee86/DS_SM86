@@ -216,13 +216,15 @@ extern "C" __global__ void lm_head_gemv_nvfp4_f32_kernel(
     nvfp4_dot<true>(packed, scales, hidden, logits, vocab, hidden_dim, tensor_scale);
 }
 
-// FP32 로짓 행렬 `logits[rows, vocab]`의 행별 argmax 토큰 ID를 `out_ids[row]`에
-// 기록한다. 그리드 `blockIdx.x = row`, 1블록 256스레드가 행을 스트라이드 스캔한
-// 뒤 워프/블록 축소로 정확히 1개 ID를 선택한다. CPU greedy와 동일하게 NaN은
+// FP32 로짓 행렬 `logits[rows, ld]`의 각 행 앞 `vocab`열만 스캔해 argmax 토큰
+// ID를 `out_ids[row]`에 기록한다(`vocab <= ld`, `ld`는 패딩 포함 행 간격).
+// 그리드 `blockIdx.x = row`, 1블록 256스레드가 행을 스트라이드 스캔한 뒤
+// 워프/블록 축소로 정확히 1개 ID를 선택한다. CPU greedy와 동일하게 NaN은
 // -inf로 취급하고, 동점은 더 작은 토큰 ID를 유지한다. 로짓이 모두 -inf/NaN이거나
 // vocab==0이면 해당 행에 0을 기록한다.
 extern "C" __global__ void argmax_f32_kernel(
     const float* __restrict__ logits,
+    uint32_t ld,
     uint32_t vocab,
     uint32_t* __restrict__ out_ids,
     int32_t rows
@@ -234,6 +236,9 @@ extern "C" __global__ void argmax_f32_kernel(
         return;
     }
     const uint32_t tid = threadIdx.x;
+    if (vocab > ld) {
+        vocab = ld;
+    }
     if (vocab == 0u) {
         if (tid == 0u) {
             out_ids[row] = 0u;
@@ -241,7 +246,7 @@ extern "C" __global__ void argmax_f32_kernel(
         return;
     }
 
-    const float* row_logits = logits + static_cast<int64_t>(row) * static_cast<int64_t>(vocab);
+    const float* row_logits = logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
     const float neg_inf = __int_as_float(0xff800000);
     float best_val = neg_inf;
     uint32_t best_idx = 0xFFFFFFFFu;
@@ -599,6 +604,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const uint64_t* __restrict__ rng_params,
     const uint32_t* __restrict__ sample_cfg,
     int32_t rows,
+    int32_t ld,
     int32_t vocab
 ) {
     extern __shared__ uint32_t sel_bits[];
@@ -610,7 +616,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const uint32_t tid = threadIdx.x;
-    if (row < 0 || row >= rows || vocab <= 0) {
+    if (row < 0 || row >= rows || vocab <= 0 || ld < vocab) {
         return;
     }
     if (tid == 0u) {
@@ -630,7 +636,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const float inv_temp = 1.0f / temperature;
 
     const float* row_logits =
-        logits + static_cast<int64_t>(row) * static_cast<int64_t>(vocab);
+        logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
 
     uint32_t k = top_k_cfg;
     if (k < 1u) {
@@ -887,6 +893,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
     uint2* __restrict__ out_pairs,
     const uint32_t* __restrict__ sample_cfg,
     int32_t rows,
+    int32_t ld,
     int32_t vocab
 ) {
     extern __shared__ uint32_t sel_bits[];
@@ -896,7 +903,8 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const uint32_t tid = threadIdx.x;
-    if (row < 0 || row >= rows || vocab <= 0 || sample_cfg == nullptr) {
+    if (row < 0 || row >= rows || vocab <= 0 || ld < vocab ||
+        sample_cfg == nullptr) {
         return;
     }
     const uint32_t top_k_cfg = sample_cfg[0];
@@ -915,7 +923,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
     if (k > static_cast<uint32_t>(vocab)) k = static_cast<uint32_t>(vocab);
 
     const float* row_logits =
-        logits + static_cast<int64_t>(row) * static_cast<int64_t>(vocab);
+        logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
     sample_select_topk(row_logits, static_cast<uint32_t>(vocab), k, inv_temp,
                        sel_bits, sel_val, sel_id);
 

@@ -2968,21 +2968,28 @@ impl<'a> MuseGpuSession<'a> {
     }
 
     /// LM-head(M=32) 직후 32블록 커널로 노드별 Top-K(<=64)를 VRAM 스크래치에 기록한다.
+    /// `ld`는 패딩 포함 로짓 행 간격, `vocab`은 실제 스캔 어휘 크기다(패딩 행 제외).
     pub fn enqueue_tree_topk_kernel(
         &self,
         logits_dev: &DeviceBuf<'_>,
         rows: u32,
+        ld: u32,
         vocab: u32,
     ) -> Result<(), MuseExecError> {
         let rows_usize = rows as usize;
+        let ld_usize = ld as usize;
         let vocab_usize = vocab as usize;
-        if rows_usize == 0 || rows_usize > TREE_TOPK_MAX_ROWS || vocab_usize == 0 {
+        if rows_usize == 0
+            || rows_usize > TREE_TOPK_MAX_ROWS
+            || vocab_usize == 0
+            || ld_usize < vocab_usize
+        {
             return Err(MuseExecError::InvalidConfig(format!(
-                "tree topk rows/vocab 오류: rows={rows}, vocab={vocab}"
+                "tree topk rows/ld/vocab 오류: rows={rows}, ld={ld}, vocab={vocab}"
             )));
         }
         let bytes = rows_usize
-            .checked_mul(vocab_usize)
+            .checked_mul(ld_usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| {
                 MuseExecError::InvalidConfig("tree topk 로짓 크기 오버플로".into())
@@ -3000,7 +3007,8 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut words, 1, self.tree_topk_dev.as_raw());
         set_ptr(&mut words, 2, self.sample_cfg_dev.as_raw());
         set_i32(&mut words, 3, rows as i32);
-        set_i32(&mut words, 4, vocab as i32);
+        set_i32(&mut words, 4, ld as i32);
+        set_i32(&mut words, 5, vocab as i32);
         self.launch_symbol(
             &self.modules.embed_lmhead,
             "lm_head_tree_topk_f32_kernel",
@@ -3008,7 +3016,7 @@ impl<'a> MuseGpuSession<'a> {
             [256, 1, 1],
             shared,
             &mut words,
-            5,
+            6,
         )
     }
 
@@ -3492,17 +3500,19 @@ impl<'a> MuseGpuSession<'a> {
         logits_dev: &DeviceBuf<'_>,
         vocab: u32,
     ) -> Result<(), MuseExecError> {
-        self.enqueue_argmax_f32_batch_kernel(logits_dev, 1, vocab)
+        self.enqueue_argmax_f32_batch_kernel(logits_dev, 1, vocab, vocab)
     }
 
-    /// 디바이스 FP32 로짓 `[rows, vocab]`의 배치 argmax 커널을 제출한다.
+    /// 디바이스 FP32 로짓 `[rows, ld]`의 각 행 앞 `vocab`열만 스캔해 배치 argmax
+    /// 커널을 제출한다(`vocab <= ld`, `ld`는 패딩 포함 행 간격).
     ///
-    /// 그리드 `rows`블록이 각 행 `logits + row * vocab`의 argmax를
+    /// 그리드 `rows`블록이 각 행 `logits + row * ld`의 argmax를
     /// `argmax_dev[row]`에 기록한다. D2H는 `rows * 4B`만 수행하면 된다.
     pub fn enqueue_argmax_f32_batch_kernel(
         &self,
         logits_dev: &DeviceBuf<'_>,
         rows: u32,
+        ld: u32,
         vocab: u32,
     ) -> Result<(), MuseExecError> {
         let rows_usize = rows as usize;
@@ -3511,14 +3521,15 @@ impl<'a> MuseGpuSession<'a> {
                 "argmax rows는 1..={MAX_STEP_ROWS}여야 합니다: {rows}"
             )));
         }
+        let ld_usize = ld as usize;
         let vocab_usize = vocab as usize;
-        if vocab_usize == 0 {
-            return Err(MuseExecError::InvalidConfig(
-                "argmax vocab은 1 이상이어야 합니다".into(),
-            ));
+        if vocab_usize == 0 || ld_usize < vocab_usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "argmax ld/vocab 오류: ld={ld}, vocab={vocab}"
+            )));
         }
         let logits_bytes = rows_usize
-            .checked_mul(vocab_usize)
+            .checked_mul(ld_usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| {
                 MuseExecError::InvalidConfig("argmax 배치 로짓 바이트 크기 오버플로".into())
@@ -3533,9 +3544,10 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, logits_dev.as_raw());
-        set_u32(&mut words, 1, vocab);
-        set_ptr(&mut words, 2, self.argmax_dev.as_raw());
-        set_i32(&mut words, 3, rows as i32);
+        set_u32(&mut words, 1, ld);
+        set_u32(&mut words, 2, vocab);
+        set_ptr(&mut words, 3, self.argmax_dev.as_raw());
+        set_i32(&mut words, 4, rows as i32);
         self.launch_symbol(
             &self.modules.embed_lmhead,
             MuseKernelId::ArgmaxF32.symbol(),
@@ -3543,7 +3555,7 @@ impl<'a> MuseGpuSession<'a> {
             [launch.block_x, 1, 1],
             launch.shared_mem_bytes,
             &mut words,
-            4,
+            5,
         )
     }
 
@@ -3652,6 +3664,7 @@ impl<'a> MuseGpuSession<'a> {
         logits_dev: &DeviceBuf<'_>,
         token_ids_dev: &DeviceBuf<'_>,
         rows: u32,
+        ld: u32,
         vocab: u32,
         draft_q_pairs_dev: u64,
     ) -> Result<(), MuseExecError> {
@@ -3661,14 +3674,15 @@ impl<'a> MuseGpuSession<'a> {
                 "GPU topkp rows는 1..={SAMPLE_TOPK_MAX_ROWS}여야 합니다: {rows}"
             )));
         }
+        let ld_usize = ld as usize;
         let vocab_usize = vocab as usize;
-        if vocab_usize == 0 {
-            return Err(MuseExecError::InvalidConfig(
-                "GPU topkp vocab은 1 이상이어야 합니다".into(),
-            ));
+        if vocab_usize == 0 || ld_usize < vocab_usize {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "GPU topkp ld/vocab 오류: ld={ld}, vocab={vocab}"
+            )));
         }
         let logits_bytes = rows_usize
-            .checked_mul(vocab_usize)
+            .checked_mul(ld_usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| {
                 MuseExecError::InvalidConfig("topkp 로짓 바이트 크기 오버플로".into())
@@ -3704,7 +3718,8 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut words, 4, self.sample_rng_dev.as_raw());
         set_ptr(&mut words, 5, self.sample_cfg_dev.as_raw());
         set_i32(&mut words, 6, rows as i32);
-        set_i32(&mut words, 7, vocab as i32);
+        set_i32(&mut words, 7, ld as i32);
+        set_i32(&mut words, 8, vocab as i32);
         self.launch_symbol(
             &self.modules.embed_lmhead,
             MuseKernelId::SampleTopkpF32.symbol(),
@@ -3712,7 +3727,7 @@ impl<'a> MuseGpuSession<'a> {
             [launch.block_x, 1, 1],
             launch.shared_mem_bytes,
             &mut words,
-            8,
+            9,
         )?;
 
         let mut fin_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -3784,6 +3799,7 @@ impl<'a> MuseGpuSession<'a> {
         token_ids_dev: &DeviceBuf<'_>,
         hidden_dim: u32,
         vocab: u32,
+        scan_vocab: u32,
         eps: f32,
         tensor_scale: f32,
         seed: u64,
@@ -3806,7 +3822,14 @@ impl<'a> MuseGpuSession<'a> {
             tensor_scale,
         )?;
         self.upload_sample_params(seed, step, top_k, temperature, top_p, min_p, false)?;
-        self.enqueue_topkp_sample_verify_kernel(logits_dev, token_ids_dev, 1, vocab, 0)?;
+        self.enqueue_topkp_sample_verify_kernel(
+            logits_dev,
+            token_ids_dev,
+            1,
+            vocab,
+            scan_vocab,
+            0,
+        )?;
         let (tokens, _accepted) = self.read_topkp_sample_and_sync(1)?;
         tokens.first().copied().ok_or_else(|| {
             MuseExecError::InvalidConfig("topkp 샘플 토큰 결과가 비어 있습니다".into())
@@ -3827,6 +3850,7 @@ impl<'a> MuseGpuSession<'a> {
         logits_dev: &DeviceBuf<'_>,
         hidden_dim: u32,
         vocab: u32,
+        scan_vocab: u32,
         eps: f32,
         tensor_scale: f32,
     ) -> Result<u32, MuseExecError> {
@@ -3842,7 +3866,7 @@ impl<'a> MuseGpuSession<'a> {
             eps,
             tensor_scale,
         )?;
-        self.enqueue_argmax_f32_kernel(logits_dev, vocab)?;
+        self.enqueue_argmax_f32_kernel(logits_dev, scan_vocab)?;
         self.read_argmax_token_and_sync()
     }
 
