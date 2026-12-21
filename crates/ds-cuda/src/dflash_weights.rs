@@ -48,8 +48,8 @@ pub const DFLASH_RING_CELLS: u64 = DFLASH_SLIDING_WINDOW as u64 + 64;
 pub const DFLASH_VOCAB_SIZE: u64 = 202_048;
 pub const DFLASH_ROPE_THETA: f32 = 500_000.0;
 pub const DFLASH_RMS_EPS: f32 = 1e-5;
-/// 검증 창(루트 1 + 초안 최대 16)에 해당하는 최대 행 수.
-pub const DFLASH_MAX_ROWS: usize = 17;
+/// 검증 창(동적 DDTree M=32)에 해당하는 최대 행 수.
+pub const DFLASH_MAX_ROWS: usize = 32;
 /// 타깃 은닉 상태 캡처 버퍼가 수용하는 최대 행 수.
 pub const DFLASH_CAPTURE_ROWS: usize = DFLASH_MAX_ROWS;
 /// `dflash.*` 가중치 VRAM 예산(실측 1,870,207,648 B + 정렬 여유).

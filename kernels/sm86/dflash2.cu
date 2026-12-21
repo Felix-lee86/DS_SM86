@@ -593,6 +593,52 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     }
 }
 
+// DFlash2 깊이별 Top-K 후보 간 pairwise selector 호환성 점수 행렬.
+// `out_compat[((d * (top_k + 1) + p) * top_k) + c]`에
+// `sum_r pred[parent(p)][r] * sel[d][r] * succ[child(d,c)][r]`를 기록한다.
+// d==0에서 p==top_k(또는 모든 p)는 anchor 토큰을 부모로 사용하고,
+// d>0에서 p<top_k는 직전 깊이 Top-K 후보 `top_ids[d-1][p]`를 부모로 사용한다.
+// 그리드: dim3(rows), 블록: 256스레드.
+extern "C" __global__ void dflash_selector_compat_kernel(
+    const float* __restrict__ sel,
+    const __nv_bfloat16* __restrict__ pred,
+    const __nv_bfloat16* __restrict__ succ,
+    int32_t rank,
+    const int32_t* __restrict__ top_ids,
+    int32_t rows,
+    int32_t top_k,
+    const int32_t* __restrict__ params,
+    float* __restrict__ out_compat
+) {
+    const int32_t d = static_cast<int32_t>(blockIdx.x);
+    if (d < 0 || d >= rows || rank <= 0 || top_k <= 0 || top_k > 64 || params == nullptr) {
+        return;
+    }
+    const int32_t anchor = params[2];
+    const int32_t parent_stride = top_k + 1;
+    const int32_t total = parent_stride * top_k;
+    for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < total;
+         idx += static_cast<int32_t>(blockDim.x)) {
+        const int32_t p = idx / top_k;
+        const int32_t c = idx - p * top_k;
+        const int32_t child = top_ids[static_cast<int64_t>(d) * top_k + c];
+        const int32_t parent = (d == 0 || p >= top_k)
+            ? anchor
+            : top_ids[static_cast<int64_t>(d - 1) * top_k + p];
+        float v = 0.0f;
+        if (child >= 0 && parent >= 0) {
+            const __nv_bfloat16* pr = pred + static_cast<int64_t>(parent) * rank;
+            const __nv_bfloat16* sr = succ + static_cast<int64_t>(child) * rank;
+            const float* hr = sel + static_cast<int64_t>(d) * rank;
+            for (int32_t r = 0; r < rank; ++r) {
+                const float ph = __fmul_rn(__bfloat162float(pr[r]), hr[r]);
+                v = __fmaf_rn(ph, __bfloat162float(sr[r]), v);
+            }
+        }
+        out_compat[(static_cast<int64_t>(d) * parent_stride + p) * top_k + c] = v;
+    }
+}
+
 extern "C" __global__ void dflash_selector_path_kernel(
     const float* __restrict__ sel,
     const __nv_bfloat16* __restrict__ pred,

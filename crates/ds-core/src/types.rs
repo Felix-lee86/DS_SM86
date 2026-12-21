@@ -41,10 +41,10 @@ pub struct ArenaLayout {
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepParams {
-    pub pos: [u32; 17],
+    pub pos: [u32; 32],
     pub valid_rows: u32,
     pub max_pos: u32,
-    pub tree_mask: [u32; 17],
+    pub tree_mask: [u32; 32],
 }
 
 /// 디코드 1창의 확정 결과.

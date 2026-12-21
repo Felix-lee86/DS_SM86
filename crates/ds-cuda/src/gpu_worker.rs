@@ -10,9 +10,11 @@ use std::thread::{self, JoinHandle};
 
 use ds_core::{CommittedWindow, EngineError, Result, StepParams};
 
-/// 투기적 검증 창 최대 행 수(루트 1 + 후보 16).
-pub const MAX_STEP_ROWS: usize = 17;
-const _: () = assert!(MAX_STEP_ROWS == 17);
+/// 검증 창 최대 행 수(동적 DDTree 최대 32노드, 루트 포함).
+pub const MAX_STEP_ROWS: usize = 32;
+const _: () = assert!(MAX_STEP_ROWS == 32);
+/// 기존 M=16 직선 체인(루트 1 + 초안 16 = 17행) 상한.
+pub const LEGACY_CHAIN_MAX_ROWS: usize = 17;
 
 /// CUDA Graph 캡처 대상 고정 버킷.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,7 +40,7 @@ impl GraphBucket {
 
 /// 고정 디바이스 메타데이터(`d_step_meta`).
 ///
-/// CUDA 커널 ABI와 1:1 대응하는 `#[repr(C)]` 고정 크기(144 B, 16 B 정렬) 구조체.
+/// CUDA 커널 ABI와 1:1 대응하는 `#[repr(C)]` 고정 크기(272 B, 16 B 정렬) 구조체.
 /// 호스트는 매 창마다 고정 Pinned 버퍼에 이 값을 기록해 H2D(<4 KiB) 후
 /// 동일한 `CUgraphExec`를 주소 변경 없이 재생한다.
 #[repr(C, align(16))]
@@ -98,22 +100,74 @@ impl StepMeta {
     /// 초안 토큰이다. 각 행의 조상 마스크는 체인 접두 `[0..=i]`를 허용한다.
     /// `draft_count`가 16을 넘으면 안전하게 16으로 제한한다.
     pub fn tree_verify(root_pos: u32, draft_count: u32) -> Self {
-        let clamped = draft_count.min((MAX_STEP_ROWS - 1) as u32);
+        let clamped = draft_count.min((LEGACY_CHAIN_MAX_ROWS - 1) as u32);
         Self::sequential(root_pos, clamped + 1)
     }
 
     /// `tree_verify`의 엄격 검증 버전(초안이 16개를 넘으면 오류).
     pub fn try_tree_verify(root_pos: u32, draft_count: u32) -> Result<Self> {
-        if draft_count > (MAX_STEP_ROWS - 1) as u32 {
+        if draft_count > (LEGACY_CHAIN_MAX_ROWS - 1) as u32 {
             return Err(EngineError::InvalidConfig(format!(
                 "투기적 초안 수 {} > 최대 {}",
                 draft_count,
-                MAX_STEP_ROWS - 1
+                LEGACY_CHAIN_MAX_ROWS - 1
             )));
         }
         let meta = Self::tree_verify(root_pos, draft_count);
         meta.validate()?;
         Ok(meta)
+    }
+
+    /// 동적 DDTree 노드 메타 생성(깊이별 RoPE 위치 `root_pos + depth`,
+    /// 조상 비트마스크, 최대 32노드). `depth[0]`은 0이어야 한다.
+    pub fn tree_nodes(root_pos: u32, depths: &[u32], masks: &[u32]) -> Result<Self> {
+        let rows = depths.len();
+        if rows == 0 || rows > MAX_STEP_ROWS || masks.len() != rows {
+            return Err(EngineError::InvalidConfig(format!(
+                "DDTree 메타 행 수 오류: {} / {}",
+                depths.len(),
+                masks.len()
+            )));
+        }
+        let mut meta = Self::default();
+        meta.valid_rows = rows as u32;
+        let mut max_pos = root_pos;
+        for i in 0..rows {
+            if depths[i] > 16 {
+                return Err(EngineError::InvalidConfig(format!(
+                    "DDTree 깊이 {} > 최대 16",
+                    depths[i]
+                )));
+            }
+            let pos = root_pos.saturating_add(depths[i]);
+            meta.pos[i] = pos;
+            meta.tree_mask[i] = masks[i];
+            if pos > max_pos {
+                max_pos = pos;
+            }
+        }
+        meta.max_pos = max_pos;
+        meta.validate()?;
+        Ok(meta)
+    }
+
+    /// 조상 마스크가 연속 인과 접두(`[0..=i]`)인지(기존 직선 체인/순차 배치) 판정.
+    pub fn is_linear_chain(&self) -> bool {
+        let rows = self.valid_rows as usize;
+        if rows == 0 || rows > MAX_STEP_ROWS {
+            return false;
+        }
+        for i in 0..rows {
+            let expected = if i == 31 {
+                u32::MAX
+            } else {
+                (1u32 << (i + 1)) - 1
+            };
+            if self.tree_mask[i] != expected {
+                return false;
+            }
+        }
+        true
     }
 
     /// `StepParams`(ds-core ABI)에서 변환.
@@ -173,7 +227,11 @@ impl StepMeta {
                     "StepMeta row {i} 조상 마스크에 유효 범위 밖 비트"
                 )));
             }
-            let allowed = (1u32 << (i + 1)) - 1;
+            let allowed = if i == 31 {
+                u32::MAX
+            } else {
+                (1u32 << (i + 1)) - 1
+            };
             if mask & !allowed != 0 {
                 return Err(EngineError::InvalidConfig(format!(
                     "StepMeta row {i} 조상 마스크가 위상 순서 위반"
@@ -211,12 +269,12 @@ impl StepMeta {
             dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
             off += 4;
         }
-        debug_assert_eq!(off, Self::SIZE);
+        debug_assert!(off <= Self::SIZE);
         Ok(())
     }
 }
 
-const _: () = assert!(std::mem::size_of::<StepMeta>() == 144);
+const _: () = assert!(std::mem::size_of::<StepMeta>() == 272);
 const _: () = assert!(std::mem::size_of::<StepMeta>() % 16 == 0);
 const _: () = assert!(std::mem::align_of::<StepMeta>() == 16);
 
@@ -642,12 +700,12 @@ mod tests {
 
     #[test]
     fn step_meta_layout_and_validation() {
-        assert_eq!(StepMeta::SIZE, 144);
+        assert_eq!(StepMeta::SIZE, 272);
         assert_eq!(std::mem::align_of::<StepMeta>(), 16);
         assert_eq!(std::mem::offset_of!(StepMeta, pos), 0);
-        assert_eq!(std::mem::offset_of!(StepMeta, valid_rows), 68);
-        assert_eq!(std::mem::offset_of!(StepMeta, max_pos), 72);
-        assert_eq!(std::mem::offset_of!(StepMeta, tree_mask), 76);
+        assert_eq!(std::mem::offset_of!(StepMeta, valid_rows), 128);
+        assert_eq!(std::mem::offset_of!(StepMeta, max_pos), 132);
+        assert_eq!(std::mem::offset_of!(StepMeta, tree_mask), 136);
 
         let single = StepMeta::single(7);
         single.validate().unwrap();
@@ -697,8 +755,44 @@ mod tests {
         assert!(StepMeta::try_tree_verify(0, 17).is_err());
         // tree_verify는 16으로 안전하게 클램프한다.
         let clamped = StepMeta::tree_verify(50, 99);
-        assert_eq!(clamped.valid_rows, MAX_STEP_ROWS as u32);
+        assert_eq!(clamped.valid_rows, LEGACY_CHAIN_MAX_ROWS as u32);
         clamped.validate().unwrap();
+    }
+
+    #[test]
+    fn step_meta_tree_nodes_supports_32_nodes_and_depth_16() {
+        // 32노드 이진 트리: parent=(i-1)/2, depth<=5, 조상 비트마스크 위상 정렬.
+        let mut depths = vec![0u32; 32];
+        let mut masks = vec![0u32; 32];
+        masks[0] = 1;
+        for i in 1..32usize {
+            let parent = (i - 1) / 2;
+            depths[i] = depths[parent] + 1;
+            masks[i] = masks[parent] | (1u32 << i);
+        }
+        let meta = StepMeta::tree_nodes(1000, &depths, &masks).expect("32노드 트리 메타");
+        meta.validate().unwrap();
+        assert_eq!(meta.valid_rows, 32);
+        assert_eq!(meta.max_pos, 1000 + *depths.iter().max().unwrap());
+        for i in 0..32usize {
+            assert_eq!(meta.pos[i], 1000 + depths[i]);
+            assert_eq!(meta.tree_mask[i], masks[i]);
+        }
+        assert!(!meta.is_linear_chain());
+
+        // 깊이 16 체인은 허용하고 깊이 17은 거부한다.
+        let depths16: Vec<u32> = (0..17).collect();
+        let masks16: Vec<u32> = (0..17)
+            .map(|i| if i == 31 { u32::MAX } else { (1u32 << (i + 1)) - 1 })
+            .collect();
+        let chain16 = StepMeta::tree_nodes(50, &depths16, &masks16).expect("깊이 16 체인");
+        assert_eq!(chain16.max_pos, 66);
+        assert!(chain16.is_linear_chain());
+        let mut depths17 = depths16.clone();
+        depths17.push(17);
+        let mut masks17 = masks16.clone();
+        masks17.push((1u32 << 18) - 1);
+        assert!(StepMeta::tree_nodes(50, &depths17, &masks17).is_err());
     }
 
     #[test]
@@ -707,14 +801,14 @@ mod tests {
         let mut buf = vec![0xAAu8; StepMeta::SIZE];
         meta.write_le(&mut buf).unwrap();
         assert_eq!(&buf[0..4], &0x1122_3344u32.to_le_bytes());
-        // valid_rows = 1 at offset 68
-        assert_eq!(&buf[68..72], &1u32.to_le_bytes());
-        // max_pos at offset 72
-        assert_eq!(&buf[72..76], &0x1122_3344u32.to_le_bytes());
-        // tree_mask[0] = 1 at offset 76
-        assert_eq!(&buf[76..80], &1u32.to_le_bytes());
-        // tree_mask[1] = 0 at offset 80
-        assert_eq!(&buf[80..84], &0u32.to_le_bytes());
+        // valid_rows = 1 at offset 128
+        assert_eq!(&buf[128..132], &1u32.to_le_bytes());
+        // max_pos at offset 132
+        assert_eq!(&buf[132..136], &0x1122_3344u32.to_le_bytes());
+        // tree_mask[0] = 1 at offset 136
+        assert_eq!(&buf[136..140], &1u32.to_le_bytes());
+        // tree_mask[1] = 0 at offset 140
+        assert_eq!(&buf[140..144], &0u32.to_le_bytes());
 
         let mut tiny = [0u8; 8];
         assert!(meta.write_le(&mut tiny).is_err());

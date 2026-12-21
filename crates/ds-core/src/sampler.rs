@@ -178,6 +178,15 @@ fn cmp_score_desc(a_score: f64, a_id: usize, b_score: f64, b_id: usize) -> Order
 }
 
 /// Temperature + Top-K + Top-P를 적용한 정규화 확률 분포를 만든다.
+/// `SamplerConfig`의 Temperature/Top-K/Top-P 필터를 적용한 정규화 확률을
+/// `f32`로 반환한다. 투기적 트리 거절 샘플링 등 호스트 검증 경로에서 사용한다.
+pub fn filtered_probs_f32(logits: &[f32], config: &SamplerConfig) -> Vec<f32> {
+    filtered_probs(logits, config)
+        .into_iter()
+        .map(|p| p as f32)
+        .collect()
+}
+
 fn filtered_probs(logits: &[f32], config: &SamplerConfig) -> Vec<f64> {
     let n = logits.len();
     let mut probs = vec![0.0f64; n];

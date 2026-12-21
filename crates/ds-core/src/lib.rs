@@ -38,7 +38,8 @@ pub use lego_kv::{
 pub use meta::PackHeader;
 pub use safetensors_pack::{SafeTensorDType, SafeTensorMeta, SafetensorsPack};
 pub use sampler::{
-    sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier, VerifyResult,
+    filtered_probs_f32, sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier,
+    VerifyResult,
 };
 pub use chat_template::{
     ChannelDelta, MuseGlimmerOutputParser, OutputChannel, ReasoningEffort,

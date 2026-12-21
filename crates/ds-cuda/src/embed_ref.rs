@@ -482,13 +482,13 @@ pub fn argmax_f32_batch_launch(
 pub const SAMPLE_TOPK_BLOCK_THREADS: u32 = 256;
 /// 커널이 지원하는 최대 Top-K 후보 수.
 pub const SAMPLE_TOPK_MAX_K: u32 = 64;
-/// 검증창 커널이 지원하는 최대 행 수(루트 1 + 초안 15).
-pub const SAMPLE_TOPK_MAX_ROWS: u32 = 16;
-/// 68B Pinned 출력에서 접두 수락 개수가 위치하는 u32 슬롯 인덱스.
-pub const SAMPLE_ACCEPTED_COUNT_SLOT: u32 = 16;
-/// 68B Pinned 출력의 u32 단어 수(토큰 16개 + 수락 개수 1개).
-pub const SAMPLE_OUTPUT_WORDS: u32 = 17;
-/// 68B Pinned 출력 바이트 수.
+/// 검증창 커널이 지원하는 최대 행 수(동적 DDTree M=32 포함).
+pub const SAMPLE_TOPK_MAX_ROWS: u32 = 32;
+/// Pinned 출력에서 접두 수락 개수가 위치하는 u32 슬롯 인덱스.
+pub const SAMPLE_ACCEPTED_COUNT_SLOT: u32 = 32;
+/// Pinned 출력의 u32 단어 수(토큰 최대 32개 + 수락 개수 1개).
+pub const SAMPLE_OUTPUT_WORDS: u32 = 33;
+/// Pinned 출력 바이트 수(132 B).
 pub const SAMPLE_OUTPUT_BYTES: u32 = SAMPLE_OUTPUT_WORDS * 4;
 /// 동적 공유 메모리(선택 비트셋)의 최대 허용 바이트 수(sm_86 48KB 한도 내).
 pub const SAMPLE_TOPK_MAX_BITSET_BYTES: u32 = 45 * 1024;
@@ -1602,12 +1602,12 @@ mod tests {
         assert_eq!(launch.grid_x, 16);
         assert_eq!(launch.block_x, 256);
         assert_eq!(launch.shared_mem_bytes, 25_264);
-        assert_eq!(SAMPLE_OUTPUT_BYTES, 68);
-        assert_eq!(SAMPLE_ACCEPTED_COUNT_SLOT, 16);
-        assert_eq!(SAMPLE_OUTPUT_WORDS, 17);
+        assert_eq!(SAMPLE_OUTPUT_BYTES, 132);
+        assert_eq!(SAMPLE_ACCEPTED_COUNT_SLOT, 32);
+        assert_eq!(SAMPLE_OUTPUT_WORDS, 33);
         assert_eq!(topkp_finalize_launch().block_x, 32);
         assert!(sample_topkp_verify_launch(0, 1024).is_err());
-        assert!(sample_topkp_verify_launch(17, 1024).is_err());
+        assert!(sample_topkp_verify_launch(33, 1024).is_err());
         assert!(sample_topkp_verify_launch(1, 0).is_err());
         assert!(sample_topkp_verify_launch(1, 400_000).is_err());
     }

@@ -10,12 +10,12 @@ use std::time::Instant;
 use ds_core::{
     CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, GenerationArena as _,
     LegoKvCache, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
-    SpeculativeVerifier, Tokenizer, WeightPack,
+    SamplerRng, SpeculativeVerifier, Tokenizer, WeightPack,
 };
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
     ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashDraftSampling, DflashGpuState,
-    GenerationArena,
+    DflashTreeCandidates, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     MuseLayerBindings, MuseLayerPlan, MuseProjection, MuseTensorMap, MuseVramWeights, PinnedBuf,
     StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
@@ -34,8 +34,10 @@ use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::spec_decode::{
-    committed_spec_tokens, effective_draft_tokens, gpu_spec_verify_enabled,
-    gpu_topkp_sampling_supported, spec_decode_enabled, verify_greedy_argmax_ids, DflashDrafter,
+    build_ddtree, committed_spec_tokens, ddtree_enabled, effective_draft_tokens,
+    greedy_tree_result, gpu_spec_verify_enabled, gpu_topkp_sampling_supported,
+    sample_tree_rejection, spec_decode_enabled, verify_greedy_argmax_ids, DdTree,
+    DepthCandidateSet, DflashDrafter, TreeCandidate, MAX_TREE_NODES,
 };
 
 /// 추론 엔진 실행 백엔드.
@@ -887,9 +889,7 @@ impl InferenceEngine {
             let proposal =
                 gpu_dflash_proposals(gpu, root, 0, fallback_drafts.len(), sampling);
             let (drafts, draft_q_valid) = match proposal {
-                Some((tokens, q_valid)) if tokens.len() == fallback_drafts.len() => {
-                    (tokens, q_valid)
-                }
+                Some(p) if p.tokens.len() == fallback_drafts.len() => (p.tokens, p.q_valid),
                 _ => (fallback_drafts.to_vec(), false),
             };
             let _ = run_muse_gpu_spec_window(
@@ -1461,33 +1461,59 @@ impl InferenceEngine {
                     );
                     let draft_q_valid = gpu_proposal
                         .as_ref()
-                        .is_some_and(|(tokens, q_valid)| *q_valid && tokens.len() >= draft_k);
+                        .is_some_and(|p| p.q_valid && p.tokens.len() >= draft_k);
                     let drafts = gpu.drafter.propose_gpu_or_fallback(
                         next_token,
                         draft_k,
-                        || gpu_proposal.as_ref().map(|(tokens, _)| tokens.clone()),
+                        || gpu_proposal.as_ref().map(|p| p.tokens.clone()),
                     );
+                    let tree_opt = if ddtree_enabled() {
+                        gpu_proposal
+                            .as_ref()
+                            .and_then(|p| p.tree.as_ref())
+                            .and_then(|tc| build_engine_ddtree(next_token, tc, MAX_TREE_NODES))
+                    } else {
+                        None
+                    };
+                    let proposed_count = tree_opt
+                        .as_ref()
+                        .map_or(drafts.len(), |tree| tree.nodes.len() - 1);
                     let draft_ms = draft_started.elapsed().as_secs_f64() * 1000.0;
                     let verify_started = Instant::now();
-                    let verified = match run_muse_gpu_spec_window(
-                        gpu,
-                        plan,
-                        position,
-                        next_token,
-                        &drafts,
-                        verifier,
-                        draft_q_valid,
-                    )? {
-                        Some(verified) => verified,
-                        None => return Ok(ds_core::CommittedWindow::default()),
+                    let (verified, commit_rows) = if let Some(tree) = tree_opt.as_ref() {
+                        match run_muse_gpu_tree_window(
+                            gpu,
+                            plan,
+                            position,
+                            next_token,
+                            tree,
+                            verifier,
+                        )? {
+                            Some((verified, path_len)) => (verified, path_len as u32),
+                            None => return Ok(ds_core::CommittedWindow::default()),
+                        }
+                    } else {
+                        let verified = match run_muse_gpu_spec_window(
+                            gpu,
+                            plan,
+                            position,
+                            next_token,
+                            &drafts,
+                            verifier,
+                            draft_q_valid,
+                        )? {
+                            Some(verified) => verified,
+                            None => return Ok(ds_core::CommittedWindow::default()),
+                        };
+                        let rows = verified.accepted_len as u32 + 1;
+                        (verified, rows)
                     };
                     let verify_ms = verify_started.elapsed().as_secs_f64() * 1000.0;
                     let committed = committed_spec_tokens(next_token, &verified);
-                    let commit_rows = verified.accepted_len as u32 + 1;
                     if debug_spec_env_enabled() {
                         *spec_debug_windows += 1;
                         *spec_debug_accepted += verified.accepted_len as u64;
-                        *spec_debug_proposed += drafts.len() as u64;
+                        *spec_debug_proposed += proposed_count as u64;
                         *spec_debug_draft_ms += draft_ms;
                         *spec_debug_verify_ms += verify_ms;
                         let avg_accepted =
@@ -1500,7 +1526,7 @@ impl InferenceEngine {
                             "DS_DEBUG_SPEC window={} accepted={} proposed={} tokens={} avg_accepted={:.3} draft_ms={:.3} verify_ms={:.3} avg_draft_ms={:.3} avg_verify_ms={:.3}",
                             *spec_debug_windows,
                             verified.accepted_len,
-                            drafts.len(),
+                            proposed_count,
                             committed.len(),
                             avg_accepted,
                             draft_ms,
@@ -1518,7 +1544,7 @@ impl InferenceEngine {
                     return Ok(ds_core::CommittedWindow {
                         tokens: committed,
                         accepted_draft_tokens: verified.accepted_len as u32,
-                        proposed_draft_tokens: drafts.len() as u32,
+                        proposed_draft_tokens: proposed_count as u32,
                     });
                 }
                 run_muse_gpu_token(
@@ -2180,6 +2206,22 @@ fn commit_dflash_rows(gpu: &mut MuseGpuState, start_pos: u32, rows: u32) -> Resu
     Ok(())
 }
 
+/// DDTree 수락 경로 노드들만 드래프터 링에 압축 커밋한다.
+fn commit_dflash_rows_path(
+    gpu: &mut MuseGpuState,
+    start_pos: u32,
+    path_nodes: &[usize],
+) -> Result<()> {
+    let MuseGpuState {
+        dflash, session, ..
+    } = gpu;
+    if let Some(df) = dflash.as_mut() {
+        df.commit_rows_path(session, start_pos as i64, path_nodes)
+            .map_err(|err| EngineError::Gpu(format!("DFlash 트리 경로 커밋 실패: {err}")))?;
+    }
+    Ok(())
+}
+
 /// GPU DFlash2 5층 드래프터로 초안을 생성한다. 미적재/오류 시 `None`을 반환해
 /// 호출자가 기존 bigram 폴백을 사용하도록 한다.
 fn gpu_dflash_proposals(
@@ -2188,7 +2230,7 @@ fn gpu_dflash_proposals(
     position: u32,
     max_drafts: usize,
     sampling: Option<DflashDraftSampling>,
-) -> Option<(Vec<u32>, bool)> {
+) -> Option<ds_cuda::DflashDraftProposal> {
     let MuseGpuState {
         dflash,
         session,
@@ -2198,14 +2240,107 @@ fn gpu_dflash_proposals(
     let df = dflash.as_mut()?;
     let weights = weights.as_ref()?;
     match df.draft(session, weights, anchor, position, max_drafts, sampling) {
-        Ok(proposal) if !proposal.tokens.is_empty() => {
-            Some((proposal.tokens, proposal.q_valid))
-        }
+        Ok(proposal) if !proposal.tokens.is_empty() => Some(proposal),
         Ok(_) => None,
         Err(err) => {
             eprintln!("[dflash-fallback] 드래프터 순전파 실패, bigram 폴백: {err}");
             None
         }
+    }
+}
+
+/// DFlash2 1회 포워드 후보·selector 호환성 점수에서 동적 M=32 DDTree를 구성한다.
+fn build_engine_ddtree(
+    root_token: u32,
+    cands: &DflashTreeCandidates,
+    max_nodes: usize,
+) -> Option<DdTree> {
+    let top_k = cands.top_k;
+    if top_k == 0 || cands.depth_tokens.is_empty() {
+        return None;
+    }
+    let depth_count = cands
+        .depth_tokens
+        .len()
+        .min(cands.depth_logprobs.len())
+        .min(crate::spec_decode::MAX_TREE_DEPTH as usize);
+    let mut depth_sets = Vec::with_capacity(depth_count);
+    for d in 0..depth_count {
+        let toks = &cands.depth_tokens[d];
+        let lps = &cands.depth_logprobs[d];
+        let mut valid: Vec<(u32, f32)> = Vec::new();
+        let mut max_lp = f32::NEG_INFINITY;
+        for k in 0..top_k.min(toks.len()).min(lps.len()) {
+            let tok = toks[k];
+            let lp = lps[k];
+            if tok < 0 || !lp.is_finite() {
+                continue;
+            }
+            if lp > max_lp {
+                max_lp = lp;
+            }
+            valid.push((tok as u32, lp));
+        }
+        let mut weights = Vec::with_capacity(valid.len());
+        let mut sum = 0.0f32;
+        for &(_, lp) in &valid {
+            let w = (lp - max_lp).exp();
+            weights.push(w);
+            sum += w;
+        }
+        let candidates = valid
+            .into_iter()
+            .zip(weights)
+            .map(|((token_id, logprob), w)| TreeCandidate {
+                token_id,
+                prob: if sum > 0.0 && sum.is_finite() {
+                    w / sum
+                } else {
+                    1.0 / top_k as f32
+                },
+                logprob,
+            })
+            .collect();
+        depth_sets.push(DepthCandidateSet { candidates });
+    }
+    if depth_sets.is_empty() {
+        return None;
+    }
+    let compat = &cands.compat;
+    let compat_stride = top_k + 1;
+    let closure = |parent: &crate::spec_decode::DdTreeNode,
+                   cand: &TreeCandidate,
+                   child_depth: u32|
+     -> f32 {
+        let d = (child_depth.saturating_sub(1)) as usize;
+        if d >= depth_count {
+            return 0.0;
+        }
+        let child_idx = cands.depth_tokens[d]
+            .iter()
+            .position(|&t| t == cand.token_id as i32);
+        let Some(child_idx) = child_idx else {
+            return 0.0;
+        };
+        let p_idx = if child_depth <= 1 {
+            top_k
+        } else {
+            cands.depth_tokens[d - 1]
+                .iter()
+                .position(|&t| t == parent.token_id as i32)
+                .unwrap_or(top_k)
+        };
+        compat
+            .get((d * compat_stride + p_idx) * top_k + child_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+    let tree = build_ddtree(root_token, &depth_sets, closure, max_nodes);
+    if tree.validate() && tree.nodes.len() > 1 {
+        Some(tree)
+    } else {
+        None
     }
 }
 
@@ -3465,6 +3600,279 @@ fn run_muse_gpu_spec_window(
         gpu.precomputed_token = None;
     }
     Ok(Some(verified))
+}
+
+/// Muse DFlash 동적 `M=32` DDTree 검증 창을 1회 배치로 실행한다.
+///
+/// - 노드별 `positions[i] = position + depth[i]`, `tree_mask = ancestor_mask`를
+///   업로드하고 52층을 eager 배치로 실행한다(동적 GPU 할당 0회).
+/// - Greedy는 GPU 배치 argmax로 경로를 추적하고, 확률적 모드는 타깃 로짓과
+///   드래프터 자식 분포 `q`로 무손실 트리 거절 샘플링을 수행한다.
+/// - 수락된 경로 노드만 KV 캐시와 DFlash2 링에 압축 커밋한다.
+fn run_muse_gpu_tree_window(
+    gpu: &mut MuseGpuState,
+    plan: &MuseExecutionPlan,
+    position: u32,
+    root_token: u32,
+    tree: &DdTree,
+    verifier: &SpeculativeVerifier,
+) -> Result<Option<(ds_core::VerifyResult, usize)>> {
+    if !gpu.weights_loaded() {
+        return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
+    }
+    if !tree.validate() || tree.root_token() != root_token {
+        return Err(EngineError::InvalidConfig(
+            "DDTree 구조/루트 토큰 불일치".into(),
+        ));
+    }
+    let rows = tree.nodes.len();
+    if rows == 0 || rows > MAX_STEP_ROWS {
+        return Err(EngineError::InvalidConfig(format!(
+            "DDTree 노드 수 오류: {rows} (1..={MAX_STEP_ROWS})"
+        )));
+    }
+    let depths: Vec<u32> = tree.nodes.iter().map(|n| n.depth).collect();
+    let masks = tree.ancestor_masks();
+    let meta = StepMeta::tree_nodes(position, &depths, &masks)
+        .map_err(|err| EngineError::Gpu(format!("Muse DDTree StepMeta 실패: {err}")))?;
+    if u64::from(meta.max_pos) >= u64::from(plan.memory.max_context) {
+        return Err(EngineError::InvalidConfig(format!(
+            "Muse DDTree 최대 위치 {} >= max_context {}",
+            meta.max_pos, plan.memory.max_context
+        )));
+    }
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu
+            .pinned_host
+            .as_ref()
+            .map_or(0, |buf| buf.as_ptr() as u64),
+    };
+    let bindings0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+    gpu.session
+        .write_step_positions(
+            &meta.pos[..rows],
+            &meta.tree_mask[..rows],
+            &bindings0,
+        )
+        .map_err(|err| EngineError::Gpu(format!("Muse DDTree 위치 H2D 실패: {err}")))?;
+
+    let hidden_dim = plan.meta.hidden_size;
+    let vocab = MUSE_VOCAB_SIZE as u32;
+    let (
+        embed_packed,
+        embed_scales,
+        embed_tensor_scale,
+        output_norm_ptr,
+        lm_head_ptr,
+        lm_head_scales_ptr,
+        lm_head_tensor_scale,
+    ) = {
+        let weights = gpu
+            .weights
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse VRAM 가중치 미적재".into()))?;
+        (
+            weights.embedding_ptr,
+            weights.embedding_scales_ptr,
+            weights.embedding_tensor_scale,
+            weights.output_norm_ptr,
+            weights.lm_head_ptr,
+            weights.lm_head_scales_ptr,
+            weights.lm_head_tensor_scale,
+        )
+    };
+
+    let mut token_ids = [0i32; MAX_STEP_ROWS];
+    for (slot, node) in token_ids.iter_mut().zip(tree.nodes.iter()) {
+        *slot = node.token_id as i32;
+    }
+    {
+        let token_ids_dev = gpu
+            .token_ids
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+        gpu.session
+            .embed_tokens(
+                &token_ids[..rows],
+                token_ids_dev,
+                embed_packed,
+                embed_scales,
+                bindings0.attn_norm_in,
+                vocab,
+                hidden_dim,
+                embed_tensor_scale,
+            )
+            .map_err(|err| EngineError::Gpu(format!("Muse DDTree 임베딩 실패: {err}")))?;
+    }
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let bindings = if layer == 0 {
+            bindings0
+        } else {
+            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+        };
+        gpu.session
+            .launch_layer(layer_plan.kind, &meta, &bindings)
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse DDTree 레이어 {layer} 실행 실패: {err}"))
+            })?;
+        capture_dflash_layer_tap(gpu, layer, rows as u32, bindings0.attn_norm_in);
+    }
+
+    let greedy_argmax = verifier.config.is_greedy() && !debug_logits_env_enabled();
+    let (verified, path_nodes) = if greedy_argmax {
+        let logits_dev = gpu
+            .logits_dev
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+        gpu.session
+            .enqueue_final_norm_and_lm_head_batch_kernels(
+                bindings0.attn_norm_in,
+                output_norm_ptr,
+                bindings0.attn_norm_out,
+                lm_head_ptr,
+                lm_head_scales_ptr,
+                logits_dev,
+                rows as u32,
+                hidden_dim,
+                vocab,
+                bindings0.eps,
+                lm_head_tensor_scale,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse DDTree LM-head 배치 실패: {err}"))
+            })?;
+        gpu.session
+            .enqueue_argmax_f32_batch_kernel(logits_dev, rows as u32, vocab)
+            .map_err(|err| EngineError::Gpu(format!("Muse DDTree argmax 실패: {err}")))?;
+        let ids = gpu
+            .session
+            .read_argmax_tokens_and_sync(rows as u32)
+            .map_err(|err| EngineError::Gpu(format!("Muse DDTree argmax D2H 실패: {err}")))?;
+        let (path, result) = greedy_tree_result(tree, &ids)
+            .ok_or_else(|| EngineError::Gpu("Muse DDTree greedy 결과 오류".into()))?;
+        (result, path)
+    } else {
+        let stride = MUSE_VOCAB_SIZE as usize;
+        let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(stride);
+        let host_len = rows.checked_mul(stride).ok_or_else(|| {
+            EngineError::InvalidConfig("Muse DDTree 로짓 호스트 크기 오버플로".into())
+        })?;
+        if gpu.logits_host.len() < host_len {
+            return Err(EngineError::Gpu("Muse DDTree 로짓 호스트 버퍼 부족".into()));
+        }
+        {
+            let logits_dev = gpu
+                .logits_dev
+                .as_ref()
+                .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+            gpu.session
+                .final_norm_and_lm_head_batch(
+                    bindings0.attn_norm_in,
+                    output_norm_ptr,
+                    bindings0.attn_norm_out,
+                    lm_head_ptr,
+                    lm_head_scales_ptr,
+                    logits_dev,
+                    &mut gpu.logits_host[..host_len],
+                    rows as u32,
+                    hidden_dim,
+                    vocab,
+                    bindings0.eps,
+                    lm_head_tensor_scale,
+                )
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse DDTree LM-head 배치 실패: {err}"))
+                })?;
+        }
+        if reject_non_finite_logits(
+            "muse_tree_verify_logits_batch",
+            &gpu.logits_host[..host_len],
+        ) {
+            return Ok(None);
+        }
+        let target_logits: Vec<&[f32]> = (0..rows)
+            .map(|row| {
+                let start = row * stride;
+                &gpu.logits_host[start..start + sample_len]
+            })
+            .collect();
+        if verifier.config.is_greedy() {
+            let ids: Vec<u32> = target_logits
+                .iter()
+                .map(|row| {
+                    let mut best_idx = 0u32;
+                    let mut best = f32::NEG_INFINITY;
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > best {
+                            best = v;
+                            best_idx = i as u32;
+                        }
+                    }
+                    best_idx
+                })
+                .collect();
+            let (path, result) = greedy_tree_result(tree, &ids)
+                .ok_or_else(|| EngineError::Gpu("Muse DDTree greedy 결과 오류".into()))?;
+            (result, path)
+        } else {
+            let seed = verifier
+                .config
+                .seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(position));
+            let mut rng = SamplerRng::from_seed(seed);
+            let sampled = sample_tree_rejection(
+                tree,
+                &target_logits,
+                &verifier.config,
+                &mut rng,
+            )
+            .ok_or_else(|| EngineError::Gpu("Muse DDTree 거절 샘플링 실패".into()))?;
+            let accepted_len = sampled.accepted_tokens.len();
+            let result = ds_core::VerifyResult {
+                accepted_tokens: sampled.accepted_tokens,
+                accepted_len,
+                bonus_token: sampled.bonus_token,
+            };
+            (result, sampled.path_nodes)
+        }
+    };
+
+    let path_len = path_nodes.len();
+    commit_dflash_rows_path(gpu, position, &path_nodes)?;
+    let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
+        .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        let bindings = if layer == 0 {
+            bindings0
+        } else {
+            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
+        };
+        gpu.session
+            .commit_tree_kv_path(
+                layer_plan.kind,
+                position,
+                &path_nodes,
+                cell_bytes,
+                &bindings,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!(
+                    "Muse DDTree KV 커밋 레이어 {layer} 실패: {err}"
+                ))
+            })?;
+    }
+    gpu.precomputed_token = Some(verified.bonus_token);
+    Ok(Some((verified, path_len)))
 }
 
 fn validate_muse_gpu_layers(position: u32) -> Result<()> {

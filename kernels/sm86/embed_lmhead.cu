@@ -318,8 +318,8 @@ extern "C" __global__ void argmax_f32_kernel(
 //     갱신하므로 `verify_graph` 재캡처 없이 재생할 수 있다.
 
 #define SAMPLE_TOPK_MAX_K 64u
-#define SAMPLE_TOPK_MAX_ROWS 16u
-#define SAMPLE_ACCEPTED_COUNT_SLOT 16u
+#define SAMPLE_TOPK_MAX_ROWS 32u
+#define SAMPLE_ACCEPTED_COUNT_SLOT 32u
 
 __device__ __forceinline__ uint64_t sample_splitmix64_next(uint64_t* state) {
     *state += 0x9E3779B97F4A7C15ULL;

@@ -383,6 +383,7 @@ pub enum MuseKernelId {
     DflashAttn,
     DflashSelectorTopK,
     DflashSelectorPath,
+    DflashSelectorCompat,
     DflashBf16Gemm,
 }
 
@@ -427,6 +428,7 @@ impl MuseKernelId {
             Self::DflashAttn => "dflash_attn_kernel",
             Self::DflashSelectorTopK => "dflash_selector_topk_kernel",
             Self::DflashSelectorPath => "dflash_selector_path_kernel",
+            Self::DflashSelectorCompat => "dflash_selector_compat_kernel",
             Self::DflashBf16Gemm => "dflash_bf16_gemm_rows_kernel",
         }
     }
@@ -468,6 +470,7 @@ impl MuseKernelId {
             | Self::DflashAttn
             | Self::DflashSelectorTopK
             | Self::DflashSelectorPath
+            | Self::DflashSelectorCompat
             | Self::DflashBf16Gemm => None,
         }
     }
@@ -507,6 +510,7 @@ impl MuseKernelId {
             | Self::DflashAttn
             | Self::DflashSelectorTopK
             | Self::DflashSelectorPath
+            | Self::DflashSelectorCompat
             | Self::DflashBf16Gemm => &["dflash2"],
         }
     }
@@ -591,6 +595,8 @@ pub struct MuseLayerDispatchTrace {
     pub max_pos: u32,
     pub uses_far_stage: bool,
     pub uses_m17_verify: bool,
+    /// 동적 DDTree 검증(비연속 인과 접두)에서 `ancestor_mask`를 어텐션에 전달.
+    pub uses_tree_mask: bool,
     pub step_count: u8,
     pub steps: [MuseStepTrace; MAX_LAYER_STEPS],
 }
@@ -1165,6 +1171,7 @@ fn build_trace_mode(
         max_pos,
         uses_far_stage,
         uses_m17_verify: rows > 1 && !prefill,
+        uses_tree_mask: false,
         step_count: 0,
         steps: [EMPTY_STEP; MAX_LAYER_STEPS],
     };
@@ -2297,6 +2304,7 @@ impl<'a> MuseModules<'a> {
             "kv_append_int8_kernel",
             "kv_stage_far_2d_kernel",
             "kv_commit_batch_kernel",
+            "kv_commit_tree_path_kernel",
         ] {
             let _ = self.kv.function(sym)?;
         }
@@ -2345,6 +2353,7 @@ impl<'a> MuseModules<'a> {
             "dflash_attn_kernel",
             "dflash_selector_topk_kernel",
             "dflash_selector_path_kernel",
+            "dflash_selector_compat_kernel",
             "dflash_bf16_gemm_rows_kernel",
         ] {
             let _ = self.dflash.function(sym)?;
@@ -2389,6 +2398,7 @@ impl<'a> MuseModules<'a> {
             | MuseKernelId::DflashAttn
             | MuseKernelId::DflashSelectorTopK
             | MuseKernelId::DflashSelectorPath
+            | MuseKernelId::DflashSelectorCompat
             | MuseKernelId::DflashBf16Gemm => &self.dflash,
         }
     }
@@ -2568,6 +2578,8 @@ pub struct MuseGpuSession<'a> {
     sample_rng_dev: DeviceBuf<'a>,
     /// 샘플링 설정(16B: top_k u32 + temperature f32 + top_p f32 + reserve) 디바이스 버퍼.
     sample_cfg_dev: DeviceBuf<'a>,
+    /// DDTree 수락 경로 노드 인덱스(`MAX_STEP_ROWS * 4` B) 선할당 디바이스 버퍼.
+    tree_path_nodes_dev: DeviceBuf<'a>,
     /// Near KV M=16 검증창 전용 CUDA Graph 실행 핸들(가중치/아레나 세대 고정).
     verify_graph: Option<CudaGraphExec<'a>>,
     /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
@@ -2588,11 +2600,12 @@ impl<'a> MuseGpuSession<'a> {
         let event_b = executor.driver.event_create(0)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let w8a8 = CublasLtW8A8::load().ok();
-        let argmax_bytes = MAX_STEP_ROWS * 4;
+        let argmax_bytes = (MAX_STEP_ROWS * 4).max(SAMPLE_OUTPUT_BYTES as usize);
         let argmax_dev = executor.driver.mem_alloc(argmax_bytes)?;
         let argmax_pinned = executor.driver.mem_host_alloc(argmax_bytes)?;
         let sample_rng_dev = executor.driver.mem_alloc(16)?;
         let sample_cfg_dev = executor.driver.mem_alloc(16)?;
+        let tree_path_nodes_dev = executor.driver.mem_alloc(MAX_STEP_ROWS * 4)?;
         let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
@@ -2606,6 +2619,7 @@ impl<'a> MuseGpuSession<'a> {
             argmax_pinned,
             sample_rng_dev,
             sample_cfg_dev,
+            tree_path_nodes_dev,
             verify_graph: None,
             cublas_bf16,
         })
@@ -3771,6 +3785,104 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
+    /// 동적 DDTree 수락 경로(`path_nodes`)만 WindowKvScratch에서 확정 KV로
+    /// 압축 커밋한다. 각 경로 행의 절대 위치는 `start_pos + i`다.
+    pub fn commit_tree_kv_path(
+        &self,
+        kind: MuseLayerKind,
+        start_pos: u32,
+        path_nodes: &[usize],
+        cell_bytes: u32,
+        bindings: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        let path_len = path_nodes.len();
+        if path_len == 0 || path_len > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DDTree 경로 노드 수 오류: {path_len} (1..={MAX_STEP_ROWS})"
+            )));
+        }
+        if cell_bytes == 0 || cell_bytes % 16 != 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DDTree KV 셀 바이트 오류: {cell_bytes}"
+            )));
+        }
+        let end = u64::from(start_pos)
+            .checked_add(path_len as u64)
+            .ok_or_else(|| MuseExecError::InvalidConfig("DDTree KV 위치 오버플로".into()))?;
+        if bindings.ctx > 0 && end > u64::from(bindings.ctx) {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DDTree KV 위치 범위 초과: {end} > {}",
+                bindings.ctx
+            )));
+        }
+        if bindings.kv_scratch == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "DDTree KV 커밋 스크래치 포인터 null".into(),
+            ));
+        }
+        let (near_dst, far_dst, near_cells, ring_cells, is_swa) = match kind {
+            MuseLayerKind::Swa { window } => {
+                if bindings.swa_ring == 0 || window == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "DDTree KV SWA 링 바인딩 오류".into(),
+                    ));
+                }
+                (bindings.swa_ring, 0u64, 0i32, window as i32, 1i32)
+            }
+            MuseLayerKind::GlobalNoPe => {
+                if bindings.global_near == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "DDTree KV Global near 바인딩 오류".into(),
+                    ));
+                }
+                let needs_far = u64::from(start_pos).saturating_add(path_len as u64)
+                    > u64::from(bindings.far_at);
+                if needs_far && bindings.far_host == 0 {
+                    return Err(MuseExecError::InvalidConfig(
+                        "DDTree KV Global far_host 바인딩 오류".into(),
+                    ));
+                }
+                (
+                    bindings.global_near,
+                    bindings.far_host,
+                    bindings.far_at as i32,
+                    0i32,
+                    0i32,
+                )
+            }
+        };
+        let mut node_bytes = [0u8; MAX_STEP_ROWS * 4];
+        for (i, &node) in path_nodes.iter().enumerate() {
+            node_bytes[i * 4..i * 4 + 4].copy_from_slice(&(node as i32).to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver.memcpy_h2d_async_at(
+            self.tree_path_nodes_dev.as_raw(),
+            &node_bytes[..path_len * 4],
+            &self.stream,
+        )?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, bindings.kv_scratch);
+        set_ptr(&mut words, 1, near_dst);
+        set_ptr(&mut words, 2, far_dst);
+        set_ptr(&mut words, 3, self.tree_path_nodes_dev.as_raw());
+        set_i32(&mut words, 4, path_len as i32);
+        set_i32(&mut words, 5, start_pos as i32);
+        set_i32(&mut words, 6, near_cells);
+        set_i32(&mut words, 7, ring_cells);
+        set_i32(&mut words, 8, is_swa);
+        set_i32(&mut words, 9, cell_bytes as i32);
+        self.launch_symbol(
+            &self.modules.kv,
+            "kv_commit_tree_path_kernel",
+            [path_len as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            10,
+        )
+    }
+
     /// 검증 트리 ABI를 바꾸지 않고 순차 위치만으로 프리필하고 KV를 확정한다.
     pub fn launch_prefill_layer_batch(
         &self,
@@ -4396,7 +4508,8 @@ impl<'a> MuseGpuSession<'a> {
         if step_meta.max_pos >= cfg.max_context {
             return Err(MuseExecError::InvalidConfig("Muse KV 위치가 컨텍스트 범위를 벗어남".into()));
         }
-        let trace = build_layer_dispatch_trace_with_config(kind, step_meta, &cfg)?;
+        let mut trace = build_layer_dispatch_trace_with_config(kind, step_meta, &cfg)?;
+        trace.uses_tree_mask = !step_meta.is_linear_chain();
         if dynamic_pos && trace.uses_far_stage {
             return Err(MuseExecError::InvalidConfig(
                 "CUDA Graph 동적 위치 모드에서는 far stage 미지원".into(),
@@ -4478,7 +4591,7 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
         dynamic_pos: bool,
     ) -> Result<bool, MuseExecError> {
-        if !muse_split_kv_enabled() {
+        if !muse_split_kv_enabled() || trace.uses_tree_mask {
             return Ok(false);
         }
         let rows = trace.valid_rows as usize;
@@ -4626,7 +4739,7 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
     ) -> Result<bool, MuseExecError> {
         let rows = trace.valid_rows as usize;
-        if rows <= 1 || trace.uses_m17_verify || cfg.head_dim != 128 {
+        if rows <= 1 || trace.uses_m17_verify || trace.uses_tree_mask || cfg.head_dim != 128 {
             return Ok(false);
         }
         let q_heads = cfg.num_q_heads as usize;
@@ -4717,6 +4830,7 @@ impl<'a> MuseGpuSession<'a> {
         let rows = trace.valid_rows as usize;
         if rows <= 1
             || trace.uses_m17_verify
+            || trace.uses_tree_mask
             || cfg.head_dim != 128
             || bindings.attn_bf16_scratch == 0
             || self.cublas_bf16.is_none()
@@ -5012,7 +5126,8 @@ impl<'a> MuseGpuSession<'a> {
         }
         // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
         // 키당 __syncthreads 2회의 attn_consume_cell_i8 대신 fast causal 경로를 탄다.
-        let mask = if cfg.head_dim != 128 {
+        // 동적 DDTree 검증은 노드별 조상 비트마스크를 전달한다.
+        let mask = if cfg.head_dim != 128 || trace.uses_tree_mask {
             bindings.ancestor_mask
         } else {
             0
@@ -5367,6 +5482,23 @@ pub struct DflashDraftProposal {
     pub confidences: Vec<f32>,
     /// 각 초안 위치의 `q(x)` Top-K 버퍼가 채워졌는지 여부.
     pub q_valid: bool,
+    /// 동적 M=32 DDTree 구성을 위한 깊이별 Top-K 후보·selector 호환성 점수.
+    pub tree: Option<DflashTreeCandidates>,
+}
+
+/// DFlash2 1회 포워드에서 추출한 DDTree 후보/호환성 데이터.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DflashTreeCandidates {
+    /// 깊이 0..rows-1(루트 다음 토큰부터)의 Top-K 토큰 ID(무효 슬롯은 -1).
+    pub depth_tokens: Vec<Vec<i32>>,
+    /// 각 후보의 로그확률.
+    pub depth_logprobs: Vec<Vec<f32>>,
+    /// `compat[((d * (top_k + 1) + p) * top_k) + c]` selector 호환성 점수.
+    pub compat: Vec<f32>,
+    /// 각 깊이의 후보 슬롯 수(selector_top_k).
+    pub top_k: usize,
+    /// 루트(앵커) 토큰 ID.
+    pub anchor: u32,
 }
 
 /// 드래프터 `q(x)` 분포 샘플링 파라미터(타깃 검증 샘플러와 동일 규칙).
@@ -5402,6 +5534,10 @@ fn merge_tap_capture_state(
 const DFLASH_DRAFT_GRAPH_MODES: usize = 2;
 /// `position`·`ring_min_pos`·`anchor`를 담는 선할당 디바이스 파라미터 버퍼 크기.
 const DFLASH_DRAFT_PARAMS_BYTES: usize = 32;
+/// 드래프터 D2H 결과(토큰/후보/호환성 점수)를 담는 선할당 Pinned 버퍼 크기.
+const DFLASH_PINNED_OUT_BYTES: usize = 128 * 1024;
+/// DDTree 호환성 행렬 최대 크기(깊이 31 × (K+1) × K × 4B, K=16 기준 34,816 B).
+const DFLASH_COMPAT_MAX_BYTES: usize = DFLASH_MAX_ROWS * 17 * 16 * 4;
 
 /// 드래프터 CUDA Graph 캡처 대상을 식별하는 타깃 가중치 키.
 ///
@@ -5474,6 +5610,8 @@ pub struct DflashGpuState<'a> {
     draft_cfg_dev: DeviceBuf<'a>,
     /// 매 창 바뀌는 커널 스칼라(`position`/`ring_min_pos`/`anchor`) 32B 선할당 버퍼.
     draft_params_dev: DeviceBuf<'a>,
+    /// 깊이별 Top-K 후보 간 selector 호환성 점수 행렬 선할당 버퍼.
+    compat_dev: DeviceBuf<'a>,
     /// greedy/topkp 모드별 드래프터 CUDA Graph 슬롯(재생 시 재캡처 없음).
     draft_graphs: [DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES],
     ring_from: i64,
@@ -5507,11 +5645,12 @@ impl<'a> DflashGpuState<'a> {
             ))
         })?;
         let scratch = driver.mem_alloc(scratch_bytes)?;
-        let pinned_out = driver.mem_host_alloc(256)?;
+        let pinned_out = driver.mem_host_alloc(DFLASH_PINNED_OUT_BYTES)?;
         let q_pairs = driver.mem_alloc(DRAFT_Q_BUFFER_BYTES)?;
         let draft_rng_dev = driver.mem_alloc(16)?;
         let draft_cfg_dev = driver.mem_alloc(16)?;
         let draft_params_dev = driver.mem_alloc(DFLASH_DRAFT_PARAMS_BYTES)?;
+        let compat_dev = driver.mem_alloc(DFLASH_COMPAT_MAX_BYTES)?;
         let prefill_capacity_rows = MUSE_PREFILL_BATCH_ROWS as usize;
         let prefill_acc_bytes = prefill_capacity_rows
             .checked_mul(layout.hidden)
@@ -5527,6 +5666,7 @@ impl<'a> DflashGpuState<'a> {
             draft_rng_dev,
             draft_cfg_dev,
             draft_params_dev,
+            compat_dev,
             draft_graphs: [
                 DflashDraftGraphSlot::new(),
                 DflashDraftGraphSlot::new(),
@@ -5824,8 +5964,36 @@ impl<'a> DflashGpuState<'a> {
         if rows > DFLASH_CAPTURE_ROWS {
             return self.commit_prefill_rows(session, start_pos, rows);
         }
-        if self.capture_mask != 0x1f || self.captured_rows < rows {
-            // 프리필 배치(>17행) 등 캡처를 건너뛴 경로: 안전하게 링 갱신 생략.
+        self.commit_rows_indexed(session, start_pos, rows, None)
+    }
+
+    /// DDTree 수락 경로 노드(`path_nodes`)만 골라 드래프터 링에 압축 커밋한다.
+    /// `start_pos`는 루트(깊이 0)의 절대 위치이며 경로 행은 연속 위치로 기록된다.
+    pub fn commit_rows_path(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        path_nodes: &[usize],
+    ) -> Result<(), MuseExecError> {
+        if path_nodes.is_empty() || path_nodes.len() > DFLASH_CAPTURE_ROWS {
+            return Ok(());
+        }
+        self.commit_rows_indexed(session, start_pos, path_nodes.len(), Some(path_nodes))
+    }
+
+    fn commit_rows_indexed(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        rows: usize,
+        indices: Option<&[usize]>,
+    ) -> Result<(), MuseExecError> {
+        let max_index = match indices {
+            Some(list) => list.iter().copied().max().map_or(0, |m| m + 1),
+            None => rows,
+        };
+        if self.capture_mask != 0x1f || self.captured_rows < max_index {
+            // 프리필 배치(>32행) 등 캡처를 건너뛴 경로: 안전하게 링 갱신 생략.
             return Ok(());
         }
         session.driver.ctx_set_current(session.context as CUcontext)?;
@@ -5853,8 +6021,26 @@ impl<'a> DflashGpuState<'a> {
             .memcpy_h2d_async_at(ptr(layout.ctx_pos), &pos_bytes, &session.stream)?;
 
         let tap_stride = DFLASH_CAPTURE_ROWS as u64 * hidden as u64 * 4;
+        let row_bytes = hidden as u64 * 4;
         for j in 0..5usize {
-            let tap_ptr = ptr(layout.taps + j as u64 * tap_stride);
+            let tap_base = ptr(layout.taps + j as u64 * tap_stride);
+            let tap_ptr = if let Some(list) = indices {
+                // 선택된 경로 행만 선할당 prefill_acc로 모아 연속 행으로 투영한다.
+                let compact = self.prefill_acc.as_raw();
+                for (i, &node) in list.iter().enumerate() {
+                    let src = tap_base + node as u64 * row_bytes;
+                    let dst = compact + i as u64 * row_bytes;
+                    session.driver.memcpy_dtod_async_at(
+                        dst,
+                        src,
+                        row_bytes as usize,
+                        &session.stream,
+                    )?;
+                }
+                compact
+            } else {
+                tap_base
+            };
             let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut words, 0, tap_ptr);
             set_ptr(&mut words, 1, ptr(layout.ctx_act_bf16));
@@ -6123,6 +6309,7 @@ impl<'a> DflashGpuState<'a> {
                 tokens: Vec::new(),
                 confidences: Vec::new(),
                 q_valid: false,
+                tree: None,
             });
         }
         session.driver.ctx_set_current(session.context as CUcontext)?;
@@ -6236,6 +6423,32 @@ impl<'a> DflashGpuState<'a> {
                 &session.stream,
             )?;
         }
+        let rh = b.saturating_sub(1);
+        let top_k = shape.selector_top_k as usize;
+        let tree_entries = rh * top_k;
+        let tree_bytes = tree_entries * 4;
+        let compat_entries = rh * (top_k + 1) * top_k;
+        let compat_bytes = compat_entries * 4;
+        let top_ids_off = 256usize;
+        let top_lp_off = top_ids_off + tree_bytes;
+        let compat_off = top_lp_off + tree_bytes;
+        if top_k > 0 && compat_off + compat_bytes <= DFLASH_PINNED_OUT_BYTES {
+            session.driver.memcpy_d2h_async_at(
+                &mut self.pinned_out.as_mut_slice()[top_ids_off..top_ids_off + tree_bytes],
+                ptr(layout.top_ids),
+                &session.stream,
+            )?;
+            session.driver.memcpy_d2h_async_at(
+                &mut self.pinned_out.as_mut_slice()[top_lp_off..top_lp_off + tree_bytes],
+                ptr(layout.top_lp),
+                &session.stream,
+            )?;
+            session.driver.memcpy_d2h_async_at(
+                &mut self.pinned_out.as_mut_slice()[compat_off..compat_off + compat_bytes],
+                self.compat_dev.as_raw(),
+                &session.stream,
+            )?;
+        }
         session.driver.stream_synchronize(&session.stream)?;
 
         let pinned = self.pinned_out.as_slice();
@@ -6262,10 +6475,58 @@ impl<'a> DflashGpuState<'a> {
                 ]));
             }
         }
+        let tree = if top_k > 0 && compat_off + compat_bytes <= pinned.len() {
+            let mut depth_tokens = Vec::with_capacity(rh);
+            let mut depth_logprobs = Vec::with_capacity(rh);
+            for d in 0..rh {
+                let mut toks = Vec::with_capacity(top_k);
+                let mut lps = Vec::with_capacity(top_k);
+                for k in 0..top_k {
+                    let raw = top_ids_off + (d * top_k + k) * 4;
+                    let id = i32::from_le_bytes([
+                        pinned[raw],
+                        pinned[raw + 1],
+                        pinned[raw + 2],
+                        pinned[raw + 3],
+                    ]);
+                    let lraw = top_lp_off + (d * top_k + k) * 4;
+                    let lp = f32::from_le_bytes([
+                        pinned[lraw],
+                        pinned[lraw + 1],
+                        pinned[lraw + 2],
+                        pinned[lraw + 3],
+                    ]);
+                    toks.push(id);
+                    lps.push(lp);
+                }
+                depth_tokens.push(toks);
+                depth_logprobs.push(lps);
+            }
+            let mut compat = Vec::with_capacity(compat_entries);
+            for i in 0..compat_entries {
+                let raw = compat_off + i * 4;
+                compat.push(f32::from_le_bytes([
+                    pinned[raw],
+                    pinned[raw + 1],
+                    pinned[raw + 2],
+                    pinned[raw + 3],
+                ]));
+            }
+            Some(DflashTreeCandidates {
+                depth_tokens,
+                depth_logprobs,
+                compat,
+                top_k,
+                anchor,
+            })
+        } else {
+            None
+        };
         Ok(DflashDraftProposal {
             tokens,
             confidences,
             q_valid: topkp,
+            tree,
         })
     }
 
@@ -6741,6 +7002,64 @@ impl<'a> DflashGpuState<'a> {
             MUSE_VOCAB_SIZE as usize,
             hidden,
         )?;
+        // selector.hidden BF16 GEMM [rh, rank] (greedy/topkp 공통)
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.normed_bf16));
+            set_ptr(&mut w, 1, self.weights.globals.selector_hidden);
+            set_ptr(&mut w, 2, ptr(layout.sel_f32));
+            set_i32(&mut w, 3, rh as i32);
+            set_i32(&mut w, 4, rank as i32);
+            set_i32(&mut w, 5, hidden as i32);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashBf16Gemm,
+                [(rank as u32).div_ceil(2), 1, 1],
+                [512, 1, 1],
+                &mut w,
+                6,
+            )?;
+        }
+        // top-k logprobs (깊이별 후보 확률; greedy/topkp 공통)
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.hraw));
+            set_i32(&mut w, 1, rh as i32);
+            set_i32(&mut w, 2, MUSE_VOCAB_SIZE as i32);
+            set_i32(&mut w, 3, shape.vocab_size as i32);
+            set_i32(&mut w, 4, shape.selector_top_k as i32);
+            set_ptr(&mut w, 5, ptr(layout.top_ids));
+            set_ptr(&mut w, 6, ptr(layout.top_lp));
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashSelectorTopK,
+                [rh as u32, 1, 1],
+                [256, 1, 1],
+                &mut w,
+                7,
+            )?;
+        }
+        // 깊이별 후보 간 pairwise selector 호환성 점수 행렬(DDTree Best-First용)
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.sel_f32));
+            set_ptr(&mut w, 1, self.weights.globals.selector_pred);
+            set_ptr(&mut w, 2, self.weights.globals.selector_succ);
+            set_i32(&mut w, 3, rank as i32);
+            set_ptr(&mut w, 4, ptr(layout.top_ids));
+            set_i32(&mut w, 5, rh as i32);
+            set_i32(&mut w, 6, shape.selector_top_k as i32);
+            set_ptr(&mut w, 7, self.draft_params_dev.as_raw());
+            set_ptr(&mut w, 8, self.compat_dev.as_raw());
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashSelectorCompat,
+                [rh as u32, 1, 1],
+                [256, 1, 1],
+                &mut w,
+                9,
+            )?;
+        }
         if topkp {
             let shared_mem_bytes =
                 sample_topkp_bitset_bytes(shape.vocab_size as usize)?;
@@ -6763,45 +7082,7 @@ impl<'a> DflashGpuState<'a> {
                 8,
             )?;
         } else {
-        // selector.hidden BF16 GEMM [rh, rank]
-        {
-            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, ptr(layout.normed_bf16));
-            set_ptr(&mut w, 1, self.weights.globals.selector_hidden);
-            set_ptr(&mut w, 2, ptr(layout.sel_f32));
-            set_i32(&mut w, 3, rh as i32);
-            set_i32(&mut w, 4, rank as i32);
-            set_i32(&mut w, 5, hidden as i32);
-            Self::launch_dflash(
-                session,
-                MuseKernelId::DflashBf16Gemm,
-                [(rank as u32).div_ceil(2), 1, 1],
-                [512, 1, 1],
-                &mut w,
-                6,
-            )?;
-        }
-        // top-k logprobs
-        {
-            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, ptr(layout.hraw));
-            set_i32(&mut w, 1, rh as i32);
-            set_i32(&mut w, 2, MUSE_VOCAB_SIZE as i32);
-            set_i32(&mut w, 3, shape.vocab_size as i32);
-            set_i32(&mut w, 4, shape.selector_top_k as i32);
-            set_ptr(&mut w, 5, ptr(layout.top_ids));
-            set_ptr(&mut w, 6, ptr(layout.top_lp));
-            Self::launch_dflash(
-                session,
-                MuseKernelId::DflashSelectorTopK,
-                [rh as u32, 1, 1],
-                [256, 1, 1],
-                &mut w,
-                7,
-            )?;
-        }
-        // selector path
-        {
+            // selector path (greedy 초안 토큰 선택)
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.sel_f32));
             set_ptr(&mut w, 1, self.weights.globals.selector_pred);
@@ -6822,7 +7103,6 @@ impl<'a> DflashGpuState<'a> {
                 &mut w,
                 11,
             )?;
-        }
         }
 
         Ok(())
@@ -7164,7 +7444,7 @@ mod tests {
         for rows in [0, 1, 65, 1024] {
             assert!(build_trace(MuseLayerKind::GlobalNoPe, rows, 2048, true, &cfg).is_err());
         }
-        assert_eq!(MAX_STEP_ROWS, 17);
+        assert_eq!(MAX_STEP_ROWS, 32);
     }
 
     #[test]
@@ -7507,7 +7787,7 @@ mod tests {
         assert!(src.contains("pub fn read_topkp_sample_and_sync"));
         assert!(src.contains("sample_rng_dev"));
         assert!(src.contains("sample_cfg_dev"));
-        assert_eq!(SAMPLE_OUTPUT_BYTES, 68);
+        assert_eq!(SAMPLE_OUTPUT_BYTES, 132);
         assert_eq!(MUSE_VERIFY_GRAPH_ROWS, 16);
         assert_eq!(MUSE_VERIFY_GRAPH_ROWS * 4, 64);
     }
