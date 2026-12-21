@@ -2583,4 +2583,59 @@ mod tests {
         assert!(src.contains("(rows > 1) ? positions[0] : pos + 1"));
         assert!(src.contains("attn_splitkv_reduce_kernel"));
     }
+    #[test]
+    fn swa_tree_masks_isolate_siblings_on_noncontiguous_path() {
+        let cfg = SwaDecodeConfig {
+            rows: 32,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            ring_cells: MUSE_SWA_WINDOW,
+            swa_window: MUSE_SWA_WINDOW,
+            committed_len: 0,
+        };
+        let layout = I8KvCellLayout::new(1, 2).unwrap();
+        let ring = vec![0u8; cfg.ring_cells * layout.cell_bytes];
+        let mut scratch = vec![0u8; cfg.rows * layout.cell_bytes];
+        let mut positions = vec![0i32; 32];
+        let mut masks = vec![0u32; 32];
+        // 비연속 수락 경로 [0, 2, 7]: 루트(깊이0), 노드2(깊이1), 노드7(깊이2).
+        // 노드1은 노드2의 형제(깊이1)로 노드2/7의 마스크에서 제외되어야 한다.
+        positions[0] = 100;
+        positions[1] = 101;
+        positions[2] = 101;
+        positions[7] = 102;
+        masks[0] = 1u32;
+        masks[1] = (1u32 << 0) | (1u32 << 1);
+        masks[2] = (1u32 << 0) | (1u32 << 2);
+        masks[7] = (1u32 << 0) | (1u32 << 2) | (1u32 << 7);
+        for j in 0..32usize {
+            let cell = make_cell(
+                &layout,
+                0,
+                0.5,
+                0.5,
+                &[((j as i8) % 7) - 3, 2 - ((j as i8) % 5)],
+                &[(j as i8) - 8, 10 - (j as i8)],
+            );
+            scratch[j * layout.cell_bytes..(j + 1) * layout.cell_bytes].copy_from_slice(&cell);
+        }
+        let q: Vec<f32> = (0..32usize)
+            .flat_map(|r| [0.25 + r as f32 * 0.01, -0.5 + r as f32 * 0.02])
+            .collect();
+        let out = attn_swa_decode_i8_ref(&q, &ring, &scratch, &positions, &masks, cfg)
+            .unwrap();
+        let cell = |j: usize| &scratch[j * layout.cell_bytes..(j + 1) * layout.cell_bytes];
+        let row_out = |r: usize| &out[r * cfg.head_dim..(r + 1) * cfg.head_dim];
+        let q_row = |r: usize| &q[r * cfg.head_dim..(r + 1) * cfg.head_dim];
+        let exp1 = naive_attention(q_row(1), &[cell(0), cell(1)], &layout, 0);
+        let exp2 = naive_attention(q_row(2), &[cell(0), cell(2)], &layout, 0);
+        let exp7 = naive_attention(q_row(7), &[cell(0), cell(2), cell(7)], &layout, 0);
+        assert_close(row_out(1), &exp1, 1e-5);
+        assert_close(row_out(2), &exp2, 1e-5);
+        assert_close(row_out(7), &exp7, 1e-5);
+        // 형제 cell(1)이 포함됐다면 결과가 달라져야 한다(오염 민감도 확인).
+        let contaminated = naive_attention(q_row(7), &[cell(0), cell(1), cell(2), cell(7)], &layout, 0);
+        assert!(row_out(7).iter().zip(contaminated.iter()).any(|(a, b)| (a - b).abs() > 1e-4));
+    }
 }

@@ -98,6 +98,21 @@ pub const MUSE_GLOBAL_LAYER_STRIDE: u32 = 4;
 pub const MUSE_KV_CELL_BYTES: u32 = 544;
 /// Muse Near KV 검증창 CUDA Graph가 전용으로 캡처하는 행 수(루트 1 + 초안 15).
 pub const MUSE_VERIFY_GRAPH_ROWS: u32 = 16;
+/// 동적 DDTree M=32 검증창 CUDA Graph 행 수(최대 32노드).
+pub const MUSE_TREE_VERIFY_GRAPH_ROWS: u32 = 32;
+/// M=32 트리 검증 노드별 Top-K VRAM 스크래치(32행 × 64쌍 × 8B = 16 KB).
+pub const TREE_TOPK_MAX_K: usize = 64;
+pub const TREE_TOPK_MAX_ROWS: usize = 32;
+pub const TREE_TOPK_SCRATCH_BYTES: usize = TREE_TOPK_MAX_ROWS * TREE_TOPK_MAX_K * 8;
+/// GPU 트리 거절 샘플링 결과(34 u32 = 136B, "~140 B" Pinned D2H).
+pub const TREE_VERIFY_RESULT_WORDS: usize = 34;
+pub const TREE_VERIFY_RESULT_BYTES: usize = TREE_VERIFY_RESULT_WORDS * 4;
+pub const TREE_VERIFY_PATH_OFFSET_BYTES: usize = 8;
+pub const TREE_VERIFY_TOKENS_OFFSET_BYTES: usize = 72;
+/// 수락 경로는 루트 포함 최대 16노드(초안 최대 15)다.
+pub const TREE_VERIFY_MAX_ACCEPTED: usize = 15;
+/// GPU 트리 메타데이터 크기(656B: pos/depths/tokens/mask/node_q).
+pub const TREE_VERIFY_META_BYTES: usize = 656;
 
 /// NVFP4 verify(M17) 블록 스레드 수(커널 계약 256).
 pub const NVFP4_BLOCK_THREADS: u32 = 256;
@@ -204,11 +219,36 @@ pub fn muse_w8a8_two_stream_budget_ok(
         .is_some_and(|peak| peak <= MUSE_VRAM_BUDGET_BYTES)
 }
 
-/// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성).
-pub fn muse_w8a8_prefill_eligible(rows: usize, w8a8_available: bool) -> bool {
-    w8a8_available
+/// W8A8 프리필 적격 판정(행 수·프리필 문맥·cuBLASLt 가용성).
+///
+/// 검증/디코드 문맥(`prefill=false`)은 행 수가 32 이상이어도 절대 W8A8
+/// 프리필로 진입하지 않는다(M=32 DDTree 검증 경로 명시 차단).
+pub fn muse_w8a8_prefill_eligible_for(
+    rows: usize,
+    w8a8_available: bool,
+    prefill: bool,
+) -> bool {
+    prefill
+        && w8a8_available
         && muse_prefill_w8a8_enabled()
         && (MUSE_PREFILL_W8A8_MIN_ROWS..=MUSE_PREFILL_BATCH_ROWS as usize).contains(&rows)
+}
+
+/// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성, 프리필 전용).
+pub fn muse_w8a8_prefill_eligible(rows: usize, w8a8_available: bool) -> bool {
+    muse_w8a8_prefill_eligible_for(rows, w8a8_available, true)
+}
+
+/// M=32 검증 트레이스가 W8A8/M64 프리필 커널을 포함하지 않는지 잠그는 판정.
+pub fn muse_m32_verify_isolated_from_w8a8(
+    valid_rows: u32,
+    uses_m17_verify: bool,
+    has_w8a8: bool,
+    has_m64_prefill: bool,
+) -> bool {
+    valid_rows != MAX_STEP_ROWS as u32
+        || !uses_m17_verify
+        || (!has_w8a8 && !has_m64_prefill)
 }
 /// 트레이스에 담을 수 있는 최대 커널 스텝 수.
 pub const MAX_LAYER_STEPS: usize = 20;
@@ -343,6 +383,87 @@ impl From<KernelError> for MuseExecError {
     }
 }
 
+/// DDTree M=32 GPU 트리 검증 메타데이터(656 B, CUDA 커널 ABI 1:1).
+///
+/// 매 사이클 `d_tree_*` 선할당 디바이스 버퍼로 H2D 갱신하고 캡처된 그래프는
+/// 재캡처 없이 재생한다. C 커널은 u32 워드 오프셋으로 직접 읽는다:
+/// `[0]=valid_rows, [1]=root_pos, [2..34]=pos, [34..66]=depths,
+///  [66..98]=tokens, [98..130]=ancestor_mask, [130..162]=node_q bits`.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreeVerifyMeta {
+    pub valid_rows: u32,
+    pub root_pos: u32,
+    pub pos: [u32; MAX_STEP_ROWS],
+    pub depths: [u32; MAX_STEP_ROWS],
+    pub tokens: [u32; MAX_STEP_ROWS],
+    pub ancestor_mask: [u32; MAX_STEP_ROWS],
+    pub node_q: [f32; MAX_STEP_ROWS],
+}
+
+impl Default for TreeVerifyMeta {
+    fn default() -> Self {
+        Self {
+            valid_rows: 0,
+            root_pos: 0,
+            pos: [0; MAX_STEP_ROWS],
+            depths: [0; MAX_STEP_ROWS],
+            tokens: [0; MAX_STEP_ROWS],
+            ancestor_mask: [0; MAX_STEP_ROWS],
+            node_q: [0.0; MAX_STEP_ROWS],
+        }
+    }
+}
+
+impl TreeVerifyMeta {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+
+    /// 고정 Pinned/디바이스 버퍼에 리틀엔디언 바이트로 직렬화한다.
+    pub fn write_le(&self, dst: &mut [u8]) -> Result<(), MuseExecError> {
+        if dst.len() < Self::SIZE {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "TreeVerifyMeta 버퍼 부족: {} < {}",
+                dst.len(),
+                Self::SIZE
+            )));
+        }
+        let mut off = 0usize;
+        let mut put_u32 = |v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        };
+        put_u32(self.valid_rows);
+        put_u32(self.root_pos);
+        for v in self.pos { put_u32(v); }
+        for v in self.depths { put_u32(v); }
+        for v in self.tokens { put_u32(v); }
+        for v in self.ancestor_mask { put_u32(v); }
+        for v in self.node_q { put_u32(v.to_bits()); }
+        // align(16) 패딩은 0으로 채운다.
+        while off < Self::SIZE {
+            dst[off] = 0;
+            off += 1;
+        }
+        Ok(())
+    }
+}
+
+const _: () = assert!(TreeVerifyMeta::SIZE == TREE_VERIFY_META_BYTES);
+const _: () = assert!(TreeVerifyMeta::SIZE % 16 == 0);
+
+/// GPU `tree_verify_sample_kernel`이 Pinned로 D2H한 트리 검증 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeVerifyResult {
+    /// 수락된 초안 토큰 수(0..=15).
+    pub accepted_len: usize,
+    /// 거절/리프에서 타깃 분포로 뽑은 보너스(교정) 토큰.
+    pub bonus_token: u32,
+    /// 루트(0) 포함 수락 경로 노드 인덱스(비연속 가능).
+    pub path_nodes: Vec<usize>,
+    /// 수락된 초안 토큰 열(루트 제외).
+    pub accepted_tokens: Vec<u32>,
+}
+
 /// 트레이스용 Muse 커널 식별자.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MuseKernelId {
@@ -357,6 +478,8 @@ pub enum MuseKernelId {
     Nvfp4PrefillM64,
     Nvfp4MmaM16,
     Nvfp4MmaM16Softcap,
+    Nvfp4MmaM32,
+    Nvfp4MmaM32Softcap,
     QkPrep,
     KvAppendInt8,
     KvStageFar2d,
@@ -402,6 +525,8 @@ impl MuseKernelId {
             Self::Nvfp4VerifyM17 => "nvfp4_verify_m17_lut_kernel",
             Self::Nvfp4MmaM16 => "nvfp4_mma_m16_bf16_kernel",
             Self::Nvfp4MmaM16Softcap => "nvfp4_mma_m16_bf16_softcap_kernel",
+            Self::Nvfp4MmaM32 => "nvfp4_mma_m32_n64_bf16_kernel",
+            Self::Nvfp4MmaM32Softcap => "nvfp4_mma_m32_n64_bf16_softcap_kernel",
             Self::QkPrep => "muse_qk_prep_kernel",
             Self::KvAppendInt8 => "kv_append_int8_kernel",
             Self::KvStageFar2d => "kv_stage_far_2d_kernel",
@@ -445,6 +570,7 @@ impl MuseKernelId {
             Self::Nvfp4GemvM1 | Self::Nvfp4VerifyM17 | Self::Nvfp4PrefillM64 => None,
             Self::Nvfp4MmaM16 => Some(KernelId::Nvfp4MmaM16Bf16),
             Self::Nvfp4MmaM16Softcap => Some(KernelId::Nvfp4MmaM16Bf16Softcap),
+            Self::Nvfp4MmaM32 | Self::Nvfp4MmaM32Softcap => None,
             Self::QkPrep => None,
             Self::KvAppendInt8 => Some(KernelId::KvAppendInt8),
             Self::KvStageFar2d => Some(KernelId::KvStageFar2d),
@@ -488,6 +614,8 @@ impl MuseKernelId {
             | Self::Nvfp4PrefillM64
             | Self::Nvfp4MmaM16
             | Self::Nvfp4MmaM16Softcap
+            | Self::Nvfp4MmaM32
+            | Self::Nvfp4MmaM32Softcap
             | Self::W8A8Projection => &["nvfp4_gemv"],
             Self::KvAppendInt8 | Self::KvStageFar2d => &["kv_stage"],
             Self::AttnSwaDecodeI8 | Self::AttnGlobalNopeI8 => &["attn_sm86", "attention"],
@@ -634,12 +762,21 @@ impl MuseLayerDispatchTrace {
         let prefill = self.contains_kernel(MuseKernelId::Nvfp4PrefillM64)
             || self.contains_kernel(MuseKernelId::W8A8Projection);
         if self.uses_m17_verify {
-            // M=17 소형 검증창은 M<=32 전용 mma.sync m16n8k16 커널을 사용한다.
+            // M=17..32 검증창은 소형 mma.sync 커널(M=32는 전용 m32 n64)을 사용한다.
+            let has_m32 = self.contains_kernel(MuseKernelId::Nvfp4MmaM32);
+            let has_m16 = self.contains_kernel(MuseKernelId::Nvfp4MmaM16);
+            let m32_ok = self.valid_rows == MAX_STEP_ROWS as u32 && has_m32 && !has_m16;
+            let m16_ok = self.valid_rows <= MAX_STEP_ROWS as u32 && has_m16;
             if self.valid_rows <= 1
                 || self.valid_rows as usize > MAX_STEP_ROWS
                 || self.valid_rows as usize > NVFP4_MMA_M16_MAX_ROWS
-                || !self.contains_kernel(MuseKernelId::Nvfp4MmaM16)
-                || self.contains_kernel(MuseKernelId::W8A8Projection)
+                || !(m32_ok || m16_ok)
+                || !muse_m32_verify_isolated_from_w8a8(
+                    self.valid_rows,
+                    self.uses_m17_verify,
+                    self.contains_kernel(MuseKernelId::W8A8Projection),
+                    self.contains_kernel(MuseKernelId::Nvfp4PrefillM64),
+                )
             {
                 return Err(MuseExecError::InvalidTrace(
                     "uses_m17_verify 플래그와 valid_rows 불일치".into(),
@@ -1045,10 +1182,17 @@ fn push_projection_step(
     n_rows: u32,
     k: u32,
 ) -> Result<(), MuseExecError> {
-    // M=1은 GEMV, M=2..32 검증창은 mma.sync m16n8k16 전용 커널,
-    // 레거시 순차 프리필(M<=64)은 기존 m64 커널을 안전 폴백으로 유지한다.
+    // M=1은 GEMV, M=2..31 검증창은 mma.sync m16n8k16, M=32 검증창은
+    // 전용 fused N64/K128 커널, 레거시 순차 프리필(M<=64)은 m64 커널을 유지한다.
     let kernel = if rows == 1 {
         MuseKernelId::Nvfp4GemvM1
+    } else if trace.uses_m17_verify && rows as usize == MAX_STEP_ROWS {
+        if n_rows % 64 != 0 || k % 128 != 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "M32 N64/K128 MMA 투영 정렬 오류".into(),
+            ));
+        }
+        MuseKernelId::Nvfp4MmaM32
     } else if trace.uses_m17_verify && rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
         if n_rows % 16 != 0 || k % 32 != 0 {
             return Err(MuseExecError::InvalidConfig("M16 MMA 투영 정렬 오류".into()));
@@ -1072,6 +1216,8 @@ fn push_projection_step(
             NVFP4_GEMV_M1_BLOCK_THREADS as u32,
             NVFP4_GEMV_M1_SHARED_BYTES,
         )
+    } else if kernel == MuseKernelId::Nvfp4MmaM32 {
+        (n_rows / 64, 256, 0)
     } else {
         (n_rows / 16, 256, 0)
     };
@@ -2328,6 +2474,8 @@ impl<'a> MuseModules<'a> {
             "nvfp4_mma_m16_bf16_softcap_kernel",
             "nvfp4_mma_m16_n64_bf16_kernel",
             "nvfp4_mma_m16_n64_bf16_softcap_kernel",
+            "nvfp4_mma_m32_n64_bf16_kernel",
+            "nvfp4_mma_m32_n64_bf16_softcap_kernel",
             "nvfp4_zero_f32_kernel",
         ] {
             let _ = self.gemv.function(sym)?;
@@ -2338,6 +2486,8 @@ impl<'a> MuseModules<'a> {
             "argmax_f32_kernel",
             "lm_head_sample_topkp_f32_kernel",
             "lm_head_topkp_finalize_kernel",
+            "lm_head_tree_topk_f32_kernel",
+            "tree_verify_sample_kernel",
             "draft_sample_topkp_f32_kernel",
         ] {
             let _ = self.embed_lmhead.function(sym)?;
@@ -2355,6 +2505,7 @@ impl<'a> MuseModules<'a> {
             "dflash_selector_path_kernel",
             "dflash_selector_compat_kernel",
             "dflash_bf16_gemm_rows_kernel",
+            "dflash_tap_gather_rows_kernel",
         ] {
             let _ = self.dflash.function(sym)?;
         }
@@ -2375,6 +2526,8 @@ impl<'a> MuseModules<'a> {
             | MuseKernelId::Nvfp4PrefillM64
             | MuseKernelId::Nvfp4MmaM16
             | MuseKernelId::Nvfp4MmaM16Softcap
+            | MuseKernelId::Nvfp4MmaM32
+            | MuseKernelId::Nvfp4MmaM32Softcap
             | MuseKernelId::W8A8Projection => &self.gemv,
             MuseKernelId::KvAppendInt8 | MuseKernelId::KvStageFar2d => &self.kv,
             MuseKernelId::AttnSwaDecodeI8 | MuseKernelId::AttnGlobalNopeI8 => &self.attention,
@@ -2580,8 +2733,18 @@ pub struct MuseGpuSession<'a> {
     sample_cfg_dev: DeviceBuf<'a>,
     /// DDTree 수락 경로 노드 인덱스(`MAX_STEP_ROWS * 4` B) 선할당 디바이스 버퍼.
     tree_path_nodes_dev: DeviceBuf<'a>,
+    /// DDTree GPU 검증 메타데이터(656 B) 선할당 디바이스 버퍼(`d_pos/tree_*`).
+    tree_meta_dev: DeviceBuf<'a>,
+    /// 노드별 Top-K `(token_id, prob)` VRAM 스크래치(32×64×8=16 KB).
+    tree_topk_dev: DeviceBuf<'a>,
+    /// GPU 트리 거절 샘플링 결과(136 B) 선할당 디바이스 버퍼.
+    tree_result_dev: DeviceBuf<'a>,
+    /// 트리 검증 결과 D2H용 Pinned 호스트 버퍼(~140 B).
+    tree_result_pinned: PinnedBuf<'a>,
     /// Near KV M=16 검증창 전용 CUDA Graph 실행 핸들(가중치/아레나 세대 고정).
     verify_graph: Option<CudaGraphExec<'a>>,
+    /// Near KV M=32 DDTree 검증창 전용 CUDA Graph 실행 핸들(재캡처 0회).
+    tree_verify_graph: Option<CudaGraphExec<'a>>,
     /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
     cublas_bf16: Option<CublasBf16>,
 }
@@ -2606,6 +2769,10 @@ impl<'a> MuseGpuSession<'a> {
         let sample_rng_dev = executor.driver.mem_alloc(16)?;
         let sample_cfg_dev = executor.driver.mem_alloc(16)?;
         let tree_path_nodes_dev = executor.driver.mem_alloc(MAX_STEP_ROWS * 4)?;
+        let tree_meta_dev = executor.driver.mem_alloc(TREE_VERIFY_META_BYTES)?;
+        let tree_topk_dev = executor.driver.mem_alloc(TREE_TOPK_SCRATCH_BYTES)?;
+        let tree_result_dev = executor.driver.mem_alloc(TREE_VERIFY_RESULT_BYTES)?;
+        let tree_result_pinned = executor.driver.mem_host_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let cublas_bf16 = CublasBf16::load().ok();
         Ok(Self {
             driver: &executor.driver,
@@ -2620,7 +2787,12 @@ impl<'a> MuseGpuSession<'a> {
             sample_rng_dev,
             sample_cfg_dev,
             tree_path_nodes_dev,
+            tree_meta_dev,
+            tree_topk_dev,
+            tree_result_dev,
+            tree_result_pinned,
             verify_graph: None,
+            tree_verify_graph: None,
             cublas_bf16,
         })
     }
@@ -2737,6 +2909,204 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         exec.launch(&self.stream)?;
         Ok(())
+    }
+
+    /// Near KV M=32 DDTree 검증창 그래프 슬롯 캡처 여부.
+    pub fn has_tree_verify_graph(&self) -> bool {
+        self.tree_verify_graph.is_some()
+    }
+
+    /// M=32 DDTree 검증창 그래프 슬롯을 비운다(가중치/아레나 재적재·모드 전환 시).
+    pub fn clear_tree_verify_graph(&mut self) {
+        self.tree_verify_graph = None;
+    }
+
+    /// M=32 DDTree 검증창 전체(RMSNorm/52층/M32 LM-head/GPU 트리 샘플링)를
+    /// 단일 CUDA Graph로 캡처한다. 재생마다 ~256B 수준의 메타데이터만 H2D 갱신한다.
+    pub fn capture_tree_verify_graph<F>(&mut self, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if self.tree_verify_graph.is_some() {
+            return Err(MuseExecError::InvalidConfig(
+                "M=32 DDTree 검증 그래프가 이미 캡처되어 있습니다".into(),
+            ));
+        }
+        let exec = self.capture_graph(build)?;
+        self.tree_verify_graph = Some(exec);
+        Ok(())
+    }
+
+    /// 캡처된 M=32 DDTree 검증 그래프를 `cuGraphLaunch` 1회로 재생한다.
+    pub fn launch_tree_verify_graph(&self) -> Result<(), MuseExecError> {
+        let exec = self.tree_verify_graph.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig(
+                "M=32 DDTree 검증 CUDA Graph가 캡처되지 않았습니다".into(),
+            )
+        })?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        exec.launch(&self.stream)?;
+        Ok(())
+    }
+
+    /// 매 사이클 바뀌는 DDTree 메타데이터(pos/depths/tokens/mask/node_q)를
+    /// 선할당 디바이스 버퍼로 1회 H2D 복사한다.
+    pub fn upload_tree_verify_meta(&self, meta: &TreeVerifyMeta) -> Result<(), MuseExecError> {
+        if meta.valid_rows == 0 || meta.valid_rows as usize > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "TreeVerifyMeta valid_rows 오류: {}",
+                meta.valid_rows
+            )));
+        }
+        let mut bytes = [0u8; TREE_VERIFY_META_BYTES];
+        meta.write_le(&mut bytes)?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver
+            .memcpy_h2d_async_at(self.tree_meta_dev.as_raw(), &bytes, &self.stream)?;
+        Ok(())
+    }
+
+    /// LM-head(M=32) 직후 32블록 커널로 노드별 Top-K(<=64)를 VRAM 스크래치에 기록한다.
+    pub fn enqueue_tree_topk_kernel(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        rows: u32,
+        vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        let rows_usize = rows as usize;
+        let vocab_usize = vocab as usize;
+        if rows_usize == 0 || rows_usize > TREE_TOPK_MAX_ROWS || vocab_usize == 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree topk rows/vocab 오류: rows={rows}, vocab={vocab}"
+            )));
+        }
+        let bytes = rows_usize
+            .checked_mul(vocab_usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                MuseExecError::InvalidConfig("tree topk 로짓 크기 오버플로".into())
+            })?;
+        if logits_dev.len() < bytes {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree topk 로짓 버퍼 부족: {} < {bytes}",
+                logits_dev.len()
+            )));
+        }
+        let shared = sample_topkp_bitset_bytes(vocab_usize)?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, logits_dev.as_raw());
+        set_ptr(&mut words, 1, self.tree_topk_dev.as_raw());
+        set_ptr(&mut words, 2, self.sample_cfg_dev.as_raw());
+        set_i32(&mut words, 3, rows as i32);
+        set_i32(&mut words, 4, vocab as i32);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            "lm_head_tree_topk_f32_kernel",
+            [rows, 1, 1],
+            [256, 1, 1],
+            shared,
+            &mut words,
+            5,
+        )
+    }
+
+    /// 1블록 GPU `tree_verify_sample_kernel`을 제출한다(로짓 D2H 0 B).
+    pub fn enqueue_tree_verify_sample_kernel(&self, rows: u32) -> Result<(), MuseExecError> {
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || rows_usize > TREE_TOPK_MAX_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree verify rows 오류: {rows}"
+            )));
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, self.tree_topk_dev.as_raw());
+        set_ptr(&mut words, 1, self.tree_meta_dev.as_raw());
+        set_ptr(&mut words, 2, self.sample_rng_dev.as_raw());
+        set_ptr(&mut words, 3, self.tree_result_dev.as_raw());
+        set_i32(&mut words, 4, rows as i32);
+        self.launch_symbol(
+            &self.modules.embed_lmhead,
+            "tree_verify_sample_kernel",
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut words,
+            5,
+        )
+    }
+
+    /// 선할당 `tree_result_dev`의 136B만 Pinned 호스트로 D2H 후 파싱한다.
+    pub fn read_tree_verify_result_and_sync(&mut self) -> Result<TreeVerifyResult, MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let dst = &mut self.tree_result_pinned.as_mut_slice()[..TREE_VERIFY_RESULT_BYTES];
+        self.driver
+            .memcpy_d2h_async_at(dst, self.tree_result_dev.as_raw(), &self.stream)?;
+        self.stream.synchronize()?;
+        let bytes = self.tree_result_pinned.as_slice();
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let accepted_len = read_u32(0) as usize;
+        let bonus_token = read_u32(4);
+        if accepted_len > TREE_VERIFY_MAX_ACCEPTED {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree verify accepted_len 범위 초과: {accepted_len}"
+            )));
+        }
+        let mut path_nodes = Vec::with_capacity(accepted_len + 1);
+        for i in 0..=accepted_len {
+            let node = read_u32(TREE_VERIFY_PATH_OFFSET_BYTES + i * 4) as i32;
+            if node < 0 || node as usize >= MAX_STEP_ROWS {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "tree verify 경로 노드 인덱스 오류: {node}"
+                )));
+            }
+            path_nodes.push(node as usize);
+        }
+        if path_nodes[0] != 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree verify 경로 루트가 0이 아님: {}",
+                path_nodes[0]
+            )));
+        }
+        let mut accepted_tokens = Vec::with_capacity(accepted_len);
+        for i in 0..accepted_len {
+            accepted_tokens.push(read_u32(TREE_VERIFY_TOKENS_OFFSET_BYTES + i * 4));
+        }
+        Ok(TreeVerifyResult {
+            accepted_len,
+            bonus_token,
+            path_nodes,
+            accepted_tokens,
+        })
+    }
+
+    /// GPU 트리 검증 결과 버퍼의 수락 경로 노드 인덱스 포인터(루트 포함 16×4B).
+    pub fn tree_verify_path_indices_ptr(&self) -> u64 {
+        self.tree_result_dev.as_raw() + TREE_VERIFY_PATH_OFFSET_BYTES as u64
+    }
+
+    /// 호스트 수락 경로를 선할당 디바이스 버퍼에 H2D하고 그 포인터를 반환한다.
+    pub fn upload_tree_path_nodes(&self, path_nodes: &[usize]) -> Result<u64, MuseExecError> {
+        let len = path_nodes.len();
+        if len == 0 || len > MAX_STEP_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "tree path 노드 수 오류: {len}"
+            )));
+        }
+        let mut bytes = [0u8; MAX_STEP_ROWS * 4];
+        for (i, &node) in path_nodes.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&(node as i32).to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver.memcpy_h2d_async_at(
+            self.tree_path_nodes_dev.as_raw(),
+            &bytes[..len * 4],
+            &self.stream,
+        )?;
+        Ok(self.tree_path_nodes_dev.as_raw())
     }
 
     /// `DS_DEBUG_LOGITS=1` 진단용: 디바이스 FP32/BF16 텐서 `elems`개를 읽어 통계를 낸다.
@@ -3547,21 +3917,28 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut lm_words, 5, vocab as i32);
         set_i32(&mut lm_words, 6, hidden_dim as i32);
         set_f32(&mut lm_words, 7, tensor_scale);
-        // M<=32 검증 배치 LM-head는 M16 MMA 전용 커널(소프트캡)을 쓰고,
-        // 더 큰 배치는 기존 m64 소프트캡 커널을 안전 폴백으로 유지한다.
-        // M<=16·정렬 조건에서는 N64/K256 cp.async 커널을 우선 사용한다.
+        // M=32 검증 배치 LM-head는 M32 전용 N64/K128 커널(소프트캡)을 쓰고,
+        // M<=16 정렬 조건은 N64/K256, 그 외는 기존 M16/m64 소프트캡을 유지한다.
+        let use_m32 = rows as usize == MAX_STEP_ROWS
+            && vocab % 64 == 0
+            && hidden_dim % 128 == 0;
         let use_n64 = rows >= 2
             && rows <= 16
             && vocab % 64 == 0
             && hidden_dim % 256 == 0;
-        let lm_symbol = if use_n64 {
+        let lm_symbol = if use_m32 {
+            "nvfp4_mma_m32_n64_bf16_softcap_kernel"
+        } else if use_n64 {
             "nvfp4_mma_m16_n64_bf16_softcap_kernel"
         } else if rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
             MuseKernelId::Nvfp4MmaM16Softcap.symbol()
         } else {
             "nvfp4_lm_head_m64_softcap_kernel"
         };
-        let (lm_grid, split_k) = if use_n64 {
+        let (lm_grid, split_k) = if use_m32 {
+            let split_k = n64_split_k_for_tile(vocab, hidden_dim, 128);
+            ([vocab / 64, split_k, 1], split_k)
+        } else if use_n64 {
             let split_k = n64_split_k_for(vocab, hidden_dim);
             ([vocab / 64, split_k, 1], split_k)
         } else {
@@ -3795,7 +4172,28 @@ impl<'a> MuseGpuSession<'a> {
         cell_bytes: u32,
         bindings: &MuseLayerBindings,
     ) -> Result<(), MuseExecError> {
-        let path_len = path_nodes.len();
+        let path_ptr = self.upload_tree_path_nodes(path_nodes)?;
+        self.commit_tree_kv_path_device(
+            kind,
+            start_pos,
+            path_nodes.len(),
+            path_ptr,
+            cell_bytes,
+            bindings,
+        )
+    }
+
+    /// GPU D2D Gather 커널로 비연속 수락 노드(`path_nodes_dev`)를 확정 KV로
+    /// 압축 커밋한다. 수락 인덱스 H2D 없이 GPU 트리 검증 결과 버퍼를 직접 읽는다.
+    pub fn commit_tree_kv_path_device(
+        &self,
+        kind: MuseLayerKind,
+        start_pos: u32,
+        path_len: usize,
+        path_nodes_ptr: u64,
+        cell_bytes: u32,
+        bindings: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
         if path_len == 0 || path_len > MAX_STEP_ROWS {
             return Err(MuseExecError::InvalidConfig(format!(
                 "DDTree 경로 노드 수 오류: {path_len} (1..={MAX_STEP_ROWS})"
@@ -3805,6 +4203,11 @@ impl<'a> MuseGpuSession<'a> {
             return Err(MuseExecError::InvalidConfig(format!(
                 "DDTree KV 셀 바이트 오류: {cell_bytes}"
             )));
+        }
+        if path_nodes_ptr == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "DDTree KV 경로 인덱스 포인터 null".into(),
+            ));
         }
         let end = u64::from(start_pos)
             .checked_add(path_len as u64)
@@ -3851,21 +4254,12 @@ impl<'a> MuseGpuSession<'a> {
                 )
             }
         };
-        let mut node_bytes = [0u8; MAX_STEP_ROWS * 4];
-        for (i, &node) in path_nodes.iter().enumerate() {
-            node_bytes[i * 4..i * 4 + 4].copy_from_slice(&(node as i32).to_le_bytes());
-        }
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        self.driver.memcpy_h2d_async_at(
-            self.tree_path_nodes_dev.as_raw(),
-            &node_bytes[..path_len * 4],
-            &self.stream,
-        )?;
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, bindings.kv_scratch);
         set_ptr(&mut words, 1, near_dst);
         set_ptr(&mut words, 2, far_dst);
-        set_ptr(&mut words, 3, self.tree_path_nodes_dev.as_raw());
+        set_ptr(&mut words, 3, path_nodes_ptr);
         set_i32(&mut words, 4, path_len as i32);
         set_i32(&mut words, 5, start_pos as i32);
         set_i32(&mut words, 6, near_cells);
@@ -4489,9 +4883,12 @@ impl<'a> MuseGpuSession<'a> {
         dynamic_pos: bool,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
         if dynamic_pos {
-            if step_meta.valid_rows != 1 && step_meta.valid_rows != MUSE_VERIFY_GRAPH_ROWS {
+            if step_meta.valid_rows != 1
+                && step_meta.valid_rows != MUSE_VERIFY_GRAPH_ROWS
+                && step_meta.valid_rows != MUSE_TREE_VERIFY_GRAPH_ROWS
+            {
                 return Err(MuseExecError::InvalidConfig(format!(
-                    "CUDA Graph 동적 위치 모드는 valid_rows=1 또는 {MUSE_VERIFY_GRAPH_ROWS} 전용"
+                    "CUDA Graph 동적 위치 모드는 valid_rows=1/{MUSE_VERIFY_GRAPH_ROWS}/{MUSE_TREE_VERIFY_GRAPH_ROWS} 전용"
                 )));
             }
             if step_meta.max_pos >= bindings.far_at {
@@ -4510,6 +4907,15 @@ impl<'a> MuseGpuSession<'a> {
         }
         let mut trace = build_layer_dispatch_trace_with_config(kind, step_meta, &cfg)?;
         trace.uses_tree_mask = !step_meta.is_linear_chain();
+        // Step 0 무결성 잠금: 검증/M=32 경로는 W8A8·M64 프리필 커널로 빠지지 않는다.
+        if step_meta.valid_rows > 1
+            && (trace.contains_kernel(MuseKernelId::W8A8Projection)
+                || trace.contains_kernel(MuseKernelId::Nvfp4PrefillM64))
+        {
+            return Err(MuseExecError::InvalidConfig(
+                "검증 창은 W8A8/M64 프리필 경로를 사용할 수 없습니다".into(),
+            ));
+        }
         if dynamic_pos && trace.uses_far_stage {
             return Err(MuseExecError::InvalidConfig(
                 "CUDA Graph 동적 위치 모드에서는 far stage 미지원".into(),
@@ -5203,6 +5609,32 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut words, 3, proj.output);
                 if matches!(
                     step.kernel,
+                    MuseKernelId::Nvfp4MmaM32 | MuseKernelId::Nvfp4MmaM32Softcap
+                ) && rows >= 17
+                    && rows <= 32
+                    && n_rows % 64 == 0
+                    && k % 128 == 0
+                {
+                    let split_k = n64_split_k_for_tile(n_rows, k, 128);
+                    grid = [n_rows / 64, split_k, 1];
+                    if split_k > 1 {
+                        let count = rows * n_rows as i32;
+                        let mut zero_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut zero_words, 0, proj.output);
+                        set_i32(&mut zero_words, 1, count);
+                        self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_zero_f32_kernel",
+                            [(count as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut zero_words,
+                            2,
+                        )?;
+                    }
+                }
+                if matches!(
+                    step.kernel,
                     MuseKernelId::Nvfp4MmaM16 | MuseKernelId::Nvfp4MmaM16Softcap
                 ) && rows >= 2
                     && rows <= 16
@@ -5589,6 +6021,16 @@ fn encode_draft_params(position: u32, ring_min_pos: i32, anchor: u32) -> [u8; DF
     bytes
 }
 
+/// 드래프터 경로 커밋 시 수락 행 선택 방식.
+enum CommitPathSelection<'x> {
+    /// 전체 연속 행.
+    All,
+    /// 호스트 수락 경로 인덱스.
+    Host(&'x [usize]),
+    /// GPU 트리 검증 결과의 비연속 경로 인덱스 디바이스 포인터와 원본 탭 행 수.
+    Device { ptr: u64, source_rows: usize },
+}
+
 /// GPU 상주 DFlash2 5층 드래프터 상태.
 ///
 /// - 가중치: [`DflashVramWeights`] (실제 `.basalt` v2 `dflash.*` 125텐서)
@@ -5964,7 +6406,7 @@ impl<'a> DflashGpuState<'a> {
         if rows > DFLASH_CAPTURE_ROWS {
             return self.commit_prefill_rows(session, start_pos, rows);
         }
-        self.commit_rows_indexed(session, start_pos, rows, None)
+        self.commit_rows_indexed(session, start_pos, rows, CommitPathSelection::All)
     }
 
     /// DDTree 수락 경로 노드(`path_nodes`)만 골라 드래프터 링에 압축 커밋한다.
@@ -5978,7 +6420,36 @@ impl<'a> DflashGpuState<'a> {
         if path_nodes.is_empty() || path_nodes.len() > DFLASH_CAPTURE_ROWS {
             return Ok(());
         }
-        self.commit_rows_indexed(session, start_pos, path_nodes.len(), Some(path_nodes))
+        self.commit_rows_indexed(
+            session,
+            start_pos,
+            path_nodes.len(),
+            CommitPathSelection::Host(path_nodes),
+        )
+    }
+
+    /// GPU 트리 검증 결과의 비연속 경로 노드 인덱스(`indices_dev`)를 D2D Gather로
+    /// 압축해 드래프터 링에 커밋한다(호스트 인덱스 H2D 0회).
+    pub fn commit_rows_path_device(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        rows: usize,
+        indices_dev: u64,
+        source_rows: usize,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0 || rows > DFLASH_CAPTURE_ROWS || indices_dev == 0 {
+            return Ok(());
+        }
+        self.commit_rows_indexed(
+            session,
+            start_pos,
+            rows,
+            CommitPathSelection::Device {
+                ptr: indices_dev,
+                source_rows: source_rows.min(DFLASH_CAPTURE_ROWS),
+            },
+        )
     }
 
     fn commit_rows_indexed(
@@ -5986,11 +6457,14 @@ impl<'a> DflashGpuState<'a> {
         session: &MuseGpuSession<'_>,
         start_pos: i64,
         rows: usize,
-        indices: Option<&[usize]>,
+        selection: CommitPathSelection<'_>,
     ) -> Result<(), MuseExecError> {
-        let max_index = match indices {
-            Some(list) => list.iter().copied().max().map_or(0, |m| m + 1),
-            None => rows,
+        let max_index = match &selection {
+            CommitPathSelection::Host(list) => {
+                list.iter().copied().max().map_or(0, |m| m + 1)
+            }
+            CommitPathSelection::Device { source_rows, .. } => *source_rows,
+            CommitPathSelection::All => rows,
         };
         if self.capture_mask != 0x1f || self.captured_rows < max_index {
             // 프리필 배치(>32행) 등 캡처를 건너뛴 경로: 안전하게 링 갱신 생략.
@@ -6024,22 +6498,43 @@ impl<'a> DflashGpuState<'a> {
         let row_bytes = hidden as u64 * 4;
         for j in 0..5usize {
             let tap_base = ptr(layout.taps + j as u64 * tap_stride);
-            let tap_ptr = if let Some(list) = indices {
-                // 선택된 경로 행만 선할당 prefill_acc로 모아 연속 행으로 투영한다.
-                let compact = self.prefill_acc.as_raw();
-                for (i, &node) in list.iter().enumerate() {
-                    let src = tap_base + node as u64 * row_bytes;
-                    let dst = compact + i as u64 * row_bytes;
-                    session.driver.memcpy_dtod_async_at(
-                        dst,
-                        src,
-                        row_bytes as usize,
-                        &session.stream,
-                    )?;
+            let tap_ptr = match &selection {
+                CommitPathSelection::Host(list) => {
+                    // 선택된 경로 행만 선할당 prefill_acc로 모아 연속 행으로 투영한다.
+                    let compact = self.prefill_acc.as_raw();
+                    for (i, &node) in list.iter().enumerate() {
+                        let src = tap_base + node as u64 * row_bytes;
+                        let dst = compact + i as u64 * row_bytes;
+                        session.driver.memcpy_dtod_async_at(
+                            dst,
+                            src,
+                            row_bytes as usize,
+                            &session.stream,
+                        )?;
+                    }
+                    compact
                 }
-                compact
-            } else {
-                tap_base
+                CommitPathSelection::Device { ptr: indices_dev, .. } => {
+                    // 비연속 경로 노드를 GPU D2D Gather 커널 1회로 압축한다.
+                    let compact = self.prefill_acc.as_raw();
+                    let mut gwords = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                    set_ptr(&mut gwords, 0, tap_base);
+                    set_ptr(&mut gwords, 1, compact);
+                    set_ptr(&mut gwords, 2, *indices_dev);
+                    set_i32(&mut gwords, 3, rows as i32);
+                    set_i32(&mut gwords, 4, row_bytes as i32);
+                    session.launch_symbol(
+                        &session.modules.dflash,
+                        "dflash_tap_gather_rows_kernel",
+                        [rows as u32, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &mut gwords,
+                        5,
+                    )?;
+                    compact
+                }
+                CommitPathSelection::All => tap_base,
             };
             let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut words, 0, tap_ptr);
@@ -7145,7 +7640,12 @@ fn projection_shape(slot: MuseProjection, cfg: &MuseExecConfig) -> (u32, u32) {
 
 /// N64/K256 cp.async 커널의 split_k를 결정한다(N/64<164 층은 블록 수를 채운다).
 fn n64_split_k_for(n_rows: u32, k: u32) -> u32 {
-    let num_tiles = k / 256;
+    n64_split_k_for_tile(n_rows, k, 256)
+}
+
+/// N64/Ktile 커널의 split_k(N/64<164 층은 164 블록을 채워 2 blocks/SM 포화).
+fn n64_split_k_for_tile(n_rows: u32, k: u32, tile_k: u32) -> u32 {
+    let num_tiles = k / tile_k;
     if num_tiles == 0 {
         return 1;
     }
@@ -8199,5 +8699,152 @@ mod tests {
         assert_eq!(a, b);
         b.lm_head_ptr = 7;
         assert_ne!(a, b);
+    }
+    #[test]
+    fn m32_verify_trace_uses_dedicated_n64_kernel_and_never_w8a8() {
+        let mut depths = vec![0u32; MAX_STEP_ROWS];
+        let mut masks = vec![1u32; MAX_STEP_ROWS];
+        // 깊이 0..15 체인 + 나머지 분기(위상 순서, 루트 비트 포함).
+        for i in 1..MAX_STEP_ROWS {
+            let depth = (i as u32).min(15);
+            depths[i] = depth;
+            let parent = if i == 1 { 0 } else { i - 1 };
+            masks[i] = masks[parent] | (1u32 << i);
+        }
+        let meta = crate::gpu_worker::StepMeta::tree_nodes(4096, &depths, &masks).unwrap();
+        assert_eq!(meta.valid_rows, 32);
+        for kind in [
+            MuseLayerKind::Swa { window: MUSE_SWA_WINDOW },
+            MuseLayerKind::GlobalNoPe,
+        ] {
+            let trace = build_layer_dispatch_trace(kind, &meta).unwrap();
+            trace.validate().unwrap();
+            assert!(trace.uses_m17_verify);
+            let proj: Vec<&MuseStepTrace> = trace
+                .step_list()
+                .iter()
+                .filter(|s| s.kernel == MuseKernelId::Nvfp4MmaM32)
+                .collect();
+            assert_eq!(proj.len(), 8);
+            assert!(proj.iter().all(|s| s.symbol == "nvfp4_mma_m32_n64_bf16_kernel"));
+            assert!(proj.iter().all(|s| s.arg_layout().len() == 8));
+            assert_eq!(proj[0].grid[0], MUSE_Q_DIM / 64);
+            assert!(!trace.contains_kernel(MuseKernelId::W8A8Projection));
+            assert!(!trace.contains_kernel(MuseKernelId::Nvfp4PrefillM64));
+            assert!(!trace.contains_kernel(MuseKernelId::Nvfp4MmaM16));
+            // Step 0 명시 차단: 검증 문맥 32행은 W8A8 프리필 적격이 아니다.
+            assert!(!muse_w8a8_prefill_eligible_for(32, true, false));
+            assert!(muse_w8a8_prefill_eligible_for(32, true, true));
+            assert!(muse_m32_verify_isolated_from_w8a8(32, true, false, false));
+            assert!(!muse_m32_verify_isolated_from_w8a8(32, true, true, false));
+            assert!(!muse_m32_verify_isolated_from_w8a8(32, true, false, true));
+        }
+        // 기존 M=17 트레이스 계약은 그대로 유지된다.
+        let meta17 = full_meta(17, 100);
+        let trace17 = build_layer_dispatch_trace(MuseLayerKind::GlobalNoPe, &meta17).unwrap();
+        assert!(trace17.contains_kernel(MuseKernelId::Nvfp4MmaM16));
+        assert!(!trace17.contains_kernel(MuseKernelId::Nvfp4MmaM32));
+    }
+
+    #[test]
+    fn m32_n64_kernel_source_matches_fused_smem_contract() {
+        let cu = include_str!("../../../kernels/sm86/nvfp4_gemv.cu");
+        for needle in [
+            "nvfp4_mma_m32_n64_bf16_kernel",
+            "nvfp4_mma_m32_n64_bf16_softcap_kernel",
+            "NVFP4_M32_K_TILE 128",
+            "s_packed[2][64][20]",
+            "s_scales[2][64][8]",
+            "s_x[2][32][16]",
+            "static_assert(sizeof(M32N64Shared) == 27648",
+            "__launch_bounds__(256, 2)",
+            "for (int b = 0; b < NVFP4_M32_TOKEN_BLOCKS; ++b)",
+            "unsigned u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;",
+            "m32_swz_x_chunk",
+        ] {
+            assert!(cu.contains(needle), "M32 커널 계약 누락: {needle}");
+        }
+        assert_eq!(MuseKernelId::Nvfp4MmaM32.symbol(), "nvfp4_mma_m32_n64_bf16_kernel");
+        assert_eq!(
+            MuseKernelId::Nvfp4MmaM32Softcap.symbol(),
+            "nvfp4_mma_m32_n64_bf16_softcap_kernel"
+        );
+        assert!(!MuseKernelId::Nvfp4MmaM32.artifact_stems().is_empty());
+        let src = include_str!("muse_gpu_exec.rs");
+        assert!(src.contains("nvfp4_mma_m32_n64_bf16_softcap_kernel"));
+        assert!(src.contains("n64_split_k_for_tile"));
+    }
+
+    #[test]
+    fn tree_verify_meta_result_layout_and_gpu_kernel_contract() {
+        assert_eq!(TreeVerifyMeta::SIZE, TREE_VERIFY_META_BYTES);
+        assert_eq!(TreeVerifyMeta::SIZE, 656);
+        assert_eq!(TREE_VERIFY_RESULT_BYTES, 136);
+        assert_eq!(TREE_VERIFY_PATH_OFFSET_BYTES, 8);
+        assert_eq!(TREE_VERIFY_TOKENS_OFFSET_BYTES, 72);
+        assert_eq!(TREE_TOPK_SCRATCH_BYTES, 16 * 1024);
+        assert_eq!(MUSE_TREE_VERIFY_GRAPH_ROWS, 32);
+
+        let mut meta = TreeVerifyMeta::default();
+        meta.valid_rows = 32;
+        meta.root_pos = 100;
+        meta.pos[0] = 100;
+        meta.depths[0] = 0;
+        meta.tokens[0] = 7;
+        meta.ancestor_mask[0] = 1;
+        meta.node_q[0] = 1.0;
+        meta.pos[7] = 102;
+        meta.depths[7] = 2;
+        meta.tokens[7] = 99;
+        meta.ancestor_mask[7] = (1u32 << 0) | (1u32 << 2) | (1u32 << 7);
+        meta.node_q[7] = 0.25;
+        let mut bytes = [0u8; TREE_VERIFY_META_BYTES];
+        meta.write_le(&mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 100);
+        // pos word 2 + 7, depths word 34 + 7, tokens word 66 + 7,
+        // mask word 98 + 7, node_q word 130 + 7.
+        let word = |w: usize| u32::from_le_bytes(bytes[w * 4..w * 4 + 4].try_into().unwrap());
+        assert_eq!(word(2 + 7), 102);
+        assert_eq!(word(34 + 7), 2);
+        assert_eq!(word(66 + 7), 99);
+        assert_eq!(word(98 + 7), (1u32 << 0) | (1u32 << 2) | (1u32 << 7));
+        assert_eq!(word(130 + 7), 0.25f32.to_bits());
+
+        let embed = include_str!("../../../kernels/sm86/embed_lmhead.cu");
+        for needle in [
+            "lm_head_tree_topk_f32_kernel",
+            "tree_verify_sample_kernel",
+            "TREE_META_TOKENS_WORD 66u",
+            "TREE_META_MASK_WORD 98u",
+            "TREE_META_NODE_Q_WORD 130u",
+            "TREE_RESULT_PATH_WORD 2u",
+            "TREE_RESULT_TOKENS_WORD 18u",
+            "tree_residual_prob",
+            "tree_parent_of",
+            "tree_next_f32",
+        ] {
+            assert!(embed.contains(needle), "GPU 트리 커널 계약 누락: {needle}");
+        }
+        let dflash = include_str!("../../../kernels/sm86/dflash2.cu");
+        assert!(dflash.contains("dflash_tap_gather_rows_kernel"));
+        let src = include_str!("muse_gpu_exec.rs");
+        for needle in [
+            "tree_meta_dev: DeviceBuf<'a>",
+            "tree_topk_dev: DeviceBuf<'a>",
+            "tree_result_dev: DeviceBuf<'a>",
+            "tree_result_pinned: PinnedBuf<'a>",
+            "pub fn capture_tree_verify_graph",
+            "pub fn launch_tree_verify_graph",
+            "pub fn upload_tree_verify_meta",
+            "pub fn enqueue_tree_topk_kernel",
+            "pub fn enqueue_tree_verify_sample_kernel",
+            "pub fn read_tree_verify_result_and_sync",
+            "pub fn tree_verify_path_indices_ptr",
+            "pub fn commit_tree_kv_path_device",
+            "pub fn commit_rows_path_device",
+        ] {
+            assert!(src.contains(needle), "세션 트리 API 누락: {needle}");
+        }
     }
 }

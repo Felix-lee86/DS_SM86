@@ -709,3 +709,36 @@ extern "C" __global__ void dflash_selector_path_kernel(
         __syncthreads();
     }
 }
+
+// DDTree 수락 경로의 비연속 노드 행을 GPU D2D로 압축 Gather한다.
+// 그리드: `rows`블록(수락 경로 길이), 블록: 256스레드(uint4 16B 병렬 복사).
+// `indices[i]`는 원본 탭 버퍼의 노드 행 인덱스다(음수면 복사 생략).
+extern "C" __global__ void dflash_tap_gather_rows_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    const int32_t* __restrict__ indices,
+    int32_t rows,
+    int32_t row_bytes
+) {
+    if (src == nullptr || dst == nullptr || indices == nullptr ||
+        rows <= 0 || row_bytes <= 0 || (row_bytes & 15) != 0) {
+        return;
+    }
+    const int32_t i = static_cast<int32_t>(blockIdx.x);
+    if (i < 0 || i >= rows) {
+        return;
+    }
+    const int32_t node = indices[i];
+    if (node < 0) {
+        return;
+    }
+    const uint4* s = reinterpret_cast<const uint4*>(
+        src + static_cast<int64_t>(node) * static_cast<int64_t>(row_bytes));
+    uint4* d = reinterpret_cast<uint4*>(
+        dst + static_cast<int64_t>(i) * static_cast<int64_t>(row_bytes));
+    const int32_t vecs = row_bytes >> 4;
+    for (int32_t v = static_cast<int32_t>(threadIdx.x); v < vecs;
+         v += static_cast<int32_t>(blockDim.x)) {
+        d[v] = s[v];
+    }
+}

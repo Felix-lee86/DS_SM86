@@ -22,6 +22,7 @@ pub enum GraphBucket {
     M1,
     M4,
     M17,
+    M32,
 }
 
 impl GraphBucket {
@@ -31,11 +32,12 @@ impl GraphBucket {
             Self::M1 => 1,
             Self::M4 => 4,
             Self::M17 => 17,
+            Self::M32 => 32,
         }
     }
 
     /// 등록 가능한 전체 버킷 목록.
-    pub const ALL: [Self; 3] = [Self::M1, Self::M4, Self::M17];
+    pub const ALL: [Self; 4] = [Self::M1, Self::M4, Self::M17, Self::M32];
 }
 
 /// 고정 디바이스 메타데이터(`d_step_meta`).
@@ -898,6 +900,8 @@ mod tests {
         assert_eq!(GraphBucket::M1.rows(), 1);
         assert_eq!(GraphBucket::M4.rows(), 4);
         assert_eq!(GraphBucket::M17.rows(), 17);
+        assert_eq!(GraphBucket::M32.rows(), 32);
+        assert_eq!(GraphBucket::ALL.len(), 4);
     }
 
     #[test]

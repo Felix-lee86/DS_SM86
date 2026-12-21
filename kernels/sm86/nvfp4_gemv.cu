@@ -581,6 +581,13 @@ __device__ __forceinline__ void cp_async_ca_16(void* smem, const void* gmem) {
                  :: "r"(smem_addr), "l"(gmem));
 }
 
+__device__ __forceinline__ void cp_async_ca_8(void* smem, const void* gmem) {
+    const unsigned smem_addr =
+        static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n"
+                 :: "r"(smem_addr), "l"(gmem));
+}
+
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
@@ -886,6 +893,284 @@ extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_m16_n64_bf16_soft
         nvfp4_mma_m16_n64_impl<true, 2>(
             &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
     }
+}
+
+// ------------------------------------------------------------------ M=32 전용 Fused N64/K128 커널
+// - 블록이 출력 64행(N_tile) × M<=32 토큰을 담당한다(2 blocks/SM, 27 KB SMEM).
+// - K_TILE=128: 64B packed(16 words + 4 padding = 20 words) + 8 scales +
+//   16 uint4 x(XOR swizzle)을 2-stage cp.async 더블버퍼로 적재한다.
+// - warp_n=warp>>1 (0..3, 출력 16행 담당), warp_k=warp&1 (K_TILE 128을 64씩 분담).
+// - 각 레인은 2 words(16 weights)를 담당하고, b=0..3 토큰 블록 루프 안에서
+//   x uint4(`u[4]`)를 1개씩만 로드해 레지스터 압력을 낮춘다(ptxas spill 0 B).
+#define NVFP4_M32_K_TILE 128
+#define NVFP4_M32_TOKEN_BLOCKS 4
+
+struct M32N64Shared {
+    // 행 보폭 20워드(16 데이터 + 4 패딩): 64*20*4=5120B/stage(2-stage 10 KB).
+    uint32_t s_packed[2][64][20];
+    // 16원소 그룹당 1바이트 스케일: 64*8=512B/stage(2-stage 1 KB).
+    uint8_t s_scales[2][64][8];
+    // 토큰 32행 × K_TILE/8=16 uint4 청크: 32*16*16=8192B/stage(2-stage 16 KB).
+    uint4 s_x[2][32][16];
+};
+static_assert(sizeof(M32N64Shared) == 27648, "M32 N64 2-stage SMEM must be 27 KB");
+static_assert(sizeof(M32N64Shared) <= 48 * 1024, "M32 N64 SMEM must fit 48 KB");
+
+__device__ __forceinline__ int m32_swz_x_chunk(int chunk, int token) {
+    // 16개 청크(4bit)를 토큰별 XOR 스위즐해 LDS.128 뱅크 충돌을 완화한다.
+    return chunk ^ (token & 15);
+}
+
+__device__ __forceinline__ void m32_issue_load(
+    M32N64Shared* sh,
+    int stage,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    int block_row0,
+    int tile,
+    int m,
+    int k
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t packed_row = static_cast<size_t>(k >> 1);
+    const size_t scale_row = static_cast<size_t>(k >> 4);
+    const size_t x_row = static_cast<size_t>(k) * 2u;
+    const size_t packed_tile = static_cast<size_t>(tile) * 64u;
+    const size_t scale_tile = static_cast<size_t>(tile) * 8u;
+    const size_t x_tile = static_cast<size_t>(tile) * 256u;
+
+    // packed 64행 × 4청크(16B) = 256개 → 256스레드가 정확히 1개씩 적재.
+    {
+        const int row = tid >> 2;
+        const int chunk = tid & 3;
+        const uint8_t* src = packed +
+            static_cast<size_t>(block_row0 + row) * packed_row + packed_tile +
+            static_cast<size_t>(chunk) * 16u;
+        cp_async_cg_16(&sh->s_packed[stage][row][chunk * 4], src);
+    }
+    // scales 64행 × 8B = 512B.
+    if (tid < 64) {
+        const int row = tid;
+        const uint8_t* src = scales +
+            static_cast<size_t>(block_row0 + row) * scale_row + scale_tile;
+        cp_async_ca_8(&sh->s_scales[stage][row][0], src);
+    }
+    // x m<=32행 × 16청크(16B) = 최대 512개.
+    const int x_chunks = m * 16;
+    for (int idx = tid; idx < x_chunks; idx += 256) {
+        const int token = idx >> 4;
+        const int chunk = idx & 15;
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(x) +
+            static_cast<size_t>(token) * x_row + x_tile +
+            static_cast<size_t>(chunk) * 16u;
+        const int swz = m32_swz_x_chunk(chunk, token);
+        cp_async_ca_16(&sh->s_x[stage][token][swz], src);
+    }
+}
+
+template <bool Softcap>
+__device__ __forceinline__ void m32_compute_stage(
+    M32N64Shared* sh,
+    int stage,
+    float acc[NVFP4_M32_TOKEN_BLOCKS][4],
+    int warp_n,
+    int warp_k,
+    int r,
+    int c,
+    int m
+) {
+    const int row0 = warp_n * 16 + r;
+    const int row1 = row0 + 8;
+    const int word_base = warp_k * 8 + c * 2;
+
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int word_idx = word_base + t;
+        const int scale_idx = word_idx >> 1;
+        const uint32_t sc0 =
+            decode_e4m3_bf16x2_bits(static_cast<uint32_t>(sh->s_scales[stage][row0][scale_idx]));
+        const uint32_t sc1 =
+            decode_e4m3_bf16x2_bits(static_cast<uint32_t>(sh->s_scales[stage][row1][scale_idx]));
+        const uint32_t w0 = sh->s_packed[stage][row0][word_idx];
+        const uint32_t w1 = sh->s_packed[stage][row1][word_idx];
+
+        uint32_t a[2][4];
+        uint32_t p01, p23, p45, p67;
+        dequant_e2m1x4_bf16x2(w0, p01, p23);
+        dequant_e2m1x4_bf16x2(w0 >> 16, p45, p67);
+        a[0][0] = bf16x2_mul_bits(p01, sc0);
+        a[0][1] = bf16x2_mul_bits(p23, sc0);
+        a[0][2] = bf16x2_mul_bits(p45, sc0);
+        a[0][3] = bf16x2_mul_bits(p67, sc0);
+        dequant_e2m1x4_bf16x2(w1, p01, p23);
+        dequant_e2m1x4_bf16x2(w1 >> 16, p45, p67);
+        a[1][0] = bf16x2_mul_bits(p01, sc1);
+        a[1][1] = bf16x2_mul_bits(p23, sc1);
+        a[1][2] = bf16x2_mul_bits(p45, sc1);
+        a[1][3] = bf16x2_mul_bits(p67, sc1);
+
+#pragma unroll
+        for (int b = 0; b < NVFP4_M32_TOKEN_BLOCKS; ++b) {
+            const int token = b * 8 + r;
+            // b 루프 안에서 u[4]를 1개씩만 유지해 레지스터 사용을 줄인다.
+            unsigned u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+            if (token < m) {
+                const int swz = m32_swz_x_chunk(word_idx, token);
+                const uint4 x4 = sh->s_x[stage][token][swz];
+                u0 = x4.x;
+                u1 = x4.y;
+                u2 = x4.z;
+                u3 = x4.w;
+            }
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[b][0]), "+f"(acc[b][1]),
+                  "+f"(acc[b][2]), "+f"(acc[b][3])
+                : "r"(a[0][0]), "r"(a[1][0]),
+                  "r"(a[0][1]), "r"(a[1][1]),
+                  "r"(u0), "r"(u1));
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[b][0]), "+f"(acc[b][1]),
+                  "+f"(acc[b][2]), "+f"(acc[b][3])
+                : "r"(a[0][2]), "r"(a[1][2]),
+                  "r"(a[0][3]), "r"(a[1][3]),
+                  "r"(u2), "r"(u3));
+        }
+    }
+    (void)Softcap;
+}
+
+template <bool Softcap>
+__device__ __forceinline__ void nvfp4_mma_m32_n64_impl(
+    M32N64Shared* shp,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m,
+    int n,
+    int k,
+    float tensor_scale
+) {
+    if (m < 1 || m > 32 || (n & 63) || (k & 127)) {
+        return;
+    }
+    M32N64Shared& sh = *shp;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warp_n = warp >> 1;
+    const int warp_k = warp & 1;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+
+    const int block_row0 = static_cast<int>(blockIdx.x) * 64;
+    const int split_k = static_cast<int>(gridDim.y);
+    const int num_tiles = k / NVFP4_M32_K_TILE;
+    const int slice = static_cast<int>(blockIdx.y);
+    const int tile_start = (num_tiles * slice) / split_k;
+    const int tile_end = (num_tiles * (slice + 1)) / split_k;
+    if (tile_start >= tile_end) {
+        return;
+    }
+
+    float acc[NVFP4_M32_TOKEN_BLOCKS][4] = {};
+
+    m32_issue_load(&sh, 0, packed, scales, x, block_row0, tile_start, m, k);
+    cp_async_commit();
+    int stage = 0;
+    for (int tile = tile_start; tile < tile_end; ++tile) {
+        if (tile + 1 < tile_end) {
+            m32_issue_load(&sh, stage ^ 1, packed, scales, x,
+                           block_row0, tile + 1, m, k);
+            cp_async_commit();
+            cp_async_wait_one();
+        } else {
+            cp_async_wait_all();
+        }
+        __syncthreads();
+        m32_compute_stage<Softcap>(&sh, stage, acc, warp_n, warp_k, r, c, m);
+        __syncthreads();
+        stage ^= 1;
+    }
+
+    // warp_k=1의 누산을 s_packed 영역(10 KB)에 기록해 warp_k=0이 합산한다.
+    float* part = reinterpret_cast<float*>(&sh.s_packed[0][0][0]);
+    if (warp_k == 1) {
+#pragma unroll
+        for (int b = 0; b < NVFP4_M32_TOKEN_BLOCKS; ++b) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                part[((warp_n * 32 + lane) * NVFP4_M32_TOKEN_BLOCKS + b) * 4 + i] =
+                    acc[b][i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_k == 0) {
+        const bool direct = (split_k == 1);
+#pragma unroll
+        for (int b = 0; b < NVFP4_M32_TOKEN_BLOCKS; ++b) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int token = b * 8 + 2 * c + (i & 1);
+                if (token >= m) {
+                    continue;
+                }
+                const int row = block_row0 + warp_n * 16 + r + (i >> 1) * 8;
+                if (row >= n) {
+                    continue;
+                }
+                const float sum = acc[b][i] +
+                    part[((warp_n * 32 + lane) * NVFP4_M32_TOKEN_BLOCKS + b) * 4 + i];
+                float y = sum * tensor_scale;
+                if (Softcap) {
+                    y = lm_head_softcap(y);
+                }
+                const size_t off =
+                    static_cast<size_t>(token) * static_cast<size_t>(n) +
+                    static_cast<size_t>(row);
+                if (direct) {
+                    out[off] = y;
+                } else {
+                    atomicAdd(&out[off], y);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_m32_n64_bf16_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    __shared__ M32N64Shared sh;
+    nvfp4_mma_m32_n64_impl<false>(
+        &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_m32_n64_bf16_softcap_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out,
+    int m_rows,
+    int n_rows,
+    int k,
+    float tensor_scale
+) {
+    __shared__ M32N64Shared sh;
+    nvfp4_mma_m32_n64_impl<true>(
+        &sh, packed, scales, x, out, m_rows, n_rows, k, tensor_scale);
 }
 
 // split_k>1 N64 커널의 atomicAdd 전 출력 버퍼를 0으로 초기화한다.
