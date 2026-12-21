@@ -45,18 +45,24 @@ button{background:none;border:0;padding:0;cursor:pointer}
 .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(163,184,75,.15)}
 .dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(233,195,65,.15)}
 .dot.err{background:var(--err);box-shadow:0 0 0 3px rgba(217,58,91,.15)}
-.tabs{margin-left:auto;display:flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:9px;background:var(--surface)}
-.tab{padding:6px 14px;border-radius:6px;color:var(--fg2);font-size:13px;transition:all .18s var(--ease)}
-.tab:hover{color:var(--fg)}
-.tab[aria-selected="true"]{background:var(--b700);color:var(--fg);box-shadow:inset 0 0 0 1px rgba(255,255,255,.04)}
-.live{font:11px var(--mono);color:var(--fg3);display:flex;align-items:center;gap:6px}
+.live{margin-left:auto;font:11px var(--mono);color:var(--fg3);display:flex;align-items:center;gap:6px}
 .live .dot{width:6px;height:6px}
 
 main{flex:1;min-height:0;display:flex}
-.view{flex:1;min-height:0;display:flex}
+.chatbar{--cw:460px;width:var(--cw);min-width:340px;max-width:70vw;flex:none;display:flex;flex-direction:column;border-left:1px solid var(--line-soft);background:rgba(12,15,18,.6);position:relative;min-height:0}
+.chatbar.wide{--cw:720px}
+.chatbar.collapsed{width:0;min-width:0;border:0;overflow:hidden}
+.resizer{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:3}
+.resizer:hover,.resizer.drag{background:var(--accent-line)}
+.cb-head{flex:none;padding:12px 14px;border-bottom:1px solid var(--line-soft);display:flex;flex-direction:column;gap:10px}
+.cb-row{display:flex;align-items:center;gap:8px}
+.cb-row .grow{flex:1;min-width:0}
+.drawer{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.drawer>summary{cursor:pointer;padding:7px 12px;font-size:12px;color:var(--fg2);user-select:none}
+.drawer>.dbody{padding:10px 12px;border-top:1px solid var(--line-soft);max-height:46vh;overflow:auto}
+.btn.sm{padding:5px 10px;font-size:12px}
 
 /* ---------- 채팅 뷰 ---------- */
-.side{width:300px;flex:none;border-right:1px solid var(--line-soft);background:rgba(12,15,18,.6);overflow:auto;padding:18px;display:flex;flex-direction:column;gap:18px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px}
 .card h3{margin:0 0 12px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:12px}
@@ -86,16 +92,16 @@ textarea.sys:focus{border-color:var(--accent-line);outline:none}
 .btn:disabled{opacity:.4;cursor:default}
 
 .chat{flex:1;min-width:0;display:flex;flex-direction:column}
-.msgs{flex:1;overflow:auto;padding:28px 0 12px}
-.msgs-inner{max-width:860px;margin:0 auto;padding:0 28px;display:flex;flex-direction:column;gap:22px}
-.empty{margin:12vh auto 0;text-align:center;color:var(--fg3)}
+.msgs{flex:1;overflow:auto;padding:16px 0 12px;min-height:0}
+.msgs-inner{margin:0 auto;padding:0 16px;display:flex;flex-direction:column;gap:22px}
+.empty{margin:6vh auto 0;text-align:center;color:var(--fg3)}
 .empty .mark{width:44px;height:44px;border-radius:12px;margin:0 auto 18px}
 .empty h2{color:var(--fg);font-weight:600;font-size:22px;margin:0 0 6px}
 .msg{display:flex;flex-direction:column;gap:8px;animation:rise .28s var(--ease)}
 @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .msg .who{display:flex;align-items:center;gap:8px}
 .msg.user{align-items:flex-end}
-.msg.user .bubble{background:var(--raised);border:1px solid var(--line);border-radius:12px 12px 3px 12px;padding:10px 14px;max-width:80%;white-space:pre-wrap;word-break:break-word}
+.msg.user .bubble{background:var(--raised);border:1px solid var(--line);border-radius:12px 12px 3px 12px;padding:10px 14px;max-width:88%;white-space:pre-wrap;word-break:break-word}
 .msg.assistant .body{word-break:break-word}
 .body p{margin:0 0 10px}.body p:last-child{margin-bottom:0}
 .body h1,.body h2,.body h3{font-size:15px;margin:14px 0 8px}
@@ -121,18 +127,18 @@ textarea.sys:focus{border-color:var(--accent-line);outline:none}
 .badge{font:11px var(--mono);color:var(--fg2);border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:2px 9px}
 .badge b{color:var(--fg);font-weight:500}
 .badge.err{color:#ff8aa3;border-color:rgba(217,58,91,.4)}
-.composer{flex:none;padding:12px 28px 22px}
-.composer-inner{max-width:860px;margin:0 auto;border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:10px 10px 10px 14px;display:flex;gap:10px;align-items:flex-end;transition:border-color .2s}
+.composer{flex:none;padding:10px 14px 14px}
+.composer-inner{margin:0 auto;border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:10px 10px 10px 14px;display:flex;gap:10px;align-items:flex-end;transition:border-color .2s}
 .composer-inner:focus-within{border-color:var(--accent-line);box-shadow:0 0 0 4px rgba(242,102,43,.06)}
 .composer textarea{flex:1;resize:none;border:0;background:none;outline:none;max-height:220px;min-height:24px;padding:6px 0;line-height:1.5}
-.hint{max-width:860px;margin:7px auto 0;font:11px var(--mono);color:var(--fg3);text-align:right}
+.hint{margin:7px auto 0;font:11px var(--mono);color:var(--fg3);text-align:right}
 
 /* ---------- 대시보드 ---------- */
-.dash{flex:1;overflow:auto;padding:24px}
+.dash{flex:1;min-width:0;overflow:auto;padding:20px}
 .dash-inner{max-width:1320px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
 .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
 .kpi{position:relative;overflow:hidden}
-.kpi .v{font:500 34px/1.1 var(--mono);font-variant-numeric:tabular-nums;margin:10px 0 4px;letter-spacing:-.01em}
+.kpi .v{font:500 30px/1.1 var(--mono);font-variant-numeric:tabular-nums;margin:10px 0 4px;letter-spacing:-.01em}
 .kpi .v small{font-size:13px;color:var(--fg3);margin-left:4px}
 .kpi .sub{font:12px var(--mono);color:var(--fg3)}
 .kpi svg{position:absolute;left:0;right:0;bottom:0;width:100%;height:42px;opacity:.9}
@@ -158,9 +164,15 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
 .hist td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line-soft);color:var(--fg2)}
 .hist th:first-child,.hist td:first-child{text-align:left}
 
-@media (max-width:1080px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}.pipe{grid-template-columns:repeat(2,1fr)}}
-@media (max-width:820px){.side{display:none}.side.show{display:flex;position:fixed;inset:58px 0 0 0;width:auto;z-index:4;background:var(--b900)}#side-toggle{display:inline-flex!important}.status .model{max-width:120px}}
-@media (max-width:560px){.kpis{grid-template-columns:1fr}.top{padding:0 12px;gap:10px}.brand small,.live{display:none}}
+@media (max-width:1400px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}.pipe{grid-template-columns:repeat(3,1fr)}}
+@media (max-width:1024px){
+  main{flex-direction:column;overflow:auto}
+  .dash{flex:none;overflow:visible}
+  .resizer,#mode-wide{display:none}
+  .chatbar,.chatbar.wide{width:auto!important;height:78vh;flex:none;border-left:0;border-top:1px solid var(--line)}
+  .status .model{max-width:140px}.pipe{grid-template-columns:repeat(2,1fr)}
+}
+@media (max-width:560px){.kpis{grid-template-columns:1fr}.top{padding:0 12px;gap:10px}.brand small,.live{display:none}.chips{grid-template-columns:1fr}.drawer .inner{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -168,109 +180,104 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   <div class="brand"><span class="mark" aria-hidden="true"></span>DS_SM86 <small>SM86 ENGINE</small></div>
   <span class="sep"></span>
   <div class="status"><span class="dot" id="st-dot"></span><span class="model" id="st-model">연결 중…</span></div>
-  <button class="btn" id="side-toggle" style="display:none;padding:5px 10px">설정</button>
-  <nav class="tabs" role="tablist">
-    <button class="tab" role="tab" id="tab-chat" aria-selected="true">채팅</button>
-    <button class="tab" role="tab" id="tab-dash" aria-selected="false">엔진 대시보드</button>
+  <nav class="tabs" aria-label="채팅 사이드바 크기">
+    <button class="tab" id="mode-normal" data-mode="normal" aria-pressed="true" title="채팅 기본 폭 (460px)">채팅 기본</button>
+    <button class="tab" id="mode-wide" data-mode="wide" aria-pressed="false" title="채팅 넓게 (680px)">넓게</button>
+    <button class="tab" id="mode-collapsed" data-mode="collapsed" aria-pressed="false" title="채팅 접기">접기</button>
   </nav>
   <span class="live"><span class="dot" id="sse-dot"></span><span id="sse-badge">SSE 대기</span></span>
 </header>
 
 <main>
-  <!-- ===== 채팅 ===== -->
-  <section class="view" id="view-chat">
-    <aside class="side" id="side">
+  <!-- ===== 좌측: 실시간 엔진 대시보드 ===== -->
+  <section class="dash" id="dash" aria-label="엔진 대시보드"><div class="dash-inner">
+    <div class="kpis">
+      <div class="card kpi" id="kpi-decode"><div class="lbl">Decode</div><div class="v"><span id="k-decode">—</span><small>tok/s</small></div><div class="sub" id="k-decode-sub">최근 요청</div><svg id="sp-decode" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
+      <div class="card kpi"><div class="lbl">Prefill</div><div class="v"><span id="k-prefill">—</span><small>tok/s</small></div><div class="sub" id="k-prefill-sub">마지막 프리필 — tok</div><svg id="sp-prefill" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
+      <div class="card kpi"><div class="lbl">VRAM</div><div class="v"><span id="k-vram">—</span><small>GiB</small></div><div class="sub" id="k-vram-sub">여유 — GiB / 24 GiB</div></div>
+      <div class="card kpi"><div class="lbl">요청 · 캐시</div><div class="v"><span id="k-req">0</span><small>req</small></div><div class="sub" id="k-cache">캐시 히트 —</div></div>
+    </div>
+
+    <div class="grid2">
       <div class="card">
-        <h3 class="lbl">모델</h3>
-        <dl class="kv">
-          <dt>ID</dt><dd id="m-id">—</dd>
-          <dt>포맷</dt><dd id="m-fmt">—</dd>
-          <dt>백엔드</dt><dd id="m-backend">—</dd>
-          <dt>가중치</dt><dd id="m-weights">—</dd>
-          <dt>상태</dt><dd id="m-status">—</dd>
-        </dl>
+        <div class="hdr"><h3 class="lbl" style="margin:0">처리량 히스토리 (요청별)</h3>
+          <div class="legend"><span><i style="background:var(--ember)"></i>Decode</span><span><i style="background:var(--glass)"></i>Prefill</span><span><i style="background:var(--violet)"></i>TTFT</span></div></div>
+        <svg class="chart" id="hist-chart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
       </div>
-      <div>
-        <h3 class="lbl" style="margin:0 0 10px">Reasoning Effort</h3>
-        <div class="seg" id="effort">
-          <button data-v="none" aria-pressed="false">Off</button>
+      <div class="card">
+        <h3 class="lbl" style="margin:0">VRAM · 24 GiB GDDR6X</h3>
+        <div class="vbar" id="vbar"></div>
+        <div class="rows" id="vrows"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="lbl">SM86 파이프라인</h3>
+      <div class="pipe" id="pipe"></div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3 class="lbl">요청 로그</h3>
+        <table class="hist"><thead><tr><th>#</th><th>TTFT</th><th>Decode</th><th>Prefill</th><th>tokens</th><th>cached</th></tr></thead><tbody id="hist-rows"><tr><td colspan="6" class="dim" style="text-align:center">채팅 요청 시 자동 누적</td></tr></tbody></table>
+      </div>
+      <div class="card">
+        <h3 class="lbl">엔진 카운터</h3>
+        <dl class="kv" id="counters"></dl>
+      </div>
+    </div>
+  </div></section>
+
+  <div class="resizer" id="resizer" role="separator" aria-orientation="vertical" aria-label="채팅 폭 조절" tabindex="0" title="드래그로 폭 조절 · 더블클릭 기본값"></div>
+
+  <!-- ===== 우측: 채팅 사이드바 ===== -->
+  <aside class="chatbar" id="chatbar" aria-label="채팅">
+    <div class="chat-head">
+      <div class="row1"><span class="dot" id="m-dot"></span><span class="mid" id="m-id" title="">—</span><span class="dim" id="m-meta">—</span></div>
+      <div class="row2">
+        <div class="seg" id="effort" role="group" aria-label="Reasoning">
+          <button data-v="none" aria-pressed="false" title="추론 없이 바로 답변">Off</button>
           <button data-v="low" aria-pressed="false">Low</button>
           <button data-v="medium" aria-pressed="true">Medium</button>
-          <button data-v="high" aria-pressed="false">High</button>
+          <button data-v="high" aria-pressed="false" title="깊게 추론 (느림)">High</button>
         </div>
+        <button class="btn icon-btn" id="settings-toggle" aria-expanded="false" aria-controls="drawer" title="샘플링 설정">⚙ 설정</button>
+        <button class="btn primary icon-btn" id="new-chat" title="새 대화">+ 새 대화</button>
       </div>
-      <div class="card" id="sampling">
-        <h3 class="lbl">샘플링</h3>
-      </div>
-      <div>
-        <h3 class="lbl" style="margin:0 0 10px">System Prompt</h3>
-        <textarea class="sys" id="system" placeholder="시스템 프롬프트 (선택)"></textarea>
-      </div>
-      <button class="btn primary" id="new-chat">+ 새 대화</button>
-    </aside>
+      <div class="drawer" id="drawer"><div><div class="inner" id="sampling">
+        <div class="field full"><label for="system">System Prompt</label><textarea class="sys" id="system" placeholder="시스템 프롬프트 (선택)" style="min-height:64px"></textarea></div>
+        <button class="reset full" id="reset-settings">기본값으로 초기화</button>
+      </div></div></div>
+    </div>
 
-    <div class="chat">
-      <div class="msgs" id="msgs">
-        <div class="msgs-inner" id="messages">
-          <div class="empty" id="empty">
-            <div class="mark"></div>
-            <h2>DS_SM86 로컬 추론 콘솔</h2>
-            <div>RTX 3090 · SM86 네이티브 엔진. 무엇이든 물어보세요.</div>
+    <div class="msgs" id="msgs">
+      <div class="msgs-inner" id="messages">
+        <div class="empty" id="empty">
+          <div class="mark"></div>
+          <h2>무엇을 도와드릴까요?</h2>
+          <div>DS_SM86 · RTX 3090 SM86 네이티브 엔진. 왼쪽 대시보드가 실시간으로 반응합니다.</div>
+          <div class="chips" id="chips">
+            <button class="chip" data-p="가을 저녁 한강 산책을 주제로 감성적인 한국어 산문을 세 문단으로 써 줘."><b>✍ 한국어 산문</b>가을 한강 산책 세 문단</button>
+            <button class="chip" data-p="Python으로 LRU 캐시를 직접 구현하고 간단한 사용 예와 시간 복잡도를 설명해 줘."><b>⌘ 코드 작성</b>Python LRU 캐시 구현</button>
+            <button class="chip" data-p="농부가 늑대, 염소, 양배추를 데리고 강을 건너야 한다. 배에는 농부와 하나만 탈 수 있다. 단계별로 풀어 줘."><b>∴ 추론 문제</b>늑대·염소·양배추 강 건너기</button>
+            <button class="chip" data-p="가상의 사용자 3명의 id, name, email, roles(배열) 필드를 가진 JSON 배열만 출력해 줘. 설명은 생략."><b>{ } JSON 생성</b>사용자 3명 JSON 배열</button>
           </div>
         </div>
       </div>
-      <div class="composer">
-        <div class="composer-inner">
-          <textarea id="input" rows="1" placeholder="메시지 입력…"></textarea>
-          <button class="btn primary" id="send">전송</button>
-          <button class="btn danger" id="stop" hidden>■ Stop</button>
-        </div>
-        <div class="hint">Enter 전송 · Shift+Enter 줄바꿈</div>
-      </div>
     </div>
-  </section>
-
-  <!-- ===== 대시보드 ===== -->
-  <section class="view" id="view-dash" hidden>
-    <div class="dash"><div class="dash-inner">
-      <div class="kpis">
-        <div class="card kpi"><div class="lbl">Decode</div><div class="v"><span id="k-decode">—</span><small>tok/s</small></div><div class="sub" id="k-decode-sub">최근 요청</div><svg id="sp-decode" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
-        <div class="card kpi"><div class="lbl">Prefill</div><div class="v"><span id="k-prefill">—</span><small>tok/s</small></div><div class="sub" id="k-prefill-sub">마지막 프리필 — tok</div><svg id="sp-prefill" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
-        <div class="card kpi"><div class="lbl">VRAM</div><div class="v"><span id="k-vram">—</span><small>GiB</small></div><div class="sub" id="k-vram-sub">여유 — GiB / 24 GiB</div></div>
-        <div class="card kpi"><div class="lbl">요청 · 캐시</div><div class="v"><span id="k-req">0</span><small>req</small></div><div class="sub" id="k-cache">캐시 히트 —</div></div>
+    <button class="jump" id="jump" hidden>↓ 최신 메시지</button>
+    <div class="composer">
+      <div class="composer-inner">
+        <textarea id="input" rows="1" placeholder="메시지 입력…" aria-label="메시지 입력"></textarea>
+        <button class="btn primary" id="send">전송</button>
+        <button class="btn danger" id="stop" hidden>■ 중단</button>
       </div>
-
-      <div class="grid2">
-        <div class="card">
-          <div class="hdr"><h3 class="lbl" style="margin:0">처리량 히스토리 (요청별)</h3>
-            <div class="legend"><span><i style="background:var(--ember)"></i>Decode</span><span><i style="background:var(--glass)"></i>Prefill</span><span><i style="background:var(--violet)"></i>TTFT</span></div></div>
-          <svg class="chart" id="hist-chart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
-        </div>
-        <div class="card">
-          <h3 class="lbl" style="margin:0">VRAM · 24 GiB GDDR6X</h3>
-          <div class="vbar" id="vbar"></div>
-          <div class="rows" id="vrows"></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3 class="lbl">SM86 파이프라인</h3>
-        <div class="pipe" id="pipe"></div>
-      </div>
-
-      <div class="grid2">
-        <div class="card">
-          <h3 class="lbl">요청 로그</h3>
-          <table class="hist"><thead><tr><th>#</th><th>TTFT</th><th>Decode</th><th>Prefill</th><th>tokens</th><th>cached</th></tr></thead><tbody id="hist-rows"><tr><td colspan="6" class="dim" style="text-align:center">채팅 요청 시 자동 누적</td></tr></tbody></table>
-        </div>
-        <div class="card">
-          <h3 class="lbl">엔진 카운터</h3>
-          <dl class="kv" id="counters"></dl>
-        </div>
-      </div>
-    </div></div>
-  </section>
+      <div class="hint" id="hint">Enter 전송 · Shift+Enter 줄바꿈</div>
+    </div>
+  </aside>
 </main>
+<button class="btn primary chat-fab" id="chat-fab" hidden>💬 채팅 열기</button>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 (function () {
@@ -558,17 +565,29 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   $('send').addEventListener('click', sendMessage);
   $('stop').addEventListener('click', () => { if (state.ctrl) state.ctrl.abort(); });
   $('new-chat').addEventListener('click', newChat);
-  $('side-toggle').addEventListener('click', () => $('side').classList.toggle('show'));
-
-  function switchView(v) {
-    $('view-chat').hidden = v !== 'chat';
-    $('view-dash').hidden = v !== 'dash';
-    $('tab-chat').setAttribute('aria-selected', String(v === 'chat'));
-    $('tab-dash').setAttribute('aria-selected', String(v === 'dash'));
-    if (v === 'dash') { renderHistory(); renderDash(); }
+  /* ---------- 채팅 사이드바: 접기·넓히기·드래그 리사이즈 ---------- */
+  const cb = $('chatbar');
+  function fold() {
+    cb.classList.toggle('collapsed');
+    const c = cb.classList.contains('collapsed');
+    $('chat-toggle').textContent = c ? '채팅 펼치기' : '채팅 접기';
+    $('cb-fold').textContent = c ? '펼치기' : '접기';
   }
-  $('tab-chat').addEventListener('click', () => switchView('chat'));
-  $('tab-dash').addEventListener('click', () => switchView('dash'));
+  $('chat-toggle').addEventListener('click', fold);
+  $('cb-fold').addEventListener('click', fold);
+  $('cb-wide').addEventListener('click', () => {
+    cb.style.removeProperty('--cw');
+    cb.classList.toggle('wide');
+    $('cb-wide').textContent = cb.classList.contains('wide') ? '기본 폭' : '넓히기';
+  });
+  $('resizer').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const r = $('resizer'); r.classList.add('drag'); r.setPointerCapture(e.pointerId);
+    const mv = (ev) => cb.style.setProperty('--cw', Math.max(340, Math.min(window.innerWidth * 0.7, window.innerWidth - ev.clientX)) + 'px');
+    const up = () => { r.classList.remove('drag'); r.removeEventListener('pointermove', mv); r.removeEventListener('pointerup', up); };
+    r.addEventListener('pointermove', mv); r.addEventListener('pointerup', up);
+  });
+
 
   /* ---------- SVG 차트 ---------- */
   function path(vals, w, h, max, pad) {
@@ -617,7 +636,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   function pushHistory(rec) {
     state.history.push(rec);
     if (state.history.length > 200) state.history.shift();
-    if (!$('view-dash').hidden) renderHistory();
+    renderHistory();
   }
 
   /* ---------- 대시보드 렌더 ---------- */
@@ -692,7 +711,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
       const [h, m] = await Promise.all([fetch('/health', { cache: 'no-store' }), fetch('/metrics', { cache: 'no-store' })]);
       applyHealth(await h.json());
       state.metrics = parseProm(await m.text());
-      if (!$('view-dash').hidden) renderDash();
+      renderDash();
     } catch (_) {
       $('st-dot').className = 'dot err';
       $('st-model').textContent = '서버 연결 끊김';
@@ -714,10 +733,12 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
         if (arr.length > 60) arr.shift();
       });
       $('st-dot').className = 'dot ' + (t.ready ? 'ok' : 'warn');
-      if (!$('view-dash').hidden) renderDash();
+      renderDash();
     };
   }
 
+  renderHistory();
+  renderDash();
   poll();
   setInterval(poll, 10000);
   connectSSE();

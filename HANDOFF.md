@@ -1,17 +1,18 @@
-# DS_SM86 HANDOFF (2026-12-21 · feat/basalt-grade-webui-dashboard)
+# DS_SM86 HANDOFF (2026-12-21 · feat/unified-dashboard-chat-sidebar)
 
 ## 1. 현재 상태
-- `ui/index.html`을 Basalt 콘솔(`/projects/runtime/basalt-sm86/muse/serve/web`) 디자인 언어로 전면 리디자인함. 오프라인 단일 HTML이며 외부 CDN은 0건.
-  - 팔레트는 basalt-950~700과 ember/olivine/garnet/glass를 따르고, 수치는 모노스페이스 tabular-nums로 정렬. 글래스 상단 바, 반응형(1080/820/560px).
-  - 채팅: 사이드바(모델·포맷·백엔드·가중치 상태, Reasoning Effort Off/Low/Medium/High 세그먼트, Temperature·Top-P·Top-K·Max Tokens 슬라이더와 숫자 입력, System Prompt, + 새 대화).
-  - 채팅 메시지: 멀티턴 `chatHistory`(`reasoning_content` 포함), `delta.reasoning_content`와 `delta.content`를 분리 스트리밍하고 추론 아코디언으로 표시, 이스케이프 후 마크다운 렌더링(XSS 안전), 코드 복사, TTFT·tok/s·tokens·cached 배지, Enter 전송 / Shift+Enter 줄바꿈(isComposing 처리), AbortController 기반 Stop.
-  - 대시보드: `/admin/events` SSE(1초)와 `/health`·`/metrics` 폴링(10초). KPI 4종(Decode·Prefill에 SSE 스파크라인, VRAM, 요청·캐시 히트율), 24 GiB VRAM 스택 바와 내역, 요청별 히스토리 SVG 차트·로그 표, SM86 파이프라인 5단계 카드, 엔진 카운터.
-- 검증: 추출한 JS로 `node --check` 통과. `cargo test --workspace --offline` 373 passed / 0 failed, Rust 경고 0(남은 경고는 nvcc mock 빌드 안내 1건). `index_serves_offline_korean_ui` 통과.
+- `ui/index.html`을 탭이 없는 단일 페이지 통합 콘솔로 바꿈. 오프라인 단일 HTML이며 외부 CDN과 `http` 문자열은 0건.
+  - 좌측 메인(`flex:1`, 스크롤): 실시간 엔진 대시보드(KPI 4종과 스파크라인, 24GiB VRAM 바, 요청 히스토리 SVG와 로그 표, SM86 파이프라인 5단계, 엔진 카운터).
+  - 우측 `aside.chatbar`(기본 460px, 넓히기 720px, 340px~70vw 드래그 리사이즈, 상단 바 "채팅 접기" 토글):
+    - 상단: Reasoning Off/Low/Medium/High, 접이식 드로어(모델 상태, 샘플링, System Prompt), + 새 대화.
+    - 중앙: 멀티턴 메시지. 컴포저: Enter 전송, Shift+Enter 줄바꿈, Stop(AbortController).
+  - 대시보드 렌더 조건이었던 `view-dash hidden`을 없애서, 채팅 스트리밍 중에도 SSE 렌더(1초)와 pushHistory가 대시보드에 바로 반영됨.
+  - `<=1024px`에서는 대시보드 아래로 채팅(80vh)이 쌓이고, 접기 버튼으로 헤더만 남길 수 있음.
+- 검증: 추출 JS `node --check` 통과. `cargo test --workspace --offline` 373 passed / 0 failed, Rust 경고 0(nvcc mock 빌드 안내 1건만 남음).
 
 ## 2. 확정된 결정
-- 서버 코드는 수정하지 않았고 기존 API 필드만 사용함(telemetry JSON, 스트림 마지막 청크의 `ds_sm86` 통계).
-- HTML에 `http(s)://` 문자열을 넣지 않음(테스트 조건). 인라인 SVG에 xmlns를 쓰지 않음.
-- 히스토리 차트는 시리즈별로 정규화함(단위가 서로 다르기 때문). 정확한 값은 차트 라벨과 로그 표에서 확인.
+- 서버 코드와 API 계약은 그대로 두고 기존 DOM id를 모두 유지함(`side`는 이제 드로어 details의 id).
+- `http(s)://` 문자열과 SVG xmlns를 넣지 않음(테스트 조건).
 
 ## 3. 실패한 시도
 - 없음.
