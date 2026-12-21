@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 31] = [
+pub const REQUIRED_SYMBOLS: [&str; 33] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -154,12 +154,14 @@ pub const REQUIRED_SYMBOLS: [&str; 31] = [
     "cuCtxSetCurrent",
     "cuMemAlloc_v2",
     "cuMemFree_v2",
+    "cuMemGetInfo_v2",
     "cuMemHostAlloc",
     "cuMemFreeHost",
     "cuMemcpyHtoDAsync_v2",
     "cuMemcpyDtoHAsync_v2",
     "cuMemcpyDtoDAsync_v2",
     "cuStreamCreate",
+    "cuStreamWaitEvent",
     "cuStreamSynchronize",
     "cuEventCreate",
     "cuEventRecord",
@@ -188,6 +190,7 @@ type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(CUdevice) -> CUresult;
 type FnCuCtxSetCurrent = unsafe extern "C" fn(CUcontext) -> CUresult;
 type FnCuMemAlloc = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 type FnCuMemFree = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
+type FnCuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult;
 type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult;
 type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CUresult;
 type FnCuMemcpyHtoDAsync =
@@ -197,6 +200,7 @@ type FnCuMemcpyDtoHAsync =
 type FnCuMemcpyDtoDAsync =
     unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult;
 type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult;
+type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult;
@@ -239,12 +243,14 @@ struct DriverSymbols {
     cu_ctx_set_current: FnCuCtxSetCurrent,
     cu_mem_alloc_v2: FnCuMemAlloc,
     cu_mem_free_v2: FnCuMemFree,
+    cu_mem_get_info_v2: FnCuMemGetInfo,
     cu_mem_host_alloc: FnCuMemHostAlloc,
     cu_mem_free_host: FnCuMemFreeHost,
     cu_memcpy_htod_async_v2: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async_v2: FnCuMemcpyDtoHAsync,
     cu_memcpy_dtod_async_v2: FnCuMemcpyDtoDAsync,
     cu_stream_create: FnCuStreamCreate,
+    cu_stream_wait_event: FnCuStreamWaitEvent,
     cu_stream_synchronize: FnCuStreamSynchronize,
     cu_stream_destroy_v2: FnCuStreamDestroy,
     cu_event_create: FnCuEventCreate,
@@ -304,6 +310,11 @@ impl DriverSymbols {
             ),
             cu_mem_alloc_v2: load_symbol!(library, "cuMemAlloc_v2", FnCuMemAlloc),
             cu_mem_free_v2: load_symbol!(library, "cuMemFree_v2", FnCuMemFree),
+            cu_mem_get_info_v2: load_symbol!(
+                library,
+                "cuMemGetInfo_v2",
+                FnCuMemGetInfo
+            ),
             cu_mem_host_alloc: load_symbol!(
                 library,
                 "cuMemHostAlloc",
@@ -333,6 +344,11 @@ impl DriverSymbols {
                 library,
                 "cuStreamCreate",
                 FnCuStreamCreate
+            ),
+            cu_stream_wait_event: load_symbol!(
+                library,
+                "cuStreamWaitEvent",
+                FnCuStreamWaitEvent
             ),
             cu_stream_synchronize: load_symbol!(
                 library,
@@ -511,6 +527,17 @@ impl CudaDriver {
             "cuCtxSetCurrent",
             unsafe { (self.symbols.cu_ctx_set_current)(ctx) },
         )
+    }
+
+    /// `cuMemGetInfo_v2` — 가용/전체 디바이스 메모리 바이트 `(free, total)`.
+    pub fn mem_get_info(&self) -> CudaResult<(u64, u64)> {
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        check(
+            "cuMemGetInfo_v2",
+            unsafe { (self.symbols.cu_mem_get_info_v2)(&mut free, &mut total) },
+        )?;
+        Ok((free as u64, total as u64))
     }
 
     /// `cuMemAlloc_v2` — 디바이스 메모리 할당(RAII [`DeviceBuf`]).
@@ -721,6 +748,17 @@ impl CudaDriver {
             driver: self,
             handle,
         })
+    }
+
+    /// `cuStreamWaitEvent` — 다른 스트림의 이벤트 완료까지 스트림 대기(호스트 블로킹 없음).
+    pub fn stream_wait_event(
+        &self,
+        stream: &CudaStream<'_>,
+        event: &CudaEvent<'_>,
+    ) -> CudaResult<()> {
+        self.ensure_same_driver(stream.driver)?;
+        self.ensure_same_driver(event.driver)?;
+        stream.wait_event(event)
     }
 
     /// `cuStreamSynchronize` — 스트림 완료 대기.
@@ -960,6 +998,17 @@ impl<'a> CudaStream<'a> {
     /// 원시 스트림 핸들.
     pub fn handle(&self) -> CUstream {
         self.handle
+    }
+
+    /// `cuStreamWaitEvent` — 이 스트림의 후속 작업을 이벤트 완료까지 대기.
+    pub fn wait_event(&self, event: &CudaEvent<'_>) -> CudaResult<()> {
+        self.driver.ensure_same_driver(event.driver)?;
+        check(
+            "cuStreamWaitEvent",
+            unsafe {
+                (self.driver.symbols.cu_stream_wait_event)(self.handle, event.handle, 0)
+            },
+        )
     }
 
     /// `cuStreamSynchronize`.
@@ -1216,7 +1265,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 31);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 33);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -1231,12 +1280,14 @@ mod tests {
             "cuCtxSetCurrent",
             "cuMemAlloc_v2",
             "cuMemFree_v2",
+            "cuMemGetInfo_v2",
             "cuMemHostAlloc",
             "cuMemFreeHost",
             "cuMemcpyHtoDAsync_v2",
             "cuMemcpyDtoHAsync_v2",
             "cuMemcpyDtoDAsync_v2",
             "cuStreamCreate",
+            "cuStreamWaitEvent",
             "cuStreamSynchronize",
             "cuEventCreate",
             "cuEventRecord",
