@@ -12,7 +12,7 @@
 //! - `dflash_attn_kernel`: 비인과(non-causal) 블록 슬라이딩 윈도우 GQA 어텐션
 //! - `dflash_selector_topk_kernel`, `dflash_selector_path_kernel`: LM-head top-k
 //!   로그확률 + 저랭크 selector pred/succ 점수 탐욕 경로
-//! - `dflash_bf16_gemm_f32_kernel`: selector.hidden 등 BF16 GEMM
+//! - `dflash_bf16_gemm_rows_kernel`: selector.hidden·conv 투영 BF16 GEMM(가중치 행 1회 로드)
 //!
 //! 컴파일: nvcc -O3 -arch=sm_86 -cubin dflash2.cu -o dflash2.cubin
 
@@ -289,14 +289,19 @@ extern "C" __global__ void dflash_attn_kernel(
     int32_t block_pos0,
     int32_t block_rows
 ) {
-    __shared__ float red[32];
+    // 워프 1개가 (행, 쿼리헤드)의 128차원 전체를 담당한다(레인당 4차원).
+    // 위치별 블록 배리어 없이 warp shuffle만으로 dot/softmax를 계산한다.
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    if (t >= rows || q_head >= n_head || d >= head_dim || head_dim <= 0 || cells <= 0 || n_kv <= 0) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    if (t >= rows || q_head >= n_head || head_dim != 128 || cells <= 0 || n_kv <= 0) return;
+    const int d0 = lane * 4;
     const int group = n_head / n_kv;
     const int kv_head = q_head / group;
-    const float q_val = q[(static_cast<int64_t>(t) * n_head + q_head) * head_dim + d];
+    const int64_t qbase = (static_cast<int64_t>(t) * n_head + q_head) * head_dim + d0;
+    float qv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qv[i] = q[qbase + i];
     const float scale = rsqrtf(static_cast<float>(head_dim));
     const int64_t row_pos = static_cast<int64_t>(block_pos0) + t;
     int64_t lo = static_cast<int64_t>(min_pos);
@@ -308,27 +313,47 @@ extern "C" __global__ void dflash_attn_kernel(
     const int64_t hi = static_cast<int64_t>(block_pos0) + block_rows;
     float m = -INFINITY;
     float l = 0.0f;
-    float acc = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int64_t p = lo; p < hi; ++p) {
         const int64_t cell = p % cells;
-        const int64_t off = (cell * n_kv + kv_head) * head_dim + d;
-        const float k = __half2float(k_ring[off]);
-        const float v = __half2float(v_ring[off]);
-        const float score = dflash_block_sum(q_val * k, red, d) * scale;
+        const int64_t off = (cell * n_kv + kv_head) * head_dim + d0;
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        const __half2 kh0 = *reinterpret_cast<const __half2*>(k_ring + off);
+        const __half2 kh1 = *reinterpret_cast<const __half2*>(k_ring + off + 2);
+        const __half2 vh0 = *reinterpret_cast<const __half2*>(v_ring + off);
+        const __half2 vh1 = *reinterpret_cast<const __half2*>(v_ring + off + 2);
+        const float2 kf0 = __half22float2(kh0), kf1 = __half22float2(kh1);
+        const float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1);
+        k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+        v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+        float dot = qv[0]*k0 + qv[1]*k1 + qv[2]*k2 + qv[3]*k3;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+        }
+        const float score = dot * scale;
         const float next = fmaxf(m, score);
         const float alpha = (m == -INFINITY) ? 0.0f : expf(m - next);
-        const float prob = expf(score - next);
-        l = l * alpha + prob;
-        acc = acc * alpha + prob * v;
+        const float pweight = expf(score - next);
+        l = l * alpha + pweight;
+        acc[0] = acc[0] * alpha + pweight * v0;
+        acc[1] = acc[1] * alpha + pweight * v1;
+        acc[2] = acc[2] * alpha + pweight * v2;
+        acc[3] = acc[3] * alpha + pweight * v3;
         m = next;
     }
     const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    out[(static_cast<int64_t>(t) * n_head + q_head) * head_dim + d] = acc * inv;
+    const int64_t obase = (static_cast<int64_t>(t) * n_head + q_head) * head_dim + d0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[obase + i] = acc[i] * inv;
 }
 
 // ------------------------------------------------------------------ BF16 GEMM
 
-extern "C" __global__ void dflash_bf16_gemm_f32_kernel(
+// 블록 1개가 출력 채널 n 2개를 담당한다(512스레드 = 16워프, 워프당 한 m행).
+// 두 가중치 행 [n][k]을 공유 메모리에 1회씩 적재해 x를 한 번 소비로 두 출력을
+// 누산하고, 워프 내 shuffle로 축소한다(중복 가중치·x 읽기 최소화). k <= 8192.
+extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     float* __restrict__ out,
@@ -336,19 +361,41 @@ extern "C" __global__ void dflash_bf16_gemm_f32_kernel(
     int32_t n_rows,
     int32_t k
 ) {
-    __shared__ float red[32];
-    const int32_t m = static_cast<int32_t>(blockIdx.y);
-    const int32_t n = static_cast<int32_t>(blockIdx.x);
-    if (m >= m_rows || n >= n_rows || k <= 0) return;
-    const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
-    const __nv_bfloat16* wr = w + static_cast<int64_t>(n) * k;
-    float sum = 0.0f;
-    for (int i = static_cast<int>(threadIdx.x); i < k; i += static_cast<int>(blockDim.x)) {
-        sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wr[i]), sum);
+    __shared__ __nv_bfloat16 wsh0[8192];
+    __shared__ __nv_bfloat16 wsh1[8192];
+    const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 2;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    if (n0 >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
+    const bool has1 = (n0 + 1) < n_rows;
+    const __nv_bfloat16* wr0 = w + static_cast<int64_t>(n0) * k;
+    const __nv_bfloat16* wr1 = has1 ? (wr0 + k) : wr0;
+    for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
+        wsh0[i] = wr0[i];
+        wsh1[i] = wr1[i];
     }
-    sum = dflash_block_sum(sum, red, static_cast<int>(threadIdx.x));
-    if (threadIdx.x == 0) {
-        out[static_cast<int64_t>(m) * n_rows + n] = sum;
+    __syncthreads();
+    for (int32_t m = warp; m < m_rows; m += nwarps) {
+        const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        for (int i = lane; i < k; i += 32) {
+            const float xv = __bfloat162float(xr[i]);
+            sum0 = fmaf(xv, __bfloat162float(wsh0[i]), sum0);
+            sum1 = fmaf(xv, __bfloat162float(wsh1[i]), sum1);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum0 += __shfl_down_sync(0xffffffffu, sum0, offset);
+            sum1 += __shfl_down_sync(0xffffffffu, sum1, offset);
+        }
+        if (lane == 0) {
+            const int64_t base = static_cast<int64_t>(m) * n_rows + n0;
+            out[base] = sum0;
+            if (has1) out[base + 1] = sum1;
+        }
     }
 }
 
@@ -400,36 +447,98 @@ extern "C" __global__ void dflash_selector_topk_kernel(
 ) {
     __shared__ float red_v[32];
     __shared__ int32_t red_i[32];
+    __shared__ float cand_v[4096];
+    __shared__ int32_t cand_i[4096];
     const int32_t row = static_cast<int32_t>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid = static_cast<int32_t>(threadIdx.x);
     if (row >= rows || vocab <= 0 || top_k <= 0) return;
-    if (top_k > 64) top_k = 64;
+    // 모델 계약(top_k=16)에 맞춰 스레드당 로컬 top-16을 1패스로 유지한다.
+    if (top_k > 16) top_k = 16;
     const float* src = logits + static_cast<int64_t>(row) * ld;
     const float neg_inf = -INFINITY;
+    const int tstride = static_cast<int>(blockDim.x);
+    const int ncand = tstride * 16;
+    if (ncand > 4096) return;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        cand_v[k * tstride + tid] = neg_inf;
+        cand_i[k * tstride + tid] = 0x7fffffff;
+    }
+#define DF_TOP_INSERT(VV, II) do { \
+        if (dflash_better((VV), (II), cand_v[15 * tstride + tid], cand_i[15 * tstride + tid])) { \
+            int p_ = 15; \
+            while (p_ > 0 && dflash_better((VV), (II), cand_v[(p_ - 1) * tstride + tid], cand_i[(p_ - 1) * tstride + tid])) { \
+                cand_v[p_ * tstride + tid] = cand_v[(p_ - 1) * tstride + tid]; \
+                cand_i[p_ * tstride + tid] = cand_i[(p_ - 1) * tstride + tid]; \
+                --p_; \
+            } \
+            cand_v[p_ * tstride + tid] = (VV); \
+            cand_i[p_ * tstride + tid] = (II); \
+        } } while (0)
+    const int n4 = vocab & ~3;
+    const int stride4 = tstride * 4;
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        for (int i = tid * 4; i < n4; i += stride4) {
+            const float4 v4 = *reinterpret_cast<const float4*>(src + i);
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float vv = (vals[q] != vals[q]) ? neg_inf : vals[q];
+                DF_TOP_INSERT(vv, i + q);
+            }
+        }
+        for (int i = n4 + tid; i < vocab; i += tstride) {
+            const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+            DF_TOP_INSERT(vv, i);
+        }
+    } else {
+        for (int i = tid; i < vocab; i += tstride) {
+            const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+            DF_TOP_INSERT(vv, i);
+        }
+    }
+#undef DF_TOP_INSERT
+    __syncthreads();
     float bv = neg_inf;
     int32_t bi = 0x7fffffff;
-    for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-        const float v = src[i];
-        const float vv = (v != v) ? neg_inf : v;
-        if (dflash_better(vv, i, bv, bi)) {
+    for (int idx = tid; idx < ncand; idx += static_cast<int>(blockDim.x)) {
+        const float vv = cand_v[idx];
+        const int32_t ii = cand_i[idx];
+        if (ii != 0x7fffffff && vv > neg_inf && dflash_better(vv, ii, bv, bi)) {
             bv = vv;
-            bi = i;
+            bi = ii;
         }
     }
     dflash_block_best(bv, bi, red_v, red_i, tid);
     const float mx = bv;
     float sum = 0.0f;
     if (isfinite(mx)) {
-        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-            const float v = src[i];
-            const float vv = (v != v) ? neg_inf : v;
-            if (isfinite(vv)) sum += expf(vv - mx);
+        const int n4 = vocab & ~3;
+        const int stride4 = static_cast<int>(blockDim.x) * 4;
+        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+            for (int i = tid * 4; i < n4; i += stride4) {
+                const float4 v4 = *reinterpret_cast<const float4*>(src + i);
+                const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (isfinite(vals[q])) sum += expf(vals[q] - mx);
+                }
+            }
+            for (int i = n4 + tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+                const float v = src[i];
+                if (isfinite(v)) sum += expf(v - mx);
+            }
+        } else {
+            for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+                const float v = src[i];
+                const float vv = (v != v) ? neg_inf : v;
+                if (isfinite(vv)) sum += expf(vv - mx);
+            }
         }
         sum = dflash_block_sum(sum, red_v, tid);
     } else if (mx > 0.0f) {
         for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-            const float v = src[i];
-            if (v == mx) sum += 1.0f;
+            if (src[i] == mx) sum += 1.0f;
         }
         sum = dflash_block_sum(sum, red_v, tid);
     }
@@ -439,18 +548,19 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     for (int j = 0; j < top_k; ++j) {
         bv = neg_inf;
         bi = 0x7fffffff;
-        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-            const float v = src[i];
-            const float vv = (v != v) ? neg_inf : v;
-            const bool after = vv < prev_v || (vv == prev_v && i > prev_id);
-            if (after && dflash_better(vv, i, bv, bi)) {
+        for (int idx = tid; idx < ncand; idx += static_cast<int>(blockDim.x)) {
+            const float vv = cand_v[idx];
+            const int32_t ii = cand_i[idx];
+            if (ii == 0x7fffffff || vv <= neg_inf) continue;
+            const bool after = vv < prev_v || (vv == prev_v && ii > prev_id);
+            if (after && dflash_better(vv, ii, bv, bi)) {
                 bv = vv;
-                bi = i;
+                bi = ii;
             }
         }
         dflash_block_best(bv, bi, red_v, red_i, tid);
         if (tid == 0) {
-            const bool real = bi < vocab && bi >= 0;
+            const bool real = bi < vocab && bi >= 0 && bi != 0x7fffffff;
             out_ids[static_cast<int64_t>(row) * top_k + j] = real ? bi : -1;
             float lp = neg_inf;
             if (real) {

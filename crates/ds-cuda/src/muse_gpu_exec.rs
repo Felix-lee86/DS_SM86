@@ -394,7 +394,7 @@ impl MuseKernelId {
             Self::DflashAttn => "dflash_attn_kernel",
             Self::DflashSelectorTopK => "dflash_selector_topk_kernel",
             Self::DflashSelectorPath => "dflash_selector_path_kernel",
-            Self::DflashBf16Gemm => "dflash_bf16_gemm_f32_kernel",
+            Self::DflashBf16Gemm => "dflash_bf16_gemm_rows_kernel",
         }
     }
 
@@ -2216,7 +2216,7 @@ impl<'a> MuseModules<'a> {
         driver: &'a CudaDriver,
         registry: &CubinRegistry,
     ) -> Result<Self, MuseExecError> {
-        Ok(Self {
+        let modules = Self {
             rmsnorm: load_module(driver, registry, MuseKernelId::RmsNormBf16)?,
             swiglu: load_module(driver, registry, MuseKernelId::SwiGluI8Dequant)?,
             kv: load_module(driver, registry, MuseKernelId::KvAppendInt8)?,
@@ -2225,7 +2225,76 @@ impl<'a> MuseModules<'a> {
             gemv: load_module(driver, registry, MuseKernelId::Nvfp4GemvM1)?,
             embed_lmhead: load_module(driver, registry, MuseKernelId::TokenEmbdLookupNvfp4)?,
             dflash: load_module(driver, registry, MuseKernelId::DflashRmsNorm)?,
-        })
+        };
+        modules.preload_hot_symbols()?;
+        Ok(modules)
+    }
+
+    /// 첫 요청(특히 짧은 요청)의 지연 로딩·함수 조회 비용을 없애기 위해
+    /// 주로 쓰는 커널 심볼을 세션 생성 시 미리 조회한다.
+    fn preload_hot_symbols(&self) -> Result<(), MuseExecError> {
+        for sym in [
+            "rmsnorm_bf16_kernel",
+            "rmsnorm_to_i8_kernel",
+            "rmsnorm_to_i8_centered_kernel",
+            "rmsnorm_bf16_centered_kernel",
+            "residual_add_rmsnorm_centered_bf16_kernel",
+            "muse_qk_prep_kernel",
+            "quant_bf16_to_i8_kernel",
+        ] {
+            let _ = self.rmsnorm.function(sym)?;
+        }
+        for sym in [
+            "swiglu_i8_dequant_kernel",
+            "swiglu_i8_dequant_rowwise_kernel",
+            "swiglu_bf16_kernel",
+            "attn_gate_bf16_kernel",
+        ] {
+            let _ = self.swiglu.function(sym)?;
+        }
+        for sym in [
+            "kv_append_int8_kernel",
+            "kv_stage_far_2d_kernel",
+            "kv_commit_batch_kernel",
+        ] {
+            let _ = self.kv.function(sym)?;
+        }
+        for sym in ["attn_swa_decode_i8_kernel", "attn_global_nope_i8_kernel"] {
+            let _ = self.attention.function(sym)?;
+        }
+        for sym in [
+            "nvfp4_gemv_m1_lut_kernel",
+            "nvfp4_verify_m17_lut_kernel",
+            "nvfp4_prefill_m64_kernel",
+            "nvfp4_prefill_m16_n32_kernel",
+            "nvfp4_lm_head_m64_softcap_kernel",
+            "nvfp4_lm_head_m16_n32_softcap_kernel",
+        ] {
+            let _ = self.gemv.function(sym)?;
+        }
+        for sym in [
+            "token_embd_lookup_nvfp4_kernel",
+            "lm_head_gemv_nvfp4_f32_kernel",
+            "argmax_f32_kernel",
+        ] {
+            let _ = self.embed_lmhead.function(sym)?;
+        }
+        for sym in [
+            "dflash_rmsnorm_kernel",
+            "dflash_f32_to_bf16_kernel",
+            "dflash_add_f32_kernel",
+            "dflash_dyn_conv2_kernel",
+            "dflash_embed_rows_kernel",
+            "dflash_q_prepare_kernel",
+            "dflash_kv_prepare_kernel",
+            "dflash_attn_kernel",
+            "dflash_selector_topk_kernel",
+            "dflash_selector_path_kernel",
+            "dflash_bf16_gemm_rows_kernel",
+        ] {
+            let _ = self.dflash.function(sym)?;
+        }
+        Ok(())
     }
 
     fn module_for(&self, kernel: MuseKernelId) -> &CudaModule<'a> {
@@ -4342,8 +4411,29 @@ impl<'a> MuseGpuSession<'a> {
         fused_qgkv: bool,
     ) -> Result<(), MuseExecError> {
         let mut grid = step.grid;
+        let mut symbol_override: Option<&'static str> = None;
         let kind = trace.layer_kind;
         let rows = trace.valid_rows as i32;
+        if step.kernel == MuseKernelId::Nvfp4PrefillM64 {
+            if matches!(
+                step.tag,
+                MuseStepTag::QProj
+                    | MuseStepTag::AttnGateProj
+                    | MuseStepTag::KProj
+                    | MuseStepTag::VProj
+                    | MuseStepTag::OProj
+                    | MuseStepTag::GateProj
+                    | MuseStepTag::UpProj
+                    | MuseStepTag::DownProj
+            ) {
+                let slot = projection_slot(step.tag);
+                let (n_rows, _) = projection_shape(slot, cfg);
+                if rows <= 16 && n_rows % 32 == 0 {
+                    symbol_override = Some("nvfp4_prefill_m16_n32_kernel");
+                    grid[0] = n_rows / 32;
+                }
+            }
+        }
         // 선형 체인 검증(DFlash M17)은 연속 위치이므로 tree_mask=0(null)을 넘겨
         // 키당 __syncthreads 2회의 attn_consume_cell_i8 대신 fast causal 경로를 탄다.
         let mask = if cfg.head_dim != 128 {
@@ -4631,8 +4721,13 @@ impl<'a> MuseGpuSession<'a> {
         }
 
         self.launch_symbol(
-            self.modules.module_for(step.kernel), step.symbol, grid, step.block,
-            step.shared_mem_bytes, &mut words, arg_count,
+            self.modules.module_for(step.kernel),
+            symbol_override.unwrap_or(step.symbol),
+            grid,
+            step.block,
+            step.shared_mem_bytes,
+            &mut words,
+            arg_count,
         )
     }
 }
@@ -4661,6 +4756,11 @@ pub struct DflashGpuState<'a> {
     ring_end: i64,
     captured_rows: usize,
     capture_mask: u8,
+    /// 프리필 배치(>17행)의 5개 탭 합산(fc 투영 누적) 버퍼.
+    prefill_acc: DeviceBuf<'a>,
+    prefill_capacity_rows: usize,
+    prefill_rows: usize,
+    prefill_mask: u8,
 }
 
 impl<'a> DflashGpuState<'a> {
@@ -4684,6 +4784,12 @@ impl<'a> DflashGpuState<'a> {
         })?;
         let scratch = driver.mem_alloc(scratch_bytes)?;
         let pinned_out = driver.mem_host_alloc(256)?;
+        let prefill_capacity_rows = MUSE_PREFILL_BATCH_ROWS as usize;
+        let prefill_acc_bytes = prefill_capacity_rows
+            .checked_mul(layout.hidden)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 프리필 누적 크기 오버플로".into()))?;
+        let prefill_acc = driver.mem_alloc(prefill_acc_bytes)?;
         Ok(Some(Self {
             weights,
             scratch,
@@ -4693,6 +4799,10 @@ impl<'a> DflashGpuState<'a> {
             ring_end: 0,
             captured_rows: 0,
             capture_mask: 0,
+            prefill_acc,
+            prefill_capacity_rows,
+            prefill_rows: 0,
+            prefill_mask: 0,
         }))
     }
 
@@ -4712,6 +4822,8 @@ impl<'a> DflashGpuState<'a> {
         self.ring_end = 0;
         self.captured_rows = 0;
         self.capture_mask = 0;
+        self.prefill_rows = 0;
+        self.prefill_mask = 0;
     }
 
     /// 현재 링이 보유한 유효 위치 구간 `[from, end)`.
@@ -4720,7 +4832,8 @@ impl<'a> DflashGpuState<'a> {
     }
 
     /// 타깃 레이어 실행 직후 은닉 상태(잔차 FP32 `[rows, H]`)를 선할당 캡처
-    /// 버퍼의 `tap_idx` 슬롯으로 D2D 복사한다. `rows > 17`이면 캡처하지 않는다.
+    /// 버퍼의 `tap_idx` 슬롯으로 D2D 복사한다. 17행 초과 프리필 배치는
+    /// 레이어별 `fc` 투영을 17행 타일로 즉시 누적해 전체 행의 문맥을 링에 반영한다.
     pub fn capture_tap(
         &mut self,
         session: &MuseGpuSession<'_>,
@@ -4728,11 +4841,15 @@ impl<'a> DflashGpuState<'a> {
         src_residual: u64,
         rows: usize,
     ) -> Result<(), MuseExecError> {
-        if tap_idx >= 5 || rows == 0 || rows > DFLASH_CAPTURE_ROWS || src_residual == 0 {
+        if tap_idx >= 5 || rows == 0 || src_residual == 0 {
             return Err(MuseExecError::InvalidConfig(format!(
                 "DFlash 탭 캡처 인자 오류: tap={tap_idx}, rows={rows}"
             )));
         }
+        if rows > DFLASH_CAPTURE_ROWS {
+            return self.capture_prefill_tap(session, tap_idx, src_residual, rows);
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
         let row_bytes = self.layout.hidden as u64 * 4;
         let tap_stride = DFLASH_CAPTURE_ROWS as u64 * row_bytes;
         let dst = self
@@ -4745,7 +4862,6 @@ impl<'a> DflashGpuState<'a> {
         let bytes_usize = usize::try_from(bytes)
             .map_err(|_| MuseExecError::InvalidConfig("DFlash 탭 바이트 범위 초과".into()))?;
         let _ = DFLASH_MAX_ROWS;
-        session.driver.ctx_set_current(session.context as CUcontext)?;
         session
             .driver
             .memcpy_dtod_async_at(dst, src_residual, bytes_usize, &session.stream)?;
@@ -4753,6 +4869,101 @@ impl<'a> DflashGpuState<'a> {
             self.captured_rows = rows;
         }
         self.capture_mask |= 1u8 << tap_idx;
+        Ok(())
+    }
+
+    fn capture_prefill_tap(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        tap_idx: usize,
+        src_residual: u64,
+        rows: usize,
+    ) -> Result<(), MuseExecError> {
+        if rows > self.prefill_capacity_rows {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 프리필 탭 행 수 초과: {rows} > {}",
+                self.prefill_capacity_rows
+            )));
+        }
+        if tap_idx == 0 {
+            self.prefill_rows = rows;
+            self.prefill_mask = 0;
+        } else if self.prefill_rows != rows {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 프리필 탭 행 수 불일치: tap={tap_idx}, rows={rows}, expected={}",
+                self.prefill_rows
+            )));
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
+        let hidden = layout.hidden;
+        let row_f32_bytes = hidden as u64 * 4;
+        let tap_tmp = base + layout.taps;
+        let act_bf16 = base + layout.ctx_act_bf16;
+        let prod_tmp = base + layout.ctx_tmp;
+        let prefill_base = self.prefill_acc.as_raw();
+        for row0 in (0..rows).step_by(DFLASH_CAPTURE_ROWS) {
+            let n = (rows - row0).min(DFLASH_CAPTURE_ROWS);
+            let src = src_residual + row0 as u64 * row_f32_bytes;
+            let bytes = usize::try_from(n as u64 * row_f32_bytes)
+                .map_err(|_| MuseExecError::InvalidConfig("DFlash 프리필 탭 복사 크기 범위 초과".into()))?;
+            session
+                .driver
+                .memcpy_dtod_async_at(tap_tmp, src, bytes, &session.stream)?;
+            let elems = n * hidden;
+            {
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, tap_tmp);
+                set_ptr(&mut words, 1, act_bf16);
+                set_i32(&mut words, 2, elems as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashF32ToBf16,
+                    [(elems as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut words,
+                    3,
+                )?;
+            }
+            let acc_out = prefill_base
+                .checked_add(row0 as u64 * row_f32_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 프리필 누적 포인터 오버플로".into()))?;
+            if tap_idx == 0 {
+                Self::nvfp4_prefill(
+                    session,
+                    self.weights.globals.fc[0],
+                    act_bf16,
+                    acc_out,
+                    n,
+                    hidden,
+                    hidden,
+                )?;
+            } else {
+                Self::nvfp4_prefill(
+                    session,
+                    self.weights.globals.fc[tap_idx],
+                    act_bf16,
+                    prod_tmp,
+                    n,
+                    hidden,
+                    hidden,
+                )?;
+                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut add, 0, acc_out);
+                set_ptr(&mut add, 1, prod_tmp);
+                set_i32(&mut add, 2, elems as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashAddF32,
+                    [(elems as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut add,
+                    3,
+                )?;
+            }
+        }
+        self.prefill_mask |= 1u8 << tap_idx;
         Ok(())
     }
 
@@ -4779,10 +4990,15 @@ impl<'a> DflashGpuState<'a> {
         set_i32(&mut words, 5, n as i32);
         set_i32(&mut words, 6, k as i32);
         set_f32(&mut words, 7, binding.tensor_scale);
+        let (symbol, grid_x) = if m <= 16 && n % 32 == 0 {
+            ("nvfp4_prefill_m16_n32_kernel", (n / 32) as u32)
+        } else {
+            (MuseKernelId::Nvfp4PrefillM64.symbol(), (n / 16) as u32)
+        };
         session.launch_symbol(
             &session.modules.gemv,
-            MuseKernelId::Nvfp4PrefillM64.symbol(),
-            [(n / 16) as u32, 1, 1],
+            symbol,
+            [grid_x, 1, 1],
             [256, 1, 1],
             0,
             &mut words,
@@ -4823,9 +5039,7 @@ impl<'a> DflashGpuState<'a> {
             return Ok(());
         }
         if rows > DFLASH_CAPTURE_ROWS {
-            return Err(MuseExecError::InvalidConfig(format!(
-                "DFlash 커밋 행 수 초과: {rows}"
-            )));
+            return self.commit_prefill_rows(session, start_pos, rows);
         }
         if self.capture_mask != 0x1f || self.captured_rows < rows {
             // 프리필 배치(>17행) 등 캡처를 건너뛴 경로: 안전하게 링 갱신 생략.
@@ -4975,6 +5189,124 @@ impl<'a> DflashGpuState<'a> {
         Ok(())
     }
 
+    fn commit_prefill_rows(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        rows: usize,
+    ) -> Result<(), MuseExecError> {
+        if rows > self.prefill_capacity_rows {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 프리필 커밋 행 수 초과: {rows}"
+            )));
+        }
+        if self.prefill_rows != rows || self.prefill_mask != 0x1f {
+            // 탭 누적이 불완전하면 링 갱신을 생략한다(안전 폴백).
+            return Ok(());
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
+        let shape = self.weights.shape;
+        let hidden = layout.hidden;
+        let kv_dim = shape.kv_dim()? as usize;
+        let eps = DFLASH_RMS_EPS;
+        let theta = DFLASH_ROPE_THETA;
+        let cells = layout.ring_cells as i32;
+        let n_kv = shape.num_kv_heads as i32;
+        let head_dim = shape.head_dim as i32;
+        let ptr = |off: u64| -> u64 { base + off };
+        let row_f32_bytes = hidden as u64 * 4;
+        let prefill_base = self.prefill_acc.as_raw();
+        for row0 in (0..rows).step_by(DFLASH_CAPTURE_ROWS) {
+            let n = (rows - row0).min(DFLASH_CAPTURE_ROWS);
+            let chunk_pos = start_pos + row0 as i64;
+            let mut pos_bytes = vec![0u8; n * 4];
+            for i in 0..n {
+                let p = (chunk_pos + i as i64) as i32;
+                pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+            }
+            session
+                .driver
+                .memcpy_h2d_async_at(ptr(layout.ctx_pos), &pos_bytes, &session.stream)?;
+            let acc = prefill_base
+                .checked_add(row0 as u64 * row_f32_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 프리필 커밋 포인터 오버플로".into()))?;
+            {
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, acc);
+                set_ptr(&mut words, 1, self.weights.globals.hidden_norm);
+                set_ptr(&mut words, 2, 0);
+                set_ptr(&mut words, 3, ptr(layout.ctx_act_bf16));
+                set_i32(&mut words, 4, n as i32);
+                set_i32(&mut words, 5, hidden as i32);
+                set_f32(&mut words, 6, eps);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashRmsNorm,
+                    [n as u32, 1, 1],
+                    [256, 1, 1],
+                    &mut words,
+                    7,
+                )?;
+            }
+            for l in 0..shape.layers as usize {
+                let layer = &self.weights.layers[l];
+                Self::nvfp4_prefill(
+                    session,
+                    layer.attn_k,
+                    ptr(layout.ctx_act_bf16),
+                    ptr(layout.ctx_k),
+                    n,
+                    kv_dim,
+                    hidden,
+                )?;
+                Self::nvfp4_prefill(
+                    session,
+                    layer.attn_v,
+                    ptr(layout.ctx_act_bf16),
+                    ptr(layout.ctx_v),
+                    n,
+                    kv_dim,
+                    hidden,
+                )?;
+                let ring_off = l as u64 * layout.ring_layer_bytes;
+                let k_ring = ptr(layout.ring_k + ring_off);
+                let v_ring = ptr(layout.ring_v + ring_off);
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, ptr(layout.ctx_k));
+                set_ptr(&mut words, 1, ptr(layout.ctx_v));
+                set_ptr(&mut words, 2, layer.attn_k_norm_weight);
+                set_ptr(&mut words, 3, k_ring);
+                set_ptr(&mut words, 4, v_ring);
+                set_ptr(&mut words, 5, ptr(layout.ctx_pos));
+                set_i32(&mut words, 6, n as i32);
+                set_i32(&mut words, 7, n_kv);
+                set_i32(&mut words, 8, head_dim);
+                set_i32(&mut words, 9, cells);
+                set_f32(&mut words, 10, eps);
+                set_f32(&mut words, 11, theta);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashKvPrepare,
+                    [n as u32, shape.num_kv_heads, 1],
+                    [shape.head_dim, 1, 1],
+                    &mut words,
+                    12,
+                )?;
+            }
+        }
+        if start_pos == 0 || start_pos > self.ring_end || start_pos < self.ring_from {
+            self.ring_from = start_pos;
+        }
+        self.ring_end = start_pos + rows as i64;
+        self.prefill_rows = 0;
+        self.prefill_mask = 0;
+        self.captured_rows = 0;
+        self.capture_mask = 0;
+        Ok(())
+    }
+
     /// 앵커 토큰 뒤 최대 `max_drafts`개의 초안을 DFlash2 5층 순전파로 생성한다.
     pub fn draft(
         &mut self,
@@ -5095,8 +5427,8 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [dyn_dim as u32, b as u32, 1],
-                    [256, 1, 1],
+                    [(dyn_dim as u32).div_ceil(2), 1, 1],
+                    [512, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -5232,7 +5564,7 @@ impl<'a> DflashGpuState<'a> {
                     session,
                     MuseKernelId::DflashAttn,
                     [b as u32, shape.num_q_heads, 1],
-                    [shape.head_dim, 1, 1],
+                    [32, 1, 1],
                     &mut w,
                     13,
                 )?;
@@ -5327,8 +5659,8 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [dyn_dim as u32, b as u32, 1],
-                    [256, 1, 1],
+                    [(dyn_dim as u32).div_ceil(2), 1, 1],
+                    [512, 1, 1],
                     &mut w,
                     6,
                 )?;
@@ -5497,8 +5829,8 @@ impl<'a> DflashGpuState<'a> {
             Self::launch_dflash(
                 session,
                 MuseKernelId::DflashBf16Gemm,
-                [rank as u32, rh as u32, 1],
-                [256, 1, 1],
+                [(rank as u32).div_ceil(2), 1, 1],
+                [512, 1, 1],
                 &mut w,
                 6,
             )?;
@@ -6248,7 +6580,7 @@ mod tests {
             "dflash_attn_kernel",
             "dflash_selector_topk_kernel",
             "dflash_selector_path_kernel",
-            "dflash_bf16_gemm_f32_kernel",
+            "dflash_bf16_gemm_rows_kernel",
         ] {
             assert!(src.contains(sym), "누락 심볼: {sym}");
         }

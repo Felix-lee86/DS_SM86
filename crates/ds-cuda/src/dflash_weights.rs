@@ -654,54 +654,68 @@ impl DflashTensorMap {
             });
         }
 
-        let mut iter = regions.into_iter();
-        let mut next = || -> Result<DflashTensorRegion, DflashWeightsError> {
-            iter.next()
-                .ok_or_else(|| DflashWeightsError::InvalidSpec("DFlash 텐서 매핑 부족".into()))
+        // 텐서 목록 순서(교차 배치)에 의존하지 않고 정확한 이름으로 매핑한다.
+        let mut by_name: std::collections::HashMap<String, DflashTensorRegion> = regions
+            .into_iter()
+            .map(|region| (region.name.clone(), region))
+            .collect();
+        let mut take = |name: &str| -> Result<DflashTensorRegion, DflashWeightsError> {
+            by_name.remove(name).ok_or_else(|| {
+                DflashWeightsError::InvalidSpec(format!("DFlash 텐서 매핑 누락: {name}"))
+            })
         };
         let fc_weights = [
-            next()?, next()?, next()?, next()?, next()?,
+            take("dflash.fc.0.weight")?,
+            take("dflash.fc.1.weight")?,
+            take("dflash.fc.2.weight")?,
+            take("dflash.fc.3.weight")?,
+            take("dflash.fc.4.weight")?,
         ];
         let fc_scales = [
-            next()?, next()?, next()?, next()?, next()?,
+            take("dflash.fc.0.scale")?,
+            take("dflash.fc.1.scale")?,
+            take("dflash.fc.2.scale")?,
+            take("dflash.fc.3.scale")?,
+            take("dflash.fc.4.scale")?,
         ];
-        let hidden_norm = next()?;
-        let norm = next()?;
-        let selector_hidden = next()?;
-        let selector_pred = next()?;
-        let selector_succ = next()?;
+        let hidden_norm = take("dflash.hidden_norm.weight")?;
+        let norm = take("dflash.norm.weight")?;
+        let selector_hidden = take("dflash.selector.hidden.weight")?;
+        let selector_pred = take("dflash.selector.pred")?;
+        let selector_succ = take("dflash.selector.succ")?;
         let mut layers = Vec::with_capacity(spec.layers as usize);
         for layer_index in 0..spec.layers {
+            let p = format!("dflash.blk.{layer_index}.");
             layers.push(DflashLayerRegions {
                 layer_index,
-                attn_norm: next()?,
-                post_attention_norm: next()?,
-                attn_q_norm: next()?,
-                attn_k_norm: next()?,
-                attn_conv_base: next()?,
-                attn_conv_weight: next()?,
-                ffn_conv_base: next()?,
-                ffn_conv_weight: next()?,
-                attn_q: next()?,
-                attn_q_scale: next()?,
-                attn_k: next()?,
-                attn_k_scale: next()?,
-                attn_v: next()?,
-                attn_v_scale: next()?,
-                attn_output: next()?,
-                attn_output_scale: next()?,
-                ffn_gate: next()?,
-                ffn_gate_scale: next()?,
-                ffn_up: next()?,
-                ffn_up_scale: next()?,
-                ffn_down: next()?,
-                ffn_down_scale: next()?,
+                attn_norm: take(&format!("{p}attn_norm.weight"))?,
+                post_attention_norm: take(&format!("{p}post_attention_norm.weight"))?,
+                attn_q_norm: take(&format!("{p}attn_q_norm.weight"))?,
+                attn_k_norm: take(&format!("{p}attn_k_norm.weight"))?,
+                attn_conv_base: take(&format!("{p}attn_conv.base"))?,
+                attn_conv_weight: take(&format!("{p}attn_conv.weight"))?,
+                ffn_conv_base: take(&format!("{p}ffn_conv.base"))?,
+                ffn_conv_weight: take(&format!("{p}ffn_conv.weight"))?,
+                attn_q: take(&format!("{p}attn_q.weight"))?,
+                attn_q_scale: take(&format!("{p}attn_q.scale"))?,
+                attn_k: take(&format!("{p}attn_k.weight"))?,
+                attn_k_scale: take(&format!("{p}attn_k.scale"))?,
+                attn_v: take(&format!("{p}attn_v.weight"))?,
+                attn_v_scale: take(&format!("{p}attn_v.scale"))?,
+                attn_output: take(&format!("{p}attn_output.weight"))?,
+                attn_output_scale: take(&format!("{p}attn_output.scale"))?,
+                ffn_gate: take(&format!("{p}ffn_gate.weight"))?,
+                ffn_gate_scale: take(&format!("{p}ffn_gate.scale"))?,
+                ffn_up: take(&format!("{p}ffn_up.weight"))?,
+                ffn_up_scale: take(&format!("{p}ffn_up.scale"))?,
+                ffn_down: take(&format!("{p}ffn_down.weight"))?,
+                ffn_down_scale: take(&format!("{p}ffn_down.scale"))?,
             });
         }
-        if iter.next().is_some() {
-            return Err(DflashWeightsError::InvalidSpec(
-                "예상보다 많은 DFlash 텐서 매핑".into(),
-            ));
+        if let Some((extra, _)) = by_name.into_iter().next() {
+            return Err(DflashWeightsError::InvalidSpec(format!(
+                "예상보다 많은 DFlash 텐서 매핑: {extra}"
+            )));
         }
         Ok(Self {
             spec,
@@ -1349,6 +1363,16 @@ mod tests {
             }
         }
         assert_eq!(names.len(), 125);
+        for j in 0..5 {
+            assert_eq!(map.fc_weights[j].name, format!("dflash.fc.{j}.weight"));
+            assert_eq!(map.fc_scales[j].name, format!("dflash.fc.{j}.scale"));
+            assert_eq!(map.fc_weights[j].storage, DflashTensorStorage::NvFp4);
+            assert_eq!(map.fc_scales[j].storage, DflashTensorStorage::F32);
+            assert_eq!(map.fc_weights[j].role, DflashWeightRole::FcWeight(j as u32));
+            assert_eq!(map.fc_scales[j].role, DflashWeightRole::FcScale(j as u32));
+            assert!(map.fc_weights[j].byte_len > 4);
+            assert_eq!(map.fc_scales[j].byte_len, 4);
+        }
 
         let absent_path = build_synthetic_pack(spec, Some("dflash.fc.0.weight"), "absent");
         let absent_pack = WeightPack::open(&absent_path).expect("absent 팩 열기");

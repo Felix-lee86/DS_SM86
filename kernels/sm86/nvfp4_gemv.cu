@@ -158,19 +158,26 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
     }
 }
 
-// 순차 프리필 M<=64. 워프당 W 16행 × X 64행을 FP32 누산한다.
+// 순차 프리필 M<=64. 워프당 W 16행 × X 8*NB행을 FP32 누산한다.
+// 실제 M에 맞는 NB 타일만 컴파일 타임 언롤로 실행한다(나머지 MMA 생략).
 // 각 4레인이 K 32개를 8개씩 읽고 양쪽 피연산자의 K 순서를 똑같이
 // 바꿔 두 번의 MMA로 소비한다. 마지막 청크의 빈 행은 읽거나 쓰지 않는다.
 // `Softcap=true`이면 LM-head용으로 출력에 소프트캡을 적용한다.
-template <bool Softcap>
-__device__ __forceinline__ void prefill_m64_impl(
+struct PrefillShared {
+    __nv_bfloat162 pairs[256];
+    __nv_bfloat162 scale[128];
+    float partial[8][8][4][32];
+};
+
+template <int NB, bool Softcap>
+__device__ __forceinline__ void prefill_m_tiled_impl(
+    PrefillShared* sh,
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    if (m < 1 || m > 64 || (k & 31) || (n & 15)) return;
-    __shared__ __nv_bfloat162 pairs[256], scale[128];
-    init_pairs(pairs, scale);
+    static_assert(NB >= 1 && NB <= 8, "NB range");
+    init_pairs(sh->pairs, sh->scale);
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 16;
     const int warp = threadIdx.x >> 5;
@@ -178,22 +185,22 @@ __device__ __forceinline__ void prefill_m64_impl(
     if (row >= n) return;
     const int r = lane >> 2;
     const int c = lane & 3;
-    float acc[8][4] = {};
+    float acc[NB][4] = {};
     for (int j = 4*warp + c; j < k / 8; j += 4*warps) {
         unsigned a[2][4];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int idx = (row + r + i*8) * (k / 8) + j;
             const unsigned w = __ldg(reinterpret_cast<const unsigned*>(packed) + idx);
-            const __nv_bfloat162 sc = scale[__ldg(scales + (idx >> 1)) & 127];
+            const __nv_bfloat162 sc = sh->scale[__ldg(scales + (idx >> 1)) & 127];
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const __nv_bfloat162 v = __hmul2(pairs[(w >> (8*t)) & 255], sc);
+                const __nv_bfloat162 v = __hmul2(sh->pairs[(w >> (8*t)) & 255], sc);
                 a[i][t] = __bfloat16_as_ushort(v.x) | (unsigned(__bfloat16_as_ushort(v.y)) << 16);
             }
         }
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
+        for (int b = 0; b < NB; ++b) {
             const int token = b*8 + r;
             const uint4 x4 = token < m
                 ? __ldg(reinterpret_cast<const uint4*>(x) + token * (k / 8) + j)
@@ -211,9 +218,9 @@ __device__ __forceinline__ void prefill_m64_impl(
     }
     // K를 8분할해 N이 작은 Down/K/V 투영도 병렬화한다.
     // 워프가 쓴 32개 레인 값을 연속해서 읽어 별도 축소 커널을 피한다.
-    __shared__ float partial[warps][8][4][32];
+    float (*partial)[8][4][32] = sh->partial;
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < NB; ++b) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             partial[warp][b][i][lane] = acc[b][i];
@@ -232,12 +239,31 @@ __device__ __forceinline__ void prefill_m64_impl(
     }
 }
 
+template <bool Softcap>
+__device__ __forceinline__ void prefill_m64_impl(
+    PrefillShared* sh,
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    if (m < 1 || m > 64 || (k & 31) || (n & 15)) return;
+    if (m <= 8) prefill_m_tiled_impl<1, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 16) prefill_m_tiled_impl<2, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 24) prefill_m_tiled_impl<3, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 32) prefill_m_tiled_impl<4, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 40) prefill_m_tiled_impl<5, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 48) prefill_m_tiled_impl<6, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 56) prefill_m_tiled_impl<7, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+    else prefill_m_tiled_impl<8, Softcap>(sh, packed, scales, x, out, m, n, k, tensor_scale);
+}
+
 extern "C" __global__ void nvfp4_prefill_m64_kernel(
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    prefill_m64_impl<false>(packed, scales, x, out, m, n, k, tensor_scale);
+    __shared__ PrefillShared sh;
+    prefill_m64_impl<false>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 // M17 배치 LM-head 전용 m64 경로(그리드 `vocab/16`). 동일 ABI에 소프트캡 적용.
@@ -246,7 +272,122 @@ extern "C" __global__ void nvfp4_lm_head_m64_softcap_kernel(
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    prefill_m64_impl<true>(packed, scales, x, out, m, n, k, tensor_scale);
+    __shared__ PrefillShared sh;
+    prefill_m64_impl<true>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
+}
+
+// ------------------------------------------------------------------ N32 타일(출력 32행/블록)
+// 기존 N16 타일은 활성 x를 출력 16행마다 다시 읽어 L2 트래픽이 컸다. 블록이
+// 출력 32행을 동시에 계산해 x를 한 번만 소비한다(학습 M<=24 검증·드래프터용).
+template <int NB>
+struct PrefillSharedN32 {
+    __nv_bfloat162 pairs[256];
+    __nv_bfloat162 scale[128];
+    float partial[2][8][NB][4][32];
+};
+
+template <int NB, bool Softcap>
+__device__ __forceinline__ void prefill_n32_impl(
+    PrefillSharedN32<NB>* sh,
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    init_pairs(sh->pairs, sh->scale);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+    const int rowA = blockIdx.x * 32;
+    const int rowB = rowA + 16;
+    float accA[NB][4] = {};
+    float accB[NB][4] = {};
+#pragma unroll 2
+    for (int j = 4 * warp + c; j < k / 8; j += 32) {
+        unsigned aA[2][4], aB[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idxA = (rowA + r + i * 8) * (k / 8) + j;
+            const int idxB = (rowB + r + i * 8) * (k / 8) + j;
+            const unsigned wA = __ldg(reinterpret_cast<const unsigned*>(packed) + idxA);
+            const unsigned wB = __ldg(reinterpret_cast<const unsigned*>(packed) + idxB);
+            const __nv_bfloat162 scA = sh->scale[__ldg(scales + (idxA >> 1)) & 127];
+            const __nv_bfloat162 scB = sh->scale[__ldg(scales + (idxB >> 1)) & 127];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const __nv_bfloat162 vA = __hmul2(sh->pairs[(wA >> (8 * t)) & 255], scA);
+                const __nv_bfloat162 vB = __hmul2(sh->pairs[(wB >> (8 * t)) & 255], scB);
+                aA[i][t] = __bfloat16_as_ushort(vA.x) | (unsigned(__bfloat16_as_ushort(vA.y)) << 16);
+                aB[i][t] = __bfloat16_as_ushort(vB.x) | (unsigned(__bfloat16_as_ushort(vB.y)) << 16);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int token = b * 8 + r;
+            const uint4 x4 = token < m
+                ? __ldg(reinterpret_cast<const uint4*>(x) + token * (k / 8) + j)
+                : make_uint4(0, 0, 0, 0);
+            const unsigned u[] = {x4.x, x4.y, x4.z, x4.w};
+#pragma unroll
+            for (int t = 0; t < 4; t += 2) {
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(accA[b][0]), "+f"(accA[b][1]), "+f"(accA[b][2]), "+f"(accA[b][3])
+                    : "r"(aA[0][t]), "r"(aA[1][t]), "r"(aA[0][t + 1]), "r"(aA[1][t + 1]),
+                      "r"(u[t]), "r"(u[t + 1]));
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(accB[b][0]), "+f"(accB[b][1]), "+f"(accB[b][2]), "+f"(accB[b][3])
+                    : "r"(aB[0][t]), "r"(aB[1][t]), "r"(aB[0][t + 1]), "r"(aB[1][t + 1]),
+                      "r"(u[t]), "r"(u[t + 1]));
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sh->partial[0][warp][b][i][lane] = accA[b][i];
+            sh->partial[1][warp][b][i][lane] = accB[b][i];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int token = warp * 8 + 2 * c + (i & 1);
+        if (token >= m) continue;
+        float sumA = 0.0f, sumB = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sumA += sh->partial[0][w][warp][i][lane];
+            sumB += sh->partial[1][w][warp][i][lane];
+        }
+        const int64_t o = static_cast<int64_t>(token) * n + r + (i >> 1) * 8;
+        const float yA = sumA * tensor_scale;
+        const float yB = sumB * tensor_scale;
+        out[o + rowA] = Softcap ? lm_head_softcap(yA) : yA;
+        out[o + rowB] = Softcap ? lm_head_softcap(yB) : yB;
+    }
+}
+
+extern "C" __global__ void nvfp4_prefill_m16_n32_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    if (m < 1 || m > 16 || (k & 31) || (n & 31)) return;
+    __shared__ PrefillSharedN32<2> sh;
+    prefill_n32_impl<2, false>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
+}
+
+extern "C" __global__ void nvfp4_lm_head_m16_n32_softcap_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    if (m < 1 || m > 16 || (k & 31) || (n & 31)) return;
+    __shared__ PrefillSharedN32<2> sh;
+    prefill_n32_impl<2, true>(&sh, packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 // M=1..32 소형 배치(DFlash2 M=17 검증창 포함) 전용 W4A16 MMA 커널.

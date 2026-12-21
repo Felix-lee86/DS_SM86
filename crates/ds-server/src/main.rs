@@ -938,10 +938,15 @@ fn load_engine(
                 if basalt.header().format_version == ds_core::basalt_pack::FORMAT_VERSION_V2 =>
             {
                 match engine.load_muse_vram_weights(pack_ref) {
-                    Ok(()) => eprintln!(
-                        "Muse .basalt v2 가중치 VRAM 업로드 완료: {} B",
-                        engine.vram_weights_bytes()
-                    ),
+                    Ok(()) => {
+                        eprintln!(
+                            "Muse .basalt v2 가중치 VRAM 업로드 완료: {} B",
+                            engine.vram_weights_bytes()
+                        );
+                        if let Err(err) = engine.warmup_gpu_decode() {
+                            eprintln!("Muse GPU 워밍업 경고(무시하고 계속): {err}");
+                        }
+                    }
                     Err(err) => {
                         eprintln!(
                             "Muse VRAM 가중치 업로드 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
