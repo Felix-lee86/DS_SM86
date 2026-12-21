@@ -1,23 +1,31 @@
-# DS_SM86 HANDOFF (2026-12-21, feat/realtime-sse-streaming)
+# DS_SM86 HANDOFF (2026-12-21, feat/gpu-topkp-rejection-sampling)
 
 ## 1. 현재 상태
-- **완료 (브랜치 `feat/realtime-sse-streaming`):**
-  - **엔진 스트리밍 콜백 (`crates/ds-models`):** `run_completion_with_callback`/`run_completion_streaming`/`generate_with_callback`이 확정 텍스트 조각마다 `FnMut(&str) -> bool` 콜백을 호출. `false` 반환 시 디코드 루프 즉시 중단, `ScopeDropGuard`로 GPU 스트림 동기화·KV/DFlash2 상태 정리. 비스트림 `run_completion`은 콜백 `|_| true`로 동일 경로 재사용.
-  - **실시간 SSE (`crates/ds-server`):** `/v1/chat/completions`·`/v1/messages`의 `stream:true`가 `mpsc::channel(64)` + `spawn_blocking` 워커의 `blocking_send`로 토큰 조각을 즉시 전송. 응답은 `ReceiverStream`으로 수신 즉시 flush, 종료 시 finish_reason/stop_reason 이벤트와 `data: [DONE]` 전송. 수신자 drop 시 `blocking_send` 실패 → 콜백 `false` → 즉시 중단·permit 반환.
-  - **안전장치 유지:** 전역 `Semaphore(1)`, 대기열 상한 429, `DS_REQUEST_TIMEOUT_SECS`(스트리밍 워커는 콜백에서 잔여 시간 검사), 요청별 `max_tokens` 복원, 샘플러 파라미터 연결 유지.
-  - **테스트 추가:** 엔진 점진 콜백/조기 중단·세션 정리, ds-server chat/messages SSE 이벤트 순서·`[DONE]` 검증.
-  - **검증:** 로컬 `cargo test --workspace --offline` 전 크레이트 **333 PASS** (90+156+59+2+26), 컴파일 경고 0(nvcc mock 안내만 환경 출력).
-- **진행 중:** 없음(작업 커밋·푸시 후 worktree 정리 예정).
+- **완료 (브랜치 `feat/gpu-topkp-rejection-sampling`):**
+  - **GPU Top-K/Top-P + 거절 샘플링 커널 (`kernels/sm86/embed_lmhead.cu`):**
+    - `lm_head_sample_topkp_f32_kernel`(grid=rows, block=256): temperature 스케일 → 정확 Top-K(1..64) → Softmax → Top-P(0<top_p<=1) → SplitMix64(seed^step^row) RNG.
+    - 드래프터 점질량 초안은 `p(draft_id)` 확률로 수락, 거절 시 draft 제외 잔여 분포에서 재샘플링(통계적 무손실). 보너스 행은 타깃 분포 샘플링.
+    - `lm_head_topkp_finalize_kernel`이 접두 수락 개수를 68B 출력 17번째 슬롯에 기록.
+    - 서버 `nvcc -O3 -arch=sm_86 -cubin -Xptxas -v`: **spill 0 B**, 37 regs, 정적 smem 848B + 동적 비트셋 25,264B.
+    - `cubin_registry.rs`/`lib.rs`/`embed_ref.rs`: 신규 `KernelId` 2종 등록, CPU 참조 구현·런치 계산기·경계/분포/KL/무손실 몬테카를로 테스트 추가.
+  - **세션/엔진 연동 (`muse_gpu_exec.rs`, `engine.rs`, `spec_decode.rs`):**
+    - `gpu_topkp_sampling_supported`: `temp>0` + `1<=top_k<=64` + `0<top_p<=1.0`.
+    - RNG(seed/step) 16B + 샘플 설정(top_k/temp/top_p) 16B 선할당 디바이스 버퍼를 매 스텝 H2D 갱신 → `verify_graph` 재캡처 없이 재생.
+    - 검증창/단일 토큰/프리필 마지막 토큰 모두 GPU 샘플링 + 68B Pinned D2H(13MB 로짓 D2H 제거).
+    - verify_graph는 argmax/topkp 모드 전환 시 1회만 재캡처(`verify_graph_topkp` 추적).
+    - `top_k==0`/`top_k>64`/`top_p` 범위 밖/`DS_DEBUG_LOGITS=1`은 기존 호스트 샘플링으로 안전 폴백.
+  - **검증:** `cargo test --workspace --offline` 전 크레이트 **340 PASS**(90+161+61+2+26), Rust 경고 0. `crates/ds-server` 미수정.
 
 ## 2. 확정된 결정
-- 콜백 반환형은 `FnMut(&str) -> bool`; `false`는 클라이언트 단절/취소/타임아웃 신호로 통일.
-- 스트리밍 워커는 `spawn_blocking` 안에서 `blocking_send`(backpressure) 사용, SSE 응답은 `mpsc::Receiver<Event>`를 `ReceiverStream`으로 직접 소비해 일괄 버퍼링(`tokio_stream::iter`) 제거.
-- Anthropic `/v1/messages`는 기존 프로토콜 이벤트(`message_start`→`content_block_delta`→`content_block_stop`→`message_delta`→`message_stop`)를 유지하고 종료에 `data: [DONE]`을 추가.
-- 비스트림 경로는 `run_completion_guarded`의 타임아웃/상태 코드 동작을 그대로 유지.
+- Top-K/Top-P GPU 경로는 Top-K 1..64만 정확 지원. `top_k==0`(비활성)이나 `>64`는 호스트 폴백.
+- 거절 샘플링은 DFlash2 드래프터가 결정론적/점질량 초안을 내는 구조에 맞춰 `q=δ_draft`로 정규화: 수락확률 `p(draft)`, 거절 시 `p`에서 draft만 제외 후 정규화.
+- 68B 출력 슬롯 레이아웃: `[0..15]` 행별 토큰 ID + `[16]` 접두 수락 개수(기존 `argmax_dev`/`argmax_pinned` 68B 재사용).
+- 구성(온도/top_k/top_p)은 그래프 인자가 아닌 16B 디바이스 버퍼로 전달해 요청 간 설정 변경도 재캡처 없이 재생.
+- `DS_DEBUG_LOGITS=1`은 진단용 기존 호스트 로짓 경로 유지.
 
 ## 3. 실패한 시도 (재시도 금지)
-- (해당 없음 — 이번 작업에서 시도 실패한 접근 없음.)
+- (해당 없음 — 컴파일/테스트 실패는 참조 테스트 입력 행 수 누락 2건 수정으로 해소.)
 
 ## 4. 다음 할 일
-- Linux RTX 3090에서 실요청 `stream:true`로 TTFT/토큰 간격 및 클라이언트 중도 단절 시 permit 반환 실측.
-- `temp > 0` GPU Top-K/Top-P + 거절 샘플링(기존 1순위 성능 과제), 1-슬롯 Prefix Caching(4순위) 착수.
+- Linux RTX 3090에서 `DS_SPEC_DECODE=1` + `temperature=0.6, top_p=0.95, top_k=40` 실요청으로 `verify_graph` 캡처/재생, 68B D2H, Decode `37 → 110~150+ tok/s` 및 수락률/정확도 실측.
+- `DS_DEBUG_SPEC=1`로 창별 수락률·draft_ms·verify_ms 확인, 필요 시 Top-K 선택 패스 성능 튜닝(현재 40패스 비트셋 스캔).

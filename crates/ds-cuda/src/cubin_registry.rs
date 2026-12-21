@@ -47,10 +47,12 @@ pub enum KernelId {
     Nvfp4MmaM16Bf16 = 15,
     Nvfp4MmaM16Bf16Softcap = 16,
     FlashAttn2PrefillBf16 = 17,
+    LmHeadSampleTopkpF32 = 18,
+    LmHeadTopkpFinalize = 19,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 18;
+pub const KERNEL_COUNT: usize = 20;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -175,6 +177,18 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "flash_attn2_sm86",
         symbol: "flash_attn2_prefill_bf16_kernel",
     },
+    KernelSpec {
+        id: KernelId::LmHeadSampleTopkpF32,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "lm_head_sample_topkp_f32_kernel",
+    },
+    KernelSpec {
+        id: KernelId::LmHeadTopkpFinalize,
+        source_file: "embed_lmhead.cu",
+        artifact_stem: "embed_lmhead",
+        symbol: "lm_head_topkp_finalize_kernel",
+    },
 ];
 
 impl KernelId {
@@ -198,6 +212,8 @@ impl KernelId {
         KernelId::Nvfp4MmaM16Bf16,
         KernelId::Nvfp4MmaM16Bf16Softcap,
         KernelId::FlashAttn2PrefillBf16,
+        KernelId::LmHeadSampleTopkpF32,
+        KernelId::LmHeadTopkpFinalize,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
