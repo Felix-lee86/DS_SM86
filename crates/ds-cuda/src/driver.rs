@@ -189,8 +189,10 @@ type FnCuMemAlloc = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 type FnCuMemFree = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
 type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult;
 type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CUresult;
-type FnCuMemcpyAsync =
+type FnCuMemcpyHtoDAsync =
     unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult;
+type FnCuMemcpyDtoHAsync =
+    unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult;
 type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
@@ -236,8 +238,8 @@ struct DriverSymbols {
     cu_mem_free_v2: FnCuMemFree,
     cu_mem_host_alloc: FnCuMemHostAlloc,
     cu_mem_free_host: FnCuMemFreeHost,
-    cu_memcpy_htod_async_v2: FnCuMemcpyAsync,
-    cu_memcpy_dtoh_async_v2: FnCuMemcpyAsync,
+    cu_memcpy_htod_async_v2: FnCuMemcpyHtoDAsync,
+    cu_memcpy_dtoh_async_v2: FnCuMemcpyDtoHAsync,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_synchronize: FnCuStreamSynchronize,
     cu_stream_destroy_v2: FnCuStreamDestroy,
@@ -311,12 +313,12 @@ impl DriverSymbols {
             cu_memcpy_htod_async_v2: load_symbol!(
                 library,
                 "cuMemcpyHtoDAsync_v2",
-                FnCuMemcpyAsync
+                FnCuMemcpyHtoDAsync
             ),
             cu_memcpy_dtoh_async_v2: load_symbol!(
                 library,
                 "cuMemcpyDtoHAsync_v2",
-                FnCuMemcpyAsync
+                FnCuMemcpyDtoHAsync
             ),
             cu_stream_create: load_symbol!(
                 library,
@@ -609,6 +611,35 @@ impl CudaDriver {
         )
     }
 
+    /// `cuMemcpyDtoHAsync_v2` — 원시 디바이스 주소(아레나 서브영역 등)에서 호스트로 비동기 복사.
+    pub fn memcpy_d2h_async_at(
+        &self,
+        dst: &mut [u8],
+        src: CUdeviceptr,
+        stream: &CudaStream<'_>,
+    ) -> CudaResult<()> {
+        self.ensure_same_driver(stream.driver)?;
+        if src == 0 {
+            return Err(CudaError::InvalidArgument(
+                "memcpy_d2h_async_at src가 0입니다".into(),
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        check(
+            "cuMemcpyDtoHAsync_v2",
+            unsafe {
+                (self.symbols.cu_memcpy_dtoh_async_v2)(
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    src,
+                    dst.len(),
+                    stream.handle,
+                )
+            },
+        )
+    }
+
     /// `cuMemcpyDtoHAsync_v2` — 디바이스 버퍼 → 호스트 슬라이스 비동기 복사.
     pub fn memcpy_d2h_async(
         &self,
@@ -631,8 +662,8 @@ impl CudaDriver {
             "cuMemcpyDtoHAsync_v2",
             unsafe {
                 (self.symbols.cu_memcpy_dtoh_async_v2)(
-                    src.ptr,
                     dst.as_mut_ptr().cast::<c_void>(),
+                    src.ptr,
                     dst.len(),
                     stream.handle,
                 )
@@ -1204,5 +1235,45 @@ mod tests {
         assert_eq!(StreamCaptureMode::default(), StreamCaptureMode::ThreadLocal);
         assert_eq!(StreamCaptureMode::Global as u32, 0);
         assert_eq!(StreamCaptureMode::Relaxed as u32, 2);
+    }
+
+    #[test]
+    fn d2h_copy_reads_device_bytes_into_host_buffer() {
+        let Ok(driver) = CudaDriver::load() else {
+            return; // CUDA 드라이버가 없는 CI/로컬에서는 건너뜀
+        };
+        if driver.init().is_err() || driver.device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(device) = driver.device(0) else {
+            return;
+        };
+        let Ok(context) = driver.primary_ctx_retain(device) else {
+            return;
+        };
+        if driver.ctx_set_current(context).is_err() {
+            let _ = driver.primary_ctx_release(device);
+            return;
+        }
+        let result = (|| -> CudaResult<()> {
+            let buf = driver.mem_alloc(16)?;
+            let pattern: [u8; 16] = [
+                0x51, 0x5F, 0x06, 0x56, 0x1E, 0x56, 0x76, 0x12,
+                0x81, 0x9A, 0x03, 0x44, 0x55, 0x66, 0x77, 0x88,
+            ];
+            let stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            let mut via_raw = [0u8; 16];
+            let mut via_buf = [0u8; 16];
+            driver.memcpy_h2d_async(&buf, &pattern, &stream)?;
+            driver.memcpy_d2h_async_at(&mut via_raw, buf.as_raw(), &stream)?;
+            driver.memcpy_d2h_async(&mut via_buf, &buf, &stream)?;
+            driver.stream_synchronize(&stream)?;
+            assert_eq!(via_raw, pattern, "DtoH 원시 포인터 인자 순서 회귀");
+            assert_eq!(via_buf, pattern, "DtoH 버퍼 인자 순서 회귀");
+            Ok(())
+        })();
+        let _ = driver.ctx_set_current(context);
+        let _ = driver.primary_ctx_release(device);
+        result.expect("CUDA DtoH 왕복");
     }
 }

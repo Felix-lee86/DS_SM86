@@ -1,21 +1,22 @@
-# HANDOFF — Muse 30B 실GPU 수치 정합성 감사·수정
+# HANDOFF — Muse 30B 첫 디코드 로짓 0 원인 추적·수정
 
 ## 현재 상태
-- 브랜치 `feat/phase4-muse-numeric-diag`: `U+FFFD 16개` 원인 감사 및 수정 완료.
-- (a) `max_tokens=32`가 16으로 잘린 원인: `ds-server`가 요청 `max_tokens`를 무시하고 `InferenceEngine` 기본 `max_new_tokens=16`을 사용. 서버가 `max_tokens`/`max_completion_tokens`를 요청별로 적용하도록 수정(미지정 시 기존 기본값 유지).
-- (b) `.basalt` v2 `NVFP4_PLANES` scale은 128행×4그룹 타일인데 커널/로더가 row-major로 오독. `muse_weights.rs` VRAM 업로드 시 1회 `untile_nvfp4_scales`로 선형화하고, `embed_lmhead.cu`의 UE4M3 scale sign bit 마스크 누락 수정.
-- (c) `launch_layer` 누락·불일치 수정: Q/G/K/V 분할(G는 `q_dim` 행 오프셋), sigmoid 어텐션 게이트, prefixed/post `(1+w)` centered RMSNorm, post norm + residual add, BF16 FFN pre-norm/Gate/Up/SwiGLU 경로(기존 `RmsNormToI8` BF16 오입력·`SwiGLU i8` INT32 오입력 제거), `swiglu_out` 크기를 `intermediate*2`로 수정, `rope_theta=500000`.
-- (d) `DS_DEBUG_LOGITS=1` 시 첫 GPU 디코드 스텝의 `top5_token_ids`, `logits_min/max`, `nan_count`, `token_id`, `decoded`를 stderr 1줄 로깅.
-- `cargo test --workspace --offline`: 전 크레이트 PASS(ds-core 86, ds-cuda 121, ds-models 25, ds-pack 2, ds-server 15).
+- 브랜치 `fix/muse-zero-logits-trace`: 실 GPU 첫 디코드 로짓 전부 `0.0` 원인 발견·수정·검증 완료.
+- 원인: `ds-cuda/src/driver.rs`의 `cuMemcpyDtoHAsync_v2` 래퍼가 HtoD용 typedef/인자 순서(`CUdeviceptr, *const c_void`)를 그대로 사용해 **dst 호스트 포인터와 src 디바이스 포인터가 뒤집혀 호출**됨. 결과적으로 D2H가 아니라 호스트의 0 버퍼를 디바이스로 H2D 복사했고, `logits_host`는 초기 0 그대로 남아 모든 로짓이 0이 됨.
+- 수정: `FnCuMemcpyDtoHAsync = fn(*mut c_void, CUdeviceptr, usize, CUstream)` 별도 타입 도입 및 `memcpy_d2h_async`/`memcpy_d2h_async_at` 인자 순서 교정.
+- 진단 보강: `DS_DEBUG_LOGITS=1` 첫 디코드 스텝에서 `after_embed`, `after_layer0`, `after_layer51`, `after_final_norm` 각각 `first4/min/max/nonzero` 1줄 stderr 출력. CUDA D2H 원시 주소 복사 추가, BF16 통계 순수 디코더 단위 테스트 추가.
+- 실 GPU(RTX 3090, Muse `.basalt` v2) 검증: 첫 디코드 로짓 `min=-68.055878 max=72.055634 nan=0 top5=[1428,122,147001,5393,141085]`, 4단계 trace 모두 nonzero(임베딩 6103/6656, layer0/51/final_norm 6656/6656), 응답 정상 생성.
+- `cargo test --workspace --offline`: 전 크레이트 PASS(ds-core 86, ds-cuda 123, ds-models 25, ds-pack 2, ds-server 15).
 
 ## 확정된 결정
-- NVFP4 scale 타일 처리는 로더 경계에서 1회 row-major 선형화(KISS). 기존 커널/CPU 참조의 row-major 계약을 유지하고 Q/G/K/V 행 스택은 128행 정렬 오프셋을 그대로 사용.
-- Muse 레이어는 BF16 활성으로 coherent 하게 연결: centered pre-norm → Q/G/K/V GEMV → attn sigmoid gate → O → post_attention_norm(centered, `post_norm_eps=1e-8`)+residual → centered FFN norm → Gate/Up → BF16 SwiGLU → Down → post_ffw_norm(centered, `post_norm_eps=1e-8`)+residual.
-- 새 커널 심볼: `rmsnorm_bf16_centered_kernel`, `residual_add_rmsnorm_centered_bf16_kernel`, `swiglu_bf16_kernel`, `attn_gate_bf16_kernel`.
+- HtoD/DtoH 비동기 심볼 타입을 분리해 ABI 인자 순서를 타입으로 강제한다.
+- 디버그 통계는 `DS_DEBUG_LOGITS=1`일 때만 동작하며 추론 기본 경로 할당/동작에는 영향 없음.
+- 실 GPU 검증은 서버 작업트리에 패치 적용·빌드·HTTP 요청 후 원복했고, 정식 반영은 로컬 커밋/push로 진행.
 
 ## 실패한 시도
-- 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 cubin 재컴파일·실 GPU 검증은 미수행(mock 테스트만 통과).
+- 로컬 Windows에는 nvcc/CUDA 드라이버가 없어 실 GPU 검증은 Linux 서버에서 수행.
+- 디버그 초기 버전이 깨진 `memcpy_d2h_async_at`를 사용해 readback 시 디바이스 버퍼를 0으로 덮어썼음(동일 원인); DtoH 수정 후 정상.
 
 ## 다음 할 일
-- Linux RTX 3090에서 `scripts/build_sm86_cubins.sh`로 4개 신규 커널 포함 cubin 재빌드 후 실 `.basalt` v2로 E2E 검증.
-- 잔여 정합성 리스크(이번 5파일 범위 밖/후속): attention `q_scale=3.87` 스케일 적용, `output_multiplier`/`final_logit_softcapping` 적용, FP32 residual, `output_norm` centered 여부 확인, Muse 채팅 템플릿/토크나이저 정합성.
+- push된 `fix/muse-zero-logits-trace` PR 생성/머지 후 서버 배포.
+- 후속 정합성(이번 범위 밖): `output_norm` centered 여부, `output_multiplier`/softcapping, attention `q_scale`, 샘플링 품질 튜닝.

@@ -827,7 +827,7 @@ impl InferenceEngine {
                     );
                     *debug_logits_logged = true;
                 }
-                run_muse_gpu_token(gpu, plan, next_token, position)?;
+                run_muse_gpu_token(gpu, plan, next_token, position, debug_env)?;
                 state.committed_kv_len = state
                     .committed_kv_len
                     .checked_add(1)
@@ -884,7 +884,7 @@ impl InferenceEngine {
                 let position = start_pos
                     .checked_add(offset as u32)
                     .ok_or_else(|| EngineError::InvalidConfig("프리필 토큰 위치 오버플로".into()))?;
-                run_muse_gpu_token(gpu, plan, token, position)?;
+                run_muse_gpu_token(gpu, plan, token, position, false)?;
             }
         } else {
             let position = end.saturating_sub(1) as u32;
@@ -1202,6 +1202,7 @@ fn run_muse_gpu_token(
     plan: &MuseExecutionPlan,
     token_id: u32,
     position: u32,
+    debug_trace: bool,
 ) -> Result<()> {
     if !gpu.weights_loaded() {
         return Err(EngineError::Gpu("Muse VRAM 가중치 미적재".into()));
@@ -1275,6 +1276,13 @@ fn run_muse_gpu_token(
             )
             .map_err(|err| EngineError::Gpu(format!("Muse GPU 임베딩 룩업 실패: {err}")))?;
     }
+    if debug_trace {
+        let stats = gpu
+            .session
+            .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+            .map_err(|err| EngineError::Gpu(format!("Muse 디버그 임베딩 통계 실패: {err}")))?;
+        eprintln!("{}", stats.format_line("after_embed"));
+    }
 
     for layer in 0..MUSE_NUM_LAYERS {
         let layer_plan = MuseLayerPlan::from_index(layer);
@@ -1288,6 +1296,22 @@ fn run_muse_gpu_token(
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 레이어 {layer} launch_layer 실패: {err}"))
             })?;
+        if debug_trace && layer == 0 {
+            let stats = gpu
+                .session
+                .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+                .map_err(|err| {
+                    EngineError::Gpu(format!("Muse 디버그 레이어0 통계 실패: {err}"))
+                })?;
+            eprintln!("{}", stats.format_line("after_layer0"));
+        }
+    }
+    if debug_trace {
+        let stats = gpu
+            .session
+            .debug_bf16_stats(bindings0.attn_norm_in, hidden_dim)
+            .map_err(|err| EngineError::Gpu(format!("Muse 디버그 레이어51 통계 실패: {err}")))?;
+        eprintln!("{}", stats.format_line("after_layer51"));
     }
 
     let MuseGpuState {
@@ -1318,6 +1342,13 @@ fn run_muse_gpu_token(
             lm_head_tensor_scale,
         )
         .map_err(|err| EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head 실패: {err}")))?;
+    if debug_trace {
+        let stats = gpu
+            .session
+            .debug_bf16_stats(bindings0.attn_norm_out, hidden_dim)
+            .map_err(|err| EngineError::Gpu(format!("Muse 디버그 최종 norm 통계 실패: {err}")))?;
+        eprintln!("{}", stats.format_line("after_final_norm"));
+    }
     Ok(())
 }
 

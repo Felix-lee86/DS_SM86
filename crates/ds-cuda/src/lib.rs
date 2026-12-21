@@ -116,7 +116,7 @@ pub use ops_ref::{
 };
 pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config, load_default_registry,
-    qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseExecConfig,
+    qgkv_attn_gate_binding, qgkv_projection_bindings, MuseArgSpec, MuseArgType, MuseBf16Stats, MuseExecConfig,
     MuseExecError, MuseGpuExecutor, MuseGpuSession, MuseKernelId, MuseLayerBindings,
     MuseLayerDispatchTrace, MuseLayerKind, MuseLayerPlan, MuseProjBinding, MuseProjection,
     MuseStepTag, MuseStepTrace, MAX_KERNEL_ARGS, MAX_LAYER_STEPS, MUSE_GLOBAL_LAYER_OFFSET,
