@@ -2,8 +2,7 @@
 
 ## 1. 현재 상태
 - **완료 (fix/dflash2-basalt-1to1-parity):** 한국어 수락률 저하의 근본 원인을 basalt 대조로 확정하고 수정했다.
-  - 드래프터 순전파/셀렉터는 basalt와 동일함을 실측으로 확인(같은 위치 pos 204 초안 8토큰 완전 일치).
-    탭 [1,13,25,37,49]·plain RMSNorm·eps 1e-5·θ 5e5·mask 201818·conv 레이아웃·링 커밋 오프셋 모두 정상.
+  - 드래프터 순전파/셀렉터·탭·norm·RoPE·mask·conv·링 오프셋은 basalt와 동일(pos 204 초안 8토큰 일치).
   - 차이는 **검증 구조**: basalt는 단독 창마다 블록 크기(16노드) best-first 트리를 검증하는데,
     우리는 선형 15토큰(기본) 또는 척추 고정형 32노드 DDTree(M=32, verify ~70ms)를 썼다.
 - 수정 내용:
@@ -14,9 +13,7 @@
   - `attn_sm86.cu::tree_attention`: 트리 마스크 검증을 causal_attention과 같은 위치순 워프 분할로 처리
     (창 위치만 조상 셀로 치환). 셀당 __syncthreads 경로 제거 → 16행 트리 verify 45→32.5ms.
   - `MUSE_TREE_VERIFY_GRAPH_ROWS` 32→16(트리 검증 CUDA Graph), 16노드 메타 복사 패닉 수정(engine.rs).
-- 검증: `cargo test --workspace --offline` 392 PASS·경고 0, cubin 10개 spill 0 B.
-- 서버: `:8096` 정식 서빙 재기동 완료(main 72cf4a5, `DS_DDTREE=0`, health 200). GPU1 무접촉.
-  시험 빌드는 별도 클론 `/projects/DS_SM86-parity`(로그 `run/`)에서 수행.
+- 검증: cargo test 392 PASS·경고 0, spill 0 B. `:8096` 재기동 완료(main 72cf4a5, `DS_DDTREE=0`, 200). GPU1 무접촉.
 
 ## 2. 실측 (RTX 3090, 팀장 한국어 에세이 프롬프트, max_tokens 256)
 | 조건 | 수정 전 수락률/tok/s | 수정 후 | basalt(동일 토큰열) |
@@ -24,8 +21,7 @@
 | T=0 | 3.46% / 37.83 | 6.84~7.72% / 44.0~47.2 | 7.67% |
 | C5 | 3.86% / 37.84 | 6.75~7.93% / 43.6~45.3 | 4.79%(min_p 미지원) |
 | C1 | 3.72% / 37.69 | 7.16~7.98% / 44.6~46.2 | 7.10% |
-- 6종(C1) tok/s 전→후: 한국어 37.8→46.6, 영어 44.4→53.0, Python 135.6→182.6, Rust 194.3→213.2,
-  JSON 217.7→228.5, Reasoning 166.9→169.9. HTTP 오류·U+FFFD 0. verify 32~33ms(선형 동일).
+- 6종(C1) tok/s: 한국어 37.8→46.6, 영어 44.4→53.0, Py 135.6→182.6, Rust 194.3→213.2, JSON 217.7→228.5, Reasoning 166.9→169.9(오류·U+FFFD 0, verify 32~33ms).
 - greedy 동일성: JSON·코드 256토큰 선형/M=1과 비트 동일. 한국어는 근소 동점 1곳(81자)에서 갈림
   (basalt도 같은 구간에서 선형과 다르게 진행 → 수치 동점, 결함 아님).
 
