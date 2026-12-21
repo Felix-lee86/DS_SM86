@@ -2916,8 +2916,6 @@ impl<'a> MuseGpuSession<'a> {
         // M17 배치 LM-head도 m64 경로(그리드 vocab/16)와 소프트캡을 사용한다.
         let (lm_symbol, lm_grid_x) = if rows <= 16 && vocab % 32 == 0 {
             ("nvfp4_lm_head_m16_n32_softcap_kernel", vocab / 32)
-        } else if rows <= 24 && vocab % 32 == 0 {
-            ("nvfp4_lm_head_m24_n32_softcap_kernel", vocab / 32)
         } else {
             ("nvfp4_lm_head_m64_softcap_kernel", vocab / 16)
         };
@@ -3962,9 +3960,6 @@ impl<'a> MuseGpuSession<'a> {
                 if rows <= 16 && n_rows % 32 == 0 {
                     symbol_override = Some("nvfp4_prefill_m16_n32_kernel");
                     grid[0] = n_rows / 32;
-                } else if rows <= 24 && n_rows % 32 == 0 {
-                    symbol_override = Some("nvfp4_prefill_m24_n32_kernel");
-                    grid[0] = n_rows / 32;
                 }
             }
         }
@@ -4506,8 +4501,6 @@ impl<'a> DflashGpuState<'a> {
         set_f32(&mut words, 7, binding.tensor_scale);
         let (symbol, grid_x) = if m <= 16 && n % 32 == 0 {
             ("nvfp4_prefill_m16_n32_kernel", (n / 32) as u32)
-        } else if m <= 24 && n % 32 == 0 {
-            ("nvfp4_prefill_m24_n32_kernel", (n / 32) as u32)
         } else {
             (MuseKernelId::Nvfp4PrefillM64.symbol(), (n / 16) as u32)
         };
