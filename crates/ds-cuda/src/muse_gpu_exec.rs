@@ -1593,9 +1593,9 @@ pub struct MuseLayerBindings {
     pub w8a8_act_i8: u64,
     /// W8A8 입력 토큰별 FP32 스케일([M_pad]).
     pub w8a8_act_scale: u64,
-    /// cuBLASLt INT32 GEMM 출력 0([M_pad, N] 열 우선).
+    /// cuBLASLt INT32 GEMM 출력 0(열 우선, O와 SWA Down은 [2*M_pad, hidden]).
     pub w8a8_out_i32: u64,
-    /// cuBLASLt INT32 GEMM 출력 1(Gate/Up 동시 보존).
+    /// Up INT32 출력. O와 Down에서 INT8 입력과 잔차로 재사용한다.
     pub w8a8_out2_i32: u64,
     /// cuBLASLt 선할당 워크스페이스.
     pub w8a8_workspace: u64,
@@ -2460,6 +2460,17 @@ struct W8A8ProjSpec {
     weight_i8: u64,
     weight_scale: u64,
     slot: usize,
+}
+
+/// 게이트 뒤의 O와 SWA의 Down은 토큰별 INT8 반올림 잔차도 같은 GEMM에 넣는다.
+/// Global Down까지 확장하면 3090 프리필 처리량이 기준의 95% 아래로 떨어진다.
+fn w8a8_gemm_rows(kind: MuseLayerKind, tag: MuseStepTag, padded_rows: usize) -> usize {
+    match (kind, tag) {
+        (_, MuseStepTag::OProj) | (MuseLayerKind::Swa { .. }, MuseStepTag::DownProj) => {
+            2 * padded_rows
+        }
+        _ => padded_rows,
+    }
 }
 
 /// 5개 투영을 더블 버퍼 2슬롯에 교대 배치한다(Q/O/Gate/Up/Down → 0/1/0/1/0).
@@ -3648,14 +3659,17 @@ impl<'a> MuseGpuSession<'a> {
         x: u64,
         rows: usize,
         cols: usize,
-        bindings: &MuseLayerBindings,
+        out: u64,
+        scale: u64,
+        residual: u64,
     ) -> Result<(), MuseExecError> {
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, x);
-        set_ptr(&mut words, 1, bindings.w8a8_act_i8);
-        set_ptr(&mut words, 2, bindings.w8a8_act_scale);
+        set_ptr(&mut words, 1, out);
+        set_ptr(&mut words, 2, scale);
         set_i32(&mut words, 3, rows as i32);
         set_i32(&mut words, 4, cols as i32);
+        set_ptr(&mut words, 5, residual);
         self.launch_symbol(
             &self.modules.rmsnorm,
             "quant_bf16_to_i8_kernel",
@@ -3663,7 +3677,7 @@ impl<'a> MuseGpuSession<'a> {
             [256, 1, 1],
             0,
             &mut words,
-            5,
+            6,
         )
     }
 
@@ -3813,6 +3827,7 @@ impl<'a> MuseGpuSession<'a> {
         &self,
         spec: &W8A8ProjSpec,
         m_pad: usize,
+        act_i8: u64,
         bindings: &MuseLayerBindings,
     ) -> Result<(), MuseExecError> {
         let weight_elems = spec
@@ -3838,7 +3853,7 @@ impl<'a> MuseGpuSession<'a> {
                 spec.n_rows,
                 spec.k,
                 1,
-                bindings.w8a8_act_i8 as *const i8,
+                act_i8 as *const i8,
                 spec.k,
                 spec.weight_i8 as *const i8,
                 spec.k,
@@ -3874,7 +3889,7 @@ impl<'a> MuseGpuSession<'a> {
         match tag {
             MuseStepTag::QProj => {
                 let proj = bindings.attn_qgkv;
-                self.w8a8_gemm(spec, m_pad, bindings)?;
+                self.w8a8_gemm(spec, m_pad, bindings.w8a8_act_i8, bindings)?;
                 let total_cols = spec.n_rows;
                 let grid_x = (rows as u32).div_ceil(32);
                 let grid_y = (total_cols as u32).div_ceil(32);
@@ -3901,40 +3916,42 @@ impl<'a> MuseGpuSession<'a> {
                     12,
                 )?;
             }
-            MuseStepTag::OProj => {
-                let proj = bindings.proj(MuseProjection::O);
-                self.w8a8_quant_bf16(proj.input, rows, q_dim, bindings)?;
-                self.w8a8_gemm(spec, m_pad, bindings)?;
-                self.w8a8_dequant_f32(
-                    bindings.w8a8_out_i32,
-                    bindings.w8a8_act_scale,
-                    spec.weight_scale,
-                    proj.output,
-                    rows,
-                    hidden,
-                    m_pad,
-                    proj.tensor_scale,
+            MuseStepTag::GateProj | MuseStepTag::UpProj => {
+                self.w8a8_gemm(spec, m_pad, bindings.w8a8_act_i8, bindings)?;
+            }
+            MuseStepTag::OProj | MuseStepTag::DownProj => {
+                let proj = bindings.proj(projection_slot(tag));
+                // 게이트와 SwiGLU의 이상치 때문에 작은 활성값이 소실되지 않도록
+                // 주 양자화 값과 잔차를 연속된 두 행 묶음으로 한 번에 투영한다.
+                // Up INT32 버퍼는 O 시점에는 비어 있고 Down 전에는 SwiGLU가 다 읽었다.
+                if 2 * hidden > inter || spec.k > inter {
+                    return Err(MuseExecError::InvalidConfig(
+                        "W8A8 보정용 스크래치 공간 부족".into(),
+                    ));
+                }
+                let act = bindings.w8a8_out2_i32;
+                let gemm_rows = w8a8_gemm_rows(trace.layer_kind, tag, m_pad);
+                let residual = if gemm_rows > m_pad {
+                    act.checked_add((m_pad * spec.k) as u64).ok_or_else(|| {
+                        MuseExecError::InvalidConfig("W8A8 잔차 주소 오버플로".into())
+                    })?
+                } else {
+                    0
+                };
+                self.w8a8_quant_bf16(
+                    proj.input, rows, spec.k, act, bindings.w8a8_act_scale, residual,
                 )?;
-            }
-            MuseStepTag::GateProj => {
-                self.w8a8_gemm(spec, m_pad, bindings)?;
-            }
-            MuseStepTag::UpProj => {
-                self.w8a8_gemm(spec, m_pad, bindings)?;
-            }
-            MuseStepTag::DownProj => {
-                let proj = bindings.proj(MuseProjection::Down);
-                self.w8a8_quant_bf16(proj.input, rows, inter, bindings)?;
-                self.w8a8_gemm(spec, m_pad, bindings)?;
+                self.w8a8_gemm(spec, gemm_rows, act, bindings)?;
                 self.w8a8_dequant_f32(
-                    bindings.w8a8_out_i32,
+                    spec.out_i32,
                     bindings.w8a8_act_scale,
                     spec.weight_scale,
                     proj.output,
                     rows,
                     hidden,
-                    m_pad,
+                    gemm_rows,
                     proj.tensor_scale,
+                    gemm_rows - m_pad,
                 )?;
             }
             other => {
@@ -3995,6 +4012,7 @@ impl<'a> MuseGpuSession<'a> {
         cols: usize,
         m_pad: usize,
         tensor_scale: f32,
+        residual_offset: usize,
     ) -> Result<(), MuseExecError> {
         let grid_x = (rows as u32).div_ceil(32);
         let grid_y = (cols as u32).div_ceil(32);
@@ -4007,6 +4025,7 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut words, 5, cols as i32);
         set_i32(&mut words, 6, m_pad as i32);
         set_f32(&mut words, 7, tensor_scale);
+        set_i32(&mut words, 8, residual_offset as i32);
         self.launch_symbol(
             &self.modules.swiglu,
             "w8a8_dequant_f32_kernel",
@@ -4014,7 +4033,7 @@ impl<'a> MuseGpuSession<'a> {
             [SWIGLU_BLOCK_X, 1, 1],
             0,
             &mut words,
-            8,
+            9,
         )
     }
 
@@ -6841,6 +6860,28 @@ mod tests {
         }
         assert_eq!(w8a8_next_projection_tag(MuseStepTag::DownProj), None);
         assert_eq!(w8a8_projection_slot(MuseStepTag::AttnNorm), None);
+    }
+
+    #[test]
+    fn w8a8_residual_rows_fit_the_reused_up_and_output_buffers() {
+        let swa = MuseLayerKind::Swa { window: MUSE_SWA_WINDOW };
+        let global = MuseLayerKind::GlobalNoPe;
+        let inter = MUSE_INTERMEDIATE_SIZE as usize;
+        let hidden = MUSE_HIDDEN_SIZE as usize;
+        for rows in [33usize, 188, 2048] {
+            let pad = rows.div_ceil(16) * 16;
+            let up_bytes = pad * inter * 4;
+            for kind in [swa, global] {
+                let o = w8a8_gemm_rows(kind, MuseStepTag::OProj, pad);
+                let down = w8a8_gemm_rows(kind, MuseStepTag::DownProj, pad);
+                assert_eq!(o, 2 * pad);
+                assert_eq!(down, if kind == swa { 2 * pad } else { pad });
+                for (m, k) in [(o, MUSE_Q_DIM as usize), (down, inter)] {
+                    assert!(m * k <= up_bytes);
+                    assert!(m * hidden * 4 <= up_bytes);
+                }
+            }
+        }
     }
 
     #[test]

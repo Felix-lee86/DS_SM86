@@ -213,15 +213,14 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         scales + static_cast<size_t>(urow) * static_cast<size_t>(ucols >> 4);
     int8_t* orow = out + static_cast<size_t>(urow) * static_cast<size_t>(ucols);
 
+    // E2M1은 부호를 제외하면 크기순이다. 8개 코드 중 가장 큰 크기만 복원한다.
+    const uint32_t* packed8 = reinterpret_cast<const uint32_t*>(prow);
     float local_max = 0.0f;
-    for (int32_t col = static_cast<int32_t>(threadIdx.x); col < k;
-         col += static_cast<int32_t>(blockDim.x)) {
-        const uint32_t ucol = static_cast<uint32_t>(col);
-        const uint32_t code =
-            (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
-        const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
-        local_max = fmaxf(local_max, fabsf(deq));
+    for (int i = threadIdx.x; i < k / 8; i += blockDim.x) {
+        const uint32_t x = packed8[i];
+        const uint32_t m = __vmaxu4(x & 0x07070707u, (x >> 4) & 0x07070707u);
+        const uint32_t peak = max(max(m & 7u, (m >> 8) & 7u), max((m >> 16) & 7u, m >> 24));
+        local_max = fmaxf(local_max, e2m1_lut[peak] * e4m3_lut[srow[i >> 1] & 127u]);
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -233,32 +232,43 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         warp_max[warp] = local_max;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float row_max = 0.0f;
+    float row_max = lane < 8 ? warp_max[lane] : 0.0f;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            row_max = fmaxf(row_max, warp_max[w]);
-        }
-        out_scale[row] = row_max / 127.0f;
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, offset));
     }
-
-    // 공유 최대값은 스레드별 32비트 셔플로 재계산해 별도 브로드캐스트를 피한다.
-    float row_max = local_max;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        row_max = fmaxf(row_max, warp_max[w]);
-    }
+    row_max = __shfl_sync(0xffffffffu, row_max, 0);
+    if (threadIdx.x == 0) out_scale[row] = row_max / 127.0f;
     const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-    for (int32_t col = static_cast<int32_t>(threadIdx.x); col < k;
-         col += static_cast<int32_t>(blockDim.x)) {
-        const uint32_t ucol = static_cast<uint32_t>(col);
-        const uint32_t code =
-            (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
-        const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
-        const int32_t q = __float2int_rn(deq * inv_scale);
-        const int32_t clamped = q > 127 ? 127 : (q < -127 ? -127 : q);
-        orow[ucol] = static_cast<int8_t>(clamped);
+    // 스케일별로 양수 8개를 미리 양자화한다. 각 니블의 하위 3비트로
+    // 크기를 조회하고 4번째 비트로 부호 마스크를 만들어 바이트별로 부호를 복원한다.
+    __shared__ uint32_t lut[2][128];
+    const uint32_t index = threadIdx.x & 127u;
+    const uint32_t bank = threadIdx.x >> 7;
+    uint32_t quant = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float v = e2m1_lut[bank * 4 + j] * e4m3_lut[index];
+        const uint32_t q = min(127, max(0, __float2int_rn(v * inv_scale)));
+        quant |= q << (8 * j);
+    }
+    lut[bank][index] = quant;
+    __syncthreads();
+    for (int i = threadIdx.x; i < k / 8; i += blockDim.x) {
+        const uint32_t x = packed8[i];
+        const uint32_t scale = srow[i >> 1] & 127u;
+        const uint32_t lo = lut[0][scale], hi = lut[1][scale];
+        uint2 codes;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t nib = x >> (16 * j);
+            const uint32_t mag = __byte_perm(lo, hi, nib);
+            const uint32_t sign = __byte_perm(0, 0xffffffffu, nib >> 1);
+            const uint32_t val = __vsub4(mag ^ sign, sign);
+            if (j == 0) codes.x = val;
+            else codes.y = val;
+        }
+        reinterpret_cast<uint2*>(orow)[i] = codes;
     }
 }
 
@@ -273,7 +283,8 @@ extern "C" __global__ void w8a8_dequant_f32_kernel(
     int rows,
     int cols,
     int padded_rows,
-    float tensor_scale
+    float tensor_scale,
+    int residual_offset
 ) {
     __shared__ float tile[32][33];
     const int tx = static_cast<int>(threadIdx.x) & 31;
@@ -287,8 +298,13 @@ extern "C" __global__ void w8a8_dequant_f32_kernel(
         const int row = r0 + tx;
         float v = 0.0f;
         if (row < rows && col < cols) {
-            const int32_t raw = c[row + col * padded_rows];
-            v = static_cast<float>(raw) * a_scale[row] * w_scale[col] * tensor_scale;
+            const int idx = row + col * padded_rows;
+            float raw = static_cast<float>(c[idx]);
+            // 보정 시 같은 열의 뒤쪽 M_pad개 행에 254배로 양자화한 잔차가 있다.
+            if (residual_offset) {
+                raw += static_cast<float>(c[idx + residual_offset]) / 254.0f;
+            }
+            v = raw * a_scale[row] * w_scale[col] * tensor_scale;
         }
         tile[col_local][tx] = v;
     }

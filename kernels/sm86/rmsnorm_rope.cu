@@ -433,13 +433,15 @@ extern "C" __global__ void rmsnorm_to_i8_centered_kernel(
 }
 
 // BF16 활성 행렬을 토큰별 동적 대칭 INT8로 양자화한다.
+// 보정 대상인 O와 SWA Down에서는 반올림 잔차 [-0.5, 0.5]도 254배로 확대해 별도 INT8 행으로 저장한다.
 // `out_scale[row] = absmax / 127.0f`, `q = clamp(rint(x / scale), -127, 127)`.
 extern "C" __global__ void quant_bf16_to_i8_kernel(
     const __nv_bfloat16* __restrict__ x,
     int8_t* __restrict__ out_q,
     float* __restrict__ out_scale,
     int32_t rows,
-    int32_t cols
+    int32_t cols,
+    int8_t* __restrict__ residual
 ) {
     __shared__ float scratch[32];
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -481,6 +483,11 @@ extern "C" __global__ void quant_bf16_to_i8_kernel(
         int32_t q = __float2int_rn(v * inv_scale);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
         qrow[i] = static_cast<int8_t>(q);
+        if (residual) {
+            const float rem = (v * inv_scale - float(q)) * 254.0f;
+            const int32_t qr = max(-127, min(127, __float2int_rn(rem)));
+            residual[static_cast<int64_t>(row) * cols + i] = static_cast<int8_t>(qr);
+        }
     }
 }
 

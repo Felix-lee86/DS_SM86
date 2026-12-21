@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -853,7 +853,18 @@ fn parse_optional_finite_f32(
     Ok(cast)
 }
 
-/// 요청의 샘플링 파라미터(`temperature`·`top_p`·`top_k`)를 샘플러 설정으로 해석한다.
+/// 프로세스 첫 샘플링 시각으로 시작해 같은 시각의 동시 요청도 서로 다른 시드를 받는다.
+/// 실제 난수열은 SamplerRng가 이 값을 SplitMix64로 확장해 생성한다.
+fn next_sampler_seed() -> u64 {
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        AtomicU64::new(elapsed.as_nanos() as u64)
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
+
+/// 요청의 샘플링 파라미터(`temperature`·`top_p`·`top_k`·`seed`)를 해석한다.
 ///
 /// 미지정 필드는 기존 서버 기본값인 greedy(`temperature=0`, `top_p=1`, `top_k=0`)를
 /// 유지한다.
@@ -879,11 +890,18 @@ fn parse_sampler_config(req: &Value) -> Result<SamplerConfig, Response> {
             })?
         }
     };
+    let seed = match req.get("seed") {
+        None | Some(Value::Null) if temperature > 0.0 => next_sampler_seed(),
+        None | Some(Value::Null) => defaults.seed,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            json_error(StatusCode::BAD_REQUEST, "seed는 u64 범위의 정수여야 합니다")
+        })?,
+    };
     Ok(SamplerConfig {
         temperature,
         top_k,
         top_p,
-        seed: defaults.seed,
+        seed,
     })
 }
 
@@ -2222,11 +2240,30 @@ mod tests {
     }
 
     #[test]
+    fn sampler_seed_varies_only_for_unseeded_sampling() {
+        let req = json!({"temperature": 0.6});
+        let first = parse_sampler_config(&req).unwrap().seed;
+        let second = parse_sampler_config(&req).unwrap().seed;
+        assert_ne!(first, second);
+        for seed in [0, 42, u64::MAX] {
+            let req = json!({"temperature": 0.6, "seed": seed});
+            assert_eq!(parse_sampler_config(&req).unwrap().seed, seed);
+            assert_eq!(parse_sampler_config(&req).unwrap().seed, seed);
+        }
+        let greedy = json!({"temperature": 0.0, "seed": null});
+        assert_eq!(parse_sampler_config(&greedy).unwrap(), SamplerConfig::greedy());
+    }
+
+    #[test]
     fn parse_sampler_config_rejects_invalid_or_out_of_range_fields() {
         for bad in [
             json!({"temperature": "0.6"}),
             json!({"temperature": true}),
             json!({"top_p": "0.9"}),
+            json!({"seed": -1}),
+            json!({"seed": 0.5}),
+            json!({"seed": "42"}),
+            json!({"seed": 18446744073709551616.0}),
             json!({"top_k": -1}),
             json!({"top_k": 1.5}),
             json!({"top_k": 4_294_967_296u64}),
