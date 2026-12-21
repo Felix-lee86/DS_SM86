@@ -35,10 +35,10 @@ use crate::dflash_weights::{
     DFLASH_CAPTURE_ROWS, DFLASH_MAX_ROWS, DFLASH_RMS_EPS, DFLASH_ROPE_THETA,
     DFLASH_SLIDING_WINDOW, DFLASH_TARGET_LAYERS,
 };
-use crate::muse_weights::{MuseVramWeights, MUSE_VOCAB_SIZE};
+use crate::muse_weights::{MuseVramWeights, MUSE_VOCAB_SIZE, MUSE_VRAM_BUDGET_BYTES};
 use crate::driver::{
-    CudaDriver, CudaError, CudaGraphExec, CudaModule, CudaResult, CudaStream, DeviceBuf,
-    PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
+    CudaDriver, CudaError, CudaEvent, CudaGraphExec, CudaModule, CudaResult, CudaStream,
+    DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{
     argmax_f32_launch, lm_head_gemv_nvfp4_f32_launch, token_embd_lookup_nvfp4_launch,
@@ -142,6 +142,37 @@ pub fn muse_prefill_w8a8_enabled() -> bool {
 /// SRAM `flash_attn2_prefill_bf16_kernel`을 사용한다(실패 시 안전 폴백).
 pub fn muse_flash_attn2_enabled() -> bool {
     std::env::var("DS_FLASH_ATTN2").ok().as_deref() != Some("0")
+}
+
+/// `DS_W8A8_2STREAM=0`이 아니면 W8A8 2-Stream 더블 버퍼 겹치기가 활성화된다.
+pub fn muse_w8a8_two_stream_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// 환경변수 `DS_W8A8_2STREAM` 기반 2-Stream 토글(기본 활성).
+pub fn muse_w8a8_two_stream_enabled() -> bool {
+    let value = std::env::var("DS_W8A8_2STREAM").ok();
+    muse_w8a8_two_stream_enabled_from(value.as_deref())
+}
+
+/// 2-Stream 더블 버퍼 추가 할당이 23,040 MiB VRAM 예산 안에 드는지 판정한다.
+///
+/// `free_bytes`/`total_bytes`는 `cuMemGetInfo_v2` 값이다. 현재 사용량(`total - free`)에
+/// 추가 버퍼를 더한 피크가 예산을 넘거나 가용 메모리가 부족하면 `false`다.
+pub fn muse_w8a8_two_stream_budget_ok(
+    free_bytes: u64,
+    total_bytes: u64,
+    extra_bytes: u64,
+) -> bool {
+    if total_bytes == 0 || free_bytes > total_bytes || extra_bytes == 0 {
+        return false;
+    }
+    if free_bytes < extra_bytes {
+        return false;
+    }
+    let used = total_bytes.saturating_sub(free_bytes);
+    used.checked_add(extra_bytes)
+        .is_some_and(|peak| peak <= MUSE_VRAM_BUDGET_BYTES)
 }
 
 /// W8A8 프리필 적격 판정(행 수와 cuBLASLt 가용성).
@@ -1545,8 +1576,12 @@ pub struct MuseLayerBindings {
     pub swiglu_out: u64,
     /// W8A8 L2 타일 INT8 가중치 스크래치(L2 상주 크기).
     pub w8a8_weight_i8: u64,
+    /// 2-Stream 더블 버퍼 슬롯 B: 다음 투영 INT8 가중치 스크래치.
+    pub w8a8_weight_i8_b: u64,
     /// 현재 투영 출력 채널별 FP32 가중치 양자화 스케일.
     pub w8a8_weight_scale: u64,
+    /// 2-Stream 더블 버퍼 슬롯 B: Q/O/Down 출력 채널별 스케일.
+    pub w8a8_weight_scale_b: u64,
     /// ffn_gate 출력 채널별 스케일(Up 변환 후에도 SwiGLU까지 보존).
     pub w8a8_gate_weight_scale: u64,
     /// ffn_up 출력 채널별 스케일.
@@ -1563,6 +1598,9 @@ pub struct MuseLayerBindings {
     pub w8a8_workspace: u64,
     /// W8A8 실패 시 잔차(`attn_norm_in`) 롤백용 백업 버퍼.
     pub w8a8_residual_backup: u64,
+    /// 2-Stream 더블 버퍼 외부 할당 범위(0이면 슬롯 B 미사용).
+    pub w8a8_extra_base: u64,
+    pub w8a8_extra_end: u64,
     /// BF16 Tensor Core 프리필 어텐션 작업 버퍼(Q/K/V/S/P/O/L).
     pub attn_bf16_scratch: u64,
     /// `.scale`(weight_scale_2 F32) 디바이스 포인터.
@@ -1624,7 +1662,9 @@ impl Default for MuseLayerBindings {
             up_i32: 0,
             swiglu_out: 0,
             w8a8_weight_i8: 0,
+            w8a8_weight_i8_b: 0,
             w8a8_weight_scale: 0,
+            w8a8_weight_scale_b: 0,
             w8a8_gate_weight_scale: 0,
             w8a8_up_weight_scale: 0,
             w8a8_act_i8: 0,
@@ -1633,6 +1673,8 @@ impl Default for MuseLayerBindings {
             w8a8_out2_i32: 0,
             w8a8_workspace: 0,
             w8a8_residual_backup: 0,
+            w8a8_extra_base: 0,
+            w8a8_extra_end: 0,
             attn_bf16_scratch: 0,
             attn_qgkv_scale: 0,
             attn_output_scale: 0,
@@ -1753,6 +1795,28 @@ impl MuseLayerBindings {
         ];
         for (name, ptr) in scratch_ptrs {
             check_range(name, ptr, self.scratch_base, self.scratch_end)?;
+        }
+        if (self.w8a8_weight_i8_b == 0) != (self.w8a8_weight_scale_b == 0) {
+            return Err(MuseExecError::InvalidConfig(
+                "W8A8 2-Stream 더블 버퍼 바인딩 불완전".into(),
+            ));
+        }
+        if self.w8a8_weight_i8_b != 0 || self.w8a8_weight_scale_b != 0 {
+            if self.w8a8_extra_end <= self.w8a8_extra_base {
+                return Err(MuseExecError::InvalidConfig(
+                    "W8A8 2-Stream 더블 버퍼 외부 범위 미구성".into(),
+                ));
+            }
+            for (name, ptr) in [
+                ("w8a8_weight_i8_b", self.w8a8_weight_i8_b),
+                ("w8a8_weight_scale_b", self.w8a8_weight_scale_b),
+            ] {
+                if !binding_in_range(ptr, self.w8a8_extra_base, self.w8a8_extra_end) {
+                    return Err(MuseExecError::InvalidConfig(format!(
+                        "{name} 포인터가 더블 버퍼 범위를 벗어남: 0x{ptr:x}"
+                    )));
+                }
+            }
         }
         for proj in &self.projections {
             check_range("projection.input", proj.input, self.scratch_base, self.scratch_end)?;
@@ -2313,11 +2377,48 @@ fn activation_stats(values: impl Iterator<Item = f32>) -> (Vec<f32>, f32, f32, u
     (first, min, max, nonzero, count)
 }
 
+/// W8A8 투영 1개의 GEMM 스펙(변환 타깃 슬롯과 GEMM 입력 포함).
+#[derive(Debug, Clone, Copy)]
+struct W8A8ProjSpec {
+    packed: u64,
+    scales: u64,
+    n_rows: usize,
+    k: usize,
+    out_i32: u64,
+    weight_i8: u64,
+    weight_scale: u64,
+    slot: usize,
+}
+
+/// 5개 투영을 더블 버퍼 2슬롯에 교대 배치한다(Q/O/Gate/Up/Down → 0/1/0/1/0).
+fn w8a8_projection_slot(tag: MuseStepTag) -> Option<usize> {
+    match tag {
+        MuseStepTag::QProj | MuseStepTag::GateProj | MuseStepTag::DownProj => Some(0),
+        MuseStepTag::OProj | MuseStepTag::UpProj => Some(1),
+        _ => None,
+    }
+}
+
+/// 현재 투영 다음에 변환을 프리페치할 투영 태그.
+fn w8a8_next_projection_tag(tag: MuseStepTag) -> Option<MuseStepTag> {
+    match tag {
+        MuseStepTag::QProj => Some(MuseStepTag::OProj),
+        MuseStepTag::OProj => Some(MuseStepTag::GateProj),
+        MuseStepTag::GateProj => Some(MuseStepTag::UpProj),
+        MuseStepTag::UpProj => Some(MuseStepTag::DownProj),
+        _ => None,
+    }
+}
+
 /// CUDA 스트림 + 로드된 커널 모듈을 보유한 Muse GPU 세션.
 pub struct MuseGpuSession<'a> {
     driver: &'a CudaDriver,
     context: usize,
     stream: CudaStream<'a>,
+    /// W8A8 2-Stream 겹치기용 보조 컨버트 스트림.
+    convert_stream: CudaStream<'a>,
+    /// 더블 버퍼 슬롯별 이벤트(convert 완료·슬롯 해제 교대).
+    w8a8_events: [CudaEvent<'a>; 2],
     modules: MuseModules<'a>,
     /// cuBLASLt W8A8 INT8 GEMM 래퍼(라이브러리 미가용 환경에서는 `None`).
     /// 배치 프리필 가속 가능 여부를 판정하는 기반이며, 미가용 시 M=1 폴백한다.
@@ -2339,6 +2440,9 @@ impl<'a> MuseGpuSession<'a> {
     pub fn new(executor: &'a MuseGpuExecutor) -> Result<Self, MuseExecError> {
         executor.ensure_context()?;
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+        let convert_stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+        let event_a = executor.driver.event_create(0)?;
+        let event_b = executor.driver.event_create(0)?;
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let w8a8 = CublasLtW8A8::load().ok();
         let argmax_dev = executor.driver.mem_alloc(4)?;
@@ -2348,6 +2452,8 @@ impl<'a> MuseGpuSession<'a> {
             driver: &executor.driver,
             context: executor.context,
             stream,
+            convert_stream,
+            w8a8_events: [event_a, event_b],
             modules,
             w8a8,
             argmax_dev,
@@ -2394,10 +2500,11 @@ impl<'a> MuseGpuSession<'a> {
         self.prefill_w8a8_capable(rows)
     }
 
-    /// 스트림 동기화(`cuStreamSynchronize`).
+    /// 스트림 동기화(`cuStreamSynchronize`): 메인·컨버트 스트림 모두 완료 대기.
     pub fn synchronize(&self) -> CudaResult<()> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        self.driver.stream_synchronize(&self.stream)
+        self.driver.stream_synchronize(&self.stream)?;
+        self.driver.stream_synchronize(&self.convert_stream)
     }
 
     /// 스트림 캡처로 커널 시퀀스를 그래프로 기록하고 실행 핸들을 인스턴스화한다.
@@ -2475,6 +2582,30 @@ impl<'a> MuseGpuSession<'a> {
         words: &mut [MuseArgWord; MAX_KERNEL_ARGS],
         arg_count: usize,
     ) -> Result<(), MuseExecError> {
+        self.launch_symbol_on(
+            &self.stream,
+            module,
+            symbol,
+            grid,
+            block,
+            shared_mem_bytes,
+            words,
+            arg_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_symbol_on(
+        &self,
+        stream: &CudaStream<'_>,
+        module: &CudaModule<'a>,
+        symbol: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        words: &mut [MuseArgWord; MAX_KERNEL_ARGS],
+        arg_count: usize,
+    ) -> Result<(), MuseExecError> {
         let mut params = [ptr::null_mut::<c_void>(); MAX_KERNEL_ARGS];
         for (i, slot) in words.iter_mut().enumerate().take(arg_count) {
             params[i] = (slot as *mut MuseArgWord).cast::<c_void>();
@@ -2487,7 +2618,7 @@ impl<'a> MuseGpuSession<'a> {
                 grid,
                 block,
                 shared_mem_bytes,
-                &self.stream,
+                stream,
                 params.as_mut_ptr(),
                 ptr::null_mut(),
             )?;
@@ -3307,8 +3438,9 @@ impl<'a> MuseGpuSession<'a> {
         last_trace.ok_or_else(|| MuseExecError::InvalidConfig("프리필 서브배치 없음".into()))
     }
 
-    fn w8a8_tile_convert(
+    fn w8a8_tile_convert_on(
         &self,
+        stream: &CudaStream<'_>,
         packed: u64,
         scales: u64,
         _n_rows: usize,
@@ -3334,7 +3466,8 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut words, 3, scale_out);
         set_i32(&mut words, 4, tile_rows as i32);
         set_i32(&mut words, 5, k as i32);
-        self.launch_symbol(
+        self.launch_symbol_on(
+            stream,
             &self.modules.swiglu,
             "nvfp4_to_i8_lut_rowwise_kernel",
             [tile_rows as u32, 1, 1],
@@ -3369,22 +3502,157 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
-    /// 투영 1개 전체를 INT8로 변환한 뒤 cuBLASLt INT8 GEMM 1회로 실행한다.
-    /// L2 4MiB N-타일링을 제거해 cuBLASLt 호출 수를 투영당 1회로 줄인다.
-    #[allow(clippy::too_many_arguments)]
-    fn w8a8_tiled_gemm(
+    fn w8a8_two_stream_ready(&self, bindings: &MuseLayerBindings) -> bool {
+        self.w8a8.is_some()
+            && muse_w8a8_two_stream_enabled()
+            && bindings.w8a8_weight_i8_b != 0
+            && bindings.w8a8_weight_scale_b != 0
+    }
+
+    fn w8a8_projection_spec(
         &self,
-        packed: u64,
-        scales: u64,
-        n_rows: usize,
-        k: usize,
+        tag: MuseStepTag,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        two_stream: bool,
+    ) -> Result<W8A8ProjSpec, MuseExecError> {
+        let q_dim = (cfg.num_q_heads * cfg.head_dim) as usize;
+        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        let hidden = cfg.hidden_size as usize;
+        let inter = cfg.intermediate_size as usize;
+        let slot = if two_stream {
+            w8a8_projection_slot(tag).ok_or_else(|| {
+                MuseExecError::InvalidConfig(format!("W8A8 투영 태그 오류: {tag:?}"))
+            })?
+        } else {
+            0
+        };
+        let weight_i8 = if slot == 1 {
+            bindings.w8a8_weight_i8_b
+        } else {
+            bindings.w8a8_weight_i8
+        };
+        let generic_scale = if slot == 1 {
+            bindings.w8a8_weight_scale_b
+        } else {
+            bindings.w8a8_weight_scale
+        };
+        let (packed, scales, n_rows, k, out_i32, weight_scale) = match tag {
+            MuseStepTag::QProj => {
+                let proj = bindings.attn_qgkv;
+                (
+                    proj.packed,
+                    proj.scales,
+                    2 * q_dim + 2 * kv_dim,
+                    hidden,
+                    bindings.w8a8_out_i32,
+                    generic_scale,
+                )
+            }
+            MuseStepTag::OProj => {
+                let proj = bindings.proj(MuseProjection::O);
+                (
+                    proj.packed,
+                    proj.scales,
+                    hidden,
+                    q_dim,
+                    bindings.w8a8_out_i32,
+                    generic_scale,
+                )
+            }
+            MuseStepTag::GateProj => {
+                let proj = bindings.proj(MuseProjection::Gate);
+                (
+                    proj.packed,
+                    proj.scales,
+                    inter,
+                    hidden,
+                    bindings.w8a8_out_i32,
+                    bindings.w8a8_gate_weight_scale,
+                )
+            }
+            MuseStepTag::UpProj => {
+                let proj = bindings.proj(MuseProjection::Up);
+                (
+                    proj.packed,
+                    proj.scales,
+                    inter,
+                    hidden,
+                    bindings.w8a8_out2_i32,
+                    bindings.w8a8_up_weight_scale,
+                )
+            }
+            MuseStepTag::DownProj => {
+                let proj = bindings.proj(MuseProjection::Down);
+                (
+                    proj.packed,
+                    proj.scales,
+                    hidden,
+                    inter,
+                    bindings.w8a8_out_i32,
+                    generic_scale,
+                )
+            }
+            other => {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "W8A8 투영 태그 오류: {other:?}"
+                )));
+            }
+        };
+        if weight_i8 == 0 || weight_scale == 0 || packed == 0 || scales == 0 {
+            return Err(MuseExecError::InvalidConfig(
+                "W8A8 투영 슬롯 바인딩 누락".into(),
+            ));
+        }
+        Ok(W8A8ProjSpec {
+            packed,
+            scales,
+            n_rows,
+            k,
+            out_i32,
+            weight_i8,
+            weight_scale,
+            slot,
+        })
+    }
+
+    fn w8a8_launch_convert_on(
+        &self,
+        stream: &CudaStream<'_>,
+        spec: &W8A8ProjSpec,
+    ) -> Result<(), MuseExecError> {
+        let weight_elems = spec
+            .n_rows
+            .checked_mul(spec.k)
+            .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 가중치 크기 오버플로".into()))?;
+        if weight_elems > MUSE_W8A8_MAX_WEIGHT_BYTES {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "W8A8 투영 가중치 크기 초과: {weight_elems} > {MUSE_W8A8_MAX_WEIGHT_BYTES}"
+            )));
+        }
+        self.w8a8_tile_convert_on(
+            stream,
+            spec.packed,
+            spec.scales,
+            spec.n_rows,
+            spec.k,
+            0,
+            spec.n_rows,
+            spec.weight_i8,
+            spec.weight_scale,
+        )
+    }
+
+    /// 변환 완료된 INT8 가중치로 cuBLASLt INT8 GEMM 1회를 실행한다.
+    fn w8a8_gemm(
+        &self,
+        spec: &W8A8ProjSpec,
         m_pad: usize,
-        out_i32: u64,
-        weight_scale_ptr: u64,
         bindings: &MuseLayerBindings,
     ) -> Result<(), MuseExecError> {
-        let weight_elems = n_rows
-            .checked_mul(k)
+        let weight_elems = spec
+            .n_rows
+            .checked_mul(spec.k)
             .ok_or_else(|| MuseExecError::InvalidConfig("W8A8 가중치 크기 오버플로".into()))?;
         if weight_elems > MUSE_W8A8_MAX_WEIGHT_BYTES {
             return Err(MuseExecError::InvalidConfig(format!(
@@ -3397,31 +3665,21 @@ impl<'a> MuseGpuSession<'a> {
             .ok_or_else(|| MuseExecError::InvalidConfig("cuBLASLt W8A8 미가용".into()))?;
         let workspace_bytes = usize::try_from(MUSE_W8A8_WORKSPACE_BYTES)
             .map_err(|_| MuseExecError::InvalidConfig("W8A8 워크스페이스 크기 오류".into()))?;
-        self.w8a8_tile_convert(
-            packed,
-            scales,
-            n_rows,
-            k,
-            0,
-            n_rows,
-            bindings.w8a8_weight_i8,
-            weight_scale_ptr,
-        )?;
         let stream = self.stream.handle();
-        // SAFETY: 아레나 스크래치 버퍼들은 검증된 크기이며 스트림 순서로 직렬화된다.
+        // SAFETY: 아레나 스크래치/더블 버퍼는 검증된 크기이며 스트림·이벤트 순서로 직렬화된다.
         unsafe {
             w8a8.gemm_tn_i8(
                 m_pad,
-                n_rows,
-                k,
+                spec.n_rows,
+                spec.k,
                 1,
                 bindings.w8a8_act_i8 as *const i8,
-                k,
-                bindings.w8a8_weight_i8 as *const i8,
-                k,
+                spec.k,
+                spec.weight_i8 as *const i8,
+                spec.k,
                 0,
-                out_i32 as *const i32,
-                out_i32 as *mut i32,
+                spec.out_i32 as *const i32,
+                spec.out_i32 as *mut i32,
                 m_pad,
                 bindings.w8a8_workspace as *mut c_void,
                 workspace_bytes,
@@ -3431,9 +3689,10 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
-    fn launch_w8a8_projection(
+    fn w8a8_projection_compute(
         &self,
         tag: MuseStepTag,
+        spec: &W8A8ProjSpec,
         trace: &MuseLayerDispatchTrace,
         bindings: &MuseLayerBindings,
         cfg: &MuseExecConfig,
@@ -3449,25 +3708,15 @@ impl<'a> MuseGpuSession<'a> {
         let inter = cfg.intermediate_size as usize;
         match tag {
             MuseStepTag::QProj => {
-                let n_rows = 2 * q_dim + 2 * kv_dim;
                 let proj = bindings.attn_qgkv;
-                self.w8a8_tiled_gemm(
-                    proj.packed,
-                    proj.scales,
-                    n_rows,
-                    hidden,
-                    m_pad,
-                    bindings.w8a8_out_i32,
-                    bindings.w8a8_weight_scale,
-                    bindings,
-                )?;
-                let total_cols = n_rows;
+                self.w8a8_gemm(spec, m_pad, bindings)?;
+                let total_cols = spec.n_rows;
                 let grid_x = (rows as u32).div_ceil(32);
                 let grid_y = (total_cols as u32).div_ceil(32);
                 let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut words, 0, bindings.w8a8_out_i32);
                 set_ptr(&mut words, 1, bindings.w8a8_act_scale);
-                set_ptr(&mut words, 2, bindings.w8a8_weight_scale);
+                set_ptr(&mut words, 2, spec.weight_scale);
                 set_ptr(&mut words, 3, bindings.q_rope_in);
                 set_ptr(&mut words, 4, bindings.attn_gate_out);
                 set_ptr(&mut words, 5, bindings.k_rope_in);
@@ -3490,20 +3739,11 @@ impl<'a> MuseGpuSession<'a> {
             MuseStepTag::OProj => {
                 let proj = bindings.proj(MuseProjection::O);
                 self.w8a8_quant_bf16(proj.input, rows, q_dim, bindings)?;
-                self.w8a8_tiled_gemm(
-                    proj.packed,
-                    proj.scales,
-                    hidden,
-                    q_dim,
-                    m_pad,
-                    bindings.w8a8_out_i32,
-                    bindings.w8a8_weight_scale,
-                    bindings,
-                )?;
+                self.w8a8_gemm(spec, m_pad, bindings)?;
                 self.w8a8_dequant_f32(
                     bindings.w8a8_out_i32,
                     bindings.w8a8_act_scale,
-                    bindings.w8a8_weight_scale,
+                    spec.weight_scale,
                     proj.output,
                     rows,
                     hidden,
@@ -3512,48 +3752,19 @@ impl<'a> MuseGpuSession<'a> {
                 )?;
             }
             MuseStepTag::GateProj => {
-                let proj = bindings.proj(MuseProjection::Gate);
-                self.w8a8_tiled_gemm(
-                    proj.packed,
-                    proj.scales,
-                    inter,
-                    hidden,
-                    m_pad,
-                    bindings.w8a8_out_i32,
-                    bindings.w8a8_gate_weight_scale,
-                    bindings,
-                )?;
+                self.w8a8_gemm(spec, m_pad, bindings)?;
             }
             MuseStepTag::UpProj => {
-                let proj = bindings.proj(MuseProjection::Up);
-                self.w8a8_tiled_gemm(
-                    proj.packed,
-                    proj.scales,
-                    inter,
-                    hidden,
-                    m_pad,
-                    bindings.w8a8_out2_i32,
-                    bindings.w8a8_up_weight_scale,
-                    bindings,
-                )?;
+                self.w8a8_gemm(spec, m_pad, bindings)?;
             }
             MuseStepTag::DownProj => {
                 let proj = bindings.proj(MuseProjection::Down);
                 self.w8a8_quant_bf16(proj.input, rows, inter, bindings)?;
-                self.w8a8_tiled_gemm(
-                    proj.packed,
-                    proj.scales,
-                    hidden,
-                    inter,
-                    m_pad,
-                    bindings.w8a8_out_i32,
-                    bindings.w8a8_weight_scale,
-                    bindings,
-                )?;
+                self.w8a8_gemm(spec, m_pad, bindings)?;
                 self.w8a8_dequant_f32(
                     bindings.w8a8_out_i32,
                     bindings.w8a8_act_scale,
-                    bindings.w8a8_weight_scale,
+                    spec.weight_scale,
                     proj.output,
                     rows,
                     hidden,
@@ -3566,6 +3777,44 @@ impl<'a> MuseGpuSession<'a> {
                     "W8A8 투영 태그 오류: {other:?}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn launch_w8a8_projection(
+        &self,
+        tag: MuseStepTag,
+        trace: &MuseLayerDispatchTrace,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> Result<(), MuseExecError> {
+        let two_stream = self.w8a8_two_stream_ready(bindings);
+        let spec = self.w8a8_projection_spec(tag, bindings, cfg, two_stream)?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        if two_stream {
+            let slot = spec.slot;
+            self.driver
+                .stream_wait_event(&self.stream, &self.w8a8_events[slot])?;
+            self.w8a8_projection_compute(tag, &spec, trace, bindings, cfg)?;
+            // 현재 슬롯의 마지막 소비 커널(GEMM/역양자화) 뒤에 해제 이벤트를 기록한다.
+            self.driver
+                .event_record(&self.w8a8_events[slot], &self.stream)?;
+            if let Some(next_tag) = w8a8_next_projection_tag(tag) {
+                let next_spec = self.w8a8_projection_spec(next_tag, bindings, cfg, true)?;
+                let next_slot = next_spec.slot;
+                self.driver.stream_wait_event(
+                    &self.convert_stream,
+                    &self.w8a8_events[next_slot],
+                )?;
+                self.w8a8_launch_convert_on(&self.convert_stream, &next_spec)?;
+                self.driver.event_record(
+                    &self.w8a8_events[next_slot],
+                    &self.convert_stream,
+                )?;
+            }
+        } else {
+            self.w8a8_launch_convert_on(&self.stream, &spec)?;
+            self.w8a8_projection_compute(tag, &spec, trace, bindings, cfg)?;
         }
         Ok(())
     }
@@ -3678,16 +3927,44 @@ impl<'a> MuseGpuSession<'a> {
         };
         let bindings = fused.as_ref().unwrap_or(bindings);
         bindings.validate_for_layer(trace.layer_kind, trace)?;
-        for step in trace.step_list() {
-            if fused.is_some() && matches!(
-                step.tag,
-                MuseStepTag::AttnGateProj | MuseStepTag::KProj | MuseStepTag::VProj
-            ) {
-                continue;
+        let w8a8_two_stream = self.w8a8_two_stream_ready(bindings)
+            && trace
+                .step_list()
+                .iter()
+                .any(|step| step.kernel == MuseKernelId::W8A8Projection);
+        if w8a8_two_stream {
+            if let Some(first) = trace
+                .step_list()
+                .iter()
+                .find(|step| step.kernel == MuseKernelId::W8A8Projection)
+            {
+                let spec = self.w8a8_projection_spec(first.tag, bindings, cfg, true)?;
+                self.driver
+                    .stream_wait_event(&self.convert_stream, &self.w8a8_events[spec.slot])?;
+                self.w8a8_launch_convert_on(&self.convert_stream, &spec)?;
+                self.driver
+                    .event_record(&self.w8a8_events[spec.slot], &self.convert_stream)?;
             }
-            self.launch_step(step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some())?;
         }
-        Ok(())
+        let loop_result = (|| -> Result<(), MuseExecError> {
+            for step in trace.step_list() {
+                if fused.is_some() && matches!(
+                    step.tag,
+                    MuseStepTag::AttnGateProj | MuseStepTag::KProj | MuseStepTag::VProj
+                ) {
+                    continue;
+                }
+                self.launch_step(step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some())?;
+            }
+            Ok(())
+        })();
+        if w8a8_two_stream && loop_result.is_ok() {
+            // 레이어 완료 펜스: 다음 레이어 변환이 이전 레이어 소비 커널과 겹쳐
+            // 공유 스케일/가중치 슬롯을 덮어쓰지 않도록 두 슬롯 이벤트를 기록한다.
+            self.driver.event_record(&self.w8a8_events[0], &self.stream)?;
+            self.driver.event_record(&self.w8a8_events[1], &self.stream)?;
+        }
+        loop_result
     }
 
     /// SRAM 기반 FlashAttention-2 프리필 어텐션(`rows > 1`).
@@ -5817,6 +6094,20 @@ mod tests {
             bindings.validate_for_layer(MuseLayerKind::GlobalNoPe, &global_trace),
             Err(MuseExecError::InvalidConfig(_))
         ));
+
+        // 2-Stream 더블 버퍼 바인딩은 외부 범위가 있어야만 통과한다.
+        let mut bindings = fixture_bindings();
+        let extra_base = 0x7_0000_0000u64;
+        bindings.w8a8_extra_base = extra_base;
+        bindings.w8a8_extra_end = extra_base + 0x1000;
+        bindings.w8a8_weight_i8_b = extra_base + 0x100;
+        bindings.w8a8_weight_scale_b = extra_base + 0x800;
+        bindings.validate_for_layer(MuseLayerKind::GlobalNoPe, &global_trace).unwrap();
+        bindings.w8a8_extra_end = 0;
+        assert!(matches!(
+            bindings.validate_for_layer(MuseLayerKind::GlobalNoPe, &global_trace),
+            Err(MuseExecError::InvalidConfig(_))
+        ));
     }
 
     #[test]
@@ -6018,6 +6309,61 @@ mod tests {
         for rows in [0u32, 2, 31, 2049] {
             assert!(build_w8a8_prefill_trace(MuseLayerKind::GlobalNoPe, rows, 64, &cfg).is_err());
         }
+    }
+
+    #[test]
+    fn w8a8_two_stream_toggle_and_budget_guard() {
+        use crate::muse_weights::MUSE_VRAM_BUDGET_BYTES;
+        assert!(muse_w8a8_two_stream_enabled_from(None));
+        assert!(muse_w8a8_two_stream_enabled_from(Some("1")));
+        assert!(!muse_w8a8_two_stream_enabled_from(Some("0")));
+
+        let mib = 1024u64 * 1024;
+        let total = 24 * 1024 * mib;
+        // 132.9MB 추가 버퍼: 현재 피크 20,364 MiB + ~127 MiB <= 23,040 MiB.
+        let extra = 132_907_008u64 + 101_376;
+        let used_peak = 20_364 * mib;
+        assert!(muse_w8a8_two_stream_budget_ok(
+            total - used_peak,
+            total,
+            extra
+        ));
+        assert!(used_peak + extra <= MUSE_VRAM_BUDGET_BYTES);
+        // 23,040 MiB 한도 초과 시 거부.
+        let used_too_high = 22_950 * mib;
+        assert!(!muse_w8a8_two_stream_budget_ok(
+            total - used_too_high,
+            total,
+            extra
+        ));
+        // 가용 메모리가 추가 버퍼보다 작으면 거부.
+        assert!(!muse_w8a8_two_stream_budget_ok(
+            extra - 1,
+            total,
+            extra
+        ));
+        assert!(!muse_w8a8_two_stream_budget_ok(0, 0, extra));
+    }
+
+    #[test]
+    fn w8a8_two_stream_slots_alternate_and_chain_projections() {
+        let order = [
+            MuseStepTag::QProj,
+            MuseStepTag::OProj,
+            MuseStepTag::GateProj,
+            MuseStepTag::UpProj,
+            MuseStepTag::DownProj,
+        ];
+        let slots: Vec<usize> = order
+            .iter()
+            .map(|tag| w8a8_projection_slot(*tag).unwrap())
+            .collect();
+        assert_eq!(slots, vec![0, 1, 0, 1, 0]);
+        for pair in order.windows(2) {
+            assert_eq!(w8a8_next_projection_tag(pair[0]), Some(pair[1]));
+        }
+        assert_eq!(w8a8_next_projection_tag(MuseStepTag::DownProj), None);
+        assert_eq!(w8a8_projection_slot(MuseStepTag::AttnNorm), None);
     }
 
     #[test]

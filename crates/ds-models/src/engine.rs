@@ -25,7 +25,7 @@ use ds_cuda::{
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
 use crate::models::mistral5_nano::{Mistral5Nano, NanoExecutionPlan, NanoSessionState};
 use crate::models::muse_glimmer::plan::MusePlan;
-use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseSessionState};
+use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::spec_decode::{
     committed_spec_tokens, effective_draft_tokens, spec_decode_enabled, DflashDrafter,
@@ -116,6 +116,12 @@ struct MuseGpuState {
     session: MuseGpuSession<'static>,
     kv_pool: Option<DeviceBuf<'static>>,
     scratch: Option<DeviceBuf<'static>>,
+    /// W8A8 2-Stream 더블 버퍼(가드 통과 시에만 추가 할당, 미사용 시 None).
+    w8a8_extra: Option<DeviceBuf<'static>>,
+    /// `(w8a8_weight_i8_b, w8a8_weight_scale_b)` 디바이스 포인터.
+    w8a8_extra_ptrs: Option<(u64, u64)>,
+    w8a8_extra_base: u64,
+    w8a8_extra_end: u64,
     pinned_host: Option<PinnedBuf<'static>>,
     /// 스텝 토큰 ID H2D용 고정 디바이스 버퍼(추론 중 재할당 0회).
     token_ids: Option<DeviceBuf<'static>>,
@@ -155,6 +161,10 @@ impl MuseGpuState {
             session,
             kv_pool: None,
             scratch: None,
+            w8a8_extra: None,
+            w8a8_extra_ptrs: None,
+            w8a8_extra_base: 0,
+            w8a8_extra_end: 0,
             pinned_host: None,
             token_ids: None,
             logits_dev: None,
@@ -184,12 +194,17 @@ impl MuseGpuState {
         &mut self,
         pack: &WeightPack,
         memory: MusePlan,
+        meta: &MuseMeta,
     ) -> std::result::Result<u64, String> {
         // 아레나 주소가 바뀌므로 기존 그래프를 폐기하고 새 세대에서 재캡처한다.
         self.cuda_graph = None;
         self.graph = GraphStateMachine::new();
         self.graph_capture_failed = false;
         self.dflash = None;
+        self.w8a8_extra = None;
+        self.w8a8_extra_ptrs = None;
+        self.w8a8_extra_base = 0;
+        self.w8a8_extra_end = 0;
         let map = MuseTensorMap::from_pack(pack)
             .map_err(|err| format!("Muse 텐서 매핑 실패: {err}"))?;
         let config = muse_arena_config(map.total_bytes, &memory)?;
@@ -264,12 +279,66 @@ impl MuseGpuState {
         let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
             .map_err(|_| "Muse 로짓 원소 수가 usize 범위를 초과".to_string())?;
 
+        // W8A8 2-Stream 더블 버퍼: 132.9MB 추가 버퍼가 23,040 MiB 한도를 넘지 않을 때만
+        // 할당한다. 예산·가용 VRAM 부족 시 None으로 두고 기존 1-버퍼 직렬 경로로 폴백한다.
+        let mut w8a8_extra = None;
+        let mut w8a8_extra_ptrs = None;
+        let mut w8a8_extra_base = 0u64;
+        let mut w8a8_extra_end = 0u64;
+        if ds_cuda::muse_w8a8_two_stream_enabled() {
+            match muse_w8a8_extra_layout(meta) {
+                Ok((_weight_bytes, scale_off, extra_bytes)) => {
+                    let extra_len = usize::try_from(extra_bytes).map_err(|_| {
+                        format!("Muse W8A8 2-Stream 버퍼 크기 초과: {extra_bytes} B")
+                    })?;
+                    match driver.mem_get_info() {
+                        Ok((free, total))
+                            if ds_cuda::muse_w8a8_two_stream_budget_ok(
+                                free,
+                                total,
+                                extra_bytes,
+                            ) =>
+                        {
+                            match driver.mem_alloc(extra_len) {
+                                Ok(buf) => {
+                                    let base = buf.as_raw();
+                                    w8a8_extra_ptrs = Some((base, base + scale_off));
+                                    w8a8_extra_base = base;
+                                    w8a8_extra_end = base + extra_bytes;
+                                    w8a8_extra = Some(buf);
+                                }
+                                Err(err) => eprintln!(
+                                    "[w8a8-2stream-fallback] 더블 버퍼 할당 실패({extra_bytes} B): {err}"
+                                ),
+                            }
+                        }
+                        Ok((free, total)) => eprintln!(
+                            "[w8a8-2stream-fallback] VRAM 예산 가드: 사용 {} MiB + 추가 {} MiB > 한도 23,040 MiB (free {} MiB)",
+                            total.saturating_sub(free) / (1024 * 1024),
+                            extra_bytes / (1024 * 1024),
+                            free / (1024 * 1024)
+                        ),
+                        Err(err) => eprintln!(
+                            "[w8a8-2stream-fallback] cuMemGetInfo 실패, 직렬 경로 유지: {err}"
+                        ),
+                    }
+                }
+                Err(err) => eprintln!(
+                    "[w8a8-2stream-fallback] 더블 버퍼 레이아웃 계산 실패: {err}"
+                ),
+            }
+        }
+
         *self.executor.arena_mut() = arena;
         let vram_bytes = weights.vram_bytes;
         self.weights = Some(weights);
         self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
+        self.w8a8_extra = w8a8_extra;
+        self.w8a8_extra_ptrs = w8a8_extra_ptrs;
+        self.w8a8_extra_base = w8a8_extra_base;
+        self.w8a8_extra_end = w8a8_extra_end;
         self.pinned_host = pinned_host;
         self.token_ids = token_ids;
         self.logits_dev = logits_dev;
@@ -492,8 +561,8 @@ impl InferenceEngine {
                 "Muse VRAM 가중치 적재에는 .basalt v2 팩이 필요합니다".into(),
             ));
         }
-        let memory = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => plan.memory,
+        let (memory, meta) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
             _ => {
                 return Err(EngineError::InvalidConfig(
                     "Muse 실행 계획 누락".into(),
@@ -504,7 +573,7 @@ impl InferenceEngine {
             .muse_gpu
             .as_mut()
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-        gpu.load_vram_weights(pack, memory)
+        gpu.load_vram_weights(pack, memory, &meta)
             .map_err(EngineError::Gpu)?;
         Ok(())
     }
@@ -1150,6 +1219,45 @@ fn muse_arena_config(
     })
 }
 
+/// W8A8 2-Stream 더블 버퍼 레이아웃 `(weight_bytes, scale_offset, total_bytes)`.
+fn muse_w8a8_extra_layout(meta: &MuseMeta) -> Result<(u64, u64, u64)> {
+    let q_dim = u64::from(MUSE_NUM_Q_HEADS)
+        .checked_mul(u64::from(meta.head_dim))
+        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 Q 차원 오버플로".into()))?;
+    let kv_dim = u64::from(meta.num_kv_heads)
+        .checked_mul(u64::from(meta.head_dim))
+        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 KV 차원 오버플로".into()))?;
+    let hidden = u64::from(meta.hidden_size);
+    let inter = u64::from(meta.intermediate_size);
+    let qgkv_rows = 2 * q_dim + 2 * kv_dim;
+    let max_n = inter.max(qgkv_rows).max(hidden);
+    let mut weight_bytes = qgkv_rows.checked_mul(hidden).ok_or_else(|| {
+        EngineError::InvalidConfig("Muse W8A8 QGKV 가중치 크기 오버플로".into())
+    })?;
+    for (label, elems) in [
+        ("O", hidden.checked_mul(q_dim)),
+        ("Gate/Up", inter.checked_mul(hidden)),
+        ("Down", hidden.checked_mul(inter)),
+    ] {
+        let elems = elems.ok_or_else(|| {
+            EngineError::InvalidConfig(format!("Muse W8A8 {label} 가중치 크기 오버플로"))
+        })?;
+        weight_bytes = weight_bytes.max(elems);
+    }
+    let scale_off = align_up_u64(weight_bytes, DEVICE_ALIGN).map_err(EngineError::InvalidConfig)?;
+    let scale_bytes = max_n
+        .checked_mul(4)
+        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 스케일 크기 오버플로".into()))?;
+    let total = align_up_u64(
+        scale_off
+            .checked_add(scale_bytes)
+            .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 2-Stream 크기 오버플로".into()))?,
+        DEVICE_ALIGN,
+    )
+    .map_err(EngineError::InvalidConfig)?;
+    Ok((weight_bytes, scale_off, total))
+}
+
 /// 아레나 각 영역의 디바이스/호스트 기준 포인터.
 #[derive(Debug, Clone, Copy)]
 struct MuseArenaBases {
@@ -1409,7 +1517,14 @@ fn compose_muse_gpu_layer(
     let weight_binding = weights.layer(layer as usize).ok_or_else(|| {
         EngineError::Gpu(format!("Muse 레이어 {layer} 가중치 바인딩 누락"))
     })?;
-    compose_layer_bindings(layer, weight_binding, regions, bases, plan)
+    let mut bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
+    if let Some((weight_b, scale_b)) = gpu.w8a8_extra_ptrs {
+        bindings.w8a8_weight_i8_b = weight_b;
+        bindings.w8a8_weight_scale_b = scale_b;
+        bindings.w8a8_extra_base = gpu.w8a8_extra_base;
+        bindings.w8a8_extra_end = gpu.w8a8_extra_end;
+    }
+    Ok(bindings)
 }
 
 /// 타깃 52층 중 `target_layers`에서 캡처한 잔차를 DFlash2 드래프터 탭 버퍼로 복사한다.
@@ -2627,6 +2742,20 @@ mod tests {
     }
 
     #[test]
+    fn muse_w8a8_extra_layout_matches_max_weight_and_alignment() {
+        let meta = MuseMeta::from_static().expect("Muse 메타");
+        let (weight_bytes, scale_off, total) =
+            muse_w8a8_extra_layout(&meta).expect("W8A8 추가 버퍼 레이아웃");
+        assert_eq!(weight_bytes as usize, ds_cuda::MUSE_W8A8_MAX_WEIGHT_BYTES);
+        assert_eq!(scale_off % DEVICE_ALIGN, 0);
+        assert_eq!(total % DEVICE_ALIGN, 0);
+        assert!(scale_off >= weight_bytes);
+        assert!(total > scale_off);
+        // 최대 투영 132,907,008 B + 스케일 79,872 B 수준(정렬 포함 ~133 MB).
+        assert!(total - weight_bytes < 200_000);
+    }
+
+    #[test]
     fn muse_arena_config_preallocates_within_default_plan_budget() {
         use crate::models::muse_glimmer::plan::plan_muse;
         use crate::models::muse_glimmer::MuseMeta;
@@ -2819,6 +2948,10 @@ mod tests {
             bindings.projections[MuseProjection::Down as usize].output,
             bindings.ffn_norm_in
         );
+        assert_eq!(bindings.w8a8_weight_i8_b, 0);
+        assert_eq!(bindings.w8a8_weight_scale_b, 0);
+        assert_eq!(bindings.w8a8_extra_base, 0);
+        assert_eq!(bindings.w8a8_extra_end, 0);
         for ptr in [
             bindings.w8a8_weight_i8,
             bindings.w8a8_weight_scale,
