@@ -933,7 +933,7 @@ fn load_region<'a>(
 ///
 /// 타일 저장 순서는 `convert/checkpoint_museglimmer.py::scale_tiles`와 같다:
 /// `(row_block, group_block, r % 32, (r % 128) / 32, g % 4)`.
-fn untile_nvfp4_scales(
+pub(crate) fn untile_nvfp4_scales(
     tiled: &[u8],
     rows: u64,
     groups: u64,

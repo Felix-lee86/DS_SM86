@@ -30,6 +30,12 @@ use crate::attn_ref::{
 use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
 };
+use crate::dflash_weights::{
+    DflashNvFp4Binding, DflashScratchLayout, DflashVramWeights,
+    DFLASH_CAPTURE_ROWS, DFLASH_MAX_ROWS, DFLASH_RMS_EPS, DFLASH_ROPE_THETA,
+    DFLASH_SLIDING_WINDOW, DFLASH_TARGET_LAYERS,
+};
+use crate::muse_weights::{MuseVramWeights, MUSE_VOCAB_SIZE};
 use crate::driver::{
     CudaDriver, CudaError, CudaGraphExec, CudaModule, CudaResult, CudaStream, DeviceBuf,
     PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
@@ -215,6 +221,8 @@ pub enum MuseExecError {
     InvalidTrace(String),
     /// cuBLASLt W8A8 GEMM 오류.
     Cublas(crate::cublaslt_w8a8::CublasLtError),
+    /// DFlash2 드래프터 가중치/순전파 오류.
+    Dflash(crate::dflash_weights::DflashWeightsError),
 }
 
 impl fmt::Display for MuseExecError {
@@ -229,6 +237,7 @@ impl fmt::Display for MuseExecError {
             Self::MissingCubinImage(stem) => write!(f, "cubin 이미지 누락: {stem}"),
             Self::InvalidTrace(msg) => write!(f, "디스패치 트레이스 오류: {msg}"),
             Self::Cublas(err) => write!(f, "cuBLASLt W8A8 오류: {err}"),
+            Self::Dflash(err) => write!(f, "DFlash2 드래프터 오류: {err}"),
         }
     }
 }
@@ -244,6 +253,12 @@ impl From<crate::cublaslt_w8a8::CublasLtError> for MuseExecError {
 impl From<CudaError> for MuseExecError {
     fn from(err: CudaError) -> Self {
         Self::Driver(err)
+    }
+}
+
+impl From<crate::dflash_weights::DflashWeightsError> for MuseExecError {
+    fn from(err: crate::dflash_weights::DflashWeightsError) -> Self {
+        Self::Dflash(err)
     }
 }
 
@@ -284,6 +299,17 @@ pub enum MuseKernelId {
     ResidualAddRmsNormBf16,
     SwiGluBf16,
     AttnGateBf16,
+    DflashRmsNorm,
+    DflashF32ToBf16,
+    DflashAddF32,
+    DflashDynConv2,
+    DflashEmbedRows,
+    DflashQPrepare,
+    DflashKvPrepare,
+    DflashAttn,
+    DflashSelectorTopK,
+    DflashSelectorPath,
+    DflashBf16Gemm,
 }
 
 impl MuseKernelId {
@@ -312,6 +338,17 @@ impl MuseKernelId {
             Self::ResidualAddRmsNormBf16 => "residual_add_rmsnorm_centered_bf16_kernel",
             Self::SwiGluBf16 => "swiglu_bf16_kernel",
             Self::AttnGateBf16 => "attn_gate_bf16_kernel",
+            Self::DflashRmsNorm => "dflash_rmsnorm_kernel",
+            Self::DflashF32ToBf16 => "dflash_f32_to_bf16_kernel",
+            Self::DflashAddF32 => "dflash_add_f32_kernel",
+            Self::DflashDynConv2 => "dflash_dyn_conv2_kernel",
+            Self::DflashEmbedRows => "dflash_embed_rows_kernel",
+            Self::DflashQPrepare => "dflash_q_prepare_kernel",
+            Self::DflashKvPrepare => "dflash_kv_prepare_kernel",
+            Self::DflashAttn => "dflash_attn_kernel",
+            Self::DflashSelectorTopK => "dflash_selector_topk_kernel",
+            Self::DflashSelectorPath => "dflash_selector_path_kernel",
+            Self::DflashBf16Gemm => "dflash_bf16_gemm_f32_kernel",
         }
     }
 
@@ -336,7 +373,18 @@ impl MuseKernelId {
             Self::RmsNormBf16Centered
             | Self::ResidualAddRmsNormBf16
             | Self::SwiGluBf16
-            | Self::AttnGateBf16 => None,
+            | Self::AttnGateBf16
+            | Self::DflashRmsNorm
+            | Self::DflashF32ToBf16
+            | Self::DflashAddF32
+            | Self::DflashDynConv2
+            | Self::DflashEmbedRows
+            | Self::DflashQPrepare
+            | Self::DflashKvPrepare
+            | Self::DflashAttn
+            | Self::DflashSelectorTopK
+            | Self::DflashSelectorPath
+            | Self::DflashBf16Gemm => None,
         }
     }
 
@@ -360,6 +408,17 @@ impl MuseKernelId {
             }
             Self::RmsNormBf16Centered | Self::ResidualAddRmsNormBf16 => &["rmsnorm_rope"],
             Self::SwiGluBf16 | Self::AttnGateBf16 => &["swiglu_nvfp4"],
+            Self::DflashRmsNorm
+            | Self::DflashF32ToBf16
+            | Self::DflashAddF32
+            | Self::DflashDynConv2
+            | Self::DflashEmbedRows
+            | Self::DflashQPrepare
+            | Self::DflashKvPrepare
+            | Self::DflashAttn
+            | Self::DflashSelectorTopK
+            | Self::DflashSelectorPath
+            | Self::DflashBf16Gemm => &["dflash2"],
         }
     }
 }
@@ -2057,6 +2116,7 @@ struct MuseModules<'a> {
     attention: CudaModule<'a>,
     gemv: CudaModule<'a>,
     embed_lmhead: CudaModule<'a>,
+    dflash: CudaModule<'a>,
 }
 
 impl<'a> MuseModules<'a> {
@@ -2071,6 +2131,7 @@ impl<'a> MuseModules<'a> {
             attention: load_module(driver, registry, MuseKernelId::AttnSwaDecodeI8)?,
             gemv: load_module(driver, registry, MuseKernelId::Nvfp4GemvM1)?,
             embed_lmhead: load_module(driver, registry, MuseKernelId::TokenEmbdLookupNvfp4)?,
+            dflash: load_module(driver, registry, MuseKernelId::DflashRmsNorm)?,
         })
     }
 
@@ -2096,6 +2157,17 @@ impl<'a> MuseModules<'a> {
             MuseKernelId::TokenEmbdLookupNvfp4
             | MuseKernelId::LmHeadGemvNvfp4F32
             | MuseKernelId::ArgmaxF32 => &self.embed_lmhead,
+            MuseKernelId::DflashRmsNorm
+            | MuseKernelId::DflashF32ToBf16
+            | MuseKernelId::DflashAddF32
+            | MuseKernelId::DflashDynConv2
+            | MuseKernelId::DflashEmbedRows
+            | MuseKernelId::DflashQPrepare
+            | MuseKernelId::DflashKvPrepare
+            | MuseKernelId::DflashAttn
+            | MuseKernelId::DflashSelectorTopK
+            | MuseKernelId::DflashSelectorPath
+            | MuseKernelId::DflashBf16Gemm => &self.dflash,
         }
     }
 }
@@ -4138,6 +4210,960 @@ impl<'a> MuseGpuSession<'a> {
     }
 }
 
+/// 드래프터가 생성한 초안 토큰과 신뢰도.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DflashDraftProposal {
+    pub tokens: Vec<u32>,
+    pub confidences: Vec<f32>,
+}
+
+/// GPU 상주 DFlash2 5층 드래프터 상태.
+///
+/// - 가중치: [`DflashVramWeights`] (실제 `.basalt` v2 `dflash.*` 125텐서)
+/// - 스크래치: [`DflashScratchLayout`] 오프셋으로 고정 선할당(`DeviceBuf` 1개)
+/// - 링: 5층 K/V FP16 링(`window+64` 셀)과 커밋 구간 `[ring_from, ring_end)`
+///
+/// 타깃 52층에서 캡처한 `target_layers` [1,13,25,37,49] 은닉 상태는
+/// `captured_rows`/`capture_mask`로 추적하며, 커밋 시에만 링에 반영한다.
+pub struct DflashGpuState<'a> {
+    weights: DflashVramWeights<'a>,
+    scratch: DeviceBuf<'a>,
+    layout: DflashScratchLayout,
+    pinned_out: PinnedBuf<'a>,
+    ring_from: i64,
+    ring_end: i64,
+    captured_rows: usize,
+    capture_mask: u8,
+}
+
+impl<'a> DflashGpuState<'a> {
+    /// 팩에 `dflash.*`가 있으면 검증·VRAM 적재·스크래치 선할당까지 수행한다.
+    /// 없으면 `Ok(None)`을 반환해 엔진이 기존 안전 폴백을 유지한다.
+    pub fn load(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        pack: &ds_core::WeightPack,
+    ) -> Result<Option<Self>, MuseExecError> {
+        let Some(weights) = DflashVramWeights::load_if_present(driver, context, pack)? else {
+            return Ok(None);
+        };
+        let layout = DflashScratchLayout::for_shape(&weights.shape)?;
+        driver.ctx_set_current(context)?;
+        let scratch_bytes = usize::try_from(layout.total_bytes).map_err(|_| {
+            MuseExecError::InvalidConfig(format!(
+                "DFlash 스크래치 크기가 usize 범위를 초과: {} B",
+                layout.total_bytes
+            ))
+        })?;
+        let scratch = driver.mem_alloc(scratch_bytes)?;
+        let pinned_out = driver.mem_host_alloc(256)?;
+        Ok(Some(Self {
+            weights,
+            scratch,
+            layout,
+            pinned_out,
+            ring_from: 0,
+            ring_end: 0,
+            captured_rows: 0,
+            capture_mask: 0,
+        }))
+    }
+
+    /// 적재된 드래프터 가중치 참조.
+    pub fn weights(&self) -> &DflashVramWeights<'a> {
+        &self.weights
+    }
+
+    /// 고정 스크래치 레이아웃.
+    pub fn layout(&self) -> &DflashScratchLayout {
+        &self.layout
+    }
+
+    /// 세션 초기화 시 드래프터 링/캡처 상태를 비운다(장치 버퍼는 유지).
+    pub fn reset_session(&mut self) {
+        self.ring_from = 0;
+        self.ring_end = 0;
+        self.captured_rows = 0;
+        self.capture_mask = 0;
+    }
+
+    /// 현재 링이 보유한 유효 위치 구간 `[from, end)`.
+    pub fn ring_range(&self) -> (i64, i64) {
+        (self.ring_from, self.ring_end)
+    }
+
+    /// 타깃 레이어 실행 직후 은닉 상태(잔차 FP32 `[rows, H]`)를 선할당 캡처
+    /// 버퍼의 `tap_idx` 슬롯으로 D2D 복사한다. `rows > 17`이면 캡처하지 않는다.
+    pub fn capture_tap(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        tap_idx: usize,
+        src_residual: u64,
+        rows: usize,
+    ) -> Result<(), MuseExecError> {
+        if tap_idx >= 5 || rows == 0 || rows > DFLASH_CAPTURE_ROWS || src_residual == 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 탭 캡처 인자 오류: tap={tap_idx}, rows={rows}"
+            )));
+        }
+        let row_bytes = self.layout.hidden as u64 * 4;
+        let tap_stride = DFLASH_CAPTURE_ROWS as u64 * row_bytes;
+        let dst = self
+            .scratch
+            .as_raw()
+            .checked_add(self.layout.taps)
+            .and_then(|v| v.checked_add(tap_idx as u64 * tap_stride))
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 탭 포인터 오버플로".into()))?;
+        let bytes = rows as u64 * row_bytes;
+        let bytes_usize = usize::try_from(bytes)
+            .map_err(|_| MuseExecError::InvalidConfig("DFlash 탭 바이트 범위 초과".into()))?;
+        let _ = DFLASH_MAX_ROWS;
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        session
+            .driver
+            .memcpy_dtod_async_at(dst, src_residual, bytes_usize, &session.stream)?;
+        if self.captured_rows < rows {
+            self.captured_rows = rows;
+        }
+        self.capture_mask |= 1u8 << tap_idx;
+        Ok(())
+    }
+
+    fn nvfp4_prefill(
+        session: &MuseGpuSession<'_>,
+        binding: DflashNvFp4Binding,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), MuseExecError> {
+        if m == 0 || n == 0 || k == 0 || n % 16 != 0 || k % 32 != 0 {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash NVFP4 GEMM 형상 오류: m={m}, n={n}, k={k}"
+            )));
+        }
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, binding.packed);
+        set_ptr(&mut words, 1, binding.scales);
+        set_ptr(&mut words, 2, x);
+        set_ptr(&mut words, 3, out);
+        set_i32(&mut words, 4, m as i32);
+        set_i32(&mut words, 5, n as i32);
+        set_i32(&mut words, 6, k as i32);
+        set_f32(&mut words, 7, binding.tensor_scale);
+        session.launch_symbol(
+            &session.modules.gemv,
+            MuseKernelId::Nvfp4PrefillM64.symbol(),
+            [(n / 16) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            8,
+        )
+    }
+
+    fn launch_dflash(
+        session: &MuseGpuSession<'_>,
+        kernel: MuseKernelId,
+        grid: [u32; 3],
+        block: [u32; 3],
+        words: &mut [MuseArgWord; MAX_KERNEL_ARGS],
+        arg_count: usize,
+    ) -> Result<(), MuseExecError> {
+        session.launch_symbol(
+            &session.modules.dflash,
+            kernel.symbol(),
+            grid,
+            block,
+            0,
+            words,
+            arg_count,
+        )
+    }
+
+    /// 캡처된 5개 탭을 `fc`로 합산·`hidden_norm`·층별 K/V로 링에 커밋한다.
+    ///
+    /// `start_pos`는 캡처된 첫 행(루트)의 절대 위치이며, 거절된 초안 행은
+    /// 호출자가 `rows`를 수락 행 수로 제한해 전달한다.
+    pub fn commit_rows(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        rows: usize,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > DFLASH_CAPTURE_ROWS {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 커밋 행 수 초과: {rows}"
+            )));
+        }
+        if self.capture_mask != 0x1f || self.captured_rows < rows {
+            // 프리필 배치(>17행) 등 캡처를 건너뛴 경로: 안전하게 링 갱신 생략.
+            return Ok(());
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
+        let shape = self.weights.shape;
+        let hidden = layout.hidden;
+        let q_dim = shape.q_dim()? as usize;
+        let kv_dim = shape.kv_dim()? as usize;
+        let _ = q_dim;
+        let eps = DFLASH_RMS_EPS;
+        let theta = DFLASH_ROPE_THETA;
+        let cells = layout.ring_cells as i32;
+        let n_kv = shape.num_kv_heads as i32;
+        let head_dim = shape.head_dim as i32;
+        let ptr = |off: u64| -> u64 { base + off };
+
+        let mut pos_bytes = vec![0u8; rows * 4];
+        for i in 0..rows {
+            let p = (start_pos + i as i64) as i32;
+            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        session
+            .driver
+            .memcpy_h2d_async_at(ptr(layout.ctx_pos), &pos_bytes, &session.stream)?;
+
+        let tap_stride = DFLASH_CAPTURE_ROWS as u64 * hidden as u64 * 4;
+        for j in 0..5usize {
+            let tap_ptr = ptr(layout.taps + j as u64 * tap_stride);
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, tap_ptr);
+            set_ptr(&mut words, 1, ptr(layout.ctx_act_bf16));
+            set_i32(&mut words, 2, (rows * hidden) as i32);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashF32ToBf16,
+                [((rows * hidden) as u32).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                &mut words,
+                3,
+            )?;
+            let out = if j == 0 {
+                ptr(layout.ctx_dacc)
+            } else {
+                ptr(layout.ctx_tmp)
+            };
+            Self::nvfp4_prefill(
+                session,
+                self.weights.globals.fc[j],
+                ptr(layout.ctx_act_bf16),
+                out,
+                rows,
+                hidden,
+                hidden,
+            )?;
+            if j > 0 {
+                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut add, 0, ptr(layout.ctx_dacc));
+                set_ptr(&mut add, 1, ptr(layout.ctx_tmp));
+                set_i32(&mut add, 2, (rows * hidden) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashAddF32,
+                    [((rows * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut add,
+                    3,
+                )?;
+            }
+        }
+
+        // hidden_norm 적용(FP32/ BF16 동시 출력 중 BF16만 사용)
+        {
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, ptr(layout.ctx_dacc));
+            set_ptr(&mut words, 1, self.weights.globals.hidden_norm);
+            set_ptr(&mut words, 2, 0);
+            set_ptr(&mut words, 3, ptr(layout.ctx_act_bf16));
+            set_i32(&mut words, 4, rows as i32);
+            set_i32(&mut words, 5, hidden as i32);
+            set_f32(&mut words, 6, eps);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashRmsNorm,
+                [rows as u32, 1, 1],
+                [256, 1, 1],
+                &mut words,
+                7,
+            )?;
+        }
+
+        for l in 0..shape.layers as usize {
+            let layer = &self.weights.layers[l];
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_k,
+                ptr(layout.ctx_act_bf16),
+                ptr(layout.ctx_k),
+                rows,
+                kv_dim,
+                hidden,
+            )?;
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_v,
+                ptr(layout.ctx_act_bf16),
+                ptr(layout.ctx_v),
+                rows,
+                kv_dim,
+                hidden,
+            )?;
+            let ring_off = l as u64 * layout.ring_layer_bytes;
+            let k_ring = ptr(layout.ring_k + ring_off);
+            let v_ring = ptr(layout.ring_v + ring_off);
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, ptr(layout.ctx_k));
+            set_ptr(&mut words, 1, ptr(layout.ctx_v));
+            set_ptr(&mut words, 2, layer.attn_k_norm_weight);
+            set_ptr(&mut words, 3, k_ring);
+            set_ptr(&mut words, 4, v_ring);
+            set_ptr(&mut words, 5, ptr(layout.ctx_pos));
+            set_i32(&mut words, 6, rows as i32);
+            set_i32(&mut words, 7, n_kv);
+            set_i32(&mut words, 8, head_dim);
+            set_i32(&mut words, 9, cells);
+            set_f32(&mut words, 10, eps);
+            set_f32(&mut words, 11, theta);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashKvPrepare,
+                [rows as u32, shape.num_kv_heads, 1],
+                [shape.head_dim, 1, 1],
+                &mut words,
+                12,
+            )?;
+        }
+
+        if start_pos == 0 || start_pos > self.ring_end || start_pos < self.ring_from {
+            self.ring_from = start_pos;
+        }
+        self.ring_end = start_pos + rows as i64;
+        self.captured_rows = 0;
+        self.capture_mask = 0;
+        Ok(())
+    }
+
+    /// 앵커 토큰 뒤 최대 `max_drafts`개의 초안을 DFlash2 5층 순전파로 생성한다.
+    pub fn draft(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        target: &MuseVramWeights<'_>,
+        anchor: u32,
+        position: u32,
+        max_drafts: usize,
+    ) -> Result<DflashDraftProposal, MuseExecError> {
+        let shape = self.weights.shape;
+        let b = self.layout.block_rows;
+        let available = b.saturating_sub(1);
+        let produce = max_drafts.min(available);
+        if produce == 0 {
+            return Ok(DflashDraftProposal {
+                tokens: Vec::new(),
+                confidences: Vec::new(),
+            });
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
+        let hidden = layout.hidden;
+        let inter = layout.inter;
+        let q_dim = layout.q_dim;
+        let kv_dim = layout.kv_dim;
+        let dyn_dim = layout.dyn_dim;
+        let rank = layout.rank;
+        let eps = DFLASH_RMS_EPS;
+        let theta = DFLASH_ROPE_THETA;
+        let cells = layout.ring_cells as i32;
+        let conv_group = shape.conv_group as i32;
+        let groups = hidden / shape.conv_group as usize;
+        let n_head = shape.num_q_heads as i32;
+        let n_kv = shape.num_kv_heads as i32;
+        let head_dim = shape.head_dim as i32;
+        let window = DFLASH_SLIDING_WINDOW as i32;
+        let pos_i64 = position as i64;
+        let ring_min_pos = if self.ring_end >= pos_i64 && self.ring_from <= pos_i64 {
+            self.ring_from
+        } else {
+            pos_i64
+        } as i32;
+        let ptr = |off: u64| -> u64 { base + off };
+
+        let mut tok_bytes = vec![0u8; b * 4];
+        for i in 0..b {
+            let tok = if i == 0 {
+                anchor as i32
+            } else {
+                shape.mask_token_id as i32
+            };
+            tok_bytes[i * 4..i * 4 + 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        let mut pos_bytes = vec![0u8; b * 4];
+        for i in 0..b {
+            let p = (position + i as u32) as i32;
+            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        session
+            .driver
+            .memcpy_h2d_async_at(ptr(layout.block_tok), &tok_bytes, &session.stream)?;
+        session
+            .driver
+            .memcpy_h2d_async_at(ptr(layout.block_pos), &pos_bytes, &session.stream)?;
+
+        // 블록 임베딩(모델 NVFP4 임베딩, 정규화 없음)
+        {
+            let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut words, 0, ptr(layout.block_tok));
+            set_ptr(&mut words, 1, target.embedding_ptr);
+            set_ptr(&mut words, 2, target.embedding_scales_ptr);
+            set_ptr(&mut words, 3, ptr(layout.x));
+            set_i32(&mut words, 4, b as i32);
+            set_i32(&mut words, 5, MUSE_VOCAB_SIZE as i32);
+            set_i32(&mut words, 6, hidden as i32);
+            set_f32(&mut words, 7, target.embedding_tensor_scale);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashEmbedRows,
+                [b as u32, 1, 1],
+                [256, 1, 1],
+                &mut words,
+                8,
+            )?;
+        }
+
+        for l in 0..shape.layers as usize {
+            let layer = &self.weights.layers[l];
+            // attention norm -> xn(FP32) + act_bf16
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.x));
+                set_ptr(&mut w, 1, layer.attn_norm_weight);
+                set_ptr(&mut w, 2, ptr(layout.xn));
+                set_ptr(&mut w, 3, ptr(layout.act_bf16));
+                set_i32(&mut w, 4, b as i32);
+                set_i32(&mut w, 5, hidden as i32);
+                set_f32(&mut w, 6, eps);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashRmsNorm,
+                    [b as u32, 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    7,
+                )?;
+            }
+            // ConvA: act_bf16 [B,H] x [dyn,H]^T -> dyn [B,dyn]
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.act_bf16));
+                set_ptr(&mut w, 1, layer.attn_conv_weight);
+                set_ptr(&mut w, 2, ptr(layout.dyn_buf));
+                set_i32(&mut w, 3, b as i32);
+                set_i32(&mut w, 4, dyn_dim as i32);
+                set_i32(&mut w, 5, hidden as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashBf16Gemm,
+                    [dyn_dim as u32, b as u32, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    6,
+                )?;
+            }
+            // prepare dynamic conv: xn -> bh
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.xn));
+                set_ptr(&mut w, 1, ptr(layout.dyn_buf));
+                set_i32(&mut w, 2, dyn_dim as i32);
+                set_ptr(&mut w, 3, layer.attn_conv_base);
+                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_i32(&mut w, 5, b as i32);
+                set_i32(&mut w, 6, hidden as i32);
+                set_i32(&mut w, 7, conv_group);
+                set_i32(&mut w, 8, 0);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashDynConv2,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    9,
+                )?;
+            }
+            // pack bh -> act_bf16
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bh));
+                set_ptr(&mut w, 1, ptr(layout.act_bf16));
+                set_i32(&mut w, 2, (b * hidden) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashF32ToBf16,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    3,
+                )?;
+            }
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_q,
+                ptr(layout.act_bf16),
+                ptr(layout.bq),
+                b,
+                q_dim,
+                hidden,
+            )?;
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_k,
+                ptr(layout.act_bf16),
+                ptr(layout.bk),
+                b,
+                kv_dim,
+                hidden,
+            )?;
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_v,
+                ptr(layout.act_bf16),
+                ptr(layout.bv),
+                b,
+                kv_dim,
+                hidden,
+            )?;
+            // Q norm + RoPE
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bq));
+                set_ptr(&mut w, 1, layer.attn_q_norm_weight);
+                set_ptr(&mut w, 2, ptr(layout.bqo));
+                set_ptr(&mut w, 3, ptr(layout.block_pos));
+                set_i32(&mut w, 4, b as i32);
+                set_i32(&mut w, 5, n_head);
+                set_i32(&mut w, 6, head_dim);
+                set_f32(&mut w, 7, eps);
+                set_f32(&mut w, 8, theta);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashQPrepare,
+                    [b as u32, shape.num_q_heads, 1],
+                    [shape.head_dim, 1, 1],
+                    &mut w,
+                    9,
+                )?;
+            }
+            let ring_off = l as u64 * layout.ring_layer_bytes;
+            let k_ring = ptr(layout.ring_k + ring_off);
+            let v_ring = ptr(layout.ring_v + ring_off);
+            // K/V norm + RoPE + ring 저장
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bk));
+                set_ptr(&mut w, 1, ptr(layout.bv));
+                set_ptr(&mut w, 2, layer.attn_k_norm_weight);
+                set_ptr(&mut w, 3, k_ring);
+                set_ptr(&mut w, 4, v_ring);
+                set_ptr(&mut w, 5, ptr(layout.block_pos));
+                set_i32(&mut w, 6, b as i32);
+                set_i32(&mut w, 7, n_kv);
+                set_i32(&mut w, 8, head_dim);
+                set_i32(&mut w, 9, cells);
+                set_f32(&mut w, 10, eps);
+                set_f32(&mut w, 11, theta);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashKvPrepare,
+                    [b as u32, shape.num_kv_heads, 1],
+                    [shape.head_dim, 1, 1],
+                    &mut w,
+                    12,
+                )?;
+            }
+            // attention
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bqo));
+                set_ptr(&mut w, 1, k_ring);
+                set_ptr(&mut w, 2, v_ring);
+                set_ptr(&mut w, 3, ptr(layout.bao));
+                set_i32(&mut w, 4, b as i32);
+                set_i32(&mut w, 5, n_head);
+                set_i32(&mut w, 6, n_kv);
+                set_i32(&mut w, 7, head_dim);
+                set_i32(&mut w, 8, cells);
+                set_i32(&mut w, 9, window);
+                set_i32(&mut w, 10, ring_min_pos);
+                set_i32(&mut w, 11, position as i32);
+                set_i32(&mut w, 12, b as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashAttn,
+                    [b as u32, shape.num_q_heads, 1],
+                    [shape.head_dim, 1, 1],
+                    &mut w,
+                    13,
+                )?;
+            }
+            // pack attention output -> act_bf16
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bao));
+                set_ptr(&mut w, 1, ptr(layout.act_bf16));
+                set_i32(&mut w, 2, (b * q_dim) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashF32ToBf16,
+                    [((b * q_dim) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    3,
+                )?;
+            }
+            Self::nvfp4_prefill(
+                session,
+                layer.attn_output,
+                ptr(layout.act_bf16),
+                ptr(layout.btmp),
+                b,
+                hidden,
+                q_dim,
+            )?;
+            // finish attention dynamic conv + residual
+            {
+                let dyn_off = layout.dyn_buf + (2 * groups * 4) as u64;
+                let base_off = layer.attn_conv_base + (2 * hidden * 2) as u64;
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.btmp));
+                set_ptr(&mut w, 1, ptr(dyn_off));
+                set_i32(&mut w, 2, dyn_dim as i32);
+                set_ptr(&mut w, 3, base_off);
+                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_i32(&mut w, 5, b as i32);
+                set_i32(&mut w, 6, hidden as i32);
+                set_i32(&mut w, 7, conv_group);
+                set_i32(&mut w, 8, 0);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashDynConv2,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    9,
+                )?;
+                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut add, 0, ptr(layout.x));
+                set_ptr(&mut add, 1, ptr(layout.bh));
+                set_i32(&mut add, 2, (b * hidden) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashAddF32,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut add,
+                    3,
+                )?;
+            }
+            // FFN norm -> xn + act_bf16
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.x));
+                set_ptr(&mut w, 1, layer.post_attention_norm_weight);
+                set_ptr(&mut w, 2, ptr(layout.xn));
+                set_ptr(&mut w, 3, ptr(layout.act_bf16));
+                set_i32(&mut w, 4, b as i32);
+                set_i32(&mut w, 5, hidden as i32);
+                set_f32(&mut w, 6, eps);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashRmsNorm,
+                    [b as u32, 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    7,
+                )?;
+            }
+            // ConvF projection -> dyn
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.act_bf16));
+                set_ptr(&mut w, 1, layer.ffn_conv_weight);
+                set_ptr(&mut w, 2, ptr(layout.dyn_buf));
+                set_i32(&mut w, 3, b as i32);
+                set_i32(&mut w, 4, dyn_dim as i32);
+                set_i32(&mut w, 5, hidden as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashBf16Gemm,
+                    [dyn_dim as u32, b as u32, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    6,
+                )?;
+            }
+            // prepare FFN conv -> bh
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.xn));
+                set_ptr(&mut w, 1, ptr(layout.dyn_buf));
+                set_i32(&mut w, 2, dyn_dim as i32);
+                set_ptr(&mut w, 3, layer.ffn_conv_base);
+                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_i32(&mut w, 5, b as i32);
+                set_i32(&mut w, 6, hidden as i32);
+                set_i32(&mut w, 7, conv_group);
+                set_i32(&mut w, 8, 0);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashDynConv2,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    9,
+                )?;
+            }
+            // pack bh -> act_bf16
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.bh));
+                set_ptr(&mut w, 1, ptr(layout.act_bf16));
+                set_i32(&mut w, 2, (b * hidden) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashF32ToBf16,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    3,
+                )?;
+            }
+            Self::nvfp4_prefill(
+                session,
+                layer.ffn_gate,
+                ptr(layout.act_bf16),
+                ptr(layout.gate),
+                b,
+                inter,
+                hidden,
+            )?;
+            Self::nvfp4_prefill(
+                session,
+                layer.ffn_up,
+                ptr(layout.act_bf16),
+                ptr(layout.up),
+                b,
+                inter,
+                hidden,
+            )?;
+            // SwiGLU -> act_bf16 [B, inter]
+            {
+                let n = (b * inter) as i32;
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.gate));
+                set_ptr(&mut w, 1, ptr(layout.up));
+                set_ptr(&mut w, 2, ptr(layout.act_bf16));
+                set_i32(&mut w, 3, n);
+                session.launch_symbol(
+                    &session.modules.swiglu,
+                    MuseKernelId::SwiGluBf16.symbol(),
+                    [(n as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    4,
+                )?;
+            }
+            Self::nvfp4_prefill(
+                session,
+                layer.ffn_down,
+                ptr(layout.act_bf16),
+                ptr(layout.btmp),
+                b,
+                hidden,
+                inter,
+            )?;
+            // finish FFN conv + residual
+            {
+                let dyn_off = layout.dyn_buf + (2 * groups * 4) as u64;
+                let base_off = layer.ffn_conv_base + (2 * hidden * 2) as u64;
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.btmp));
+                set_ptr(&mut w, 1, ptr(dyn_off));
+                set_i32(&mut w, 2, dyn_dim as i32);
+                set_ptr(&mut w, 3, base_off);
+                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_i32(&mut w, 5, b as i32);
+                set_i32(&mut w, 6, hidden as i32);
+                set_i32(&mut w, 7, conv_group);
+                set_i32(&mut w, 8, 0);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashDynConv2,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut w,
+                    9,
+                )?;
+                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut add, 0, ptr(layout.x));
+                set_ptr(&mut add, 1, ptr(layout.bh));
+                set_i32(&mut add, 2, (b * hidden) as i32);
+                Self::launch_dflash(
+                    session,
+                    MuseKernelId::DflashAddF32,
+                    [((b * hidden) as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &mut add,
+                    3,
+                )?;
+            }
+        }
+
+        // 초안 행(앵커 제외 rows 1..B-1) 정규화
+        let rh = b - 1;
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.x + (hidden * 4) as u64));
+            set_ptr(&mut w, 1, self.weights.globals.norm);
+            set_ptr(&mut w, 2, 0);
+            set_ptr(&mut w, 3, ptr(layout.normed_bf16));
+            set_i32(&mut w, 4, rh as i32);
+            set_i32(&mut w, 5, hidden as i32);
+            set_f32(&mut w, 6, eps);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashRmsNorm,
+                [rh as u32, 1, 1],
+                [256, 1, 1],
+                &mut w,
+                7,
+            )?;
+        }
+        // 모델 LM-head raw logits [rh, MUSE_VOCAB_SIZE]
+        Self::nvfp4_prefill(
+            session,
+            DflashNvFp4Binding {
+                packed: target.lm_head_ptr,
+                scales: target.lm_head_scales_ptr,
+                tensor_scale: target.lm_head_tensor_scale,
+            },
+            ptr(layout.normed_bf16),
+            ptr(layout.hraw),
+            rh,
+            MUSE_VOCAB_SIZE as usize,
+            hidden,
+        )?;
+        // selector.hidden BF16 GEMM [rh, rank]
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.normed_bf16));
+            set_ptr(&mut w, 1, self.weights.globals.selector_hidden);
+            set_ptr(&mut w, 2, ptr(layout.sel_f32));
+            set_i32(&mut w, 3, rh as i32);
+            set_i32(&mut w, 4, rank as i32);
+            set_i32(&mut w, 5, hidden as i32);
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashBf16Gemm,
+                [rank as u32, rh as u32, 1],
+                [256, 1, 1],
+                &mut w,
+                6,
+            )?;
+        }
+        // top-k logprobs
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.hraw));
+            set_i32(&mut w, 1, rh as i32);
+            set_i32(&mut w, 2, MUSE_VOCAB_SIZE as i32);
+            set_i32(&mut w, 3, shape.vocab_size as i32);
+            set_i32(&mut w, 4, shape.selector_top_k as i32);
+            set_ptr(&mut w, 5, ptr(layout.top_ids));
+            set_ptr(&mut w, 6, ptr(layout.top_lp));
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashSelectorTopK,
+                [rh as u32, 1, 1],
+                [256, 1, 1],
+                &mut w,
+                7,
+            )?;
+        }
+        // selector path
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, ptr(layout.sel_f32));
+            set_ptr(&mut w, 1, self.weights.globals.selector_pred);
+            set_ptr(&mut w, 2, self.weights.globals.selector_succ);
+            set_i32(&mut w, 3, rank as i32);
+            set_ptr(&mut w, 4, ptr(layout.top_ids));
+            set_ptr(&mut w, 5, ptr(layout.top_lp));
+            set_i32(&mut w, 6, rh as i32);
+            set_i32(&mut w, 7, shape.selector_top_k as i32);
+            set_i32(&mut w, 8, anchor as i32);
+            set_ptr(&mut w, 9, ptr(layout.draft_ids));
+            set_ptr(&mut w, 10, ptr(layout.draft_conf));
+            Self::launch_dflash(
+                session,
+                MuseKernelId::DflashSelectorPath,
+                [1, 1, 1],
+                [256, 1, 1],
+                &mut w,
+                11,
+            )?;
+        }
+
+        let id_bytes = produce * 4;
+        session.driver.memcpy_d2h_async_at(
+            &mut self.pinned_out.as_mut_slice()[..id_bytes],
+            ptr(layout.draft_ids),
+            &session.stream,
+        )?;
+        let conf_off = 64usize;
+        session.driver.memcpy_d2h_async_at(
+            &mut self.pinned_out.as_mut_slice()[conf_off..conf_off + id_bytes],
+            ptr(layout.draft_conf),
+            &session.stream,
+        )?;
+        session.driver.stream_synchronize(&session.stream)?;
+
+        let pinned = self.pinned_out.as_slice();
+        let mut tokens = Vec::with_capacity(produce);
+        let mut confidences = Vec::with_capacity(produce);
+        for i in 0..produce {
+            let raw = i * 4;
+            let id = i32::from_le_bytes([
+                pinned[raw],
+                pinned[raw + 1],
+                pinned[raw + 2],
+                pinned[raw + 3],
+            ]);
+            tokens.push(id.max(0) as u32);
+            let craw = conf_off + i * 4;
+            confidences.push(f32::from_le_bytes([
+                pinned[craw],
+                pinned[craw + 1],
+                pinned[craw + 2],
+                pinned[craw + 3],
+            ]));
+        }
+        Ok(DflashDraftProposal {
+            tokens,
+            confidences,
+        })
+    }
+}
+
+pub fn dflash_tap_index_for_layer(layer: u32) -> Option<usize> {
+    DFLASH_TARGET_LAYERS.iter().position(|&l| l == layer)
+}
+
 fn projection_slot(tag: MuseStepTag) -> MuseProjection {
     match tag {
         MuseStepTag::QProj => MuseProjection::Q,
@@ -4737,6 +5763,34 @@ mod tests {
         assert!(embed.contains("extern \"C\" __global__ void argmax_f32_kernel"));
         let kv = include_str!("../../../kernels/sm86/kv_stage.cu");
         assert!(kv.contains("extern \"C\" __global__ void kv_commit_batch_kernel"));
+    }
+
+    #[test]
+    fn dflash_kernel_symbols_exist_in_cuda_sources() {
+        let src = include_str!("../../../kernels/sm86/dflash2.cu");
+        for sym in [
+            "dflash_rmsnorm_kernel",
+            "dflash_f32_to_bf16_kernel",
+            "dflash_add_f32_kernel",
+            "dflash_dyn_conv2_kernel",
+            "dflash_embed_rows_kernel",
+            "dflash_q_prepare_kernel",
+            "dflash_kv_prepare_kernel",
+            "dflash_attn_kernel",
+            "dflash_selector_topk_kernel",
+            "dflash_selector_path_kernel",
+            "dflash_bf16_gemm_f32_kernel",
+        ] {
+            assert!(src.contains(sym), "누락 심볼: {sym}");
+        }
+        assert_eq!(dflash_tap_index_for_layer(1), Some(0));
+        assert_eq!(dflash_tap_index_for_layer(13), Some(1));
+        assert_eq!(dflash_tap_index_for_layer(25), Some(2));
+        assert_eq!(dflash_tap_index_for_layer(37), Some(3));
+        assert_eq!(dflash_tap_index_for_layer(49), Some(4));
+        assert_eq!(dflash_tap_index_for_layer(0), None);
+        assert_eq!(MuseKernelId::DflashAttn.registry_kernel_id(), None);
+        assert_eq!(MuseKernelId::DflashAttn.artifact_stems(), &["dflash2"]);
     }
 
     #[test]
