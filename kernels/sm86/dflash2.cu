@@ -285,16 +285,19 @@ extern "C" __global__ void dflash_attn_kernel(
     int32_t head_dim,
     int32_t cells,
     int32_t window,
-    int32_t min_pos,
-    int32_t block_pos0,
+    const int32_t* __restrict__ params,
     int32_t block_rows
 ) {
     // 워프 1개가 (행, 쿼리헤드)의 128차원 전체를 담당한다(레인당 4차원).
     // 위치별 블록 배리어 없이 warp shuffle만으로 dot/softmax를 계산한다.
+    // `params[0]=block_pos0`, `params[1]=min_pos`는 CUDA Graph 재캡처 없이
+    // 매 창 갱신되는 선할당 디바이스 버퍼에서 읽는다.
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
-    if (t >= rows || q_head >= n_head || head_dim != 128 || cells <= 0 || n_kv <= 0) return;
+    if (t >= rows || q_head >= n_head || head_dim != 128 || cells <= 0 || n_kv <= 0 || params == nullptr) return;
+    const int32_t block_pos0 = params[0];
+    const int32_t min_pos = params[1];
     const int d0 = lane * 4;
     const int group = n_head / n_kv;
     const int kv_head = q_head / group;
@@ -587,7 +590,7 @@ extern "C" __global__ void dflash_selector_path_kernel(
     const float* __restrict__ top_lp,
     int32_t rows,
     int32_t top_k,
-    int32_t anchor,
+    const int32_t* __restrict__ params,
     int32_t* __restrict__ out_ids,
     float* __restrict__ out_conf
 ) {
@@ -596,7 +599,9 @@ extern "C" __global__ void dflash_selector_path_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;
-    if (rows <= 0 || rank <= 0 || top_k <= 0 || top_k > 64) return;
+    if (rows <= 0 || rank <= 0 || top_k <= 0 || top_k > 64 || params == nullptr) return;
+    // `params[2]=anchor`는 CUDA Graph 재캡처 없이 디바이스에서 읽는다.
+    const int32_t anchor = params[2];
     for (int p = 0; p < rows; ++p) {
         const int32_t prev = (p == 0) ? anchor : out_ids[p - 1];
         for (int k = warp; k < top_k; k += nwarps) {

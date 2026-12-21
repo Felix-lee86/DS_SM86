@@ -1,18 +1,26 @@
-# DS_SM86 HANDOFF (2026-12-21)
+# DS_SM86 HANDOFF (2026-12-21, Phase7 3순위 B-1)
 
 ## 1. 현재 상태
-- **완료 (1순위 A 드래프터 $q(x)$ 거절 샘플링 + 2순위 C 1-슬롯 Prefix Caching 통합):**
-  - **1순위 A (`16139ba`):** `draft_sample_topkp_f32_kernel` (40 regs/spill 0 B) + `lm_head_sample_topkp_f32_kernel` (36 regs/spill 0 B)에 드래프터 Top-K(<=64) 7,680 B 선할당 버퍼 기반 `min(1, p/q)` 수락 및 `norm(max(0, p-q))` 잔여 재샘플링 적용 (`verify_graph` 재캡처 없음, 68B Pinned D2H 유지).
-  - **2순위 C (`feat/one-slot-prefix-caching`):** 직전 정상 완료 요청과 LCP(`lcp >= 16`) 매칭 시 `[0..lcp]` 프리필 스킵 및 KV·DFlash2 링 재사용(`DS_PREFIX_CACHE=0` 비활성 지원), 비정상 취소·오류·CircuitBreaker 시 `ScopeDropGuard`에서 캐시 슬롯 무조건 무효화.
-- **진행 중:** `main` 통합 테스트·푸시 후 Linux RTX 3090에서 자유 생성(`temp=0.6`) 수락률·속도 상승 및 멀티턴 Prefix Cache TTFT 실측.
+- **완료 (DFlash2 드래프터 단일 CUDA Graph 캡처·재생, `feat/phase7-dflash2-cuda-graph`):**
+  - `DflashGpuState`에 `draft_params_dev`(32B 선할당)와 greedy/topkp 모드별 `draft_graphs: [DflashDraftGraphSlot; 2]` 슬롯 추가.
+  - `draft()`는 매 창 `anchor`/`position`/`ring_min_pos`와 샘플링 RNG·설정을 그래프 밖에서 async H2D로 갱신한 뒤, 5층 순전파 전체(임베딩→5층→최종 norm→LM-head→샘플링/셀렉터)를 단일 그래프로 `cuGraphLaunch` 재생하고 D2H만 그래프 밖에서 수행.
+  - `dflash2.cu`의 `dflash_attn_kernel`(`params[0]=block_pos0`, `params[1]=min_pos`)·`dflash_selector_path_kernel`(`params[2]=anchor`)이 동적 스칼라를 디바이스 포인터에서 읽도록 변경.
+  - `DS_DFLASH_GRAPH=0` 또는 `DS_CUDA_GRAPH=0`이면 eager 유지. 캡처/재생 실패 시 모드별 `capture_failed` 래치 후 eager 폴백.
+  - `reset_session()`은 그래프 인스턴스 유지(링·탭 상태만 초기화). 가중치 재적재(`load_vram_weights`)에서만 `clear_draft_graphs()`로 해제.
+- **검증:**
+  - 원격 RTX 3090 서버 `/usr/local/cuda/bin/nvcc -O3 -arch=sm_86 -cubin --ptxas-options=-v`로 `dflash2.cu` 12개 커널 전부 `0 bytes spill stores/loads` 확인.
+  - 로컬 `cargo test --workspace --offline` 전 크레이트 PASS: ds-core 90, ds-cuda 166, ds-models 67, ds-pack 2, ds-server 27 (실패 0, 코드 경고 0).
+    - 신규 테스트: `dflash_draft_graph_contract_and_dynamic_params`, `dflash_draft_graph_is_cleared_only_on_weight_reload`.
+  - 로컬 Windows에는 `nvcc`가 없어 cubin은 build.rs mock 경고만 발생(소스 경고 아님).
 
 ## 2. 확정된 결정
-- `temp > 0` 투기적 검증은 드래프터 분포 $q(x)$ 기반 `min(1, p/q)` 무손실 거절 샘플링을 기본으로 하며, `q` 미유효·greedy·범위 밖 옵션은 기존 경로로 폴백한다.
-- 1-슬롯 Prefix Caching은 정상 완료 시에만 보존하고, 비정상 종료 시 무조건 무효화한다.
+- 그래프 슬롯은 greedy/topkp 2모드로 분리하고, 타깃 임베딩/LM-head 포인터·스케일 `DraftGraphKey`가 바뀌면 자동 재캡처한다.
+- H2D/D2H·동기화는 그래프에 넣지 않고 스트림 순서로 그래프 앞뒤에 배치해 캡처 제약과 재생 안전성을 지킨다.
+- 그래프 실패는 세션을 중단하지 않고 해당 모드만 eager로 폴백한다(재시도 금지 래치).
 
-## 3. 실패한 시도 (재시도 금지)
-- 점질량($q=1$) 거절 샘플링은 자유 생성에서 타깃 Top-1 확률 상한에 묶임 — 드래프터 $q(x)$ 반영으로 해결.
+## 3. 실패한 시도
+- 없음.
 
 ## 4. 다음 할 일
-- Linux RTX 3090 4중 격리 통합 실측 (`temp=0.6` 자유 생성 512tok + 요약 2K/4K + 멀티턴 4K/8K Prefix Cache Hit TTFT).
-- 3순위 B (M=16 Verify 압축: Split-KV/FlashDecoding + 커널 융합 + DFlash2 CUDA Graph화) 착수.
+- RTX 3090에서 `draft()` 그래프 ON/OFF 지연(목표 4~5ms)과 디코드 tok/s 비교 실측.
+- `DS_DFLASH_GRAPH=0` 및 greedy/topkp 양쪽 회귀 확인 후 main 통합.

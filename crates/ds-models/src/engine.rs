@@ -228,6 +228,10 @@ impl MuseGpuState {
         self.verify_graph_taps = None;
         self.verify_graph_topkp = None;
         self.verify_graph_capture_failed = false;
+        // 드래프터 그래프는 가중치 재적재 시에만 해제한다(세션 리셋에서는 유지).
+        if let Some(df) = self.dflash.as_mut() {
+            df.clear_draft_graphs();
+        }
         self.dflash = None;
         self.w8a8_extra = None;
         self.w8a8_extra_ptrs = None;
@@ -4554,6 +4558,28 @@ mod tests {
         assert!(verify_topkp_output(&drafts, &[3, 4, 5, 9], 1).is_none());
         assert!(verify_topkp_output(&drafts, &[3, 4, 5], 2).is_none());
         assert!(verify_topkp_output(&[0u32; 16], &[0u32; 17], 0).is_none());
+    }
+
+    #[test]
+    fn dflash_draft_graph_is_cleared_only_on_weight_reload() {
+        let src = include_str!("engine.rs");
+        let start = src.find("fn load_vram_weights(").unwrap();
+        let rest = &src[start..];
+        let end = rest.find("\n    fn ").unwrap();
+        let body = &rest[..end];
+        let clear = body
+            .find("df.clear_draft_graphs();")
+            .expect("가중치 재적재 시 드래프터 그래프 해제 누락");
+        let drop_dflash = body
+            .find("self.dflash = None;")
+            .expect("드래프터 상태 해제 누락");
+        assert!(clear < drop_dflash);
+        let reset_start = src.find("fn reset_model_session(&mut self)").unwrap();
+        let reset_rest = &src[reset_start..];
+        let reset_end = reset_rest.find("\n    fn ").unwrap();
+        let reset_body = &reset_rest[..reset_end];
+        assert!(reset_body.contains("df.reset_session();"));
+        assert!(!reset_body.contains("clear_draft_graphs"));
     }
 
     #[test]

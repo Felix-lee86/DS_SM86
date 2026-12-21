@@ -160,6 +160,19 @@ pub fn muse_w8a8_two_stream_enabled() -> bool {
     muse_w8a8_two_stream_enabled_from(value.as_deref())
 }
 
+/// `DS_DFLASH_GRAPH=0` 또는 `DS_CUDA_GRAPH=0`이면 드래프터 CUDA Graph를 끈다.
+pub fn muse_dflash_graph_enabled_from(dflash: Option<&str>, cuda: Option<&str>) -> bool {
+    dflash != Some("0") && cuda != Some("0")
+}
+
+/// DFlash2 드래프터 CUDA Graph 토글(기본 활성).
+fn muse_dflash_graph_enabled() -> bool {
+    muse_dflash_graph_enabled_from(
+        std::env::var("DS_DFLASH_GRAPH").ok().as_deref(),
+        std::env::var("DS_CUDA_GRAPH").ok().as_deref(),
+    )
+}
+
 /// 2-Stream 더블 버퍼 추가 할당이 23,040 MiB VRAM 예산 안에 드는지 판정한다.
 ///
 /// `free_bytes`/`total_bytes`는 `cuMemGetInfo_v2` 값이다. 현재 사용량(`total - free`)에
@@ -5130,6 +5143,61 @@ fn merge_tap_capture_state(
     *capture_mask |= mask;
 }
 
+/// 드래프터 CUDA Graph 모드 수(0=greedy selector, 1=top-k/top-p 샘플링).
+const DFLASH_DRAFT_GRAPH_MODES: usize = 2;
+/// `position`·`ring_min_pos`·`anchor`를 담는 선할당 디바이스 파라미터 버퍼 크기.
+const DFLASH_DRAFT_PARAMS_BYTES: usize = 32;
+
+/// 드래프터 CUDA Graph 캡처 대상을 식별하는 타깃 가중치 키.
+///
+/// 드래프터 자체 가중치는 `DflashGpuState` 수명 동안 고정이므로, 타깃 임베딩·
+/// LM-head 포인터/스케일이 바뀔 때만 그래프를 새로 캡처한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DraftGraphKey {
+    embedding_ptr: u64,
+    embedding_scales_ptr: u64,
+    lm_head_ptr: u64,
+    lm_head_scales_ptr: u64,
+    embedding_tensor_scale_bits: u32,
+    lm_head_tensor_scale_bits: u32,
+}
+
+/// 모드별 드래프터 CUDA Graph 슬롯(실행 핸들·캡처 키·실패 래치).
+struct DflashDraftGraphSlot<'a> {
+    exec: Option<CudaGraphExec<'a>>,
+    key: Option<DraftGraphKey>,
+    capture_failed: bool,
+}
+
+impl<'a> DflashDraftGraphSlot<'a> {
+    fn new() -> Self {
+        Self {
+            exec: None,
+            key: None,
+            capture_failed: false,
+        }
+    }
+}
+
+/// 드래프터 어텐션 최소 위치를 계산한다(링 범위 안이면 `ring_from`, 밖이면 현재 위치).
+fn draft_ring_min_pos(ring_from: i64, ring_end: i64, position: u32) -> i32 {
+    let pos = i64::from(position);
+    (if ring_end >= pos && ring_from <= pos {
+        ring_from
+    } else {
+        pos
+    }) as i32
+}
+
+/// 커널이 읽을 동적 스칼라 `[position, ring_min_pos, anchor]`를 32B로 직렬화한다.
+fn encode_draft_params(position: u32, ring_min_pos: i32, anchor: u32) -> [u8; DFLASH_DRAFT_PARAMS_BYTES] {
+    let mut bytes = [0u8; DFLASH_DRAFT_PARAMS_BYTES];
+    bytes[0..4].copy_from_slice(&(position as i32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&ring_min_pos.to_le_bytes());
+    bytes[8..12].copy_from_slice(&(anchor as i32).to_le_bytes());
+    bytes
+}
+
 /// GPU 상주 DFlash2 5층 드래프터 상태.
 ///
 /// - 가중치: [`DflashVramWeights`] (실제 `.basalt` v2 `dflash.*` 125텐서)
@@ -5149,6 +5217,10 @@ pub struct DflashGpuState<'a> {
     draft_rng_dev: DeviceBuf<'a>,
     /// 드래프터 q 샘플링 설정(16B) 선할당 디바이스 버퍼.
     draft_cfg_dev: DeviceBuf<'a>,
+    /// 매 창 바뀌는 커널 스칼라(`position`/`ring_min_pos`/`anchor`) 32B 선할당 버퍼.
+    draft_params_dev: DeviceBuf<'a>,
+    /// greedy/topkp 모드별 드래프터 CUDA Graph 슬롯(재생 시 재캡처 없음).
+    draft_graphs: [DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES],
     ring_from: i64,
     ring_end: i64,
     captured_rows: usize,
@@ -5184,6 +5256,7 @@ impl<'a> DflashGpuState<'a> {
         let q_pairs = driver.mem_alloc(DRAFT_Q_BUFFER_BYTES)?;
         let draft_rng_dev = driver.mem_alloc(16)?;
         let draft_cfg_dev = driver.mem_alloc(16)?;
+        let draft_params_dev = driver.mem_alloc(DFLASH_DRAFT_PARAMS_BYTES)?;
         let prefill_capacity_rows = MUSE_PREFILL_BATCH_ROWS as usize;
         let prefill_acc_bytes = prefill_capacity_rows
             .checked_mul(layout.hidden)
@@ -5198,6 +5271,11 @@ impl<'a> DflashGpuState<'a> {
             q_pairs,
             draft_rng_dev,
             draft_cfg_dev,
+            draft_params_dev,
+            draft_graphs: [
+                DflashDraftGraphSlot::new(),
+                DflashDraftGraphSlot::new(),
+            ],
             ring_from: 0,
             ring_end: 0,
             captured_rows: 0,
@@ -5224,7 +5302,7 @@ impl<'a> DflashGpuState<'a> {
         self.q_pairs.as_raw()
     }
 
-    /// 세션 초기화 시 드래프터 링/캡처 상태를 비운다(장치 버퍼는 유지).
+    /// 세션 초기화 시 드래프터 링/캡처 상태를 비운다(장치 버퍼와 그래프는 유지).
     pub fn reset_session(&mut self) {
         self.ring_from = 0;
         self.ring_end = 0;
@@ -5232,6 +5310,19 @@ impl<'a> DflashGpuState<'a> {
         self.capture_mask = 0;
         self.prefill_rows = 0;
         self.prefill_mask = 0;
+    }
+
+    /// 지정 모드(greedy=false, topkp=true)의 드래프터 그래프 캡처 여부.
+    pub fn has_draft_graph(&self, topkp: bool) -> bool {
+        self.draft_graphs[usize::from(topkp)].exec.is_some()
+    }
+
+    /// 가중치 재적재 시에만 드래프터 CUDA Graph 슬롯을 해제한다.
+    pub fn clear_draft_graphs(&mut self) {
+        self.draft_graphs = [
+            DflashDraftGraphSlot::new(),
+            DflashDraftGraphSlot::new(),
+        ];
     }
 
     /// 1-슬롯 프리픽스 재사용 시 드래프터 링을 `position`으로 되감는다.
@@ -5744,10 +5835,24 @@ impl<'a> DflashGpuState<'a> {
         Ok(())
     }
 
+    fn draft_graph_key(target: &MuseVramWeights<'_>) -> DraftGraphKey {
+        DraftGraphKey {
+            embedding_ptr: target.embedding_ptr,
+            embedding_scales_ptr: target.embedding_scales_ptr,
+            lm_head_ptr: target.lm_head_ptr,
+            lm_head_scales_ptr: target.lm_head_scales_ptr,
+            embedding_tensor_scale_bits: target.embedding_tensor_scale.to_bits(),
+            lm_head_tensor_scale_bits: target.lm_head_tensor_scale.to_bits(),
+        }
+    }
+
     /// 앵커 토큰 뒤 최대 `max_drafts`개의 초안을 DFlash2 5층 순전파로 생성한다.
+    ///
+    /// 매 창 바뀌는 입력은 그래프 밖에서 선할당 디바이스 버퍼로 H2D 갱신하고,
+    /// 캡처된 단일 그래프는 `cuGraphLaunch`로 재생한다(실패 시 eager 폴백).
     pub fn draft(
         &mut self,
-        session: &MuseGpuSession<'_>,
+        session: &MuseGpuSession<'a>,
         target: &MuseVramWeights<'_>,
         anchor: u32,
         position: u32,
@@ -5768,6 +5873,159 @@ impl<'a> DflashGpuState<'a> {
         session.driver.ctx_set_current(session.context as CUcontext)?;
         let base = self.scratch.as_raw();
         let layout = self.layout;
+        let ptr = |off: u64| -> u64 { base + off };
+        let topkp = sampling.is_some();
+
+        // 그래프 캡처와 무관하게 매 창 동적 입력만 비동기 H2D로 갱신한다.
+        let mut tok_bytes = vec![0u8; b * 4];
+        for i in 0..b {
+            let tok = if i == 0 {
+                anchor as i32
+            } else {
+                shape.mask_token_id as i32
+            };
+            tok_bytes[i * 4..i * 4 + 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        let mut pos_bytes = vec![0u8; b * 4];
+        for i in 0..b {
+            let p = (position + i as u32) as i32;
+            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        let ring_min_pos = draft_ring_min_pos(self.ring_from, self.ring_end, position);
+        let params_bytes = encode_draft_params(position, ring_min_pos, anchor);
+        session
+            .driver
+            .memcpy_h2d_async_at(ptr(layout.block_tok), &tok_bytes, &session.stream)?;
+        session
+            .driver
+            .memcpy_h2d_async_at(ptr(layout.block_pos), &pos_bytes, &session.stream)?;
+        session.driver.memcpy_h2d_async_at(
+            self.draft_params_dev.as_raw(),
+            &params_bytes,
+            &session.stream,
+        )?;
+        if let Some(sampling) = sampling {
+            let mut rng_bytes = [0u8; 16];
+            rng_bytes[0..8].copy_from_slice(&sampling.seed.to_le_bytes());
+            rng_bytes[8..12].copy_from_slice(&sampling.step.to_le_bytes());
+            let mut cfg_bytes = [0u8; 16];
+            cfg_bytes[0..4].copy_from_slice(&sampling.top_k.to_le_bytes());
+            cfg_bytes[4..8].copy_from_slice(&sampling.temperature.to_bits().to_le_bytes());
+            cfg_bytes[8..12].copy_from_slice(&sampling.top_p.to_bits().to_le_bytes());
+            session.driver.memcpy_h2d_async_at(
+                self.draft_rng_dev.as_raw(),
+                &rng_bytes,
+                &session.stream,
+            )?;
+            session.driver.memcpy_h2d_async_at(
+                self.draft_cfg_dev.as_raw(),
+                &cfg_bytes,
+                &session.stream,
+            )?;
+        }
+
+        let mode = usize::from(topkp);
+        let key = Self::draft_graph_key(target);
+        let mut graph_launched = false;
+        if muse_dflash_graph_enabled() {
+            {
+                let slot = &mut self.draft_graphs[mode];
+                if slot.key != Some(key) {
+                    slot.exec = None;
+                    slot.key = Some(key);
+                    slot.capture_failed = false;
+                }
+            }
+            if self.draft_graphs[mode].exec.is_none()
+                && !self.draft_graphs[mode].capture_failed
+            {
+                match session.capture_graph(|s| self.launch_draft_kernels(s, target, topkp)) {
+                    Ok(exec) => self.draft_graphs[mode].exec = Some(exec),
+                    Err(err) => {
+                        eprintln!(
+                            "[cuda-graph-fallback] DFlash2 드래프터 그래프 캡처 실패, eager 폴백: {err}"
+                        );
+                        self.draft_graphs[mode].capture_failed = true;
+                    }
+                }
+            }
+            if let Some(exec) = self.draft_graphs[mode].exec.as_ref() {
+                match session.launch_graph(exec) {
+                    Ok(()) => graph_launched = true,
+                    Err(err) => {
+                        eprintln!(
+                            "[cuda-graph-fallback] DFlash2 드래프터 그래프 재생 실패, eager 폴백: {err}"
+                        );
+                        let slot = &mut self.draft_graphs[mode];
+                        slot.exec = None;
+                        slot.capture_failed = true;
+                    }
+                }
+            }
+        }
+        if !graph_launched {
+            self.launch_draft_kernels(session, target, topkp)?;
+        }
+
+        let id_bytes = produce * 4;
+        session.driver.memcpy_d2h_async_at(
+            &mut self.pinned_out.as_mut_slice()[..id_bytes],
+            ptr(layout.draft_ids),
+            &session.stream,
+        )?;
+        let conf_off = 64usize;
+        if !topkp {
+            session.driver.memcpy_d2h_async_at(
+                &mut self.pinned_out.as_mut_slice()[conf_off..conf_off + id_bytes],
+                ptr(layout.draft_conf),
+                &session.stream,
+            )?;
+        }
+        session.driver.stream_synchronize(&session.stream)?;
+
+        let pinned = self.pinned_out.as_slice();
+        let mut tokens = Vec::with_capacity(produce);
+        let mut confidences = Vec::with_capacity(produce);
+        for i in 0..produce {
+            let raw = i * 4;
+            let id = i32::from_le_bytes([
+                pinned[raw],
+                pinned[raw + 1],
+                pinned[raw + 2],
+                pinned[raw + 3],
+            ]);
+            tokens.push(id.max(0) as u32);
+            if topkp {
+                confidences.push(0.0_f32);
+            } else {
+                let craw = conf_off + i * 4;
+                confidences.push(f32::from_le_bytes([
+                    pinned[craw],
+                    pinned[craw + 1],
+                    pinned[craw + 2],
+                    pinned[craw + 3],
+                ]));
+            }
+        }
+        Ok(DflashDraftProposal {
+            tokens,
+            confidences,
+            q_valid: topkp,
+        })
+    }
+
+    /// DFlash2 5층 순전파 커널 시퀀스를 한 스트림에 제출한다(캡처/eager 공용).
+    fn launch_draft_kernels(
+        &self,
+        session: &MuseGpuSession<'a>,
+        target: &MuseVramWeights<'_>,
+        topkp: bool,
+    ) -> Result<(), MuseExecError> {
+        let shape = self.weights.shape;
+        let b = self.layout.block_rows;
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
         let hidden = layout.hidden;
         let inter = layout.inter;
         let q_dim = layout.q_dim;
@@ -5783,34 +6041,7 @@ impl<'a> DflashGpuState<'a> {
         let n_kv = shape.num_kv_heads as i32;
         let head_dim = shape.head_dim as i32;
         let window = DFLASH_SLIDING_WINDOW as i32;
-        let pos_i64 = position as i64;
-        let ring_min_pos = if self.ring_end >= pos_i64 && self.ring_from <= pos_i64 {
-            self.ring_from
-        } else {
-            pos_i64
-        } as i32;
         let ptr = |off: u64| -> u64 { base + off };
-
-        let mut tok_bytes = vec![0u8; b * 4];
-        for i in 0..b {
-            let tok = if i == 0 {
-                anchor as i32
-            } else {
-                shape.mask_token_id as i32
-            };
-            tok_bytes[i * 4..i * 4 + 4].copy_from_slice(&tok.to_le_bytes());
-        }
-        let mut pos_bytes = vec![0u8; b * 4];
-        for i in 0..b {
-            let p = (position + i as u32) as i32;
-            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
-        }
-        session
-            .driver
-            .memcpy_h2d_async_at(ptr(layout.block_tok), &tok_bytes, &session.stream)?;
-        session
-            .driver
-            .memcpy_h2d_async_at(ptr(layout.block_pos), &pos_bytes, &session.stream)?;
 
         // 블록 임베딩(모델 NVFP4 임베딩, 정규화 없음)
         {
@@ -5996,16 +6227,15 @@ impl<'a> DflashGpuState<'a> {
                 set_i32(&mut w, 7, head_dim);
                 set_i32(&mut w, 8, cells);
                 set_i32(&mut w, 9, window);
-                set_i32(&mut w, 10, ring_min_pos);
-                set_i32(&mut w, 11, position as i32);
-                set_i32(&mut w, 12, b as i32);
+                set_ptr(&mut w, 10, self.draft_params_dev.as_raw());
+                set_i32(&mut w, 11, b as i32);
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashAttn,
                     [b as u32, shape.num_q_heads, 1],
                     [32, 1, 1],
                     &mut w,
-                    13,
+                    12,
                 )?;
             }
             // pack attention output -> act_bf16
@@ -6256,25 +6486,7 @@ impl<'a> DflashGpuState<'a> {
             MUSE_VOCAB_SIZE as usize,
             hidden,
         )?;
-        let mut q_valid = false;
-        if let Some(sampling) = sampling {
-            let mut rng_bytes = [0u8; 16];
-            rng_bytes[0..8].copy_from_slice(&sampling.seed.to_le_bytes());
-            rng_bytes[8..12].copy_from_slice(&sampling.step.to_le_bytes());
-            let mut cfg_bytes = [0u8; 16];
-            cfg_bytes[0..4].copy_from_slice(&sampling.top_k.to_le_bytes());
-            cfg_bytes[4..8].copy_from_slice(&sampling.temperature.to_bits().to_le_bytes());
-            cfg_bytes[8..12].copy_from_slice(&sampling.top_p.to_bits().to_le_bytes());
-            session.driver.memcpy_h2d_async_at(
-                self.draft_rng_dev.as_raw(),
-                &rng_bytes,
-                &session.stream,
-            )?;
-            session.driver.memcpy_h2d_async_at(
-                self.draft_cfg_dev.as_raw(),
-                &cfg_bytes,
-                &session.stream,
-            )?;
+        if topkp {
             let shared_mem_bytes =
                 sample_topkp_bitset_bytes(shape.vocab_size as usize)?;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -6295,7 +6507,6 @@ impl<'a> DflashGpuState<'a> {
                 &mut w,
                 8,
             )?;
-            q_valid = true;
         } else {
         // selector.hidden BF16 GEMM [rh, rank]
         {
@@ -6345,7 +6556,7 @@ impl<'a> DflashGpuState<'a> {
             set_ptr(&mut w, 5, ptr(layout.top_lp));
             set_i32(&mut w, 6, rh as i32);
             set_i32(&mut w, 7, shape.selector_top_k as i32);
-            set_i32(&mut w, 8, anchor as i32);
+            set_ptr(&mut w, 8, self.draft_params_dev.as_raw());
             set_ptr(&mut w, 9, ptr(layout.draft_ids));
             set_ptr(&mut w, 10, ptr(layout.draft_conf));
             Self::launch_dflash(
@@ -6359,51 +6570,7 @@ impl<'a> DflashGpuState<'a> {
         }
         }
 
-        let id_bytes = produce * 4;
-        session.driver.memcpy_d2h_async_at(
-            &mut self.pinned_out.as_mut_slice()[..id_bytes],
-            ptr(layout.draft_ids),
-            &session.stream,
-        )?;
-        let conf_off = 64usize;
-        if !q_valid {
-            session.driver.memcpy_d2h_async_at(
-                &mut self.pinned_out.as_mut_slice()[conf_off..conf_off + id_bytes],
-                ptr(layout.draft_conf),
-                &session.stream,
-            )?;
-        }
-        session.driver.stream_synchronize(&session.stream)?;
-
-        let pinned = self.pinned_out.as_slice();
-        let mut tokens = Vec::with_capacity(produce);
-        let mut confidences = Vec::with_capacity(produce);
-        for i in 0..produce {
-            let raw = i * 4;
-            let id = i32::from_le_bytes([
-                pinned[raw],
-                pinned[raw + 1],
-                pinned[raw + 2],
-                pinned[raw + 3],
-            ]);
-            tokens.push(id.max(0) as u32);
-            if q_valid {
-                confidences.push(0.0_f32);
-            } else {
-                let craw = conf_off + i * 4;
-                confidences.push(f32::from_le_bytes([
-                    pinned[craw],
-                    pinned[craw + 1],
-                    pinned[craw + 2],
-                    pinned[craw + 3],
-                ]));
-            }
-        }
-        Ok(DflashDraftProposal {
-            tokens,
-            confidences,
-            q_valid,
-        })
+        Ok(())
     }
 }
 
@@ -7403,5 +7570,65 @@ mod tests {
                 "{sig}: D2H 직전/직후 동기화 순서가 보장되지 않음"
             );
         }
+    }
+
+    #[test]
+    fn dflash_draft_graph_contract_and_dynamic_params() {
+        // 환경 토글: DS_DFLASH_GRAPH/DS_CUDA_GRAPH 중 하나라도 0이면 비활성.
+        assert!(muse_dflash_graph_enabled_from(None, None));
+        assert!(muse_dflash_graph_enabled_from(Some("1"), Some("1")));
+        assert!(!muse_dflash_graph_enabled_from(Some("0"), None));
+        assert!(!muse_dflash_graph_enabled_from(None, Some("0")));
+
+        // 동적 파라미터 32B 직렬화(리틀엔디언, 나머지 0 패딩).
+        let bytes = encode_draft_params(4242, -7, 123);
+        assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 4242);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), -7);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 123);
+        assert!(bytes[12..].iter().all(|&b| b == 0));
+        assert_eq!(bytes.len(), DFLASH_DRAFT_PARAMS_BYTES);
+
+        // 링 범위 안이면 ring_from, 밖이면 현재 위치.
+        assert_eq!(draft_ring_min_pos(100, 140, 120), 100);
+        assert_eq!(draft_ring_min_pos(100, 140, 160), 160);
+        assert_eq!(draft_ring_min_pos(100, 140, 80), 80);
+
+        // 커널은 동적 스칼라를 디바이스 파라미터에서 읽는다.
+        let cu = include_str!("../../../kernels/sm86/dflash2.cu");
+        assert!(cu.contains("const int32_t* __restrict__ params"));
+        assert!(cu.contains("const int32_t block_pos0 = params[0];"));
+        assert!(cu.contains("const int32_t min_pos = params[1];"));
+        assert!(cu.contains("const int32_t anchor = params[2];"));
+
+        // 그래프 슬롯 및 eager 폴백 계약.
+        let src = include_str!("muse_gpu_exec.rs");
+        assert!(src.contains("draft_graphs: [DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES]"));
+        assert!(src.contains("draft_params_dev: DeviceBuf<'a>"));
+        assert!(src.contains("pub fn clear_draft_graphs"));
+        assert!(src.contains("pub fn has_draft_graph"));
+        assert!(src.contains("session.launch_graph(exec)"));
+        assert!(src.contains("DS_DFLASH_GRAPH"));
+        assert!(src.contains("DS_CUDA_GRAPH"));
+
+        // reset_session은 그래프 인스턴스를 보존한다.
+        let start = src.find("pub fn reset_session(&mut self)").unwrap();
+        let rest = &src[start..];
+        let end = rest.find("\n    }").unwrap();
+        assert!(!rest[..end].contains("draft_graphs"));
+        assert!(!rest[..end].contains("exec = None"));
+
+        // 그래프 키는 타깃 LM-head/임베딩 식별자를 포함한다.
+        let a = DraftGraphKey {
+            embedding_ptr: 1,
+            embedding_scales_ptr: 2,
+            lm_head_ptr: 3,
+            lm_head_scales_ptr: 4,
+            embedding_tensor_scale_bits: 5,
+            lm_head_tensor_scale_bits: 6,
+        };
+        let mut b = a;
+        assert_eq!(a, b);
+        b.lm_head_ptr = 7;
+        assert_ne!(a, b);
     }
 }
