@@ -80,6 +80,35 @@ extern "C" __global__ void rmsnorm_bf16_kernel(
     }
 }
 
+// Muse 폭은 256스레드 × 26개로 나뉜다. 고정 횟수로 펼쳐 L1 재읽기와
+// 반복 분기를 없애고, 합산 순서는 범용 경로와 동일하게 유지한다.
+template<bool Residual>
+__device__ __forceinline__ void muse_norm(
+    const float* x, const __nv_bfloat16* weight, float* residual,
+    __nv_bfloat16* out, float eps, int centered
+) {
+    __shared__ float sums[8];
+    const int tid = threadIdx.x, base = blockIdx.x * 6656 + tid;
+    float v[26], sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 26; ++i) {
+        v[i] = x[base + 256*i];
+        sum = fmaf(v[i], v[i], sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (!(tid & 31)) sums[tid >> 5] = sum;
+    __syncthreads();
+    const float total = warp_reduce_sum((tid & 31) < 8 ? sums[tid & 31] : 0.f);
+    const float inv = 1.f / sqrtf(total / 6656.f + eps);
+#pragma unroll
+    for (int i = 0; i < 26; ++i) {
+        const int j = base + 256*i;
+        const float w = float(centered) + __bfloat162float(weight[tid + 256*i]);
+        if (Residual) residual[j] = fmaf(v[i] * inv, w, residual[j]);
+        else out[j] = __float2bfloat16_rn(v[i] * inv * w);
+    }
+}
+
 // Muse sandwich-norm용 중심화 BF16 RMSNorm: `weight`는 저장된 w이며
 // 층 내부는 1+w, 최종 출력은 w를 적용한다. 잔차는 FP32로 유지한다.
 extern "C" __global__ void rmsnorm_bf16_centered_kernel(
@@ -97,6 +126,10 @@ extern "C" __global__ void rmsnorm_bf16_centered_kernel(
         return;
     }
 
+    if (cols == 6656 && blockDim.x == 256) {
+        muse_norm<false>(x, weight, nullptr, out, eps, centered);
+        return;
+    }
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t lane = tid & 31;
     const int32_t wid = tid >> 5;
@@ -147,6 +180,10 @@ extern "C" __global__ void residual_add_rmsnorm_centered_bf16_kernel(
         return;
     }
 
+    if (cols == 6656 && blockDim.x == 256) {
+        muse_norm<true>(branch, weight, residual, nullptr, eps, 1);
+        return;
+    }
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t lane = tid & 31;
     const int32_t wid = tid >> 5;
@@ -311,11 +348,25 @@ extern "C" __global__ void neox_rope_f16_kernel(
     out[base + i + half_dim] = __float2bfloat16_rn(x1 * c + x0 * s);
 }
 
+// 39개 SWA 층의 모든 Q/K 헤드가 토큰별 회전표 한 벌을 공유한다.
+extern "C" __global__ void muse_rope_table_kernel(
+    const int32_t* positions, float2* table, float theta
+) {
+    const int pos = positions[blockIdx.x], d = threadIdx.x;
+    const double freq = pow(double(theta), -2.0 * d / 128);
+    double sl, cl, sh, ch;
+    sincos((pos & 255) * freq, &sl, &cl);
+    sincos((pos & ~255) * freq, &sh, &ch);
+    table[blockIdx.x * 64 + d] = make_float2(
+        float(ch)*float(cl) - float(sh)*float(sl),
+        float(sh)*float(cl) + float(ch)*float(sl));
+}
+
 // Muse 전용 Q/K 전처리. 한 워프가 128차원 헤드 하나를 정규화한다.
 // SWA는 64쌍 전체를 회전하고 Global은 theta=0으로 회전만 생략한다.
 extern "C" __global__ void muse_qk_prep_kernel(
     const float* __restrict__ x, float* __restrict__ out,
-    const int32_t* __restrict__ positions, int rows, int heads, int dim,
+    const float2* __restrict__ table, int rows, int heads, int dim,
     float theta, float scale
 ) {
     const int h = blockIdx.x;
@@ -333,14 +384,8 @@ extern "C" __global__ void muse_qk_prep_kernel(
         if (theta > 0.f) {
             const float b = __shfl_xor_sync(0xffffffffu, a, 16);
             const int d = (i + j) & 63;
-            const double freq = pow(double(theta), -2.0 * d / dim);
-            // 긴 문맥에서도 Basalt와 같이 상위 위치와 하위 8비트의 각을 합성한다.
-            const int pos = positions[h / heads];
-            double sl, cl, sh, ch;
-            sincos((pos & 255) * freq, &sl, &cl);
-            sincos((pos & ~255) * freq, &sh, &ch);
-            const float c = float(ch) * float(cl) - float(sh) * float(sl);
-            const float s = float(sh) * float(cl) + float(ch) * float(sl);
+            const float2 rotation = table[(h / heads)*64 + d];
+            const float c = rotation.x, s = rotation.y;
             y = a * c + (i < 64 ? -b : b) * s;
         }
         out[base + j] = y;

@@ -107,6 +107,73 @@ __device__ __forceinline__ void attn_consume_cell_i8(
     m = new_m;
 }
 
+// 순차 경로는 키를 워프에 나누고 끝에서 한 번만 부분 softmax를 병합한다.
+// 128차원 헤드에서 레인당 네 원소를 처리한다. 검증 트리는 기존 마스크를 쓴다.
+template<bool Ring>
+__device__ __forceinline__ void causal_attention(
+    const float* q, float* out, const uint8_t* near, const uint8_t* far,
+    const uint8_t* scratch, int pos, int heads, int kv_heads, int capacity,
+    int window, int committed, int stride
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int h = blockIdx.y / (heads / kv_heads);
+    const int idx = (blockIdx.x * heads + blockIdx.y) * 32 + lane;
+    const float4 query = reinterpret_cast<const float4*>(q)[idx];
+    float4 v = {};
+    float m = -INFINITY, l = 0;
+    const int start = Ring ? max(0, pos + 1 - window) : 0;
+    const int group = h*2 + (lane >> 4);
+    const int offset = 8*kv_heads + h*128 + 4*lane;
+    for (int j = start + warp; j <= pos; j += warps) {
+        const uint8_t* cell;
+        if (scratch && j >= committed) cell = scratch + (j - committed)*stride;
+        else if (Ring) cell = near + (j % capacity)*stride;
+        else if (j < capacity) cell = near + j*stride;
+        else cell = far + (j - capacity)*stride;
+        const __half* scales = reinterpret_cast<const __half*>(cell);
+        const float sk = __half2float(scales[group]);
+        const float sv = __half2float(scales[2*kv_heads + group]);
+        const char4 k = *reinterpret_cast<const char4*>(cell + offset);
+        const char4 value = *reinterpret_cast<const char4*>(cell + offset + 128*kv_heads);
+        const float score = attn_warp_reduce_sum(
+            (query.x*k.x + query.y*k.y + query.z*k.z + query.w*k.w) * sk);
+        const float next = fmaxf(m, score);
+        const float alpha = __expf(m - next), prob = __expf(score - next);
+        l = l*alpha + prob;
+        const float beta = prob*sv;
+        v.x = v.x*alpha + beta*value.x;
+        v.y = v.y*alpha + beta*value.y;
+        v.z = v.z*alpha + beta*value.z;
+        v.w = v.w*alpha + beta*value.w;
+        m = next;
+    }
+    __shared__ float4 partial[16][32];
+    __shared__ float2 stats[16];
+    partial[warp][lane] = v;
+    if (!lane) stats[warp] = make_float2(m, l);
+    __syncthreads();
+    if (warp) return;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) peak = fmaxf(peak, stats[i].x);
+    float4 result = {};
+    float denominator = 0;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) {
+        const float factor = __expf(stats[i].x - peak);
+        denominator += stats[i].y * factor;
+        const float4 a = partial[i][lane];
+        result.x += a.x * factor;
+        result.y += a.y * factor;
+        result.z += a.z * factor;
+        result.w += a.w * factor;
+    }
+    const float inv = 1.f / denominator;
+    reinterpret_cast<float4*>(out)[idx] = make_float4(
+        result.x*inv, result.y*inv, result.z*inv, result.w*inv);
+}
+
 // Muse SWA 39층용 2,048 링버퍼 INT8 KV 디코드/검증(`M=1..17`).
 // 그리드: dim3(rows, num_q_heads, 1), 블록: align_up(head_dim, 32).
 extern "C" __global__ void attn_swa_decode_i8_kernel(
@@ -129,6 +196,14 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
+    // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
+    if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
+        && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
+        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= 0))) {
+        causal_attention<true>(q, out, kv_ring, nullptr, kv_scratch, positions[row],
+            num_q_heads, num_kv_heads, ring_cells, swa_window, committed_len, cell_bytes);
+        return;
+    }
     if (rows <= 0 || rows > 32 || row >= rows || q_head < 0 || q_head >= num_q_heads) {
         return;
     }
@@ -263,6 +338,14 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
+    // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
+    if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
+        && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
+        && (rows == 1 || (rows <= 64 && kv_scratch && committed_len >= 0))) {
+        causal_attention<false>(q, out, kv_near, kv_far_staged, kv_scratch, positions[row],
+            num_q_heads, num_kv_heads, near_cells, 0, committed_len, cell_bytes);
+        return;
+    }
     if (rows <= 0 || rows > 32 || row >= rows || q_head < 0 || q_head >= num_q_heads) {
         return;
     }

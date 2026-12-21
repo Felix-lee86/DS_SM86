@@ -19,8 +19,8 @@ pub const NVFP4_GEMV_MAX_ROWS: usize = 17;
 /// `nvfp4_verify_m17_lut_kernel` 계약 블록 스레드 수(워프 8개).
 pub const NVFP4_GEMV_BLOCK_THREADS: usize = 256;
 /// `nvfp4_gemv_m1_lut_kernel` 블록당 워프 수(워프당 출력 채널 1행).
-pub const NVFP4_GEMV_M1_WARPS_PER_BLOCK: usize = 4;
-/// `nvfp4_gemv_m1_lut_kernel` 계약 블록 스레드 수(128스레드).
+pub const NVFP4_GEMV_M1_WARPS_PER_BLOCK: usize = 8;
+/// `nvfp4_gemv_m1_lut_kernel` 계약 블록 스레드 수(256스레드).
 pub const NVFP4_GEMV_M1_BLOCK_THREADS: usize =
     NVFP4_GEMV_M1_WARPS_PER_BLOCK * 32;
 /// `nvfp4_gemv_m1_lut_kernel`이 공유메모리에 캐시하는 BF16 x 타일 원소 수.
@@ -366,19 +366,18 @@ mod tests {
         assert!(src.contains("e2m1_decode_f32_branchless"));
         assert!(src.contains("const uint4 v = *reinterpret_cast<const uint4*>"));
         assert!(src.contains("__nv_bfloat16"));
-        // 두 경로 모두 곱의 출력을 FP32로 유지하고 다음 GEMV의 입력에서만 반올림한다.
-        assert_eq!(src.matches("float* __restrict__ out,").count(), 2);
-        assert!(!src.contains("__float2bfloat16_rn"));
-        assert!(src.contains("__shfl_down_sync"));
-        assert!(src.contains("__syncthreads()"));
-        // M=1 커널: 워프당 1행, 128스레드 블록, 공유 메모리/장벽 없이 워프 환원.
-        assert!(src.contains("NVFP4_GEMV_M1_WARPS_PER_BLOCK 4"));
-        assert!(src.contains("dot_word8_m1_vec"));
+        let dot = include_str!("../../../kernels/sm86/nvfp4_dot.cuh");
+        assert!(src.contains("nvfp4_dot<false>"));
+        assert!(dot.contains("__shfl_down_sync"));
+        assert!(dot.contains("__hmul2"));
+        assert!(src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+        assert_eq!(NVFP4_GEMV_M1_BLOCK_THREADS, 256);
         // M=17 커널: 가중치 청크 로드/디코드는 k 루프 안에서 1회, M 루프는 누산에만 사용.
         assert!(src.contains("NVFP4_GEMV_MAX_ROWS 17"));
         assert!(src.contains("accumulate_word8_multi"));
         // 텐서 스케일은 각 커널에서 워프 합산 후 정확히 1회만 곱한다.
-        assert_eq!(src.matches("total *= tensor_scale;").count(), 2);
+        assert!(src.contains("total *= tensor_scale;"));
+        assert!(dot.contains("acc * tensor_scale;"));
         assert!(!src.contains(" % "));
         assert!(!src.contains(" / block"));
     }
