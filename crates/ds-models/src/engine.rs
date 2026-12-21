@@ -135,12 +135,16 @@ struct MuseGpuState {
     precomputed_token: Option<u32>,
     /// M=1 Near KV 디코드 그래프 실행 핸들(가중치/아레나 세대 고정).
     cuda_graph: Option<CudaGraphExec<'static>>,
+    /// M=1 디코드 그래프 캡처 시점의 DFlash 탭 상태 스냅샷(재생 후 복원용).
+    decode_graph_taps: Option<(usize, u8)>,
     /// 그래프 캡처/재생 상태 머신(캡처/재생 카운터 포함).
     graph: GraphStateMachine,
     /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
     graph_capture_failed: bool,
     /// Near KV M=16 검증창 전용 그래프 상태 머신(세션 `verify_graph` 슬롯 연동).
     verify_graph_state: GraphStateMachine,
+    /// 검증창 그래프 캡처 시점의 DFlash 탭 상태 스냅샷(재생 후 복원용).
+    verify_graph_taps: Option<(usize, u8)>,
     /// 검증창 그래프 캡처 실패 후 eager 경로를 유지한다.
     verify_graph_capture_failed: bool,
     /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
@@ -177,9 +181,11 @@ impl MuseGpuState {
             logits_host: Vec::new(),
             precomputed_token: None,
             cuda_graph: None,
+            decode_graph_taps: None,
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
             verify_graph_state: GraphStateMachine::new(),
+            verify_graph_taps: None,
             verify_graph_capture_failed: false,
             drafter: DflashDrafter::default(),
             dflash: None,
@@ -206,10 +212,12 @@ impl MuseGpuState {
     ) -> std::result::Result<u64, String> {
         // 아레나 주소가 바뀌므로 기존 그래프를 폐기하고 새 세대에서 재캡처한다.
         self.cuda_graph = None;
+        self.decode_graph_taps = None;
         self.graph = GraphStateMachine::new();
         self.graph_capture_failed = false;
         self.session.clear_verify_graph();
         self.verify_graph_state = GraphStateMachine::new();
+        self.verify_graph_taps = None;
         self.verify_graph_capture_failed = false;
         self.dflash = None;
         self.w8a8_extra = None;
@@ -2052,13 +2060,18 @@ fn run_muse_gpu_token(
                     let generation = gpu.executor.arena().generation();
                     if gpu.graph.capture(GraphBucket::M1, generation).is_ok() {
                         gpu.cuda_graph = Some(exec);
+                        // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
+                        // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
+                        gpu.decode_graph_taps = gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
                     } else {
                         gpu.graph = GraphStateMachine::new();
+                        gpu.decode_graph_taps = None;
                         gpu.graph_capture_failed = true;
                     }
                 }
                 Err(_) => {
                     // 캡처 불가/실패: 이번 스텝과 이후 스텝은 eager로 안전 폴백한다.
+                    gpu.decode_graph_taps = None;
                     gpu.graph_capture_failed = true;
                 }
             }
@@ -2112,18 +2125,25 @@ fn run_muse_gpu_token(
                 match launch_result {
                     Ok(()) => {
                         let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
+                        if let (Some((rows, mask)), Some(df)) =
+                            (gpu.decode_graph_taps, gpu.dflash.as_mut())
+                        {
+                            df.mark_taps_captured(rows, mask);
+                        }
                         commit_dflash_rows(gpu, position, 1)?;
                         return Ok(());
                     }
                     Err(_) => {
                         let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
                         gpu.cuda_graph = None;
+                        gpu.decode_graph_taps = None;
                         gpu.graph_capture_failed = true;
                     }
                 }
             } else {
                 // 세대/상태 불일치 시 그래프를 폐기하고 eager로 폴백한다.
                 gpu.cuda_graph = None;
+                gpu.decode_graph_taps = None;
                 gpu.graph = GraphStateMachine::new();
             }
         }
@@ -2444,14 +2464,21 @@ fn run_muse_gpu_spec_window(
                         .is_err()
                     {
                         gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.verify_graph_taps = None;
                         gpu.session.clear_verify_graph();
                         gpu.verify_graph_capture_failed = true;
+                    } else {
+                        // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
+                        // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
+                        gpu.verify_graph_taps =
+                            gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot());
                     }
                 }
                 Err(err) => {
                     eprintln!(
                         "[cuda-graph-fallback] Muse 검증창 그래프 캡처 실패, eager 폴백: {err}"
                     );
+                    gpu.verify_graph_taps = None;
                     gpu.session.clear_verify_graph();
                     gpu.verify_graph_state = GraphStateMachine::new();
                     gpu.verify_graph_capture_failed = true;
@@ -2485,6 +2512,12 @@ fn run_muse_gpu_spec_window(
                                 "Muse 검증 그래프 argmax 결과 행 수 불일치".into(),
                             ));
                         }
+                        // 재생으로 그래프 내 D2D 탭 복사가 다시 기록됐음을 호스트에 반영한다.
+                        if let (Some((rows, mask)), Some(df)) =
+                            (gpu.verify_graph_taps, gpu.dflash.as_mut())
+                        {
+                            df.mark_taps_captured(rows, mask);
+                        }
                     }
                     Err(err) => {
                         eprintln!(
@@ -2494,12 +2527,14 @@ fn run_muse_gpu_spec_window(
                             .verify_graph_state
                             .finish_replay(generation, GraphBucket::M17);
                         gpu.verify_graph_state = GraphStateMachine::new();
+                        gpu.verify_graph_taps = None;
                         gpu.session.clear_verify_graph();
                         gpu.verify_graph_capture_failed = true;
                     }
                 }
             } else {
                 gpu.verify_graph_state = GraphStateMachine::new();
+                gpu.verify_graph_taps = None;
                 gpu.session.clear_verify_graph();
             }
         }
@@ -2952,6 +2987,13 @@ mod tests {
             .unwrap();
         let body = &src[fn_start..fn_end];
         assert!(!body.contains("copy_logits_rows_d2h_and_sync"));
+        // 그래프 재생 시 호스트 capture_tap이 다시 호출되지 않으므로
+        // 캡처 스냅샷을 재생 직후 복원해 DFlash 링 커밋이 끊기지 않아야 한다.
+        assert!(src.contains("tap_capture_snapshot"));
+        assert!(src.contains("mark_taps_captured"));
+        assert!(src.contains("verify_graph_taps"));
+        assert!(src.contains("decode_graph_taps"));
+        assert!(body.contains("mark_taps_captured"));
     }
 
     #[test]
