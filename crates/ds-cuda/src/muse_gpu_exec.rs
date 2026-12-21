@@ -186,6 +186,72 @@ pub fn muse_split_kv_enabled_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// FITQ 그룹 GEMM 토글: `DS_FITQ_GROUP=0`이면 투영마다 단건 launch(기본 활성).
+pub fn fitq_group_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fitq_group_enabled_from(std::env::var("DS_FITQ_GROUP").ok().as_deref()))
+}
+
+/// 환경변수 값 기반 그룹 GEMM 토글(기본 활성, `0`이면 비활성).
+pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// 같은 FITQ 입력을 공유하는 투영 묶음: (선두 태그, 구성원).
+/// q+gate+k+v는 AttnNorm 양자화 출력, gate+up은 FfnNorm 양자화 출력을 공유한다.
+fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag])> {
+    const QGKV: [MuseStepTag; 4] = [
+        MuseStepTag::QProj,
+        MuseStepTag::AttnGateProj,
+        MuseStepTag::KProj,
+        MuseStepTag::VProj,
+    ];
+    const GATE_UP: [MuseStepTag; 2] = [MuseStepTag::GateProj, MuseStepTag::UpProj];
+    match tag {
+        MuseStepTag::QProj
+        | MuseStepTag::AttnGateProj
+        | MuseStepTag::KProj
+        | MuseStepTag::VProj => Some((MuseStepTag::QProj, &QGKV)),
+        MuseStepTag::GateProj | MuseStepTag::UpProj => Some((MuseStepTag::GateProj, &GATE_UP)),
+        _ => None,
+    }
+}
+
+/// 그룹 split-K 분할 수: 선두 투영의 splitws(int32 누산이라 분할 수와 무관하게 비트 동일).
+fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
+    projs.first().map_or(1, |(fb, _)| fb.splitws.max(1))
+}
+
+/// `fitq_packed_t4_group*_kernel`의 텐서별 디스크립터(커널 `FitqGroupDesc`와 동일 레이아웃).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FitqGroupDesc {
+    streams: u64,
+    s_row: u64,
+    out_signs: u64,
+    out: u64,
+    n: i32,
+    tile_begin: i32,
+    unit: f32,
+    rot_out: i32,
+}
+
+/// `fitq_packed_t4_group*_kernel` 값 인자(커널 `FitqGroupArgs`와 동일 레이아웃).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct FitqGroupArgs {
+    a: u64,
+    amax: u64,
+    sum_a: u64,
+    workspace: u64,
+    counters: u64,
+    m: i32,
+    k: i32,
+    count: i32,
+    pad: i32,
+    d: [FitqGroupDesc; 4],
+}
+
 /// `DS_W8A8_2STREAM=0`이 아니면 W8A8 2-Stream 더블 버퍼 겹치기가 활성화된다.
 pub fn muse_w8a8_two_stream_enabled_from(value: Option<&str>) -> bool {
     value != Some("0")
@@ -2505,6 +2571,8 @@ impl<'a> MuseModules<'a> {
             "fitq_packed_t2_mma_kernel",
             "fitq_packed_t4_mma_splitws_kernel",
             "fitq_packed_t2_mma_splitws_kernel",
+            "fitq_packed_t4_group_kernel",
+            "fitq_packed_t4_group_splitws_kernel",
             "fitq_plain8_mma_kernel",
             "fitq_i8_row_sum_kernel",
             "fitq_fast_quant_i8_kernel",
@@ -5417,6 +5485,102 @@ impl<'a> MuseGpuSession<'a> {
         }
     }
 
+    /// 그룹 GEMM 적격성: 전원 T4·동일 K(128 배수)·N 128 배수·포인터 유효,
+    /// split-K 워크스페이스/카운터 용량 이내.
+    fn fitq_group_eligible(&self, projs: &[(FitqProjBinding, u64)], rows: u32) -> bool {
+        let Some((first, _)) = projs.first() else {
+            return false;
+        };
+        let k = first.k;
+        let all_ok = projs.iter().all(|(fb, out)| {
+            fb.mode == 0
+                && fb.k == k
+                && fb.n % 128 == 0
+                && fb.n > 0
+                && fb.streams != 0
+                && fb.s_row != 0
+                && *out != 0
+        });
+        if !all_ok || k == 0 || k % 128 != 0 || rows == 0 {
+            return false;
+        }
+        let splits = fitq_group_splits(projs);
+        if splits <= 1 {
+            return true;
+        }
+        let gx: usize = projs.iter().map(|(fb, _)| fb.n.div_ceil(128) as usize).sum();
+        let tiles = gx * rows.div_ceil(16) as usize;
+        self.fitq_splitws_ws.is_some()
+            && self.fitq_splitws_counters.is_some()
+            && tiles <= self.fitq_splitws_tiles
+            && tiles * splits as usize
+                <= self.fitq_splitws_tiles * self.fitq_splitws_splits as usize
+    }
+
+    /// 입력 A를 공유하는 T4 투영 묶음을 1회 launch로 실행한다.
+    fn fitq_group_gemm(
+        &self,
+        projs: &[(FitqProjBinding, u64)],
+        a: u64,
+        amax: u64,
+        sum_a: u64,
+        rows: u32,
+    ) -> Result<(), MuseExecError> {
+        if projs.is_empty() || projs.len() > 4 {
+            return Err(MuseExecError::InvalidConfig("FITQ 그룹 GEMM 개수 오류".into()));
+        }
+        let splits = fitq_group_splits(projs);
+        let mut args = FitqGroupArgs {
+            a,
+            amax,
+            sum_a,
+            workspace: 0,
+            counters: 0,
+            m: rows as i32,
+            k: projs[0].0.k as i32,
+            count: projs.len() as i32,
+            pad: 0,
+            d: [FitqGroupDesc::default(); 4],
+        };
+        let mut tile = 0u32;
+        for (slot, (fb, out)) in args.d.iter_mut().zip(projs.iter()) {
+            *slot = FitqGroupDesc {
+                streams: fb.streams,
+                s_row: fb.s_row,
+                out_signs: fb.out_signs,
+                out: *out,
+                n: fb.n as i32,
+                tile_begin: tile as i32,
+                unit: fb.unit,
+                rot_out: fb.rot_out as i32,
+            };
+            tile += fb.n.div_ceil(128);
+        }
+        let symbol = if splits > 1 {
+            args.workspace = self.fitq_splitws_ws.as_ref().map_or(0, |b| b.as_raw());
+            args.counters = self.fitq_splitws_counters.as_ref().map_or(0, |b| b.as_raw());
+            "fitq_packed_t4_group_splitws_kernel"
+        } else {
+            "fitq_packed_t4_group_kernel"
+        };
+        let grid = [tile, rows.div_ceil(16), splits.max(1)];
+        let func = self.modules.fitq.function(symbol)?;
+        let mut params = [(&mut args as *mut FitqGroupArgs).cast::<c_void>()];
+        // SAFETY: `FitqGroupArgs`는 커널의 `FitqGroupArgs` 값 인자와 같은 #[repr(C)]
+        // 레이아웃이며 cuLaunchKernel이 반환할 때까지 스택에 유지된다.
+        unsafe {
+            func.launch_raw(
+                grid,
+                [256, 1, 1],
+                0,
+                &self.stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn launch_fitq_projection(
         &self,
         tag: MuseStepTag,
@@ -5439,6 +5603,24 @@ impl<'a> MuseGpuSession<'a> {
         let a = bindings.w8a8_act_i8;
         let amax = bindings.w8a8_act_scale;
         let sum_a = bindings.w8a8_weight_scale;
+        // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 첫 태그에서 1회 launch,
+        // 나머지 태그는 건너뛴다. 비적격이면 기존 단건 경로로 폴백한다.
+        if let Some((lead, group)) = fitq_group_of(tag) {
+            if fitq_group_enabled() {
+                let mut buf = [(FitqProjBinding::default(), 0u64); 4];
+                for (dst, &t) in buf.iter_mut().zip(group.iter()) {
+                    let p = projection_slot(t);
+                    *dst = (bindings.fitq_projs[p as usize], bindings.proj(p).output);
+                }
+                let projs = &buf[..group.len()];
+                if self.fitq_group_eligible(projs, rows) {
+                    if tag != lead {
+                        return Ok(());
+                    }
+                    return self.fitq_group_gemm(projs, a, amax, sum_a, rows);
+                }
+            }
+        }
         if matches!(tag, MuseStepTag::OProj) {
             // AttnGate가 BF16으로 쓴 게이트 출력을 FITQ 입력 회전·양자화한다.
             self.fitq_quant_fht(proj.input, fb.sign_in, a, amax, sum_a, rows, fb.k, fb.rot_in)?;
@@ -7228,6 +7410,27 @@ mod tests {
     use crate::attn_ref::ATTN_SHARED_BYTES;
     use crate::kv_ref::KV_STAGE_BLOCK_THREADS;
     use crate::ops_ref::{RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES};
+
+    #[test]
+    fn fitq_group_gemm_layout_toggle_and_members() {
+        // 커널 값 인자 레이아웃: 포인터 5 + int 4 = 56B, 디스크립터 48B × 4.
+        assert_eq!(std::mem::size_of::<FitqGroupDesc>(), 48);
+        assert_eq!(std::mem::size_of::<FitqGroupArgs>(), 56 + 48 * 4);
+        assert!(fitq_group_enabled_from(None));
+        assert!(fitq_group_enabled_from(Some("1")));
+        assert!(!fitq_group_enabled_from(Some("0")));
+        let (lead, members) = fitq_group_of(MuseStepTag::VProj).unwrap();
+        assert_eq!(lead, MuseStepTag::QProj);
+        assert_eq!(members.len(), 4);
+        let (lead, members) = fitq_group_of(MuseStepTag::UpProj).unwrap();
+        assert_eq!(lead, MuseStepTag::GateProj);
+        assert_eq!(members, &[MuseStepTag::GateProj, MuseStepTag::UpProj]);
+        assert!(fitq_group_of(MuseStepTag::OProj).is_none());
+        assert!(fitq_group_of(MuseStepTag::DownProj).is_none());
+        let cu = include_str!("../../../kernels/sm86/fitq_sm86.cu");
+        assert!(cu.contains("fitq_packed_t4_group_kernel(const FitqGroupArgs p)"));
+        assert!(cu.contains("fitq_packed_t4_group_splitws_kernel(const FitqGroupArgs p)"));
+    }
 
     fn full_meta(rows: u32, base_pos: u32) -> StepMeta {
         let mut meta = StepMeta::default();

@@ -1155,7 +1155,8 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     const int32_t* __restrict__ sum_a, const void* __restrict__ weights,
     const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
     float* __restrict__ out, int M, int N, int K, float unit, int rot_out,
-    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters,
+    int n_tile, int tile_id
 ) {
     constexpr int RING = STAGES - 1;
     constexpr int W = (MODE == 0) ? 32 : 16;
@@ -1168,7 +1169,7 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int n0 = blockIdx.x * 128;
+    const int n0 = n_tile * 128;
     const int m0 = blockIdx.y * 16;
     const int total_stages = K >> 7;
     int stage_begin = 0;
@@ -1300,7 +1301,6 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     }
     // split-K workspace 기록 후 마지막 분할 블록이 합산/에필로그 수행
     int32_t* accf = reinterpret_cast<int32_t*>(acc);
-    const int tile_id = blockIdx.y * gridDim.x + blockIdx.x;
     const int splits = gridDim.z;
     const size_t tile_stride = (size_t)splits * 2048;
     int32_t* ws_tile = workspace + (size_t)tile_id * tile_stride;
@@ -1463,7 +1463,8 @@ extern "C" __global__ void fitq_packed_t4_mma_kernel(
     union AnySmem { FitqPacked128Smem<0, 2> k128; FitqPackedSmem<0, 4> k32; };
     __shared__ AnySmem sm;
     if (((K & 127) | (N & 127)) == 0)
-        fitq_packed_gemm_main_k128<0, 2, false>(sm.k128, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out, nullptr, nullptr);
+        fitq_packed_gemm_main_k128<0, 2, false>(sm.k128, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out, nullptr, nullptr,
+            (int)blockIdx.x, 0);
     else if (((K & 31) | (N & 127)) == 0)
         fitq_packed_gemm_main<0, true>(sm.k32, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out);
     else
@@ -1479,7 +1480,8 @@ extern "C" __global__ void fitq_packed_t2_mma_kernel(
     union AnySmem { FitqPacked128Smem<1, 4> k128; FitqPackedSmem<1, 4> k32; };
     __shared__ AnySmem sm;
     if (((K & 127) | (N & 127)) == 0)
-        fitq_packed_gemm_main_k128<1, 4, false>(sm.k128, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out, nullptr, nullptr);
+        fitq_packed_gemm_main_k128<1, 4, false>(sm.k128, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out, nullptr, nullptr,
+            (int)blockIdx.x, 0);
     else if (((K & 31) | (N & 127)) == 0)
         fitq_packed_gemm_main<1, true>(sm.k32, a, amax, sum_a, streams, s_row, out_signs, out, M, N, K, unit, rot_out);
     else
@@ -1495,7 +1497,8 @@ extern "C" __global__ void fitq_packed_t4_mma_splitws_kernel(
 ) {
     __shared__ FitqPacked128Smem<0, 2> sm;
     fitq_packed_gemm_main_k128<0, 2, true>(sm, a, amax, sum_a, streams, s_row, out_signs,
-                                           out, M, N, K, unit, rot_out, workspace, counters);
+                                           out, M, N, K, unit, rot_out, workspace, counters,
+                                           (int)blockIdx.x, (int)(blockIdx.y * gridDim.x + blockIdx.x));
 }
 
 extern "C" __global__ void fitq_packed_t2_mma_splitws_kernel(
@@ -1507,7 +1510,61 @@ extern "C" __global__ void fitq_packed_t2_mma_splitws_kernel(
 ) {
     __shared__ FitqPacked128Smem<1, 2> sm;
     fitq_packed_gemm_main_k128<1, 2, true>(sm, a, amax, sum_a, streams, s_row, out_signs,
-                                           out, M, N, K, unit, rot_out, workspace, counters);
+                                           out, M, N, K, unit, rot_out, workspace, counters,
+                                           (int)blockIdx.x, (int)(blockIdx.y * gridDim.x + blockIdx.x));
+}
+
+// 같은 입력 A(동일 K·동일 FHT 양자화)를 공유하는 T4 투영 최대 4개를 1회 launch로
+// 처리한다(q+gate+k+v, gate+up). blockIdx.x를 텐서별 타일 구간으로 나눠
+// 텐서마다 기존 k128 본체를 그대로 실행하므로 타일 단위 연산은 동일하고,
+// int32 누산은 분할 수와 무관하게 정확해 출력이 비트 동일하다.
+struct FitqGroupDesc {
+    const uint32_t* streams;
+    const uint16_t* s_row;
+    const uint32_t* out_signs;
+    float* out;
+    int n;
+    int tile_begin;
+    float unit;
+    int rot_out;
+};
+
+struct FitqGroupArgs {
+    const int8_t* a;
+    const float* amax;
+    const int32_t* sum_a;
+    int32_t* workspace;
+    uint32_t* counters;
+    int M;
+    int K;
+    int count;
+    int pad;
+    FitqGroupDesc d[4];
+};
+
+template <bool WSPLIT>
+__device__ __forceinline__ void fitq_group_t4_main(
+    FitqPacked128Smem<0, 2>& sm, const FitqGroupArgs& p
+) {
+    const int bx = (int)blockIdx.x;
+    FitqGroupDesc d = p.d[0];
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        if (j < p.count && bx >= p.d[j].tile_begin) d = p.d[j];
+    fitq_packed_gemm_main_k128<0, 2, WSPLIT>(
+        sm, p.a, p.amax, p.sum_a, d.streams, d.s_row, d.out_signs, d.out,
+        p.M, d.n, p.K, d.unit, d.rot_out, p.workspace, p.counters,
+        bx - d.tile_begin, (int)(blockIdx.y * gridDim.x + blockIdx.x));
+}
+
+extern "C" __global__ void fitq_packed_t4_group_kernel(const FitqGroupArgs p) {
+    __shared__ FitqPacked128Smem<0, 2> sm;
+    fitq_group_t4_main<false>(sm, p);
+}
+
+extern "C" __global__ void fitq_packed_t4_group_splitws_kernel(const FitqGroupArgs p) {
+    __shared__ FitqPacked128Smem<0, 2> sm;
+    fitq_group_t4_main<true>(sm, p);
 }
 
 extern "C" __global__ void fitq_plain8_mma_kernel(
