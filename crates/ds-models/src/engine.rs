@@ -416,6 +416,75 @@ pub fn prefix_cache_enabled() -> bool {
     prefix_cache_enabled_from(std::env::var("DS_PREFIX_CACHE").ok().as_deref())
 }
 
+/// `DS_ADAPTIVE_SPEC` 해석: 기본 ON, `0/false/off`이면 투기적 디코드 적응 게이트 비활성.
+pub fn adaptive_spec_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
+}
+
+/// `DS_ADAPTIVE_SPEC` 환경변수(기본 ON).
+pub fn adaptive_spec_enabled() -> bool {
+    adaptive_spec_enabled_from(std::env::var("DS_ADAPTIVE_SPEC").ok().as_deref())
+}
+
+const ADAPTIVE_SPEC_WINDOW: usize = 4;
+const ADAPTIVE_SPEC_COOLDOWN_TOKENS: u32 = 8;
+
+/// 저수락률 구간(Thrashing)에서 M=1 단독 디코드로 잠시 전환하는 경량 게이트.
+#[derive(Debug, Clone)]
+struct AdaptiveSpecGate {
+    enabled: bool,
+    history: [u32; ADAPTIVE_SPEC_WINDOW],
+    len: usize,
+    head: usize,
+    cooldown: u32,
+}
+
+impl AdaptiveSpecGate {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            history: [0; ADAPTIVE_SPEC_WINDOW],
+            len: 0,
+            head: 0,
+            cooldown: 0,
+        }
+    }
+
+    fn should_speculate(&self) -> bool {
+        self.cooldown == 0
+    }
+
+    fn record_spec_window(&mut self, accepted_tokens: u32) {
+        if !self.enabled || self.cooldown > 0 {
+            return;
+        }
+        self.history[self.head] = accepted_tokens;
+        self.head = (self.head + 1) % ADAPTIVE_SPEC_WINDOW;
+        if self.len < ADAPTIVE_SPEC_WINDOW {
+            self.len += 1;
+        }
+        if self.len == ADAPTIVE_SPEC_WINDOW {
+            let sum: u32 = self.history.iter().sum();
+            // 이동평균 수락 토큰 < 0.8 (sum/4 < 4/5).
+            if sum * 5 < (ADAPTIVE_SPEC_WINDOW as u32) * 4 {
+                self.cooldown = ADAPTIVE_SPEC_COOLDOWN_TOKENS;
+                self.history = [0; ADAPTIVE_SPEC_WINDOW];
+                self.len = 0;
+                self.head = 0;
+            }
+        }
+    }
+
+    fn record_single_token(&mut self) {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+    }
+}
+
 /// 두 토큰열의 최장 공통 접두사 길이.
 pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -511,6 +580,8 @@ pub struct InferenceEngine {
     prefix_cache: PrefixCacheSlot,
     /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
     prefix_cache_enabled: bool,
+    /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 ON, `0`이면 비활성).
+    adaptive_spec_gate: AdaptiveSpecGate,
 }
 
 impl InferenceEngine {
@@ -595,6 +666,7 @@ impl InferenceEngine {
             spec_debug_verify_ms: 0.0,
             prefix_cache: PrefixCacheSlot::default(),
             prefix_cache_enabled: prefix_cache_enabled(),
+            adaptive_spec_gate: AdaptiveSpecGate::new(adaptive_spec_enabled()),
         })
     }
 
@@ -1294,6 +1366,7 @@ impl InferenceEngine {
                     spec_debug_proposed,
                     spec_debug_draft_ms,
                     spec_debug_verify_ms,
+                    adaptive_spec_gate,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -1364,6 +1437,7 @@ impl InferenceEngine {
                 // temp > 0은 공식 Top-K/Top-P 범위에서 GPU 샘플링+거절 검증을
                 // 사용하고, 범위 밖/DS_DEBUG_LOGITS는 호스트 단일 토큰 경로로 폴백한다.
                 let spec_active = spec_decode_enabled()
+                    && adaptive_spec_gate.should_speculate()
                     && gpu_spec_verify_enabled(&sampler.config)
                     && (sampler.config.is_greedy() || sample_mode == GpuSampleMode::Topkp)
                     && draft_k > 0;
@@ -1440,6 +1514,7 @@ impl InferenceEngine {
                         .checked_add(commit_rows)
                         .ok_or_else(|| EngineError::InvalidConfig("디코드 위치 오버플로".into()))?;
                     gpu.drafter.record_committed(&committed);
+                    adaptive_spec_gate.record_spec_window(verified.accepted_len as u32);
                     return Ok(ds_core::CommittedWindow {
                         tokens: committed,
                         accepted_draft_tokens: verified.accepted_len as u32,
@@ -1455,6 +1530,7 @@ impl InferenceEngine {
                     &sampler.config,
                 )?;
                 gpu.drafter.record_committed(&[next_token]);
+                adaptive_spec_gate.record_single_token();
                 state.committed_kv_len = state
                     .committed_kv_len
                     .checked_add(1)
@@ -3859,6 +3935,50 @@ mod tests {
             .with_backend(ExecutionBackend::CpuSim)
             .with_prefix_cache_enabled(false);
         assert!(!disabled.prefix_cache_enabled);
+    }
+
+    #[test]
+    fn adaptive_spec_gate_thrashing_cooldown_and_env() {
+        assert!(adaptive_spec_enabled_from(None));
+        assert!(adaptive_spec_enabled_from(Some("1")));
+        assert!(adaptive_spec_enabled_from(Some("on")));
+        assert!(!adaptive_spec_enabled_from(Some("0")));
+        assert!(!adaptive_spec_enabled_from(Some(" 0 ")));
+        assert!(!adaptive_spec_enabled_from(Some("false")));
+        assert!(!adaptive_spec_enabled_from(Some("off")));
+
+        let mut gate = AdaptiveSpecGate::new(true);
+        assert!(gate.should_speculate());
+        for _ in 0..3 {
+            gate.record_spec_window(0);
+            assert!(gate.should_speculate());
+        }
+        gate.record_spec_window(0);
+        assert!(!gate.should_speculate());
+        for _ in 0..7 {
+            gate.record_single_token();
+            assert!(!gate.should_speculate());
+        }
+        gate.record_single_token();
+        assert!(gate.should_speculate());
+
+        // 평균 0.75(3/4)는 임계치 미만, 평균 1.0(4/4)은 유지.
+        let mut low = AdaptiveSpecGate::new(true);
+        for _ in 0..3 {
+            low.record_spec_window(1);
+        }
+        low.record_spec_window(0);
+        assert!(!low.should_speculate());
+        let mut ok = AdaptiveSpecGate::new(true);
+        for _ in 0..4 {
+            ok.record_spec_window(1);
+            assert!(ok.should_speculate());
+        }
+        let mut off = AdaptiveSpecGate::new(false);
+        for _ in 0..4 {
+            off.record_spec_window(0);
+            assert!(off.should_speculate());
+        }
     }
 
     #[test]

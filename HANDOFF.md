@@ -1,21 +1,20 @@
-# DS_SM86 HANDOFF (2026-12-21 · feat/unified-dashboard-chat-sidebar)
+# DS_SM86 HANDOFF (2026-12-21)
 
 ## 1. 현재 상태
-- `ui/index.html`을 탭이 없는 단일 페이지 통합 콘솔로 바꿈. 오프라인 단일 HTML이며 외부 CDN과 `http` 문자열은 0건.
-  - 좌측 메인(`flex:1`, 스크롤): 실시간 엔진 대시보드(KPI 4종과 스파크라인, 24GiB VRAM 바, 요청 히스토리 SVG와 로그 표, SM86 파이프라인 5단계, 엔진 카운터).
-  - 우측 `aside.chatbar`(기본 460px, 넓히기 720px, 340px~70vw 드래그 리사이즈, 상단 바 "채팅 접기" 토글):
-    - 상단: Reasoning Off/Low/Medium/High, 접이식 드로어(모델 상태, 샘플링, System Prompt), + 새 대화.
-    - 중앙: 멀티턴 메시지. 컴포저: Enter 전송, Shift+Enter 줄바꿈, Stop(AbortController).
-  - 대시보드 렌더 조건이었던 `view-dash hidden`을 없애서, 채팅 스트리밍 중에도 SSE 렌더(1초)와 pushHistory가 대시보드에 바로 반영됨.
-  - `<=1024px`에서는 대시보드 아래로 채팅(80vh)이 쌓이고, 접기 버튼으로 헤더만 남길 수 있음.
-- 검증: 추출 JS `node --check` 통과. `cargo test --workspace --offline` 373 passed / 0 failed, Rust 경고 0(nvcc mock 빌드 안내 1건만 남음).
+- **완료 (Phase 8-1: N64/K256 `cp.async` M=16 MMA + `prmt.b32` 디코딩 + Adaptive Spec + 통합 대시보드/네이티브 Reasoning):**
+  - **Phase 8-1 커널 (`2240aca`):** `nvfp4_mma_m16_n64_bf16_kernel` (`N=64, K=256`, 2-Stage `cp.async.cg/ca`, `prmt.b32` 0-bank-conflict 레지스터 디코딩), M=1 GEMV `prmt.b32` + `uint4` 2× 언롤, 저수락 구간 Adaptive Speculation 게이트 (`DS_ADAPTIVE_SPEC=0` 폴백).
+  - **네이티브 Reasoning (`346ac16`):** 공식 `.basalt` `chat_template.jinja` (`to=self` / `to=user`, `low/medium/high/xhigh`) 정식 연결.
+  - **단일 페이지 통합 콘솔 (`b08b863`):** 좌측 실시간 대시보드(KPI·스파크라인·VRAM 스택 바·SVG 히스토리) + 우측 리사이즈/접기 채팅 사이드바.
+  - **`:8096` 정식 서빙 중:** `/projects/models/muse-glimmer-1.5-ds86/Muse-Glimmer-1.5-30B-NVFP4.ds86`.
+- **진행 중:** `main` 통합 테스트·푸시 후 Linux RTX 3090에서 Phase 8-1(`N64 cp.async`) cubin 빌드(`spill 0 B`) 및 `:8096` 재배포·실측(한국어 산문·M=1 TG·JSON/코드).
 
 ## 2. 확정된 결정
-- 서버 코드와 API 계약은 그대로 두고 기존 DOM id를 모두 유지함(`side`는 이제 드로어 details의 id).
-- `http(s)://` 문자열과 SVG xmlns를 넣지 않음(테스트 조건).
+- `DS_SM86` GitHub 저장소(`https://github.com/Felix-lee86/DS_SM86`) Public 공개 완료, 보안 스캔 0건.
+- Phase 8-2는 최대 깊이 16을 유지하는 동적 `M=32` DDTree + DFlash2 내장 Pairwise Selector로 진행(고정형 얕은 트리 금지).
 
-## 3. 실패한 시도
-- 없음.
+## 3. 실패한 시도 (재시도 금지)
+- 점질량($q=1$) 거절 샘플링, `DS_DFLASH_GRAPH`/`DS_SPLIT_KV` 미프로파일링 기본 ON — 모두 해결/opt-in 처리됨.
 
 ## 4. 다음 할 일
-- 실서버(RTX 3090)에서 브라우저로 육안 확인하고, PR을 만들어 main에 머지할지 검토.
+- Linux RTX 3090에서 통합 `main` cubin 빌드(`spill 0 B`) + `:8096` 재배포 및 한국어 산문·M=1 TG·코드/JSON 실측.
+- Phase 8-2: 최대 깊이 16 동적 `M=32` DDTree + DFlash2 Pairwise Selector 착수.

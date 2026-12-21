@@ -82,6 +82,24 @@ __global__ void test_init_pairs_kernel(uint16_t* pair_lo, uint16_t* pair_hi,
     }
 }
 
+// 1b단계: prmt 레지스터 디코드(전수 65536 w16 + 128 scale) 검증.
+__global__ void test_prmt_decode_kernel(uint32_t* pair01, uint32_t* pair23) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < 65536) {
+        uint32_t p01 = 0, p23 = 0;
+        dequant_e2m1x4_bf16x2(static_cast<uint32_t>(i), p01, p23);
+        pair01[i] = p01;
+        pair23[i] = p23;
+    }
+}
+
+__global__ void test_scale_decode_kernel(uint32_t* out) {
+    int i = static_cast<int>(threadIdx.x);
+    if (i < 128) {
+        out[i] = decode_e4m3_bf16x2_bits(static_cast<uint32_t>(i));
+    }
+}
+
 // 2단계: m16n8k16.row.col 레인 프래그먼트 매핑 단위행렬/인덱스 검증.
 __global__ void test_mma_lane_kernel(const uint16_t* A, const uint16_t* B, float* C) {
     int lane = static_cast<int>(threadIdx.x);
@@ -148,6 +166,60 @@ static int run_gemm(bool softcap, int m, int n, int k,
     return 0;
 }
 
+static int split_k_for(int n, int k) {
+    int num_tiles = k / 256;
+    int grid_x = n / 64;
+    int split_k = 1;
+    if (grid_x < 164) {
+        split_k = (164 + grid_x - 1) / grid_x;
+        if (split_k > num_tiles) split_k = num_tiles;
+        if (split_k < 1) split_k = 1;
+    }
+    return split_k;
+}
+
+static int run_gemm_n64(bool softcap, int m, int n, int k,
+                        const std::vector<uint8_t>& packed,
+                        const std::vector<uint8_t>& scales,
+                        const std::vector<uint16_t>& x,
+                        float tensor_scale,
+                        std::vector<float>& out) {
+    size_t p_bytes = packed.size();
+    size_t s_bytes = scales.size();
+    size_t x_bytes = x.size() * sizeof(uint16_t);
+    out.assign(static_cast<size_t>(m) * static_cast<size_t>(n), 0.0f);
+    uint8_t *d_packed = nullptr, *d_scales = nullptr;
+    uint16_t *d_x = nullptr;
+    float *d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_packed, p_bytes));
+    CUDA_CHECK(cudaMalloc(&d_scales, s_bytes));
+    CUDA_CHECK(cudaMalloc(&d_x, x_bytes));
+    CUDA_CHECK(cudaMalloc(&d_out, out.size() * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_packed, packed.data(), p_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_scales, scales.data(), s_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, x.data(), x_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_out, 0, out.size() * sizeof(float)));
+    int split_k = split_k_for(n, k);
+    dim3 grid(static_cast<unsigned>(n / 64), static_cast<unsigned>(split_k));
+    if (softcap) {
+        nvfp4_mma_m16_n64_bf16_softcap_kernel<<<grid, 256>>>(
+            d_packed, d_scales, reinterpret_cast<const __nv_bfloat16*>(d_x), d_out,
+            m, n, k, tensor_scale);
+    } else {
+        nvfp4_mma_m16_n64_bf16_kernel<<<grid, 256>>>(
+            d_packed, d_scales, reinterpret_cast<const __nv_bfloat16*>(d_x), d_out,
+            m, n, k, tensor_scale);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d_packed));
+    CUDA_CHECK(cudaFree(d_scales));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_out));
+    return 0;
+}
+
 int main() {
     int failures = 0;
 
@@ -194,6 +266,49 @@ int main() {
         CUDA_CHECK(cudaFree(d_codes));
         CUDA_CHECK(cudaFree(d_plo));
         CUDA_CHECK(cudaFree(d_phi));
+        CUDA_CHECK(cudaFree(d_sc));
+    }
+
+    // ---------- 1b단계: prmt 레지스터 디코드 비트 일치 ----------
+    {
+        uint32_t *d_p01 = nullptr, *d_p23 = nullptr, *d_sc = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_p01, 65536 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_p23, 65536 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sc, 128 * sizeof(uint32_t)));
+        test_prmt_decode_kernel<<<256, 256>>>(d_p01, d_p23);
+        test_scale_decode_kernel<<<1, 128>>>(d_sc);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint32_t> h01(65536), h23(65536), hsc(128);
+        CUDA_CHECK(cudaMemcpy(h01.data(), d_p01, h01.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h23.data(), d_p23, h23.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hsc.data(), d_sc, hsc.size() * 4, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (int w = 0; w < 65536; ++w) {
+            for (int k = 0; k < 4; ++k) {
+                uint8_t code = static_cast<uint8_t>((w >> (4 * k)) & 15);
+                uint16_t expect = host_f32_to_bf16(host_e2m1_f32(code));
+                uint32_t pair = (k < 2) ? h01[w] : h23[w];
+                uint16_t got = static_cast<uint16_t>((pair >> (16 * (k & 1))) & 0xFFFF);
+                if (got != expect) {
+                    if (bad < 4) printf("  [stage1b] w=%04x k=%d got=%04x expect=%04x\n", w, k, got, expect);
+                    ++bad;
+                }
+            }
+        }
+        for (int s = 0; s < 128; ++s) {
+            uint16_t expect = (s == 127) ? 0x7FC0u
+                : host_f32_to_bf16(host_e4m3_f32(static_cast<uint8_t>(s)));
+            uint16_t got = static_cast<uint16_t>(hsc[s] & 0xFFFF);
+            uint16_t got_hi = static_cast<uint16_t>(hsc[s] >> 16);
+            if (got != expect || got_hi != expect) {
+                if (bad < 8) printf("  [stage1b/scale] s=%d got=%04x/%04x expect=%04x\n", s, got, got_hi, expect);
+                ++bad;
+            }
+        }
+        if (bad == 0) printf("[PASS] 1b단계 prmt E2M1 65536 w16 + E4M3 128 scale 비트 일치(오차 0)\n");
+        else { printf("[FAIL] 1b단계 불일치 %d건\n", bad); ++failures; }
+        CUDA_CHECK(cudaFree(d_p01));
+        CUDA_CHECK(cudaFree(d_p23));
         CUDA_CHECK(cudaFree(d_sc));
     }
 
@@ -380,15 +495,172 @@ int main() {
         else { printf("[FAIL] softcap 불일치 %d건\n", cap_bad); ++failures; }
     }
 
-    // ---------- 참고: M=17/32 m64 대비 속도 ----------
+    // ---------- 5단계: M1 GEMV prmt 디코드 + 2x 언롤 검증/대역폭 ----------
     {
-        const int shapes[][2] = {{6656, 6656}, {19968, 6656}, {4096, 6656}, {151936, 6656}};
+        const int n = 16, k = 64;
+        std::vector<uint8_t> packed(n * (k / 2));
+        std::vector<uint8_t> scales(n * (k / 16));
+        for (size_t i = 0; i < packed.size(); ++i) packed[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = static_cast<uint8_t>(0x30 + (i * 5) % 0x11);
+        std::vector<uint16_t> x(k);
+        for (int i = 0; i < k; ++i) x[i] = host_f32_to_bf16(static_cast<float>((i % 9) - 4) * 0.25f);
+        uint8_t *dp = nullptr, *ds = nullptr; uint16_t* dx = nullptr; float* dout = nullptr;
+        CUDA_CHECK(cudaMalloc(&dp, packed.size()));
+        CUDA_CHECK(cudaMalloc(&ds, scales.size()));
+        CUDA_CHECK(cudaMalloc(&dx, x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dout, n * 4));
+        CUDA_CHECK(cudaMemcpy(dp, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds, scales.data(), scales.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+        nvfp4_gemv_m1_lut_kernel<<<(n + 7) / 8, 256, 8192>>>(
+            dp, ds, reinterpret_cast<const __nv_bfloat16*>(dx), dout, n, k, 0.5f);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> out(n);
+        CUDA_CHECK(cudaMemcpy(out.data(), dout, n * 4, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (int r = 0; r < n; ++r) {
+            float ref = 0.0f;
+            for (int c = 0; c < k; ++c) {
+                uint8_t byte = packed[r * (k / 2) + (c >> 1)];
+                uint8_t code = ((c & 1) == 0) ? (byte & 0x0F) : (byte >> 4);
+                float sb = host_e4m3_f32(scales[r * (k / 16) + (c >> 4)]);
+                float w = host_e2m1_f32(code) * sb * 0.5f;
+                ref = fmaf(w, host_bf16_to_f32(x[c]), ref);
+            }
+            if (fabsf(out[r] - ref) > 1e-4f * fabsf(ref) + 1e-4f) ++bad;
+        }
+        if (bad == 0) printf("[PASS] 5단계 M1 GEMV prmt 디코드 + 2x 언롤 FP32 참조 일치\n");
+        else { printf("[FAIL] 5단계 M1 GEMV 불일치 %d건\n", bad); ++failures; }
+        CUDA_CHECK(cudaFree(dp)); CUDA_CHECK(cudaFree(ds));
+        CUDA_CHECK(cudaFree(dx)); CUDA_CHECK(cudaFree(dout));
+
+        const int shapes[][2] = {{19968, 6656}, {151936, 6656}};
         cudaEvent_t ev0, ev1;
         CUDA_CHECK(cudaEventCreate(&ev0));
         CUDA_CHECK(cudaEventCreate(&ev1));
-        for (int si = 0; si < 4; ++si) {
+        for (int si = 0; si < 2; ++si) {
+            int nn = shapes[si][0], kk = shapes[si][1];
+            uint8_t *p = nullptr, *s = nullptr; uint16_t* xv = nullptr; float* o = nullptr;
+            size_t pb = static_cast<size_t>(nn) * (kk / 2);
+            size_t sb = static_cast<size_t>(nn) * (kk / 16);
+            CUDA_CHECK(cudaMalloc(&p, pb));
+            CUDA_CHECK(cudaMalloc(&s, sb));
+            CUDA_CHECK(cudaMalloc(&xv, static_cast<size_t>(kk) * 2));
+            CUDA_CHECK(cudaMalloc(&o, static_cast<size_t>(nn) * 4));
+            CUDA_CHECK(cudaMemset(p, 0x22, pb));
+            CUDA_CHECK(cudaMemset(s, 0x38, sb));
+            CUDA_CHECK(cudaMemset(xv, 0, static_cast<size_t>(kk) * 2));
+            int g = (nn + 7) / 8;
+            for (int i = 0; i < 5; ++i)
+                nvfp4_gemv_m1_lut_kernel<<<g, 256, 8192>>>(p, s, reinterpret_cast<const __nv_bfloat16*>(xv), o, nn, kk, 1.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev0));
+            for (int i = 0; i < 50; ++i)
+                nvfp4_gemv_m1_lut_kernel<<<g, 256, 8192>>>(p, s, reinterpret_cast<const __nv_bfloat16*>(xv), o, nn, kk, 1.0f);
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            ms /= 50.0f;
+            printf("[INFO] M=1 N=%d K=%d: %.3f ms -> %.1f GB/s\n",
+                   nn, kk, ms, (double)(pb + sb) / (ms * 1e6));
+            CUDA_CHECK(cudaFree(p)); CUDA_CHECK(cudaFree(s));
+            CUDA_CHECK(cudaFree(xv)); CUDA_CHECK(cudaFree(o));
+        }
+        CUDA_CHECK(cudaEventDestroy(ev0));
+        CUDA_CHECK(cudaEventDestroy(ev1));
+    }
+
+    // ---------- 4b단계: N64/K256 cp.async 커널 FP32 참조 검증 ----------
+    {
+        const int ms[] = {1, 8, 9, 16};
+        const int ns[] = {64, 128, 192};
+        const int ks[] = {256, 512};
+        const uint8_t scale_bytes[5] = {0x38, 0x3C, 0x40, 0x34, 0x30};
+        const float tensor_scale = 0.75f;
+        int bad_total = 0, checked = 0, cases = 0;
+        double max_abs = 0.0;
+        for (int mi = 0; mi < 4; ++mi) for (int ni = 0; ni < 3; ++ni) for (int ki = 0; ki < 2; ++ki) {
+            int m = ms[mi], n = ns[ni], k = ks[ki];
+            std::vector<uint8_t> packed(n * (k / 2));
+            std::vector<uint8_t> scales(n * (k / 16));
+            for (int r = 0; r < n; ++r) {
+                for (int c = 0; c < k; ++c) {
+                    uint8_t code = static_cast<uint8_t>((r * 5 + c * 3 + 1) % 16);
+                    size_t idx = static_cast<size_t>(r) * (k / 2) + (c >> 1);
+                    if ((c & 1) == 0) packed[idx] |= code;
+                    else packed[idx] |= static_cast<uint8_t>(code << 4);
+                }
+                for (int g = 0; g < k / 16; ++g) {
+                    scales[r * (k / 16) + g] = scale_bytes[(r * 3 + g * 2) % 5];
+                }
+            }
+            std::vector<uint16_t> x(static_cast<size_t>(m) * k);
+            for (int t = 0; t < m; ++t) for (int c = 0; c < k; ++c) {
+                float v = static_cast<float>(t) * 0.25f - 2.0f
+                        + static_cast<float>(c % 7) * 0.375f;
+                x[static_cast<size_t>(t) * k + c] = host_f32_to_bf16(v);
+            }
+            std::vector<float> out;
+            run_gemm_n64(false, m, n, k, packed, scales, x, tensor_scale, out);
+            ++cases;
+            for (int t = 0; t < m; ++t) for (int r = 0; r < n; ++r) {
+                float ref = 0.0f;
+                for (int c = 0; c < k; ++c) {
+                    uint8_t byte = packed[static_cast<size_t>(r) * (k / 2) + (c >> 1)];
+                    uint8_t code = ((c & 1) == 0) ? (byte & 0x0F) : (byte >> 4);
+                    float sb = host_e4m3_f32(scales[r * (k / 16) + (c >> 4)]);
+                    float w = host_e2m1_f32(code) * sb * tensor_scale;
+                    float xv = host_bf16_to_f32(x[static_cast<size_t>(t) * k + c]);
+                    ref = fmaf(w, xv, ref);
+                }
+                float got = out[static_cast<size_t>(t) * n + r];
+                double abs_err = fabs(static_cast<double>(got) - static_cast<double>(ref));
+                if (abs_err > max_abs) max_abs = abs_err;
+                double tol = fabs(static_cast<double>(ref)) * 1e-4 + 1e-4;
+                if (abs_err > tol) {
+                    if (bad_total < 4) {
+                        printf("  [stage4b] m=%d n=%d k=%d t=%d r=%d got=%g ref=%g err=%g\n",
+                               m, n, k, t, r, got, ref, abs_err);
+                    }
+                    ++bad_total;
+                }
+                ++checked;
+            }
+        }
+        {
+            int m = 16, n = 64, k = 512;
+            std::vector<uint8_t> packed(n * (k / 2), 0x31);
+            std::vector<uint8_t> scales(n * (k / 16), 0x38);
+            std::vector<uint16_t> x(m * k);
+            for (int i = 0; i < m * k; ++i) x[i] = host_f32_to_bf16(static_cast<float>((i % 11) - 5) * 0.125f);
+            std::vector<float> raw, cap;
+            run_gemm_n64(false, m, n, k, packed, scales, x, 0.5f, raw);
+            run_gemm_n64(true, m, n, k, packed, scales, x, 0.5f, cap);
+            for (size_t i = 0; i < raw.size(); ++i) {
+                float expect = 20.0f * tanhf(raw[i] * 0.1961161345f / 20.0f);
+                if (fabsf(cap[i] - expect) > 1e-4f * fabsf(expect) + 1e-5f) ++bad_total;
+            }
+        }
+        printf("[%s] 4b단계 N64/K256 cp.async GEMM %d형상/%d원소 FP32 참조 대조: 불일치 %d, max_abs=%.3g\n",
+               bad_total == 0 ? "PASS" : "FAIL", cases, checked, bad_total, max_abs);
+        if (bad_total != 0) ++failures;
+    }
+
+    // ---------- 참고: M=16/17/32 m64 대비 속도 ----------
+    {
+        const int shapes[][2] = {
+            {6656, 6656}, {19968, 6656}, {6656, 19968},
+            {4096, 6656}, {151936, 6656},
+        };
+        const int nshapes = static_cast<int>(sizeof(shapes) / sizeof(shapes[0]));
+        cudaEvent_t ev0, ev1;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        for (int si = 0; si < nshapes; ++si) {
             int n = shapes[si][0], k = shapes[si][1];
-            for (int m : {17, 32}) {
+            for (int m : {16, 17, 32}) {
                 uint8_t *d_packed = nullptr, *d_scales = nullptr;
                 __nv_bfloat16* d_x = nullptr;
                 float* d_out = nullptr;
@@ -401,12 +673,12 @@ int main() {
                 CUDA_CHECK(cudaMemset(d_x, 0, static_cast<size_t>(m) * k * sizeof(__nv_bfloat16)));
                 dim3 grid(static_cast<unsigned>(n / 16));
                 auto bench = [&](bool use_mma) {
-                    for (int i = 0; i < 3; ++i) {
+                    for (int i = 0; i < 5; ++i) {
                         if (use_mma) nvfp4_mma_m16_bf16_kernel<<<grid, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
                         else nvfp4_prefill_m64_kernel<<<grid, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
                     }
                     CUDA_CHECK(cudaDeviceSynchronize());
-                    const int iters = 20;
+                    const int iters = 50;
                     CUDA_CHECK(cudaEventRecord(ev0));
                     for (int i = 0; i < iters; ++i) {
                         if (use_mma) nvfp4_mma_m16_bf16_kernel<<<grid, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
@@ -420,8 +692,59 @@ int main() {
                 };
                 float old_ms = bench(false);
                 float new_ms = bench(true);
-                printf("[INFO] M=%d N=%d K=%d: m64=%.3f ms -> mma_m16=%.3f ms (%.2fx)\n",
-                       m, n, k, old_ms, new_ms, old_ms / new_ms);
+                float n64_ms = 0.0f;
+                if (m == 16 && (k % 256) == 0 && (n % 64) == 0) {
+                    int split_k = split_k_for(n, k);
+                    dim3 grid64(static_cast<unsigned>(n / 64), static_cast<unsigned>(split_k));
+                    auto bench_n64 = [&]() {
+                        for (int i = 0; i < 5; ++i) nvfp4_mma_m16_n64_bf16_kernel<<<grid64, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        const int iters = 50;
+                        CUDA_CHECK(cudaEventRecord(ev0));
+                        for (int i = 0; i < iters; ++i) nvfp4_mma_m16_n64_bf16_kernel<<<grid64, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaEventRecord(ev1));
+                        CUDA_CHECK(cudaEventSynchronize(ev1));
+                        float ms = 0.0f;
+                        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                        return ms / iters;
+                    };
+                    n64_ms = bench_n64();
+                    printf("[INFO] M=%d N=%d K=%d: m64=%.3f ms -> mma_m16=%.3f ms -> n64_k256=%.3f ms (%.2fx vs m64, split_k=%d)\n",
+                           m, n, k, old_ms, new_ms, n64_ms, old_ms / n64_ms, split_k);
+                } else {
+                    printf("[INFO] M=%d N=%d K=%d: m64=%.3f ms -> mma_m16=%.3f ms (%.2fx)\n",
+                           m, n, k, old_ms, new_ms, old_ms / new_ms);
+                }
+                if (m == 16 && n == 151936) {
+                    auto bench_softcap = [&]() {
+                        for (int i = 0; i < 5; ++i) nvfp4_mma_m16_bf16_softcap_kernel<<<grid, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        const int iters = 50;
+                        CUDA_CHECK(cudaEventRecord(ev0));
+                        for (int i = 0; i < iters; ++i) nvfp4_mma_m16_bf16_softcap_kernel<<<grid, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaEventRecord(ev1));
+                        CUDA_CHECK(cudaEventSynchronize(ev1));
+                        float ms = 0.0f;
+                        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                        return ms / iters;
+                    };
+                    int split_k = split_k_for(n, k);
+                    dim3 grid64(static_cast<unsigned>(n / 64), static_cast<unsigned>(split_k));
+                    auto bench_n64_softcap = [&]() {
+                        for (int i = 0; i < 5; ++i) nvfp4_mma_m16_n64_bf16_softcap_kernel<<<grid64, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        const int iters = 50;
+                        CUDA_CHECK(cudaEventRecord(ev0));
+                        for (int i = 0; i < iters; ++i) nvfp4_mma_m16_n64_bf16_softcap_kernel<<<grid64, 256>>>(d_packed, d_scales, d_x, d_out, m, n, k, 1.0f);
+                        CUDA_CHECK(cudaEventRecord(ev1));
+                        CUDA_CHECK(cudaEventSynchronize(ev1));
+                        float ms = 0.0f;
+                        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                        return ms / iters;
+                    };
+                    printf("[INFO] M=16 N=%d K=%d softcap(mma_m16)=%.3f ms -> n64_k256=%.3f ms\n",
+                           n, k, bench_softcap(), bench_n64_softcap());
+                }
                 CUDA_CHECK(cudaFree(d_packed));
                 CUDA_CHECK(cudaFree(d_scales));
                 CUDA_CHECK(cudaFree(d_x));

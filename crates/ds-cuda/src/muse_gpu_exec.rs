@@ -2316,6 +2316,11 @@ impl<'a> MuseModules<'a> {
             "nvfp4_prefill_m16_n32_kernel",
             "nvfp4_lm_head_m64_softcap_kernel",
             "nvfp4_lm_head_m16_n32_softcap_kernel",
+            "nvfp4_mma_m16_bf16_kernel",
+            "nvfp4_mma_m16_bf16_softcap_kernel",
+            "nvfp4_mma_m16_n64_bf16_kernel",
+            "nvfp4_mma_m16_n64_bf16_softcap_kernel",
+            "nvfp4_zero_f32_kernel",
         ] {
             let _ = self.gemv.function(sym)?;
         }
@@ -3530,15 +3535,43 @@ impl<'a> MuseGpuSession<'a> {
         set_f32(&mut lm_words, 7, tensor_scale);
         // M<=32 검증 배치 LM-head는 M16 MMA 전용 커널(소프트캡)을 쓰고,
         // 더 큰 배치는 기존 m64 소프트캡 커널을 안전 폴백으로 유지한다.
-        let lm_symbol = if rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
+        // M<=16·정렬 조건에서는 N64/K256 cp.async 커널을 우선 사용한다.
+        let use_n64 = rows >= 2
+            && rows <= 16
+            && vocab % 64 == 0
+            && hidden_dim % 256 == 0;
+        let lm_symbol = if use_n64 {
+            "nvfp4_mma_m16_n64_bf16_softcap_kernel"
+        } else if rows as usize <= NVFP4_MMA_M16_MAX_ROWS {
             MuseKernelId::Nvfp4MmaM16Softcap.symbol()
         } else {
             "nvfp4_lm_head_m64_softcap_kernel"
         };
+        let (lm_grid, split_k) = if use_n64 {
+            let split_k = n64_split_k_for(vocab, hidden_dim);
+            ([vocab / 64, split_k, 1], split_k)
+        } else {
+            ([vocab / 16, 1, 1], 1)
+        };
+        if split_k > 1 {
+            let count = (rows as i32) * (vocab as i32);
+            let mut zero_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut zero_words, 0, logits_dev.as_raw());
+            set_i32(&mut zero_words, 1, count);
+            self.launch_symbol(
+                &self.modules.gemv,
+                "nvfp4_zero_f32_kernel",
+                [(count as u32).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                &mut zero_words,
+                2,
+            )?;
+        }
         self.launch_symbol(
             &self.modules.gemv,
             lm_symbol,
-            [vocab / 16, 1, 1],
+            lm_grid,
             [256, 1, 1],
             0,
             &mut lm_words,
@@ -5053,6 +5086,37 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut words, 1, proj.scales);
                 set_ptr(&mut words, 2, proj.input);
                 set_ptr(&mut words, 3, proj.output);
+                if matches!(
+                    step.kernel,
+                    MuseKernelId::Nvfp4MmaM16 | MuseKernelId::Nvfp4MmaM16Softcap
+                ) && rows >= 2
+                    && rows <= 16
+                    && n_rows % 64 == 0
+                    && k % 256 == 0
+                {
+                    let split_k = n64_split_k_for(n_rows, k);
+                    symbol_override = Some(if step.kernel == MuseKernelId::Nvfp4MmaM16Softcap {
+                        "nvfp4_mma_m16_n64_bf16_softcap_kernel"
+                    } else {
+                        "nvfp4_mma_m16_n64_bf16_kernel"
+                    });
+                    grid = [n_rows / 64, split_k, 1];
+                    if split_k > 1 {
+                        let count = rows * n_rows as i32;
+                        let mut zero_words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                        set_ptr(&mut zero_words, 0, proj.output);
+                        set_i32(&mut zero_words, 1, count);
+                        self.launch_symbol(
+                            &self.modules.gemv,
+                            "nvfp4_zero_f32_kernel",
+                            [(count as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &mut zero_words,
+                            2,
+                        )?;
+                    }
+                }
                 if step.kernel == MuseKernelId::Nvfp4GemvM1 {
                     set_i32(&mut words, 4, n_rows as i32);
                     set_i32(&mut words, 5, k as i32);
@@ -6797,6 +6861,19 @@ fn projection_shape(slot: MuseProjection, cfg: &MuseExecConfig) -> (u32, u32) {
         }
         MuseProjection::Down => (cfg.hidden_size, cfg.intermediate_size),
     }
+}
+
+/// N64/K256 cp.async 커널의 split_k를 결정한다(N/64<164 층은 블록 수를 채운다).
+fn n64_split_k_for(n_rows: u32, k: u32) -> u32 {
+    let num_tiles = k / 256;
+    if num_tiles == 0 {
+        return 1;
+    }
+    let grid_x = n_rows / 64;
+    if grid_x == 0 || grid_x >= 164 {
+        return 1;
+    }
+    ((164 + grid_x - 1) / grid_x).min(num_tiles).max(1)
 }
 
 /// `MuseGpuExecutor`가 로드할 기본 cubin 레지스트리(빌드 매니페스트)를 반환한다.
