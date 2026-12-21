@@ -2872,6 +2872,11 @@ impl<'a> MuseGpuSession<'a> {
             if let Ok(trace) = attempt {
                 return Ok(trace);
             }
+            if std::env::var("DS_W8A8_TRACE").ok().as_deref() == Some("1") {
+                if let Err(err) = &attempt {
+                    eprintln!("[w8a8-fallback] layer={kind:?} rows={rows}: {err}");
+                }
+            }
             // W8A8 실행 실패 시에도 KV는 아직 커밋 전이므로 기존 경로로 안전 폴백한다.
         }
         let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
