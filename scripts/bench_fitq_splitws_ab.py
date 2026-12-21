@@ -38,6 +38,8 @@ def windows(logpath):
 def request(messages, temperature, max_tokens):
     body = {"model": "muse", "messages": messages, "max_tokens": max_tokens,
             "stream": False, "temperature": temperature}
+    if temperature > 0.0:
+        body.update({"top_k": 20, "top_p": 0.95, "min_p": 0.0})
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         data=json.dumps(body).encode(),
