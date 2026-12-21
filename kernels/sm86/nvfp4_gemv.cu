@@ -186,6 +186,7 @@ __device__ __forceinline__ void prefill_m_tiled_impl(
     const int r = lane >> 2;
     const int c = lane & 3;
     float acc[NB][4] = {};
+#pragma unroll 2
     for (int j = 4*warp + c; j < k / 8; j += 4*warps) {
         unsigned a[2][4];
 #pragma unroll

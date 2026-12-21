@@ -350,9 +350,9 @@ extern "C" __global__ void dflash_attn_kernel(
 
 // ------------------------------------------------------------------ BF16 GEMM
 
-// 블록 1개가 출력 채널 n 1개를 담당한다(512스레드 = 16워프, 워프당 한 m행).
-// 가중치 행 [n][k]을 공유 메모리에 1회만 적재한 뒤 15~16개 m 행이 병렬로
-// 재사용해 conv/selector의 중복 가중치 읽기와 m별 블록 동기화를 없앤다. k <= 8192.
+// 블록 1개가 출력 채널 n 2개를 담당한다(512스레드 = 16워프, 워프당 한 m행).
+// 두 가중치 행 [n][k]을 공유 메모리에 1회씩 적재해 x를 한 번 소비로 두 출력을
+// 누산하고, 워프 내 shuffle로 축소한다(중복 가중치·x 읽기 최소화). k <= 8192.
 extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -361,30 +361,40 @@ extern "C" __global__ void dflash_bf16_gemm_rows_kernel(
     int32_t n_rows,
     int32_t k
 ) {
-    __shared__ __nv_bfloat16 wsh[8192];
-    const int32_t n = static_cast<int32_t>(blockIdx.x);
+    __shared__ __nv_bfloat16 wsh0[8192];
+    __shared__ __nv_bfloat16 wsh1[8192];
+    const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 2;
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = static_cast<int>(blockDim.x) >> 5;
-    if (n >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
-    const __nv_bfloat16* wr = w + static_cast<int64_t>(n) * k;
+    if (n0 >= n_rows || k <= 0 || k > 8192 || m_rows <= 0) return;
+    const bool has1 = (n0 + 1) < n_rows;
+    const __nv_bfloat16* wr0 = w + static_cast<int64_t>(n0) * k;
+    const __nv_bfloat16* wr1 = has1 ? (wr0 + k) : wr0;
     for (int i = tid; i < k; i += static_cast<int>(blockDim.x)) {
-        wsh[i] = wr[i];
+        wsh0[i] = wr0[i];
+        wsh1[i] = wr1[i];
     }
     __syncthreads();
     for (int32_t m = warp; m < m_rows; m += nwarps) {
         const __nv_bfloat16* xr = x + static_cast<int64_t>(m) * k;
-        float sum = 0.0f;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
         for (int i = lane; i < k; i += 32) {
-            sum = fmaf(__bfloat162float(xr[i]), __bfloat162float(wsh[i]), sum);
+            const float xv = __bfloat162float(xr[i]);
+            sum0 = fmaf(xv, __bfloat162float(wsh0[i]), sum0);
+            sum1 = fmaf(xv, __bfloat162float(wsh1[i]), sum1);
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+            sum0 += __shfl_down_sync(0xffffffffu, sum0, offset);
+            sum1 += __shfl_down_sync(0xffffffffu, sum1, offset);
         }
         if (lane == 0) {
-            out[static_cast<int64_t>(m) * n_rows + n] = sum;
+            const int64_t base = static_cast<int64_t>(m) * n_rows + n0;
+            out[base] = sum0;
+            if (has1) out[base + 1] = sum1;
         }
     }
 }
@@ -450,20 +460,37 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     int32_t li[16];
 #pragma unroll
     for (int k = 0; k < 16; ++k) { lv[k] = neg_inf; li[k] = 0x7fffffff; }
-    for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-        const float v = src[i];
-        const float vv = (v != v) ? neg_inf : v;
-        if (dflash_better(vv, i, lv[15], li[15])) {
-            int p = 15;
-            while (p > 0 && dflash_better(vv, i, lv[p - 1], li[p - 1])) {
-                lv[p] = lv[p - 1];
-                li[p] = li[p - 1];
-                --p;
+#define DF_TOP_INSERT(VV, II) do { \
+        if (dflash_better((VV), (II), lv[15], li[15])) { \
+            int p_ = 15; \
+            while (p_ > 0 && dflash_better((VV), (II), lv[p_ - 1], li[p_ - 1])) { \
+                lv[p_] = lv[p_ - 1]; li[p_] = li[p_ - 1]; --p_; \
+            } \
+            lv[p_] = (VV); li[p_] = (II); \
+        } } while (0)
+    const int n4 = vocab & ~3;
+    const int stride4 = static_cast<int>(blockDim.x) * 4;
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        for (int i = tid * 4; i < n4; i += stride4) {
+            const float4 v4 = *reinterpret_cast<const float4*>(src + i);
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float vv = (vals[q] != vals[q]) ? neg_inf : vals[q];
+                DF_TOP_INSERT(vv, i + q);
             }
-            lv[p] = vv;
-            li[p] = i;
+        }
+        for (int i = n4 + tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+            const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+            DF_TOP_INSERT(vv, i);
+        }
+    } else {
+        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+            const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+            DF_TOP_INSERT(vv, i);
         }
     }
+#undef DF_TOP_INSERT
     const int ncand = static_cast<int>(blockDim.x) * 16;
     if (ncand > 4096) return;
 #pragma unroll
@@ -487,10 +514,27 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     const float mx = bv;
     float sum = 0.0f;
     if (isfinite(mx)) {
-        for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
-            const float v = src[i];
-            const float vv = (v != v) ? neg_inf : v;
-            if (isfinite(vv)) sum += expf(vv - mx);
+        const int n4 = vocab & ~3;
+        const int stride4 = static_cast<int>(blockDim.x) * 4;
+        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+            for (int i = tid * 4; i < n4; i += stride4) {
+                const float4 v4 = *reinterpret_cast<const float4*>(src + i);
+                const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (isfinite(vals[q])) sum += expf(vals[q] - mx);
+                }
+            }
+            for (int i = n4 + tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+                const float v = src[i];
+                if (isfinite(v)) sum += expf(v - mx);
+            }
+        } else {
+            for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+                const float v = src[i];
+                const float vv = (v != v) ? neg_inf : v;
+                if (isfinite(vv)) sum += expf(vv - mx);
+            }
         }
         sum = dflash_block_sum(sum, red_v, tid);
     } else if (mx > 0.0f) {

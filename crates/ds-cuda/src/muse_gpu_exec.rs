@@ -4900,7 +4900,7 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [dyn_dim as u32, 1, 1],
+                    [(dyn_dim as u32).div_ceil(2), 1, 1],
                     [512, 1, 1],
                     &mut w,
                     6,
@@ -5132,7 +5132,7 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(
                     session,
                     MuseKernelId::DflashBf16Gemm,
-                    [dyn_dim as u32, 1, 1],
+                    [(dyn_dim as u32).div_ceil(2), 1, 1],
                     [512, 1, 1],
                     &mut w,
                     6,
@@ -5302,7 +5302,7 @@ impl<'a> DflashGpuState<'a> {
             Self::launch_dflash(
                 session,
                 MuseKernelId::DflashBf16Gemm,
-                [rank as u32, 1, 1],
+                [(rank as u32).div_ceil(2), 1, 1],
                 [512, 1, 1],
                 &mut w,
                 6,
