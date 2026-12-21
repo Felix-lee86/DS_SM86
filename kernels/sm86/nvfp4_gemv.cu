@@ -158,17 +158,18 @@ extern "C" __global__ void nvfp4_verify_m17_lut_kernel(
     }
 }
 
-// 순차 프리필 M<=64. 워프당 W 16행 × X 64행을 FP32 누산한다.
+// 순차 프리필 M<=64. 워프당 W 16행 × X 8*NB행을 FP32 누산한다.
+// 실제 M에 맞는 NB 타일만 컴파일 타임 언롤로 실행한다(나머지 MMA 생략).
 // 각 4레인이 K 32개를 8개씩 읽고 양쪽 피연산자의 K 순서를 똑같이
 // 바꿔 두 번의 MMA로 소비한다. 마지막 청크의 빈 행은 읽거나 쓰지 않는다.
 // `Softcap=true`이면 LM-head용으로 출력에 소프트캡을 적용한다.
-template <bool Softcap>
-__device__ __forceinline__ void prefill_m64_impl(
+template <int NB, bool Softcap>
+__device__ __forceinline__ void prefill_m_tiled_impl(
     const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
     int m, int n, int k, float tensor_scale
 ) {
-    if (m < 1 || m > 64 || (k & 31) || (n & 15)) return;
+    static_assert(NB >= 1 && NB <= 8, "NB range");
     __shared__ __nv_bfloat162 pairs[256], scale[128];
     init_pairs(pairs, scale);
     const int lane = threadIdx.x & 31;
@@ -178,8 +179,7 @@ __device__ __forceinline__ void prefill_m64_impl(
     if (row >= n) return;
     const int r = lane >> 2;
     const int c = lane & 3;
-    const int nb = (m + 7) >> 3;  // 실제 M에 필요한 8행 타일만 계산(나머지 MMA 생략)
-    float acc[8][4] = {};
+    float acc[NB][4] = {};
     for (int j = 4*warp + c; j < k / 8; j += 4*warps) {
         unsigned a[2][4];
 #pragma unroll
@@ -194,8 +194,7 @@ __device__ __forceinline__ void prefill_m64_impl(
             }
         }
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            if (b >= nb) continue;
+        for (int b = 0; b < NB; ++b) {
             const int token = b*8 + r;
             const uint4 x4 = token < m
                 ? __ldg(reinterpret_cast<const uint4*>(x) + token * (k / 8) + j)
@@ -215,7 +214,7 @@ __device__ __forceinline__ void prefill_m64_impl(
     // 워프가 쓴 32개 레인 값을 연속해서 읽어 별도 축소 커널을 피한다.
     __shared__ float partial[warps][8][4][32];
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < NB; ++b) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             partial[warp][b][i][lane] = acc[b][i];
@@ -232,6 +231,23 @@ __device__ __forceinline__ void prefill_m64_impl(
         out[token*n + row + r + (i >> 1)*8] =
             Softcap ? lm_head_softcap(y) : y;
     }
+}
+
+template <bool Softcap>
+__device__ __forceinline__ void prefill_m64_impl(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
+    int m, int n, int k, float tensor_scale
+) {
+    if (m < 1 || m > 64 || (k & 31) || (n & 15)) return;
+    if (m <= 8) prefill_m_tiled_impl<1, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 16) prefill_m_tiled_impl<2, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 24) prefill_m_tiled_impl<3, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 32) prefill_m_tiled_impl<4, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 40) prefill_m_tiled_impl<5, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 48) prefill_m_tiled_impl<6, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else if (m <= 56) prefill_m_tiled_impl<7, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
+    else prefill_m_tiled_impl<8, Softcap>(packed, scales, x, out, m, n, k, tensor_scale);
 }
 
 extern "C" __global__ void nvfp4_prefill_m64_kernel(
