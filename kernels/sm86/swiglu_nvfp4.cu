@@ -191,6 +191,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     int k
 ) {
     __shared__ float e4m3_lut[256];
+    __shared__ float e2m1_lut[16];
     __shared__ float warp_max[8];
     const int row = static_cast<int>(blockIdx.x);
     if (row >= n_rows || k <= 0 || (k & 15) != 0) {
@@ -198,6 +199,9 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
     }
     for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
         e4m3_lut[i] = e4m3_decode_f32_branchless(i);
+    }
+    if (threadIdx.x < 16u) {
+        e2m1_lut[threadIdx.x] = e2m1_decode_f32_branchless(threadIdx.x);
     }
     __syncthreads();
 
@@ -216,7 +220,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         const uint32_t code =
             (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
         const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_decode_f32_branchless(code) * e4m3_lut[scale_byte];
+        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
         local_max = fmaxf(local_max, fabsf(deq));
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -251,7 +255,7 @@ extern "C" __global__ void nvfp4_to_i8_lut_rowwise_kernel(
         const uint32_t code =
             (static_cast<uint32_t>(prow[ucol >> 1]) >> ((ucol & 1u) << 2)) & 0x0Fu;
         const uint32_t scale_byte = static_cast<uint32_t>(srow[ucol >> 4]) & 0x7Fu;
-        const float deq = e2m1_decode_f32_branchless(code) * e4m3_lut[scale_byte];
+        const float deq = e2m1_lut[code] * e4m3_lut[scale_byte];
         const int32_t q = __float2int_rn(deq * inv_scale);
         const int32_t clamped = q > 127 ? 127 : (q < -127 ? -127 : q);
         orow[ucol] = static_cast<int8_t>(clamped);

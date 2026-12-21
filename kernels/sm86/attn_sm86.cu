@@ -174,6 +174,54 @@ __device__ __forceinline__ void causal_attention(
         result.x*inv, result.y*inv, result.z*inv, result.w*inv);
 }
 
+// 프리필 GQA: 한 블록이 (행 1개, KV 헤드 1개)를 맡고, 워프 수 = GQA 그룹 크기.
+// 각 워프는 그룹 내 Q 헤드 1개를 담당하며 같은 KV 셀을 모두 같은 순서로 읽는다.
+// 16개 워프가 같은 셀 주소를 동시에 읽으므로 L1에서 KV 트래픽이 공유된다.
+template<bool Ring>
+__device__ __forceinline__ void causal_attention_prefill_gqa(
+    const float* q, float* out, const uint8_t* near, const uint8_t* far,
+    const uint8_t* scratch, int row, int kv_head, int heads, int kv_heads,
+    int capacity, int window, int committed, int stride, int pos
+) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int group = heads / kv_heads;
+    const int q_head = kv_head * group + warp;
+    const int idx = (row * heads + q_head) * 32 + lane;
+    const float4 query = reinterpret_cast<const float4*>(q)[idx];
+    float4 v = {};
+    float m = -INFINITY, l = 0.0f;
+    const int start = Ring ? max(0, pos + 1 - window) : 0;
+    const int sg = kv_head * 2 + (lane >> 4);
+    const int offset = 8 * kv_heads + kv_head * 128 + 4 * lane;
+    for (int j = start; j <= pos; ++j) {
+        const uint8_t* cell;
+        if (scratch && j >= committed) cell = scratch + (j - committed) * stride;
+        else if (Ring) cell = near + (j % capacity) * stride;
+        else if (j < capacity) cell = near + j * stride;
+        else cell = far + (j - capacity) * stride;
+        const __half* scales = reinterpret_cast<const __half*>(cell);
+        const float sk = __half2float(scales[sg]);
+        const float sv = __half2float(scales[2 * kv_heads + sg]);
+        const char4 k = *reinterpret_cast<const char4*>(cell + offset);
+        const char4 value = *reinterpret_cast<const char4*>(cell + offset + 128 * kv_heads);
+        const float score = attn_warp_reduce_sum(
+            (query.x * k.x + query.y * k.y + query.z * k.z + query.w * k.w) * sk);
+        const float next = fmaxf(m, score);
+        const float alpha = __expf(m - next);
+        const float prob = __expf(score - next);
+        l = l * alpha + prob;
+        const float beta = prob * sv;
+        v.x = v.x * alpha + beta * value.x;
+        v.y = v.y * alpha + beta * value.y;
+        v.z = v.z * alpha + beta * value.z;
+        v.w = v.w * alpha + beta * value.w;
+        m = next;
+    }
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    reinterpret_cast<float4*>(out)[idx] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+}
+
 // Muse SWA 39층용 2,048 링버퍼 INT8 KV 디코드/검증(`M=1..17`).
 // 그리드: dim3(rows, num_q_heads, 1), 블록: align_up(head_dim, 32).
 extern "C" __global__ void attn_swa_decode_i8_kernel(
@@ -196,6 +244,23 @@ extern "C" __global__ void attn_swa_decode_i8_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
+    // 순차 프리필(rows > 1, 연속 위치): (행, KV헤드) 블록 + GQA 그룹 워프.
+    if (head_dim == 128 && !ancestor_mask && rows > 1 && rows <= 2048 && kv_scratch
+        && committed_len >= 0 && q && out && positions && num_kv_heads > 0
+        && num_q_heads >= num_kv_heads && (num_q_heads % num_kv_heads) == 0
+        && blockDim.x <= 1024
+        && static_cast<int32_t>(blockDim.x) == (num_q_heads / num_kv_heads) * 32
+        && static_cast<int32_t>(gridDim.y) == num_kv_heads
+        && row < rows && kv_ring && ring_cells > 0 && swa_window > 0
+        && cell_bytes > 0 && (cell_bytes & 15) == 0) {
+        const int32_t pos = positions[row];
+        if (pos >= 0) {
+            causal_attention_prefill_gqa<true>(q, out, kv_ring, nullptr, kv_scratch,
+                row, q_head, num_q_heads, num_kv_heads, ring_cells, swa_window,
+                committed_len, cell_bytes, pos);
+        }
+        return;
+    }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
     if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads
@@ -338,6 +403,25 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
+    // 순차 프리필(rows > 1, 연속 위치): (행, KV헤드) 블록 + GQA 그룹 워프.
+    if (head_dim == 128 && !ancestor_mask && rows > 1 && rows <= 2048 && kv_scratch
+        && committed_len >= 0 && q && out && positions
+        && num_kv_heads > 0 && num_q_heads >= num_kv_heads
+        && (num_q_heads % num_kv_heads) == 0 && blockDim.x <= 1024
+        && static_cast<int32_t>(blockDim.x) == (num_q_heads / num_kv_heads) * 32
+        && static_cast<int32_t>(gridDim.y) == num_kv_heads
+        && row < rows && cell_bytes > 0 && (cell_bytes & 15) == 0
+        && near_cells >= 0 && far_stage_cells >= 0
+        && (near_cells == 0 || kv_near != nullptr)
+        && (far_stage_cells == 0 || kv_far_staged != nullptr)) {
+        const int32_t pos = positions[row];
+        if (pos >= 0) {
+            causal_attention_prefill_gqa<false>(q, out, kv_near, kv_far_staged, kv_scratch,
+                row, q_head, num_q_heads, num_kv_heads, near_cells, 0,
+                committed_len, cell_bytes, pos);
+        }
+        return;
+    }
     // M1과 순차 프리필은 조상 마스크 대신 연속 위치와 committed_len을 사용한다.
     if (head_dim == 128 && !ancestor_mask && row < rows && q_head < num_q_heads
         && blockDim.x <= 512 && num_kv_heads > 0 && num_q_heads >= num_kv_heads

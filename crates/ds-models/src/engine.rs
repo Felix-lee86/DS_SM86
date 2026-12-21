@@ -18,8 +18,7 @@ use ds_cuda::{
     MuseGpuExecutor, MuseGpuSession, MuseLayerBindings, MuseLayerPlan, MuseProjection,
     MuseTensorMap, MuseVramWeights, PinnedBuf, StepMeta, DEVICE_ALIGN, MAX_STEP_ROWS,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
-    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_L2_TILE_BYTES,
-    MUSE_W8A8_WORKSPACE_BYTES,
+    MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VOCAB_SIZE, MUSE_W8A8_WORKSPACE_BYTES,
 };
 
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
@@ -972,7 +971,8 @@ impl InferenceEngine {
                     .ok_or_else(|| EngineError::InvalidConfig("프리필 토큰 위치 오버플로".into()))?;
                 let remaining = chunk_tokens.len() - offset;
                 if muse_batch_prefill_eligible(remaining, batch_enabled) {
-                    let rows = (MUSE_PREFILL_BATCH_ROWS as usize).min(remaining);
+                    let batch_rows = gpu.session.prefill_batch_rows();
+                    let rows = batch_rows.min(remaining);
                     run_muse_gpu_prefill_batch(
                         gpu,
                         plan,
@@ -1152,7 +1152,7 @@ fn compose_layer_bindings(
     // SwiGLU 출력은 intermediate 폭의 BF16이다(기존 hidden 크기는 underflow 원인).
     let swiglu_out_off = take(intermediate * 2 * rows)?;
 
-    // W8A8 cuBLASLt 프리필 스크래치: L2 상주 가중치 타일 + INT8 활성 + INT32 출력.
+    // W8A8 cuBLASLt 프리필 스크래치: 투영 전체 INT8 가중치 + INT8 활성 + INT32 출력.
     let qgkv_rows = 2 * q_dim + 2 * kv_dim;
     let max_n = intermediate.max(qgkv_rows).max(hidden);
     let max_k = intermediate.max(hidden).max(q_dim);
@@ -1162,7 +1162,20 @@ fn compose_layer_bindings(
         })?;
         aligned & !15
     };
-    let w8a8_weight_i8_off = take(MUSE_W8A8_L2_TILE_BYTES as u64)?;
+    let mut w8a8_weight_elems = qgkv_rows
+        .checked_mul(hidden)
+        .ok_or_else(|| EngineError::InvalidConfig("Muse W8A8 QGKV 가중치 크기 오버플로".into()))?;
+    for (label, elems) in [
+        ("O", hidden.checked_mul(q_dim)),
+        ("Gate/Up", intermediate.checked_mul(hidden)),
+        ("Down", hidden.checked_mul(intermediate)),
+    ] {
+        let elems = elems.ok_or_else(|| {
+            EngineError::InvalidConfig(format!("Muse W8A8 {label} 가중치 크기 오버플로"))
+        })?;
+        w8a8_weight_elems = w8a8_weight_elems.max(elems);
+    }
+    let w8a8_weight_i8_off = take(w8a8_weight_elems)?;
     let w8a8_weight_scale_off = take(max_n * 4)?;
     let w8a8_gate_weight_scale_off = take(intermediate * 4)?;
     let w8a8_up_weight_scale_off = take(intermediate * 4)?;
@@ -1171,6 +1184,14 @@ fn compose_layer_bindings(
     let w8a8_out_i32_off = take(m_cap * max_n * 4)?;
     let w8a8_out2_i32_off = take(m_cap * max_n * 4)?;
     let w8a8_workspace_off = take(MUSE_W8A8_WORKSPACE_BYTES)?;
+    let w8a8_residual_backup_off = take(
+        hidden
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(rows))
+            .ok_or_else(|| {
+                EngineError::InvalidConfig("Muse W8A8 잔차 백업 크기 오버플로".into())
+            })?,
+    )?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
         checked_add_u64(bases.scratch, offset, "스크래치 포인터").map_err(EngineError::InvalidConfig)
@@ -1257,6 +1278,7 @@ fn compose_layer_bindings(
     bindings.w8a8_out_i32 = scratch_ptr(w8a8_out_i32_off)?;
     bindings.w8a8_out2_i32 = scratch_ptr(w8a8_out2_i32_off)?;
     bindings.w8a8_workspace = scratch_ptr(w8a8_workspace_off)?;
+    bindings.w8a8_residual_backup = scratch_ptr(w8a8_residual_backup_off)?;
     bindings.ctx = plan.memory.max_context;
     bindings.far_at = plan.memory.near_cells;
     bindings.kv_scratch = scratch_ptr(u64::from(layer) * rows * cell_bytes)?;
@@ -2234,7 +2256,7 @@ mod tests {
         assert!(!muse_batch_prefill_eligible(1, true));
         assert!(!muse_batch_prefill_eligible(16, false));
         assert!(!muse_batch_prefill_eligible(0, true));
-        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 64);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 1024);
         assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 2);
     }
 

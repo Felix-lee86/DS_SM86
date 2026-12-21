@@ -21,8 +21,8 @@ pub const PINNED_HOST_GATE_BYTES: u64 = 7 * GIB;
 /// RTX 3060 추론 예산(음성 스택 격리, 항상 0 B).
 pub const SECONDARY_GPU_BUDGET_BYTES: u64 = 0;
 
-/// 디코드 GEMM/그래프 작업 공간.
-pub const GRAPH_WORKSPACE_BYTES: u64 = 256 * MIB;
+/// 디코드/프리필 그래프 작업 공간(W8A8 전체 투영 버퍼 포함).
+pub const GRAPH_WORKSPACE_BYTES: u64 = 1024 * MIB;
 /// CUDA 문맥/런타임 예약.
 pub const RUNTIME_RESERVE_BYTES: u64 = 512 * MIB;
 /// Pinned DMA 링 + 고정 StepMeta.

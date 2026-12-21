@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 30] = [
+pub const REQUIRED_SYMBOLS: [&str; 31] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -158,6 +158,7 @@ pub const REQUIRED_SYMBOLS: [&str; 30] = [
     "cuMemFreeHost",
     "cuMemcpyHtoDAsync_v2",
     "cuMemcpyDtoHAsync_v2",
+    "cuMemcpyDtoDAsync_v2",
     "cuStreamCreate",
     "cuStreamSynchronize",
     "cuEventCreate",
@@ -193,6 +194,8 @@ type FnCuMemcpyHtoDAsync =
     unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult;
 type FnCuMemcpyDtoHAsync =
     unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult;
+type FnCuMemcpyDtoDAsync =
+    unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult;
 type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
@@ -240,6 +243,7 @@ struct DriverSymbols {
     cu_mem_free_host: FnCuMemFreeHost,
     cu_memcpy_htod_async_v2: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async_v2: FnCuMemcpyDtoHAsync,
+    cu_memcpy_dtod_async_v2: FnCuMemcpyDtoDAsync,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_synchronize: FnCuStreamSynchronize,
     cu_stream_destroy_v2: FnCuStreamDestroy,
@@ -319,6 +323,11 @@ impl DriverSymbols {
                 library,
                 "cuMemcpyDtoHAsync_v2",
                 FnCuMemcpyDtoHAsync
+            ),
+            cu_memcpy_dtod_async_v2: load_symbol!(
+                library,
+                "cuMemcpyDtoDAsync_v2",
+                FnCuMemcpyDtoDAsync
             ),
             cu_stream_create: load_symbol!(
                 library,
@@ -667,6 +676,36 @@ impl CudaDriver {
                     dst.len(),
                     stream.handle,
                 )
+            },
+        )
+    }
+
+    /// `cuMemcpyDtoDAsync_v2` — 원시 디바이스 주소 간 비동기 복사.
+    pub fn memcpy_dtod_async_at(
+        &self,
+        dst: CUdeviceptr,
+        src: CUdeviceptr,
+        bytes: usize,
+        stream: &CudaStream<'_>,
+    ) -> CudaResult<()> {
+        self.ensure_same_driver(stream.driver)?;
+        if dst == 0 {
+            return Err(CudaError::InvalidArgument(
+                "memcpy_dtod_async_at dst가 0입니다".into(),
+            ));
+        }
+        if src == 0 {
+            return Err(CudaError::InvalidArgument(
+                "memcpy_dtod_async_at src가 0입니다".into(),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        check(
+            "cuMemcpyDtoDAsync_v2",
+            unsafe {
+                (self.symbols.cu_memcpy_dtod_async_v2)(dst, src, bytes, stream.handle)
             },
         )
     }
@@ -1177,7 +1216,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 30);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 31);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -1196,6 +1235,7 @@ mod tests {
             "cuMemFreeHost",
             "cuMemcpyHtoDAsync_v2",
             "cuMemcpyDtoHAsync_v2",
+            "cuMemcpyDtoDAsync_v2",
             "cuStreamCreate",
             "cuStreamSynchronize",
             "cuEventCreate",
