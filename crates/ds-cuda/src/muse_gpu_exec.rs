@@ -1914,6 +1914,9 @@ pub struct MuseLayerBindings {
     pub pinned_end: u64,
     /// FITQ 모드 플래그(`fitq_sm86.cu` 커널 사용).
     pub fitq_enabled: bool,
+    /// 그래프 캡처 전 인접 층을 연결할 때만 설정한다.
+    fitq_attn_ready: bool,
+    fitq_next_norm: Option<(u64, u64, u32, f32)>,
     /// 투영 슬롯별 FITQ 바인딩(인덱스는 `MuseProjection`).
     pub fitq_projs: [FitqProjBinding; MUSE_PROJECTION_COUNT],
 }
@@ -1988,6 +1991,8 @@ impl Default for MuseLayerBindings {
             pinned_base: 0,
             pinned_end: 0,
             fitq_enabled: false,
+            fitq_attn_ready: false,
+            fitq_next_norm: None,
             fitq_projs: [FitqProjBinding::default(); MUSE_PROJECTION_COUNT],
         }
     }
@@ -2611,6 +2616,7 @@ impl<'a> MuseModules<'a> {
             "fitq_fast_fht4096_quant_i8_kernel",
             "fitq_fast_rmsnorm_quant_f32in_kernel",
             "fitq_fast_swiglu_quant_f32in_kernel",
+            "fitq_fast_down_quant_kernel",
             "fitq_split_swiglu_amax_f32in_kernel",
             "fitq_split_swiglu_quant_f32in_kernel",
             "fitq_split_amax_i8_kernel",
@@ -4598,6 +4604,30 @@ impl<'a> MuseGpuSession<'a> {
         self.launch_layer_inner(kind, step_meta, bindings, false)
     }
 
+    /// 이전 층의 잔차 기록 직후 다음 층 입력까지 양자화한다.
+    /// 탭 복사는 이 커널이 쓴 잔차를 그대로 읽고 양자화 버퍼를 건드리지 않는다.
+    pub fn link_fitq_graph_layers(&self, layers: &mut [MuseLayerBindings]) {
+        if !fitq_fuse_enabled() { return; }
+        for i in 1..layers.len() {
+            let (left, right) = layers.split_at_mut(i);
+            let prev = &mut left[i-1];
+            let next = &mut right[0];
+            let q = &next.fitq_projs[MuseProjection::Q as usize];
+            if prev.fitq_enabled && next.fitq_enabled && q.k == 6656
+                && prev.attn_norm_in == next.attn_norm_in
+                && prev.ffn_norm_in != 0 && prev.post_ffw_norm_weight != 0
+                && prev.w8a8_act_i8 == next.w8a8_act_i8
+                && prev.w8a8_act_scale == next.w8a8_act_scale
+                && prev.w8a8_weight_scale == next.w8a8_weight_scale
+                && fitq_fast_quant_eligible(q.k, q.rot_in,
+                    &[next.attn_norm_in, next.attn_norm_weight, next.w8a8_act_i8])
+            {
+                prev.fitq_next_norm = Some((next.attn_norm_weight, q.sign_in, q.rot_in, next.eps));
+                next.fitq_attn_ready = true;
+            }
+        }
+    }
+
     /// CUDA Graph 캡처용 1레이어 실행: 위치/확정 길이를 device `positions`에서
     /// 읽도록 커널에 센티널을 넘긴다(M=1 Near KV 구간 전용).
     pub fn launch_layer_graph_safe(
@@ -5508,6 +5538,21 @@ impl<'a> MuseGpuSession<'a> {
         self.fitq_row_sum(a, sum_a, rows, k)
     }
 
+    fn fitq_down_quant(
+        &self, inputs: [u64; 2], fb: &FitqProjBinding, dst: [u64; 3], rows: u32, draft: bool,
+    ) -> Result<(), MuseExecError> {
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        for (i, p) in [inputs[0], inputs[1], fb.sign_in, dst[0], dst[1], dst[2]].into_iter().enumerate() {
+            set_ptr(&mut w, i, p);
+        }
+        set_i32(&mut w, 6, rows as i32);
+        set_i32(&mut w, 7, fb.k as i32);
+        set_i32(&mut w, 8, fb.rot_in as i32);
+        set_i32(&mut w, 9, draft as i32);
+        self.launch_symbol(&self.modules.fitq, "fitq_fast_down_quant_kernel",
+            [rows, 1, 1], [640, 1, 1], 0, &mut w, 10)
+    }
+
     /// f32 입력 직결 고속 양자화(RMSNorm: `eps=Some`, 입력 [x, weight] / SwiGLU: [gate, up]).
     #[allow(clippy::too_many_arguments)]
     fn fitq_quant_f32in(
@@ -5735,22 +5780,25 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
         eps: f32,
         rows: u32,
+        next: Option<(u64, u64, u32, f32)>,
     ) -> Result<(), MuseExecError> {
         let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
+        let post = if next.is_some() { bindings.post_ffw_norm_weight } else { bindings.post_attention_norm_weight };
+        let (weight, sign, rot, eps) = next.unwrap_or((bindings.ffn_norm_weight, fb.sign_in, fb.rot_in, eps));
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut w, 0, bindings.attn_norm_in);
         set_ptr(&mut w, 1, bindings.ffn_norm_in);
-        set_ptr(&mut w, 2, bindings.post_attention_norm_weight);
+        set_ptr(&mut w, 2, post);
         set_f32(&mut w, 3, cfg.post_norm_eps);
-        set_ptr(&mut w, 4, bindings.ffn_norm_weight);
-        set_f32(&mut w, 5, eps);
-        set_ptr(&mut w, 6, fb.sign_in);
+        set_ptr(&mut w, 4, weight);
+        set_f32(&mut w, 5, if eps > 0.0 { eps } else { cfg.eps });
+        set_ptr(&mut w, 6, sign);
         set_ptr(&mut w, 7, bindings.w8a8_act_i8);
         set_ptr(&mut w, 8, bindings.w8a8_act_scale);
         set_ptr(&mut w, 9, bindings.w8a8_weight_scale);
         set_i32(&mut w, 10, rows as i32);
         set_i32(&mut w, 11, cfg.hidden_size as i32);
-        set_i32(&mut w, 12, fb.rot_in as i32);
+        set_i32(&mut w, 12, rot as i32);
         self.launch_symbol(
             &self.modules.fitq,
             "fitq_postnorm_rmsnorm_quant_kernel",
@@ -6141,6 +6189,7 @@ impl<'a> MuseGpuSession<'a> {
         let arg_count = step.arg_count as usize;
         match step.tag {
             MuseStepTag::AttnNorm => {
+                if dynamic_pos && bindings.fitq_attn_ready { return Ok(()); }
                 if bindings.fitq_enabled {
                     let fb = &bindings.fitq_projs[MuseProjection::Q as usize];
                     let a = bindings.w8a8_act_i8;
@@ -6406,7 +6455,7 @@ impl<'a> MuseGpuSession<'a> {
             }
             MuseStepTag::PostAttnNorm => {
                 if self.fitq_postnorm_fusion_ok(bindings, cfg, rows as u32) {
-                    return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32);
+                    return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32, None);
                 }
                 set_ptr(&mut words, 0, bindings.attn_norm_in);
                 set_ptr(&mut words, 1, bindings.ffn_norm_in);
@@ -6497,6 +6546,10 @@ impl<'a> MuseGpuSession<'a> {
                         down_fb.rot_in,
                         &[gate_f32, up_f32, a],
                     ) {
+                        if dynamic_pos && fitq_fuse_enabled() && down_fb.k == 19968 {
+                            return self.fitq_down_quant([gate_f32, up_f32], down_fb,
+                                [a, amax, sum_a], rows as u32, false);
+                        }
                         let pmax = bindings.attn_splitkv_scratch;
                         if fitq_split_quant_enabled()
                             && (rows as u32) <= FITQ_SPLIT_QUANT_MAX_ROWS
@@ -6569,6 +6622,9 @@ impl<'a> MuseGpuSession<'a> {
                 }
             }
             MuseStepTag::PostFfwNorm => {
+                if dynamic_pos && bindings.fitq_next_norm.is_some() {
+                    return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32, bindings.fitq_next_norm);
+                }
                 set_ptr(&mut words, 0, bindings.attn_norm_in);
                 set_ptr(&mut words, 1, bindings.ffn_norm_in);
                 set_ptr(&mut words, 2, bindings.post_ffw_norm_weight);

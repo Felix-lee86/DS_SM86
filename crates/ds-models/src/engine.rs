@@ -2733,6 +2733,7 @@ fn run_muse_gpu_token(
                 layer_bindings[layer as usize] =
                     compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
             }
+            gpu.session.link_fitq_graph_layers(&mut layer_bindings);
             let capture_result = {
                 let MuseGpuState {
                     session,
@@ -3225,6 +3226,7 @@ fn run_muse_gpu_spec_window(
                 layer_bindings[layer as usize] =
                     compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
             }
+            gpu.session.link_fitq_graph_layers(&mut layer_bindings);
             let capture_result = {
                 let MuseGpuState {
                     session,
@@ -3794,6 +3796,7 @@ fn run_muse_gpu_tree_window(
                 layer_bindings[layer as usize] =
                     compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
             }
+            gpu.session.link_fitq_graph_layers(&mut layer_bindings);
             let capture_result = {
                 let MuseGpuState {
                     session,
