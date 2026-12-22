@@ -166,7 +166,45 @@ extern "C" __global__ void argmax_f32_kernel(
     float best_val = neg_inf;
     uint32_t best_idx = 0xFFFFFFFFu;
     const uint32_t stride = blockDim.x;
-    for (uint64_t i = tid; i < static_cast<uint64_t>(vocab); i += stride) {
+    // float4 4중 로드로 메모리 병렬도를 높인다. 스레드별 인덱스는 단조 증가 순서로
+    // 소비하므로(엄격 >) 스레드 결과·최종 동점 규칙(작은 ID)이 스칼라 경로와 같다.
+    uint64_t scalar_from = 0;
+    if ((ld & 3u) == 0u && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u) {
+        const uint32_t nvec = vocab >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(row_logits);
+        uint32_t v = tid;
+        for (; v + 3u * stride < nvec; v += 4u * stride) {
+            float4 a[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) a[u] = __ldg(r4 + v + u * stride);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float e4[4] = {a[u].x, a[u].y, a[u].z, a[u].w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float val = (e4[e] != e4[e]) ? neg_inf : e4[e];
+                    if (val > best_val) {
+                        best_val = val;
+                        best_idx = 4u * (v + u * stride) + static_cast<uint32_t>(e);
+                    }
+                }
+            }
+        }
+        for (; v < nvec; v += stride) {
+            const float4 a = __ldg(r4 + v);
+            const float e4[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float val = (e4[e] != e4[e]) ? neg_inf : e4[e];
+                if (val > best_val) {
+                    best_val = val;
+                    best_idx = 4u * v + static_cast<uint32_t>(e);
+                }
+            }
+        }
+        scalar_from = static_cast<uint64_t>(nvec) * 4u;
+    }
+    for (uint64_t i = scalar_from + tid; i < static_cast<uint64_t>(vocab); i += stride) {
         const float raw = row_logits[i];
         const float val = (raw != raw) ? neg_inf : raw;
         if (val > best_val) {

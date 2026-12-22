@@ -241,7 +241,21 @@ __device__ __forceinline__ void tree_attention(
     // 노드의 WindowKvScratch 행을 읽으므로 같은 경로의 선형 창과 비트 단위로 같다.
     int start = 0;
     if (Ring) start = max(max(0, pos + 1 - window), committed - capacity);
-    for (int j = start + warp; j <= pos; j += warps) {
+    int j = start + warp;
+    // 확정 문맥(j < committed)은 causal_attention과 같은 8키 타일로 KV 로드를 겹친다.
+    // 워프별 키 순서·누산 순서는 그대로이므로 결과가 비트 단위로 같다.
+    const int tile_end = Ring ? min(committed, pos + 1) : min(min(committed, pos + 1), capacity);
+    if (!Ring || (capacity & (capacity - 1)) == 0) {
+        for (; j + 7 * warps < tile_end; j += 8 * warps) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = j + i * warps;
+                const int slot = Ring ? key & (capacity - 1) : key;
+                consume(near + slot * stride);
+            }
+        }
+    }
+    for (; j <= pos; j += warps) {
         const uint8_t* cell = nullptr;
         if (j < committed) {
             if (Ring) cell = near + (j % capacity)*stride;
