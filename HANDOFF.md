@@ -1,32 +1,31 @@
-# DS_SM86 HANDOFF (perf/fitq-25ms-graph-fuse)
+# DS_SM86 HANDOFF (perf/fitq-verify-27ms)
 
 ## 1. 현재 상태
-- 브랜치 `perf/fitq-25ms-graph-fuse` (base `main` `8b6fc49`), `origin` 푸시 완료. `:8096`은 main 바이너리로 원복(`DS_ONLINE_COLLECT=1`, /health 200 ready).
-- 반영: ① q+gate+k+v 그룹 GEMM 1회 launch(`fitq_packed_t4_group[_splitws]_kernel`, split 3=68타일×3=204블록 1웨이브)
-  ② 드래프터 plain8 split-K(`fitq_plain8_mma_splitws_kernel`; conv kernel_projection split 6, selector hidden split 13).
-- nsys(코드 T=0, 96토큰): QGKV 70.9→45.8 µs/레이어, 드래프터 conv 48→20.5 µs, selector hidden 47→10 µs. 출력 v3와 전체 동일.
-- 실측(RTX 3090 GPU0, A1, M=16, DDTree ON, 256토큰, base=main 동일세션):
-  | wl T | draft ms | verify ms | 1스텝 ms | decode tps | 수락률 |
-  | ko 0 | 5.37→5.19 | 27.50→26.64 | 32.87→31.82 | 53.3→55.1 | 7.33 동일 |
-  | json 0 | 5.38→5.19 | 27.76→26.95 | 33.15→32.14 | 74.4→77.0 | 13.73 동일 |
-  | code 0 | 5.33→5.10 | 27.73→26.84 | 33.06→31.95 | 279.4→289.3 | 57.14 동일 |
-  T=0.7도 동일 경향(−1.1 ms). U+FFFD 0, completion 토큰·수락 수 동일.
-- 검증: 서버 `cargo test --workspace --offline` 273 PASS·경고 0, `build_sm86_cubins.sh` spill bytes 0.
-- **목표 25~27 ms 미달(31.8~32.1 ms).**
+- 브랜치 `perf/fitq-verify-27ms`(base `main` `a1d3bea`, main 미병합). `:8096`은 main 바이너리로 원복(`DS_ONLINE_COLLECT=1`).
+- 반영(전부 T=0 출력 비트 동일, 7종×T2종×3회×t4/t2 84/84 일치, U+FFFD 0):
+  ① 트리 어텐션 확정 문맥 8키 타일 ② argmax float4(272→33 µs) ③ swiglu 행 분할 2패스 양자화(24.5→12.8 µs/층)
+  ④ selector top-k (행×16청크)+병합(430→~30 µs) ⑤ PostAttnNorm+FfnNorm 융합, AttnGate+O FHT4096 융합.
+  토글: `DS_FITQ_SPLIT_QUANT=0`, `DS_DFLASH_TOPK_SPLIT=0`, `DS_FITQ_FUSE=0`.
+- 실측(7종×3회 동일 배치 평균, 256토큰): t2 T=0 31.09→30.45 ms(draft 5.17→4.94, verify 25.92→25.51),
+  t4 T=0 31.56→31.03 ms, M=1 22.84→22.32 ms. 게이트: spill 0 B, memcheck 0 errors, cargo test 273 PASS·경고 0, 수집기 ON−OFF ≤0.
+- **목표(t4 28.5 / t2 27.5 / M=1 20.5 ms) 미달.**
 
 ## 2. 확정된 결정
-- verify는 이미 단일 CUDA Graph로 재생 중(nsys: 윈도당 1261커널 중 1170 graph 노드, cuGraphLaunch 윈도당 2회). `cuda_graph_captures` 카운터는 디코드 그래프만 세므로 0이 정상.
-- int32 누산은 split 수와 무관하게 정확 → 그룹/split 변경은 T=0 비트 동일.
-- 토글: `DS_FITQ_GROUP=0`(그룹 끔), `DS_FITQ_GROUP_SPLITS=1..6`(기본 3).
+- nsys 노드 트레이스는 cuGraphLaunch 호스트 시간을 1.8 ms로 부풀린다 → 유휴 버킷은 `--cuda-graph-trace=graph`로 측정(실제 ~0.25 ms).
+- t4 GEMM은 ncu DRAM 84.8%(772 GB/s) → 상한 근접. verify 가중치 스트림(t4 12.56 GB + lm_head 1.35 GB)만 ~16~18 ms.
+- SWA 트리 어텐션은 ncu issue 0.67/스케줄러(명령어 한계). 비트 동일을 유지하려면 (행,헤드,키-워프) 분할·누산 순서 고정 필요.
+- 기본 드래프터 추천: t2(7종 평균 best TPS t2 278.0 vs t4 270.3, VRAM −43%). t4≈t2 수락률은 모델 README(6.875 동일)와 일치.
+- base T=0 출력은 드래프터 수치(트리 모양)에 의존한다(사전 존재 특성) → 드래프터 커널도 비트 동일 유지 필요.
 
 ## 3. 실패한 시도 (재시도 금지)
-- gate+up 그룹 launch: 312블록이 1웨이브(~246 슬롯) 초과 → tail-wave로 170→215 µs 악화.
-- gate/up split 3: 87→95 µs 악화. o/down split 4: 24.6→25.6, 86.6→87.1 µs(개선 없음).
-- QGKV split 4(272블록): 56.9 µs(split 3의 45.8보다 느림).
+- 트리 어텐션 2단계(스레드별 점수+smem): 레지스터 170개, 62→188 µs 악화, JSON 요청 500.
+- 트리 어텐션 q-헤드 4개 블록 그룹(L1 공유): 62→67 µs(L2 대역폭 병목 아님).
+- 어텐션 int8→float PRMT+FADD 변환: 62→70 µs(명령어 수 증가).
+- t4 k128 GEMM STAGES 2→3: gate/up 동일, QGKV 45→55 µs(점유율 저하).
+- dflash_attn 4워프 키 분할: 드래프트 −0.3 ms이나 트리 변화로 json/ko T=0 출력이 base와 달라짐 → 철회.
 
-## 4. 다음 할 일 (25~27 ms까지 남은 레버, nsys 근거)
-- 하한: lm_head plain8 1.345 GB는 이미 ~847 GB/s(1.59 ms)로 HBM 한계, draft·verify 각 1회 → draft 2.5 ms대는 lm_head 공유/축소 없이는 불가.
-- verify: gate/up/down(66.5 MB×3, ~765 GB/s, 레이어당 ~260 µs) 파이프라인 STAGES/블록당 처리량 개선(1블록/SM 처리량이 낮아 tail에 취약), SWA 어텐션 1.9 ms, FHT/rmsnorm 양자화 ~2.3 ms 융합.
-- draft: `dflash_selector_topk_kernel` 0.47 ms(15블록) 다중블록화, 호스트 오버헤드 ~0.6 ms.
-- 관련: `kernels/sm86/fitq_sm86.cu`, `crates/ds-cuda/src/muse_gpu_exec.rs`(`fitq_group_*`, `fitq_gemm`), `crates/ds-cuda/src/fitq_weights.rs`.
-- 서버 측정 자산: `/tmp/ds86-25ms`(worktree), `/tmp/ds86-25ms-ab/{run,final,nsys}.sh`, `/tmp/fitqprof-g{2,3,4}.sqlite`.
+## 4. 다음 할 일
+- 남은 상위 병목(verify): t4 GEMM 17.8 ms, SWA+Global 어텐션 3.3 ms, lm_head 1.59 ms. M=1: t4 GEMM 16.9, 양자화 2.0(1행=1블록), 호스트 유휴 1.0.
+- 후보: PostFfwNorm+다음 층 AttnNorm 교차 층 융합, M=1 rmsnorm 양자화 행 분할, 트리 어텐션 다행(行) 공유 워프(비트 동일 설계).
+- 측정 자산: 서버 `/tmp/ds86-24ms-ab/{run,srv,nsys2,ncu,all,chain}.sh`, `bucket.py`, `bucket_m1.py`, `idle.py`, `etau.py`, `prefill.py`.
+- 관련: `kernels/sm86/{attn_sm86,fitq_sm86,dflash2,embed_lmhead}.cu`, `crates/ds-cuda/src/muse_gpu_exec.rs`.
