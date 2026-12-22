@@ -460,7 +460,7 @@ static void test_fused_decode() {
     for (int i = 0; i < M*H; ++i) bf[i] = __float2bfloat16_rn(xn[i]);
     fitq_fast_quant_i8_kernel<<<M,512>>>(bf, nullptr, ref, rp, rs, M, H, 1);
     check(H);
-    fitq_postnorm_rmsnorm_quant_kernel<<<M,512>>>(x, up, wt, 1.e-5f, wt, 1.e-5f, signs, a, peak, sum, M, H, 512);
+    fitq_postnorm_rmsnorm_quant_kernel<<<M,416>>>(x, up, wt, 1.e-5f, wt, 1.e-5f, signs, a, peak, sum, M, H, 512);
     fitq_fast_rmsnorm_quant_f32in_kernel<<<M,512>>>(x, wt, 1.e-5f, signs, ref, rp, rs, M, H, 512);
     check(H);
     auto part = test_buffer<float>(FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS);
