@@ -311,7 +311,7 @@ static constexpr int FITQ_FAST_THREADS = 512;
 
 __device__ __forceinline__ void fitq_load16_bf16(const __nv_bfloat16* p, float* v) {
     const uint4* q = reinterpret_cast<const uint4*>(p);
-    const uint4 a = __ldg(q), b = __ldg(q + 1);
+    const uint4 a = q[0], b = q[1];
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -331,12 +331,6 @@ __device__ __forceinline__ void fitq_load16_bf16(const float* p, float* v) {
         v[4 * i + 2] = __bfloat162float(__float2bfloat16_rn(f.z));
         v[4 * i + 3] = __bfloat162float(__float2bfloat16_rn(f.w));
     }
-}
-
-struct fitq_shared_bf16 { __nv_bfloat16 val; };
-__device__ __forceinline__ void fitq_load16_bf16(const fitq_shared_bf16* p, float* v) {
-#pragma unroll
-    for (int e = 0; e < 16; ++e) v[e] = __bfloat162float(p[e].val);
 }
 
 // MODE 0: x, 1: x*inv_rms*w(RMSNorm), 2: silu(gate)*up,
@@ -482,7 +476,8 @@ __device__ __forceinline__ void fitq_register_quant(
     const TX* x, const TA* aux, float rms, const uint32_t* signs,
     int8_t* a, float* amax, int* sum_a, int rot
 ) {
-    __shared__ float red_m[32], red_s[32];
+    __shared__ float red_m[32];
+    __shared__ int red_s[32];
     constexpr int rounds = (CHUNKS + WARPS - 1) / WARPS;
     const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float inv = fitq_inv_sqrt_block(rot);
@@ -496,7 +491,12 @@ __device__ __forceinline__ void fitq_register_quant(
             for (int e = 0; e < 16; ++e) peak = fmaxf(peak, fabsf(v[i][e]));
         }
     }
-    peak = fmaxf(1.e-8f, fitq_block_reduce_max(peak, red_m));
+    // 절댓값은 0 이상이므로 비트의 정수 순서와 수치 순서가 같다.
+    const int bits = __reduce_max_sync(0xffffffffu, __float_as_int(peak));
+    if (!lane) red_m[warp] = __int_as_float(bits);
+    __syncthreads();
+    const int max_bits = __reduce_max_sync(0xffffffffu, lane < WARPS ? __float_as_int(red_m[lane]) : 0);
+    peak = fmaxf(1.e-8f, __int_as_float(max_bits));
     if (!threadIdx.x) amax[row] = peak;
     const float scale = 127.f / peak;
     int sum = 0;
@@ -520,8 +520,13 @@ __device__ __forceinline__ void fitq_register_quant(
                 make_uint4(words[0], words[1], words[2], words[3]);
         }
     }
-    const int total = (int)fitq_block_reduce_sum((float)sum, red_s);
-    if (!threadIdx.x && sum_a) sum_a[row] = total;
+    const int warp_sum = __reduce_add_sync(0xffffffffu, sum);
+    if (!lane) red_s[warp] = warp_sum;
+    __syncthreads();
+    if (!warp) {
+        const int total = __reduce_add_sync(0xffffffffu, lane < WARPS ? red_s[lane] : 0);
+        if (!lane && sum_a) sum_a[row] = total;
+    }
 }
 
 // 드래프터의 각 투영은 서로 다른 부호와 행 스케일을 가진다.
@@ -936,7 +941,7 @@ extern "C" __global__ void __launch_bounds__(256) fitq_combine_gate_fht4096_quan
     fitq_fht4096_quant_body<4, float>(partials, gate, sign_bits, a, amax_out, sum_a, M);
 }
 
-// PostNorm + Residual + Pre-MLP RMSNorm + FHT + INT8 융합(K=6656, 행당 512스레드 1블록).
+// PostNorm + Residual + 다음 Attention/MLP RMSNorm + FHT + INT8 융합(K=6656, 행당 512스레드 1블록).
 // 잔차는 다음 층과 DFlash 탭을 위해 FP32로 기록한다. 재입력용 BF16은 공유 메모리만 쓴다.
 extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_postnorm_rmsnorm_quant_kernel(
     float* __restrict__ residual, const float* __restrict__ branch,
@@ -946,7 +951,7 @@ extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_postnorm_rm
     float* __restrict__ amax_out, int32_t* __restrict__ sum_a, int M, int K, int rot_in
 ) {
     __shared__ float sums[8], red[32];
-    __shared__ __align__(16) fitq_shared_bf16 values[6656];
+    __shared__ __align__(16) __nv_bfloat16 values[6656];
     const int row = blockIdx.x;
     if (row >= M || K != 6656) return;
     const int tid = threadIdx.x;
@@ -974,17 +979,16 @@ extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_postnorm_rm
             const float w = 1.0f + __bfloat162float(post_w[tid + 256 * i]);
             const float y = fmaf(v[i] * inv, w, residual[j]);
             residual[j] = y;
-            values[tid + 256 * i].val = __float2bfloat16_rn(y);
+            values[tid + 256 * i] = __float2bfloat16_rn(y);
         }
     }
     __syncthreads();
     float ss = 0.f;
     if (tid < 416) {
+        float x[16];
+        fitq_load16_bf16(values + tid * 16, x);
 #pragma unroll
-        for (int e = 0; e < 16; ++e) {
-            const float y = __bfloat162float(values[tid * 16 + e].val);
-            ss = fmaf(y, y, ss);
-        }
+        for (int e = 0; e < 16; ++e) ss = fmaf(x[e], x[e], ss);
     }
     const float rms = rsqrtf(fitq_block_reduce_sum(ss, red) / 6656.f + eps);
     fitq_register_quant<1,13,16>(values, norm_w, rms, sign_bits, a, amax_out, sum_a, rot_in);

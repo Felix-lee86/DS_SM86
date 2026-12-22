@@ -578,7 +578,11 @@ impl<'a> FitqDrafterWeights<'a> {
                     proj_binding(&file, &ptrs, &format!("{p}self_attn.v_proj.weight"))?,
                     6,
                 ),
-                attn_o: proj_binding(&file, &ptrs, &format!("{p}self_attn.o_proj.weight"))?,
+                // 52개 타일만으로는 SM이 남는다. 3분할로 두 블록씩 배치한다.
+                attn_o: with_splitws(
+                    proj_binding(&file, &ptrs, &format!("{p}self_attn.o_proj.weight"))?,
+                    3,
+                ),
                 ffn_gate: proj_binding(&file, &ptrs, &format!("{p}mlp.gate_proj.weight"))?,
                 ffn_up: proj_binding(&file, &ptrs, &format!("{p}mlp.up_proj.weight"))?,
                 ffn_down,

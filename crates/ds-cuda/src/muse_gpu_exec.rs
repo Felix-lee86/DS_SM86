@@ -232,7 +232,7 @@ fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag
     }
 }
 
-/// q+gate+k+v 그룹 split-K 분할 수. 68타일×3=204블록으로 1웨이브에 맞춘다
+/// q+gate+k+v는 K128 타일 52개를 반으로 나눠 분할별 반복 수를 맞춘다.
 /// (int32 누산이라 분할 수와 무관하게 출력 비트 동일). `DS_FITQ_GROUP_SPLITS`로 재정의.
 fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
     if projs.len() == 2 { return 1; }
@@ -242,7 +242,7 @@ fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&n| (1..=6).contains(&n))
-            .unwrap_or(3)
+            .unwrap_or(2)
     })
 }
 
