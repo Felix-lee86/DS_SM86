@@ -578,7 +578,7 @@ extern "C" __global__ void __launch_bounds__(256) fitq_fast_draft_norm_kernel(
 
 extern "C" __global__ void __launch_bounds__(640) fitq_fast_down_quant_kernel(
     const float* gate, const float* up, const uint32_t* signs, int8_t* a,
-    float* amax, int* sum_a, int M, int K, int rot, int draft
+    float* amax, int* sum_a, int M, int K, int draft
 ) {
     if (blockIdx.x >= M || K != 19968) return;
     const int offset = blockIdx.x * K;
