@@ -1534,6 +1534,23 @@ impl InferenceEngine {
                     debug_env,
                     &sampler.config,
                 )?;
+                if debug_top2_env_enabled() {
+                    if let Some(logits_dev) = gpu.logits_dev.as_ref() {
+                        let n = sample_len;
+                        let mut host = vec![0.0f32; gpu.logits_host.len()];
+                        if gpu
+                            .session
+                            .copy_logits_rows_d2h_and_sync(logits_dev, &mut host, 1, n as u32)
+                            .is_ok()
+                        {
+                            let (i1, v1, i2, v2) = debug_top2(&host[..n]);
+                            eprintln!(
+                                "DS_TOP2 pos={} id={} v1={:.6} id2={} v2={:.6}",
+                                position, i1, v1, i2, v2
+                            );
+                        }
+                    }
+                }
                 gpu.drafter.record_committed(&[next_token]);
                 adaptive_spec_gate.record_single_token();
                 state.committed_kv_len = state
@@ -3763,6 +3780,7 @@ fn run_muse_gpu_tree_window(
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, span_rows);
     let tree_graph_eligible = rows as u32 == MUSE_TREE_VERIFY_GRAPH_ROWS
+        && !debug_top2_env_enabled()
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !far_needed
@@ -4042,6 +4060,24 @@ fn run_muse_gpu_tree_window(
                 .map_err(|err| EngineError::Gpu(format!("Muse DDTree argmax D2H 실패: {err}")))?;
             let (path, result) = greedy_tree_result(tree, &ids)
                 .ok_or_else(|| EngineError::Gpu("Muse DDTree greedy 결과 오류".into()))?;
+            if debug_top2_env_enabled() {
+                let mut host = vec![0.0f32; rows as usize * vocab as usize];
+                if gpu
+                    .session
+                    .copy_logits_rows_d2h_and_sync(logits_dev, &mut host, rows as u32, vocab)
+                    .is_ok()
+                {
+                    for &node in &path {
+                        let base = node * vocab as usize;
+                        let (i1, v1, i2, v2) =
+                            debug_top2(&host[base..base + sample_vocab as usize]);
+                        eprintln!(
+                            "DS_TOP2 pos={} id={} v1={:.6} id2={} v2={:.6}",
+                            meta.pos[node], i1, v1, i2, v2
+                        );
+                    }
+                }
+            }
             let path_ptr = gpu
                 .session
                 .upload_tree_path_nodes(&path)
@@ -4179,6 +4215,29 @@ fn debug_logits_snapshot(logits: &[f32]) -> DebugLogitsSnapshot {
 
 fn debug_logits_env_enabled() -> bool {
     std::env::var("DS_DEBUG_LOGITS").ok().as_deref() == Some("1")
+}
+
+/// `DS_DEBUG_TOP2=1`: 위치별 argmax top-2 로짓을 stderr로 남긴다(M=1·트리 검증 비교용, 느림).
+fn debug_top2_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DEBUG_TOP2").ok().as_deref() == Some("1"))
+}
+
+/// 로짓 한 행의 (top1 id, top1, top2 id, top2).
+fn debug_top2(row: &[f32]) -> (usize, f32, usize, f32) {
+    let (mut i1, mut v1, mut i2, mut v2) = (0usize, f32::NEG_INFINITY, 0usize, f32::NEG_INFINITY);
+    for (i, &v) in row.iter().enumerate() {
+        if v > v1 {
+            i2 = i1;
+            v2 = v1;
+            i1 = i;
+            v1 = v;
+        } else if v > v2 {
+            i2 = i;
+            v2 = v;
+        }
+    }
+    (i1, v1, i2, v2)
 }
 
 fn debug_spec_env_enabled() -> bool {
