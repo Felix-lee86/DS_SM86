@@ -213,10 +213,9 @@ pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
     value != Some("0")
 }
 
-/// 같은 FITQ 입력(AttnNorm 양자화 출력)을 공유하는 q+gate+k+v 묶음: (선두 태그, 구성원).
-/// gate+up(N=19968×2)은 312블록이 1웨이브(~246 슬롯)를 넘어 tail-wave로
-/// 170→215 µs 악화(nsys 실측)하므로 묶지 않는다.
+/// K128 레지스터 직결 경로에서는 SM당 4개 CTA가 상주해 Gate+Up 312개가 한 웨이브에 들어간다.
 fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag])> {
+    const GU: [MuseStepTag; 2] = [MuseStepTag::GateProj, MuseStepTag::UpProj];
     const QGKV: [MuseStepTag; 4] = [
         MuseStepTag::QProj,
         MuseStepTag::AttnGateProj,
@@ -228,13 +227,15 @@ fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag
         | MuseStepTag::AttnGateProj
         | MuseStepTag::KProj
         | MuseStepTag::VProj => Some((MuseStepTag::QProj, &QGKV)),
+        MuseStepTag::GateProj | MuseStepTag::UpProj => Some((MuseStepTag::GateProj, &GU)),
         _ => None,
     }
 }
 
 /// q+gate+k+v 그룹 split-K 분할 수. 68타일×3=204블록으로 1웨이브에 맞춘다
 /// (int32 누산이라 분할 수와 무관하게 출력 비트 동일). `DS_FITQ_GROUP_SPLITS`로 재정의.
-fn fitq_group_splits(_projs: &[(FitqProjBinding, u64)]) -> u32 {
+fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
+    if projs.len() == 2 { return 1; }
     static SPLITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SPLITS.get_or_init(|| {
         std::env::var("DS_FITQ_GROUP_SPLITS")
@@ -2617,6 +2618,9 @@ impl<'a> MuseModules<'a> {
             "fitq_fast_rmsnorm_quant_f32in_kernel",
             "fitq_fast_swiglu_quant_f32in_kernel",
             "fitq_fast_down_quant_kernel",
+            "fitq_fast_draft_norm_kernel",
+            "fitq_fast_draft_o_kernel",
+            "fitq_fast_multi_quant_kernel",
             "fitq_split_swiglu_amax_f32in_kernel",
             "fitq_split_swiglu_quant_f32in_kernel",
             "fitq_split_amax_i8_kernel",
@@ -6078,6 +6082,7 @@ impl<'a> MuseGpuSession<'a> {
         tag: MuseStepTag,
         rows: u32,
         bindings: &MuseLayerBindings,
+        graph: bool,
     ) -> Result<(), MuseExecError> {
         let proj = match tag {
             MuseStepTag::QProj => bindings.proj(MuseProjection::Q),
@@ -6098,7 +6103,7 @@ impl<'a> MuseGpuSession<'a> {
         // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 첫 태그에서 1회 launch,
         // 나머지 태그는 건너뛴다. 비적격이면 기존 단건 경로로 폴백한다.
         if let Some((lead, group)) = fitq_group_of(tag) {
-            if fitq_group_enabled() {
+            if fitq_group_enabled() && (graph || lead == MuseStepTag::QProj) {
                 let mut buf = [(FitqProjBinding::default(), 0u64); 4];
                 for (dst, &t) in buf.iter_mut().zip(group.iter()) {
                     let p = projection_slot(t);
@@ -6258,7 +6263,7 @@ impl<'a> MuseGpuSession<'a> {
             | MuseStepTag::UpProj
             | MuseStepTag::DownProj => {
                 if bindings.fitq_enabled {
-                    return self.launch_fitq_projection(step.tag, rows as u32, bindings);
+                    return self.launch_fitq_projection(step.tag, rows as u32, bindings, dynamic_pos);
                 }
                 return Err(MuseExecError::InvalidConfig("FITQ 투영 경로가 아닙니다".into()));
             }
@@ -7640,6 +7645,52 @@ impl<'a> DflashGpuState<'a> {
         let window = DFLASH_SLIDING_WINDOW as i32;
         let ptr = |off: u64| -> u64 { base + off };
 
+        let scratch = self.fitq_buf.as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("FITQ 드래프터 스크래치 누락".into()))?.as_raw();
+        let (qa, qm, qs, _) = self.fitq_scratch_offsets();
+        let dst = [scratch + qa, scratch + qm, scratch + qs];
+        let gemm = |fb: &FitqProjBinding, y: u64, slot: usize| {
+            let off = (slot * b) as u64;
+            session.fitq_gemm(fb, dst[0] + off * fb.k as u64, dst[1] + off * 4,
+                dst[2] + off * 4, y, b as u32)
+        };
+        let norm_conv = |weight: u64, fb: &FitqProjBinding| -> Result<(), MuseExecError> {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            if hidden == 6656 && fb.k == 6656 && fb.rot_in == 1 && fb.sign_in == 0 {
+                for (i, p) in [ptr(layout.x), weight, ptr(layout.xn), dst[0], dst[1], dst[2]].into_iter().enumerate() {
+                    set_ptr(&mut w, i, p);
+                }
+                set_f32(&mut w, 6, eps);
+                session.launch_symbol(&session.modules.fitq, "fitq_fast_draft_norm_kernel",
+                    [b as u32, 1, 1], [256, 1, 1], 0, &mut w, 7)?;
+                gemm(fb, ptr(layout.dyn_buf), 0)
+            } else {
+                for (i, p) in [ptr(layout.x), weight, ptr(layout.xn), ptr(layout.act_bf16)].into_iter().enumerate() {
+                    set_ptr(&mut w, i, p);
+                }
+                set_i32(&mut w, 4, b as i32);
+                set_i32(&mut w, 5, hidden as i32);
+                set_f32(&mut w, 6, eps);
+                Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [b as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
+                self.fitq_linear_from_bf16(session, fb, ptr(layout.act_bf16), ptr(layout.dyn_buf), b)
+            }
+        };
+        let multi = |projs: &[(&FitqProjBinding, u64)]| -> Result<(), MuseExecError> {
+            let x = ptr(layout.act_bf16);
+            if projs.len() <= 3 && b <= 16 && projs.iter().all(|(fb, _)| fb.k == 6656 && fb.rot_in == 512) {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, x);
+                for (j, (fb, _)) in projs.iter().enumerate() { set_ptr(&mut w, 1+j, fb.sign_in); }
+                for (j, p) in dst.into_iter().enumerate() { set_ptr(&mut w, 4+j, p); }
+                session.launch_symbol(&session.modules.fitq, "fitq_fast_multi_quant_kernel",
+                    [b as u32, projs.len() as u32, 1], [416, 1, 1], 0, &mut w, 7)?;
+                for (j, (fb, out)) in projs.iter().enumerate() { gemm(fb, *out, j)?; }
+            } else {
+                for (fb, out) in projs { self.fitq_linear_from_bf16(session, fb, x, *out, b)?; }
+            }
+            Ok(())
+        };
+
         // 블록 임베딩: FITQ exact BF16 테이블 → FP32(정규화 없음).
         // 호스트 임베딩 모드에서는 `draft()`가 미리 x로 H2D해 둔 값을 그대로 쓴다.
         if let Some(embed) = target_fitq.embedding_ptr {
@@ -7663,19 +7714,7 @@ impl<'a> DflashGpuState<'a> {
 
         for l in 0..shape.layers as usize {
             let layer = &fitq.layers[l];
-            // attention norm -> xn(FP32) + act_bf16(BF16)
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.x));
-                set_ptr(&mut w, 1, layer.attn_norm);
-                set_ptr(&mut w, 2, ptr(layout.xn));
-                set_ptr(&mut w, 3, ptr(layout.act_bf16));
-                set_i32(&mut w, 4, b as i32);
-                set_i32(&mut w, 5, hidden as i32);
-                set_f32(&mut w, 6, eps);
-                Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [b as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
-            }
-            self.fitq_linear_from_bf16(session, &layer.attn_conv, ptr(layout.act_bf16), ptr(layout.dyn_buf), b)?;
+            norm_conv(layer.attn_norm, &layer.attn_conv)?;
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, ptr(layout.xn));
@@ -7690,9 +7729,8 @@ impl<'a> DflashGpuState<'a> {
                 { set_ptr(&mut w, 9, ptr(layout.act_bf16)); }
                 Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
             }
-            self.fitq_linear_from_bf16(session, &layer.attn_q, ptr(layout.act_bf16), ptr(layout.bq), b)?;
-            self.fitq_linear_from_bf16(session, &layer.attn_k, ptr(layout.act_bf16), ptr(layout.bk), b)?;
-            self.fitq_linear_from_bf16(session, &layer.attn_v, ptr(layout.act_bf16), ptr(layout.bv), b)?;
+            multi(&[(&layer.attn_q, ptr(layout.bq)), (&layer.attn_k, ptr(layout.bk)),
+                (&layer.attn_v, ptr(layout.bv))])?;
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, ptr(layout.bq));
@@ -7741,14 +7779,19 @@ impl<'a> DflashGpuState<'a> {
                 set_i32(&mut w, 11, b as i32);
                 Self::launch_dflash(session, MuseKernelId::DflashAttn, [b as u32, shape.num_q_heads, 1], [32, 1, 1], &mut w, 12)?;
             }
-            {
+            if q_dim == 4096 && layer.attn_o.k == 4096 && layer.attn_o.rot_in == 4096 {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.bao));
-                set_ptr(&mut w, 1, ptr(layout.act_bf16));
-                set_i32(&mut w, 2, (b * q_dim) as i32);
-                Self::launch_dflash(session, MuseKernelId::DflashF32ToBf16, [((b * q_dim) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 3)?;
+                for (i, p) in [ptr(layout.bao), layer.attn_o.sign_in, dst[0], dst[1], dst[2]].into_iter().enumerate() {
+                    set_ptr(&mut w, i, p);
+                }
+                set_i32(&mut w, 5, b as i32);
+                session.launch_symbol(&session.modules.fitq, "fitq_fast_draft_o_kernel",
+                    [b as u32, 1, 1], [256, 1, 1], 0, &mut w, 6)?;
+                gemm(&layer.attn_o, ptr(layout.btmp), 0)?;
+            } else {
+                session.fitq_f32_to_bf16(ptr(layout.bao), ptr(layout.act_bf16), b * q_dim)?;
+                self.fitq_linear_from_bf16(session, &layer.attn_o, ptr(layout.act_bf16), ptr(layout.btmp), b)?;
             }
-            self.fitq_linear_from_bf16(session, &layer.attn_o, ptr(layout.act_bf16), ptr(layout.btmp), b)?;
             {
                 let dyn_off = layout.dyn_buf + (2 * groups * 4) as u64;
                 let base_off = layer.attn_conv_base + (2 * hidden * 2) as u64;
@@ -7757,30 +7800,14 @@ impl<'a> DflashGpuState<'a> {
                 set_ptr(&mut w, 1, ptr(dyn_off));
                 set_i32(&mut w, 2, dyn_dim as i32);
                 set_ptr(&mut w, 3, base_off);
-                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_ptr(&mut w, 4, ptr(layout.x));
                 set_i32(&mut w, 5, b as i32);
                 set_i32(&mut w, 6, hidden as i32);
                 set_i32(&mut w, 7, conv_group);
-                set_i32(&mut w, 8, 0);
+                set_i32(&mut w, 8, 1);
                 Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
-                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut add, 0, ptr(layout.x));
-                set_ptr(&mut add, 1, ptr(layout.bh));
-                set_i32(&mut add, 2, (b * hidden) as i32);
-                Self::launch_dflash(session, MuseKernelId::DflashAddF32, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut add, 3)?;
             }
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.x));
-                set_ptr(&mut w, 1, layer.post_attention_norm);
-                set_ptr(&mut w, 2, ptr(layout.xn));
-                set_ptr(&mut w, 3, ptr(layout.act_bf16));
-                set_i32(&mut w, 4, b as i32);
-                set_i32(&mut w, 5, hidden as i32);
-                set_f32(&mut w, 6, eps);
-                Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [b as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
-            }
-            self.fitq_linear_from_bf16(session, &layer.ffn_conv, ptr(layout.act_bf16), ptr(layout.dyn_buf), b)?;
+            norm_conv(layer.post_attention_norm, &layer.ffn_conv)?;
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, ptr(layout.xn));
@@ -7795,9 +7822,11 @@ impl<'a> DflashGpuState<'a> {
                 { set_ptr(&mut w, 9, ptr(layout.act_bf16)); }
                 Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
             }
-            self.fitq_linear_from_bf16(session, &layer.ffn_gate, ptr(layout.act_bf16), ptr(layout.gate), b)?;
-            self.fitq_linear_from_bf16(session, &layer.ffn_up, ptr(layout.act_bf16), ptr(layout.up), b)?;
-            {
+            multi(&[(&layer.ffn_gate, ptr(layout.gate)), (&layer.ffn_up, ptr(layout.up))])?;
+            if inter == 19968 && layer.ffn_down.k == 19968 && layer.ffn_down.rot_in == 512 {
+                session.fitq_down_quant([ptr(layout.gate), ptr(layout.up)], &layer.ffn_down, dst, b as u32, true)?;
+                gemm(&layer.ffn_down, ptr(layout.btmp), 0)?;
+            } else {
                 let n = (b * inter) as i32;
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, ptr(layout.gate));
@@ -7805,8 +7834,8 @@ impl<'a> DflashGpuState<'a> {
                 set_ptr(&mut w, 2, ptr(layout.act_bf16));
                 set_i32(&mut w, 3, n);
                 session.launch_symbol(&session.modules.swiglu, MuseKernelId::SwiGluBf16.symbol(), [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], 0, &mut w, 4)?;
+                self.fitq_linear_from_bf16(session, &layer.ffn_down, ptr(layout.act_bf16), ptr(layout.btmp), b)?;
             }
-            self.fitq_linear_from_bf16(session, &layer.ffn_down, ptr(layout.act_bf16), ptr(layout.btmp), b)?;
             {
                 let dyn_off = layout.dyn_buf + (2 * groups * 4) as u64;
                 let base_off = layer.ffn_conv_base + (2 * hidden * 2) as u64;
@@ -7815,17 +7844,12 @@ impl<'a> DflashGpuState<'a> {
                 set_ptr(&mut w, 1, ptr(dyn_off));
                 set_i32(&mut w, 2, dyn_dim as i32);
                 set_ptr(&mut w, 3, base_off);
-                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_ptr(&mut w, 4, ptr(layout.x));
                 set_i32(&mut w, 5, b as i32);
                 set_i32(&mut w, 6, hidden as i32);
                 set_i32(&mut w, 7, conv_group);
-                set_i32(&mut w, 8, 0);
+                set_i32(&mut w, 8, 1);
                 Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
-                let mut add = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut add, 0, ptr(layout.x));
-                set_ptr(&mut add, 1, ptr(layout.bh));
-                set_i32(&mut add, 2, (b * hidden) as i32);
-                Self::launch_dflash(session, MuseKernelId::DflashAddF32, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut add, 3)?;
             }
         }
         let rh = b - 1;
@@ -8002,8 +8026,10 @@ mod tests {
         let (lead, members) = fitq_group_of(MuseStepTag::VProj).unwrap();
         assert_eq!(lead, MuseStepTag::QProj);
         assert_eq!(members.len(), 4);
-        assert!(fitq_group_of(MuseStepTag::GateProj).is_none());
-        assert!(fitq_group_of(MuseStepTag::UpProj).is_none());
+        let gu = fitq_group_of(MuseStepTag::GateProj).unwrap();
+        assert_eq!(gu.1, &[MuseStepTag::GateProj, MuseStepTag::UpProj]);
+        assert_eq!(fitq_group_of(MuseStepTag::UpProj), Some(gu));
+        assert_eq!(fitq_group_splits(&[(FitqProjBinding::default(), 1); 2]), 1);
         assert!(fitq_group_of(MuseStepTag::OProj).is_none());
         assert!(fitq_group_of(MuseStepTag::DownProj).is_none());
         let cu = include_str!("../../../kernels/sm86/fitq_sm86.cu");

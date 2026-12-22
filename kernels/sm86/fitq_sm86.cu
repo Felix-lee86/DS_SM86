@@ -519,6 +519,58 @@ __device__ __forceinline__ void fitq_register_quant(
     if (!threadIdx.x && sum_a) sum_a[row] = total;
 }
 
+// 드래프터의 각 투영은 서로 다른 부호와 행 스케일을 가진다.
+extern "C" __global__ void __launch_bounds__(416) fitq_fast_multi_quant_kernel(
+    const __nv_bfloat16* x, const uint32_t* s0, const uint32_t* s1, const uint32_t* s2,
+    int8_t* a, float* amax, int* sum_a
+) {
+    const int off = blockIdx.y * gridDim.x;
+    const uint32_t* signs = blockIdx.y == 0 ? s0 : blockIdx.y == 1 ? s1 : s2;
+    fitq_register_quant<0,13,13>(x + blockIdx.x * 6656, x, 1.f, signs,
+        a + off * 6656, amax + off, sum_a + off, 512);
+}
+
+// 동적 컨볼루션 입력은 회전 없는 plain8이다. 기존 256스레드 RMS 순서와
+// BF16 반올림을 지키고, 컨볼루션에 필요한 FP32 출력만 별도로 보관한다.
+extern "C" __global__ void __launch_bounds__(256) fitq_fast_draft_norm_kernel(
+    const float* x, const __nv_bfloat16* weight, float* xn,
+    int8_t* a, float* amax, int* sum_a, float eps
+) {
+    __shared__ float partial[8], red_m[32], red_s[32];
+    const int row = blockIdx.x, tid = threadIdx.x, base = row * 6656 + tid;
+    float v[26], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 26; ++i) {
+        v[i] = x[base + 256*i];
+        ss = fmaf(v[i], v[i], ss);
+    }
+    ss = fitq_warp_reduce_sum(ss);
+    if (!(tid & 31)) partial[tid >> 5] = ss;
+    __syncthreads();
+    float total = 0.f, peak = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[i];
+    const float inv = rsqrtf(total / 6656.f + eps);
+#pragma unroll
+    for (int i = 0; i < 26; ++i) {
+        const float y = v[i] * inv * __bfloat162float(weight[tid + 256*i]);
+        xn[base + 256*i] = y;
+        v[i] = __bfloat162float(__float2bfloat16_rn(y));
+        peak = fmaxf(peak, fabsf(v[i]));
+    }
+    peak = fmaxf(1.e-8f, fitq_block_reduce_max(peak, red_m));
+    if (!tid) amax[row] = peak;
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 26; ++i) {
+        const int q = __float2int_rn(v[i] * (127.f / peak));
+        a[base + 256*i] = (int8_t)q;
+        sum += q;
+    }
+    const int result = (int)fitq_block_reduce_sum((float)sum, red_s);
+    if (!tid) sum_a[row] = result;
+}
+
 extern "C" __global__ void __launch_bounds__(640) fitq_fast_down_quant_kernel(
     const float* gate, const float* up, const uint32_t* signs, int8_t* a,
     float* amax, int* sum_a, int M, int K, int rot, int draft
@@ -842,6 +894,12 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
         const float sf = fitq_block_reduce_sum((float)isum, red_q);
         if (threadIdx.x == 0) sum_a[row] = (int32_t)sf;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) fitq_fast_draft_o_kernel(
+    const float* x, const uint32_t* signs, int8_t* a, float* amax, int* sum_a, int M
+) {
+    fitq_fht4096_quant_body<0, float>(x, nullptr, signs, a, amax, sum_a, M);
 }
 
 extern "C" __global__ void __launch_bounds__(256) fitq_fast_fht4096_quant_i8_kernel(

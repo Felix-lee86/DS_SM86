@@ -133,7 +133,7 @@ extern "C" __global__ void dflash_dyn_conv2_kernel(
     if (mode == 0) {
         out[idx] = acc;
     } else {
-        y = out[idx] + acc;
+        y = __fadd_rn(out[idx], acc);  // 기존 별도 잔차 덧셈과 같은 반올림
         out[idx] = y;
     }
     // dflash_f32_to_bf16_kernel 융합(같은 반올림, out_bf16이 있을 때만).
