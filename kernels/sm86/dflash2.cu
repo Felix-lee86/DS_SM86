@@ -114,7 +114,8 @@ extern "C" __global__ void dflash_dyn_conv2_kernel(
     int32_t rows,
     int32_t hidden,
     int32_t conv_group,
-    int32_t mode
+    int32_t mode,
+    __nv_bfloat16* __restrict__ out_bf16
 ) {
     const int64_t total = static_cast<int64_t>(rows) * hidden;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -128,11 +129,15 @@ extern "C" __global__ void dflash_dyn_conv2_kernel(
     if (t > 0) {
         acc += (__bfloat162float(base[hidden + c]) + dr[groups + g]) * x[idx - hidden];
     }
+    float y = acc;
     if (mode == 0) {
         out[idx] = acc;
     } else {
-        out[idx] += acc;
+        y = out[idx] + acc;
+        out[idx] = y;
     }
+    // dflash_f32_to_bf16_kernel 융합(같은 반올림, out_bf16이 있을 때만).
+    if (out_bf16 != nullptr) out_bf16[idx] = __float2bfloat16_rn(y);
 }
 
 // ------------------------------------------------------------------ Q/K/V 준비
