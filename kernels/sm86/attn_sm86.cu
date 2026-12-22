@@ -1211,3 +1211,331 @@ extern "C" __global__ void attn_splitkv_reduce_kernel(
     acc.w *= inv;
     reinterpret_cast<float4*>(out)[out_vec_idx] = acc;
 }
+
+// ===== 텐서코어(mma.sync f16) 디코드·검증 공용 어텐션 =====
+// M=1 디코드와 선형/트리(DDTree) 검증이 같은 커널·같은 정규(canonical) 누산 구조를
+// 써서 T=0 출력이 비트 단위로 일치한다. GQA 그룹 16(= mma M 16행)을 전제로 한다.
+//
+// - A-타일 = (행 row, KV 헤드 h)의 Q 16헤드 × 128차원(FP16), 키 타일 = 절대 위치
+//   16키 [16t, 16t+15]. S = Q·K^T와 O += P'·V 모두 m16n8k16(FP32 누산).
+// - 청크 = 절대 타일 구간 [c·tpc, (c+1)·tpc). tpc는 행의 (start, pos)만으로 정해지는
+//   4 이상의 2의 거듭제곱(청크 수 ≤ 16)이므로 M=1과 검증에서 같다.
+// - 블록 = (청크 슬롯, KV 헤드, 행), 4워프. 워프 w는 청크 안의 타일 t ≡ w (mod 4)를
+//   위치 순서대로 온라인 소프트맥스로 누산하고, 블록 끝에서 워프 0..3 순서로 병합해
+//   청크 부분합 (m, l, O)을 split-KV 스크래치에 기록한다. 이어서
+//   `attn_splitkv_reduce_kernel`이 청크 0..15 순서로 최종 병합한다.
+// - 키 셀: 확정 위치(< committed)는 링/Near/Far, 창 위치는 조상 비트마스크로 고른
+//   WindowKvScratch 행(트리) 또는 `scratch[j - committed]`(선형).
+//   K/V INT8 → FP16 변환은 정확(정수)하다.
+#define AMMA_WARPS 4
+#define AMMA_MAX_CHUNKS 16
+
+__device__ __forceinline__ void amma_m16n8k16(float (&c)[4], const uint32_t (&a)[4],
+                                              uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// x(=원본 ^ 0x80808080)의 바이트 쌍을 정확한 half2 정수로 변환한다(sel: 0x4140/0x4342).
+__device__ __forceinline__ uint32_t amma_i8x2_to_h2(uint32_t x, uint32_t sel) {
+    const uint32_t h = __byte_perm(x, 0x64646464u, sel);
+    const __half2 r = __hsub2(*reinterpret_cast<const __half2*>(&h),
+                              __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480)));
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+__device__ __forceinline__ uint32_t amma_pack_h2(float lo, float hi) {
+    const __half2 r = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+struct AmmaSmem {
+    float o[AMMA_WARPS - 1][16][128];
+    float m[AMMA_WARPS - 1][16];
+    float l[AMMA_WARPS - 1][16];
+    const uint8_t* ptr[AMMA_WARPS][16];
+};
+
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    const int32_t* __restrict__ positions,
+    const uint32_t* __restrict__ ancestor_mask,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t ring_cells,
+    int32_t window,
+    int32_t near_cells,
+    int32_t far_cells,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    __shared__ AmmaSmem sm;
+    const int slot = static_cast<int>(blockIdx.x);
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.z);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    if (row >= rows || rows > ATTN_SPLITKV_MAX_ROWS || num_q_heads != num_kv_heads * 16
+        || num_q_heads > ATTN_SPLITKV_MAX_Q_HEADS || kvh >= num_kv_heads) {
+        return;
+    }
+    const bool ring = ring_cells > 0;
+    const int pos = positions[row];
+    int committed = (committed_len < 0) ? ((rows > 1) ? positions[0] : pos + 1) : committed_len;
+    if (!ring && committed > near_cells + far_cells) committed = near_cells + far_cells;
+    int start = 0;
+    if (ring) start = max(max(0, pos + 1 - window), committed - ring_cells);
+    const int t_lo = start >> 4;
+    const int t_hi = pos >> 4;
+    int tpc = 4;
+    while ((t_hi / tpc) - (t_lo / tpc) + 1 > AMMA_MAX_CHUNKS) tpc <<= 1;
+    const int c = t_lo / tpc + slot;
+    const bool active = pos >= 0 && start <= pos && c <= t_hi / tpc;
+    const int qh0 = kvh * 16;
+    const int64_t stat_base = static_cast<int64_t>(row) * num_q_heads;
+    if (!active) {
+        if (threadIdx.x < 16) {
+            const int64_t hi = (stat_base + qh0 + threadIdx.x) * ATTN_SPLITKV_SPLITS + slot;
+            partials[ATTN_SPLITKV_O_FLOATS + hi] = -INFINITY;
+            partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = 0.0f;
+        }
+        return;
+    }
+
+    // Q A-프래그먼트: k-스텝 s의 레인 t4 원소 (2t4,2t4+1,2t4+8,2t4+9) ↔
+    // 차원 64·(s>>2) + 16·t4 + 4·(s&3) + {0,1,2,3}. 행 g/g+8 = 그룹 내 헤드.
+    uint32_t qa[8][4];
+    {
+        const float* q0 = q + (static_cast<int64_t>(row) * num_q_heads + qh0 + g) * 128;
+        const float* q1 = q0 + 8 * 128;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int d = 64 * (s >> 2) + 16 * t4 + 4 * (s & 3);
+            const float4 x = *reinterpret_cast<const float4*>(q0 + d);
+            const float4 y = *reinterpret_cast<const float4*>(q1 + d);
+            qa[s][0] = amma_pack_h2(x.x, x.y);
+            qa[s][1] = amma_pack_h2(y.x, y.y);
+            qa[s][2] = amma_pack_h2(x.z, x.w);
+            qa[s][3] = amma_pack_h2(y.z, y.w);
+        }
+    }
+    const int k_off = 8 * num_kv_heads + kvh * 128;
+    const int v_off = k_off + 128 * num_kv_heads;
+    const int sk_off = 4 * kvh;
+    const int sv_off = 4 * num_kv_heads + 4 * kvh;
+    const uint32_t tree_mask = (ancestor_mask != nullptr) ? ancestor_mask[row] : 0u;
+
+    float o[16][4];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) o[u][0] = o[u][1] = o[u][2] = o[u][3] = 0.0f;
+    float mrow[2] = {-INFINITY, -INFINITY};
+    float lrow[2] = {0.0f, 0.0f};
+
+    const int t_end = min((c + 1) * tpc - 1, t_hi);
+    for (int t = c * tpc + warp; t <= t_end; t += AMMA_WARPS) {
+        if (t < t_lo) continue;
+        // 레인 0..15가 키 16t+lane의 셀 주소를 구한다(무효면 nullptr).
+        if (lane < 16) {
+            const int j = t * 16 + lane;
+            const uint8_t* p = nullptr;
+            if (j >= start && j <= pos) {
+                if (j < committed) {
+                    if (ring) p = hist0 + static_cast<int64_t>(j % ring_cells) * cell_bytes;
+                    else if (j < near_cells) p = hist0 + static_cast<int64_t>(j) * cell_bytes;
+                    else p = far + static_cast<int64_t>(j - near_cells) * cell_bytes;
+                } else if (scratch != nullptr) {
+                    if (ancestor_mask != nullptr) {
+                        for (int n = 0; n < rows; ++n) {
+                            if (((tree_mask >> n) & 1u) != 0u && positions[n] == j) {
+                                p = scratch + static_cast<int64_t>(n) * cell_bytes;
+                                break;
+                            }
+                        }
+                    } else if (j - committed < rows) {
+                        p = scratch + static_cast<int64_t>(j - committed) * cell_bytes;
+                    }
+                }
+            }
+            sm.ptr[warp][lane] = p;
+        }
+        __syncwarp();
+        // S = Q·K^T (반쪽 차원별 누산: 0..63 / 64..127)
+        float sc[2][2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const uint8_t* pk = sm.ptr[warp][nt * 8 + g];
+            uint4 kw[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+            if (pk != nullptr) {
+                kw[0] = *reinterpret_cast<const uint4*>(pk + k_off + 16 * t4);
+                kw[1] = *reinterpret_cast<const uint4*>(pk + k_off + 64 + 16 * t4);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                sc[h][nt][0] = sc[h][nt][1] = sc[h][nt][2] = sc[h][nt][3] = 0.0f;
+                const uint32_t w4[4] = {kw[h].x ^ 0x80808080u, kw[h].y ^ 0x80808080u,
+                                        kw[h].z ^ 0x80808080u, kw[h].w ^ 0x80808080u};
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    amma_m16n8k16(sc[h][nt], qa[h * 4 + sub],
+                                  amma_i8x2_to_h2(w4[sub], 0x4140u),
+                                  amma_i8x2_to_h2(w4[sub], 0x4342u));
+                }
+            }
+        }
+        // 레인 키 e: 0→2t4, 1→2t4+1, 2→8+2t4, 3→9+2t4
+        float sk0[4], sk1[4], sv0[4], sv1[4];
+        uint2 vw[4][2];
+        bool valid[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint8_t* pv = sm.ptr[warp][(e >> 1) * 8 + 2 * t4 + (e & 1)];
+            valid[e] = pv != nullptr;
+            if (pv != nullptr) {
+                const __half2 ks = *reinterpret_cast<const __half2*>(pv + sk_off);
+                const __half2 vs = *reinterpret_cast<const __half2*>(pv + sv_off);
+                sk0[e] = __low2float(ks); sk1[e] = __high2float(ks);
+                sv0[e] = __low2float(vs); sv1[e] = __high2float(vs);
+                vw[e][0] = *reinterpret_cast<const uint2*>(pv + v_off + 8 * g);
+                vw[e][1] = *reinterpret_cast<const uint2*>(pv + v_off + 64 + 8 * g);
+            } else {
+                sk0[e] = sk1[e] = sv0[e] = sv1[e] = 0.0f;
+                vw[e][0] = vw[e][1] = make_uint2(0u, 0u);
+            }
+        }
+        // 점수·온라인 소프트맥스(행 r: 0=헤드 g, 1=헤드 g+8)
+        float p[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int e = nt * 2 + (i & 1);
+                const float s = fmaf(sk1[e], sc[1][nt][i], sk0[e] * sc[0][nt][i]);
+                p[nt][i] = valid[e] ? s : -INFINITY;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float tmax = fmaxf(fmaxf(p[0][2 * r], p[0][2 * r + 1]),
+                               fmaxf(p[1][2 * r], p[1][2 * r + 1]));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            const float mn = fmaxf(mrow[r], tmax);
+            float alpha = 1.0f;
+            if (mn == -INFINITY) {
+                p[0][2 * r] = p[0][2 * r + 1] = p[1][2 * r] = p[1][2 * r + 1] = 0.0f;
+            } else {
+                alpha = __expf(mrow[r] - mn);
+                p[0][2 * r] = __expf(p[0][2 * r] - mn);
+                p[0][2 * r + 1] = __expf(p[0][2 * r + 1] - mn);
+                p[1][2 * r] = __expf(p[1][2 * r] - mn);
+                p[1][2 * r + 1] = __expf(p[1][2 * r + 1] - mn);
+            }
+            mrow[r] = mn;
+            lrow[r] = lrow[r] * alpha
+                + ((p[0][2 * r] + p[0][2 * r + 1]) + (p[1][2 * r] + p[1][2 * r + 1]));
+#pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                o[u][2 * r] *= alpha;
+                o[u][2 * r + 1] *= alpha;
+            }
+        }
+        // O += P'·V: P'_h = p·sv_h (반쪽 차원 h의 V 스케일), 출력 n-타일 u는
+        // 차원 64·(u>>3) + 8·n + (u&7) (B 열 n = g, C 열 n = 2t4/2t4+1).
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float* sv = h ? sv1 : sv0;
+            uint32_t pa[4];
+            pa[0] = amma_pack_h2(p[0][0] * sv[0], p[0][1] * sv[1]);
+            pa[1] = amma_pack_h2(p[0][2] * sv[0], p[0][3] * sv[1]);
+            pa[2] = amma_pack_h2(p[1][0] * sv[2], p[1][1] * sv[3]);
+            pa[3] = amma_pack_h2(p[1][2] * sv[2], p[1][3] * sv[3]);
+            const uint32_t x0[2] = {vw[0][h].x ^ 0x80808080u, vw[0][h].y ^ 0x80808080u};
+            const uint32_t x1[2] = {vw[1][h].x ^ 0x80808080u, vw[1][h].y ^ 0x80808080u};
+            const uint32_t x2[2] = {vw[2][h].x ^ 0x80808080u, vw[2][h].y ^ 0x80808080u};
+            const uint32_t x3[2] = {vw[3][h].x ^ 0x80808080u, vw[3][h].y ^ 0x80808080u};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t sel = static_cast<uint32_t>((j & 3) | ((4 + (j & 3)) << 4));
+                const uint32_t b01 = amma_i8x2_to_h2(__byte_perm(x0[j >> 2], x1[j >> 2], sel), 0x4140u);
+                const uint32_t b23 = amma_i8x2_to_h2(__byte_perm(x2[j >> 2], x3[j >> 2], sel), 0x4140u);
+                amma_m16n8k16(o[h * 8 + j], pa, b01, b23);
+            }
+        }
+        __syncwarp();
+    }
+    lrow[0] += __shfl_xor_sync(0xffffffffu, lrow[0], 1);
+    lrow[0] += __shfl_xor_sync(0xffffffffu, lrow[0], 2);
+    lrow[1] += __shfl_xor_sync(0xffffffffu, lrow[1], 1);
+    lrow[1] += __shfl_xor_sync(0xffffffffu, lrow[1], 2);
+
+    // 블록 병합(워프 0..3 고정 순서). 레인 차원: 64h + 16t4 + {j, 8+j}.
+    if (warp > 0) {
+#pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const int d = 64 * (u >> 3) + 16 * t4 + (u & 7);
+            sm.o[warp - 1][g][d] = o[u][0];
+            sm.o[warp - 1][g][d + 8] = o[u][1];
+            sm.o[warp - 1][g + 8][d] = o[u][2];
+            sm.o[warp - 1][g + 8][d + 8] = o[u][3];
+        }
+        if (t4 == 0) {
+            sm.m[warp - 1][g] = mrow[0];
+            sm.m[warp - 1][g + 8] = mrow[1];
+            sm.l[warp - 1][g] = lrow[0];
+            sm.l[warp - 1][g + 8] = lrow[1];
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int hd = g + 8 * r;
+        float peak = mrow[r];
+#pragma unroll
+        for (int w = 0; w < AMMA_WARPS - 1; ++w) peak = fmaxf(peak, sm.m[w][hd]);
+        const int64_t hi = (stat_base + qh0 + hd) * ATTN_SPLITKV_SPLITS + slot;
+        float* po = partials + hi * 128;
+        if (peak == -INFINITY) {
+            if (t4 == 0) {
+                partials[ATTN_SPLITKV_O_FLOATS + hi] = -INFINITY;
+                partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = 0.0f;
+            }
+            continue;
+        }
+        const float e0 = (mrow[r] == -INFINITY) ? 0.0f : __expf(mrow[r] - peak);
+        float ew[AMMA_WARPS - 1];
+        float l = lrow[r] * e0;
+#pragma unroll
+        for (int w = 0; w < AMMA_WARPS - 1; ++w) {
+            ew[w] = (sm.m[w][hd] == -INFINITY) ? 0.0f : __expf(sm.m[w][hd] - peak);
+            l += sm.l[w][hd] * ew[w];
+        }
+#pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const int d = 64 * (u >> 3) + 16 * t4 + (u & 7);
+            float a0 = o[u][2 * r] * e0;
+            float a1 = o[u][2 * r + 1] * e0;
+#pragma unroll
+            for (int w = 0; w < AMMA_WARPS - 1; ++w) {
+                a0 += sm.o[w][hd][d] * ew[w];
+                a1 += sm.o[w][hd][d + 8] * ew[w];
+            }
+            po[d] = a0;
+            po[d + 8] = a1;
+        }
+        if (t4 == 0) {
+            partials[ATTN_SPLITKV_O_FLOATS + hi] = peak;
+            partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = l;
+        }
+    }
+}

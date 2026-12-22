@@ -25,7 +25,8 @@ use crate::cublas_bf16::CublasBf16;
 use crate::attn_ref::{
     attn_global_nope_i8_launch, attn_splitkv_launch, attn_swa_decode_i8_launch,
     flash_attn2_prefill_bf16_launch, FlashAttn2PrefillConfig, GlobalNopeConfig, SwaDecodeConfig,
-    ATTN_MAX_HEAD_DIM, ATTN_SPLITKV_MIN_KV_LEN, ATTN_SPLITKV_SCRATCH_BYTES,
+    ATTN_MAX_HEAD_DIM, ATTN_SPLITKV_MAX_Q_HEADS, ATTN_SPLITKV_MAX_ROWS, ATTN_SPLITKV_MIN_KV_LEN,
+    ATTN_SPLITKV_SCRATCH_BYTES, ATTN_SPLITKV_SPLITS,
 };
 use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
@@ -184,6 +185,14 @@ pub fn muse_split_kv_enabled() -> bool {
 /// 환경변수 `DS_SPLIT_KV` 값 기반 토글(기본 비활성, `1`이면 Split-KV 활성).
 pub fn muse_split_kv_enabled_from(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+/// `DS_ATTN_MMA=0`이 아니면 M=1 디코드·검증(선형/트리) 어텐션을 텐서코어 공용
+/// 커널(`attn_mma_i8_kernel` + `attn_splitkv_reduce_kernel`)로 실행한다(기본 활성).
+/// 두 경로가 같은 정규 누산 구조를 써서 T=0 출력이 비트 단위로 일치한다.
+pub fn muse_attn_mma_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ATTN_MMA").ok().as_deref() != Some("0"))
 }
 
 /// `DS_FITQ_FUSE=0`이면 검증·디코드 프로로그/에필로그 융합(PostNorm+RMSNorm+FHT+INT8,
@@ -2568,6 +2577,7 @@ impl<'a> MuseModules<'a> {
             "attn_swa_splitkv_i8_kernel",
             "attn_global_splitkv_i8_kernel",
             "attn_splitkv_reduce_kernel",
+            "attn_mma_i8_kernel",
         ] {
             let _ = self.attention.function(sym)?;
         }
@@ -4670,6 +4680,126 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// 텐서코어 디코드·검증 공용 어텐션(`rows=1..16`, GQA 16, head_dim 128).
+    ///
+    /// (청크 슬롯 16, KV 헤드, 행) 그리드의 `attn_mma_i8_kernel`이 청크 부분합을
+    /// split-KV 스크래치에 쓰고 `attn_splitkv_reduce_kernel`이 고정 순서로 병합한다.
+    /// 형상 미적격·스크래치 부족·`DS_ATTN_MMA=0`이면 `Ok(false)`로 기존 경로에 폴백한다.
+    fn try_launch_mma_attention(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        dynamic_pos: bool,
+    ) -> Result<bool, MuseExecError> {
+        let rows = trace.valid_rows;
+        if !muse_attn_mma_enabled()
+            || rows == 0
+            || rows as usize > ATTN_SPLITKV_MAX_ROWS
+            || (rows > 1 && !trace.uses_m17_verify)
+            || cfg.head_dim != 128
+            || cfg.num_kv_heads == 0
+            || cfg.num_q_heads != cfg.num_kv_heads * 16
+            || cfg.num_q_heads as usize > ATTN_SPLITKV_MAX_Q_HEADS
+        {
+            return Ok(false);
+        }
+        let partials = bindings.attn_splitkv_scratch;
+        if partials == 0
+            || partials % 16 != 0
+            || partials
+                .checked_add(ATTN_SPLITKV_SCRATCH_BYTES)
+                .map_or(true, |end| end > bindings.scratch_end || partials < bindings.scratch_base)
+            || bindings.q_rope_out == 0
+            || bindings.attn_out == 0
+            || bindings.positions == 0
+        {
+            return Ok(false);
+        }
+        let scratch = if rows == 1 { 0 } else { bindings.kv_scratch };
+        if rows > 1 && scratch == 0 {
+            return Ok(false);
+        }
+        let mask = if trace.uses_tree_mask { bindings.ancestor_mask } else { 0 };
+        if trace.uses_tree_mask && mask == 0 {
+            return Ok(false);
+        }
+        let committed = if rows == 1 { start_pos + 1 } else { start_pos };
+        let committed_len = if dynamic_pos {
+            -1
+        } else {
+            i32::try_from(committed)
+                .map_err(|_| MuseExecError::InvalidConfig("committed i32 오버플로".into()))?
+        };
+        let (hist0, far, ring_cells, window, near_cells, far_cells) = match kind {
+            MuseLayerKind::Swa { window } => {
+                if bindings.swa_ring == 0 || window == 0 {
+                    return Ok(false);
+                }
+                (bindings.swa_ring, 0, window as i32, window as i32, 0, 0)
+            }
+            MuseLayerKind::GlobalNoPe => {
+                let far_cells = committed.saturating_sub(cfg.near_cells) as i32;
+                if bindings.global_near == 0 || (far_cells > 0 && bindings.far_stage == 0) {
+                    return Ok(false);
+                }
+                (bindings.global_near, bindings.far_stage, 0, 0, cfg.near_cells as i32, far_cells)
+            }
+        };
+        let cell_bytes = cfg.kv_cell_bytes()? as i32;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        for (i, p) in [bindings.q_rope_out, hist0, far, scratch, bindings.positions, mask, partials]
+            .into_iter()
+            .enumerate()
+        {
+            set_ptr(&mut w, i, p);
+        }
+        for (i, v) in [
+            rows as i32,
+            cfg.num_q_heads as i32,
+            cfg.num_kv_heads as i32,
+            ring_cells,
+            window,
+            near_cells,
+            far_cells,
+            committed_len,
+            cell_bytes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set_i32(&mut w, 7 + i, v);
+        }
+        self.launch_symbol(
+            &self.modules.attention,
+            "attn_mma_i8_kernel",
+            [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, rows],
+            [128, 1, 1],
+            0,
+            &mut w,
+            16,
+        )?;
+        let mut red = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut red, 0, partials);
+        set_ptr(&mut red, 1, bindings.attn_out);
+        set_i32(&mut red, 2, rows as i32);
+        set_i32(&mut red, 3, cfg.num_q_heads as i32);
+        set_i32(&mut red, 4, cfg.head_dim as i32);
+        self.launch_symbol(
+            &self.modules.attention,
+            "attn_splitkv_reduce_kernel",
+            [cfg.num_q_heads, rows, 1],
+            [32, 1, 1],
+            0,
+            &mut red,
+            5,
+        )?;
+        Ok(true)
+    }
+
     /// Split-KV(FlashDecoding) 검증/디코드 어텐션(`rows=1..16`).
     ///
     /// SWA/Global 모두 KV 시퀀스를 고정 16분할해 부분 `(m_i, l_i, o_i)`를
@@ -6051,6 +6181,16 @@ impl<'a> MuseGpuSession<'a> {
                         ),
                     }
                 }
+                match self.try_launch_mma_attention(
+                    kind, trace, start_pos, bindings, cfg, dynamic_pos,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "[attn-mma-fallback] layer={kind:?} rows={} : {err}",
+                        trace.valid_rows
+                    ),
+                }
                 match self.try_launch_splitkv_attention(
                     kind, trace, start_pos, bindings, cfg, dynamic_pos,
                 ) {
@@ -6100,6 +6240,16 @@ impl<'a> MuseGpuSession<'a> {
                             trace.valid_rows
                         ),
                     }
+                }
+                match self.try_launch_mma_attention(
+                    kind, trace, start_pos, bindings, cfg, dynamic_pos,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "[attn-mma-fallback] layer={kind:?} rows={} : {err}",
+                        trace.valid_rows
+                    ),
                 }
                 match self.try_launch_splitkv_attention(
                     kind, trace, start_pos, bindings, cfg, dynamic_pos,
