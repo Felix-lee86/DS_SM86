@@ -1536,19 +1536,8 @@ impl InferenceEngine {
                 )?;
                 if debug_top2_env_enabled() {
                     if let Some(logits_dev) = gpu.logits_dev.as_ref() {
-                        let n = sample_len;
-                        let mut host = vec![0.0f32; gpu.logits_host.len()];
-                        if gpu
-                            .session
-                            .copy_logits_rows_d2h_and_sync(logits_dev, &mut host, 1, n as u32)
-                            .is_ok()
-                        {
-                            let (i1, v1, i2, v2) = debug_top2(&host[..n]);
-                            eprintln!(
-                                "DS_TOP2 pos={} id={} v1={:.6} id2={} v2={:.6}",
-                                position, i1, v1, i2, v2
-                            );
-                        }
+                        let n = sample_len as u32;
+                        debug_dump_top2(&gpu.session, logits_dev, 1, n, n, &[(0, position)]);
                     }
                 }
                 gpu.drafter.record_committed(&[next_token]);
@@ -4065,22 +4054,8 @@ fn run_muse_gpu_tree_window(
             let (path, result) = greedy_tree_result(tree, &ids)
                 .ok_or_else(|| EngineError::Gpu("Muse DDTree greedy 결과 오류".into()))?;
             if debug_top2_env_enabled() {
-                let mut host = vec![0.0f32; rows as usize * vocab as usize];
-                if gpu
-                    .session
-                    .copy_logits_rows_d2h_and_sync(logits_dev, &mut host, rows as u32, vocab)
-                    .is_ok()
-                {
-                    for &node in &path {
-                        let base = node * vocab as usize;
-                        let (i1, v1, i2, v2) =
-                            debug_top2(&host[base..base + sample_vocab as usize]);
-                        eprintln!(
-                            "DS_TOP2 pos={} id={} v1={:.6} id2={} v2={:.6}",
-                            meta.pos[node], i1, v1, i2, v2
-                        );
-                    }
-                }
+                let rows_pos: Vec<(usize, u32)> = path.iter().map(|&n| (n, meta.pos[n])).collect();
+                debug_dump_top2(&gpu.session, logits_dev, rows as u32, vocab, sample_vocab, &rows_pos);
             }
             let path_ptr = gpu
                 .session
@@ -4228,6 +4203,26 @@ fn debug_top2_env_enabled() -> bool {
 }
 
 /// 로짓 한 행의 (top1 id, top1, top2 id, top2).
+/// `DS_DEBUG_TOP2` 전용: `[rows, ld]` 로짓을 D2H해 (행, 위치)별 top-2를 출력한다.
+fn debug_dump_top2(
+    session: &ds_cuda::MuseGpuSession<'_>,
+    logits_dev: &ds_cuda::DeviceBuf<'_>,
+    rows: u32,
+    ld: u32,
+    vocab: u32,
+    rows_pos: &[(usize, u32)],
+) {
+    let mut host = vec![0.0f32; rows as usize * ld as usize];
+    if session.copy_logits_rows_d2h_and_sync(logits_dev, &mut host, rows, ld).is_err() {
+        return;
+    }
+    for &(row, pos) in rows_pos {
+        let base = row * ld as usize;
+        let (i1, v1, i2, v2) = debug_top2(&host[base..base + vocab as usize]);
+        eprintln!("DS_TOP2 pos={pos} id={i1} v1={v1:.6} id2={i2} v2={v2:.6}");
+    }
+}
+
 fn debug_top2(row: &[f32]) -> (usize, f32, usize, f32) {
     let (mut i1, mut v1, mut i2, mut v2) = (0usize, f32::NEG_INFINITY, 0usize, f32::NEG_INFINITY);
     for (i, &v) in row.iter().enumerate() {
