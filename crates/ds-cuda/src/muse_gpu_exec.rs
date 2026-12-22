@@ -236,6 +236,8 @@ fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag
 /// (int32 누산이라 분할 수와 무관하게 출력 비트 동일). `DS_FITQ_GROUP_SPLITS`로 재정의.
 fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
     if projs.len() == 2 { return 1; }
+    // 드래프터 Q/K/V 48타일 × 3분할은 144 CTA다.
+    if projs.len() == 3 { return 3; }
     static SPLITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SPLITS.get_or_init(|| {
         std::env::var("DS_FITQ_GROUP_SPLITS")
@@ -272,7 +274,7 @@ struct FitqGroupArgs {
     m: i32,
     k: i32,
     count: i32,
-    pad: i32,
+    slot_rows: i32,
     d: [FitqGroupDesc; 4],
 }
 
@@ -2607,6 +2609,11 @@ impl<'a> MuseModules<'a> {
             "fitq_packed_t4_mma_splitws_kernel",
             "fitq_packed_t2_mma_splitws_kernel",
             "fitq_packed_t4_group_kernel",
+            "fitq_packed_t4_draft_gu_kernel",
+            "fitq_packed_t2_draft_gu_kernel",
+            "fitq_packed_t4_draft_qkv_kernel",
+            "fitq_packed_t2_draft_qkv_kernel",
+            "fitq_fast_conv_quant_kernel",
             "fitq_packed_t4_group_splitws_kernel",
             "fitq_plain8_mma_kernel",
             "fitq_plain8_mma_splitws_kernel",
@@ -5980,15 +5987,15 @@ impl<'a> MuseGpuSession<'a> {
         }
     }
 
-    /// 그룹 GEMM 적격성: 전원 T4·동일 K(128 배수)·N 128 배수·포인터 유효,
+    /// 그룹 GEMM 적격성: 본체 T4 또는 드래프터 단일 형식·동일 K(128 배수)·N 128 배수·포인터 유효,
     /// split-K 워크스페이스/카운터 용량 이내.
-    fn fitq_group_eligible(&self, projs: &[(FitqProjBinding, u64)], rows: u32) -> bool {
+    fn fitq_group_eligible(&self, projs: &[(FitqProjBinding, u64)], rows: u32, draft: bool) -> bool {
         let Some((first, _)) = projs.first() else {
             return false;
         };
         let k = first.k;
         let all_ok = projs.iter().all(|(fb, out)| {
-            fb.mode == 0
+            fb.mode == first.mode && (fb.mode == 0 || (draft && fb.mode == 1))
                 && fb.k == k
                 && fb.n % 128 == 0
                 && fb.n > 0
@@ -6012,7 +6019,7 @@ impl<'a> MuseGpuSession<'a> {
                 <= self.fitq_splitws_tiles * self.fitq_splitws_splits as usize
     }
 
-    /// 입력 A를 공유하는 T4 투영 묶음을 1회 launch로 실행한다.
+    /// 본체는 A를 공유하고 드래프터는 투영별 A와 행 통계를 별도로 읽는다.
     fn fitq_group_gemm(
         &self,
         projs: &[(FitqProjBinding, u64)],
@@ -6020,6 +6027,7 @@ impl<'a> MuseGpuSession<'a> {
         amax: u64,
         sum_a: u64,
         rows: u32,
+        draft: bool,
     ) -> Result<(), MuseExecError> {
         if projs.is_empty() || projs.len() > 4 {
             return Err(MuseExecError::InvalidConfig("FITQ 그룹 GEMM 개수 오류".into()));
@@ -6034,7 +6042,7 @@ impl<'a> MuseGpuSession<'a> {
             m: rows as i32,
             k: projs[0].0.k as i32,
             count: projs.len() as i32,
-            pad: 0,
+            slot_rows: if draft { rows as i32 } else { 0 },
             d: [FitqGroupDesc::default(); 4],
         };
         let mut tile = 0u32;
@@ -6051,12 +6059,18 @@ impl<'a> MuseGpuSession<'a> {
             };
             tile += fb.n.div_ceil(128);
         }
-        let symbol = if splits > 1 {
+        if splits > 1 {
             args.workspace = self.fitq_splitws_ws.as_ref().map_or(0, |b| b.as_raw());
             args.counters = self.fitq_splitws_counters.as_ref().map_or(0, |b| b.as_raw());
-            "fitq_packed_t4_group_splitws_kernel"
-        } else {
-            "fitq_packed_t4_group_kernel"
+        }
+        let symbol = match (draft, projs[0].0.mode, splits > 1) {
+            (false, 0, true) => "fitq_packed_t4_group_splitws_kernel",
+            (false, 0, false) => "fitq_packed_t4_group_kernel",
+            (true, 0, true) => "fitq_packed_t4_draft_qkv_kernel",
+            (true, 0, false) => "fitq_packed_t4_draft_gu_kernel",
+            (true, 1, true) => "fitq_packed_t2_draft_qkv_kernel",
+            (true, 1, false) => "fitq_packed_t2_draft_gu_kernel",
+            _ => return Err(MuseExecError::InvalidConfig("FITQ 그룹 형식 오류".into())),
         };
         let grid = [tile, rows.div_ceil(16), splits.max(1)];
         let func = self.modules.fitq.function(symbol)?;
@@ -6109,11 +6123,11 @@ impl<'a> MuseGpuSession<'a> {
                     *dst = (bindings.fitq_projs[p as usize], bindings.proj(p).output);
                 }
                 let projs = &buf[..group.len()];
-                if self.fitq_group_eligible(projs, rows) {
+                if self.fitq_group_eligible(projs, rows, false) {
                     if tag != lead {
                         return Ok(());
                     }
-                    return self.fitq_group_gemm(projs, a, amax, sum_a, rows);
+                    return self.fitq_group_gemm(projs, a, amax, sum_a, rows, false);
                 }
             }
         }
@@ -7674,15 +7688,47 @@ impl<'a> DflashGpuState<'a> {
                 self.fitq_linear_from_bf16(session, fb, ptr(layout.act_bf16), ptr(layout.dyn_buf), b)
             }
         };
-        let multi = |projs: &[(&FitqProjBinding, u64)]| -> Result<(), MuseExecError> {
-            let x = ptr(layout.act_bf16);
-            if projs.len() <= 3 && b <= 16 && projs.iter().all(|(fb, _)| fb.k == 6656 && fb.rot_in == 512) {
+        let multi = |base_weight: u64, projs: &[(&FitqProjBinding, u64)]| -> Result<(), MuseExecError> {
+            let fast = b <= 16 && projs.iter().all(|(fb, _)| fb.k == 6656 && fb.rot_in == 512);
+            let fuse = fast && hidden == 6656 && conv_group == 16 && dyn_dim == 1664 && fitq_fuse_enabled();
+            if !fuse {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, x);
-                for (j, (fb, _)) in projs.iter().enumerate() { set_ptr(&mut w, 1+j, fb.sign_in); }
-                for (j, p) in dst.into_iter().enumerate() { set_ptr(&mut w, 4+j, p); }
-                session.launch_symbol(&session.modules.fitq, "fitq_fast_multi_quant_kernel",
-                    [b as u32, projs.len() as u32, 1], [416, 1, 1], 0, &mut w, 7)?;
+                set_ptr(&mut w, 0, ptr(layout.xn));
+                set_ptr(&mut w, 1, ptr(layout.dyn_buf));
+                set_i32(&mut w, 2, dyn_dim as i32);
+                set_ptr(&mut w, 3, base_weight);
+                set_ptr(&mut w, 4, ptr(layout.bh));
+                set_i32(&mut w, 5, b as i32);
+                set_i32(&mut w, 6, hidden as i32);
+                set_i32(&mut w, 7, conv_group);
+                set_i32(&mut w, 8, 0);
+                { set_ptr(&mut w, 9, ptr(layout.act_bf16)); }
+                Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
+            }
+            let x = ptr(layout.act_bf16);
+            if fast {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                let (symbol, first) = if fuse {
+                    set_ptr(&mut w, 0, ptr(layout.xn));
+                    set_ptr(&mut w, 1, ptr(layout.dyn_buf));
+                    set_ptr(&mut w, 2, base_weight);
+                    ("fitq_fast_conv_quant_kernel", 3)
+                } else {
+                    set_ptr(&mut w, 0, x);
+                    ("fitq_fast_multi_quant_kernel", 1)
+                };
+                let mut group = [(FitqProjBinding::default(), 0); 3];
+                for (j, (fb, out)) in projs.iter().enumerate() {
+                    set_ptr(&mut w, first+j, fb.sign_in);
+                    group[j] = (**fb, *out);
+                }
+                for (j, p) in dst.into_iter().enumerate() { set_ptr(&mut w, first+3+j, p); }
+                session.launch_symbol(&session.modules.fitq, symbol, [b as u32, projs.len() as u32, 1],
+                    [416, 1, 1], 0, &mut w, first+6)?;
+                let group = &group[..projs.len()];
+                if fitq_group_enabled() && session.fitq_group_eligible(group, b as u32, true) {
+                    return session.fitq_group_gemm(group, dst[0], dst[1], dst[2], b as u32, true);
+                }
                 for (j, (fb, out)) in projs.iter().enumerate() { gemm(fb, *out, j)?; }
             } else {
                 for (fb, out) in projs { self.fitq_linear_from_bf16(session, fb, x, *out, b)?; }
@@ -7714,21 +7760,7 @@ impl<'a> DflashGpuState<'a> {
         for l in 0..shape.layers as usize {
             let layer = &fitq.layers[l];
             norm_conv(layer.attn_norm, &layer.attn_conv)?;
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.xn));
-                set_ptr(&mut w, 1, ptr(layout.dyn_buf));
-                set_i32(&mut w, 2, dyn_dim as i32);
-                set_ptr(&mut w, 3, layer.attn_conv_base);
-                set_ptr(&mut w, 4, ptr(layout.bh));
-                set_i32(&mut w, 5, b as i32);
-                set_i32(&mut w, 6, hidden as i32);
-                set_i32(&mut w, 7, conv_group);
-                set_i32(&mut w, 8, 0);
-                { set_ptr(&mut w, 9, ptr(layout.act_bf16)); }
-                Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
-            }
-            multi(&[(&layer.attn_q, ptr(layout.bq)), (&layer.attn_k, ptr(layout.bk)),
+            multi(layer.attn_conv_base, &[(&layer.attn_q, ptr(layout.bq)), (&layer.attn_k, ptr(layout.bk)),
                 (&layer.attn_v, ptr(layout.bv))])?;
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -7807,21 +7839,7 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
             }
             norm_conv(layer.post_attention_norm, &layer.ffn_conv)?;
-            {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, ptr(layout.xn));
-                set_ptr(&mut w, 1, ptr(layout.dyn_buf));
-                set_i32(&mut w, 2, dyn_dim as i32);
-                set_ptr(&mut w, 3, layer.ffn_conv_base);
-                set_ptr(&mut w, 4, ptr(layout.bh));
-                set_i32(&mut w, 5, b as i32);
-                set_i32(&mut w, 6, hidden as i32);
-                set_i32(&mut w, 7, conv_group);
-                set_i32(&mut w, 8, 0);
-                { set_ptr(&mut w, 9, ptr(layout.act_bf16)); }
-                Self::launch_dflash(session, MuseKernelId::DflashDynConv2, [((b * hidden) as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut w, 10)?;
-            }
-            multi(&[(&layer.ffn_gate, ptr(layout.gate)), (&layer.ffn_up, ptr(layout.up))])?;
+            multi(layer.ffn_conv_base, &[(&layer.ffn_gate, ptr(layout.gate)), (&layer.ffn_up, ptr(layout.up))])?;
             if inter == 19968 && layer.ffn_down.k == 19968 && layer.ffn_down.rot_in == 512 {
                 session.fitq_down_quant([ptr(layout.gate), ptr(layout.up)], &layer.ffn_down, dst, b as u32, true)?;
                 gemm(&layer.ffn_down, ptr(layout.btmp), 0)?;

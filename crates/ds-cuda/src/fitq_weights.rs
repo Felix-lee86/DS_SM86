@@ -544,7 +544,7 @@ impl<'a> FitqDrafterWeights<'a> {
             let mut ffn_down =
                 proj_binding(&file, &ptrs, &format!("{p}mlp.down_proj.weight"))?;
             if ffn_down.mode != FITQ_MODE_PLAIN8 {
-                ffn_down.splitws = 6;
+                ffn_down.splitws = if ffn_down.mode == FITQ_MODE_T2 { 4 } else { 3 };
             }
             layers.push(FitqDrafterLayer {
                 attn_norm: exact_ptr(&file, &ptrs, &format!("{p}input_layernorm.weight"))?,

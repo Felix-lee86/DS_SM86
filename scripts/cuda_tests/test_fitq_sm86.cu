@@ -17,6 +17,7 @@
 #include <algorithm>
 
 #include "fitq_sm86.cu"
+#include "dflash2.cu"
 
 #define CUDA_CHECK(expr) do { \
     cudaError_t _e = (expr); \
@@ -402,7 +403,7 @@ static void test_t4_mma_vector(const SpecVec& v, const std::vector<uint8_t>& q) 
 
 // 새 융합 경로를 작은 행 수로 직접 실행한다. 두 종류의 반올림 시점도 대조한다.
 static void test_fused_decode() {
-    constexpr int K = 19968, H = 6656, M = 2;
+    constexpr int K = 19968, H = 6656, M = 16;
     auto x = test_buffer<float>(M*K);
     auto up = test_buffer<float>(M*K);
     auto xn = test_buffer<float>(M*H);
@@ -436,6 +437,17 @@ static void test_fused_decode() {
         fitq_fast_quant_i8_kernel<<<M,512>>>(bf, signs+j*H/32, ref, rp, rs, M, H, 512);
         check(H,j);
     }
+    // 실제 합성곱을 거친 입력과 융합 경로의 부호별 정수·스케일·합을 전부 대조한다.
+    auto base = test_buffer<__nv_bfloat16>(2*H);
+    for (int i = 0; i < 2*H; ++i) base[i] = __float2bfloat16_rn(frand(-1.f, 1.f));
+    dflash_dyn_conv2_kernel<<<M*H/256,256>>>(x, up, H/4, base, xn, M, H, 16, 0, bf);
+    fitq_fast_conv_quant_kernel<<<dim3(M,3),416>>>(x, up, base, signs, signs+H/32,
+        signs+2*H/32, a, peak, sum);
+    for (int j = 0; j < 3; ++j) {
+        fitq_fast_quant_i8_kernel<<<M,512>>>(bf, signs+j*H/32, ref, rp, rs, M, H, 512);
+        check(H,j);
+    }
+    CUDA_CHECK(cudaFree(base));
     fitq_fast_down_quant_kernel<<<M,640>>>(x, up, signs, a, peak, sum, M, K, 0);
     fitq_fast_swiglu_quant_f32in_kernel<<<M,512>>>(x, up, signs, ref, rp, rs, M, K, 512);
     check(K);
@@ -452,12 +464,72 @@ static void test_fused_decode() {
     fitq_fast_rmsnorm_quant_f32in_kernel<<<M,512>>>(x, wt, 1.e-5f, signs, ref, rp, rs, M, H, 512);
     check(H);
     auto part = test_buffer<float>(FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS);
-    std::fill_n(part, FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS, 1.f);
+    // 1개 청크에만 기여가 있을 때 병합은 항등 연산이다.
+    std::fill_n(part, FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS, 0.f);
+    for (int i = 0; i < M*32; ++i) {
+        part[FITQ_PART_O_FLOATS + FITQ_PART_STATS_FLOATS + i*16] = 1.f;
+        std::copy_n(x+i*128, 128, part+i*16*128);
+    }
     fitq_combine_gate_fht4096_quant_i8_kernel<<<M,256>>>(part, up, signs, a, peak, sum, M);
+    attn_gate_bf16_kernel<<<M*4096/256,256>>>(x, up, bf, M*4096);
+    fitq_fast_fht4096_quant_i8_kernel<<<M,256>>>(bf, signs, ref, rp, rs, M);
+    check(4096);
     CUDA_CHECK(cudaDeviceSynchronize());
     for (void* ptr : std::vector<void*>{x, up, xn, bf, wt, signs, a, ref, peak, rp, sum, rs, part})
         CUDA_CHECK(cudaFree(ptr));
     printf("디코드 융합 경로 PASS\n");
+}
+
+// 입력 슬롯과 분할 카운터를 함께 검증한다. 13단계를 3분할해 홀수 꼬리도 통과한다.
+static void test_draft_groups() {
+    constexpr int M = 16, K = 13 * 128, N = 128;
+    auto x = test_buffer<int8_t>(3*M*K);
+    auto peak = test_buffer<float>(3*M);
+    auto sum = test_buffer<int>(3*M);
+    auto streams = test_buffer<uint32_t>(3*N*K/8);
+    auto sr = test_buffer<uint16_t>(3*N);
+    auto out = test_buffer<float>(3*M*N);
+    auto ref = test_buffer<float>(3*M*N);
+    auto ws = test_buffer<int>(3*3*M*N);
+    auto counters = test_buffer<unsigned>(3);
+    std::fill_n(counters, 3, 0);
+    for (int i = 0; i < 3*M; ++i) {
+        peak[i] = frand(.5f, 2.f);
+        sum[i] = 0;
+        for (int k = 0; k < K; ++k) {
+            x[i*K+k] = (int)(xorshift32() % 255) - 127;
+            sum[i] += x[i*K+k];
+        }
+    }
+    for (int i = 0; i < 3*N*K/8; ++i) streams[i] = xorshift32();
+    for (int i = 0; i < 3*N; ++i) sr[i] = host_f32_to_f16(frand(.05f, .5f));
+    for (int mode : {0, 1}) {
+        FitqGroupArgs p = {x, peak, sum, ws, counters, M, K, 3, M, {}};
+        for (int j = 0; j < 3; ++j) {
+            const float unit = mode ? 0.01878815f : 0.12019884f;
+            p.d[j] = {streams+j*N*K/8, sr+j*N, nullptr, out+j*M*N, N, j, unit, 1};
+            cpu_gemm_ref(mode, x+j*M*K, peak+j*M, sum+j*M, p.d[j].streams, nullptr,
+                         sr+j*N, nullptr, ref+j*M*N, M, N, K, unit, 1);
+        }
+        for (int count : {3, 3, 2}) {
+            p.count = count;
+            std::fill_n(out, count*M*N, NAN);
+            if (count == 3) {
+                if (mode) fitq_packed_t2_draft_qkv_kernel<<<dim3(3,1,3),256>>>(p);
+                else fitq_packed_t4_draft_qkv_kernel<<<dim3(3,1,3),256>>>(p);
+            } else {
+                if (mode) fitq_packed_t2_draft_gu_kernel<<<2,256>>>(p);
+                else fitq_packed_t4_draft_gu_kernel<<<2,256>>>(p);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (int j = 0; j < 3; ++j) REQUIRE(counters[j] == 0);
+            for (int i = 0; i < count*M*N; ++i)
+                REQUIRE(fabsf(out[i]-ref[i]) <= 1.e-5f + fabsf(ref[i])*1.e-4f);
+        }
+    }
+    for (void* ptr : std::vector<void*>{x, peak, sum, streams, sr, out, ref, ws, counters})
+        CUDA_CHECK(cudaFree(ptr));
+    printf("드래프터 그룹 GEMM·카운터 재사용 PASS\n");
 }
 
 // 스펙 벡터 19개 검증
@@ -1191,6 +1263,7 @@ int main(int argc, char** argv) {
     }
     test_spec_vectors(spec);
     test_fused_decode();
+    test_draft_groups();
     if (fused_only) return 0;
     test_fht_quant();
     test_gemm();
