@@ -5551,10 +5551,9 @@ impl<'a> MuseGpuSession<'a> {
         }
         set_i32(&mut w, 6, rows as i32);
         set_i32(&mut w, 7, fb.k as i32);
-        set_i32(&mut w, 8, fb.rot_in as i32);
-        set_i32(&mut w, 9, draft as i32);
+        set_i32(&mut w, 8, draft as i32);
         self.launch_symbol(&self.modules.fitq, "fitq_fast_down_quant_kernel",
-            [rows, 1, 1], [640, 1, 1], 0, &mut w, 10)
+            [rows, 1, 1], [640, 1, 1], 0, &mut w, 9)
     }
 
     /// f32 입력 직결 고속 양자화(RMSNorm: `eps=Some`, 입력 [x, weight] / SwiGLU: [gate, up]).
@@ -6551,7 +6550,7 @@ impl<'a> MuseGpuSession<'a> {
                         down_fb.rot_in,
                         &[gate_f32, up_f32, a],
                     ) {
-                        if dynamic_pos && fitq_fuse_enabled() && down_fb.k == 19968 {
+                        if dynamic_pos && fitq_fuse_enabled() && down_fb.k == 19968 && down_fb.rot_in == 512 {
                             return self.fitq_down_quant([gate_f32, up_f32], down_fb,
                                 [a, amax, sum_a], rows as u32, false);
                         }

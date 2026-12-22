@@ -399,10 +399,15 @@ __device__ __forceinline__ void fitq_fast_chunk(
     } else if (MODE == 5) {
         // 드래프터는 FP32에서 SwiGLU를 끝낸 뒤에만 BF16으로 반올림한다.
 #pragma unroll
-        for (int e = 0; e < 16; ++e) {
-            const float g = reinterpret_cast<const float*>(xr)[col0 + e];
-            const float u = reinterpret_cast<const float*>(aux)[col0 + e];
-            v[e] = __bfloat162float(__float2bfloat16_rn((g / (1.0f + expf(-g))) * u));
+        for (int i = 0; i < 4; ++i) {
+            const float4 g = reinterpret_cast<const float4*>(xr + col0)[i];
+            const float4 u = reinterpret_cast<const float4*>(aux + col0)[i];
+            const float gv[4] = {g.x, g.y, g.z, g.w}, uv[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float silu = gv[e] / (1.f + expf(-gv[e]));
+                v[4*i+e] = __bfloat162float(__float2bfloat16_rn(silu * uv[e]));
+            }
         }
     } else if (MODE == 3) {
         const float4* a4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xr) + col0);
@@ -578,9 +583,9 @@ extern "C" __global__ void __launch_bounds__(640) fitq_fast_down_quant_kernel(
     if (blockIdx.x >= M || K != 19968) return;
     const int offset = blockIdx.x * K;
     if (draft)
-        fitq_register_quant<5,39,20>(gate + offset, up + offset, 1.f, signs, a, amax, sum_a, rot);
+        fitq_register_quant<5,39,20>(gate + offset, up + offset, 1.f, signs, a, amax, sum_a, 512);
     else
-        fitq_register_quant<2,39,20>(gate + offset, up + offset, 1.f, signs, a, amax, sum_a, rot);
+        fitq_register_quant<2,39,20>(gate + offset, up + offset, 1.f, signs, a, amax, sum_a, 512);
 }
 
 template <int MODE, typename TX, typename TA>
@@ -845,7 +850,9 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
         const int col0 = warp * 512 + lane * 16;
         fitq_fast_chunk<MODE, TX, TX>(v, xr, auxr, 1.0f, sign_bits, col0, 512, 1.0f, lane);
 #pragma unroll
-        for (int e = 0; e < 16; ++e) sh[warp * 512 + e * 32 + lane] = v[e];
+        for (int i = 0; i < 4; ++i)
+            *reinterpret_cast<float4*>(sh + col0 + 4*i) = make_float4(
+                v[4*i], v[4*i+1], v[4*i+2], v[4*i+3]);
     }
     __syncthreads();
     const float inv = 0.015625f;  // 1/sqrt(4096)
@@ -887,7 +894,7 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
             int q = __float2int_rn(r[cc][w] * qscale);
             q = max(-127, min(127, q));
             isum += q;
-            ar[w * 512 + (j & 31) * 16 + (j >> 5)] = (int8_t)q;
+            ar[w * 512 + j] = (int8_t)q;
         }
     }
     if (sum_a) {
@@ -1003,12 +1010,10 @@ extern "C" __global__ void fitq_i8_row_sum_kernel(
 
 // ---------------------------------------------------------------------------
 // FITQ INT8 MMA GEMM 고속 경로
-// - cp.async 링(8/4단) + 링 포인터 증분으로 스테이지별 주소 계산 제거
-// - 공유메모리 B/A 행 48B(12워드) 패딩으로 MMA 뱅크 충돌 제거
-// - t4/t2는 타일-행(스레드 1명당 1행) SWAR 디코딩, 워프별 B행 소유로
-//   디코딩 후 블록 배리어 대신 __syncwarp()만 사용
+// - K128은 A 타일을 한 번만 적재하고 복원한 B는 MMA 레지스터로 바로 전달한다.
+// - K32 폴백은 공유메모리 B/A 행 48B(12워드) 패딩을 쓴다.
 // - rot_out 역-FHT는 에필로그에서 워프 셔플(레지스터)로 수행
-// - split-K 심볼은 FHT의 선형성을 이용해 부분합을 atomicAdd로 합산(출력 0 초기화 필요)
+// - split-K는 완료 카운터만 원자적으로 갱신하고 마지막 CTA에서 정수 부분합을 합친다.
 // ---------------------------------------------------------------------------
 static constexpr int FITQ_B_ROW_BYTES = 48;  // 32B 유효 + 16B 패딩(12 words)
 static constexpr int FITQ_A_ROW_BYTES = 48;
@@ -1564,8 +1569,7 @@ __device__ __forceinline__ void fitq_mma_direct(
             uint32_t q[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                const uint32_t z = __funnelshift_l(x, y, 8 * (c + 1) & 31);
-                const uint32_t v = c == 3 ? x : z;
+                const uint32_t v = c == 3 ? x : __funnelshift_l(x, y, 8 * (c + 1));
 #if FITQ_T4_LUT
                 if (MODE == 0) {
                     const uint32_t f = wf >> (2*c);
@@ -1674,7 +1678,6 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
             fitq_cp_async16_addr(bdst0 + bstage, bsrc0, 16u);
             fitq_cp_async16_addr(bdst0 + 4 * W * 4 + bstage, bsrc0 + 4 * W, 16u);
             bsrc0 += 8 * W;
-
         } else {
             fitq_cp_async16_addr(bdst0 + bstage, bsrc0, 16u);
             bsrc0 += 8 * W;
@@ -1712,36 +1715,34 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
                              M, N, m0, n0, c256_eff, rot_out, threadIdx.x, true);
         return;
     }
-    // split-K workspace 기록 후 마지막 분할 블록이 합산/에필로그 수행
-    int32_t* accf = reinterpret_cast<int32_t*>(acc);
-    const int splits = gridDim.z;
-    const size_t tile_stride = (size_t)splits * 2048;
-    int32_t* ws_tile = workspace + (size_t)tile_id * tile_stride;
-    int32_t* ws_slot = ws_tile + (size_t)blockIdx.z * 2048;
+    // CTA의 쓰기는 블록 배리어로 모으고 카운터 한 곳에서만 GPU 범위로 공개한다.
+    // 마지막 CTA는 자신의 누산기를 유지하고 다른 분할만 읽는다.
+    const int splits = gridDim.z, self = blockIdx.z;
+    int4* ws = reinterpret_cast<int4*>(workspace) + (size_t)tile_id * splits * 512;
     const int ltid = threadIdx.x;
-    int4* ws4 = reinterpret_cast<int4*>(ws_slot);
-    ws4[ltid] = make_int4(accf[0], accf[1], accf[2], accf[3]);
-    ws4[256 + ltid] = make_int4(accf[4], accf[5], accf[6], accf[7]);
-    __threadfence();
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        ws[self * 512 + n * 256 + ltid] = make_int4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
+    }
     __syncthreads();
-    if (ltid == 0) {
-        const uint32_t old = atomicAdd(&counters[tile_id], 1u);
-        sm.is_last = (old == (uint32_t)(splits - 1)) ? 1 : 0;
+    if (!ltid) {
+        uint32_t old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+            : "=r"(old) : "l"(counters + tile_id) : "memory");
+        sm.is_last = old == (uint32_t)(splits - 1);
     }
     __syncthreads();
     if (!sm.is_last) return;
-    if (ltid == 0) counters[tile_id] = 0u;
-    int4 sum0 = make_int4(0, 0, 0, 0), sum1 = make_int4(0, 0, 0, 0);
-    for (int sp = 0; sp < splits; ++sp) {
-        const int4* s4 = reinterpret_cast<const int4*>(ws_tile + (size_t)sp * 2048);
-        const int4 a = __ldcg(&s4[ltid]);
-        const int4 b = __ldcg(&s4[256 + ltid]);
-        sum0.x += a.x; sum0.y += a.y; sum0.z += a.z; sum0.w += a.w;
-        sum1.x += b.x; sum1.y += b.y; sum1.z += b.z; sum1.w += b.w;
+    if (!ltid) counters[tile_id] = 0u;
+#pragma unroll 2
+    for (int i = 0; i < splits - 1; ++i) {
+        const int sp = i < self ? i : i + 1;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int4 v = __ldcg(ws + sp * 512 + n * 256 + ltid);
+            acc[n][0] += v.x; acc[n][1] += v.y; acc[n][2] += v.z; acc[n][3] += v.w;
+        }
     }
-    accf[0] = sum0.x; accf[1] = sum0.y; accf[2] = sum0.z; accf[3] = sum0.w;
-    accf[4] = sum1.x; accf[5] = sum1.y; accf[6] = sum1.z; accf[7] = sum1.w;
-    __syncthreads();
     fitq_epilogue(acc, sm.u.C, sm.scale, sm.suma, sm.srow, out_signs, out,
                          M, N, m0, n0, c256_eff, rot_out, ltid, true);
 }
