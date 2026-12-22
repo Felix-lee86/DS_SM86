@@ -365,3 +365,80 @@ extern "C" __global__ void lego_swa_tail_rerope_kernel(
     int8_t* codes = reinterpret_cast<int8_t*>(scales + 4 * num_heads);
     kv_store_head(warp_buf, codes + head * head_dim, scales + 2 * head, lane);
 }
+
+// Q/K 프렙(헤드별 RMSNorm·스케일·NeoX RoPE) + KV INT8 append 융합(디코드·검증).
+// muse_qk_prep_kernel(Q, K 2회)과 kv_append_int8_kernel을 1회 launch로 합친다.
+// 블록(32스레드) b: row = b / (hq + hk), hh = b % (hq + hk). hh < hq이면 Q 헤드,
+// 아니면 K 헤드(kh = hh - hq)를 프렙해 k_out에 쓰고 같은 워프가 K/V를 셀에 양자화한다.
+// 산술·축소 순서가 원 커널과 같아 q_out/k_out/KV 셀이 비트 동일하다.
+// `pos < 0`이면 positions[row] % capacity 슬롯(CUDA Graph 동적 위치), 아니면 pos + row.
+__device__ __forceinline__ float kv_prep_warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void kv_prep_head(
+    const float* __restrict__ x, float* __restrict__ out, const float2* __restrict__ table,
+    int row, int base, float theta, float scale
+) {
+    const int i = static_cast<int>(threadIdx.x) * 4;
+    const float4 v = *reinterpret_cast<const float4*>(x + base + i);
+    const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    const float f = scale / sqrtf(kv_prep_warp_sum(ss) / 128 + 1.e-5f);
+    const float vals[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = vals[j] * f;
+        float y = a;
+        if (theta > 0.f) {
+            const float b = __shfl_xor_sync(0xffffffffu, a, 16);
+            const int d = (i + j) & 63;
+            const float2 rotation = table[row * 64 + d];
+            const float c = rotation.x, s = rotation.y;
+            y = a * c + (i < 64 ? -b : b) * s;
+        }
+        out[base + i + j] = y;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) muse_qkv_prep_append_kernel(
+    const float* __restrict__ q_in, float* __restrict__ q_out,
+    const float* __restrict__ k_in, float* __restrict__ k_out,
+    const float* __restrict__ v_in, const float2* __restrict__ table,
+    uint8_t* __restrict__ dst_base, const int32_t* __restrict__ positions,
+    int32_t rows, int32_t hq, int32_t hk, float theta, float q_scale,
+    int32_t pos, int32_t capacity, int32_t cell_bytes
+) {
+    const int per_row = hq + hk;
+    const int row = static_cast<int>(blockIdx.x) / per_row;
+    const int hh = static_cast<int>(blockIdx.x) % per_row;
+    if (row >= rows || hq <= 0 || hk <= 0) return;
+    if (hh < hq) {
+        kv_prep_head(q_in, q_out, table, row, (row * hq + hh) * 128, theta, q_scale);
+        return;
+    }
+    const int kh = hh - hq;
+    const int base = (row * hk + kh) * 128;
+    kv_prep_head(k_in, k_out, table, row, base, theta, 1.0f);
+    __syncwarp();
+    uint8_t* dst = nullptr;
+    if (pos < 0) {
+        if (positions == nullptr || capacity <= 0) return;
+        const int abs_pos = positions[row];
+        if (abs_pos < 0) return;
+        dst = dst_base + static_cast<int64_t>(abs_pos % capacity) * cell_bytes;
+    } else {
+        const int write_pos = pos + row;
+        if (pos >= capacity || write_pos >= capacity) return;
+        dst = dst_base + static_cast<int64_t>(write_pos) * cell_bytes;
+    }
+    const int lane = static_cast<int>(threadIdx.x);
+    const int head_base = kh * 128;
+    __half* scales = reinterpret_cast<__half*>(dst);
+    int8_t* codes = reinterpret_cast<int8_t*>(scales + 4 * hk);
+    kv_store_head(k_out + base, codes + head_base, scales + 2 * kh, lane);
+    kv_store_head(v_in + base, codes + hk * 128 + head_base, scales + 2 * (hk + kh), lane);
+}

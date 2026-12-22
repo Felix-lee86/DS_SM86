@@ -2568,6 +2568,7 @@ impl<'a> MuseModules<'a> {
             "kv_stage_far_2d_kernel",
             "kv_commit_batch_kernel",
             "kv_commit_tree_path_kernel",
+            "muse_qkv_prep_append_kernel",
         ] {
             let _ = self.kv.function(sym)?;
         }
@@ -2616,6 +2617,7 @@ impl<'a> MuseModules<'a> {
             "fitq_split_quant_i8_kernel",
             "fitq_postnorm_rmsnorm_quant_kernel",
             "fitq_gate_fht4096_quant_i8_kernel",
+            "fitq_combine_gate_fht4096_quant_i8_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -4694,38 +4696,13 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
         dynamic_pos: bool,
     ) -> Result<bool, MuseExecError> {
+        if !self.mma_attention_ok(kind, trace, start_pos, bindings, cfg) {
+            return Ok(false);
+        }
         let rows = trace.valid_rows;
-        if !muse_attn_mma_enabled()
-            || rows == 0
-            || rows as usize > ATTN_SPLITKV_MAX_ROWS
-            || (rows > 1 && !trace.uses_m17_verify)
-            || cfg.head_dim != 128
-            || cfg.num_kv_heads == 0
-            || cfg.num_q_heads != cfg.num_kv_heads * 16
-            || cfg.num_q_heads as usize > ATTN_SPLITKV_MAX_Q_HEADS
-        {
-            return Ok(false);
-        }
         let partials = bindings.attn_splitkv_scratch;
-        if partials == 0
-            || partials % 16 != 0
-            || partials
-                .checked_add(ATTN_SPLITKV_SCRATCH_BYTES)
-                .map_or(true, |end| end > bindings.scratch_end || partials < bindings.scratch_base)
-            || bindings.q_rope_out == 0
-            || bindings.attn_out == 0
-            || bindings.positions == 0
-        {
-            return Ok(false);
-        }
         let scratch = if rows == 1 { 0 } else { bindings.kv_scratch };
-        if rows > 1 && scratch == 0 {
-            return Ok(false);
-        }
         let mask = if trace.uses_tree_mask { bindings.ancestor_mask } else { 0 };
-        if trace.uses_tree_mask && mask == 0 {
-            return Ok(false);
-        }
         let committed = if rows == 1 { start_pos + 1 } else { start_pos };
         let committed_len = if dynamic_pos {
             -1
@@ -4735,16 +4712,10 @@ impl<'a> MuseGpuSession<'a> {
         };
         let (hist0, far, ring_cells, window, near_cells, far_cells) = match kind {
             MuseLayerKind::Swa { window } => {
-                if bindings.swa_ring == 0 || window == 0 {
-                    return Ok(false);
-                }
                 (bindings.swa_ring, 0, window as i32, window as i32, 0, 0)
             }
             MuseLayerKind::GlobalNoPe => {
                 let far_cells = committed.saturating_sub(cfg.near_cells) as i32;
-                if bindings.global_near == 0 || (far_cells > 0 && bindings.far_stage == 0) {
-                    return Ok(false);
-                }
                 (bindings.global_near, bindings.far_stage, 0, 0, cfg.near_cells as i32, far_cells)
             }
         };
@@ -4782,6 +4753,10 @@ impl<'a> MuseGpuSession<'a> {
             &mut w,
             16,
         )?;
+        // AttnGate 융합 경로는 부분합을 직접 병합하므로 별도 리덕션을 생략한다.
+        if self.fitq_gate_fusion_ok(bindings, rows) {
+            return Ok(true);
+        }
         let mut red = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut red, 0, partials);
         set_ptr(&mut red, 1, bindings.attn_out);
@@ -4798,6 +4773,47 @@ impl<'a> MuseGpuSession<'a> {
             5,
         )?;
         Ok(true)
+    }
+
+    /// `attn_mma_i8_kernel` 경로 적격성(정적 조건만: 같은 레이어의 어텐션·AttnGate 단계가
+    /// 같은 판단을 내려야 부분합 직접 병합 융합이 안전하다).
+    fn mma_attention_ok(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+    ) -> bool {
+        let rows = trace.valid_rows;
+        let partials = bindings.attn_splitkv_scratch;
+        let committed = if rows == 1 { start_pos.saturating_add(1) } else { start_pos };
+        let kv_ok = match kind {
+            MuseLayerKind::Swa { window } => bindings.swa_ring != 0 && window != 0,
+            MuseLayerKind::GlobalNoPe => {
+                bindings.global_near != 0
+                    && (committed <= cfg.near_cells || bindings.far_stage != 0)
+            }
+        };
+        muse_attn_mma_enabled()
+            && kv_ok
+            && rows >= 1
+            && rows as usize <= ATTN_SPLITKV_MAX_ROWS
+            && (rows == 1 || trace.uses_m17_verify)
+            && cfg.head_dim == 128
+            && cfg.num_kv_heads > 0
+            && cfg.num_q_heads == cfg.num_kv_heads * 16
+            && cfg.num_q_heads as usize <= ATTN_SPLITKV_MAX_Q_HEADS
+            && partials != 0
+            && partials % 16 == 0
+            && partials
+                .checked_add(ATTN_SPLITKV_SCRATCH_BYTES)
+                .is_some_and(|end| end <= bindings.scratch_end && partials >= bindings.scratch_base)
+            && bindings.q_rope_out != 0
+            && bindings.attn_out != 0
+            && bindings.positions != 0
+            && (rows == 1 || bindings.kv_scratch != 0)
+            && (!trace.uses_tree_mask || bindings.ancestor_mask != 0)
     }
 
     /// Split-KV(FlashDecoding) 검증/디코드 어텐션(`rows=1..16`).
@@ -5610,6 +5626,76 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
+    /// Q/K 프렙 + KV append 융합 적격성(디코드 M=1·검증, head_dim 128, 프리필 제외).
+    fn qkv_prep_fusion_ok(
+        &self,
+        trace: &MuseLayerDispatchTrace,
+        cfg: &MuseExecConfig,
+        bindings: &MuseLayerBindings,
+    ) -> bool {
+        fitq_fuse_enabled()
+            && cfg.head_dim == 128
+            && cfg.num_kv_heads > 0
+            && (trace.valid_rows == 1 || trace.uses_m17_verify)
+            && bindings.rope_table != 0
+            && [bindings.q_rope_in, bindings.q_rope_out, bindings.k_rope_in, bindings.k_rope_out, bindings.v_in]
+                .iter()
+                .all(|&p| p != 0 && p % 16 == 0)
+    }
+
+    /// `muse_qkv_prep_append_kernel`: Q·K 프렙과 KV INT8 append를 1회 launch로 실행한다.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qkv_prep_append(
+        &self,
+        kind: MuseLayerKind,
+        trace: &MuseLayerDispatchTrace,
+        start_pos: u32,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        dynamic_pos: bool,
+        theta: f32,
+    ) -> Result<(), MuseExecError> {
+        let rows = trace.valid_rows;
+        let (dst, slot, capacity) = bindings.kv_write_target(kind, start_pos, rows);
+        let rotate = matches!(kind, MuseLayerKind::Swa { .. });
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        for (i, p) in [
+            bindings.q_rope_in,
+            bindings.q_rope_out,
+            bindings.k_rope_in,
+            bindings.k_rope_out,
+            bindings.v_in,
+            bindings.rope_table,
+            dst,
+            bindings.positions,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set_ptr(&mut w, i, p);
+        }
+        set_i32(&mut w, 8, rows as i32);
+        set_i32(&mut w, 9, cfg.num_q_heads as i32);
+        set_i32(&mut w, 10, cfg.num_kv_heads as i32);
+        set_f32(&mut w, 11, if rotate { theta } else { 0.0 });
+        set_f32(&mut w, 12, 3.87 / (cfg.head_dim as f32).sqrt());
+        set_i32(&mut w, 13, if dynamic_pos && rows == 1 { -1 } else { slot });
+        set_i32(&mut w, 14, capacity);
+        set_i32(&mut w, 15, cfg.kv_cell_bytes()? as i32);
+        let blocks = rows
+            .checked_mul(cfg.num_q_heads + cfg.num_kv_heads)
+            .ok_or_else(|| MuseExecError::InvalidConfig("QKV 프렙 그리드 오버플로".into()))?;
+        self.launch_symbol(
+            &self.modules.kv,
+            "muse_qkv_prep_append_kernel",
+            [blocks, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut w,
+            16,
+        )
+    }
+
     /// PostAttnNorm(잔차 post-norm) + FfnNorm(RMSNorm+FHT+INT8) 융합 적격성(M ≤ 32, K=6656).
     fn fitq_postnorm_fusion_ok(&self, bindings: &MuseLayerBindings, cfg: &MuseExecConfig, rows: u32) -> bool {
         let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
@@ -5676,10 +5762,20 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
-    fn fitq_launch_gate_fused(&self, bindings: &MuseLayerBindings, rows: u32) -> Result<(), MuseExecError> {
+    /// `combine`이면 attn_out 대신 split-KV 부분합에서 바로 병합한다(attn_mma 경로).
+    fn fitq_launch_gate_fused(
+        &self,
+        bindings: &MuseLayerBindings,
+        rows: u32,
+        combine: bool,
+    ) -> Result<(), MuseExecError> {
         let fb = &bindings.fitq_projs[MuseProjection::O as usize];
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-        set_ptr(&mut w, 0, bindings.attn_out);
+        set_ptr(
+            &mut w,
+            0,
+            if combine { bindings.attn_splitkv_scratch } else { bindings.attn_out },
+        );
         set_ptr(&mut w, 1, bindings.attn_gate_out);
         set_ptr(&mut w, 2, fb.sign_in);
         set_ptr(&mut w, 3, bindings.w8a8_act_i8);
@@ -5688,7 +5784,11 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut w, 6, rows as i32);
         self.launch_symbol(
             &self.modules.fitq,
-            "fitq_gate_fht4096_quant_i8_kernel",
+            if combine {
+                "fitq_combine_gate_fht4096_quant_i8_kernel"
+            } else {
+                "fitq_gate_fht4096_quant_i8_kernel"
+            },
             [rows, 1, 1],
             [256, 1, 1],
             0,
@@ -6113,6 +6213,17 @@ impl<'a> MuseGpuSession<'a> {
                 }
                 return Err(MuseExecError::InvalidConfig("FITQ 투영 경로가 아닙니다".into()));
             }
+            MuseStepTag::PrepQ | MuseStepTag::PrepK
+                if self.qkv_prep_fusion_ok(trace, cfg, bindings) =>
+            {
+                if step.tag == MuseStepTag::PrepK {
+                    return Ok(());
+                }
+                return self.launch_qkv_prep_append(kind, trace, start_pos, bindings, cfg, dynamic_pos, theta);
+            }
+            MuseStepTag::KvAppend if self.qkv_prep_fusion_ok(trace, cfg, bindings) => {
+                return Ok(());
+            }
             MuseStepTag::PrepQ | MuseStepTag::PrepK => {
                 let (x, out, heads) = if step.tag == MuseStepTag::PrepQ {
                     (bindings.q_rope_in, bindings.q_rope_out, cfg.num_q_heads)
@@ -6279,7 +6390,8 @@ impl<'a> MuseGpuSession<'a> {
             }
             MuseStepTag::AttnGate => {
                 if self.fitq_gate_fusion_ok(bindings, rows as u32) {
-                    return self.fitq_launch_gate_fused(bindings, rows as u32);
+                    let combine = self.mma_attention_ok(kind, trace, start_pos, bindings, cfg);
+                    return self.fitq_launch_gate_fused(bindings, rows as u32, combine);
                 }
                 let elems = rows
                     .checked_mul(cfg.num_q_heads as i32)

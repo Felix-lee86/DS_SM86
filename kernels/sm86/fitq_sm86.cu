@@ -16,6 +16,11 @@
 #include <math.h>
 #include <stdint.h>
 
+// attn_sm86.cu의 split-KV 스크래치 레이아웃(행 16 × q헤드 32 × 청크 16)과 1:1.
+#define FITQ_PART_SPLITS 16
+#define FITQ_PART_O_FLOATS (16 * 32 * FITQ_PART_SPLITS * 128)
+#define FITQ_PART_STATS_FLOATS (16 * 32 * FITQ_PART_SPLITS)
+
 // ---------------------------------------------------------------------------
 // FITQ 상수 (FORMAT.md §6.2 / §6.3)
 // ---------------------------------------------------------------------------
@@ -351,7 +356,56 @@ __device__ __forceinline__ void fitq_fast_chunk(
     float* v, const TX* xr, const TA* aux, float inv_rms,
     const uint32_t* sign_bits, int col0, int rot_in, float inv, int lane
 ) {
-    if (MODE == 3) {
+    if (MODE == 4) {
+        // split-KV 청크 부분합 병합(attn_splitkv_reduce_kernel과 같은 식·같은 순서)
+        // + AttnGate. xr = 부분합 스크래치 베이스, 행 = blockIdx.x, 헤드 = col0/128.
+        const float* part = reinterpret_cast<const float*>(xr);
+        const int64_t head_base =
+            (static_cast<int64_t>(blockIdx.x) * 32 + (col0 >> 7)) * FITQ_PART_SPLITS;
+        const float* pm = part + FITQ_PART_O_FLOATS + head_base;
+        const float* pl = pm + FITQ_PART_STATS_FLOATS;
+        float peak = -INFINITY;
+#pragma unroll
+        for (int s = 0; s < FITQ_PART_SPLITS; ++s)
+            if (pl[s] > 0.0f) peak = fmaxf(peak, pm[s]);
+        float acc[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) acc[e] = 0.0f;
+        if (peak != -INFINITY) {
+            float denom = 0.0f;
+#pragma unroll
+            for (int s = 0; s < FITQ_PART_SPLITS; ++s) {
+                const float ls = pl[s];
+                if (ls <= 0.0f) continue;
+                const float w = __expf(pm[s] - peak);
+                denom += ls * w;
+                const float4* o4 = reinterpret_cast<const float4*>(
+                    part + (head_base + s) * 128 + (col0 & 127));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 o = o4[i];
+                    acc[4 * i + 0] += o.x * w;
+                    acc[4 * i + 1] += o.y * w;
+                    acc[4 * i + 2] += o.z * w;
+                    acc[4 * i + 3] += o.w * w;
+                }
+            }
+            const float rinv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) acc[e] *= rinv;
+        }
+        const float4* g4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(aux) + col0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 gf = __ldg(g4 + i);
+            const float gg[4] = {gf.x, gf.y, gf.z, gf.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float sig = 1.0f / (1.0f + expf(-gg[e]));
+                v[4 * i + e] = __bfloat162float(__float2bfloat16_rn(acc[4 * i + e] * sig));
+            }
+        }
+    } else if (MODE == 3) {
         const float4* a4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xr) + col0);
         const float4* g4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(aux) + col0);
 #pragma unroll
@@ -672,7 +726,7 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
     const int row = blockIdx.x;
     if (row >= M) return;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const TX* xr = x + (size_t)row * 4096;
+    const TX* xr = (MODE == 4) ? x : x + (size_t)row * 4096;
     const TX* auxr = aux ? aux + (size_t)row * 4096 : aux;
     {
         float v[16];
@@ -745,6 +799,16 @@ extern "C" __global__ void __launch_bounds__(256) fitq_gate_fht4096_quant_i8_ker
     float* __restrict__ amax_out, int32_t* __restrict__ sum_a, int M
 ) {
     fitq_fht4096_quant_body<3, float>(attn, gate, sign_bits, a, amax_out, sum_a, M);
+}
+
+// Attn split-KV 병합 + AttnGate + O-proj 입력 FHT4096+INT8 융합(attn_mma 경로 전용).
+// attn_splitkv_reduce_kernel → fitq_gate_fht4096_quant_i8_kernel 2회 launch와 비트 동일.
+extern "C" __global__ void __launch_bounds__(256) fitq_combine_gate_fht4096_quant_i8_kernel(
+    const float* __restrict__ partials, const float* __restrict__ gate,
+    const uint32_t* __restrict__ sign_bits, int8_t* __restrict__ a,
+    float* __restrict__ amax_out, int32_t* __restrict__ sum_a, int M
+) {
+    fitq_fht4096_quant_body<4, float>(partials, gate, sign_bits, a, amax_out, sum_a, M);
 }
 
 // PostNorm + Residual + Pre-MLP RMSNorm + FHT + INT8 융합(K=6656, 행당 512스레드 1블록).
