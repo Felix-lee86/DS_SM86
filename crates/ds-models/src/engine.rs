@@ -1654,9 +1654,13 @@ impl InferenceEngine {
         let near_cells = match &self.runtime {
             ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
         };
+        // 투기 디코드가 꺼져 있으면 DFlash2 링은 디코드 중 갱신되지 않고 쓰이지도
+        // 않으므로 링 범위로 재사용을 거절하지 않는다(M=1·투기 모드의 프리필 구성을
+        // 같게 유지해 T=0 출력 비트 동일성을 보장).
         let dflash_ring = self
             .muse_gpu
             .as_deref()
+            .filter(|_| spec_decode_enabled())
             .and_then(|gpu| gpu.dflash.as_ref())
             .map(|df| {
                 let (from, end) = df.ring_range();
@@ -1682,7 +1686,7 @@ impl InferenceEngine {
         let position_u32 = u32::try_from(position)
             .map_err(|_| EngineError::InvalidConfig("Prefix 되감기 위치 오버플로".into()))?;
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
-            if let Some(df) = gpu.dflash.as_mut() {
+            if let Some(df) = gpu.dflash.as_mut().filter(|_| spec_decode_enabled()) {
                 if !df.rewind_to(position_u32) {
                     return Err(EngineError::Gpu(format!(
                         "DFlash2 링 되감기 범위 오류: position={position_u32}"
