@@ -624,7 +624,7 @@ extern "C" __global__ void __launch_bounds__(640) fitq_fast_down_quant_kernel(
     float* amax, int* sum_a, int M, int K, int draft
 ) {
     if (blockIdx.x >= M || K != 19968) return;
-    const int offset = blockIdx.x * K;
+    const size_t offset = (size_t)blockIdx.x * K;
     if (draft)
         fitq_register_quant<5,39,20>(gate + offset, up + offset, 1.f, signs, a, amax, sum_a, 512);
     else
@@ -2371,4 +2371,132 @@ extern "C" __global__ void attn_gate_bf16_kernel(
     const float g = gate[idx];
     const float sig = 1.0f / (1.0f + expf(-g));
     out[idx] = __float2bfloat16_rn(a * sig);
+}
+
+// ---------------------------------------------------------------------------
+// 대형 배치 프리필용 FITQ-t4 고속 디코드 + cuBLAS INT8 IMMA 에필로그
+// - fitq_decode_t4_to_i8_kernel: 압축 스트림 [N/16, K/16, 32 u32] -> row-major int8_t [N, K].
+//   half-warp(16스레드)가 16x16 타일 1개를 읽어 __shfl_sync로 wprev를 공유한 뒤
+//   2.3KiB SMEM 패딩 타일(sh[16][9])을 거쳐 128B 연속 풀-버스트 코얼레싱 저장.
+// - fitq_i32_epilogue_kernel: cuBLAS INT8 GEMM 결과 c_i32 [M, N] -> FITQ FP32 out [M, N].
+//   워프당 4행을 처리해 s_row·out_signs를 레지스터에 1회만 로드하고 재사용.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) fitq_decode_t4_to_i8_kernel(
+    const uint32_t* __restrict__ streams,
+    int8_t* __restrict__ w_i8,
+    int N,
+    int K
+) {
+    __shared__ uint4 sh[16][9];
+    const int nb = blockIdx.y;
+    const int kb0 = blockIdx.x * 8;
+    const int tid = threadIdx.x;
+    const int tl = tid >> 4;
+    const int r = tid & 15;
+    const int kb = kb0 + tl;
+    const int Ktiles = K >> 4;
+    const int row = (nb << 4) + r;
+    const bool ok = (row < N) && (kb < Ktiles);
+    uint32_t wcur = 0u;
+    uint32_t wf = 0u;
+    if (ok) {
+        const uint32_t* tile = streams + ((size_t)nb * Ktiles + kb) * 32;
+        wcur = __ldg(tile + r);
+        wf = __ldg(tile + 16 + r);
+    }
+    const int src_lane = (tid & 16) | ((r + 15) & 15);
+    const uint32_t wprev = __shfl_sync(0xffffffffu, wcur, src_lane);
+    if (ok) {
+        const uint32_t x0 = (wprev << 8) | (wcur >> 24);
+        const uint32_t x1 = (wprev << 16) | (wcur >> 16);
+        const uint32_t x2 = (wprev << 24) | (wcur >> 8);
+        uint4 o;
+        o.x = fitq_dec_t4_chunk(x0, wf, 0);
+        o.y = fitq_dec_t4_chunk(x1, wf, 1);
+        o.z = fitq_dec_t4_chunk(x2, wf, 2);
+        o.w = fitq_dec_t4_chunk(wcur, wf, 3);
+        sh[r][tl] = o;
+    }
+    __syncthreads();
+    const int wr = tid >> 3;
+    const int wc = tid & 7;
+    const int wrow = (nb << 4) + wr;
+    const int wkb = kb0 + wc;
+    if (wrow < N && wkb < Ktiles) {
+        *reinterpret_cast<uint4*>(w_i8 + (size_t)wrow * K + (wkb << 4)) = sh[wr][wc];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) fitq_i32_epilogue_kernel(
+    const int32_t* __restrict__ c_i32,
+    const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a,
+    const uint16_t* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out,
+    int M,
+    int N,
+    float unit,
+    int c256_eff,
+    int rot_out
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gm0 = blockIdx.y * 16 + warp * 4;
+    const int n0 = blockIdx.x * 128;
+    if (gm0 >= M) return;
+    const int col0 = n0 + 4 * lane;
+    const bool col_ok = (col0 + 3 < N);
+    float sr0 = 0.0f, sr1 = 0.0f, sr2f = 0.0f, sr3 = 0.0f;
+    if (col_ok) {
+        const uint2 sr2 = *reinterpret_cast<const uint2*>(s_row + col0);
+        sr0 = __half2float(__ushort_as_half(sr2.x & 0xFFFFu));
+        sr1 = __half2float(__ushort_as_half(sr2.x >> 16));
+        sr2f = __half2float(__ushort_as_half(sr2.y & 0xFFFFu));
+        sr3 = __half2float(__ushort_as_half(sr2.y >> 16));
+    }
+    const float c256f = (float)c256_eff;
+    const float inv = (rot_out > 1) ? fitq_inv_sqrt_block(rot_out) : 1.0f;
+    uint32_t sbits = 0u;
+    if (rot_out > 1 && out_signs && col0 < N) {
+        sbits = (out_signs[col0 >> 5] >> (col0 & 31)) & 0xFu;
+    }
+#pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        const int gm = gm0 + rr;
+        if (gm >= M) break;
+        const float sc = (amax[gm] / 127.0f) * unit / 256.0f;
+        const float su = (float)sum_a[gm];
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (col_ok) {
+            const int4 ci = *reinterpret_cast<const int4*>(c_i32 + (size_t)gm * N + col0);
+            v0 = (256.0f * (float)ci.x - c256f * su) * sc * sr0;
+            v1 = (256.0f * (float)ci.y - c256f * su) * sc * sr1;
+            v2 = (256.0f * (float)ci.z - c256f * su) * sc * sr2f;
+            v3 = (256.0f * (float)ci.w - c256f * su) * sc * sr3;
+        }
+        if (rot_out > 1) {
+            if (rot_out >= 2) {
+                const float u0 = v0, u1 = v1; v0 = u0 + u1; v1 = u0 - u1;
+                const float u2 = v2, u3 = v3; v2 = u2 + u3; v3 = u2 - u3;
+            }
+            if (rot_out >= 4) {
+                const float u0 = v0, u2 = v2; v0 = u0 + u2; v2 = u0 - u2;
+                const float u1 = v1, u3 = v3; v1 = u1 + u3; v3 = u1 - u3;
+            }
+            if (rot_out >= 8) fitq_fht_warp_stage<1>(v0, v1, v2, v3, lane);
+            if (rot_out >= 16) fitq_fht_warp_stage<2>(v0, v1, v2, v3, lane);
+            if (rot_out >= 32) fitq_fht_warp_stage<4>(v0, v1, v2, v3, lane);
+            if (rot_out >= 64) fitq_fht_warp_stage<8>(v0, v1, v2, v3, lane);
+            if (rot_out >= 128) fitq_fht_warp_stage<16>(v0, v1, v2, v3, lane);
+            v0 *= inv; v1 *= inv; v2 *= inv; v3 *= inv;
+            if (sbits & 1u) v0 = -v0;
+            if (sbits & 2u) v1 = -v1;
+            if (sbits & 4u) v2 = -v2;
+            if (sbits & 8u) v3 = -v3;
+        }
+        if (col_ok) {
+            *reinterpret_cast<float4*>(out + (size_t)gm * N + col0) = make_float4(v0, v1, v2, v3);
+        }
+    }
 }

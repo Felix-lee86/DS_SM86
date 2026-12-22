@@ -1076,13 +1076,18 @@ impl InferenceEngine {
                     }
                 }
                 SegmentKind::Compute => {
+                    let prompt_total = prompt_tokens.len();
                     for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
                         let chunk_start = start + offset * self.prefill_chunk_tokens;
-                        self.forward_prefill(
+                        let is_final = chunk_start + chunk.len() == prompt_total;
+                        let dflash_from = prompt_total.saturating_sub(2048) as u32;
+                        self.forward_prefill_with_meta(
                             chunk,
                             u32::try_from(chunk_start).map_err(|_| {
                                 EngineError::InvalidConfig("프리필 위치 오버플로".into())
                             })?,
+                            is_final,
+                            dflash_from,
                         )?;
                         prefill_toks += chunk.len();
                     }
@@ -1276,6 +1281,16 @@ impl InferenceEngine {
     }
 
     fn forward_prefill(&mut self, tokens: &[u32], start_pos: u32) -> Result<()> {
+        self.forward_prefill_with_meta(tokens, start_pos, true, 0)
+    }
+
+    fn forward_prefill_with_meta(
+        &mut self,
+        tokens: &[u32],
+        start_pos: u32,
+        is_final_chunk: bool,
+        dflash_capture_from: u32,
+    ) -> Result<()> {
         if self.kind == ModelKind::Muse && self.backend == ExecutionBackend::CudaSm86 {
             let Self {
                 muse_gpu,
@@ -1292,6 +1307,8 @@ impl InferenceEngine {
                         tokens,
                         start_pos,
                         &sampler.config,
+                        is_final_chunk,
+                        dflash_capture_from,
                     )
                 }
                 _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
@@ -1567,6 +1584,8 @@ impl InferenceEngine {
         chunk_tokens: &[u32],
         start_pos: u32,
         sampler_cfg: &SamplerConfig,
+        is_final_chunk: bool,
+        dflash_capture_from: u32,
     ) -> Result<()> {
         if chunk_tokens.is_empty() {
             return Ok(());
@@ -1601,7 +1620,8 @@ impl InferenceEngine {
                         plan,
                         &chunk_tokens[offset..offset + rows],
                         position,
-                        rows == remaining,
+                        is_final_chunk && rows == remaining,
+                        position.saturating_add(rows as u32) > dflash_capture_from,
                         sampler_cfg,
                     )?;
                     offset += rows;
@@ -2097,6 +2117,50 @@ fn compose_muse_gpu_layer(
     Ok(bindings)
 }
 
+/// 프리필 배치(소배치·대형배치 공용)의 타깃 5개 탭을 DFlash2 링 입력으로 수집한다.
+fn capture_dflash_prefill_tap(
+    gpu: &mut MuseGpuState,
+    layer: u32,
+    rows: u32,
+    residual: u64,
+    concat_buf: u64,
+) {
+    if !spec_decode_enabled() || rows == 0 {
+        return;
+    }
+    let Some(tap_idx) = dflash_tap_index_for_layer(layer) else {
+        return;
+    };
+    let MuseGpuState {
+        dflash, session, ..
+    } = gpu;
+    if let Some(df) = dflash.as_mut() {
+        if let Err(err) = df.capture_prefill_tap_into(session, tap_idx, residual, rows as usize, concat_buf) {
+            eprintln!("[dflash-fallback] 프리필 탭 캡처 실패 layer={layer} rows={rows}: {err}");
+        }
+    }
+}
+
+/// 프리필 배치에서 수집한 5개 탭을 DFlash2 링에 무손실 커밋한다.
+fn commit_dflash_prefill_rows(
+    gpu: &mut MuseGpuState,
+    start_pos: u32,
+    rows: u32,
+    concat_buf: u64,
+) -> Result<()> {
+    if !spec_decode_enabled() || rows == 0 {
+        return Ok(());
+    }
+    let MuseGpuState {
+        dflash, session, ..
+    } = gpu;
+    if let Some(df) = dflash.as_mut() {
+        df.commit_prefill_rows_from(session, start_pos as i64, rows as usize, concat_buf)
+            .map_err(|err| EngineError::Gpu(format!("DFlash 프리필 컨텍스트 커밋 실패: {err}")))?;
+    }
+    Ok(())
+}
+
 /// 타깃 52층 중 `target_layers`에서 캡처한 잔차를 DFlash2 드래프터 탭 버퍼로 복사한다.
 fn capture_dflash_layer_tap(gpu: &mut MuseGpuState, layer: u32, rows: u32, residual: u64) {
     if !spec_decode_enabled() {
@@ -2443,6 +2507,7 @@ fn run_muse_gpu_prefill_batch(
     chunk_tokens: &[u32],
     start_pos: u32,
     last_batch: bool,
+    capture_dflash: bool,
     sampler_cfg: &SamplerConfig,
 ) -> Result<()> {
     let rows = chunk_tokens.len();
@@ -2546,9 +2611,19 @@ fn run_muse_gpu_prefill_batch(
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 배치 레이어 {layer} 실행 실패: {err}"))
             })?;
-        capture_dflash_layer_tap(gpu, layer, rows_u32, bindings0.attn_norm_in);
+        if capture_dflash {
+            capture_dflash_prefill_tap(
+                gpu,
+                layer,
+                rows_u32,
+                bindings0.attn_norm_in,
+                bindings0.w8a8_out2_i32,
+            );
+        }
     }
-    commit_dflash_rows(gpu, start_pos, rows_u32)?;
+    if capture_dflash {
+        commit_dflash_prefill_rows(gpu, start_pos, rows_u32, bindings0.w8a8_out2_i32)?;
+    }
 
     if !last_batch {
         return Ok(());
@@ -3832,7 +3907,7 @@ fn run_muse_gpu_tree_window(
                     )?;
                     for layer in 0..MUSE_NUM_LAYERS {
                         let layer_plan = MuseLayerPlan::from_index(layer);
-                        session.launch_layer_graph_safe(
+                        session.launch_layer_tree_graph_safe(
                             layer_plan.kind,
                             &meta,
                             &layer_bindings[layer as usize],

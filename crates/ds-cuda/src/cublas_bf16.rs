@@ -12,8 +12,14 @@ pub const CUBLAS_BF16_LIB_WINDOWS: &str = "cublas64_12.dll";
 
 const CUDA_R_16BF: i32 = 14;
 const CUDA_R_32F: i32 = 0;
+const CUDA_R_8I: i32 = 3;
+const CUDA_R_32I: i32 = 10;
+const CUBLAS_OP_N: i32 = 0;
+const CUBLAS_OP_T: i32 = 1;
 const CUBLAS_COMPUTE_32F: i32 = 68;
+const CUBLAS_COMPUTE_32I: i32 = 72;
 const CUBLAS_GEMM_DEFAULT: i32 = -1;
+const CUBLAS_GEMM_DEFAULT_TENSOR_OP: i32 = 99;
 const CUBLAS_STATUS_SUCCESS: i32 = 0;
 
 type CublasHandle = *mut c_void;
@@ -48,6 +54,29 @@ type CublasGemmStridedBatchedExFn = unsafe extern "C" fn(
     i32,
 ) -> i32;
 
+#[allow(clippy::too_many_arguments)]
+type CublasGemmExFn = unsafe extern "C" fn(
+    CublasHandle,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const c_void,
+    *const c_void,
+    i32,
+    i32,
+    *const c_void,
+    i32,
+    i32,
+    *const c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+) -> i32;
+
 /// BF16 cuBLAS 래퍼 오류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CublasBf16Error {
@@ -77,6 +106,7 @@ pub struct CublasBf16 {
     handle: CublasHandle,
     set_stream: CublasSetStreamFn,
     gemm_batched: CublasGemmStridedBatchedExFn,
+    gemm_ex: CublasGemmExFn,
     destroy: CublasDestroyFn,
 }
 
@@ -113,6 +143,7 @@ impl CublasBf16 {
             "cublasGemmStridedBatchedEx",
             CublasGemmStridedBatchedExFn
         );
+        let gemm_ex = load_sym!("cublasGemmEx", CublasGemmExFn);
         let mut handle: CublasHandle = ptr::null_mut();
         let status = unsafe { create(&mut handle) };
         if status != CUBLAS_STATUS_SUCCESS || handle.is_null() {
@@ -126,6 +157,7 @@ impl CublasBf16 {
             handle,
             set_stream,
             gemm_batched,
+            gemm_ex,
             destroy,
         })
     }
@@ -209,6 +241,76 @@ impl CublasBf16 {
         if status != CUBLAS_STATUS_SUCCESS {
             return Err(CublasBf16Error::CublasStatus {
                 op: "cublasGemmStridedBatchedEx",
+                code: status,
+            });
+        }
+        Ok(())
+    }
+
+    /// Row-major INT8 GEMM: `C[M, N] (i32) = A[M, K] (i8) @ W[N, K]^T (i8)`.
+    ///
+    /// Column-major 동치 `C^T[N, M] = W^T[K, N]^T @ A^T[K, M]`로 `cublasGemmEx`
+    /// INT8 Tensor Core IMMA(`CUBLAS_COMPUTE_32I`)를 실행한다.
+    /// `m_pad`, `n`, `k`는 4의 배수여야 한다.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_i8_row_nt_i32(
+        &self,
+        m_pad: usize,
+        n: usize,
+        k: usize,
+        a_i8: *const i8,
+        w_i8: *const i8,
+        c_i32: *mut i32,
+        stream: *mut c_void,
+    ) -> Result<(), CublasBf16Error> {
+        if m_pad == 0 || n == 0 || k == 0 || (m_pad & 3) != 0 || (n & 3) != 0 || (k & 3) != 0 {
+            return Err(CublasBf16Error::InvalidArgument("i8 gemm 차원(4배수 필수)"));
+        }
+        let m32 = i32::try_from(n).map_err(|_| CublasBf16Error::InvalidArgument("n"))?;
+        let n32 = i32::try_from(m_pad).map_err(|_| CublasBf16Error::InvalidArgument("m_pad"))?;
+        let k32 = i32::try_from(k).map_err(|_| CublasBf16Error::InvalidArgument("k"))?;
+        if a_i8.is_null() {
+            return Err(CublasBf16Error::NullPointer("A"));
+        }
+        if w_i8.is_null() {
+            return Err(CublasBf16Error::NullPointer("W"));
+        }
+        if c_i32.is_null() {
+            return Err(CublasBf16Error::NullPointer("C"));
+        }
+        let ss = (self.set_stream)(self.handle, stream);
+        if ss != CUBLAS_STATUS_SUCCESS {
+            return Err(CublasBf16Error::CublasStatus {
+                op: "cublasSetStream_v2",
+                code: ss,
+            });
+        }
+        let alpha: i32 = 1;
+        let beta: i32 = 0;
+        let status = (self.gemm_ex)(
+            self.handle,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            m32,
+            n32,
+            k32,
+            &alpha as *const i32 as *const c_void,
+            w_i8 as *const c_void,
+            CUDA_R_8I,
+            k32,
+            a_i8 as *const c_void,
+            CUDA_R_8I,
+            k32,
+            &beta as *const i32 as *const c_void,
+            c_i32 as *mut c_void,
+            CUDA_R_32I,
+            m32,
+            CUBLAS_COMPUTE_32I,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        if status != CUBLAS_STATUS_SUCCESS {
+            return Err(CublasBf16Error::CublasStatus {
+                op: "cublasGemmEx(i8)",
                 code: status,
             });
         }

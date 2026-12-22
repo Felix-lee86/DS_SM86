@@ -1359,7 +1359,7 @@ fn build_trace(
     prefill: bool,
     cfg: &MuseExecConfig,
 ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
-    build_trace_mode(kind, rows, max_pos, prefill, false, cfg)
+    build_trace_mode(kind, rows, max_pos, prefill, false, false, cfg)
 }
 
 /// W8A8 cuBLASLt 프리필 1레이어 트레이스를 생성·검증한다.
@@ -1369,7 +1369,16 @@ pub fn build_w8a8_prefill_trace(
     max_pos: u32,
     cfg: &MuseExecConfig,
 ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
-    build_trace_mode(kind, rows, max_pos, true, true, cfg)
+    build_trace_mode(kind, rows, max_pos, true, true, false, cfg)
+}
+
+fn build_trace_fitq_prefill(
+    kind: MuseLayerKind,
+    rows: u32,
+    max_pos: u32,
+    cfg: &MuseExecConfig,
+) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+    build_trace_mode(kind, rows, max_pos, true, false, true, cfg)
 }
 
 fn build_trace_mode(
@@ -1378,12 +1387,13 @@ fn build_trace_mode(
     max_pos: u32,
     prefill: bool,
     w8a8: bool,
+    fitq_prefill: bool,
     cfg: &MuseExecConfig,
 ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
     if prefill && (!(2..=MUSE_PREFILL_BATCH_ROWS).contains(&rows) || cfg.head_dim != 128) {
         return Err(MuseExecError::InvalidConfig("순차 프리필 형상 오류".into()));
     }
-    if prefill && !w8a8 && rows > MUSE_LEGACY_PREFILL_ROWS {
+    if prefill && !w8a8 && !fitq_prefill && rows > MUSE_LEGACY_PREFILL_ROWS {
         return Err(MuseExecError::InvalidConfig(format!(
             "레거시 NVFP4 프리필은 {MUSE_LEGACY_PREFILL_ROWS}행 초과 불가: {rows}"
         )));
@@ -2638,10 +2648,14 @@ impl<'a> MuseModules<'a> {
             "fitq_postnorm_rmsnorm_quant_kernel",
             "fitq_gate_fht4096_quant_i8_kernel",
             "fitq_combine_gate_fht4096_quant_i8_kernel",
+            "fitq_decode_t4_to_i8_kernel",
+            "fitq_i32_epilogue_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
         let _ = self.rmsnorm.function("bf16_to_f32_kernel")?;
+        let _ = self.flash_attn2.function("flash_attn2_prefill_bf16_v2_kernel")?;
+        let _ = self.flash_attn2.function("flash_attn2_prefill_i8_kernel")?;
         for sym in [
             "dflash_rmsnorm_kernel",
             "dflash_f32_to_bf16_kernel",
@@ -3044,7 +3058,7 @@ impl<'a> MuseGpuSession<'a> {
         std::env::var("DS_PREFILL_BATCH").ok().as_deref() != Some("0")
             && (MUSE_PREFILL_MIN_BATCH_TOKENS
                 ..=if self.fitq_mode {
-                    32
+                    self.prefill_batch_rows()
                 } else {
                     MUSE_PREFILL_BATCH_ROWS as usize
                 })
@@ -3052,9 +3066,21 @@ impl<'a> MuseGpuSession<'a> {
     }
 
     /// 현재 세션의 프리필 청크 상한.
+    ///
+    /// FITQ 모드는 기본 1024행(`DS_FITQ_PREFILL_ROWS`로 32..=2048 조정 가능)으로
+    /// 대형 배치 INT8 IMMA 프리필을 수행하며, cuBLAS 미가용 시 32행으로 폴백한다.
     pub fn prefill_batch_rows(&self) -> usize {
         if self.fitq_mode {
-            32
+            if self.cublas_bf16.is_none()
+                || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+            {
+                return 32;
+            }
+            std::env::var("DS_FITQ_PREFILL_ROWS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(32, MUSE_PREFILL_BATCH_ROWS as usize))
+                .unwrap_or(MUSE_PREFILL_BATCH_ROWS as usize)
         } else {
             MUSE_LEGACY_PREFILL_ROWS as usize
         }
@@ -3553,61 +3579,69 @@ impl<'a> MuseGpuSession<'a> {
                 .fitq_embed_tmp
                 .as_ref()
                 .ok_or_else(|| MuseExecError::InvalidConfig("FITQ 임베딩 임시 버퍼 누락".into()))?;
-            if tmp.len() < rows * hidden as usize * 2 {
+            let row_bf16_bytes = hidden as usize * 2;
+            let chunk_cap = tmp.len() / row_bf16_bytes;
+            if chunk_cap == 0 {
                 return Err(MuseExecError::InvalidConfig("FITQ 임베딩 임시 버퍼 부족".into()));
             }
-            self.driver.ctx_set_current(self.context as CUcontext)?;
-            let mut ew = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut ew, 0, token_ids_dev.as_raw());
-            set_ptr(&mut ew, 1, embedding_packed);
-            set_ptr(&mut ew, 2, tmp.as_raw());
-            set_i32(&mut ew, 3, rows as i32);
-            set_i32(&mut ew, 4, vocab.min(202_048) as i32);
-            set_i32(&mut ew, 5, hidden as i32);
-            self.launch_symbol(
-                &self.modules.embed_lmhead,
-                "token_embd_lookup_bf16_kernel",
-                [rows as u32, 1, 1],
-                [256, 1, 1],
-                0,
-                &mut ew,
-                6,
-            )?;
             let ones = self
                 .fitq_ones_bf16
                 .as_ref()
                 .ok_or_else(|| MuseExecError::InvalidConfig("FITQ ones 벡터 누락".into()))?;
-            let mut nw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut nw, 0, tmp.as_raw());
-            set_ptr(&mut nw, 1, ones.as_raw());
-            set_ptr(&mut nw, 2, tmp.as_raw());
-            set_i32(&mut nw, 3, rows as i32);
-            set_i32(&mut nw, 4, hidden as i32);
-            set_f32(&mut nw, 5, 1e-5f32);
-            // rmsnorm_bf16_kernel(x, weight, out, rows, cols, eps)
-            self.launch_symbol(
-                &self.modules.rmsnorm,
-                "rmsnorm_bf16_kernel",
-                [rows as u32, 1, 1],
-                [256, 1, 1],
-                0,
-                &mut nw,
-                6,
-            )?;
-            let n = (rows * hidden as usize) as i32;
-            let mut cw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut cw, 0, tmp.as_raw());
-            set_ptr(&mut cw, 1, hidden_out);
-            set_i32(&mut cw, 2, n);
-            return self.launch_symbol(
-                &self.modules.rmsnorm,
-                "bf16_to_f32_kernel",
-                [((n as u32) + 255) / 256, 1, 1],
-                [256, 1, 1],
-                0,
-                &mut cw,
-                3,
-            );
+            self.driver.ctx_set_current(self.context as CUcontext)?;
+            let row_f32_bytes = (hidden as u64) * 4;
+            let mut off = 0usize;
+            while off < rows {
+                let sub = (rows - off).min(chunk_cap);
+                let mut ew = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut ew, 0, token_ids_dev.as_raw() + (off as u64) * 4);
+                set_ptr(&mut ew, 1, embedding_packed);
+                set_ptr(&mut ew, 2, tmp.as_raw());
+                set_i32(&mut ew, 3, sub as i32);
+                set_i32(&mut ew, 4, vocab.min(202_048) as i32);
+                set_i32(&mut ew, 5, hidden as i32);
+                self.launch_symbol(
+                    &self.modules.embed_lmhead,
+                    "token_embd_lookup_bf16_kernel",
+                    [sub as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut ew,
+                    6,
+                )?;
+                let mut nw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut nw, 0, tmp.as_raw());
+                set_ptr(&mut nw, 1, ones.as_raw());
+                set_ptr(&mut nw, 2, tmp.as_raw());
+                set_i32(&mut nw, 3, sub as i32);
+                set_i32(&mut nw, 4, hidden as i32);
+                set_f32(&mut nw, 5, 1e-5f32);
+                self.launch_symbol(
+                    &self.modules.rmsnorm,
+                    "rmsnorm_bf16_kernel",
+                    [sub as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut nw,
+                    6,
+                )?;
+                let n = (sub * hidden as usize) as i32;
+                let mut cw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut cw, 0, tmp.as_raw());
+                set_ptr(&mut cw, 1, hidden_out + (off as u64) * row_f32_bytes);
+                set_i32(&mut cw, 2, n);
+                self.launch_symbol(
+                    &self.modules.rmsnorm,
+                    "bf16_to_f32_kernel",
+                    [((n as u32) + 255) / 256, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut cw,
+                    3,
+                )?;
+                off += sub;
+            }
+            return Ok(());
         }
         Err(MuseExecError::InvalidConfig("FITQ 모드가 아닙니다".into()))
     }
@@ -4781,6 +4815,12 @@ impl<'a> MuseGpuSession<'a> {
         let end = start_pos.checked_add(rows)
             .filter(|&end| end <= bindings.ctx && rows >= 2)
             .ok_or_else(|| MuseExecError::InvalidConfig("순차 프리필 위치 오류".into()))?;
+        if bindings.fitq_enabled && rows <= MUSE_PREFILL_BATCH_ROWS {
+            let trace = build_trace_fitq_prefill(kind, rows, end - 1, &cfg)?;
+            self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+            self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
+            return Ok(trace);
+        }
         if rows <= MUSE_LEGACY_PREFILL_ROWS {
             let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
             self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
@@ -4846,7 +4886,7 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
-        self.launch_layer_inner(kind, step_meta, bindings, false)
+        self.launch_layer_inner(kind, step_meta, bindings, false, false)
     }
 
     /// 이전 층의 잔차 기록 직후 다음 층 입력까지 양자화한다.
@@ -4881,7 +4921,19 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
-        self.launch_layer_inner(kind, step_meta, bindings, true)
+        self.launch_layer_inner(kind, step_meta, bindings, true, false)
+    }
+
+    /// DDTree 검증 CUDA Graph 캡처용 1레이어 실행:
+    /// 캡처 시점의 트리가 우연히 직선 체인(`is_linear_chain() == true`)이더라도
+    /// 후속 분기 트리 재생을 위해 항상 `ancestor_mask`를 읽도록 고정한다.
+    pub fn launch_layer_tree_graph_safe(
+        &self,
+        kind: MuseLayerKind,
+        step_meta: &StepMeta,
+        bindings: &MuseLayerBindings,
+    ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        self.launch_layer_inner(kind, step_meta, bindings, true, true)
     }
 
     fn launch_layer_inner(
@@ -4890,6 +4942,7 @@ impl<'a> MuseGpuSession<'a> {
         step_meta: &StepMeta,
         bindings: &MuseLayerBindings,
         dynamic_pos: bool,
+        force_tree_mask: bool,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
         if dynamic_pos {
             if step_meta.valid_rows != 1
@@ -4915,7 +4968,7 @@ impl<'a> MuseGpuSession<'a> {
             return Err(MuseExecError::InvalidConfig("Muse KV 위치가 컨텍스트 범위를 벗어남".into()));
         }
         let mut trace = build_layer_dispatch_trace_with_config(kind, step_meta, &cfg)?;
-        trace.uses_tree_mask = !step_meta.is_linear_chain();
+        trace.uses_tree_mask = force_tree_mask || !step_meta.is_linear_chain();
         // Step 0 무결성 잠금: 검증/M=32 경로는 W8A8·M64 프리필 커널로 빠지지 않는다.
         if !bindings.fitq_enabled
             && step_meta.valid_rows > 1
@@ -5321,15 +5374,38 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut words, 12, if is_swa { 1 } else { 0 });
         set_i32(&mut words, 13, window as i32);
         set_i32(&mut words, 14, cell_bytes as i32);
-        self.launch_symbol(
-            &self.modules.flash_attn2,
-            MuseKernelId::FlashAttn2PrefillBf16.symbol(),
-            launch.grid,
-            launch.block,
-            launch.shared_mem_bytes,
-            &mut words,
-            15,
-        )?;
+        let group = q_heads / kv_heads;
+        let use_v2 = group >= 8
+            && group % 8 == 0
+            && std::env::var("DS_FLASH_ATTN2_V2").ok().as_deref() != Some("0");
+        if use_v2 {
+            let use_i8 = std::env::var("DS_FLASH_ATTN2_I8").ok().as_deref() != Some("0");
+            let sym = if use_i8 {
+                "flash_attn2_prefill_i8_kernel"
+            } else {
+                "flash_attn2_prefill_bf16_v2_kernel"
+            };
+            let grid_v2 = [launch.grid[0], launch.grid[1], (group / 8) as u32];
+            self.launch_symbol(
+                &self.modules.flash_attn2,
+                sym,
+                grid_v2,
+                [256, 1, 1],
+                0,
+                &mut words,
+                15,
+            )?;
+        } else {
+            self.launch_symbol(
+                &self.modules.flash_attn2,
+                MuseKernelId::FlashAttn2PrefillBf16.symbol(),
+                launch.grid,
+                launch.block,
+                launch.shared_mem_bytes,
+                &mut words,
+                15,
+            )?;
+        }
         Ok(true)
     }
 
@@ -5985,13 +6061,13 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
-    /// PostAttnNorm(잔차 post-norm) + FfnNorm(RMSNorm+FHT+INT8) 융합 적격성(M ≤ 32, K=6656).
+    /// PostAttnNorm(잔차 post-norm) + FfnNorm(RMSNorm+FHT+INT8) 융합 적격성(K=6656, 디코드·프리필 공용).
     fn fitq_postnorm_fusion_ok(&self, bindings: &MuseLayerBindings, cfg: &MuseExecConfig, rows: u32) -> bool {
         let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
         bindings.fitq_enabled
             && fitq_fuse_enabled()
             && rows >= 1
-            && rows <= FITQ_SPLIT_QUANT_MAX_ROWS
+            && rows <= MUSE_PREFILL_BATCH_ROWS
             && cfg.hidden_size == 6656
             && bindings.ffn_norm_in != 0
             && bindings.ffn_norm_in % 16 == 0
@@ -6003,13 +6079,13 @@ impl<'a> MuseGpuSession<'a> {
             )
     }
 
-    /// AttnGate(attn*sigmoid(gate)) + O-proj 입력 FHT4096+INT8 융합 적격성(M ≤ 32).
+    /// AttnGate(attn*sigmoid(gate)) + O-proj 입력 FHT4096+INT8 융합 적격성(디코드·프리필 공용).
     fn fitq_gate_fusion_ok(&self, bindings: &MuseLayerBindings, rows: u32) -> bool {
         let fb = &bindings.fitq_projs[MuseProjection::O as usize];
         bindings.fitq_enabled
             && fitq_fuse_enabled()
             && rows >= 1
-            && rows <= FITQ_SPLIT_QUANT_MAX_ROWS
+            && rows <= MUSE_PREFILL_BATCH_ROWS
             && fb.k == 4096
             && fb.rot_in == 4096
             && [bindings.attn_out, bindings.attn_gate_out, bindings.w8a8_act_i8]
@@ -6324,6 +6400,86 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// 대형 배치(`rows >= 48`) FITQ-t4 프리필 투영:
+    /// `fitq_decode_t4_to_i8_kernel` → `cublasGemmEx(INT8 IMMA)` → `fitq_i32_epilogue_kernel`.
+    /// 디코드 경로(`rows <= 32`)에는 전혀 관여하지 않는다.
+    fn fitq_prefill_gemm_cublas_i8(
+        &self,
+        fb: &FitqProjBinding,
+        a: u64,
+        amax: u64,
+        sum_a: u64,
+        out: u64,
+        rows: u32,
+        w_i8: u64,
+        c_i32: u64,
+    ) -> Result<(), MuseExecError> {
+        let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
+        })?;
+        // 1) FITQ-t4 스트림 [N/16, K/16, 32 u32] -> row-major int8_t [N, K]
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, fb.streams);
+            set_ptr(&mut w, 1, w_i8);
+            set_i32(&mut w, 2, fb.n as i32);
+            set_i32(&mut w, 3, fb.k as i32);
+            let gx = fb.k.div_ceil(128);
+            let gy = fb.n.div_ceil(16);
+            self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_decode_t4_to_i8_kernel",
+                [gx, gy, 1],
+                [128, 1, 1],
+                0,
+                &mut w,
+                4,
+            )?;
+        }
+        // 2) cuBLAS INT8 Tensor Core IMMA: c_i32[m_pad, N] = a[m_pad, K] @ w_i8[N, K]^T
+        let m_pad = ((rows as usize) + 3) & !3;
+        unsafe {
+            cublas
+                .gemm_i8_row_nt_i32(
+                    m_pad,
+                    fb.n as usize,
+                    fb.k as usize,
+                    a as *const i8,
+                    w_i8 as *const i8,
+                    c_i32 as *mut i32,
+                    self.stream.handle(),
+                )
+                .map_err(|err| MuseExecError::InvalidConfig(format!("FITQ cuBLAS i8 GEMM 실패: {err}")))?;
+        }
+        // 3) FITQ 에필로그: scale + sum_a 보정 + rot_out=128 워프 역-FHT + out_signs -> FP32 out
+        {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, c_i32);
+            set_ptr(&mut w, 1, amax);
+            set_ptr(&mut w, 2, sum_a);
+            set_ptr(&mut w, 3, fb.s_row);
+            set_ptr(&mut w, 4, fb.out_signs);
+            set_ptr(&mut w, 5, out);
+            set_i32(&mut w, 6, rows as i32);
+            set_i32(&mut w, 7, fb.n as i32);
+            set_f32(&mut w, 8, fb.unit);
+            set_i32(&mut w, 9, 7296); // FITQ-t4 c256_eff
+            set_i32(&mut w, 10, fb.rot_out as i32);
+            let gx = fb.n.div_ceil(128);
+            let gy = rows.div_ceil(16);
+            self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_i32_epilogue_kernel",
+                [gx, gy, 1],
+                [128, 1, 1],
+                0,
+                &mut w,
+                11,
+            )?;
+        }
+        Ok(())
+    }
+
     fn launch_fitq_projection(
         &self,
         tag: MuseStepTag,
@@ -6347,21 +6503,22 @@ impl<'a> MuseGpuSession<'a> {
         let a = bindings.w8a8_act_i8;
         let amax = bindings.w8a8_act_scale;
         let sum_a = bindings.w8a8_weight_scale;
-        // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 첫 태그에서 1회 launch,
-        // 나머지 태그는 건너뛴다. 비적격이면 기존 단건 경로로 폴백한다.
-        if let Some((lead, group)) = fitq_group_of(tag) {
-            if fitq_group_enabled() && (graph || lead == MuseStepTag::QProj) {
-                let mut buf = [(FitqProjBinding::default(), 0u64); 4];
-                for (dst, &t) in buf.iter_mut().zip(group.iter()) {
-                    let p = projection_slot(t);
-                    *dst = (bindings.fitq_projs[p as usize], bindings.proj(p).output);
-                }
-                let projs = &buf[..group.len()];
-                if self.fitq_group_eligible(projs, rows, false) {
-                    if tag != lead {
-                        return Ok(());
+        // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 디코드/소배치(rows<=32) 전용.
+        if rows <= MAX_STEP_ROWS as u32 {
+            if let Some((lead, group)) = fitq_group_of(tag) {
+                if fitq_group_enabled() && (graph || lead == MuseStepTag::QProj) {
+                    let mut buf = [(FitqProjBinding::default(), 0u64); 4];
+                    for (dst, &t) in buf.iter_mut().zip(group.iter()) {
+                        let p = projection_slot(t);
+                        *dst = (bindings.fitq_projs[p as usize], bindings.proj(p).output);
                     }
-                    return self.fitq_group_gemm(projs, a, amax, sum_a, rows, false);
+                    let projs = &buf[..group.len()];
+                    if self.fitq_group_eligible(projs, rows, false) {
+                        if tag != lead {
+                            return Ok(());
+                        }
+                        return self.fitq_group_gemm(projs, a, amax, sum_a, rows, false);
+                    }
                 }
             }
         }
@@ -6369,6 +6526,28 @@ impl<'a> MuseGpuSession<'a> {
             // AttnGate가 BF16으로 쓴 게이트 출력을 FITQ 입력 회전·양자화한다
             // (융합 적격이면 AttnGate 단계가 이미 a/amax/sum_a를 기록했다).
             self.fitq_quant_fht(proj.input, fb.sign_in, a, amax, sum_a, rows, fb.k, fb.rot_in)?;
+        }
+        // 대형 배치 프리필(rows >= 48): FITQ-t4 -> INT8 고속 디코드 + cuBLAS INT8 IMMA (284 TOPS).
+        let use_cublas_i8 = !graph
+            && rows >= 48
+            && fb.mode == 0
+            && fb.n % 128 == 0
+            && fb.k % 128 == 0
+            && self.cublas_bf16.is_some()
+            && bindings.w8a8_weight_i8 != 0
+            && bindings.w8a8_out_i32 != 0
+            && std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0");
+        if use_cublas_i8 {
+            return self.fitq_prefill_gemm_cublas_i8(
+                fb,
+                a,
+                amax,
+                sum_a,
+                proj.output,
+                rows,
+                bindings.w8a8_weight_i8,
+                bindings.w8a8_out_i32,
+            );
         }
         self.fitq_gemm(fb, a, amax, sum_a, proj.output, rows)
     }
@@ -6798,7 +6977,7 @@ impl<'a> MuseGpuSession<'a> {
                         down_fb.rot_in,
                         &[gate_f32, up_f32, a],
                     ) {
-                        if dynamic_pos && fitq_fuse_enabled() && down_fb.k == 19968 && down_fb.rot_in == 512 {
+                        if fitq_fuse_enabled() && down_fb.k == 19968 && down_fb.rot_in == 512 {
                             return self.fitq_down_quant([gate_f32, up_f32], down_fb,
                                 [a, amax, sum_a], rows as u32, false);
                         }
@@ -7529,6 +7708,142 @@ impl<'a> DflashGpuState<'a> {
         if self.fitq.is_some() {
             return self.commit_fitq_rows(session, start_pos, rows, selection);
         }
+        Ok(())
+    }
+
+    /// 대형 프리필 배치(`rows > 32`)의 5개 탭 잔차를 외부 스크래치(`concat_buf`,
+    /// `[rows, 5 * hidden]` BF16)에 직접 수집해 DFlash2 문맥 손실을 막는다.
+    pub fn capture_prefill_tap_into(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        tap_idx: usize,
+        src_residual: u64,
+        rows: usize,
+        concat_buf: u64,
+    ) -> Result<(), MuseExecError> {
+        if tap_idx >= 5 || rows == 0 || src_residual == 0 || concat_buf == 0 || self.fitq.is_none() {
+            return Ok(());
+        }
+        if rows <= DFLASH_CAPTURE_ROWS {
+            return self.capture_tap(session, tap_idx, src_residual, rows);
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let hidden = self.layout.hidden;
+        let concat_stride = 5 * hidden;
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, src_residual);
+        set_ptr(&mut w, 1, concat_buf);
+        set_i32(&mut w, 2, rows as i32);
+        set_i32(&mut w, 3, hidden as i32);
+        set_i32(&mut w, 4, concat_stride as i32);
+        set_i32(&mut w, 5, (tap_idx * hidden) as i32);
+        let total = (rows * hidden) as u32;
+        session.launch_symbol(
+            &session.modules.rmsnorm,
+            "fitq_f32_plane_to_bf16_strided_kernel",
+            [total.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+            &mut w,
+            6,
+        )?;
+        merge_tap_capture_state(&mut self.prefill_rows, &mut self.prefill_mask, rows, 1u8 << tap_idx);
+        Ok(())
+    }
+
+    /// `capture_prefill_tap_into`로 수집한 `[rows, 5 * hidden]` BF16 탭을
+    /// 32행 슬라이스로 `fc → hidden_norm → 5L K/V` 링에 무손실 커밋한다.
+    pub fn commit_prefill_rows_from(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        start_pos: i64,
+        rows: usize,
+        concat_buf: u64,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows <= DFLASH_CAPTURE_ROWS {
+            return self.commit_rows(session, start_pos, rows);
+        }
+        if self.prefill_mask != 0x1f || self.prefill_rows < rows || concat_buf == 0 || self.fitq.is_none() {
+            self.prefill_rows = 0;
+            self.prefill_mask = 0;
+            return Ok(());
+        }
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        let base = self.scratch.as_raw();
+        let layout = self.layout;
+        let shape = self.weights.shape;
+        let hidden = layout.hidden;
+        let eps = DFLASH_RMS_EPS;
+        let theta = DFLASH_ROPE_THETA;
+        let cells = layout.ring_cells as i32;
+        let n_kv = shape.num_kv_heads as i32;
+        let head_dim = shape.head_dim as i32;
+        let ptr = |off: u64| -> u64 { base + off };
+        let row_concat_bytes = (5 * hidden * 2) as u64;
+        let fc = self.fitq.as_ref().unwrap().fc;
+        let hidden_norm = self.fitq.as_ref().unwrap().hidden_norm;
+
+        let mut off = 0usize;
+        while off < rows {
+            let sub = (rows - off).min(DFLASH_CAPTURE_ROWS);
+            let sub_pos = start_pos + off as i64;
+            let mut pos_bytes = vec![0u8; sub * 4];
+            for i in 0..sub {
+                let p = (sub_pos + i as i64) as i32;
+                pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+            }
+            session
+                .driver
+                .memcpy_h2d_async_at(ptr(layout.ctx_pos), &pos_bytes, &session.stream)?;
+            let sub_concat = concat_buf + off as u64 * row_concat_bytes;
+            self.fitq_linear_from_bf16(session, &fc, sub_concat, ptr(layout.ctx_dacc), sub)?;
+            {
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, ptr(layout.ctx_dacc));
+                set_ptr(&mut words, 1, hidden_norm);
+                set_ptr(&mut words, 2, 0);
+                set_ptr(&mut words, 3, ptr(layout.ctx_act_bf16));
+                set_i32(&mut words, 4, sub as i32);
+                set_i32(&mut words, 5, hidden as i32);
+                set_f32(&mut words, 6, eps);
+                Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [sub as u32, 1, 1], [256, 1, 1], &mut words, 7)?;
+            }
+            for l in 0..shape.layers as usize {
+                let (ak, av, knorm) = {
+                    let layer = &self.fitq.as_ref().unwrap().layers[l];
+                    (layer.attn_k, layer.attn_v, layer.k_norm)
+                };
+                self.fitq_linear_from_bf16(session, &ak, ptr(layout.ctx_act_bf16), ptr(layout.ctx_k), sub)?;
+                self.fitq_linear_from_bf16(session, &av, ptr(layout.ctx_act_bf16), ptr(layout.ctx_v), sub)?;
+                let ring_off = l as u64 * layout.ring_layer_bytes;
+                let k_ring = ptr(layout.ring_k + ring_off);
+                let v_ring = ptr(layout.ring_v + ring_off);
+                let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut words, 0, ptr(layout.ctx_k));
+                set_ptr(&mut words, 1, ptr(layout.ctx_v));
+                set_ptr(&mut words, 2, knorm);
+                set_ptr(&mut words, 3, k_ring);
+                set_ptr(&mut words, 4, v_ring);
+                set_ptr(&mut words, 5, ptr(layout.ctx_pos));
+                set_i32(&mut words, 6, sub as i32);
+                set_i32(&mut words, 7, n_kv);
+                set_i32(&mut words, 8, head_dim);
+                set_i32(&mut words, 9, cells);
+                set_f32(&mut words, 10, eps);
+                set_f32(&mut words, 11, theta);
+                Self::launch_dflash(session, MuseKernelId::DflashKvPrepare, [sub as u32, shape.num_kv_heads, 1], [shape.head_dim, 1, 1], &mut words, 12)?;
+            }
+            off += sub;
+        }
+        if start_pos == 0 || start_pos > self.ring_end || start_pos < self.ring_from {
+            self.ring_from = start_pos;
+        }
+        self.ring_end = start_pos + rows as i64;
+        self.prefill_rows = 0;
+        self.prefill_mask = 0;
         Ok(())
     }
 
