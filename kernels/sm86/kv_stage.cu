@@ -301,6 +301,64 @@ extern "C" __global__ void kv_commit_tree_path_kernel(
     }
 }
 
+// 52개 전체 층의 DDTree 수락 경로 KV 커밋을 단 1회 launch로 처리(52회 eager launch 제거).
+// 그리드: dim3(path_len, num_layers, 1), 블록: 256스레드.
+struct KvCommitLayerDesc {
+    const uint8_t* kv_scratch;
+    uint8_t* near_dst;
+    uint8_t* far_dst;
+    int32_t near_cells;
+    int32_t ring_cells;
+    int32_t is_swa;
+    int32_t pad;
+};
+
+extern "C" __global__ void kv_commit_tree_path_all_layers_kernel(
+    const KvCommitLayerDesc* __restrict__ descs,
+    const int32_t* __restrict__ path_nodes,
+    int32_t path_len,
+    int32_t num_layers,
+    int32_t start_pos,
+    int32_t cell_bytes
+) {
+    if (descs == nullptr || path_nodes == nullptr || path_len <= 0 || num_layers <= 0 ||
+        start_pos < 0 || cell_bytes <= 0 || (cell_bytes & 15) != 0) {
+        return;
+    }
+    const int32_t step = static_cast<int32_t>(blockIdx.x);
+    const int32_t layer = static_cast<int32_t>(blockIdx.y);
+    if (step >= path_len || layer >= num_layers) return;
+    const int32_t node = path_nodes[step];
+    if (node < 0) return;
+    const KvCommitLayerDesc d = descs[layer];
+    if (d.kv_scratch == nullptr) return;
+    const int32_t pos = start_pos + step;
+    const uint8_t* src =
+        d.kv_scratch + static_cast<int64_t>(node) * static_cast<int64_t>(cell_bytes);
+    uint4* dst = nullptr;
+    if (d.is_swa != 0) {
+        if (d.near_dst == nullptr || d.ring_cells <= 0) return;
+        const int32_t slot = pos % d.ring_cells;
+        dst = reinterpret_cast<uint4*>(
+            d.near_dst + static_cast<int64_t>(slot) * static_cast<int64_t>(cell_bytes));
+    } else if (pos < d.near_cells) {
+        if (d.near_dst == nullptr) return;
+        dst = reinterpret_cast<uint4*>(
+            d.near_dst + static_cast<int64_t>(pos) * static_cast<int64_t>(cell_bytes));
+    } else {
+        if (d.far_dst == nullptr) return;
+        dst = reinterpret_cast<uint4*>(
+            d.far_dst + static_cast<int64_t>(pos - d.near_cells) *
+                            static_cast<int64_t>(cell_bytes));
+    }
+    const uint4* src_vec = reinterpret_cast<const uint4*>(src);
+    const int32_t vec_per_cell = cell_bytes >> 4;
+    for (int32_t v = static_cast<int32_t>(threadIdx.x); v < vec_per_cell;
+         v += static_cast<int32_t>(blockDim.x)) {
+        dst[v] = src_vec[v];
+    }
+}
+
 // 레고 KV SWA 꼬리 Pre-RoPE FP16 K 재회전 + INT8 양자화 + 링버퍼 복원.
 // 그리드: dim3(ceil(num_rows / warps_per_block), num_heads)
 // 블록: 256스레드(워프 8개), 동적 공유 메모리 = warps * head_dim * sizeof(float).

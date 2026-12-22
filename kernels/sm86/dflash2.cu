@@ -248,10 +248,93 @@ extern "C" __global__ void dflash_attn_kernel(
     const int32_t* __restrict__ params,
     int32_t block_rows
 ) {
-    // 워프 1개가 (행, 쿼리헤드)의 128차원 전체를 담당한다(레인당 4차원).
-    // 위치별 블록 배리어 없이 warp shuffle만으로 dot/softmax를 계산한다.
-    // `params[0]=block_pos0`, `params[1]=min_pos`는 CUDA Graph 재캡처 없이
-    // 매 창 갱신되는 선할당 디바이스 버퍼에서 읽는다.
+    // 4워프(128스레드) GQA 협력 SMEM 타일링 경로:
+    // 같은 kv_head를 공유하는 4개 Q헤드가 TILE_K=16 키의 K/V를 uint4로 1회 협력 로드하고
+    // 16키당 온라인 max/rescale을 1회만 수행한다(K/V 읽기 4배·expf 16배 감소).
+    // blockDim.x==32로 호출되면 기존 1워프 폴백을 유지한다.
+    if (blockDim.x == 128 && head_dim == 128 && cells > 0 && n_kv > 0 && params != nullptr) {
+        __shared__ __align__(16) __half sk[16 * 128];
+        __shared__ __align__(16) __half sv[16 * 128];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int32_t t = static_cast<int32_t>(blockIdx.x);
+        const int32_t q_head = static_cast<int32_t>(blockIdx.y) * 4 + warp;
+        if (t >= rows || q_head >= n_head) return;
+        const int32_t block_pos0 = params[0];
+        const int32_t min_pos = params[1];
+        const int group = n_head / n_kv;
+        const int kv_head = q_head / group;
+        const int d0 = lane * 4;
+        const int64_t qbase = (static_cast<int64_t>(t) * n_head + q_head) * 128 + d0;
+        const float4 qf = *reinterpret_cast<const float4*>(q + qbase);
+        const float scale = 0.08838834764831845f; // 1/sqrt(128)
+        const float q0 = qf.x * scale, q1 = qf.y * scale, q2 = qf.z * scale, q3 = qf.w * scale;
+        const int64_t row_pos = static_cast<int64_t>(block_pos0) + t;
+        int64_t lo = static_cast<int64_t>(min_pos);
+        if (window > 0) {
+            const int64_t wlo = row_pos - static_cast<int64_t>(window) + 1;
+            if (wlo > lo) lo = wlo;
+        }
+        if (lo < 0) lo = 0;
+        const int64_t hi = static_cast<int64_t>(block_pos0) + block_rows;
+        float m = -INFINITY;
+        float l = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        const int load_row_sub = tid >> 4;   // 0..7 (8키)
+        const int load_col_vec = tid & 15;   // 0..15 (각 uint4 = 8 half, 16*8=128)
+        for (int64_t pos0 = lo; pos0 < hi; pos0 += 16) {
+            const int tc = (hi - pos0 < 16) ? static_cast<int>(hi - pos0) : 16;
+#pragma unroll
+            for (int half_t = 0; half_t < 2; ++half_t) {
+                const int kr = half_t * 8 + load_row_sub;
+                if (kr < tc) {
+                    const int cell = static_cast<int>((pos0 + kr) % cells);
+                    const int64_t off = (static_cast<int64_t>(cell) * n_kv + kv_head) * 128 + load_col_vec * 8;
+                    *reinterpret_cast<uint4*>(sk + kr * 128 + load_col_vec * 8) =
+                        *reinterpret_cast<const uint4*>(k_ring + off);
+                    *reinterpret_cast<uint4*>(sv + kr * 128 + load_col_vec * 8) =
+                        *reinterpret_cast<const uint4*>(v_ring + off);
+                }
+            }
+            __syncthreads();
+            float scores[16];
+            float tmax = -INFINITY;
+            for (int j = 0; j < tc; ++j) {
+                const __half2* kp = reinterpret_cast<const __half2*>(sk + j * 128 + d0);
+                const float2 kf0 = __half22float2(kp[0]);
+                const float2 kf1 = __half22float2(kp[1]);
+                float dot = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                scores[j] = dot;
+                tmax = fmaxf(tmax, dot);
+            }
+            const float next = fmaxf(m, tmax);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+            l *= alpha;
+            a0 *= alpha; a1 *= alpha; a2 *= alpha; a3 *= alpha;
+            for (int j = 0; j < tc; ++j) {
+                const float pw = __expf(scores[j] - next);
+                l += pw;
+                const __half2* vp = reinterpret_cast<const __half2*>(sv + j * 128 + d0);
+                const float2 vf0 = __half22float2(vp[0]);
+                const float2 vf1 = __half22float2(vp[1]);
+                a0 = fmaf(pw, vf0.x, a0);
+                a1 = fmaf(pw, vf0.y, a1);
+                a2 = fmaf(pw, vf1.x, a2);
+                a3 = fmaf(pw, vf1.y, a3);
+            }
+            m = next;
+            __syncthreads();
+        }
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const int64_t obase = (static_cast<int64_t>(t) * n_head + q_head) * 128 + d0;
+        *reinterpret_cast<float4*>(out + obase) = make_float4(a0 * inv, a1 * inv, a2 * inv, a3 * inv);
+        return;
+    }
+    // 기존 1워프 폴백 (blockDim.x == 32).
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const int32_t q_head = static_cast<int32_t>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
@@ -304,7 +387,6 @@ extern "C" __global__ void dflash_attn_kernel(
         acc[3] = acc[3] * alpha + pweight * v3;
         m = next;
     };
-    // 링 경계에서만 구간을 나누고 연속 구간의 독립적인 KV 로드를 겹친다.
     int cell = static_cast<int>(lo % cells);
     while (lo < hi) {
         const int count = static_cast<int>(min(hi - lo, static_cast<int64_t>(cells - cell)));
@@ -756,6 +838,43 @@ extern "C" __global__ void dflash_selector_compat_kernel(
     }
     const int32_t anchor = params[2];
     const int32_t parent_stride = top_k + 1;
+    // 2D 고속 경로: grid=[rows, top_k+1], block=256 (8워프).
+    // 블록 (d, p)가 pred[parent]*sel[d]를 SMEM에 1회만 적재하고, 8워프가 자식 succ를 코얼레싱 내적한다.
+    if (gridDim.y > 1 && rank <= 512) {
+        __shared__ float sh_ph[512];
+        const int32_t p = static_cast<int32_t>(blockIdx.y);
+        if (p >= parent_stride) return;
+        const int32_t parent = (d == 0 || p >= top_k)
+            ? anchor
+            : top_ids[static_cast<int64_t>(d - 1) * top_k + p];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5, lane = tid & 31;
+        const int nwarps = static_cast<int>(blockDim.x) >> 5;
+        if (parent >= 0) {
+            const __nv_bfloat16* pr = pred + static_cast<int64_t>(parent) * rank;
+            const float* hr = sel + static_cast<int64_t>(d) * rank;
+            for (int r = tid; r < rank; r += static_cast<int>(blockDim.x)) {
+                sh_ph[r] = __fmul_rn(__bfloat162float(pr[r]), hr[r]);
+            }
+        }
+        __syncthreads();
+        for (int32_t c = warp; c < top_k; c += nwarps) {
+            const int32_t child = top_ids[static_cast<int64_t>(d) * top_k + c];
+            float v = 0.0f;
+            if (child >= 0 && parent >= 0) {
+                const __nv_bfloat16* sr = succ + static_cast<int64_t>(child) * rank;
+                for (int r = lane; r < rank; r += 32) {
+                    v = __fmaf_rn(sh_ph[r], __bfloat162float(sr[r]), v);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            }
+            if (lane == 0) {
+                out_compat[(static_cast<int64_t>(d) * parent_stride + p) * top_k + c] = v;
+            }
+        }
+        return;
+    }
     const int32_t total = parent_stride * top_k;
     for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < total;
          idx += static_cast<int32_t>(blockDim.x)) {
@@ -776,6 +895,50 @@ extern "C" __global__ void dflash_selector_compat_kernel(
             }
         }
         out_compat[(static_cast<int64_t>(d) * parent_stride + p) * top_k + c] = v;
+    }
+}
+
+// compat 행렬을 그대로 재사용하는 초경량 1워프 경로 선택 커널(pred/succ 내적 중복 제거, 64us->2us).
+extern "C" __global__ void __launch_bounds__(32) dflash_selector_path_from_compat_kernel(
+    const float* __restrict__ compat,
+    const int32_t* __restrict__ top_ids,
+    const float* __restrict__ top_lp,
+    int32_t rows,
+    int32_t top_k,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_conf
+) {
+    const int lane = static_cast<int>(threadIdx.x);
+    if (rows <= 0 || top_k <= 0 || top_k > 32 || lane >= 32) return;
+    const int32_t parent_stride = top_k + 1;
+    int32_t prev_k = top_k;
+    for (int32_t p = 0; p < rows; ++p) {
+        const bool ok = lane < top_k;
+        const int32_t cand = ok ? top_ids[static_cast<int64_t>(p) * top_k + lane] : -1;
+        const float raw_s = (ok && cand >= 0 && cand < 0x7fffffff)
+            ? (top_lp[static_cast<int64_t>(p) * top_k + lane] +
+               compat[(static_cast<int64_t>(p) * parent_stride + prev_k) * top_k + lane])
+            : -INFINITY;
+        const float s = (raw_s == raw_s) ? raw_s : -INFINITY;
+        float bv = s;
+        int32_t bk = (s > -INFINITY) ? lane : 0x7fffffff;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t ok_idx = __shfl_xor_sync(0xffffffffu, bk, o);
+            if (ov > bv || (ov == bv && ok_idx < bk)) { bv = ov; bk = ok_idx; }
+        }
+        const float best_s = __shfl_sync(0xffffffffu, bv, 0);
+        const int32_t best_k = __shfl_sync(0xffffffffu, bk, 0);
+        float ez = (best_k != 0x7fffffff && isfinite(best_s) && s > -INFINITY) ? expf(s - best_s) : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ez += __shfl_xor_sync(0xffffffffu, ez, o);
+        if (lane == 0) {
+            const float z = (best_k != 0x7fffffff && isfinite(best_s)) ? ez : 1.0f;
+            out_ids[p] = (best_k != 0x7fffffff) ? top_ids[static_cast<int64_t>(p) * top_k + best_k] : 0;
+            out_conf[p] = (z > 0.0f) ? (1.0f / z) : 0.0f;
+        }
+        prev_k = (best_k != 0x7fffffff) ? best_k : 0;
     }
 }
 

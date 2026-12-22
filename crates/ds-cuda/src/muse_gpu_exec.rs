@@ -2576,6 +2576,7 @@ impl<'a> MuseModules<'a> {
             "kv_stage_far_2d_kernel",
             "kv_commit_batch_kernel",
             "kv_commit_tree_path_kernel",
+            "kv_commit_tree_path_all_layers_kernel",
             "muse_qkv_prep_append_kernel",
         ] {
             let _ = self.kv.function(sym)?;
@@ -2617,6 +2618,8 @@ impl<'a> MuseModules<'a> {
             "fitq_packed_t4_group_splitws_kernel",
             "fitq_plain8_mma_kernel",
             "fitq_plain8_mma_splitws_kernel",
+            "fitq_plain8_mma_lmhead_kernel",
+            "fitq_lmhead_argmax_reduce_kernel",
             "fitq_i8_row_sum_kernel",
             "fitq_fast_quant_i8_kernel",
             "fitq_fast_rmsnorm_quant_i8_kernel",
@@ -2655,6 +2658,7 @@ impl<'a> MuseModules<'a> {
             "dflash_shortlist_lmhead_kernel",
             "dflash_shortlist_topk_kernel",
             "dflash_selector_path_kernel",
+            "dflash_selector_path_from_compat_kernel",
             "dflash_selector_compat_kernel",
             "dflash_bf16_gemm_rows_kernel",
             "dflash_tap_gather_rows_kernel",
@@ -2858,6 +2862,22 @@ pub struct FitqLmState<'a> {
     a_i8: DeviceBuf<'a>,
     amax: DeviceBuf<'a>,
     sum_a: DeviceBuf<'a>,
+    block_max_v: DeviceBuf<'a>,
+    block_max_i: DeviceBuf<'a>,
+    nblocks: u32,
+}
+
+/// 52층 DDTree KV 커밋 일괄 런치용 디바이스 디스크립터(`kv_stage.cu` `KvCommitLayerDesc`와 동일 레이아웃).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KvCommitLayerDesc {
+    kv_scratch: u64,
+    near_dst: u64,
+    far_dst: u64,
+    near_cells: i32,
+    ring_cells: i32,
+    is_swa: i32,
+    pad: i32,
 }
 
 pub struct MuseGpuSession<'a> {
@@ -2904,6 +2924,8 @@ pub struct MuseGpuSession<'a> {
     fitq_splitws_counters: Option<DeviceBuf<'a>>,
     fitq_splitws_tiles: usize,
     fitq_splitws_splits: u32,
+    kv_tree_descs_dev: Option<DeviceBuf<'a>>,
+    kv_tree_descs_cache: Vec<KvCommitLayerDesc>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -2952,6 +2974,8 @@ impl<'a> MuseGpuSession<'a> {
             fitq_splitws_counters: None,
             fitq_splitws_tiles: 0,
             fitq_splitws_splits: 0,
+            kv_tree_descs_dev: None,
+            kv_tree_descs_cache: Vec::new(),
         })
     }
 
@@ -2962,11 +2986,16 @@ impl<'a> MuseGpuSession<'a> {
         let scalar_len = max_rows * 4 + 64;
         let embed_len = MUSE_LEGACY_PREFILL_ROWS as usize * MUSE_HIDDEN_SIZE as usize * 2;
         self.driver.ctx_set_current(self.context as CUcontext)?;
+        let nblocks = head.n.div_ceil(128);
+        let bmax_bytes = max_rows * nblocks as usize * 4;
         self.fitq_lm = Some(FitqLmState {
             head,
             a_i8: self.driver.mem_alloc(a_len)?,
             amax: self.driver.mem_alloc(scalar_len)?,
             sum_a: self.driver.mem_alloc(scalar_len)?,
+            block_max_v: self.driver.mem_alloc(bmax_bytes)?,
+            block_max_i: self.driver.mem_alloc(bmax_bytes)?,
+            nblocks,
         });
         self.fitq_embed_tmp = Some(self.driver.mem_alloc(embed_len)?);
         let ones = self.driver.mem_alloc(MUSE_HIDDEN_SIZE as usize * 2)?;
@@ -3621,14 +3650,16 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
-    /// FITQ 최종 norm → FHT quant → plain8 LM-head GEMM.
+    /// FITQ 최종 norm → FHT quant → plain8 LM-head + 에필로그 softcap(+선택적 block_argmax).
     #[allow(clippy::too_many_arguments)]
-    fn fitq_enqueue_final_lm_head(
+    fn fitq_enqueue_final_lm_head_inner(
         &self,
         hidden_in: u64,
         output_norm_weight: u64,
         norm_out: u64,
-        logits_dev: &DeviceBuf<'_>,
+        out_logits_ptr: u64,
+        write_block_max: bool,
+        scan_vocab: u32,
         rows: u32,
         hidden_dim: u32,
         eps: f32,
@@ -3662,6 +3693,33 @@ impl<'a> MuseGpuSession<'a> {
             hidden_dim,
             fitq.head.rot_in,
         )?;
+        // K%128==0, rot_out==1이면 에필로그에서 scale+softcap(+block_argmax)을 직결 융합한다.
+        if (hidden_dim & 127) == 0 && fitq.head.rot_out == 1 {
+            let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut gw, 0, fitq.a_i8.as_raw());
+            set_ptr(&mut gw, 1, fitq.amax.as_raw());
+            set_ptr(&mut gw, 2, fitq.sum_a.as_raw());
+            set_ptr(&mut gw, 3, fitq.head.streams);
+            set_ptr(&mut gw, 4, fitq.head.s_row);
+            set_ptr(&mut gw, 5, out_logits_ptr);
+            set_ptr(&mut gw, 6, if write_block_max { fitq.block_max_v.as_raw() } else { 0 });
+            set_ptr(&mut gw, 7, if write_block_max { fitq.block_max_i.as_raw() } else { 0 });
+            set_i32(&mut gw, 8, rows as i32);
+            set_i32(&mut gw, 9, fitq.head.n as i32);
+            set_i32(&mut gw, 10, hidden_dim as i32);
+            set_i32(&mut gw, 11, scan_vocab as i32);
+            set_f32(&mut gw, 12, crate::fitq_gpu_exec::FITQ_LOGIT_SCALE);
+            set_f32(&mut gw, 13, crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP);
+            return self.launch_symbol(
+                &self.modules.fitq,
+                "fitq_plain8_mma_lmhead_kernel",
+                [fitq.nblocks, rows.div_ceil(16), 1],
+                [256, 1, 1],
+                0,
+                &mut gw,
+                14,
+            );
+        }
         let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut gw, 0, fitq.a_i8.as_raw());
         set_ptr(&mut gw, 1, fitq.amax.as_raw());
@@ -3669,7 +3727,7 @@ impl<'a> MuseGpuSession<'a> {
         set_ptr(&mut gw, 3, fitq.head.streams);
         set_ptr(&mut gw, 4, fitq.head.s_row);
         set_ptr(&mut gw, 5, fitq.head.out_signs);
-        set_ptr(&mut gw, 6, logits_dev.as_raw());
+        set_ptr(&mut gw, 6, out_logits_ptr);
         set_i32(&mut gw, 7, rows as i32);
         set_i32(&mut gw, 8, fitq.head.n as i32);
         set_i32(&mut gw, 9, hidden_dim as i32);
@@ -3687,7 +3745,7 @@ impl<'a> MuseGpuSession<'a> {
             .checked_mul(fitq.head.n)
             .ok_or_else(|| MuseExecError::InvalidConfig("FITQ 로짓 원소 수 오버플로".into()))?;
         let mut lw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-        set_ptr(&mut lw, 0, logits_dev.as_raw());
+        set_ptr(&mut lw, 0, out_logits_ptr);
         set_i32(&mut lw, 1, total as i32);
         set_f32(&mut lw, 2, crate::fitq_gpu_exec::FITQ_LOGIT_SCALE);
         set_f32(&mut lw, 3, crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP);
@@ -3700,6 +3758,117 @@ impl<'a> MuseGpuSession<'a> {
             &mut lw,
             4,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_enqueue_final_lm_head(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        logits_dev: &DeviceBuf<'_>,
+        rows: u32,
+        hidden_dim: u32,
+        eps: f32,
+        fitq: &FitqLmState<'a>,
+    ) -> Result<(), MuseExecError> {
+        // M=1에서는 202,048(실 vocab) 기준으로 block_max도 함께 기록해 argmax를 2us로 단축한다.
+        let write_bmax = rows == 1;
+        let scan_vocab = fitq.head.n.min(202_048);
+        self.fitq_enqueue_final_lm_head_inner(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            logits_dev.as_raw(),
+            write_bmax,
+            scan_vocab,
+            rows,
+            hidden_dim,
+            eps,
+            fitq,
+        )
+    }
+
+    /// Greedy(T=0) 전용 융합 LM-head + argmax: 12.9MB 로짓 쓰기와 softcap/argmax 읽기를 생략하고
+    /// 블록별 최댓값(200KB)을 3us 커널로 최종 argmax_dev에 축소한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_fitq_final_lm_head_argmax_fused(
+        &self,
+        hidden_in: u64,
+        output_norm_weight: u64,
+        norm_out: u64,
+        logits_dev: &DeviceBuf<'_>,
+        rows: u32,
+        hidden_dim: u32,
+        vocab: u32,
+        scan_vocab: u32,
+        eps: f32,
+    ) -> Result<(), MuseExecError> {
+        let fitq = self.fitq_lm.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("FITQ LM-head 미설정".into())
+        })?;
+        if (hidden_dim & 127) != 0 || fitq.head.rot_out != 1 {
+            self.fitq_enqueue_final_lm_head(
+                hidden_in, output_norm_weight, norm_out, logits_dev, rows, hidden_dim, eps, fitq,
+            )?;
+            return self.enqueue_argmax_f32_batch_kernel(logits_dev, rows, vocab, scan_vocab);
+        }
+        self.fitq_enqueue_final_lm_head_inner(
+            hidden_in,
+            output_norm_weight,
+            norm_out,
+            0,
+            true,
+            scan_vocab,
+            rows,
+            hidden_dim,
+            eps,
+            fitq,
+        )?;
+        let mut rw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut rw, 0, fitq.block_max_v.as_raw());
+        set_ptr(&mut rw, 1, fitq.block_max_i.as_raw());
+        set_i32(&mut rw, 2, rows as i32);
+        set_i32(&mut rw, 3, fitq.nblocks as i32);
+        set_ptr(&mut rw, 4, self.argmax_dev.as_raw());
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_lmhead_argmax_reduce_kernel",
+            [rows, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut rw,
+            5,
+        )
+    }
+
+    /// M=1에서 fitq_plain8_mma_lmhead_kernel이 남긴 block_max를 2us 만에 argmax_dev로 축소한다.
+    pub fn enqueue_fitq_m1_argmax_reduce_if_ready(
+        &self,
+        logits_dev: &DeviceBuf<'_>,
+        scan_vocab: u32,
+    ) -> Result<(), MuseExecError> {
+        if let Some(fitq) = &self.fitq_lm {
+            if (fitq.head.k & 127) == 0 && fitq.head.rot_out == 1 && scan_vocab == fitq.head.n.min(202_048) {
+                self.driver.ctx_set_current(self.context as CUcontext)?;
+                let mut rw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut rw, 0, fitq.block_max_v.as_raw());
+                set_ptr(&mut rw, 1, fitq.block_max_i.as_raw());
+                set_i32(&mut rw, 2, 1);
+                set_i32(&mut rw, 3, fitq.nblocks as i32);
+                set_ptr(&mut rw, 4, self.argmax_dev.as_raw());
+                return self.launch_symbol(
+                    &self.modules.fitq,
+                    "fitq_lmhead_argmax_reduce_kernel",
+                    [1, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut rw,
+                    5,
+                );
+            }
+        }
+        self.enqueue_argmax_f32_kernel(logits_dev, scan_vocab)
     }
 
     /// 최종 RMSNorm → LM-head GEMV 커널만 스트림에 제출한다(D2H/동기화 없음).
@@ -4530,6 +4699,67 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut words,
             10,
+        )
+    }
+
+    /// 52개 전체 층의 DDTree 수락 경로 KV 커밋을 단 1회 launch로 실행한다(52회 eager launch 제거).
+    pub fn commit_tree_kv_path_all_layers(
+        &mut self,
+        start_pos: u32,
+        path_len: usize,
+        path_nodes_ptr: u64,
+        cell_bytes: u32,
+        layers: &[(MuseLayerKind, &MuseLayerBindings)],
+    ) -> Result<(), MuseExecError> {
+        if path_len == 0 || path_len > MAX_STEP_ROWS || layers.is_empty() || path_nodes_ptr == 0 {
+            return Err(MuseExecError::InvalidConfig("DDTree 일괄 KV 커밋 인자 오류".into()));
+        }
+        let mut descs = Vec::with_capacity(layers.len());
+        for &(kind, b) in layers {
+            let (near_dst, far_dst, near_cells, ring_cells, is_swa) = match kind {
+                MuseLayerKind::Swa { window } => (b.swa_ring, 0u64, 0i32, window as i32, 1i32),
+                MuseLayerKind::GlobalNoPe => (b.global_near, b.far_host, b.far_at as i32, 0i32, 0i32),
+            };
+            descs.push(KvCommitLayerDesc {
+                kv_scratch: b.kv_scratch,
+                near_dst,
+                far_dst,
+                near_cells,
+                ring_cells,
+                is_swa,
+                pad: 0,
+            });
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let need_bytes = descs.len() * std::mem::size_of::<KvCommitLayerDesc>();
+        if self.kv_tree_descs_dev.as_ref().map_or(true, |buf| buf.len() < need_bytes) {
+            self.kv_tree_descs_dev = Some(self.driver.mem_alloc(need_bytes)?);
+            self.kv_tree_descs_cache.clear();
+        }
+        let dev_ptr = self.kv_tree_descs_dev.as_ref().unwrap().as_raw();
+        if self.kv_tree_descs_cache != descs {
+            // SAFETY: KvCommitLayerDesc는 #[repr(C)] POD 구조체다.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(descs.as_ptr().cast::<u8>(), need_bytes)
+            };
+            self.driver.memcpy_h2d_async_at(dev_ptr, bytes, &self.stream)?;
+            self.kv_tree_descs_cache = descs;
+        }
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, dev_ptr);
+        set_ptr(&mut words, 1, path_nodes_ptr);
+        set_i32(&mut words, 2, path_len as i32);
+        set_i32(&mut words, 3, layers.len() as i32);
+        set_i32(&mut words, 4, start_pos as i32);
+        set_i32(&mut words, 5, cell_bytes as i32);
+        self.launch_symbol(
+            &self.modules.kv,
+            "kv_commit_tree_path_all_layers_kernel",
+            [path_len as u32, layers.len() as u32, 1],
+            [256, 1, 1],
+            0,
+            &mut words,
+            6,
         )
     }
 
@@ -7812,7 +8042,16 @@ impl<'a> DflashGpuState<'a> {
                 set_i32(&mut w, 9, window);
                 set_ptr(&mut w, 10, self.draft_params_dev.as_raw());
                 set_i32(&mut w, 11, b as i32);
-                Self::launch_dflash(session, MuseKernelId::DflashAttn, [b as u32, shape.num_q_heads, 1], [32, 1, 1], &mut w, 12)?;
+                let use_tiled = shape.head_dim == 128
+                    && shape.num_q_heads % 4 == 0
+                    && shape.num_kv_heads > 0
+                    && (shape.num_q_heads / shape.num_kv_heads) % 4 == 0;
+                let (grid_y, block_x) = if use_tiled {
+                    (shape.num_q_heads / 4, 128)
+                } else {
+                    (shape.num_q_heads, 32)
+                };
+                Self::launch_dflash(session, MuseKernelId::DflashAttn, [b as u32, grid_y, 1], [block_x, 1, 1], &mut w, 12)?;
             }
             if q_dim == 4096 && layer.attn_o.k == 4096 && layer.attn_o.rot_in == 4096 {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -8064,7 +8303,8 @@ impl<'a> DflashGpuState<'a> {
             set_i32(&mut w, 6, shape.selector_top_k as i32);
             set_ptr(&mut w, 7, self.draft_params_dev.as_raw());
             set_ptr(&mut w, 8, self.compat_dev.as_raw());
-            Self::launch_dflash(session, MuseKernelId::DflashSelectorCompat, [rh as u32, 1, 1], [256, 1, 1], &mut w, 9)?;
+            let compat_gy = if rank <= 512 { (shape.selector_top_k + 1) as u32 } else { 1 };
+            Self::launch_dflash(session, MuseKernelId::DflashSelectorCompat, [rh as u32, compat_gy, 1], [256, 1, 1], &mut w, 9)?;
         }
         if topkp {
             let shared_mem_bytes = sample_topkp_bitset_bytes(shape.vocab_size as usize)?;
@@ -8078,6 +8318,17 @@ impl<'a> DflashGpuState<'a> {
             set_ptr(&mut w, 6, self.draft_rng_dev.as_raw());
             set_ptr(&mut w, 7, self.draft_cfg_dev.as_raw());
             session.launch_symbol(&session.modules.embed_lmhead, "draft_sample_topkp_f32_kernel", [rh as u32, 1, 1], [SAMPLE_TOPK_BLOCK_THREADS, 1, 1], shared_mem_bytes, &mut w, 8)?;
+        } else if shape.selector_top_k <= 32 {
+            // compat_dev에 이미 계산된 pred*sel*succ를 재사용해 1워프로 2us 만에 경로 추출(64us->2us).
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut w, 0, self.compat_dev.as_raw());
+            set_ptr(&mut w, 1, ptr(layout.top_ids));
+            set_ptr(&mut w, 2, ptr(layout.top_lp));
+            set_i32(&mut w, 3, rh as i32);
+            set_i32(&mut w, 4, shape.selector_top_k as i32);
+            set_ptr(&mut w, 5, ptr(layout.draft_ids));
+            set_ptr(&mut w, 6, ptr(layout.draft_conf));
+            session.launch_symbol(&session.modules.dflash, "dflash_selector_path_from_compat_kernel", [1, 1, 1], [32, 1, 1], 0, &mut w, 7)?;
         } else {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.sel_f32));

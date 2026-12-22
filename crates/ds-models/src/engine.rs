@@ -2845,7 +2845,7 @@ fn run_muse_gpu_token(
                     match sample_mode {
                         GpuSampleMode::Argmax => {
                             session
-                                .enqueue_argmax_f32_kernel(logits_dev, sample_vocab)
+                                .enqueue_fitq_m1_argmax_reduce_if_ready(logits_dev, sample_vocab)
                                 .map_err(|err| format!("Muse GPU argmax 커널 실패: {err}"))?;
                             let token_id = session
                                 .read_argmax_token_and_sync()
@@ -3275,27 +3275,32 @@ fn run_muse_gpu_spec_window(
                             }
                         }
                     }
-                    session.enqueue_final_norm_and_lm_head_batch_kernels(
-                        bindings0.attn_norm_in,
-                        output_norm_ptr,
-                        bindings0.attn_norm_out,
-                        lm_head_ptr,
-                        lm_head_scales_ptr,
-                        logits_dev,
-                        rows,
-                        hidden_dim,
-                        vocab,
-                        bindings0.eps,
-                        lm_head_tensor_scale,
-                    )?;
                     if greedy_argmax {
-                        session.enqueue_argmax_f32_batch_kernel(
+                        session.enqueue_fitq_final_lm_head_argmax_fused(
+                            bindings0.attn_norm_in,
+                            output_norm_ptr,
+                            bindings0.attn_norm_out,
                             logits_dev,
                             rows,
+                            hidden_dim,
                             vocab,
                             sample_vocab,
+                            bindings0.eps,
                         )?;
                     } else {
+                        session.enqueue_final_norm_and_lm_head_batch_kernels(
+                            bindings0.attn_norm_in,
+                            output_norm_ptr,
+                            bindings0.attn_norm_out,
+                            lm_head_ptr,
+                            lm_head_scales_ptr,
+                            logits_dev,
+                            rows,
+                            hidden_dim,
+                            vocab,
+                            bindings0.eps,
+                            lm_head_tensor_scale,
+                        )?;
                         session.enqueue_topkp_sample_verify_kernel(
                             logits_dev,
                             token_ids_dev,
@@ -3845,27 +3850,32 @@ fn run_muse_gpu_tree_window(
                             }
                         }
                     }
-                    session.enqueue_final_norm_and_lm_head_batch_kernels(
-                        bindings0.attn_norm_in,
-                        output_norm_ptr,
-                        bindings0.attn_norm_out,
-                        lm_head_ptr,
-                        lm_head_scales_ptr,
-                        logits_dev,
-                        rows as u32,
-                        hidden_dim,
-                        vocab,
-                        bindings0.eps,
-                        lm_head_tensor_scale,
-                    )?;
                     if greedy_argmax {
-                        session.enqueue_argmax_f32_batch_kernel(
+                        session.enqueue_fitq_final_lm_head_argmax_fused(
+                            bindings0.attn_norm_in,
+                            output_norm_ptr,
+                            bindings0.attn_norm_out,
                             logits_dev,
                             rows as u32,
+                            hidden_dim,
                             vocab,
                             sample_vocab,
+                            bindings0.eps,
                         )?;
                     } else {
+                        session.enqueue_final_norm_and_lm_head_batch_kernels(
+                            bindings0.attn_norm_in,
+                            output_norm_ptr,
+                            bindings0.attn_norm_out,
+                            lm_head_ptr,
+                            lm_head_scales_ptr,
+                            logits_dev,
+                            rows as u32,
+                            hidden_dim,
+                            vocab,
+                            bindings0.eps,
+                            lm_head_tensor_scale,
+                        )?;
                         session.enqueue_tree_topk_kernel(
                             logits_dev,
                             rows as u32,
@@ -4108,6 +4118,7 @@ fn run_muse_gpu_tree_window(
     commit_dflash_rows_path_device(gpu, position, path_len, path_indices_ptr, rows)?;
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
         .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    let mut layer_bindings = Vec::with_capacity(MUSE_NUM_LAYERS as usize);
     for layer in 0..MUSE_NUM_LAYERS {
         let layer_plan = MuseLayerPlan::from_index(layer);
         let bindings = if layer == 0 {
@@ -4115,20 +4126,32 @@ fn run_muse_gpu_tree_window(
         } else {
             compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
         };
-        gpu.session
-            .commit_tree_kv_path_device(
-                layer_plan.kind,
-                position,
-                path_len,
-                path_indices_ptr,
-                cell_bytes,
-                &bindings,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!(
-                    "Muse DDTree KV 커밋 레이어 {layer} 실패: {err}"
-                ))
-            })?;
+        layer_bindings.push((layer_plan.kind, bindings));
+    }
+    let layer_refs: Vec<_> = layer_bindings.iter().map(|(k, b)| (*k, b)).collect();
+    if let Err(err) = gpu.session.commit_tree_kv_path_all_layers(
+        position,
+        path_len,
+        path_indices_ptr,
+        cell_bytes,
+        &layer_refs,
+    ) {
+        for (layer, &(kind, ref bindings)) in layer_bindings.iter().enumerate() {
+            gpu.session
+                .commit_tree_kv_path_device(
+                    kind,
+                    position,
+                    path_len,
+                    path_indices_ptr,
+                    cell_bytes,
+                    bindings,
+                )
+                .map_err(|e| {
+                    EngineError::Gpu(format!(
+                        "Muse DDTree KV 커밋 레이어 {layer} 실패(일괄 {err}): {e}"
+                    ))
+                })?;
+        }
     }
     gpu.precomputed_token = Some(verified.bonus_token);
     Ok(Some((verified, path_len)))

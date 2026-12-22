@@ -2124,6 +2124,226 @@ extern "C" __global__ void fitq_plain8_mma_splitws_kernel(
                                      workspace, counters);
 }
 
+// plain8 LM-head + 에필로그 scale/softcap + 선택적 블록별 argmax 직결 융합 커널 (K%128==0, rot_out=1).
+// - out != nullptr이면 softcap 적용 완료된 로짓을 1회만 기록(fitq_logit_scale_softcap_kernel 25.8MB 왕복 제거).
+// - block_max_v/i != nullptr이면 각 128열 블록의 (최댓값, ID)를 워프 셔플로 바로 기록하며,
+//   out == nullptr인 Greedy(T=0)에서는 12.9MB 로짓 쓰기와 전체 로짓 argmax 읽기를 모두 생략한다.
+extern "C" __global__ void fitq_plain8_mma_lmhead_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row,
+    float* __restrict__ out,
+    float* __restrict__ block_max_v,
+    uint32_t* __restrict__ block_max_i,
+    int M, int N, int K, int vocab,
+    float logit_scale, float logit_cap
+) {
+    __shared__ FitqPlain128Smem sm;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int n0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 16;
+    const int num = K >> 7;
+
+    if (tid < 16) {
+        const int r = m0 + tid;
+        if (r < M) {
+            sm.scale[tid] = (amax[r] / 127.0f) / 256.0f;
+            sm.suma[tid] = sum_a[r];
+        } else {
+            sm.scale[tid] = 0.0f;
+            sm.suma[tid] = 0;
+        }
+    }
+    if (tid < 128) {
+        const int gn = n0 + tid;
+        sm.srow[tid] = (gn < N) ? __half2float(__ushort_as_half(s_row[gn])) : 0.0f;
+    }
+
+    const int chunk = lane & 7;
+    const int lane_row = lane >> 3;
+    const int brow0 = warp * 16 + lane_row;
+    const bool bvalid0 = (n0 + brow0 < N);
+    const bool bvalid1 = (n0 + brow0 + 4 < N);
+    const bool bvalid2 = (n0 + brow0 + 8 < N);
+    const bool bvalid3 = (n0 + brow0 + 12 < N);
+    const uint8_t* bsrc0 = bvalid0 ? u8 + (size_t)(n0 + brow0) * K + (chunk << 4) : u8;
+    const uint8_t* bsrc1 = bvalid1 ? u8 + (size_t)(n0 + brow0 + 4) * K + (chunk << 4) : u8;
+    const uint8_t* bsrc2 = bvalid2 ? u8 + (size_t)(n0 + brow0 + 8) * K + (chunk << 4) : u8;
+    const uint8_t* bsrc3 = bvalid3 ? u8 + (size_t)(n0 + brow0 + 12) * K + (chunk << 4) : u8;
+    const uint32_t bdst0 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 0) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+    const uint32_t bdst1 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 4) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+    const uint32_t bdst2 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 8) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+    const uint32_t bdst3 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 12) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+
+    const bool a_active = tid < 128;
+    const int arow = tid >> 3;
+    const int achunk = tid & 7;
+    const bool a_tile_ok = a_active && (m0 + arow < M);
+    const int8_t* a_src = a_tile_ok ? a + (size_t)(m0 + arow) * K + (achunk << 4) : a;
+    const uint32_t a_dst_base = fitq_smem_u32(&sm.u.p.A[0][0]) +
+        (uint32_t)(arow * FitqPlain128Smem::A_ROW_BYTES +
+                   (achunk >> 1) * FitqPlain128Smem::A_SEG_BYTES +
+                   (achunk & 1) * 16);
+
+    int issue_s = 0;
+    auto issue_next = [&]() {
+        const int slot = issue_s & 1;
+        const uint32_t bstage = (uint32_t)(slot * FitqPlain128Smem::B_STAGE_BYTES);
+        fitq_cp_async16_addr(bdst0 + bstage, bvalid0 ? (const void*)bsrc0 : (const void*)u8, bvalid0 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst1 + bstage, bvalid1 ? (const void*)bsrc1 : (const void*)u8, bvalid1 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst2 + bstage, bvalid2 ? (const void*)bsrc2 : (const void*)u8, bvalid2 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst3 + bstage, bvalid3 ? (const void*)bsrc3 : (const void*)u8, bvalid3 ? 16u : 0u);
+        if (bvalid0) bsrc0 += 128;
+        if (bvalid1) bsrc1 += 128;
+        if (bvalid2) bsrc2 += 128;
+        if (bvalid3) bsrc3 += 128;
+        if (a_active) {
+            fitq_cp_async16_addr(
+                a_dst_base + (uint32_t)(slot * FitqPlain128Smem::A_STAGE_BYTES),
+                a_tile_ok ? (const void*)a_src : (const void*)a,
+                a_tile_ok ? 16u : 0u);
+            if (a_tile_ok) a_src += 128;
+        }
+        fitq_cp_commit();
+        issue_s++;
+    };
+
+    if (num > 0) issue_next();
+    int32_t acc[2][4] = {};
+    for (int it = 0; it < num; ++it) {
+        fitq_cp_wait<0>();
+        __syncthreads();
+        if (it + 1 < num) issue_next();
+        const int slot = it & 1;
+        const int xr0 = warp * 16 + lane_row;
+        uint4* p0 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 0) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+        uint4* p1 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 4) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+        uint4* p2 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 8) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+        uint4* p3 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 12) * FitqPlain128Smem::B_ROW_BYTES + (chunk << 4)]);
+        uint4 v0 = *p0, v1 = *p1, v2 = *p2, v3 = *p3;
+        v0.x ^= 0x80808080u; v0.y ^= 0x80808080u; v0.z ^= 0x80808080u; v0.w ^= 0x80808080u;
+        v1.x ^= 0x80808080u; v1.y ^= 0x80808080u; v1.z ^= 0x80808080u; v1.w ^= 0x80808080u;
+        v2.x ^= 0x80808080u; v2.y ^= 0x80808080u; v2.z ^= 0x80808080u; v2.w ^= 0x80808080u;
+        v3.x ^= 0x80808080u; v3.y ^= 0x80808080u; v3.z ^= 0x80808080u; v3.w ^= 0x80808080u;
+        *p0 = v0; *p1 = v1; *p2 = v2; *p3 = v3;
+        __syncwarp();
+        const int8_t* Ap = &sm.u.p.A[slot][0];
+        const int8_t* Bp = &sm.u.p.B[slot][0];
+#pragma unroll
+        for (int seg = 0; seg < 4; ++seg)
+            fitq_mma_k32_k128(acc, Ap, Bp, seg, warp, g, t);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int ncol = warp * 16 + nt * 8 + 2 * t;
+        const int r0 = g, r1 = g + 8;
+        const float sc0 = sm.scale[r0], sc1 = sm.scale[r1];
+        const float sr0 = sm.srow[ncol], sr1 = sm.srow[ncol + 1];
+        sm.u.C[r0 * 128 + ncol] = (256.0f * (float)acc[nt][0]) * sc0 * sr0;
+        sm.u.C[r0 * 128 + ncol + 1] = (256.0f * (float)acc[nt][1]) * sc0 * sr1;
+        sm.u.C[r1 * 128 + ncol] = (256.0f * (float)acc[nt][2]) * sc1 * sr0;
+        sm.u.C[r1 * 128 + ncol + 1] = (256.0f * (float)acc[nt][3]) * sc1 * sr1;
+    }
+    __syncthreads();
+    const float inv_cap = (logit_cap > 0.0f) ? (1.0f / logit_cap) : 0.0f;
+    const float neg_inf = __int_as_float(0xff800000);
+    const int col0 = n0 + 4 * lane;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int row = warp * 2 + rr;
+        const int gm = m0 + row;
+        if (gm >= M) continue;
+        const float4 fv = reinterpret_cast<const float4*>(&sm.u.C[row * 128])[lane];
+        float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float y = vals[q] * logit_scale;
+            vals[q] = (logit_cap > 0.0f) ? (logit_cap * tanhf(y * inv_cap)) : y;
+        }
+        if (out != nullptr) {
+            const size_t base = (size_t)gm * N + col0;
+            if ((N & 3) == 0 && col0 + 3 < N) {
+                *reinterpret_cast<float4*>(out + base) = make_float4(vals[0], vals[1], vals[2], vals[3]);
+            } else {
+                for (int q = 0; q < 4; ++q) if (col0 + q < N) out[base + q] = vals[q];
+            }
+        }
+        if (block_max_v != nullptr && block_max_i != nullptr) {
+            float bv = neg_inf;
+            uint32_t bi = 0xFFFFFFFFu;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int cid = col0 + q;
+                if (cid < vocab) {
+                    const float vv = (vals[q] != vals[q]) ? neg_inf : vals[q];
+                    if (vv > bv || (vv == bv && (uint32_t)cid < bi)) { bv = vv; bi = (uint32_t)cid; }
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+                const uint32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                const size_t idx = (size_t)gm * gridDim.x + blockIdx.x;
+                block_max_v[idx] = bv;
+                block_max_i[idx] = bi;
+            }
+        }
+    }
+}
+
+// fitq_plain8_mma_lmhead_kernel이 남긴 블록별 최댓값 [rows, nblocks]을 최종 argmax로 축소(~3us).
+extern "C" __global__ void __launch_bounds__(256) fitq_lmhead_argmax_reduce_kernel(
+    const float* __restrict__ block_max_v,
+    const uint32_t* __restrict__ block_max_i,
+    int32_t rows,
+    int32_t nblocks,
+    uint32_t* __restrict__ out_ids
+) {
+    __shared__ float wv[8];
+    __shared__ uint32_t wi[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const float neg_inf = __int_as_float(0xff800000);
+    const float* rv = block_max_v + (size_t)row * nblocks;
+    const uint32_t* ri = block_max_i + (size_t)row * nblocks;
+    float bv = neg_inf;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (int i = tid; i < nblocks; i += 256) {
+        const float vv = rv[i];
+        const uint32_t ii = ri[i];
+        if (vv > bv || (vv == bv && ii < bi)) { bv = vv; bi = ii; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const uint32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        float fv = (lane < 8) ? wv[lane] : neg_inf;
+        uint32_t fi = (lane < 8) ? wi[lane] : 0xFFFFFFFFu;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, fv, o);
+            const uint32_t oi = __shfl_down_sync(0xffffffffu, fi, o);
+            if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+        }
+        if (lane == 0) out_ids[row] = (fi == 0xFFFFFFFFu) ? 0u : fi;
+    }
+}
+
 // FITQ 경로에서 쓰는 BF16 SwiGLU 및 gated-attention 출력 게이트 커널.
 extern "C" __global__ void swiglu_bf16_kernel(
     const float* __restrict__ gate,
