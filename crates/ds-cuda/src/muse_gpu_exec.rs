@@ -186,6 +186,13 @@ pub fn muse_split_kv_enabled_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// `DS_FITQ_FUSE=0`이면 검증·디코드 프로로그/에필로그 융합(PostNorm+RMSNorm+FHT+INT8,
+/// AttnGate+O-proj FHT+INT8)을 끄고 단건 커널로 되돌린다(기본 활성).
+pub fn fitq_fuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ_FUSE").ok().as_deref() != Some("0"))
+}
+
 /// FITQ 그룹 GEMM 토글: `DS_FITQ_GROUP=0`이면 투영마다 단건 launch(기본 활성).
 pub fn fitq_group_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2589,6 +2596,12 @@ impl<'a> MuseModules<'a> {
             "fitq_fast_fht4096_quant_i8_kernel",
             "fitq_fast_rmsnorm_quant_f32in_kernel",
             "fitq_fast_swiglu_quant_f32in_kernel",
+            "fitq_split_swiglu_amax_f32in_kernel",
+            "fitq_split_swiglu_quant_f32in_kernel",
+            "fitq_split_amax_i8_kernel",
+            "fitq_split_quant_i8_kernel",
+            "fitq_postnorm_rmsnorm_quant_kernel",
+            "fitq_gate_fht4096_quant_i8_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -2602,6 +2615,8 @@ impl<'a> MuseModules<'a> {
             "dflash_kv_prepare_kernel",
             "dflash_attn_kernel",
             "dflash_selector_topk_kernel",
+            "dflash_selector_topk_partial_kernel",
+            "dflash_selector_topk_merge_kernel",
             "dflash_selector_path_kernel",
             "dflash_selector_compat_kernel",
             "dflash_bf16_gemm_rows_kernel",
@@ -2713,6 +2728,16 @@ union MuseArgWord {
 
 /// 워프 레지스터 FHT 고속 양자화 커널 블록 크기(`FITQ_FAST_THREADS`와 동일).
 const FITQ_FAST_QUANT_THREADS: u32 = 512;
+/// 행 분할 2패스 양자화 블록 스레드(워프 4개 = 512청크 4개).
+const FITQ_SPLIT_QUANT_THREADS: u32 = 128;
+/// 행 분할 양자화 적용 최대 행 수(검증·디코드 전용, 프리필은 기존 경로).
+const FITQ_SPLIT_QUANT_MAX_ROWS: u32 = 32;
+
+/// `DS_FITQ_SPLIT_QUANT=0`이면 행 분할 2패스 양자화를 끈다(기본 활성).
+pub fn fitq_split_quant_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ_SPLIT_QUANT").ok().as_deref() != Some("0"))
+}
 
 /// 고속 양자화 경로 적격성: rot_in ≤ 512(2의 거듭제곱), K % 512 == 0, 포인터 16B 정렬.
 fn fitq_fast_quant_eligible(k: u32, rot_in: u32, ptrs: &[u64]) -> bool {
@@ -5377,6 +5402,167 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
+    /// 행 분할 2패스 양자화(`fitq_split_*`): (행 × 분할) 그리드로 amax 부분값을 `pmax`에
+    /// 모은 뒤 같은 그리드로 양자화한다. 결과는 단일 블록 고속 경로와 비트 단위로 같다.
+    /// `inputs[1] == 0`이면 MODE 0(BF16 x), 아니면 SwiGLU f32(gate, up).
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_quant_split(
+        &self,
+        inputs: [u64; 2],
+        sign: u64,
+        pmax: u64,
+        a: u64,
+        amax: u64,
+        sum_a: u64,
+        rows: u32,
+        k: u32,
+        rot_in: u32,
+    ) -> Result<(), MuseExecError> {
+        let warps = FITQ_SPLIT_QUANT_THREADS / 32;
+        let splits = (k / 512).div_ceil(warps);
+        let swiglu = inputs[1] != 0;
+        let (sym_a, sym_b) = if swiglu {
+            ("fitq_split_swiglu_amax_f32in_kernel", "fitq_split_swiglu_quant_f32in_kernel")
+        } else {
+            ("fitq_split_amax_i8_kernel", "fitq_split_quant_i8_kernel")
+        };
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        let mut i = 0;
+        let push_inputs = |w: &mut [MuseArgWord; MAX_KERNEL_ARGS], i: &mut usize| {
+            set_ptr(w, *i, inputs[0]);
+            *i += 1;
+            if swiglu {
+                set_ptr(w, *i, inputs[1]);
+                *i += 1;
+            }
+        };
+        push_inputs(&mut w, &mut i);
+        for p in [sign, pmax, sum_a] {
+            set_ptr(&mut w, i, p);
+            i += 1;
+        }
+        for v in [rows, k, rot_in] {
+            set_i32(&mut w, i, v as i32);
+            i += 1;
+        }
+        self.launch_symbol(
+            &self.modules.fitq,
+            sym_a,
+            [rows, splits, 1],
+            [FITQ_SPLIT_QUANT_THREADS, 1, 1],
+            0,
+            &mut w,
+            i,
+        )?;
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        let mut i = 0;
+        push_inputs(&mut w, &mut i);
+        for p in [sign, pmax, a, amax, sum_a] {
+            set_ptr(&mut w, i, p);
+            i += 1;
+        }
+        for v in [rows, k, rot_in] {
+            set_i32(&mut w, i, v as i32);
+            i += 1;
+        }
+        self.launch_symbol(
+            &self.modules.fitq,
+            sym_b,
+            [rows, splits, 1],
+            [FITQ_SPLIT_QUANT_THREADS, 1, 1],
+            0,
+            &mut w,
+            i,
+        )
+    }
+
+    /// PostAttnNorm(잔차 post-norm) + FfnNorm(RMSNorm+FHT+INT8) 융합 적격성(M ≤ 32, K=6656).
+    fn fitq_postnorm_fusion_ok(&self, bindings: &MuseLayerBindings, cfg: &MuseExecConfig, rows: u32) -> bool {
+        let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
+        bindings.fitq_enabled
+            && fitq_fuse_enabled()
+            && rows >= 1
+            && rows <= FITQ_SPLIT_QUANT_MAX_ROWS
+            && cfg.hidden_size == 6656
+            && bindings.ffn_norm_in != 0
+            && bindings.ffn_norm_in % 16 == 0
+            && bindings.post_attention_norm_weight != 0
+            && fitq_fast_quant_eligible(
+                cfg.hidden_size,
+                fb.rot_in,
+                &[bindings.attn_norm_in, bindings.ffn_norm_weight, bindings.w8a8_act_i8],
+            )
+    }
+
+    /// AttnGate(attn*sigmoid(gate)) + O-proj 입력 FHT4096+INT8 융합 적격성(M ≤ 32).
+    fn fitq_gate_fusion_ok(&self, bindings: &MuseLayerBindings, rows: u32) -> bool {
+        let fb = &bindings.fitq_projs[MuseProjection::O as usize];
+        bindings.fitq_enabled
+            && fitq_fuse_enabled()
+            && rows >= 1
+            && rows <= FITQ_SPLIT_QUANT_MAX_ROWS
+            && fb.k == 4096
+            && fb.rot_in == 4096
+            && [bindings.attn_out, bindings.attn_gate_out, bindings.w8a8_act_i8]
+                .iter()
+                .all(|&p| p != 0 && p % 16 == 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_launch_postnorm_fused(
+        &self,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        eps: f32,
+        rows: u32,
+    ) -> Result<(), MuseExecError> {
+        let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, bindings.attn_norm_in);
+        set_ptr(&mut w, 1, bindings.ffn_norm_in);
+        set_ptr(&mut w, 2, bindings.post_attention_norm_weight);
+        set_f32(&mut w, 3, cfg.post_norm_eps);
+        set_ptr(&mut w, 4, bindings.ffn_norm_weight);
+        set_f32(&mut w, 5, eps);
+        set_ptr(&mut w, 6, fb.sign_in);
+        set_ptr(&mut w, 7, bindings.w8a8_act_i8);
+        set_ptr(&mut w, 8, bindings.w8a8_act_scale);
+        set_ptr(&mut w, 9, bindings.w8a8_weight_scale);
+        set_i32(&mut w, 10, rows as i32);
+        set_i32(&mut w, 11, cfg.hidden_size as i32);
+        set_i32(&mut w, 12, fb.rot_in as i32);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_postnorm_rmsnorm_quant_kernel",
+            [rows, 1, 1],
+            [FITQ_FAST_QUANT_THREADS, 1, 1],
+            0,
+            &mut w,
+            13,
+        )
+    }
+
+    fn fitq_launch_gate_fused(&self, bindings: &MuseLayerBindings, rows: u32) -> Result<(), MuseExecError> {
+        let fb = &bindings.fitq_projs[MuseProjection::O as usize];
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, bindings.attn_out);
+        set_ptr(&mut w, 1, bindings.attn_gate_out);
+        set_ptr(&mut w, 2, fb.sign_in);
+        set_ptr(&mut w, 3, bindings.w8a8_act_i8);
+        set_ptr(&mut w, 4, bindings.w8a8_act_scale);
+        set_ptr(&mut w, 5, bindings.w8a8_weight_scale);
+        set_i32(&mut w, 6, rows as i32);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_gate_fht4096_quant_i8_kernel",
+            [rows, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut w,
+            7,
+        )
+    }
+
     fn fitq_row_sum(&self, a: u64, sum_a: u64, rows: u32, k: u32) -> Result<(), MuseExecError> {
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut w, 0, a);
@@ -5645,8 +5831,9 @@ impl<'a> MuseGpuSession<'a> {
                 }
             }
         }
-        if matches!(tag, MuseStepTag::OProj) {
-            // AttnGate가 BF16으로 쓴 게이트 출력을 FITQ 입력 회전·양자화한다.
+        if matches!(tag, MuseStepTag::OProj) && !self.fitq_gate_fusion_ok(bindings, rows) {
+            // AttnGate가 BF16으로 쓴 게이트 출력을 FITQ 입력 회전·양자화한다
+            // (융합 적격이면 AttnGate 단계가 이미 a/amax/sum_a를 기록했다).
             self.fitq_quant_fht(proj.input, fb.sign_in, a, amax, sum_a, rows, fb.k, fb.rot_in)?;
         }
         self.fitq_gemm(fb, a, amax, sum_a, proj.output, rows)
@@ -5937,6 +6124,9 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 14, cell_bytes);
             }
             MuseStepTag::AttnGate => {
+                if self.fitq_gate_fusion_ok(bindings, rows as u32) {
+                    return self.fitq_launch_gate_fused(bindings, rows as u32);
+                }
                 let elems = rows
                     .checked_mul(cfg.num_q_heads as i32)
                     .and_then(|v| v.checked_mul(cfg.head_dim as i32))
@@ -5949,6 +6139,9 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 3, elems);
             }
             MuseStepTag::PostAttnNorm => {
+                if self.fitq_postnorm_fusion_ok(bindings, cfg, rows as u32) {
+                    return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32);
+                }
                 set_ptr(&mut words, 0, bindings.attn_norm_in);
                 set_ptr(&mut words, 1, bindings.ffn_norm_in);
                 set_ptr(&mut words, 2, bindings.post_attention_norm_weight);
@@ -5957,6 +6150,10 @@ impl<'a> MuseGpuSession<'a> {
                 set_f32(&mut words, 5, cfg.post_norm_eps);
             }
             MuseStepTag::FfnNorm => {
+                if self.fitq_postnorm_fusion_ok(bindings, cfg, rows as u32) {
+                    // PostAttnNorm 단계의 융합 커널이 이미 FFN 입력을 양자화했다.
+                    return Ok(());
+                }
                 if bindings.fitq_enabled {
                     let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
                     let a = bindings.w8a8_act_i8;
@@ -6034,6 +6231,24 @@ impl<'a> MuseGpuSession<'a> {
                         down_fb.rot_in,
                         &[gate_f32, up_f32, a],
                     ) {
+                        let pmax = bindings.attn_splitkv_scratch;
+                        if fitq_split_quant_enabled()
+                            && (rows as u32) <= FITQ_SPLIT_QUANT_MAX_ROWS
+                            && pmax != 0
+                            && pmax % 16 == 0
+                        {
+                            return self.fitq_quant_split(
+                                [gate_f32, up_f32],
+                                down_fb.sign_in,
+                                pmax,
+                                a,
+                                amax,
+                                sum_a,
+                                rows as u32,
+                                cfg.intermediate_size,
+                                down_fb.rot_in,
+                            );
+                        }
                         return self.fitq_quant_f32in(
                             "fitq_fast_swiglu_quant_f32in_kernel",
                             [gate_f32, up_f32],
@@ -7328,7 +7543,29 @@ impl<'a> DflashGpuState<'a> {
             set_i32(&mut w, 4, shape.selector_top_k as i32);
             set_ptr(&mut w, 5, ptr(layout.top_ids));
             set_ptr(&mut w, 6, ptr(layout.top_lp));
-            Self::launch_dflash(session, MuseKernelId::DflashSelectorTopK, [rh as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
+            if dflash_topk_split_enabled() {
+                // (행 × 청크) 부분 top-16 → 행별 병합. partial은 이 시점에 미사용인
+                // FFN gate f32 버퍼(b × inter × 4B)를 재사용한다.
+                let partial = ptr(layout.gate);
+                let mut p = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut p, 0, ptr(layout.hraw));
+                set_i32(&mut p, 1, rh as i32);
+                set_i32(&mut p, 2, MUSE_VOCAB_SIZE as i32);
+                set_i32(&mut p, 3, shape.vocab_size as i32);
+                set_ptr(&mut p, 4, partial);
+                session.launch_symbol(&session.modules.dflash, "dflash_selector_topk_partial_kernel", [rh as u32, DFLASH_TOPK_CHUNKS, 1], [256, 1, 1], 0, &mut p, 5)?;
+                let mut m = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut m, 0, partial);
+                set_i32(&mut m, 1, rh as i32);
+                set_i32(&mut m, 2, DFLASH_TOPK_CHUNKS as i32);
+                set_i32(&mut m, 3, shape.vocab_size as i32);
+                set_i32(&mut m, 4, shape.selector_top_k as i32);
+                set_ptr(&mut m, 5, ptr(layout.top_ids));
+                set_ptr(&mut m, 6, ptr(layout.top_lp));
+                session.launch_symbol(&session.modules.dflash, "dflash_selector_topk_merge_kernel", [rh as u32, 1, 1], [32, 1, 1], 0, &mut m, 7)?;
+            } else {
+                Self::launch_dflash(session, MuseKernelId::DflashSelectorTopK, [rh as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
+            }
         }
         {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -7386,6 +7623,15 @@ impl<'a> DflashGpuState<'a> {
         })?;
         self.launch_fitq_draft_kernels(session, tf, topkp)
     }
+}
+
+/// 셀렉터 top-k 분할 청크 수(행당 블록 수, 병합 워프 레인 ≤ 32).
+const DFLASH_TOPK_CHUNKS: u32 = 16;
+
+/// `DS_DFLASH_TOPK_SPLIT=0`이면 셀렉터 top-k를 행당 1블록 단일 커널로 되돌린다(기본 분할).
+pub fn dflash_topk_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DFLASH_TOPK_SPLIT").ok().as_deref() != Some("0"))
 }
 
 pub fn dflash_tap_index_for_layer(layer: u32) -> Option<usize> {

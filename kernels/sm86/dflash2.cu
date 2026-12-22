@@ -548,6 +548,186 @@ extern "C" __global__ void dflash_selector_topk_kernel(
     }
 }
 
+// ------------------------------------------------------------------ 셀렉터 top-k 분할(2커널)
+// dflash_selector_topk_kernel(행당 1블록, 15블록)을 (행 × 청크) 부분 top-16 + 행별 병합으로
+// 나눈다. 후보 ID·순서는 dflash_better 동점 규칙으로 원 커널과 같고, 로그확률의
+// log-sum-exp는 청크별 (max, sum) 병합이라 부동소수 반올림 수준만 다르다(드래프터 전용).
+// partial 레이아웃(float/int32 공용 32비트 슬롯): [row][chunk][16 v | 16 id | max | sum].
+static constexpr int DF_TOPK_PART_STRIDE = 34;
+
+extern "C" __global__ void dflash_selector_topk_partial_kernel(
+    const float* __restrict__ logits,
+    int32_t rows,
+    int32_t ld,
+    int32_t vocab,
+    float* __restrict__ partial
+) {
+    __shared__ float red_v[32];
+    __shared__ int32_t red_i[32];
+    __shared__ float cand_v[16 * 256];
+    __shared__ int32_t cand_i[16 * 256];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t chunk = static_cast<int32_t>(blockIdx.y);
+    const int32_t nchunk = static_cast<int32_t>(gridDim.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int ts = static_cast<int>(blockDim.x);
+    if (row >= rows || vocab <= 0 || ts > 256) return;
+    const float neg_inf = -INFINITY;
+    // 청크 경계는 4의 배수(float4 정렬 유지).
+    const int32_t per = ((vocab + nchunk - 1) / nchunk + 3) & ~3;
+    const int32_t c0 = min(vocab, chunk * per);
+    const int32_t c1 = min(vocab, c0 + per);
+    const float* src = logits + static_cast<int64_t>(row) * ld;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        cand_v[k * ts + tid] = neg_inf;
+        cand_i[k * ts + tid] = 0x7fffffff;
+    }
+#define DF_TOP_INSERT2(VV, II) do { \
+        if (dflash_better((VV), (II), cand_v[15 * ts + tid], cand_i[15 * ts + tid])) { \
+            int p_ = 15; \
+            while (p_ > 0 && dflash_better((VV), (II), cand_v[(p_ - 1) * ts + tid], cand_i[(p_ - 1) * ts + tid])) { \
+                cand_v[p_ * ts + tid] = cand_v[(p_ - 1) * ts + tid]; \
+                cand_i[p_ * ts + tid] = cand_i[(p_ - 1) * ts + tid]; \
+                --p_; \
+            } \
+            cand_v[p_ * ts + tid] = (VV); \
+            cand_i[p_ * ts + tid] = (II); \
+        } } while (0)
+    float lmax = neg_inf;
+    const bool vec = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u);
+    const int32_t v1 = vec ? (c0 + ((c1 - c0) & ~3)) : c0;
+    for (int32_t i = c0 + tid * 4; i < v1; i += ts * 4) {
+        const float4 v4 = *reinterpret_cast<const float4*>(src + i);
+        const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float vv = (vals[q] != vals[q]) ? neg_inf : vals[q];
+            lmax = fmaxf(lmax, vv);
+            DF_TOP_INSERT2(vv, i + q);
+        }
+    }
+    for (int32_t i = v1 + tid; i < c1; i += ts) {
+        const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+        lmax = fmaxf(lmax, vv);
+        DF_TOP_INSERT2(vv, i);
+    }
+#undef DF_TOP_INSERT2
+    // 청크 max 및 (유한이면) Σexp(v - max), (+inf이면) +inf 개수.
+    float bv = lmax;
+    int32_t bi = 0;
+    dflash_block_best(bv, bi, red_v, red_i, tid);
+    const float cmax = bv;
+    float sum = 0.0f;
+    if (isfinite(cmax)) {
+        for (int32_t i = c0 + tid; i < c1; i += ts) {
+            const float v = src[i];
+            if (isfinite(v)) sum += expf(v - cmax);
+        }
+    } else if (cmax > 0.0f) {
+        for (int32_t i = c0 + tid; i < c1; i += ts) {
+            if (src[i] == cmax) sum += 1.0f;
+        }
+    }
+    sum = dflash_block_sum(sum, red_v, tid);
+    // 스레드별 정렬 목록의 헤드 포인터 병합으로 청크 top-16 추출.
+    float* out = partial + (static_cast<int64_t>(row) * nchunk + chunk) * DF_TOPK_PART_STRIDE;
+    int32_t* out_i = reinterpret_cast<int32_t*>(out);
+    int h = 0;
+    for (int j = 0; j < 16; ++j) {
+        float hv = neg_inf;
+        int32_t hi = 0x7fffffff;
+        if (h < 16) {
+            hv = cand_v[h * ts + tid];
+            hi = cand_i[h * ts + tid];
+            if (hi == 0x7fffffff || !(hv > neg_inf)) { hv = neg_inf; hi = 0x7fffffff; }
+        }
+        float wv = hv;
+        int32_t wi = hi;
+        dflash_block_best(wv, wi, red_v, red_i, tid);
+        if (wi != 0x7fffffff && hi == wi) ++h;
+        if (tid == 0) {
+            out[j] = wv;
+            out_i[16 + j] = wi;
+        }
+    }
+    if (tid == 0) {
+        out[32] = cmax;
+        out[33] = sum;
+    }
+}
+
+// 행별 병합: 청크(≤32)마다 정렬된 top-16을 워프 1개가 헤드 포인터로 병합하고,
+// 청크 (max, sum)을 log-sum-exp로 합쳐 dflash_selector_topk_kernel과 같은 출력을 쓴다.
+extern "C" __global__ void dflash_selector_topk_merge_kernel(
+    const float* __restrict__ partial,
+    int32_t rows,
+    int32_t nchunk,
+    int32_t vocab,
+    int32_t top_k,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_lp
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (row >= rows || top_k <= 0 || nchunk <= 0 || nchunk > 32 || lane >= 32) return;
+    if (top_k > 16) top_k = 16;
+    const float neg_inf = -INFINITY;
+    const float* base = partial + static_cast<int64_t>(row) * nchunk * DF_TOPK_PART_STRIDE;
+    const bool own = lane < nchunk;
+    const float* mine = base + lane * DF_TOPK_PART_STRIDE;
+    const int32_t* mine_i = reinterpret_cast<const int32_t*>(mine);
+    const float cmax = own ? mine[32] : neg_inf;
+    const float csum = own ? mine[33] : 0.0f;
+    float mx = cmax;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float s = 0.0f;
+    if (own) {
+        if (isfinite(mx)) {
+            if (isfinite(cmax)) s = csum * expf(cmax - mx);
+        } else if (mx > 0.0f) {
+            if (cmax == mx) s = csum;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float sum = s;
+    const float inf_lp = (mx > 0.0f && sum > 0.0f) ? (sum > 1.0f ? -logf(sum) : 0.0f) : neg_inf;
+    int h = 0;
+    for (int j = 0; j < top_k; ++j) {
+        float hv = neg_inf;
+        int32_t hi = 0x7fffffff;
+        if (own && h < 16) {
+            hv = mine[h];
+            hi = mine_i[16 + h];
+            if (hi == 0x7fffffff || !(hv > neg_inf)) { hv = neg_inf; hi = 0x7fffffff; }
+        }
+        float bv = hv;
+        int32_t bi = hi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (dflash_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (bi != 0x7fffffff && hi == bi) ++h;
+        if (lane == 0) {
+            const bool real = bi < vocab && bi >= 0 && bi != 0x7fffffff;
+            out_ids[static_cast<int64_t>(row) * top_k + j] = real ? bi : -1;
+            float lp = neg_inf;
+            if (real) {
+                if (isfinite(mx)) {
+                    lp = bv - (mx + logf(sum));
+                } else if (mx > 0.0f) {
+                    lp = (bv == mx) ? inf_lp : neg_inf;
+                }
+            }
+            out_lp[static_cast<int64_t>(row) * top_k + j] = lp;
+        }
+    }
+}
+
 // DFlash2 깊이별 Top-K 후보 간 pairwise selector 호환성 점수 행렬.
 // `out_compat[((d * (top_k + 1) + p) * top_k) + c]`에
 // `sum_r pred[parent(p)][r] * sel[d][r] * succ[child(d,c)][r]`를 기록한다.
