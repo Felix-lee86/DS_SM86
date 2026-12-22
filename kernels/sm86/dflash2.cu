@@ -882,3 +882,332 @@ extern "C" __global__ void dflash_tap_gather_rows_kernel(
         d[v] = s[v];
     }
 }
+
+// ------------------------------------------------------------------ 2-Stage SVD Draft LM-Head
+
+// Stage 0.5: FP32 [rows, K] -> INT8 [rows, K] + amax[rows] + sum_a[rows] (K<=1024, 16배수).
+extern "C" __global__ void __launch_bounds__(256) dflash_f32_to_i8_row_kernel(
+    const float* __restrict__ src,
+    int8_t* __restrict__ dst_i8,
+    float* __restrict__ amax_out,
+    int32_t* __restrict__ sum_a_out,
+    int32_t rows,
+    int32_t k
+) {
+    __shared__ float red_m[8];
+    __shared__ int32_t red_s[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows || k <= 0) return;
+    const float* xr = src + static_cast<int64_t>(row) * k;
+    float lmax = 0.0f;
+    for (int i = tid; i < k; i += 256) {
+        lmax = fmaxf(lmax, fabsf(xr[i]));
+    }
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
+    if (lane == 0) red_m[warp] = lmax;
+    __syncthreads();
+    float amax = (lane < 8) ? red_m[lane] : 0.0f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    amax = fmaxf(amax, 1e-8f);
+    if (tid == 0) amax_out[row] = amax;
+    const float qscale = 127.0f / amax;
+    int32_t isum = 0;
+    int8_t* dr = dst_i8 + static_cast<int64_t>(row) * k;
+    for (int i = tid; i < k; i += 256) {
+        int q = __float2int_rn(xr[i] * qscale);
+        q = max(-127, min(127, q));
+        dr[i] = static_cast<int8_t>(q);
+        isum += q;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) isum += __shfl_xor_sync(0xffffffffu, isum, o);
+    if (lane == 0) red_s[warp] = isum;
+    __syncthreads();
+    if (warp == 0) {
+        int32_t tot = (lane < 8) ? red_s[lane] : 0;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (lane == 0 && sum_a_out) sum_a_out[row] = tot;
+    }
+}
+
+// Stage 1.5: no-expf 초경량 1패스 인터리브 스크리너 — float4 단위 청크 인터리브로
+// 토큰 ID 편향(앞쪽 ASCII/숫자 밀집)을 제거하고 (row, chunk)당 Top-16 후보 ID 추출.
+// 그리드: [rows, nchunk, 1], 블록: 256. 출력 cand_ids: [rows, nchunk * 16].
+extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_screen_kernel(
+    const float* __restrict__ approx_logits,
+    int32_t rows,
+    int32_t ld,
+    int32_t vocab,
+    int32_t id_offset,
+    int32_t* __restrict__ cand_ids
+) {
+    __shared__ float red_v[8];
+    __shared__ int32_t red_i[8];
+    __shared__ float bv_arr[256];
+    __shared__ int32_t bi_arr[256];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t chunk = static_cast<int32_t>(blockIdx.y);
+    const int32_t nchunk = static_cast<int32_t>(gridDim.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows || vocab <= 0) return;
+    const float* src = approx_logits + static_cast<int64_t>(row) * ld;
+    const float neg_inf = -INFINITY;
+    // 스레드당 레지스터 Top-2 유지 + float4(4토큰) 단위 청크 인터리브로 100% 코얼레싱 및 편향 제거.
+    float v0 = neg_inf, v1 = neg_inf;
+    int32_t i0 = 0x7fffffff, i1 = 0x7fffffff;
+    const int32_t n4 = vocab >> 2;
+    const int32_t step4 = nchunk * 256;
+    const int32_t warp_id = tid >> 5, lane_id = tid & 31;
+    // 워프 단위(128토큰) 청크 인터리브: 100% 코얼레싱 + ID 0..8191을 64청크에 균등 분산.
+    for (int32_t g4 = (warp_id * nchunk + chunk) * 32 + lane_id; g4 < n4; g4 += step4) {
+        const int32_t base = g4 << 2;
+        const float4 f = *reinterpret_cast<const float4*>(src + base);
+        const float vals[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float vv = (vals[q] != vals[q]) ? neg_inf : vals[q];
+            const int32_t ii = base + q;
+            if (dflash_better(vv, ii, v0, i0)) {
+                v1 = v0; i1 = i0; v0 = vv; i0 = ii;
+            } else if (dflash_better(vv, ii, v1, i1)) {
+                v1 = vv; i1 = ii;
+            }
+        }
+    }
+    if (chunk == 0) {
+        for (int32_t i = (n4 << 2) + tid; i < vocab; i += 256) {
+            const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+            if (dflash_better(vv, i, v0, i0)) {
+                v1 = v0; i1 = i0; v0 = vv; i0 = i;
+            } else if (dflash_better(vv, i, v1, i1)) {
+                v1 = vv; i1 = i;
+            }
+        }
+    }
+    bv_arr[tid] = v0;
+    bi_arr[tid] = i0;
+    __syncthreads();
+    int32_t* out = cand_ids + (static_cast<int64_t>(row) * nchunk + chunk) * 16;
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int j = 0; j < 16; ++j) {
+        float bv = bv_arr[tid];
+        int32_t bi = bi_arr[tid];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (dflash_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; }
+        __syncthreads();
+        float wbv = (lane < 8) ? red_v[lane] : neg_inf;
+        int32_t wbi = (lane < 8) ? red_i[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, wbi, o);
+            if (dflash_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; }
+        }
+        wbi = __shfl_sync(0xffffffffu, wbi, 0);
+        if (tid == 0) out[j] = (wbi < vocab) ? (wbi + id_offset) : -1;
+        if (bi_arr[tid] == wbi && wbi != 0x7fffffff) {
+            // 뽑힌 스레드는 자신의 2위 후보를 승격한다.
+            if (i1 != 0x7fffffff) {
+                bv_arr[tid] = v1; bi_arr[tid] = i1;
+                v1 = neg_inf; i1 = 0x7fffffff;
+            } else {
+                bv_arr[tid] = neg_inf; bi_arr[tid] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2A: 후보 토큰만 원본 plain8 lm_head와 __dp4a 정확 내적.
+// 그리드: [rows, n_cand / 8, 1], 블록: 256 (8워프, 워프당 후보 1개).
+// s_a(6656B)를 블록 공유메모리에 1회 코얼레싱 로드 후 8워프가 재사용한다.
+extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_lmhead_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ amax,
+    const uint8_t* __restrict__ lm_u8,
+    const uint16_t* __restrict__ lm_srow,
+    const int32_t* __restrict__ cand_ids,
+    float* __restrict__ cand_logits,
+    int32_t rows,
+    int32_t k,
+    int32_t vocab,
+    int32_t n_cand
+) {
+    __shared__ uint4 s_a[416];  // 416 * 16 = 6656 B
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int32_t cidx = static_cast<int32_t>(blockIdx.y) * 8 + warp;
+    if (row >= rows || k != 6656) return;
+    const uint4* a4 = reinterpret_cast<const uint4*>(a_i8 + static_cast<int64_t>(row) * 6656);
+    for (int i = tid; i < 416; i += 256) s_a[i] = a4[i];
+    __syncthreads();
+    if (cidx >= n_cand) return;
+    const int32_t tok = cand_ids[static_cast<int64_t>(row) * n_cand + cidx];
+    if (tok < 0 || tok >= vocab) {
+        if (lane == 0) cand_logits[static_cast<int64_t>(row) * n_cand + cidx] = -INFINITY;
+        return;
+    }
+    const uint4* w4 = reinterpret_cast<const uint4*>(lm_u8 + static_cast<int64_t>(tok) * 6656);
+    int32_t acc = 0;
+#pragma unroll
+    for (int i = lane; i < 416; i += 32) {
+        const uint4 av = s_a[i];
+        const uint4 wv = __ldg(w4 + i);
+        acc = __dp4a(static_cast<int>(av.x), static_cast<int>(wv.x ^ 0x80808080u), acc);
+        acc = __dp4a(static_cast<int>(av.y), static_cast<int>(wv.y ^ 0x80808080u), acc);
+        acc = __dp4a(static_cast<int>(av.z), static_cast<int>(wv.z ^ 0x80808080u), acc);
+        acc = __dp4a(static_cast<int>(av.w), static_cast<int>(wv.w ^ 0x80808080u), acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) {
+        const float sr = __half2float(__ushort_as_half(lm_srow[tok]));
+        const float logit = (amax[row] / 127.0f) * sr * static_cast<float>(acc);
+        cand_logits[static_cast<int64_t>(row) * n_cand + cidx] = logit;
+    }
+}
+
+// Stage 2B: Core(정확 partial, core_chunks×16) + Tail 후보(n_cand)에서
+// 최종 Top-K(≤16) 및 정확한 log_softmax 추출. (core_chunks*16 + n_cand ≤ 1024).
+// 그리드: [rows, 1, 1], 블록: 256.
+extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ cand_logits,
+    const float* __restrict__ core_partial,
+    int32_t core_chunks,
+    int32_t rows,
+    int32_t n_cand,
+    int32_t vocab,
+    int32_t top_k,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_lp
+) {
+    __shared__ float sv[1024];
+    __shared__ int32_t si[1024];
+    __shared__ float red_v[8];
+    __shared__ int32_t red_i[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int32_t n_core_cand = (core_partial != nullptr && core_chunks > 0) ? (core_chunks * 16) : 0;
+    const int32_t total = n_core_cand + n_cand;
+    if (row >= rows || n_cand <= 0 || total > 1024 || top_k <= 0) return;
+    if (top_k > 16) top_k = 16;
+    const float neg_inf = -INFINITY;
+    const int32_t* rids = cand_ids + static_cast<int64_t>(row) * n_cand;
+    const float* rlog = cand_logits + static_cast<int64_t>(row) * n_cand;
+    const float* cp_base = (n_core_cand > 0)
+        ? (core_partial + static_cast<int64_t>(row) * core_chunks * DF_TOPK_PART_STRIDE)
+        : nullptr;
+    float lmax = neg_inf;
+    if (cp_base != nullptr && tid < core_chunks) {
+        const float cm = cp_base[tid * DF_TOPK_PART_STRIDE + 32];
+        if (cm == cm) lmax = fmaxf(lmax, cm);
+    }
+    for (int i = tid; i < 1024; i += 256) {
+        if (i < n_core_cand) {
+            const int c = i >> 4;
+            const int j = i & 15;
+            const float* mp = cp_base + c * DF_TOPK_PART_STRIDE;
+            const int32_t* mi = reinterpret_cast<const int32_t*>(mp);
+            const int32_t id = mi[16 + j];
+            const float lg = (id >= 0 && id < vocab && mp[j] == mp[j]) ? mp[j] : neg_inf;
+            sv[i] = lg;
+            si[i] = (lg > neg_inf) ? id : 0x7fffffff;
+            lmax = fmaxf(lmax, lg);
+        } else if (i < total) {
+            const int t_idx = i - n_core_cand;
+            const int32_t id = rids[t_idx];
+            const float lg = (id >= 0 && id < vocab && rlog[t_idx] == rlog[t_idx]) ? rlog[t_idx] : neg_inf;
+            sv[i] = lg;
+            si[i] = (lg > neg_inf) ? id : 0x7fffffff;
+            lmax = fmaxf(lmax, lg);
+        } else {
+            sv[i] = neg_inf;
+            si[i] = 0x7fffffff;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
+    if (lane == 0) red_v[warp] = lmax;
+    __syncthreads();
+    float mx = (lane < 8) ? red_v[lane] : neg_inf;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    mx = __shfl_sync(0xffffffffu, mx, 0);
+    __syncthreads();
+    float lsum = 0.0f;
+    if (isfinite(mx)) {
+        // Core 전체 정확 sum_exp + Tail 후보 sum_exp (Core ∩ Tail = ∅).
+        if (cp_base != nullptr && tid < core_chunks) {
+            const float cm = cp_base[tid * DF_TOPK_PART_STRIDE + 32];
+            const float cs = cp_base[tid * DF_TOPK_PART_STRIDE + 33];
+            if (isfinite(cm) && isfinite(cs)) lsum += cs * expf(cm - mx);
+        }
+        for (int i = tid; i < n_cand; i += 256) {
+            const float v = sv[n_core_cand + i];
+            if (isfinite(v)) lsum += expf(v - mx);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+    if (lane == 0) red_v[warp] = lsum;
+    __syncthreads();
+    float sum = (lane < 8) ? red_v[lane] : 0.0f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    __syncthreads();
+    const float lse = isfinite(mx) && sum > 0.0f ? (mx + logf(sum)) : mx;
+    for (int j = 0; j < top_k; ++j) {
+        float bv = neg_inf;
+        int32_t bi = 0x7fffffff;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int idx = tid + k * 256;
+            if (dflash_better(sv[idx], si[idx], bv, bi)) { bv = sv[idx]; bi = si[idx]; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (dflash_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; }
+        __syncthreads();
+        float wbv = (lane < 8) ? red_v[lane] : neg_inf;
+        int32_t wbi = (lane < 8) ? red_i[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, wbi, o);
+            if (dflash_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; }
+        }
+        wbv = __shfl_sync(0xffffffffu, wbv, 0);
+        wbi = __shfl_sync(0xffffffffu, wbi, 0);
+        if (tid == 0) {
+            const bool real = wbi >= 0 && wbi < vocab && wbi != 0x7fffffff && isfinite(wbv);
+            out_ids[static_cast<int64_t>(row) * top_k + j] = real ? wbi : -1;
+            out_lp[static_cast<int64_t>(row) * top_k + j] = real ? (wbv - lse) : neg_inf;
+        }
+        // 같은 토큰 ID 중복 후보가 있어도 전부 마스킹해 중복 선택 방지.
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int idx = tid + k * 256;
+            if (si[idx] == wbi && wbi != 0x7fffffff) { sv[idx] = neg_inf; si[idx] = 0x7fffffff; }
+        }
+        __syncthreads();
+    }
+}

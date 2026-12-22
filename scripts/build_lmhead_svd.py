@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Muse-Glimmer FITQ plain8 lm_head용 Hybrid Core-Exact + Tail-SVD Shortlist 인덱스 생성기.
+
+출력 바이너리(lmhead_svd<rank>.bin):
+  [64B 헤더]
+    magic[8]          = b"DS86SVD2"
+    vocab(u32)        = 202048
+    padded_tail(u32)  = align128(vocab - core_vocab)
+    k(u32)            = 6656
+    rank(u32)         = 384 (128 배수)
+    lm_sha256[32]     = model.fitq lm_head.weight sha256 (32B raw)
+    core_vocab(u32)   = 16384 (128 배수, 0이면 전체 SVD)
+    reserved(u32)     = 0
+  [페이로드 (각 섹션 64B 정렬)]
+    vt_u8   : [rank, k] u8              (plain8: round(Vt / vt_srow) + 128)
+    vt_srow : [rank] f16
+    u_u8    : [padded_tail, rank] u8    (plain8: round((W_tail @ Vt^T) / u_srow) + 128)
+    u_srow  : [padded_tail] f16
+"""
+import argparse, json, mmap, os, struct, time
+import numpy as np
+import torch
+
+
+def quant_plain8(mat_f32: torch.Tensor):
+    rmax = mat_f32.abs().amax(dim=1).clamp(min=1e-8)
+    s_row = (rmax / 127.0).to(torch.float16)
+    s_f32 = s_row.float().unsqueeze(1).clamp(min=1e-12)
+    q = torch.round(mat_f32 / s_f32).clamp(-127, 127).to(torch.int16) + 128
+    return q.to(torch.uint8).cpu().numpy(), s_row.cpu().numpy()
+
+
+def align64(n: int) -> int:
+    return (n + 63) & ~63
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq")
+    ap.add_argument("--rank", type=int, default=384)
+    ap.add_argument("--core-vocab", type=int, default=16384)
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+    assert args.rank % 128 == 0, "rank must be multiple of 128"
+    assert args.core_vocab % 128 == 0, "core_vocab must be multiple of 128"
+    out_path = args.out or os.path.join(os.path.dirname(args.model), f"lmhead_svd{args.rank}.bin")
+
+    with open(args.model, "rb") as f:
+        magic, ver, hlen = struct.unpack("<4sIQ", f.read(16))
+        assert magic == b"FITQ" and ver == 1
+        hdr = json.loads(f.read(hlen))
+        data_off = align64(16 + hlen)
+
+    lm = hdr["tensors"]["lm_head.weight"]
+    V, K = lm["shape"]
+    core_V = args.core_vocab
+    tail_V = V - core_V
+    padded_tail = ((tail_V + 127) // 128) * 128
+    lm_sha = bytes.fromhex(lm["sha256"]) if "sha256" in lm else b"\x00" * 32
+    p_u8 = lm["parts"]["u8"][0]
+    p_sr = lm["parts"]["s_row"][0]
+
+    t0 = time.time()
+    with open(args.model, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        u8 = np.array(np.frombuffer(mm, dtype=np.uint8, count=V * K, offset=data_off + p_u8).reshape(V, K), copy=True)
+        sr = np.array(np.frombuffer(mm, dtype=np.float16, count=V, offset=data_off + p_sr), copy=True)
+        mm.close()
+
+    W_tail = torch.from_numpy(u8[core_V:]).to("cuda:0", dtype=torch.float16)
+    W_tail.sub_(128.0)
+    W_tail.mul_(torch.from_numpy(sr[core_V:]).to("cuda:0", dtype=torch.float16).unsqueeze(1))
+
+    torch.manual_seed(42)
+    R = args.rank
+    # Tail 중 상대적 고빈도(core_V..65536)에 완만한 가중치(2.0)를 주어 실사용 어휘 기저 강화.
+    row_w = torch.ones((tail_V, 1), device="cuda:0", dtype=torch.float16)
+    mid_end = max(0, min(tail_V, 65536 - core_V))
+    if mid_end > 0:
+        row_w[:mid_end] = 2.0
+    W_w = W_tail * row_w
+    G = torch.randn(K, R + 32, device="cuda:0", dtype=torch.float16)
+    Y = (W_w @ G).float()
+    Q, _ = torch.linalg.qr(Y)
+    for _ in range(3):
+        Z = (W_w.T @ Q.half()).float()
+        Qz, _ = torch.linalg.qr(Z)
+        Y = (W_w @ Qz.half()).float()
+        Q, _ = torch.linalg.qr(Y)
+    B = (Q.half().T @ W_w).float()
+    _, _, Vh = torch.linalg.svd(B, full_matrices=False)
+    Vt = Vh[:R, :]
+    # 직교 기저 확정 후 원본 W_tail을 가중치 왜곡 없이 직접 투영.
+    U_scaled = (W_tail @ Vt.half().T).float()
+
+    vt_u8, vt_srow = quant_plain8(Vt)
+    u_u8_raw, u_srow_raw = quant_plain8(U_scaled)
+    u_u8 = np.full((padded_tail, R), 128, dtype=np.uint8)
+    u_u8[:tail_V, :] = u_u8_raw
+    u_srow = np.zeros((padded_tail,), dtype=np.float16)
+    u_srow[:tail_V] = u_srow_raw
+
+    # Tail recall sanity check
+    Vt_q = (torch.from_numpy(vt_u8).to("cuda:0").float() - 128.0) * torch.from_numpy(vt_srow).to("cuda:0").float().unsqueeze(1)
+    U_q = (torch.from_numpy(u_u8[:tail_V]).to("cuda:0").float() - 128.0) * torch.from_numpy(u_srow[:tail_V]).to("cuda:0").float().unsqueeze(1)
+    idx = torch.randint(0, tail_V, (32,), device="cuda:0")
+    X = W_tail[idx].float() + 0.4 * torch.randn(32, K, device="cuda:0") * W_tail[idx].float().std(dim=1, keepdim=True)
+    exact = X @ W_tail.float().T
+    approx = (X @ Vt_q.T) @ U_q.T
+    top1_ex = exact.topk(1, dim=-1).indices
+    cands = []
+    per = ((tail_V + 31) // 32 + 3) & ~3
+    for ch in range(32):
+        c0 = min(tail_V, ch * per)
+        c1 = min(tail_V, c0 + per)
+        if c0 < c1:
+            cands.append(approx[:, c0:c1].topk(min(16, c1 - c0), dim=-1).indices + c0)
+    cand512 = torch.cat(cands, dim=-1)
+    hit1 = (cand512 == top1_ex).any(dim=-1).float().mean().item() * 100.0
+    top16_ex = exact.topk(16, dim=-1).indices
+    rec16 = (cand512.unsqueeze(2) == top16_ex.unsqueeze(1)).any(dim=1).float().mean().item() * 100.0
+    print(f"Hybrid Core={core_V} + Tail-SVD rank={R} built in {time.time()-t0:.2f}s | tail 512-cand top1={hit1:.1f}% top16_rec={rec16:.1f}%")
+
+    header = struct.pack("<8sIIII32sII", b"DS86SVD2", V, padded_tail, K, R, lm_sha, core_V, 0)
+    assert len(header) == 64
+    tmp = out_path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(header)
+        for arr in (vt_u8, vt_srow, u_u8, u_srow):
+            b = arr.tobytes()
+            f.write(b)
+            pad = align64(len(b)) - len(b)
+            if pad:
+                f.write(b"\x00" * pad)
+    os.replace(tmp, out_path)
+    print(f"Saved {out_path} ({os.path.getsize(out_path)/(1024*1024):.2f} MiB)")
+
+
+if __name__ == "__main__":
+    main()

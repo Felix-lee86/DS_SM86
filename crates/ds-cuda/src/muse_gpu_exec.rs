@@ -2650,6 +2650,10 @@ impl<'a> MuseModules<'a> {
             "dflash_selector_topk_kernel",
             "dflash_selector_topk_partial_kernel",
             "dflash_selector_topk_merge_kernel",
+            "dflash_f32_to_i8_row_kernel",
+            "dflash_shortlist_screen_kernel",
+            "dflash_shortlist_lmhead_kernel",
+            "dflash_shortlist_topk_kernel",
             "dflash_selector_path_kernel",
             "dflash_selector_compat_kernel",
             "dflash_bf16_gemm_rows_kernel",
@@ -7881,11 +7885,142 @@ impl<'a> DflashGpuState<'a> {
             set_f32(&mut w, 6, eps);
             Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [rh as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
         }
-        // 모델 LM-head raw logits [rh, MUSE_VOCAB_SIZE] (FITQ plain8)
-        self.fitq_linear_from_bf16(session, &target_fitq.lm_head, ptr(layout.normed_bf16), ptr(layout.hraw), rh)?;
-        // selector.hidden [rh, rank] (FITQ plain8, rot_in=1)
+        // selector.hidden [rh, rank] (FITQ plain8, rot_in=1)을 먼저 실행해 이후 dst(act_i8)를 보존한다.
         self.fitq_linear_from_bf16(session, &fitq.selector_hidden, ptr(layout.normed_bf16), ptr(layout.sel_f32), rh)?;
-        {
+        // Hybrid Core-Exact(ID 0..core_vocab) + Tail-SVD Shortlist Draft LM-Head:
+        // Core(16384행=109MB, ~0.14ms)는 원본 lm_head로 100% 정확 계산하고,
+        // 나머지 Tail은 SVD 스크리닝 + 행당 512개 후보 원본 __dp4a 정확 재평가.
+        let use_svd_head = target_fitq.lm_svd.is_some()
+            && std::env::var("DS_DRAFT_SVD_HEAD").ok().as_deref() != Some("0")
+            && target_fitq.lm_head.k == 6656
+            && rh <= 16;
+        if let Some(svd) = target_fitq.lm_svd.as_ref().filter(|_| use_svd_head) {
+            let up_base = ptr(layout.up);
+            let z_f32 = up_base;
+            let z_i8 = up_base + 32_768;
+            let z_amax = up_base + 40_960;
+            let z_suma = up_base + 41_216;
+            let cand_ids = up_base + 41_472;
+            let cand_logits = up_base + 107_008;
+            let core_partial = up_base + 180_224;
+            let use_core = svd.core_vocab > 0 && svd.core_vocab <= 19_968;
+            let svd_chunks: u32 = if use_core { 32 } else { 64 };
+            let n_cand = (svd_chunks * 16) as i32;
+            const CORE_CHUNKS: u32 = 4;
+            // Stage 0: normed_bf16 -> FHT512 + INT8(dst에 보존) -> Vt [rank, 6656] 투영 -> z_f32
+            self.fitq_linear_from_bf16(session, &svd.vt, ptr(layout.normed_bf16), z_f32, rh)?;
+            // Core-Exact: 앞 core_vocab행(ASCII/숫자/기호/고빈도)은 원본 lm_head 정확 GEMM -> layout.gate
+            if use_core {
+                let mut core_head = target_fitq.lm_head;
+                core_head.n = svd.core_vocab;
+                core_head.splitws = 1;
+                session.fitq_gemm(&core_head, dst[0], dst[1], dst[2], ptr(layout.gate), rh as u32)?;
+                let mut p = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut p, 0, ptr(layout.gate));
+                set_i32(&mut p, 1, rh as i32);
+                set_i32(&mut p, 2, svd.core_vocab as i32);
+                set_i32(&mut p, 3, svd.core_vocab as i32);
+                set_ptr(&mut p, 4, core_partial);
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_selector_topk_partial_kernel",
+                    [rh as u32, CORE_CHUNKS, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut p,
+                    5,
+                )?;
+            }
+            // Stage 0.5: z_f32 [rh, rank] -> z_i8, z_amax, z_suma
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, z_f32);
+                set_ptr(&mut w, 1, z_i8);
+                set_ptr(&mut w, 2, z_amax);
+                set_ptr(&mut w, 3, z_suma);
+                set_i32(&mut w, 4, rh as i32);
+                set_i32(&mut w, 5, svd.rank as i32);
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_f32_to_i8_row_kernel",
+                    [rh as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    6,
+                )?;
+            }
+            // Stage 1: z_i8 [rh, rank] @ U_tail [padded_tail, rank]^T -> layout.hraw
+            session.fitq_gemm(&svd.u, z_i8, z_amax, z_suma, ptr(layout.hraw), rh as u32)?;
+            // Stage 1.5: no-expf 1패스 인터리브 스크리닝 -> Tail 후보 ID (+ core_vocab 오프셋)
+            {
+                let tail_vocab = shape.vocab_size.saturating_sub(svd.core_vocab as u64);
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, ptr(layout.hraw));
+                set_i32(&mut w, 1, rh as i32);
+                set_i32(&mut w, 2, svd.padded_tail as i32);
+                set_i32(&mut w, 3, tail_vocab as i32);
+                set_i32(&mut w, 4, svd.core_vocab as i32);
+                set_ptr(&mut w, 5, cand_ids);
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_shortlist_screen_kernel",
+                    [rh as u32, svd_chunks, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    6,
+                )?;
+            }
+            // Stage 2A: dst(act_i8/amax)와 원본 plain8 lm_head로 Tail 후보만 __dp4a 정확 재계산
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, dst[0]);
+                set_ptr(&mut w, 1, dst[1]);
+                set_ptr(&mut w, 2, target_fitq.lm_head.streams);
+                set_ptr(&mut w, 3, target_fitq.lm_head.s_row);
+                set_ptr(&mut w, 4, cand_ids);
+                set_ptr(&mut w, 5, cand_logits);
+                set_i32(&mut w, 6, rh as i32);
+                set_i32(&mut w, 7, target_fitq.lm_head.k as i32);
+                set_i32(&mut w, 8, shape.vocab_size as i32);
+                set_i32(&mut w, 9, n_cand);
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_shortlist_lmhead_kernel",
+                    [rh as u32, (n_cand as u32).div_ceil(8), 1],
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    10,
+                )?;
+            }
+            // Stage 2B: Core 정확 partial + Tail 후보 정확 로짓 합쳐 Top-16 및 log_softmax 추출
+            {
+                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut w, 0, cand_ids);
+                set_ptr(&mut w, 1, cand_logits);
+                set_ptr(&mut w, 2, if use_core { core_partial } else { 0 });
+                set_i32(&mut w, 3, if use_core { CORE_CHUNKS as i32 } else { 0 });
+                set_i32(&mut w, 4, rh as i32);
+                set_i32(&mut w, 5, n_cand);
+                set_i32(&mut w, 6, shape.vocab_size as i32);
+                set_i32(&mut w, 7, shape.selector_top_k as i32);
+                set_ptr(&mut w, 8, ptr(layout.top_ids));
+                set_ptr(&mut w, 9, ptr(layout.top_lp));
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_shortlist_topk_kernel",
+                    [rh as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut w,
+                    10,
+                )?;
+            }
+        } else {
+            // 모델 LM-head raw logits [rh, MUSE_VOCAB_SIZE] (FITQ plain8 전체 폴백)
+            self.fitq_linear_from_bf16(session, &target_fitq.lm_head, ptr(layout.normed_bf16), ptr(layout.hraw), rh)?;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.hraw));
             set_i32(&mut w, 1, rh as i32);

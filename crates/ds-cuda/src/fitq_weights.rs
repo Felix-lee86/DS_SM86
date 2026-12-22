@@ -290,6 +290,137 @@ fn add_one_bf16(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 드래프터 Hybrid Core-Exact + Tail-SVD Shortlist LM-Head VRAM 가중치.
+pub struct FitqLmHeadSvd<'a> {
+    _buf: DeviceBuf<'a>,
+    pub vt: FitqProjBinding,
+    pub u: FitqProjBinding,
+    pub rank: u32,
+    pub core_vocab: u32,
+    pub tail_vocab: u32,
+    pub padded_tail: u32,
+    pub vram_bytes: u64,
+}
+
+fn load_lm_head_svd<'a>(
+    driver: &'a CudaDriver,
+    context: CUcontext,
+    model_path: &std::path::Path,
+    expected_k: u32,
+    expected_padded_vocab: u32,
+    sign_in: u64,
+    rot_in: u32,
+) -> Option<FitqLmHeadSvd<'a>> {
+    if std::env::var("DS_DRAFT_SVD_HEAD").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let candidate = if let Ok(p) = std::env::var("DS_DRAFT_SVD_PATH") {
+        std::path::PathBuf::from(p)
+    } else {
+        let dir = model_path.parent()?;
+        let p384 = dir.join("lmhead_svd384.bin");
+        let p512 = dir.join("lmhead_svd512.bin");
+        if p384.is_file() {
+            p384
+        } else if p512.is_file() {
+            p512
+        } else {
+            return None;
+        }
+    };
+    let bytes = std::fs::read(&candidate).ok()?;
+    let is_v2 = bytes.len() >= 64 && &bytes[0..8] == b"DS86SVD2";
+    let is_v1 = bytes.len() >= 64 && &bytes[0..8] == b"DS86SVD1";
+    if !is_v2 && !is_v1 {
+        return None;
+    }
+    let vocab = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let padded_tail = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let k = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let rank = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    let core_vocab = if is_v2 {
+        u32::from_le_bytes(bytes[56..60].try_into().ok()?)
+    } else {
+        0
+    };
+    let tail_vocab = vocab.checked_sub(core_vocab)?;
+    if k != expected_k
+        || padded_tail > expected_padded_vocab
+        || padded_tail % 128 != 0
+        || core_vocab % 128 != 0
+        || rank == 0
+        || rank % 128 != 0
+    {
+        eprintln!(
+            "[fitq-svd] 규격 불일치 무시: {} (k={k}, core={core_vocab}, padded_tail={padded_tail}, rank={rank})",
+            candidate.display()
+        );
+        return None;
+    }
+    let align64 = |n: usize| (n + 63) & !63;
+    let vt_u8_len = rank as usize * k as usize;
+    let vt_sr_len = rank as usize * 2;
+    let u_u8_len = padded_tail as usize * rank as usize;
+    let u_sr_len = padded_tail as usize * 2;
+    let off_vt_u8 = 64usize;
+    let off_vt_sr = off_vt_u8 + align64(vt_u8_len);
+    let off_u_u8 = off_vt_sr + align64(vt_sr_len);
+    let off_u_sr = off_u_u8 + align64(u_u8_len);
+    let total_need = off_u_sr + align64(u_sr_len);
+    if bytes.len() < total_need {
+        eprintln!("[fitq-svd] 파일 길이 부족 무시: {}", candidate.display());
+        return None;
+    }
+    let payload = &bytes[64..total_need];
+    driver.ctx_set_current(context).ok()?;
+    let stream = driver.stream_create(CU_STREAM_NON_BLOCKING).ok()?;
+    let buf = driver.mem_alloc(payload.len()).ok()?;
+    driver.memcpy_h2d_async_at(buf.as_raw(), payload, &stream).ok()?;
+    driver.stream_synchronize(&stream).ok()?;
+    let base = buf.as_raw();
+    let vt = FitqProjBinding {
+        streams: base + (off_vt_u8 - 64) as u64,
+        s_row: base + (off_vt_sr - 64) as u64,
+        out_signs: 0,
+        sign_in,
+        n: rank,
+        k,
+        unit: 1.0,
+        mode: FITQ_MODE_PLAIN8,
+        rot_in,
+        rot_out: 1,
+        splitws: 8,
+    };
+    let u = FitqProjBinding {
+        streams: base + (off_u_u8 - 64) as u64,
+        s_row: base + (off_u_sr - 64) as u64,
+        out_signs: 0,
+        sign_in: 0,
+        n: padded_tail,
+        k: rank,
+        unit: 1.0,
+        mode: FITQ_MODE_PLAIN8,
+        rot_in: 1,
+        rot_out: 1,
+        splitws: 1,
+    };
+    eprintln!(
+        "[fitq-svd] Hybrid Draft LM-Head 활성: {} (core={core_vocab}, tail={tail_vocab}, rank={rank}, {:.1} MiB)",
+        candidate.display(),
+        payload.len() as f64 / (1024.0 * 1024.0)
+    );
+    Some(FitqLmHeadSvd {
+        _buf: buf,
+        vt,
+        u,
+        rank,
+        core_vocab,
+        tail_vocab,
+        padded_tail,
+        vram_bytes: payload.len() as u64,
+    })
+}
+
 /// FITQ 타깃(52층 본체) VRAM 가중치.
 pub struct FitqVramWeights<'a> {
     _buf: DeviceBuf<'a>,
@@ -298,6 +429,7 @@ pub struct FitqVramWeights<'a> {
     pub embedding_ptr: Option<u64>,
     pub output_norm_ptr: u64,
     pub lm_head: FitqProjBinding,
+    pub lm_svd: Option<FitqLmHeadSvd<'a>>,
     pub vram_bytes: u64,
     pub model_type: String,
     pub config_sha256: String,
@@ -392,6 +524,16 @@ impl<'a> FitqVramWeights<'a> {
         if lm_head.mode != FITQ_MODE_PLAIN8 || lm_head.rot_out != 1 {
             return Err("FITQ LM-head plain8/rot_out=1 계약 위반".into());
         }
+        let lm_svd = load_lm_head_svd(
+            driver,
+            context,
+            file.path(),
+            lm_head.k,
+            lm_head.n,
+            lm_head.sign_in,
+            lm_head.rot_in,
+        );
+        let total_vram = vram_bytes + lm_svd.as_ref().map_or(0, |s| s.vram_bytes);
         Ok(Self {
             _buf: buf,
             file,
@@ -399,7 +541,8 @@ impl<'a> FitqVramWeights<'a> {
             embedding_ptr,
             output_norm_ptr,
             lm_head,
-            vram_bytes,
+            lm_svd,
+            vram_bytes: total_vram,
             model_type,
             config_sha256,
         })
