@@ -371,6 +371,95 @@ static void cpu_gemm_ref(
 }
 
 // ---------------------------------------------------------------------------
+// 실제 K128 MMA를 단위벡터로 실행하여 규격의 t4 전체 타일 256개 값을 복원한다.
+template<class T> static T* test_buffer(size_t count) {
+    T* ptr;
+    CUDA_CHECK(cudaMallocManaged(&ptr, count * sizeof(T)));
+    return ptr;
+}
+
+static void test_t4_mma_vector(const SpecVec& v, const std::vector<uint8_t>& q) {
+    constexpr int M = 16, N = 128, K = 128;
+    auto a = test_buffer<int8_t>(M*K);
+    auto am = test_buffer<float>(M);
+    auto sum = test_buffer<int>(M);
+    auto w = test_buffer<uint32_t>(64*32);
+    auto sr = test_buffer<uint16_t>(N);
+    auto y = test_buffer<float>(M*N);
+    std::fill_n(a, M*K, 0);
+    std::fill_n(am, M, 127.f);
+    std::fill_n(sum, M, 1);
+    std::fill_n(sr, N, 0x3c00);
+    REQUIRE(v.words.size() == 32);
+    for (int i = 0; i < 64; ++i) std::copy(v.words.begin(), v.words.end(), w + i*32);
+    for (int i = 0; i < M; ++i) a[i*K+i] = 1;
+    fitq_packed_t4_mma_kernel<<<1,256>>>(a, am, sum, w, sr, nullptr, y, M, N, K, 1.f, 1);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int i = 0; i < M; ++i)
+        for (int j = 0; j < N; ++j) REQUIRE(y[i*N+j] == float(q[(j%16)*16+i]) - 28.5f);
+    for (void* ptr : std::vector<void*>{a, am, sum, w, sr, y}) CUDA_CHECK(cudaFree(ptr));
+}
+
+// 새 융합 경로를 작은 행 수로 직접 실행한다. 두 종류의 반올림 시점도 대조한다.
+static void test_fused_decode() {
+    constexpr int K = 19968, H = 6656, M = 2;
+    auto x = test_buffer<float>(M*K);
+    auto up = test_buffer<float>(M*K);
+    auto xn = test_buffer<float>(M*H);
+    auto bf = test_buffer<__nv_bfloat16>(M*K);
+    auto wt = test_buffer<__nv_bfloat16>(H);
+    auto signs = test_buffer<uint32_t>(K/32);
+    auto a = test_buffer<int8_t>(M*K);
+    auto ref = test_buffer<int8_t>(M*K);
+    auto peak = test_buffer<float>(3*M);
+    auto rp = test_buffer<float>(M);
+    auto sum = test_buffer<int>(3*M);
+    auto rs = test_buffer<int>(M);
+    for (int i = 0; i < M*K; ++i) {
+        x[i] = frand(-2.f, 2.f);
+        up[i] = frand(-2.f, 2.f);
+        bf[i] = __float2bfloat16_rn(x[i]);
+    }
+    for (int i = 0; i < K/32; ++i) signs[i] = xorshift32();
+    for (int i = 0; i < H; ++i) wt[i] = __float2bfloat16_rn(frand(.5f, 1.f));
+    auto check = [&](int k, int slot = 0) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        REQUIRE(!memcmp(a + slot*M*k, ref, M*k));
+        REQUIRE(!memcmp(peak + slot*M, rp, M*4));
+        REQUIRE(!memcmp(sum + slot*M, rs, M*4));
+    };
+    fitq_fast_draft_o_kernel<<<M,256>>>(x, signs, a, peak, sum, M);
+    fitq_fast_fht4096_quant_i8_kernel<<<M,256>>>(bf, signs, ref, rp, rs, M);
+    check(4096);
+    fitq_fast_multi_quant_kernel<<<dim3(M,3),416>>>(bf, signs, signs+H/32, signs+2*H/32, a, peak, sum);
+    for (int j = 0; j < 3; ++j) {
+        fitq_fast_quant_i8_kernel<<<M,512>>>(bf, signs+j*H/32, ref, rp, rs, M, H, 512);
+        check(H,j);
+    }
+    fitq_fast_down_quant_kernel<<<M,640>>>(x, up, signs, a, peak, sum, M, K, 0);
+    fitq_fast_swiglu_quant_f32in_kernel<<<M,512>>>(x, up, signs, ref, rp, rs, M, K, 512);
+    check(K);
+    fitq_fast_down_quant_kernel<<<M,640>>>(x, up, signs, a, peak, sum, M, K, 1);
+    swiglu_bf16_kernel<<<M*K/256,256>>>(x, up, bf, M*K);
+    fitq_fast_quant_i8_kernel<<<M,512>>>(bf, signs, ref, rp, rs, M, K, 512);
+    check(K);
+    fitq_fast_draft_norm_kernel<<<M,256>>>(x, wt, xn, a, peak, sum, 1.e-5f);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int i = 0; i < M*H; ++i) bf[i] = __float2bfloat16_rn(xn[i]);
+    fitq_fast_quant_i8_kernel<<<M,512>>>(bf, nullptr, ref, rp, rs, M, H, 1);
+    check(H);
+    fitq_postnorm_rmsnorm_quant_kernel<<<M,512>>>(x, up, wt, 1.e-5f, wt, 1.e-5f, signs, a, peak, sum, M, H, 512);
+    fitq_fast_rmsnorm_quant_f32in_kernel<<<M,512>>>(x, wt, 1.e-5f, signs, ref, rp, rs, M, H, 512);
+    check(H);
+    auto part = test_buffer<float>(FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS);
+    std::fill_n(part, FITQ_PART_O_FLOATS + 2*FITQ_PART_STATS_FLOATS, 1.f);
+    fitq_combine_gate_fht4096_quant_i8_kernel<<<M,256>>>(part, up, signs, a, peak, sum, M);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (void* ptr : std::vector<void*>{x, up, xn, bf, wt, signs, a, ref, peak, rp, sum, rs, part})
+        CUDA_CHECK(cudaFree(ptr));
+    printf("디코드 융합 경로 PASS\n");
+}
+
 // 스펙 벡터 19개 검증
 // ---------------------------------------------------------------------------
 static void test_spec_vectors(const std::string& path) {
@@ -432,6 +521,7 @@ static void test_spec_vectors(const std::string& path) {
             CUDA_CHECK(cudaMemcpy(q2.data(), d_q2, 256, cudaMemcpyDeviceToHost));
             for (int i = 0; i < 256; ++i) if (q2[i] != q[i]) ok = false;
         }
+        if (v.code == "t4" && n == 256) test_t4_mma_vector(v, q);
         if (!ok) fail++;
         printf("  %-22s %s (sum=%ld check=%08X)\n", (v.code + "/" + std::to_string(v.ring)).c_str(),
                ok ? "PASS" : "FAIL", sum, chk);
@@ -1093,12 +1183,15 @@ static void run_bench() {
 int main(int argc, char** argv) {
     CUDA_CHECK(cudaSetDevice(0));
     std::string spec = "/projects/models/fitq/spec/repo/FORMAT.md";
-    bool bench = true;
+    bool bench = true, fused_only = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--no-bench") == 0) bench = false;
+        else if (strcmp(argv[i], "--fused-only") == 0) fused_only = true;
         else spec = argv[i];
     }
     test_spec_vectors(spec);
+    test_fused_decode();
+    if (fused_only) return 0;
     test_fht_quant();
     test_gemm();
     test_multistage();
