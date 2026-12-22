@@ -591,10 +591,7 @@ extern "C" __global__ void lm_head_sample_topkp_f32_kernel(
     const float* row_logits =
         logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
 
-    uint32_t k = top_k_cfg;
-    if (k < 1u) {
-        k = 1u;
-    }
+    uint32_t k = (top_k_cfg == 0u) ? SAMPLE_TOPK_MAX_K : top_k_cfg;
     if (k > SAMPLE_TOPK_MAX_K) {
         k = SAMPLE_TOPK_MAX_K;
     }
@@ -757,10 +754,7 @@ extern "C" __global__ void draft_sample_topkp_f32_kernel(
     const float* row_logits =
         logits + static_cast<int64_t>(row) * static_cast<int64_t>(ld);
 
-    uint32_t k = top_k_cfg;
-    if (k < 1u) {
-        k = 1u;
-    }
+    uint32_t k = (top_k_cfg == 0u) ? SAMPLE_TOPK_MAX_K : top_k_cfg;
     if (k > SAMPLE_TOPK_MAX_K) {
         k = SAMPLE_TOPK_MAX_K;
     }
@@ -870,8 +864,7 @@ extern "C" __global__ void lm_head_tree_topk_f32_kernel(
             : 1.0f;
     const float inv_temp = 1.0f / temperature;
 
-    uint32_t k = top_k_cfg;
-    if (k < 1u) k = 1u;
+    uint32_t k = (top_k_cfg == 0u) ? TREE_TOPK_MAX_K : top_k_cfg;
     if (k > TREE_TOPK_MAX_K) k = TREE_TOPK_MAX_K;
     if (k > static_cast<uint32_t>(vocab)) k = static_cast<uint32_t>(vocab);
 

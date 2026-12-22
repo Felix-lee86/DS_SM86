@@ -1406,16 +1406,18 @@ impl InferenceEngine {
                     && draft_k > 0;
                 if spec_active {
                     let draft_started = Instant::now();
-                    let draft_sampling = (sample_mode == GpuSampleMode::Topkp).then(|| {
-                        DflashDraftSampling {
+                    // DDTree 경로는 top_ids/top_lp/compat만 사용하며 draft_sample_topkp(q_pairs)를
+                    // 소비하지 않는다. 선형 체인(DS_DDTREE=0) + Topkp일 때만 드래프터 샘플링을 켠다.
+                    let use_tree_draft = ddtree_enabled() && !debug_logits_env_enabled();
+                    let draft_sampling = (!use_tree_draft && sample_mode == GpuSampleMode::Topkp)
+                        .then(|| DflashDraftSampling {
                             seed: sampler.config.seed,
                             step: position,
                             top_k: sampler.config.top_k,
                             temperature: sampler.config.temperature,
                             top_p: sampler.config.top_p,
                             min_p: sampler.config.min_p,
-                        }
-                    });
+                        });
                     let gpu_proposal = gpu_dflash_proposals(
                         gpu,
                         next_token,
@@ -1431,7 +1433,7 @@ impl InferenceEngine {
                         draft_k,
                         || gpu_proposal.as_ref().map(|p| p.tokens.clone()),
                     );
-                    let tree_opt = if ddtree_enabled() && !debug_logits_env_enabled() {
+                    let tree_opt = if use_tree_draft {
                         gpu_proposal
                             .as_ref()
                             .and_then(|p| p.tree.as_ref())

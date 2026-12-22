@@ -290,13 +290,14 @@ fn add_one_bf16(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 드래프터 Hybrid Core-Exact + Tail-SVD Shortlist LM-Head VRAM 가중치.
+/// 드래프터 Hybrid Core-Exact + Special-Exact + Tail-SVD Shortlist LM-Head VRAM 가중치.
 pub struct FitqLmHeadSvd<'a> {
     _buf: DeviceBuf<'a>,
     pub vt: FitqProjBinding,
     pub u: FitqProjBinding,
     pub rank: u32,
     pub core_vocab: u32,
+    pub spec_start: u32,
     pub tail_vocab: u32,
     pub padded_tail: u32,
     pub vram_bytes: u64,
@@ -318,12 +319,12 @@ fn load_lm_head_svd<'a>(
         std::path::PathBuf::from(p)
     } else {
         let dir = model_path.parent()?;
-        let p384 = dir.join("lmhead_svd384.bin");
         let p512 = dir.join("lmhead_svd512.bin");
-        if p384.is_file() {
-            p384
-        } else if p512.is_file() {
+        let p384 = dir.join("lmhead_svd384.bin");
+        if p512.is_file() {
             p512
+        } else if p384.is_file() {
+            p384
         } else {
             return None;
         }
@@ -343,8 +344,18 @@ fn load_lm_head_svd<'a>(
     } else {
         0
     };
-    let tail_vocab = vocab.checked_sub(core_vocab)?;
+    let spec_start = if is_v2 {
+        u32::from_le_bytes(bytes[60..64].try_into().ok()?)
+    } else {
+        0
+    };
+    let tail_end = if spec_start > 0 { spec_start } else { vocab };
+    let tail_vocab = tail_end.checked_sub(core_vocab)?;
+    let spec_ok = spec_start == 0
+        || (spec_start > core_vocab && spec_start < vocab && spec_start % 128 == 0);
     if k != expected_k
+        || !spec_ok
+        || padded_tail < tail_vocab
         || padded_tail > expected_padded_vocab
         || padded_tail % 128 != 0
         || core_vocab % 128 != 0
@@ -352,7 +363,7 @@ fn load_lm_head_svd<'a>(
         || rank % 128 != 0
     {
         eprintln!(
-            "[fitq-svd] 규격 불일치 무시: {} (k={k}, core={core_vocab}, padded_tail={padded_tail}, rank={rank})",
+            "[fitq-svd] 규격 불일치 무시: {} (k={k}, core={core_vocab}, spec={spec_start}, padded_tail={padded_tail}, rank={rank})",
             candidate.display()
         );
         return None;
@@ -405,7 +416,7 @@ fn load_lm_head_svd<'a>(
         splitws: 1,
     };
     eprintln!(
-        "[fitq-svd] Hybrid Draft LM-Head 활성: {} (core={core_vocab}, tail={tail_vocab}, rank={rank}, {:.1} MiB)",
+        "[fitq-svd] Hybrid Draft LM-Head 활성: {} (core={core_vocab}, spec_start={spec_start}, tail={tail_vocab}, rank={rank}, {:.1} MiB)",
         candidate.display(),
         payload.len() as f64 / (1024.0 * 1024.0)
     );
@@ -415,6 +426,7 @@ fn load_lm_head_svd<'a>(
         u,
         rank,
         core_vocab,
+        spec_start,
         tail_vocab,
         padded_tail,
         vram_bytes: payload.len() as u64,

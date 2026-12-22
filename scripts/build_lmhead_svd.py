@@ -10,7 +10,7 @@
     rank(u32)         = 384 (128 배수)
     lm_sha256[32]     = model.fitq lm_head.weight sha256 (32B raw)
     core_vocab(u32)   = 16384 (128 배수, 0이면 전체 SVD)
-    reserved(u32)     = 0
+    spec_start(u32)   = 199936 (128 배수, 0이면 특수 토큰 분리 없음; spec_start..vocab 정확 계산)
   [페이로드 (각 섹션 64B 정렬)]
     vt_u8   : [rank, k] u8              (plain8: round(Vt / vt_srow) + 128)
     vt_srow : [rank] f16
@@ -37,12 +37,14 @@ def align64(n: int) -> int:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq")
-    ap.add_argument("--rank", type=int, default=384)
+    ap.add_argument("--rank", type=int, default=512)
     ap.add_argument("--core-vocab", type=int, default=16384)
+    ap.add_argument("--spec-start", type=int, default=199936)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     assert args.rank % 128 == 0, "rank must be multiple of 128"
     assert args.core_vocab % 128 == 0, "core_vocab must be multiple of 128"
+    assert args.spec_start % 128 == 0, "spec_start must be multiple of 128"
     out_path = args.out or os.path.join(os.path.dirname(args.model), f"lmhead_svd{args.rank}.bin")
 
     with open(args.model, "rb") as f:
@@ -54,7 +56,10 @@ def main():
     lm = hdr["tensors"]["lm_head.weight"]
     V, K = lm["shape"]
     core_V = args.core_vocab
-    tail_V = V - core_V
+    spec_start = args.spec_start
+    assert spec_start == 0 or (core_V < spec_start < V), "spec_start must be in (core_vocab, vocab)"
+    tail_end = spec_start if spec_start > 0 else V
+    tail_V = tail_end - core_V
     padded_tail = ((tail_V + 127) // 128) * 128
     lm_sha = bytes.fromhex(lm["sha256"]) if "sha256" in lm else b"\x00" * 32
     p_u8 = lm["parts"]["u8"][0]
@@ -67,9 +72,9 @@ def main():
         sr = np.array(np.frombuffer(mm, dtype=np.float16, count=V, offset=data_off + p_sr), copy=True)
         mm.close()
 
-    W_tail = torch.from_numpy(u8[core_V:]).to("cuda:0", dtype=torch.float16)
+    W_tail = torch.from_numpy(u8[core_V:tail_end]).to("cuda:0", dtype=torch.float16)
     W_tail.sub_(128.0)
-    W_tail.mul_(torch.from_numpy(sr[core_V:]).to("cuda:0", dtype=torch.float16).unsqueeze(1))
+    W_tail.mul_(torch.from_numpy(sr[core_V:tail_end]).to("cuda:0", dtype=torch.float16).unsqueeze(1))
 
     torch.manual_seed(42)
     R = args.rank
@@ -109,19 +114,23 @@ def main():
     approx = (X @ Vt_q.T) @ U_q.T
     top1_ex = exact.topk(1, dim=-1).indices
     cands = []
-    per = ((tail_V + 31) // 32 + 3) & ~3
-    for ch in range(32):
+    n_chunks = 48
+    per = ((tail_V + n_chunks - 1) // n_chunks + 3) & ~3
+    for ch in range(n_chunks):
         c0 = min(tail_V, ch * per)
         c1 = min(tail_V, c0 + per)
         if c0 < c1:
             cands.append(approx[:, c0:c1].topk(min(16, c1 - c0), dim=-1).indices + c0)
-    cand512 = torch.cat(cands, dim=-1)
-    hit1 = (cand512 == top1_ex).any(dim=-1).float().mean().item() * 100.0
+    cand768 = torch.cat(cands, dim=-1)
+    hit1 = (cand768 == top1_ex).any(dim=-1).float().mean().item() * 100.0
     top16_ex = exact.topk(16, dim=-1).indices
-    rec16 = (cand512.unsqueeze(2) == top16_ex.unsqueeze(1)).any(dim=1).float().mean().item() * 100.0
-    print(f"Hybrid Core={core_V} + Tail-SVD rank={R} built in {time.time()-t0:.2f}s | tail 512-cand top1={hit1:.1f}% top16_rec={rec16:.1f}%")
+    rec16 = (cand768.unsqueeze(2) == top16_ex.unsqueeze(1)).any(dim=1).float().mean().item() * 100.0
+    print(
+        f"Hybrid Core={core_V} + Spec={spec_start}..{V} + Tail-SVD rank={R} built in {time.time()-t0:.2f}s"
+        f" | tail 768-cand top1={hit1:.1f}% top16_rec={rec16:.1f}%"
+    )
 
-    header = struct.pack("<8sIIII32sII", b"DS86SVD2", V, padded_tail, K, R, lm_sha, core_V, 0)
+    header = struct.pack("<8sIIII32sII", b"DS86SVD2", V, padded_tail, K, R, lm_sha, core_V, spec_start)
     assert len(header) == 64
     tmp = out_path + ".tmp"
     with open(tmp, "wb") as f:

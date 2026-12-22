@@ -4084,9 +4084,9 @@ impl<'a> MuseGpuSession<'a> {
         min_p: f32,
         q_valid: bool,
     ) -> Result<(), MuseExecError> {
-        if !(1..=SAMPLE_TOPK_MAX_K).contains(&top_k) {
+        if top_k > SAMPLE_TOPK_MAX_K {
             return Err(MuseExecError::InvalidConfig(format!(
-                "GPU top_k는 1..={SAMPLE_TOPK_MAX_K}여야 합니다: {top_k}"
+                "GPU top_k는 0..={SAMPLE_TOPK_MAX_K}여야 합니다: {top_k}"
             )));
         }
         if !(temperature.is_finite() && temperature > 0.0) {
@@ -8126,10 +8126,11 @@ impl<'a> DflashGpuState<'a> {
         }
         // selector.hidden [rh, rank] (FITQ plain8, rot_in=1)을 먼저 실행해 이후 dst(act_i8)를 보존한다.
         self.fitq_linear_from_bf16(session, &fitq.selector_hidden, ptr(layout.normed_bf16), ptr(layout.sel_f32), rh)?;
-        // Hybrid Core-Exact(ID 0..core_vocab) + Tail-SVD Shortlist Draft LM-Head:
-        // Core(16384행=109MB, ~0.14ms)는 원본 lm_head로 100% 정확 계산하고,
-        // 나머지 Tail은 SVD 스크리닝 + 행당 512개 후보 원본 __dp4a 정확 재평가.
-        let use_svd_head = target_fitq.lm_svd.is_some()
+        // Hybrid Core-Exact(ID 0..core_vocab) + Special-Exact(spec_start..vocab) + Tail-SVD Shortlist:
+        // Core(16384행=109MB) + Special(2112행=14MB, <|eom|>/<|eot|>/<|start|>/<|message|>)는 원본 lm_head로
+        // 100% 정확 계산하고, 나머지 Tail은 SVD 스크리닝 + 행당 768개 후보 원본 __dp4a 정확 재평가.
+        let use_svd_head = !topkp
+            && target_fitq.lm_svd.is_some()
             && std::env::var("DS_DRAFT_SVD_HEAD").ok().as_deref() != Some("0")
             && target_fitq.lm_head.k == 6656
             && rh <= 16;
@@ -8142,8 +8143,25 @@ impl<'a> DflashGpuState<'a> {
             let cand_ids = up_base + 41_472;
             let cand_logits = up_base + 107_008;
             let core_partial = up_base + 180_224;
+            let spec_partial = up_base + 192_000;
+            let spec_logits = up_base + 196_608;
             let use_core = svd.core_vocab > 0 && svd.core_vocab <= 19_968;
-            let svd_chunks: u32 = if use_core { 32 } else { 64 };
+            let spec_len = if svd.spec_start > 0 {
+                (shape.vocab_size as u32).saturating_sub(svd.spec_start)
+            } else {
+                0
+            };
+            let spec_padded = if svd.spec_start > 0 {
+                target_fitq.lm_head.n.saturating_sub(svd.spec_start)
+            } else {
+                0
+            };
+            let use_spec = svd.spec_start > 0
+                && spec_len > 0
+                && spec_padded >= spec_len
+                && spec_padded % 128 == 0
+                && spec_padded <= 4096;
+            let svd_chunks: u32 = if use_core { 48 } else { 64 };
             let n_cand = (svd_chunks * 16) as i32;
             const CORE_CHUNKS: u32 = 4;
             // Stage 0: normed_bf16 -> FHT512 + INT8(dst에 보존) -> Vt [rank, 6656] 투영 -> z_f32
@@ -8170,6 +8188,31 @@ impl<'a> DflashGpuState<'a> {
                     5,
                 )?;
             }
+            // Special-Exact: 끝 특수 제어 토큰 구간(spec_start..vocab) 원본 lm_head 정확 GEMM -> spec_logits
+            if use_spec {
+                let mut spec_head = target_fitq.lm_head;
+                spec_head.streams += svd.spec_start as u64 * target_fitq.lm_head.k as u64;
+                spec_head.s_row += svd.spec_start as u64 * 2;
+                spec_head.n = spec_padded;
+                spec_head.splitws = 5;
+                session.fitq_gemm(&spec_head, dst[0], dst[1], dst[2], spec_logits, rh as u32)?;
+                let mut p = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut p, 0, spec_logits);
+                set_i32(&mut p, 1, rh as i32);
+                set_i32(&mut p, 2, spec_padded as i32);
+                set_i32(&mut p, 3, spec_len as i32);
+                set_i32(&mut p, 4, svd.spec_start as i32);
+                set_ptr(&mut p, 5, spec_partial);
+                session.launch_symbol(
+                    &session.modules.dflash,
+                    "dflash_spec_topk_partial_kernel",
+                    [rh as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut p,
+                    6,
+                )?;
+            }
             // Stage 0.5: z_f32 [rh, rank] -> z_i8, z_amax, z_suma
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -8193,7 +8236,7 @@ impl<'a> DflashGpuState<'a> {
             session.fitq_gemm(&svd.u, z_i8, z_amax, z_suma, ptr(layout.hraw), rh as u32)?;
             // Stage 1.5: no-expf 1패스 인터리브 스크리닝 -> Tail 후보 ID (+ core_vocab 오프셋)
             {
-                let tail_vocab = shape.vocab_size.saturating_sub(svd.core_vocab as u64);
+                let tail_vocab = svd.tail_vocab as u64;
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, ptr(layout.hraw));
                 set_i32(&mut w, 1, rh as i32);
@@ -8234,19 +8277,20 @@ impl<'a> DflashGpuState<'a> {
                     10,
                 )?;
             }
-            // Stage 2B: Core 정확 partial + Tail 후보 정확 로짓 합쳐 Top-16 및 log_softmax 추출
+            // Stage 2B: Core + Special 정확 partial + Tail 후보 정확 로짓 합쳐 Top-16 및 log_softmax 추출
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, cand_ids);
                 set_ptr(&mut w, 1, cand_logits);
                 set_ptr(&mut w, 2, if use_core { core_partial } else { 0 });
                 set_i32(&mut w, 3, if use_core { CORE_CHUNKS as i32 } else { 0 });
-                set_i32(&mut w, 4, rh as i32);
-                set_i32(&mut w, 5, n_cand);
-                set_i32(&mut w, 6, shape.vocab_size as i32);
-                set_i32(&mut w, 7, shape.selector_top_k as i32);
-                set_ptr(&mut w, 8, ptr(layout.top_ids));
-                set_ptr(&mut w, 9, ptr(layout.top_lp));
+                set_ptr(&mut w, 4, if use_spec { spec_partial } else { 0 });
+                set_i32(&mut w, 5, rh as i32);
+                set_i32(&mut w, 6, n_cand);
+                set_i32(&mut w, 7, shape.vocab_size as i32);
+                set_i32(&mut w, 8, shape.selector_top_k as i32);
+                set_ptr(&mut w, 9, ptr(layout.top_ids));
+                set_ptr(&mut w, 10, ptr(layout.top_lp));
                 session.launch_symbol(
                     &session.modules.dflash,
                     "dflash_shortlist_topk_kernel",
@@ -8254,7 +8298,7 @@ impl<'a> DflashGpuState<'a> {
                     [256, 1, 1],
                     0,
                     &mut w,
-                    10,
+                    11,
                 )?;
             }
         } else {

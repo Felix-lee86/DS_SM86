@@ -385,13 +385,14 @@ pub fn greedy_tree_result(
 
 /// GPU Top-K/Top-P/Min-P + 거절 샘플링 검증창 활성 범위 판정.
 ///
-/// `temperature > 0`(유한) && `1 <= top_k <= 64` && `0 < top_p <= 1.0`이면
+/// `temperature > 0`(유한) && `0 <= top_k <= 64` && `0 < top_p <= 1.0`이면
 /// GPU 샘플링 커널로 손실 없는 투기적 검증을 수행할 수 있다. `top_k == 0`
-/// (비활성)이나 `top_k > 64`, 범위 밖 `top_p`는 기존 호스트 샘플링 경로로
-/// 안전 폴백한다.
+/// (OpenAI 표준 미지정)은 GPU 커널에서 `SAMPLE_TOPK_MAX_K`(64)로 확장해
+/// `top_p`/`min_p`로 필터링하고, `top_k > 64`나 범위 밖 `top_p`는 기존
+/// 호스트 샘플링 경로로 안전 폴백한다.
 pub fn gpu_topkp_sampling_supported(config: &ds_core::SamplerConfig) -> bool {
     !config.is_greedy()
-        && (1..=ds_cuda::SAMPLE_TOPK_MAX_K).contains(&config.top_k)
+        && config.top_k <= ds_cuda::SAMPLE_TOPK_MAX_K
         && config.top_p.is_finite()
         && config.top_p > 0.0
         && config.top_p <= 1.0
@@ -775,9 +776,11 @@ mod tests {
         assert!(gpu_topkp_sampling_supported(&official));
         assert!(gpu_spec_verify_enabled(&official));
 
-        // 경계값 허용: top_k=1/64, top_p=0.0<->1.0, min_p=[0, 1].
+        // 경계값 허용: top_k=0(OpenAI 표준 미지정->64)/1/64, top_p=0.0<->1.0, min_p=[0, 1].
         for (top_k, top_p, min_p) in [
-            (1u32, 1.0f32, 0.0f32),
+            (0u32, 1.0f32, 0.0f32),
+            (0, 0.95, 0.05),
+            (1, 1.0, 0.0),
             (64, 0.5, 1.0),
             (40, 1.0, 0.05),
             (40, 1e-6, 0.0),
@@ -797,8 +800,8 @@ mod tests {
 
         // 범위 밖은 호스트 샘플링 폴백.
         for (top_k, top_p, min_p) in [
-            (0u32, 1.0f32, 0.0f32),
-            (65, 0.95, 0.0),
+            (65u32, 0.95f32, 0.0f32),
+            (100, 1.0, 0.0),
             (40, 0.0, 0.0),
             (40, -0.1, 0.0),
             (40, 1.0001, 0.0),
@@ -836,17 +839,25 @@ mod tests {
     fn temp_gt_zero_disables_gpu_spec_window_and_keeps_lossless_randomized_fallback() {
         use ds_core::{sample_logits, SamplerConfig, SamplerRng, SpeculativeVerifier};
 
-        // greedy는 GPU M=16 검증창을 활성화한다(비유한 온도는 코어 계약상 greedy).
+        // greedy와 OpenAI 표준(top_k=0)은 GPU 검증창을 활성화하고, top_k>64는 호스트 폴백한다.
         assert!(gpu_spec_verify_enabled(&SamplerConfig::greedy()));
         for temperature in [0.01f32, 0.7, 1.0, 100.0] {
-            let cfg = SamplerConfig {
+            let cfg_std = SamplerConfig {
                 temperature,
                 top_k: 0,
                 top_p: 1.0,
                 min_p: 0.0,
                 seed: 1,
             };
-            assert!(!gpu_spec_verify_enabled(&cfg), "temperature={temperature}");
+            assert!(gpu_spec_verify_enabled(&cfg_std), "std temperature={temperature}");
+            let cfg_over = SamplerConfig {
+                temperature,
+                top_k: ds_cuda::SAMPLE_TOPK_MAX_K + 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 1,
+            };
+            assert!(!gpu_spec_verify_enabled(&cfg_over), "over temperature={temperature}");
         }
 
         // temp > 0의 손실 없는 rejection sampling 계약을 몬테카를로로 회귀 검증한다.

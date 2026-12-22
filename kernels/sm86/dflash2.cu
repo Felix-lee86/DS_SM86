@@ -1242,14 +1242,99 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_lmhead_kernel
     }
 }
 
-// Stage 2B: Core(정확 partial, core_chunks×16) + Tail 후보(n_cand)에서
-// 최종 Top-K(≤16) 및 정확한 log_softmax 추출. (core_chunks*16 + n_cand ≤ 1024).
+// Stage 2A-Spec: 특수 제어 토큰 구간(id_offset..id_offset+spec_len) 정확 로짓에서
+// 행당 1청크 Top-16 + (cmax, csum)을 추출한다. partial 레이아웃: [row][34].
+// 그리드: [rows, 1, 1], 블록: 256.
+extern "C" __global__ void __launch_bounds__(256) dflash_spec_topk_partial_kernel(
+    const float* __restrict__ logits,
+    int32_t rows,
+    int32_t ld,
+    int32_t spec_len,
+    int32_t id_offset,
+    float* __restrict__ out_partial
+) {
+    __shared__ float red_v[32];
+    __shared__ int32_t red_i[32];
+    __shared__ float cand_v[16 * 256];
+    __shared__ int32_t cand_i[16 * 256];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int ts = 256;
+    if (row >= rows || spec_len <= 0) return;
+    const float neg_inf = -INFINITY;
+    const float* src = logits + static_cast<int64_t>(row) * ld;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        cand_v[k * ts + tid] = neg_inf;
+        cand_i[k * ts + tid] = 0x7fffffff;
+    }
+    float lmax = neg_inf;
+    for (int32_t i = tid; i < spec_len; i += ts) {
+        const float vv = (src[i] != src[i]) ? neg_inf : src[i];
+        const int32_t ii = i + id_offset;
+        lmax = fmaxf(lmax, vv);
+        if (dflash_better(vv, ii, cand_v[15 * ts + tid], cand_i[15 * ts + tid])) {
+            int p_ = 15;
+            while (p_ > 0 && dflash_better(vv, ii, cand_v[(p_ - 1) * ts + tid], cand_i[(p_ - 1) * ts + tid])) {
+                cand_v[p_ * ts + tid] = cand_v[(p_ - 1) * ts + tid];
+                cand_i[p_ * ts + tid] = cand_i[(p_ - 1) * ts + tid];
+                --p_;
+            }
+            cand_v[p_ * ts + tid] = vv;
+            cand_i[p_ * ts + tid] = ii;
+        }
+    }
+    float bv = lmax;
+    int32_t bi = 0;
+    dflash_block_best(bv, bi, red_v, red_i, tid);
+    const float cmax = bv;
+    float sum = 0.0f;
+    if (isfinite(cmax)) {
+        for (int32_t i = tid; i < spec_len; i += ts) {
+            const float v = src[i];
+            if (isfinite(v)) sum += expf(v - cmax);
+        }
+    } else if (cmax > 0.0f) {
+        for (int32_t i = tid; i < spec_len; i += ts) {
+            if (src[i] == cmax) sum += 1.0f;
+        }
+    }
+    sum = dflash_block_sum(sum, red_v, tid);
+    float* out = out_partial + static_cast<int64_t>(row) * DF_TOPK_PART_STRIDE;
+    int32_t* out_i = reinterpret_cast<int32_t*>(out);
+    int h = 0;
+    for (int j = 0; j < 16; ++j) {
+        float hv = neg_inf;
+        int32_t hi = 0x7fffffff;
+        if (h < 16) {
+            hv = cand_v[h * ts + tid];
+            hi = cand_i[h * ts + tid];
+            if (hi == 0x7fffffff || !(hv > neg_inf)) { hv = neg_inf; hi = 0x7fffffff; }
+        }
+        float wv = hv;
+        int32_t wi = hi;
+        dflash_block_best(wv, wi, red_v, red_i, tid);
+        if (wi != 0x7fffffff && hi == wi) ++h;
+        if (tid == 0) {
+            out[j] = wv;
+            out_i[16 + j] = wi;
+        }
+    }
+    if (tid == 0) {
+        out[32] = cmax;
+        out[33] = sum;
+    }
+}
+
+// Stage 2B: Core(정확 partial, core_chunks×16) + Special(정확 partial, 16) + Tail 후보(n_cand)에서
+// 최종 Top-K(≤16) 및 정확한 log_softmax 추출. (core_chunks*16 + spec_cand + n_cand ≤ 1024).
 // 그리드: [rows, 1, 1], 블록: 256.
 extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
     const int32_t* __restrict__ cand_ids,
     const float* __restrict__ cand_logits,
     const float* __restrict__ core_partial,
     int32_t core_chunks,
+    const float* __restrict__ spec_partial,
     int32_t rows,
     int32_t n_cand,
     int32_t vocab,
@@ -1265,7 +1350,9 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31, warp = tid >> 5;
     const int32_t n_core_cand = (core_partial != nullptr && core_chunks > 0) ? (core_chunks * 16) : 0;
-    const int32_t total = n_core_cand + n_cand;
+    const int32_t n_spec_cand = (spec_partial != nullptr) ? 16 : 0;
+    const int32_t n_exact_cand = n_core_cand + n_spec_cand;
+    const int32_t total = n_exact_cand + n_cand;
     if (row >= rows || n_cand <= 0 || total > 1024 || top_k <= 0) return;
     if (top_k > 16) top_k = 16;
     const float neg_inf = -INFINITY;
@@ -1274,10 +1361,17 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
     const float* cp_base = (n_core_cand > 0)
         ? (core_partial + static_cast<int64_t>(row) * core_chunks * DF_TOPK_PART_STRIDE)
         : nullptr;
+    const float* sp_base = (n_spec_cand > 0)
+        ? (spec_partial + static_cast<int64_t>(row) * DF_TOPK_PART_STRIDE)
+        : nullptr;
     float lmax = neg_inf;
     if (cp_base != nullptr && tid < core_chunks) {
         const float cm = cp_base[tid * DF_TOPK_PART_STRIDE + 32];
         if (cm == cm) lmax = fmaxf(lmax, cm);
+    }
+    if (sp_base != nullptr && tid == 0) {
+        const float sm = sp_base[32];
+        if (sm == sm) lmax = fmaxf(lmax, sm);
     }
     for (int i = tid; i < 1024; i += 256) {
         if (i < n_core_cand) {
@@ -1290,8 +1384,16 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
             sv[i] = lg;
             si[i] = (lg > neg_inf) ? id : 0x7fffffff;
             lmax = fmaxf(lmax, lg);
+        } else if (i < n_exact_cand) {
+            const int j = i - n_core_cand;
+            const int32_t* mi = reinterpret_cast<const int32_t*>(sp_base);
+            const int32_t id = mi[16 + j];
+            const float lg = (id >= 0 && id < vocab && sp_base[j] == sp_base[j]) ? sp_base[j] : neg_inf;
+            sv[i] = lg;
+            si[i] = (lg > neg_inf) ? id : 0x7fffffff;
+            lmax = fmaxf(lmax, lg);
         } else if (i < total) {
-            const int t_idx = i - n_core_cand;
+            const int t_idx = i - n_exact_cand;
             const int32_t id = rids[t_idx];
             const float lg = (id >= 0 && id < vocab && rlog[t_idx] == rlog[t_idx]) ? rlog[t_idx] : neg_inf;
             sv[i] = lg;
@@ -1313,14 +1415,19 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_topk_kernel(
     __syncthreads();
     float lsum = 0.0f;
     if (isfinite(mx)) {
-        // Core 전체 정확 sum_exp + Tail 후보 sum_exp (Core ∩ Tail = ∅).
+        // Core + Special 전체 정확 sum_exp + Tail 후보 sum_exp (Core ∩ Spec ∩ Tail = ∅).
         if (cp_base != nullptr && tid < core_chunks) {
             const float cm = cp_base[tid * DF_TOPK_PART_STRIDE + 32];
             const float cs = cp_base[tid * DF_TOPK_PART_STRIDE + 33];
             if (isfinite(cm) && isfinite(cs)) lsum += cs * expf(cm - mx);
         }
+        if (sp_base != nullptr && tid == 0) {
+            const float sm = sp_base[32];
+            const float ss = sp_base[33];
+            if (isfinite(sm) && isfinite(ss)) lsum += ss * expf(sm - mx);
+        }
         for (int i = tid; i < n_cand; i += 256) {
-            const float v = sv[n_core_cand + i];
+            const float v = sv[n_exact_cand + i];
             if (isfinite(v)) lsum += expf(v - mx);
         }
     }
