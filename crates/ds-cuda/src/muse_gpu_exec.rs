@@ -5813,7 +5813,7 @@ impl<'a> MuseGpuSession<'a> {
             &self.modules.fitq,
             "fitq_postnorm_rmsnorm_quant_kernel",
             [rows, 1, 1],
-            [416, 1, 1],
+            [FITQ_FAST_QUANT_THREADS, 1, 1],
             0,
             &mut w,
             13,

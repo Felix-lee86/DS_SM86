@@ -988,143 +988,63 @@ extern "C" __global__ void __launch_bounds__(256) fitq_combine_gate_fht4096_quan
     fitq_fht4096_quant_body<4, float>(partials, gate, sign_bits, a, amax_out, sum_a, M);
 }
 
-// PostNorm + Residual + 다음 Attention/MLP RMSNorm + FHT + INT8 융합(K=6656, 416스레드 1블록).
-// 416스레드가 각자 연속 16열을 담당하고 BF16 재입력값은 레지스터에만 보관한다.
-extern "C" __global__ void __launch_bounds__(416) fitq_postnorm_rmsnorm_quant_kernel(
+// PostNorm + Residual + 다음 Attention/MLP RMSNorm + FHT + INT8 융합(K=6656, 행당 512스레드 1블록).
+// 잔차는 다음 층과 DFlash 탭을 위해 FP32로 기록한다. 재입력용 BF16은 공유 메모리만 쓴다.
+extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_postnorm_rmsnorm_quant_kernel(
     float* __restrict__ residual, const float* __restrict__ branch,
     const __nv_bfloat16* __restrict__ post_w, float post_eps,
     const __nv_bfloat16* __restrict__ norm_w, float eps,
     const uint32_t* __restrict__ sign_bits, int8_t* __restrict__ a,
     float* __restrict__ amax_out, int32_t* __restrict__ sum_a, int M, int K, int rot_in
 ) {
-    __shared__ float red1[13], red2[13], red_m[13];
-    __shared__ int red_s[13];
+    __shared__ float sums[8], red[32];
+    __shared__ __align__(16) __nv_bfloat16 values[6656];
     const int row = blockIdx.x;
     if (row >= M || K != 6656) return;
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int col = tid * 16;
-    const int base = row * 6656 + col;
-
-    float b[16];
-    const float4* b4 = reinterpret_cast<const float4*>(branch + base);
+    float v[26];
+    float total = 0.0f;
+    if (tid < 256) {
+        const int base = row * 6656 + tid;
+        float sum = 0.f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float4 q = b4[i];
-        b[4 * i + 0] = q.x;
-        b[4 * i + 1] = q.y;
-        b[4 * i + 2] = q.z;
-        b[4 * i + 3] = q.w;
+        for (int i = 0; i < 26; ++i) {
+            v[i] = branch[base + 256 * i];
+            sum = fmaf(v[i], v[i], sum);
+        }
+        sum = fitq_warp_reduce_sum(sum);
+        if (!(tid & 31)) sums[tid >> 5] = sum;
     }
-    float total = 0.f;
-#pragma unroll
-    for (int e = 0; e < 16; ++e) total = fmaf(b[e], b[e], total);
-    total = fitq_warp_reduce_sum(total);
-    if (!lane) red1[warp] = total;
     __syncthreads();
-    total = fitq_warp_reduce_sum(lane < 13 ? red1[lane] : 0.f);
-    const float inv1 = 1.f / sqrtf(total / 6656.f + post_eps);
-
-    float pw[16];
-    fitq_load16_bf16(post_w + col, pw);
-    float4* rw4 = reinterpret_cast<float4*>(residual + base);
-    float v[16];
+    if (tid < 256) {
+        total = fitq_warp_reduce_sum((tid & 31) < 8 ? sums[tid & 31] : 0.f);
+        const float inv = 1.f / sqrtf(total / 6656.f + post_eps);
+        const int base = row * 6656 + tid;
+#pragma unroll
+        for (int i = 0; i < 26; ++i) {
+            const int j = base + 256 * i;
+            const float w = 1.0f + __bfloat162float(post_w[tid + 256 * i]);
+            const float y = fmaf(v[i] * inv, w, residual[j]);
+            residual[j] = y;
+            values[tid + 256 * i] = __float2bfloat16_rn(y);
+        }
+    }
+    __syncthreads();
     float ss = 0.f;
+    if (tid < 416) {
+        float x[16];
+        fitq_load16_bf16(values + tid * 16, x);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float4 r = rw4[i];
-        float y[4];
-        y[0] = fmaf(b[4 * i + 0] * inv1, 1.0f + pw[4 * i + 0], r.x);
-        y[1] = fmaf(b[4 * i + 1] * inv1, 1.0f + pw[4 * i + 1], r.y);
-        y[2] = fmaf(b[4 * i + 2] * inv1, 1.0f + pw[4 * i + 2], r.z);
-        y[3] = fmaf(b[4 * i + 3] * inv1, 1.0f + pw[4 * i + 3], r.w);
-        rw4[i] = make_float4(y[0], y[1], y[2], y[3]);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const float x = __bfloat162float(__float2bfloat16_rn(y[e]));
-            v[4 * i + e] = x;
-            ss = fmaf(x, x, ss);
-        }
+        for (int e = 0; e < 16; ++e) ss = fmaf(x[e], x[e], ss);
     }
+    // 모든 워프가 같은 순서로 두 번째 축소를 수행해 결과 재배포 장벽을 없앤다.
+    const int lane = tid & 31;
     ss = fitq_warp_reduce_sum(ss);
-    if (!lane) red2[warp] = ss;
+    if (!lane) red[tid >> 5] = ss;
     __syncthreads();
-    ss = fitq_warp_reduce_sum(lane < 13 ? red2[lane] : 0.f);
+    ss = fitq_warp_reduce_sum(lane < 16 ? red[lane] : 0.f);
     const float rms = rsqrtf(ss / 6656.f + eps);
-
-    float nw[16];
-    fitq_load16_bf16(norm_w + col, nw);
-#pragma unroll
-    for (int e = 0; e < 16; ++e) v[e] = v[e] * rms * nw[e];
-    if (sign_bits) {
-        const uint32_t sw = sign_bits[col >> 5] >> (col & 31);
-#pragma unroll
-        for (int e = 0; e < 16; ++e)
-            if ((sw >> e) & 1u) v[e] = -v[e];
-    }
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        const int len = 1 << s;
-        if (len < rot_in) {
-#pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                if ((e & len) == 0) {
-                    const float a0 = v[e], a1 = v[e + len];
-                    v[e] = a0 + a1;
-                    v[e + len] = a0 - a1;
-                }
-            }
-        }
-    }
-#pragma unroll
-    for (int s = 0; s < 5; ++s) {
-        const int lm = 1 << s;
-        if ((16 << s) < rot_in) {
-            const bool upper = (lane & lm) != 0;
-#pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                const float o = __shfl_xor_sync(0xffffffffu, v[e], lm);
-                v[e] = upper ? (o - v[e]) : (v[e] + o);
-            }
-        }
-    }
-    const float inv = fitq_inv_sqrt_block(rot_in);
-#pragma unroll
-    for (int e = 0; e < 16; ++e) v[e] *= inv;
-
-    float peak = 0.f;
-#pragma unroll
-    for (int e = 0; e < 16; ++e) peak = fmaxf(peak, fabsf(v[e]));
-    const int bits = __reduce_max_sync(0xffffffffu, __float_as_int(peak));
-    if (!lane) red_m[warp] = __int_as_float(bits);
-    __syncthreads();
-    const int max_bits = __reduce_max_sync(
-        0xffffffffu, lane < 13 ? __float_as_int(red_m[lane]) : 0);
-    peak = fmaxf(1.e-8f, __int_as_float(max_bits));
-    if (!tid) amax_out[row] = peak;
-    const float scale = 127.f / peak;
-    uint32_t words[4];
-    int sum = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int q = __float2int_rn(v[4 * j + e] * scale);
-            w |= (q & 255u) << (8 * e);
-        }
-        words[j] = w;
-        sum = __dp4a((int)w, 0x01010101, sum);
-    }
-    *reinterpret_cast<uint4*>(a + base) = make_uint4(words[0], words[1], words[2], words[3]);
-    const int warp_sum = __reduce_add_sync(0xffffffffu, sum);
-    if (!lane) red_s[warp] = warp_sum;
-    __syncthreads();
-    if (!warp) {
-        const int total_sum = __reduce_add_sync(0xffffffffu, lane < 13 ? red_s[lane] : 0);
-        if (!lane && sum_a) sum_a[row] = total_sum;
-    }
+    fitq_register_quant<1,13,16>(values, norm_w, rms, sign_bits, a, amax_out, sum_a, rot_in);
 }
 
 // ---------------------------------------------------------------------------
