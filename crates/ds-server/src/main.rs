@@ -665,6 +665,10 @@ fn stats_json(stats: &CompletionStats) -> Value {
         "decode_tps": stats.decode_tps,
         "cuda_graph_hits": stats.cuda_graph_hits,
         "cuda_graph_captures": stats.cuda_graph_captures,
+        "decode_rounds": stats.decode_rounds,
+        "spec_rounds": stats.spec_rounds,
+        "engine_round_ms": stats.engine_round_ms,
+        "http_round_ms": stats.http_round_ms,
     })
 }
 

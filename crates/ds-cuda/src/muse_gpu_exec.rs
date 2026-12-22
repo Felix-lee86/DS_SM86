@@ -1568,7 +1568,9 @@ fn build_trace_mode(
                 },
                 if prefill_gqa {
                     [prefill_block_x, 1, 1]
-                } else if rows == 1 && cfg.head_dim == 128 {
+                } else if cfg.head_dim == 128 {
+                    // M=1 디코드와 검증(선형·트리)은 같은 16워프 키 분할을 써야
+                    // 워프별 누산·병합 순서가 같아 T=0 출력이 비트 단위로 일치한다.
                     [512, 1, 1]
                 } else {
                     [launch.block_x, 1, 1]
@@ -1599,7 +1601,9 @@ fn build_trace_mode(
                 },
                 if prefill_gqa {
                     [prefill_block_x, 1, 1]
-                } else if rows == 1 && cfg.head_dim == 128 {
+                } else if cfg.head_dim == 128 {
+                    // M=1 디코드와 검증(선형·트리)은 같은 16워프 키 분할을 써야
+                    // 워프별 누산·병합 순서가 같아 T=0 출력이 비트 단위로 일치한다.
                     [512, 1, 1]
                 } else {
                     [launch.block_x, 1, 1]

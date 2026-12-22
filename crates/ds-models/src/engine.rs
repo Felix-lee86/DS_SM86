@@ -98,6 +98,14 @@ pub struct CompletionStats {
     pub cuda_graph_hits: u64,
     /// 이번 요청에서 새로 캡처한 CUDA Graph 수.
     pub cuda_graph_captures: u64,
+    /// 디코드 라운드 수(`step_decode_window` 호출 수, 투기·단독 합계).
+    pub decode_rounds: usize,
+    /// 그중 투기적 디코드(드래프트+검증) 라운드 수.
+    pub spec_rounds: usize,
+    /// 엔진 내부 라운드 평균 시간(ms, `step_decode_window` 구간만).
+    pub engine_round_ms: f64,
+    /// 디코드 루프 라운드 평균 시간(ms, 출력 필터·콜백·호스트 처리 포함).
+    pub http_round_ms: f64,
     /// 스트리밍 디코더가 완성한 최종 출력 문자열.
     pub output: String,
 }
@@ -391,15 +399,19 @@ pub fn prefix_cache_enabled() -> bool {
     prefix_cache_enabled_from(std::env::var("DS_PREFIX_CACHE").ok().as_deref())
 }
 
-/// `DS_ADAPTIVE_SPEC` 해석: 기본 ON, `0/false/off`이면 투기적 디코드 적응 게이트 비활성.
+/// `DS_ADAPTIVE_SPEC` 해석: 기본 OFF, `1/true/on`이면 투기적 디코드 적응 게이트 활성.
+///
+/// 기본 OFF 근거(perf/fitq-decode-core 실측): 게이트가 저수락 구간에서 M=1 단독
+/// 디코드(~22.6 ms/토큰)로 8토큰씩 전환하면, 투기 라운드(~30.8 ms, E[τ]≈2~3)보다
+/// 토큰당 비용이 커서 자유 JSON 80.8→93.3, KO 산문 64.6→66.8 tok/s로 오히려 손해다.
 pub fn adaptive_spec_enabled_from(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(str::trim),
-        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1") | Some("true") | Some("on")
     )
 }
 
-/// `DS_ADAPTIVE_SPEC` 환경변수(기본 ON).
+/// `DS_ADAPTIVE_SPEC` 환경변수(기본 OFF).
 pub fn adaptive_spec_enabled() -> bool {
     adaptive_spec_enabled_from(std::env::var("DS_ADAPTIVE_SPEC").ok().as_deref())
 }
@@ -555,7 +567,7 @@ pub struct InferenceEngine {
     prefix_cache: PrefixCacheSlot,
     /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
     prefix_cache_enabled: bool,
-    /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 ON, `0`이면 비활성).
+    /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 OFF, `1`이면 활성).
     adaptive_spec_gate: AdaptiveSpecGate,
     /// 온라인 검증 표본 수집기(env로 활성).
     online_collect: OnlineCollector,
@@ -1092,12 +1104,21 @@ impl InferenceEngine {
         let mut cancelled = false;
         let mut abnormal = false;
         let mut committed_tokens = prompt_tokens.clone();
+        let mut decode_rounds = 0usize;
+        let mut spec_rounds = 0usize;
+        let mut engine_decode_secs = 0.0f64;
 
         while decode_toks < self.max_new_tokens {
             if self.remaining_context() == 0 {
                 break;
             }
+            let round_started = Instant::now();
             let window = self.step_decode_window()?;
+            engine_decode_secs += round_started.elapsed().as_secs_f64();
+            decode_rounds += 1;
+            if window.proposed_draft_tokens > 0 {
+                spec_rounds += 1;
+            }
             if window.tokens.is_empty() {
                 // 비유한 로짓/CircuitBreaker 등 비정상 중단으로 간주한다.
                 abnormal = true;
@@ -1189,6 +1210,13 @@ impl InferenceEngine {
             0.0
         };
         let graph_after = self.cuda_graph_counters();
+        let per_round_ms = |secs: f64| {
+            if decode_rounds > 0 {
+                secs * 1000.0 / decode_rounds as f64
+            } else {
+                0.0
+            }
+        };
 
         Ok(CompletionStats {
             prefill_toks,
@@ -1198,6 +1226,10 @@ impl InferenceEngine {
             decode_tps,
             cuda_graph_hits: graph_after.0.saturating_sub(graph_before.0),
             cuda_graph_captures: graph_after.1.saturating_sub(graph_before.1),
+            decode_rounds,
+            spec_rounds,
+            engine_round_ms: per_round_ms(engine_decode_secs),
+            http_round_ms: per_round_ms(decode_secs),
             output,
         })
     }
@@ -4556,8 +4588,10 @@ mod tests {
 
     #[test]
     fn adaptive_spec_gate_thrashing_cooldown_and_env() {
-        assert!(adaptive_spec_enabled_from(None));
+        assert!(!adaptive_spec_enabled_from(None));
+        assert!(!adaptive_spec_enabled_from(Some("")));
         assert!(adaptive_spec_enabled_from(Some("1")));
+        assert!(adaptive_spec_enabled_from(Some(" true ")));
         assert!(adaptive_spec_enabled_from(Some("on")));
         assert!(!adaptive_spec_enabled_from(Some("0")));
         assert!(!adaptive_spec_enabled_from(Some(" 0 ")));
