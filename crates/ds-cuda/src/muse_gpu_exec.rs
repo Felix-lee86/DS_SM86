@@ -231,7 +231,7 @@ fn fa2_sparse_topk() -> i32 {
     })
 }
 
-/// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=160) 1회 캐시.
+/// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=192) 1회 캐시.
 fn decode_sparse_topk() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -239,7 +239,7 @@ fn decode_sparse_topk() -> i32 {
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(160)
-            .clamp(0, 160)
+            .clamp(0, 192)
     })
 }
 
@@ -5249,7 +5249,7 @@ impl<'a> MuseGpuSession<'a> {
             self.launch_symbol(
                 &self.modules.kv,
                 "kv_gather_sparse_blocks_kernel",
-                [200, cfg.num_kv_heads, 1],
+                [256, cfg.num_kv_heads, 1],
                 [256, 1, 1],
                 0,
                 &mut gw,
