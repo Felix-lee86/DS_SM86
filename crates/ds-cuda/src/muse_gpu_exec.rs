@@ -6924,7 +6924,6 @@ impl<'a> MuseGpuSession<'a> {
             && self.fitq_prefill_qgkv_fused_ok(rows, bindings, graph)
             && self.fitq_prefill_postnorm_i32_ok(MuseProjection::O, rows, bindings, graph)
             && self.fitq_prefill_swiglu_i32_ok(rows, bindings, graph)
-            && self.fitq_prefill_postnorm_i32_ok(MuseProjection::Down, rows, bindings, graph)
     }
 
     fn enqueue_fitq_decode_t4_slice(
@@ -7156,6 +7155,42 @@ impl<'a> MuseGpuSession<'a> {
     /// 대형 배치(`rows >= 48`) FITQ-t4 프리필 투영:
     /// `fitq_decode_t4_to_i8_kernel` → `cublasGemmEx(INT8 IMMA)` → `fitq_i32_epilogue_kernel`.
     /// 디코드 경로(`rows <= 32`)에는 전혀 관여하지 않는다.
+    fn fitq_prefill_i32_epilogue(
+        &self,
+        fb: &FitqProjBinding,
+        amax: u64,
+        sum_a: u64,
+        out: u64,
+        rows: u32,
+        c_i32: u64,
+    ) -> Result<(), MuseExecError> {
+        // FITQ 에필로그: scale + sum_a 보정 + rot_out=128 워프 역-FHT + out_signs -> FP32 out
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, c_i32);
+        set_ptr(&mut w, 1, amax);
+        set_ptr(&mut w, 2, sum_a);
+        set_ptr(&mut w, 3, fb.s_row);
+        set_ptr(&mut w, 4, fb.out_signs);
+        set_ptr(&mut w, 5, out);
+        set_i32(&mut w, 6, rows as i32);
+        set_i32(&mut w, 7, fb.n as i32);
+        set_f32(&mut w, 8, fb.unit);
+        set_i32(&mut w, 9, 7296); // FITQ-t4 c256_eff
+        set_i32(&mut w, 10, fb.rot_out as i32);
+        let gx = fb.n.div_ceil(128);
+        let gy = rows.div_ceil(16);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_i32_epilogue_kernel",
+            [gx, gy, 1],
+            [128, 1, 1],
+            0,
+            &mut w,
+            11,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fitq_prefill_gemm_cublas_i8(
         &self,
         fb: &FitqProjBinding,
@@ -7168,33 +7203,7 @@ impl<'a> MuseGpuSession<'a> {
         c_i32: u64,
     ) -> Result<(), MuseExecError> {
         self.fitq_prefill_gemm_cublas_i8_raw(fb, a, rows, w_i8, c_i32)?;
-        // 3) FITQ 에필로그: scale + sum_a 보정 + rot_out=128 워프 역-FHT + out_signs -> FP32 out
-        {
-            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, c_i32);
-            set_ptr(&mut w, 1, amax);
-            set_ptr(&mut w, 2, sum_a);
-            set_ptr(&mut w, 3, fb.s_row);
-            set_ptr(&mut w, 4, fb.out_signs);
-            set_ptr(&mut w, 5, out);
-            set_i32(&mut w, 6, rows as i32);
-            set_i32(&mut w, 7, fb.n as i32);
-            set_f32(&mut w, 8, fb.unit);
-            set_i32(&mut w, 9, 7296); // FITQ-t4 c256_eff
-            set_i32(&mut w, 10, fb.rot_out as i32);
-            let gx = fb.n.div_ceil(128);
-            let gy = rows.div_ceil(16);
-            self.launch_symbol(
-                &self.modules.fitq,
-                "fitq_i32_epilogue_kernel",
-                [gx, gy, 1],
-                [128, 1, 1],
-                0,
-                &mut w,
-                11,
-            )?;
-        }
-        Ok(())
+        self.fitq_prefill_i32_epilogue(fb, amax, sum_a, out, rows, c_i32)
     }
 
     fn launch_fitq_projection(
@@ -7467,6 +7476,34 @@ impl<'a> MuseGpuSession<'a> {
             && bindings.w8a8_out_i32 != 0
             && fitq_cublas_prefill_enabled();
         if use_cublas_i8 {
+            if self.fitq_async_prefill_active(rows, bindings, graph) {
+                let slot = self.async_slot.get();
+                let w_i8 = self.consume_fitq_async_slot(slot, bindings)?;
+                self.fitq_prefill_cublas_gemm_i8_only(
+                    a,
+                    rows,
+                    w_i8,
+                    bindings.w8a8_out_i32,
+                    fb.n as usize,
+                    fb.k as usize,
+                )?;
+                self.mark_fitq_async_buf_free(slot)?;
+                self.enqueue_next_fitq_proj_async(
+                    tag,
+                    slot,
+                    rows,
+                    bindings,
+                    next_bindings,
+                )?;
+                return self.fitq_prefill_i32_epilogue(
+                    fb,
+                    amax,
+                    sum_a,
+                    proj.output,
+                    rows,
+                    bindings.w8a8_out_i32,
+                );
+            }
             return self.fitq_prefill_gemm_cublas_i8(
                 fb,
                 a,
