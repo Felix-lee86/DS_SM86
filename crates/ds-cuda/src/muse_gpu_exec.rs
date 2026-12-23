@@ -2664,6 +2664,7 @@ impl<'a> MuseModules<'a> {
             "fitq_combine_gate_fht4096_quant_i8_kernel",
             "fitq_decode_t4_to_i8_kernel",
             "fitq_i32_epilogue_kernel",
+            "fitq_i32_postnorm_rmsnorm_quant_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -6342,6 +6343,103 @@ impl<'a> MuseGpuSession<'a> {
                 .all(|&p| p != 0 && p % 16 == 0)
     }
 
+    /// 대형 프리필 O/Down c_i32 직결 1-Pass 융합(`fitq_i32_postnorm_rmsnorm_quant_kernel`) 적격성.
+    fn fitq_prefill_postnorm_i32_ok(
+        &self,
+        proj: MuseProjection,
+        rows: u32,
+        bindings: &MuseLayerBindings,
+        graph: bool,
+    ) -> bool {
+        if graph
+            || rows < 48
+            || rows > MUSE_PREFILL_BATCH_ROWS
+            || !bindings.fitq_enabled
+            || !fitq_fuse_enabled()
+            || self.cublas_bf16.is_none()
+            || bindings.w8a8_weight_i8 == 0
+            || bindings.w8a8_out_i32 == 0
+            || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+        {
+            return false;
+        }
+        let fb = &bindings.fitq_projs[proj as usize];
+        if fb.mode != 0 || fb.n != 6656 || fb.k % 128 != 0 || fb.rot_out != 128 {
+            return false;
+        }
+        match proj {
+            MuseProjection::O => {
+                let fg = &bindings.fitq_projs[MuseProjection::Gate as usize];
+                bindings.post_attention_norm_weight != 0
+                    && fitq_fast_quant_eligible(
+                        6656,
+                        fg.rot_in,
+                        &[bindings.attn_norm_in, bindings.ffn_norm_weight, bindings.w8a8_act_i8],
+                    )
+            }
+            MuseProjection::Down => {
+                if let Some((nw, _, next_rot, _)) = bindings.fitq_next_norm {
+                    bindings.post_ffw_norm_weight != 0
+                        && fitq_fast_quant_eligible(
+                            6656,
+                            next_rot,
+                            &[bindings.attn_norm_in, nw, bindings.w8a8_act_i8],
+                        )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_launch_postnorm_i32_fused(
+        &self,
+        proj: MuseProjection,
+        bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        eps: f32,
+        rows: u32,
+        next: Option<(u64, u64, u32, f32)>,
+    ) -> Result<(), MuseExecError> {
+        let fb = &bindings.fitq_projs[proj as usize];
+        let fg = &bindings.fitq_projs[MuseProjection::Gate as usize];
+        let post = if next.is_some() {
+            bindings.post_ffw_norm_weight
+        } else {
+            bindings.post_attention_norm_weight
+        };
+        let (weight, sign, rot, next_eps) =
+            next.unwrap_or((bindings.ffn_norm_weight, fg.sign_in, fg.rot_in, eps));
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, bindings.attn_norm_in);
+        set_ptr(&mut w, 1, bindings.w8a8_out_i32);
+        set_ptr(&mut w, 2, fb.s_row);
+        set_ptr(&mut w, 3, fb.out_signs);
+        set_f32(&mut w, 4, fb.unit);
+        set_i32(&mut w, 5, 7296);
+        set_ptr(&mut w, 6, post);
+        set_f32(&mut w, 7, cfg.post_norm_eps);
+        set_ptr(&mut w, 8, weight);
+        set_f32(&mut w, 9, if next_eps > 0.0 { next_eps } else { cfg.eps });
+        set_ptr(&mut w, 10, sign);
+        set_ptr(&mut w, 11, bindings.w8a8_act_i8);
+        set_ptr(&mut w, 12, bindings.w8a8_act_scale);
+        set_ptr(&mut w, 13, bindings.w8a8_weight_scale);
+        set_i32(&mut w, 14, rows as i32);
+        set_i32(&mut w, 15, rot as i32);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_i32_postnorm_rmsnorm_quant_kernel",
+            [rows, 1, 1],
+            [FITQ_FAST_QUANT_THREADS, 1, 1],
+            0,
+            &mut w,
+            16,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fitq_launch_postnorm_fused(
         &self,
@@ -6918,6 +7016,23 @@ impl<'a> MuseGpuSession<'a> {
                 21,
             );
         }
+        // 대형 프리필(rows >= 48): O/Down은 c_i32만 쓰고 에필로그 생략 -> PostNorm+RMSNorm+Quant 1-pass 직결 소비.
+        if matches!(tag, MuseStepTag::OProj | MuseStepTag::DownProj) {
+            let pk = if tag == MuseStepTag::OProj {
+                MuseProjection::O
+            } else {
+                MuseProjection::Down
+            };
+            if self.fitq_prefill_postnorm_i32_ok(pk, rows, bindings, graph) {
+                return self.fitq_prefill_gemm_cublas_i8_raw(
+                    fb,
+                    a,
+                    rows,
+                    bindings.w8a8_weight_i8,
+                    bindings.w8a8_out_i32,
+                );
+            }
+        }
         // 대형 프리필(rows >= 48): Gate/Up은 c_i32만 쓰고 에필로그 생략 -> SwiGLU 커널이 직결 소비.
         if matches!(tag, MuseStepTag::GateProj | MuseStepTag::UpProj)
             && self.fitq_prefill_swiglu_i32_ok(rows, bindings, graph)
@@ -7299,6 +7414,16 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 3, elems);
             }
             MuseStepTag::PostAttnNorm => {
+                if self.fitq_prefill_postnorm_i32_ok(MuseProjection::O, rows as u32, bindings, dynamic_pos) {
+                    return self.fitq_launch_postnorm_i32_fused(
+                        MuseProjection::O,
+                        bindings,
+                        cfg,
+                        eps,
+                        rows as u32,
+                        None,
+                    );
+                }
                 if self.fitq_postnorm_fusion_ok(bindings, cfg, rows as u32) {
                     return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32, None);
                 }
@@ -7499,6 +7624,16 @@ impl<'a> MuseGpuSession<'a> {
                 }
             }
             MuseStepTag::PostFfwNorm => {
+                if self.fitq_prefill_postnorm_i32_ok(MuseProjection::Down, rows as u32, bindings, dynamic_pos) {
+                    return self.fitq_launch_postnorm_i32_fused(
+                        MuseProjection::Down,
+                        bindings,
+                        cfg,
+                        eps,
+                        rows as u32,
+                        bindings.fitq_next_norm,
+                    );
+                }
                 if bindings.fitq_next_norm.is_some() {
                     return self.fitq_launch_postnorm_fused(bindings, cfg, eps, rows as u32, bindings.fitq_next_norm);
                 }

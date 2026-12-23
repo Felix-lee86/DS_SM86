@@ -1665,16 +1665,22 @@ impl InferenceEngine {
                     if position >= 16_384 && remaining <= 64 {
                         batch_rows = batch_rows.min(ATTN_SPLITKV_MAX_ROWS);
                     }
-                    // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(160 MiB~)를 쓰므로
-                    // 마지막 2048토큰 캡처 구간만 배치 크기를 2048 이하로 맞춘다.
+                    // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(182 MiB~)를 쓰므로
+                    // 최대 2368행(Up 180.4 MiB + 5탭 130.0 MiB <= 312 MiB)까지 1청크로 처리해
+                    // 마지막 꼬리 소청크(예: 18토큰)로 인한 30B 가중치 추가 스캔을 제거한다.
+                    const DFLASH_PREFILL_MAX_CHUNK: usize = 2368;
                     let capture_dflash =
                         position.saturating_add(batch_rows.min(remaining) as u32) > dflash_capture_from;
                     if capture_dflash {
                         if position < dflash_capture_from {
                             let pre_gap = (dflash_capture_from - position) as usize;
-                            batch_rows = batch_rows.min(pre_gap.max(2));
+                            if remaining <= DFLASH_PREFILL_MAX_CHUNK {
+                                batch_rows = remaining;
+                            } else {
+                                batch_rows = batch_rows.min(pre_gap.max(2));
+                            }
                         } else {
-                            batch_rows = batch_rows.min(2048);
+                            batch_rows = batch_rows.min(DFLASH_PREFILL_MAX_CHUNK);
                         }
                     }
                     let rows = batch_rows.min(remaining);
@@ -2990,9 +2996,13 @@ fn run_muse_gpu_prefill_batch(
     }
     // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
-    // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2048행=156MiB)와 겹치지 않도록
-    // w8a8_out2_i32(312MiB)의 160MiB 오프셋 후반부를 사용한다(추가 VRAM 0 B).
-    let dflash_concat_buf = bindings0.w8a8_out2_i32 + 160 * 1024 * 1024;
+    // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
+    // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
+    let dflash_concat_buf = bindings0.w8a8_out2_i32 + 182 * 1024 * 1024;
+    let df_skip = rows.saturating_sub(2048);
+    let df_rows_u32 = (rows - df_skip) as u32;
+    let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;
+    let df_start_pos = start_pos + df_skip as u32;
     for layer in 0..MUSE_NUM_LAYERS {
         let layer_plan = MuseLayerPlan::from_index(layer);
         let bindings = &layer_bindings[layer as usize];
@@ -3011,14 +3021,14 @@ fn run_muse_gpu_prefill_batch(
             capture_dflash_prefill_tap(
                 gpu,
                 layer,
-                rows_u32,
-                bindings0.attn_norm_in,
+                df_rows_u32,
+                df_residual,
                 dflash_concat_buf,
             );
         }
     }
     if capture_dflash {
-        commit_dflash_prefill_rows(gpu, start_pos, rows_u32, dflash_concat_buf)?;
+        commit_dflash_prefill_rows(gpu, df_start_pos, df_rows_u32, dflash_concat_buf)?;
     }
 
     if !last_batch {

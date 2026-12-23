@@ -2501,6 +2501,129 @@ extern "C" __global__ void __launch_bounds__(128) fitq_i32_epilogue_kernel(
     }
 }
 
+// 대형 프리필 O/Down c_i32 직결 1-Pass 융합 커널 (K=6656, rot_out=128, 512스레드=16워프 풀가동):
+// c_i32 역스케일 + H128 역회전 + PostNorm + Residual Add + 다음 RMSNorm + FHT + INT8 Quant.
+// fitq_i32_epilogue_kernel + FP32 브랜치 VRAM 쓰기·읽기(90 GiB/32K)를 0 B로 제거한다.
+extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_i32_postnorm_rmsnorm_quant_kernel(
+    float* __restrict__ residual,
+    const int32_t* __restrict__ c_i32,
+    const uint16_t* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs,
+    float unit,
+    int c256_eff,
+    const __nv_bfloat16* __restrict__ post_w,
+    float post_eps,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float eps,
+    const uint32_t* __restrict__ sign_bits,
+    int8_t* __restrict__ a,
+    float* __restrict__ amax_io,
+    int32_t* __restrict__ sum_a_io,
+    int M,
+    int rot_in
+) {
+    __shared__ float sums[16], red[32];
+    __shared__ __align__(16) __nv_bfloat16 values[6656];
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // 기존 O/Down 입력 amax/sum_a를 __syncthreads() 이전에 레지스터로 선적재(후반 덮어쓰기와 무충돌).
+    const float sc = (amax_io[row] / 127.0f) * unit / 256.0f;
+    const float su = (float)sum_a_io[row];
+    const float c256f = (float)c256_eff;
+    const float inv_h = fitq_inv_sqrt_block(128);
+
+    float vv[4][4];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+        const int blk = warp + bi * 16;
+        if (blk >= 52) break;
+        const int col0 = blk * 128 + 4 * lane;
+        const int4 ci = *reinterpret_cast<const int4*>(c_i32 + (size_t)row * 6656 + col0);
+        const uint2 sr2 = *reinterpret_cast<const uint2*>(s_row + col0);
+        const float sr0 = __half2float(__ushort_as_half(sr2.x & 0xFFFFu));
+        const float sr1 = __half2float(__ushort_as_half(sr2.x >> 16));
+        const float sr2f = __half2float(__ushort_as_half(sr2.y & 0xFFFFu));
+        const float sr3 = __half2float(__ushort_as_half(sr2.y >> 16));
+        float v0 = (256.0f * (float)ci.x - c256f * su) * sc * sr0;
+        float v1 = (256.0f * (float)ci.y - c256f * su) * sc * sr1;
+        float v2 = (256.0f * (float)ci.z - c256f * su) * sc * sr2f;
+        float v3 = (256.0f * (float)ci.w - c256f * su) * sc * sr3;
+        {
+            const float u0 = v0, u1 = v1; v0 = u0 + u1; v1 = u0 - u1;
+            const float u2 = v2, u3 = v3; v2 = u2 + u3; v3 = u2 - u3;
+        }
+        {
+            const float u0 = v0, u2 = v2; v0 = u0 + u2; v2 = u0 - u2;
+            const float u1 = v1, u3 = v3; v1 = u1 + u3; v3 = u1 - u3;
+        }
+        fitq_fht_warp_stage<1>(v0, v1, v2, v3, lane);
+        fitq_fht_warp_stage<2>(v0, v1, v2, v3, lane);
+        fitq_fht_warp_stage<4>(v0, v1, v2, v3, lane);
+        fitq_fht_warp_stage<8>(v0, v1, v2, v3, lane);
+        fitq_fht_warp_stage<16>(v0, v1, v2, v3, lane);
+        v0 *= inv_h; v1 *= inv_h; v2 *= inv_h; v3 *= inv_h;
+        if (out_signs) {
+            const uint32_t sb = (out_signs[col0 >> 5] >> (col0 & 31)) & 0xFu;
+            if (sb & 1u) v0 = -v0;
+            if (sb & 2u) v1 = -v1;
+            if (sb & 4u) v2 = -v2;
+            if (sb & 8u) v3 = -v3;
+        }
+        vv[bi][0] = v0; vv[bi][1] = v1; vv[bi][2] = v2; vv[bi][3] = v3;
+        sum_sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sum_sq))));
+    }
+    sum_sq = fitq_warp_reduce_sum(sum_sq);
+    if (lane == 0) sums[warp] = sum_sq;
+    __syncthreads();
+
+    const float total = fitq_warp_reduce_sum(lane < 16 ? sums[lane] : 0.0f);
+    const float inv_post = rsqrtf(total / 6656.0f + post_eps);
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+        const int blk = warp + bi * 16;
+        if (blk >= 52) break;
+        const int col0 = blk * 128 + 4 * lane;
+        const float4 res = *reinterpret_cast<const float4*>(residual + (size_t)row * 6656 + col0);
+        const uint2 pw2 = *reinterpret_cast<const uint2*>(post_w + col0);
+        const float pw0 = 1.0f + __bfloat162float(__ushort_as_bfloat16(pw2.x & 0xFFFFu));
+        const float pw1 = 1.0f + __bfloat162float(__ushort_as_bfloat16(pw2.x >> 16));
+        const float pw2f = 1.0f + __bfloat162float(__ushort_as_bfloat16(pw2.y & 0xFFFFu));
+        const float pw3 = 1.0f + __bfloat162float(__ushort_as_bfloat16(pw2.y >> 16));
+        const float y0 = fmaf(vv[bi][0] * inv_post, pw0, res.x);
+        const float y1 = fmaf(vv[bi][1] * inv_post, pw1, res.y);
+        const float y2 = fmaf(vv[bi][2] * inv_post, pw2f, res.z);
+        const float y3 = fmaf(vv[bi][3] * inv_post, pw3, res.w);
+        *reinterpret_cast<float4*>(residual + (size_t)row * 6656 + col0) = make_float4(y0, y1, y2, y3);
+        const uint16_t b0 = __bfloat16_as_ushort(__float2bfloat16_rn(y0));
+        const uint16_t b1 = __bfloat16_as_ushort(__float2bfloat16_rn(y1));
+        const uint16_t b2 = __bfloat16_as_ushort(__float2bfloat16_rn(y2));
+        const uint16_t b3 = __bfloat16_as_ushort(__float2bfloat16_rn(y3));
+        *reinterpret_cast<uint2*>(values + col0) = make_uint2(
+            static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
+            static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
+    }
+    __syncthreads();
+
+    float ss = 0.0f;
+    if (tid < 416) {
+        float x[16];
+        fitq_load16_bf16(values + tid * 16, x);
+#pragma unroll
+        for (int e = 0; e < 16; ++e) ss = fmaf(x[e], x[e], ss);
+    }
+    ss = fitq_warp_reduce_sum(ss);
+    if (!lane) red[warp] = ss;
+    __syncthreads();
+    ss = fitq_warp_reduce_sum(lane < 16 ? red[lane] : 0.0f);
+    const float rms = rsqrtf(ss / 6656.0f + eps);
+    fitq_register_quant<1,13,16>(values, norm_w, rms, sign_bits, a, amax_io, sum_a_io, rot_in);
+}
+
 // 융합 Q+AttnGate+K+V [8704 x 6656] cuBLAS INT8 GEMM 결과 c_i32 [M, 8704]를
 // 1회 런치로 Q(4096)/AttnGate(4096)/K(256)/V(256) 4개 FP32 출력으로 역회전·기록한다.
 extern "C" __global__ void __launch_bounds__(128) fitq_i32_qgkv_epilogue_kernel(

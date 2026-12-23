@@ -936,6 +936,19 @@ __device__ __forceinline__ void fa2_mma_m16n8k16_f32_f16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// SM86 2배율 Tensor Core(142 TFLOPS vs f32 누산 71 TFLOPS): 32토큰 반타일 내 PV를 FP16으로 누적 후 FP32 o에 합산.
+__device__ __forceinline__ void fa2_mma_m16n8k16_f16_f16(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ uint32_t fa2_pack_s8x4(float a, float b, float c, float d, float inv) {
     int32_t q0 = __float2int_rn(a * inv);
     int32_t q1 = __float2int_rn(b * inv);
@@ -1327,28 +1340,42 @@ flash_attn2_prefill_i8_kernel(
 
                 const int32_t ldm_r = ((lane & 8) ? 8 : 0) + (lane & 7);
                 const int32_t ldm_c = (lane & 16) ? 8 : 0;
+                uint32_t pa[2][4];
 #pragma unroll
                 for (int32_t ks = 0; ks < 2; ++ks) {
                     __half2 h0 = __floats2half2_rn(s[ks * 2 + 0][0], s[ks * 2 + 0][1]);
                     __half2 h1 = __floats2half2_rn(s[ks * 2 + 0][2], s[ks * 2 + 0][3]);
                     __half2 h2 = __floats2half2_rn(s[ks * 2 + 1][0], s[ks * 2 + 1][1]);
                     __half2 h3 = __floats2half2_rn(s[ks * 2 + 1][2], s[ks * 2 + 1][3]);
-                    uint32_t a0 = *reinterpret_cast<uint32_t*>(&h0);
-                    uint32_t a1 = *reinterpret_cast<uint32_t*>(&h1);
-                    uint32_t a2 = *reinterpret_cast<uint32_t*>(&h2);
-                    uint32_t a3 = *reinterpret_cast<uint32_t*>(&h3);
-                    const int32_t k0 = h_off + ks * 16 + ldm_r;
+                    pa[ks][0] = *reinterpret_cast<uint32_t*>(&h0);
+                    pa[ks][1] = *reinterpret_cast<uint32_t*>(&h1);
+                    pa[ks][2] = *reinterpret_cast<uint32_t*>(&h2);
+                    pa[ks][3] = *reinterpret_cast<uint32_t*>(&h3);
+                }
+                const int32_t k0_a = h_off + ldm_r;
+                const int32_t k0_b = h_off + 16 + ldm_r;
 #pragma unroll
-                    for (int32_t dt = 0; dt < 8; ++dt) {
-                        uint32_t b0, b1, b2, b3;
-                        fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[k0][dt * 16 + ldm_c]);
-                        fa2_mma_m16n8k16_f32_f16(
-                            o[dt * 2 + 0][0], o[dt * 2 + 0][1], o[dt * 2 + 0][2], o[dt * 2 + 0][3],
-                            a0, a1, a2, a3, b0, b1);
-                        fa2_mma_m16n8k16_f32_f16(
-                            o[dt * 2 + 1][0], o[dt * 2 + 1][1], o[dt * 2 + 1][2], o[dt * 2 + 1][3],
-                            a0, a1, a2, a3, b2, b3);
-                    }
+                for (int32_t dt = 0; dt < 8; ++dt) {
+                    uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
+                    uint32_t b0, b1, b2, b3;
+                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[k0_a][dt * 16 + ldm_c]);
+                    fa2_mma_m16n8k16_f16_f16(h00, h01, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
+                    fa2_mma_m16n8k16_f16_f16(h10, h11, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b2, b3);
+                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[k0_b][dt * 16 + ldm_c]);
+                    fa2_mma_m16n8k16_f16_f16(h00, h01, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b0, b1);
+                    fa2_mma_m16n8k16_f16_f16(h10, h11, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b2, b3);
+                    const __half2 r00 = *reinterpret_cast<const __half2*>(&h00);
+                    const __half2 r01 = *reinterpret_cast<const __half2*>(&h01);
+                    const __half2 r10 = *reinterpret_cast<const __half2*>(&h10);
+                    const __half2 r11 = *reinterpret_cast<const __half2*>(&h11);
+                    o[dt * 2 + 0][0] += __low2float(r00);
+                    o[dt * 2 + 0][1] += __high2float(r00);
+                    o[dt * 2 + 0][2] += __low2float(r01);
+                    o[dt * 2 + 0][3] += __high2float(r01);
+                    o[dt * 2 + 1][0] += __low2float(r10);
+                    o[dt * 2 + 1][1] += __high2float(r10);
+                    o[dt * 2 + 1][2] += __low2float(r11);
+                    o[dt * 2 + 1][3] += __high2float(r11);
                 }
             }
         }
@@ -2032,19 +2059,35 @@ flash_attn2_prefill_i8_gather_kernel(
                     sML[warp][g][0] = nm0; sML[warp][g][1] = sML[warp][g][1] * a0 + l0;
                     sML[warp][g][2] = nm1; sML[warp][g][3] = sML[warp][g][3] * a1 + l1;
                 }
+                const int32_t kr0 = h_off + (lane & 15);
+                const int32_t kr1 = h_off + 16 + (lane & 15);
+                const int32_t dc = (lane >> 4) * 8;
 #pragma unroll
-                for (int32_t kt = 0; kt < 2; ++kt) {
-                    const int32_t kr = h_off + kt * 16 + (lane & 15);
-                    const int32_t dc = (lane >> 4) * 8;
-#pragma unroll
-                    for (int32_t d = 0; d < 16; d += 2) {
-                        uint32_t b0, b1, b2, b3;
-                        fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr][d * 8 + dc]);
-                        fa2_mma_m16n8k16_f32_f16(o[d][0], o[d][1], o[d][2], o[d][3],
-                            p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b0, b1);
-                        fa2_mma_m16n8k16_f32_f16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3],
-                            p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b2, b3);
-                    }
+                for (int32_t d = 0; d < 16; d += 2) {
+                    uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
+                    uint32_t b0, b1, b2, b3;
+                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr0][d * 8 + dc]);
+                    fa2_mma_m16n8k16_f16_f16(h00, h01,
+                        p_reg[0][0], p_reg[0][1], p_reg[0][2], p_reg[0][3], b0, b1);
+                    fa2_mma_m16n8k16_f16_f16(h10, h11,
+                        p_reg[0][0], p_reg[0][1], p_reg[0][2], p_reg[0][3], b2, b3);
+                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr1][d * 8 + dc]);
+                    fa2_mma_m16n8k16_f16_f16(h00, h01,
+                        p_reg[1][0], p_reg[1][1], p_reg[1][2], p_reg[1][3], b0, b1);
+                    fa2_mma_m16n8k16_f16_f16(h10, h11,
+                        p_reg[1][0], p_reg[1][1], p_reg[1][2], p_reg[1][3], b2, b3);
+                    const __half2 r00 = *reinterpret_cast<const __half2*>(&h00);
+                    const __half2 r01 = *reinterpret_cast<const __half2*>(&h01);
+                    const __half2 r10 = *reinterpret_cast<const __half2*>(&h10);
+                    const __half2 r11 = *reinterpret_cast<const __half2*>(&h11);
+                    o[d][0] += __low2float(r00);
+                    o[d][1] += __high2float(r00);
+                    o[d][2] += __low2float(r01);
+                    o[d][3] += __high2float(r01);
+                    o[d + 1][0] += __low2float(r10);
+                    o[d + 1][1] += __high2float(r10);
+                    o[d + 1][2] += __low2float(r11);
+                    o[d + 1][3] += __high2float(r11);
                 }
             }
         }
