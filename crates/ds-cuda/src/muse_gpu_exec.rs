@@ -216,7 +216,7 @@ pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
 /// `DS_FITQ_CUBLAS_PREFILL=0`이 아니면 대형 프리필 cuBLAS INT8 경로를 사용한다(1회 캐시).
 fn fitq_cublas_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| fitq_cublas_prefill_enabled())
+    *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
 }
 
 /// `DS_FA2_SPARSE_TOPK`(기본 64, 0..=128) 1회 캐시.
