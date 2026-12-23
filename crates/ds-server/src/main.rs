@@ -352,7 +352,7 @@ impl AppState {
         let mut prompt = template
             .format_with_reasoning(messages, reasoning)
             .map_err(|e| format!("프롬프트 포맷 실패: {e}"))?;
-        if template == ChatTemplate::MuseGlimmer && reasoning == ReasoningEffort::None {
+        if template == ChatTemplate::MuseGlimmer && reasoning == ReasoningEffort::None && messages.first().is_none_or(|m| m.tools.is_empty()) {
             prompt.push_str(" to=user<|message|>");
         }
         self.inner
@@ -442,13 +442,26 @@ impl AppState {
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
+        stops: Vec<String>,
     ) -> Result<CompletionStats, Response> {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            inner.run_completion_sync(&messages, max_tokens, sampler, reasoning)
+            if stops.is_empty() { return inner.run_completion_sync(&messages, max_tokens, sampler, reasoning); }
+            let template = chat_template_for(inner.model_kind, &inner.tokenizer);
+            let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
+            let mut parser = if template == ChatTemplate::MuseGlimmer {
+                let mut p = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty()); p.set_tools(tools); Some(p)
+            } else { None };
+            let mut filter = ContentStopFilter::new(stops);
+            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, |piece| {
+                if let Some(p) = parser.as_mut() {
+                    for delta in p.feed(piece) { if delta.channel == OutputChannel::Content { filter.push(&delta.text); } }
+                } else { filter.push(piece); }
+                !filter.hit
+            })
         });
         match tokio::time::timeout_at(deadline, &mut join).await {
             Ok(Ok(Ok(stats))) => Ok(stats),
@@ -471,6 +484,33 @@ impl AppState {
 /// 밀어 넣는다. HTTP 수신자가 중도에 드롭되면 `blocking_send`가 실패하고,
 /// 엔진 콜백이 `false`를 반환해 디코드 루프를 즉시 중단한 뒤 세마포어 permit을
 /// 반환한다.
+struct ContentStopFilter { stops: Vec<String>, pending: String, hit: bool }
+impl ContentStopFilter {
+    fn new(stops: Vec<String>) -> Self { Self { stops, pending: String::new(), hit: false } }
+    fn push(&mut self, text: &str) -> String {
+        if self.hit { return String::new(); }
+        self.pending.push_str(text);
+        if let Some(pos) = self.stops.iter().filter_map(|s| self.pending.find(s)).min() {
+            let out = self.pending[..pos].to_string(); self.pending.clear(); self.hit = true; return out;
+        }
+        let mut hold = 0;
+        for stop in &self.stops { for (i, _) in self.pending.char_indices() {
+            let suffix = &self.pending[i..]; if stop.starts_with(suffix) { hold = hold.max(suffix.len()); }
+        }}
+        let end = self.pending.len() - hold; self.pending.drain(..end).collect()
+    }
+    fn finish(&mut self) -> String { std::mem::take(&mut self.pending) }
+}
+fn parse_stop(req: &Value) -> Result<Vec<String>, Response> {
+    let values = match req.get("stop") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "stop은 문자열 배열이어야 합니다"))).collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(json_error(StatusCode::BAD_REQUEST, "stop은 문자열 또는 문자열 배열이어야 합니다")),
+    };
+    Ok(values.into_iter().filter(|s| !s.is_empty()).collect())
+}
+
 async fn spawn_streaming_response<FDelta, FDone>(
     state: &AppState,
     messages: Vec<ChatMessage>,
@@ -478,6 +518,8 @@ async fn spawn_streaming_response<FDelta, FDone>(
     sampler: SamplerConfig,
     reasoning: ReasoningEffort,
     initial_events: Vec<Event>,
+    stops: Vec<String>,
+    stop_hit: Arc<AtomicBool>,
     mut delta_event: FDelta,
     done_events: FDone,
 ) -> Result<mpsc::Receiver<Event>, Response>
@@ -500,12 +542,16 @@ where
             }
         }
         let template = chat_template_for(inner.model_kind, &inner.tokenizer);
+        let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
         let mut parser = if template == ChatTemplate::MuseGlimmer {
-            Some(MuseGlimmerOutputParser::new(reasoning.is_enabled()))
+            let mut parser = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty());
+            parser.set_tools(tools);
+            Some(parser)
         } else {
             None
         };
         let mut timed_out = false;
+        let mut stop_filter = ContentStopFilter::new(stops);
         let result = inner.run_completion_streaming_sync(
             &messages,
             max_tokens,
@@ -527,31 +573,35 @@ where
                     }],
                 };
                 for delta in deltas {
-                    if delta.text.is_empty() {
-                        continue;
-                    }
-                    for event in delta_event(delta.channel, &delta.text) {
+                    let text = if delta.channel == OutputChannel::Content { stop_filter.push(&delta.text) } else { delta.text };
+                    if text.is_empty() { continue; }
+                    for event in delta_event(delta.channel, &text) {
                         if tx.blocking_send(event).is_err() {
                             return false;
                         }
                     }
                 }
+                if stop_filter.hit { stop_hit.store(true, Ordering::Relaxed); return false; }
                 true
             },
         );
-        if !timed_out && result.is_ok() {
+        if !timed_out && result.is_ok() && !stop_filter.hit {
             if let Some(parser) = parser.as_mut() {
                 for delta in parser.finish() {
-                    if delta.text.is_empty() {
-                        continue;
-                    }
-                    for event in delta_event(delta.channel, &delta.text) {
+                    let text = if delta.channel == OutputChannel::Content { stop_filter.push(&delta.text) } else { delta.text };
+                    if text.is_empty() { continue; }
+                    for event in delta_event(delta.channel, &text) {
                         if tx.blocking_send(event).is_err() {
                             break;
                         }
                     }
                 }
             }
+        }
+        if stop_filter.hit { stop_hit.store(true, Ordering::Relaxed); }
+        else {
+            let tail = stop_filter.finish();
+            if !tail.is_empty() { for event in delta_event(OutputChannel::Content, &tail) { if tx.blocking_send(event).is_err() { break; } } }
         }
         let final_result = if timed_out {
             Err((
@@ -651,6 +701,7 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
 }
 
 /// Muse Glimmer 원시 출력에서 Reasoning(`to=self`)과 최종 답변을 분리한다.
+#[cfg(test)]
 fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
     let mut parser = MuseGlimmerOutputParser::new(thinking);
     let mut deltas = parser.feed(raw);
@@ -661,6 +712,7 @@ fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
         match delta.channel {
             OutputChannel::Reasoning => reasoning.push_str(&delta.text),
             OutputChannel::Content => content.push_str(&delta.text),
+            OutputChannel::Tool => {},
         }
     }
     (reasoning, content)
@@ -715,15 +767,15 @@ fn prompt_tokens(stats: &CompletionStats) -> usize {
     stats.prefill_toks + stats.cached_toks
 }
 
-fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStats) -> Event {
+fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStats, reason: &str, include_usage: bool) -> Event {
     let input_tokens = prompt_tokens(stats);
     let output_tokens = stats.decode_toks;
-    let done = json!({
+    let mut done = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }],
         "usage": {
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
@@ -732,6 +784,7 @@ fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStat
         },
         "ds_sm86": stats_json(stats),
     });
+    if !include_usage { done.as_object_mut().unwrap().remove("usage"); }
     Event::default().data(done.to_string())
 }
 
@@ -958,6 +1011,8 @@ fn parse_messages(
         let role_str = msg.get("role").and_then(Value::as_str).unwrap_or("");
         let role = match role_str {
             "system" => Role::System,
+            "developer" => Role::Developer,
+            "tool" => Role::Tool,
             "user" => Role::User,
             "assistant" => Role::Assistant,
             other => {
@@ -969,6 +1024,9 @@ fn parse_messages(
         };
         let (text, images) = parse_content(msg.get("content"), vision_max_tokens, role == Role::User)?;
         let mut parsed = ChatMessage::new(role, text).with_images(images);
+        parsed.tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
+        parsed.tool_call_id = msg.get("tool_call_id").and_then(Value::as_str).map(str::to_string);
+        parsed.tool_name = msg.get("name").and_then(Value::as_str).map(str::to_string);
         if role == Role::Assistant {
             let reasoning = msg
                 .get("reasoning_content")
@@ -981,6 +1039,25 @@ fn parse_messages(
         }
         out.push(parsed);
     }
+    let choice = req.get("tool_choice");
+    let mut tools = req.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+    match choice {
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            if choice.and_then(Value::as_str) == Some("none") { tools.clear(); }
+            else if let Some(c) = choice.and_then(Value::as_str) {
+                if !matches!(c, "auto" | "required") { return Err(json_error(StatusCode::BAD_REQUEST, "잘못된 tool_choice")); }
+            }
+        }
+        Some(Value::Object(_)) => {
+            let name = choice.and_then(|v| v.get("function")).and_then(|v| v.get("name")).and_then(Value::as_str).ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "tool_choice 함수 이름 누락"))?;
+            tools.retain(|t| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) == Some(name));
+            if tools.is_empty() { return Err(json_error(StatusCode::BAD_REQUEST, "선택한 도구가 없습니다")); }
+        }
+        _ => return Err(json_error(StatusCode::BAD_REQUEST, "잘못된 tool_choice")),
+    }
+    out[0].tools = tools;
+    out[0].tool_choice = choice.cloned();
+    out[0].response_format = req.get("response_format").cloned();
     Ok(out)
 }
 
@@ -1198,6 +1275,9 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         return resp;
     }
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stops = match parse_stop(&req) { Ok(v) => v, Err(e) => return e };
+    let tools = messages.first().map(|m| m.tools.clone()).unwrap_or_default();
+    let include_usage = req.get("stream_options").and_then(|v| v.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let id = format!("chatcmpl-{}", now_secs());
 
     if stream {
@@ -1205,6 +1285,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         let delta_id = id.clone();
         let delta_model = model.clone();
         let mut first = true;
+        let tool_count = Arc::new(AtomicUsize::new(0));
+        let delta_count = tool_count.clone();
+        let stop_hit = Arc::new(AtomicBool::new(false));
+        let done_stop = stop_hit.clone();
         let delta_event = move |channel: OutputChannel, piece: &str| {
             let mut delta = serde_json::Map::new();
             if first {
@@ -1217,6 +1301,12 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
                 }
                 OutputChannel::Content => {
                     delta.insert("content".to_string(), json!(piece));
+                }
+                OutputChannel::Tool => {
+                    if let Ok(mut call) = serde_json::from_str::<Value>(piece) {
+                        call["index"] = json!(delta_count.fetch_add(1, Ordering::Relaxed));
+                        delta.insert("tool_calls".to_string(), json!([call]));
+                    }
                 }
             }
             let payload = json!({
@@ -1232,7 +1322,8 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         let done_model = model;
         let done_events = move |result: Result<CompletionStats, (StatusCode, String)>| match result {
             Ok(stats) => vec![
-                chat_finish_event(&done_id, created, &done_model, &stats),
+                chat_finish_event(&done_id, created, &done_model, &stats,
+                    if tool_count.load(Ordering::Relaxed) > 0 { "tool_calls" } else if done_stop.load(Ordering::Relaxed) { "stop" } else if stats.reached_length { "length" } else { "stop" }, include_usage),
                 Event::default().data("[DONE]"),
             ],
             Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
@@ -1244,6 +1335,8 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
             sampler,
             reasoning,
             Vec::new(),
+            stops,
+            stop_hit,
             delta_event,
             done_events,
         )
@@ -1255,22 +1348,32 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     }
 
     let stats = match state
-        .run_completion_guarded(messages, max_tokens, sampler, reasoning)
+        .run_completion_guarded(messages, max_tokens, sampler, reasoning, stops.clone())
         .await
     {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
-    let (reasoning_text, answer) = if template == ChatTemplate::MuseGlimmer {
-        split_glimmer_output(&stats.output, reasoning.is_enabled())
-    } else {
-        (String::new(), stats.output.clone())
-    };
-    let mut message = json!({ "role": "assistant", "content": answer });
-    if !reasoning_text.is_empty() {
-        message["reasoning_content"] = json!(reasoning_text);
-    }
+    let mut reasoning_text = String::new();
+    let mut answer = String::new();
+    let mut calls = Vec::new();
+    if template == ChatTemplate::MuseGlimmer {
+        let mut parser = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty());
+        parser.set_tools(&tools);
+        let mut deltas = parser.feed(&stats.output); deltas.extend(parser.finish());
+        for delta in deltas { match delta.channel {
+            OutputChannel::Reasoning => reasoning_text.push_str(&delta.text),
+            OutputChannel::Content => answer.push_str(&delta.text),
+            OutputChannel::Tool => if let Ok(call) = serde_json::from_str::<Value>(&delta.text) { calls.push(call); },
+        }}
+    } else { answer = stats.output.clone(); }
+    let mut filter = ContentStopFilter::new(stops);
+    let mut visible = filter.push(&answer); visible.push_str(&filter.finish());
+    let finish = if !calls.is_empty() { "tool_calls" } else if filter.hit { "stop" } else if stats.reached_length { "length" } else { "stop" };
+    let mut message = json!({ "role": "assistant", "content": visible });
+    if !calls.is_empty() { if visible.is_empty() { message["content"] = Value::Null; } message["tool_calls"] = json!(calls); }
+    if !reasoning_text.is_empty() { message["reasoning_content"] = json!(reasoning_text); }
     let input_tokens = prompt_tokens(&stats);
     let output_tokens = stats.decode_toks;
     Json(json!({
@@ -1281,7 +1384,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": "stop",
+            "finish_reason": finish,
         }],
         "usage": {
             "prompt_tokens": input_tokens,
@@ -1396,6 +1499,8 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
             sampler,
             ReasoningEffort::None,
             initial_events,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
             delta_event,
             done_events,
         )
@@ -1407,7 +1512,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
     }
 
     let stats = match state
-        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None)
+        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None, Vec::new())
         .await
     {
         Ok(v) => v,
@@ -1830,6 +1935,28 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[test]
+    fn 중단_문자열은_조각_경계를_넘어도_숨긴다() {
+        assert_eq!(parse_stop(&json!({"stop":"중단"})).unwrap(), vec!["중단"]);
+        assert_eq!(parse_stop(&json!({"stop":["3","끝"]})).unwrap(), vec!["3", "끝"]);
+        let mut filter = ContentStopFilter::new(vec!["중단".to_string()]);
+        assert_eq!(filter.push("안녕 중"), "안녕 ");
+        assert_eq!(filter.push("단 이후"), "");
+        assert!(filter.hit);
+    }
+
+    #[test]
+    fn 도구_요청과_역할을_해석한다() {
+        let req = json!({"messages":[{"role":"developer","content":"지시"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","function":{"name":"날씨","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"맑음"}],"tools":[{"type":"function","function":{"name":"날씨"}}]});
+        let messages = parse_messages(&req, None).unwrap();
+        assert_eq!(messages[0].role, Role::Developer);
+        assert_eq!(messages[2].role, Role::Tool);
+        assert_eq!(messages[1].tool_calls.len(), 1);
+        assert_eq!(messages[0].tools.len(), 1);
+        let mut none = req.clone(); none["tool_choice"] = json!("none");
+        assert!(parse_messages(&none, None).unwrap()[0].tools.is_empty());
+    }
 
     fn test_tokenizer() -> Tokenizer {
         Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON).expect("테스트 토크나이저")
@@ -2595,11 +2722,12 @@ mod tests {
         let res = request(addr, &post_req("/v1/chat/completions", body)).await;
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         assert!(res.contains("text/event-stream"));
+        assert!(!res.contains("event:"));
         assert_eq!(res.matches("chat.completion.chunk").count(), 5);
         assert_eq!(res.matches("\"content\":\"x\"").count(), 4);
         assert_eq!(res.matches("\"finish_reason\":null").count(), 4);
         let finish_pos = res
-            .find("\"finish_reason\":\"stop\"")
+            .find("\"finish_reason\":\"length\"")
             .expect("finish_reason 청크 누락");
         let done_pos = res.find("data: [DONE]").expect("[DONE] 누락");
         assert!(finish_pos < done_pos, "finish_reason 뒤에 [DONE]이어야 합니다");

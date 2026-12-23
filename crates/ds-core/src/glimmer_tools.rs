@@ -91,11 +91,15 @@ fn fn_name(tool: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn fn_line(name: &str, func: &Value) -> String {
+fn fn_line(name: &str, func: &Value, deferred: bool) -> String {
     let desc = func
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if deferred {
+        let description = format!("{desc} [deferred: use tool_search to load full schema]");
+        return format!("\n{{\"name\": {}, \"description\": {}, \"defer_loading\": true}}", esc(&json_str(name)), esc(&json_str(&description)));
+    }
     let params = match func.get("parameters") {
         Some(Value::Object(map)) if !map.is_empty() => {
             if map.contains_key("additionalProperties") {
@@ -119,8 +123,7 @@ fn fn_line(name: &str, func: &Value) -> String {
     )
 }
 
-/// 시스템 프롬프트의 도구 정의 절(`render_tool_defs`). 지연 로딩(deferred)은 지원하지 않고
-/// 모든 도구를 전체 스키마로 렌더링한다.
+/// 시스템 프롬프트의 도구 정의 절(`render_tool_defs`).
 pub fn render_tool_defs(tools: &[Value]) -> String {
     let mut meta = String::new();
     let mut fns = String::new();
@@ -129,27 +132,36 @@ pub fn render_tool_defs(tools: &[Value]) -> String {
         if is_namespace(tool) {
             let ns_name = tool.get("name").and_then(Value::as_str).unwrap_or("");
             let ns_desc = tool.get("description").and_then(Value::as_str).unwrap_or("");
+            let deferred = tool.get("defer_loading").and_then(Value::as_bool).unwrap_or(false);
+            let ns_desc = if deferred { format!("{}[deferred: use tool_search to discover functions]", if ns_desc.is_empty() { String::new() } else { format!("{ns_desc} ") }) } else { ns_desc.to_string() };
             meta.push_str(&format!(
-                "\n{{\"name\": {}, \"description\": {}}}",
+                "\n{{\"name\": {}, \"description\": {}{}}}",
                 esc(&json_str(ns_name)),
-                esc(&json_str(ns_desc))
+                esc(&json_str(&ns_desc)),
+                if deferred { ", \"has_deferred_functions\": true" } else { "" }
             ));
-            for member in tool
+            let members = tool
                 .get("tools")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
-                .unwrap_or(&[])
-            {
+                .unwrap_or(&[]);
+            let any_eager = members.iter().any(|m| function_of(m).get("defer_loading") == Some(&Value::Bool(false)));
+            let any_deferred = members.iter().any(|m| function_of(m).get("defer_loading") != Some(&Value::Bool(false)));
+            for member in members {
                 let func = function_of(member);
                 let full = format!("{ns_name}.{}", fn_name(member));
-                fns.push_str(&fn_line(&full, func));
+                let eager = any_eager && any_deferred && func.get("defer_loading") == Some(&Value::Bool(false));
+                if !deferred || eager {
+                    fns.push_str(&fn_line(&full, func, !eager && func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)));
+                }
             }
         } else {
             if !loose {
                 meta.push_str("\n{\"name\": \"\", \"description\": \"\"}");
                 loose = true;
             }
-            fns.push_str(&fn_line(fn_name(tool), function_of(tool)));
+            let func = function_of(tool);
+            fns.push_str(&fn_line(fn_name(tool), func, func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)));
         }
     }
     let mut out = String::new();
@@ -430,7 +442,7 @@ mod tests {
         assert!(defs.contains("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"get_weather\""));
         assert!(defs.contains("\"description\": \"도시 날씨 조회\""));
         assert!(defs.contains(
-            "\"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}"
+            "\"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\", \"additionalProperties\": false}}"
         ));
         assert!(defs.ends_with("one per message."));
     }
@@ -465,8 +477,8 @@ mod tests {
             "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
 <atem:parameter name=\"city\">서울</atem:parameter>\n\
 <atem:parameter name=\"days\">3</atem:parameter>\n\
-<atem:parameter name=\"ok\">true</atem:parameter>\n\
 <atem:parameter name=\"none\">null</atem:parameter>\n\
+<atem:parameter name=\"ok\">true</atem:parameter>\n\
 <atem:parameter name=\"opts\">{\"a\": 1}</atem:parameter>\n\
 <atem:parameter name=\"q&quot;\">x</atem:parameter>\n\
 </atem:invoke>\n</atem:function_calls>"

@@ -84,6 +84,8 @@ pub enum OutputChannel {
     Reasoning,
     /// `to=user`/`to=commentary` 최종·중간 답변(`delta.content`).
     Content,
+    /// ??? ?? ??? OpenAI JSON ??.
+    Tool,
 }
 
 /// 채널별 확정 텍스트 조각.
@@ -111,18 +113,29 @@ enum ParserState {
 /// Reasoning/Content 조각으로 분리하는 증분 파서.
 #[derive(Debug, Clone)]
 pub struct MuseGlimmerOutputParser {
-    thinking: bool,
     state: ParserState,
     recipient: String,
     buf: String,
+    hints: crate::glimmer_tools::SchemaHints,
+    calls: Vec<crate::glimmer_tools::ParsedToolCall>,
 }
 
 impl MuseGlimmerOutputParser {
+    pub fn set_tools(&mut self, tools: &[serde_json::Value]) {
+        self.hints = crate::glimmer_tools::schema_hints(tools);
+    }
+
+    pub fn take_tool_calls(&mut self) -> Vec<crate::glimmer_tools::ParsedToolCall> {
+        std::mem::take(&mut self.calls)
+    }
+
+    fn is_tool(&self) -> bool {
+        !self.recipient.is_empty() && !matches!(self.recipient.as_str(), "self" | "user" | "commentary")
+    }
     /// `thinking=true`면 `to=self` 헤더부터 기대하고, `false`면
     /// 프리필된 `to=user<|message|>` 이후의 답변 본문으로 바로 시작한다.
     pub fn new(thinking: bool) -> Self {
         Self {
-            thinking,
             state: if thinking {
                 ParserState::Header
             } else {
@@ -134,6 +147,8 @@ impl MuseGlimmerOutputParser {
                 "user".to_string()
             },
             buf: String::new(),
+            hints: Default::default(),
+            calls: Vec::new(),
         }
     }
 
@@ -151,7 +166,9 @@ impl MuseGlimmerOutputParser {
         let buf = std::mem::take(&mut self.buf);
         match self.state {
             ParserState::Body => {
-                if !buf.is_empty() {
+                if self.is_tool() {
+                    self.calls.extend(crate::glimmer_tools::parse_atem_calls(&buf, &self.hints));
+                } else if !buf.is_empty() {
                     let channel = self.channel();
                     push_delta(&mut out, channel, buf);
                 }
@@ -172,7 +189,7 @@ impl MuseGlimmerOutputParser {
     }
 
     fn channel(&self) -> OutputChannel {
-        if self.thinking && self.recipient == "self" {
+        if self.recipient == "self" {
             OutputChannel::Reasoning
         } else {
             OutputChannel::Content
@@ -241,6 +258,28 @@ impl MuseGlimmerOutputParser {
 
     /// 본문 상태 처리. 진행 가능하면 `true`.
     fn body_step(&mut self, out: &mut Vec<ChannelDelta>) -> bool {
+        if self.is_tool() {
+            if let Some(end) = self.buf.find("</atem:invoke>") {
+                let end = end + "</atem:invoke>".len();
+                let text: String = self.buf.drain(..end).collect();
+                let calls = crate::glimmer_tools::parse_atem_calls(&text, &self.hints);
+                for call in &calls {
+                    let value = serde_json::json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments_json()}});
+                    out.push(ChannelDelta { channel: OutputChannel::Tool, text: value.to_string() });
+                }
+                self.calls.extend(calls);
+                return true;
+            }
+            for marker in [EOM, EOT, START] {
+                if let Some(i) = self.buf.find(marker) {
+                    self.buf.drain(..i + marker.len());
+                    self.recipient.clear();
+                    self.state = if marker == EOT { ParserState::Done } else { ParserState::Header };
+                    return self.state != ParserState::Done;
+                }
+            }
+            return false;
+        }
         let mut earliest: Option<(usize, &'static str)> = None;
         for marker in BODY_MARKERS {
             if let Some(i) = self.buf.find(marker) {
@@ -366,6 +405,23 @@ fn suffix_prefix_len(s: &str, markers: &[&str]) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn 도구_스트리밍은_완성된_호출만_방출한다() {
+        let mut parser = MuseGlimmerOutputParser::new(true);
+        let raw = concat!(" to=self<|message|>생각<|eom|>",
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>",
+            "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">서울 &amp; 부산</atem:parameter></atem:invoke>",
+            "<atem:invoke name=\"get_weather\"><atem:parameter name=\"days\">3</atem:parameter></atem:invoke>",
+            "</atem:function_calls><|eot|>");
+        let mut out = Vec::new();
+        for ch in raw.chars() { out.extend(parser.feed(&ch.to_string())); }
+        out.extend(parser.finish());
+        let calls: Vec<_> = out.iter().filter(|d| d.channel == OutputChannel::Tool).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].text.contains("서울 & 부산"));
+        assert!(out.iter().filter(|d| d.channel == OutputChannel::Content).all(|d| !d.text.contains("atem")));
+    }
+
     fn collect(parser: &mut MuseGlimmerOutputParser, raw: &str, step: usize) -> (String, String) {
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -387,6 +443,7 @@ mod tests {
                 match d.channel {
                     OutputChannel::Reasoning => reasoning.push_str(&d.text),
                     OutputChannel::Content => content.push_str(&d.text),
+                    OutputChannel::Tool => {},
                 }
             }
         }
@@ -394,6 +451,7 @@ mod tests {
             match d.channel {
                 OutputChannel::Reasoning => reasoning.push_str(&d.text),
                 OutputChannel::Content => content.push_str(&d.text),
+                OutputChannel::Tool => {},
             }
         }
         (reasoning, content)

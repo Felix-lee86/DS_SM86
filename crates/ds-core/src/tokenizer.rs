@@ -892,14 +892,18 @@ impl<'a> TokenStreamDecoder<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     System,
+    Developer,
     User,
     Assistant,
+    Tool,
 }
 
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
+            Self::Developer => "developer",
+            Self::Tool => "tool",
             Self::User => "user",
             Self::Assistant => "assistant",
         }
@@ -918,6 +922,8 @@ impl std::str::FromStr for Role {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "system" => Ok(Self::System),
+            "developer" => Ok(Self::Developer),
+            "tool" => Ok(Self::Tool),
             "user" => Ok(Self::User),
             "assistant" => Ok(Self::Assistant),
             other => Err(tok_err(format!("unknown chat role '{other}'"))),
@@ -951,6 +957,12 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
     /// `content` 안 `IMAGE_PLACEHOLDER`와 순서대로 대응하는 이미지(없으면 텍스트 전용).
     pub images: Vec<ChatImage>,
+    pub tool_calls: Vec<serde_json::Value>,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub tools: Vec<serde_json::Value>,
+    pub response_format: Option<serde_json::Value>,
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 impl ChatMessage {
@@ -960,6 +972,12 @@ impl ChatMessage {
             content: content.into(),
             reasoning_content: None,
             images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
         }
     }
 
@@ -1057,9 +1075,6 @@ impl ChatTemplate {
         messages: &[ChatMessage],
         effort: Option<ReasoningEffort>,
     ) -> Result<String> {
-        if messages.last().map(|m| m.role) != Some(Role::User) {
-            return Err(tok_err("Muse Glimmer의 마지막 메시지는 user여야 합니다"));
-        }
         let escape = |s: &str| {
             s.replace("<|", "< |")
                 .replace("<image>", "< image>")
@@ -1076,7 +1091,7 @@ impl ChatTemplate {
         ];
         let mut rest = messages;
         let mut instructions = String::new();
-        if messages[0].role == Role::System {
+        if matches!(messages[0].role, Role::System | Role::Developer) {
             instructions = escape(&messages[0].content)
                 .replace("Reasoning effort", "Reasoning strength")
                 .replace("Reasoning Effort", "Reasoning Strength")
@@ -1087,26 +1102,42 @@ impl ChatTemplate {
             }
             rest = &messages[1..];
         }
+        let tools = &messages[0].tools;
+        if !tools.is_empty() { parts.push(crate::glimmer_tools::render_tool_defs(tools)); }
+        if !tools.is_empty() {
+            match messages[0].tool_choice.as_ref() {
+                Some(serde_json::Value::String(choice)) if choice == "required" => parts.push("You must call at least one of the available functions before responding.".to_string()),
+                Some(serde_json::Value::Object(_)) => {
+                    if let Some(name) = messages[0].tool_choice.as_ref().and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(serde_json::Value::as_str) {
+                        parts.push(format!("You must call the function {} before responding.", crate::glimmer_tools::esc(name)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(format) = &messages[0].response_format {
+            if format.get("type").and_then(serde_json::Value::as_str) == Some("json_schema") {
+                if let Some(schema) = format.get("json_schema").and_then(|v| v.get("schema")).filter(|v| v.is_object()) {
+                    parts.push(format!("In your final response to the user's latest message the output must adhere to the following json schema: {}", crate::glimmer_tools::esc(&crate::glimmer_tools::py_json(schema))));
+                }
+            } else if format.get("type").and_then(serde_json::Value::as_str) == Some("json_object") {
+                parts.push("In your final response to the user's latest message the output must be a valid JSON object.".to_string());
+            }
+        }
         if !instructions.to_lowercase().contains("reasoning strength:") {
             let strength = effort
                 .map(ReasoningEffort::glimmer_strength)
                 .unwrap_or(ReasoningEffort::GLIMMER_DEFAULT_STRENGTH);
             parts.push(format!("Reasoning strength: {strength}."));
         }
-        parts.push(concat!(
-            "Use the appropriate recipient for each message:\n\n",
-            "- \"self\": private reasoning and tool planning.\n",
-            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
-            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
-            "\n# Valid recipients: \"self\", \"commentary\", \"user\"."
-        ).to_string());
+        parts.push(crate::glimmer_tools::render_valid_recipients(tools));
         let mut out = String::from("<|begin_of_text|><|start|>system<|message|>");
         out.push_str(&parts.join("\n\n"));
         out.push_str("<|eot|>");
-        for msg in rest {
+        for (message_index, msg) in rest.iter().enumerate() {
             match msg.role {
-                Role::System => {
-                    out.push_str("<|start|>system<|message|>");
+                Role::System | Role::Developer => {
+                    out.push_str(&format!("<|start|>{}<|message|>", msg.role.as_str()));
                     out.push_str(&escape(&msg.content));
                     out.push_str("<|eot|>");
                 }
@@ -1122,6 +1153,12 @@ impl ChatTemplate {
                     out.push_str(&body);
                     out.push_str("<|eot|>");
                 }
+                Role::Tool => {
+                    let name = msg.tool_name.as_deref().filter(|s| !s.is_empty()).or_else(|| {
+                        msg.tool_call_id.as_deref().and_then(|id| messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.get("id").and_then(serde_json::Value::as_str) == Some(id)).and_then(|tc| tc.get("function")).and_then(|f| f.get("name")).and_then(serde_json::Value::as_str))
+                    }).or(msg.tool_call_id.as_deref()).filter(|s| !s.is_empty()).ok_or_else(|| tok_err("도구 메시지 이름이 없습니다"))?;
+                    out.push_str(&format!("<|start|>tool {}<|message|><tool_output name=\"{}\">\n{}\n</tool_output><|eot|>", crate::glimmer_tools::esc_header(name), crate::glimmer_tools::esc_attr(name), escape(&msg.content)));
+                }
                 Role::Assistant => {
                     let reasoning = msg
                         .reasoning_content
@@ -1133,7 +1170,18 @@ impl ChatTemplate {
                         out.push_str("<|eom|>");
                     }
                     let body = escape(&msg.content);
-                    if !body.is_empty() || reasoning.is_none() {
+                    if !msg.tool_calls.is_empty() {
+                        if !body.is_empty() { out.push_str("<|start|>assistant to=commentary<|message|>"); out.push_str(&body); out.push_str("<|eom|>"); }
+                        for (i, tc) in msg.tool_calls.iter().enumerate() {
+                            let f = tc.get("function").ok_or_else(|| tok_err("함수 호출 누락"))?;
+                            let name = f.get("name").and_then(serde_json::Value::as_str).ok_or_else(|| tok_err("함수 이름 누락"))?;
+                            let raw = f.get("arguments").ok_or_else(|| tok_err("함수 인자 누락"))?;
+                            let args = if let Some(text) = raw.as_str() { serde_json::from_str(text).map_err(|_| tok_err("함수 인자 JSON 오류"))? } else { raw.clone() };
+                            out.push_str(&format!("<|start|>assistant to={}<|message|>", crate::glimmer_tools::esc_header(name)));
+                            out.push_str(&crate::glimmer_tools::render_atem(name, &args)?);
+                            out.push_str(if i + 1 < msg.tool_calls.len() || rest.get(message_index + 1).is_some_and(|next| next.role == Role::Assistant) { "<|eom|>" } else { "<|eot|>" });
+                        }
+                    } else if !body.is_empty() || reasoning.is_none() {
                         out.push_str("<|start|>assistant to=user<|message|>");
                         out.push_str(&body);
                         out.push_str("<|eot|>");
@@ -1153,6 +1201,7 @@ impl ChatTemplate {
         let mut seen_non_system = false;
         for msg in messages {
             match msg.role {
+                Role::Developer | Role::Tool => return Err(tok_err("이 템플릿은 developer와 tool 역할을 지원하지 않습니다")),
                 Role::System => {
                     if seen_non_system {
                         return Err(tok_err(
@@ -1188,6 +1237,7 @@ impl ChatTemplate {
         let mut seen_non_system = false;
         for msg in messages {
             match msg.role {
+                Role::Developer | Role::Tool => return Err(tok_err("이 템플릿은 developer와 tool 역할을 지원하지 않습니다")),
                 Role::System => {
                     if seen_non_system {
                         return Err(tok_err(
@@ -1317,6 +1367,20 @@ impl ChatTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 도구_호출과_응답을_공식_형식으로_렌더링한다() {
+        let mut developer = ChatMessage::new(Role::Developer, "지시");
+        developer.tools = vec![serde_json::json!({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})];
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls = vec![serde_json::json!({"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"서울\"}"}})];
+        let mut tool = ChatMessage::new(Role::Tool, "서울 맑음 22도");
+        tool.tool_call_id = Some("call_1".to_string());
+        let prompt = ChatTemplate::MuseGlimmer.format_with_reasoning(&[developer, ChatMessage::user("날씨"), assistant, tool], ReasoningEffort::High).unwrap();
+        assert!(prompt.contains("// Function schemas"));
+        assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
+        assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n서울 맑음 22도\n</tool_output><|eot|>"));
+    }
     use serde_json::{json, Value};
     use std::str::FromStr;
 
@@ -1690,7 +1754,7 @@ mod tests {
         assert!(ChatTemplate::Mistral
             .format(&[ChatMessage::system("s")])
             .is_err());
-        assert!(Role::from_str("tool").is_err());
+        assert_eq!(Role::from_str("tool").unwrap(), Role::Tool);
     }
 
     #[test]
