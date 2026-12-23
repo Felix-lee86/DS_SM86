@@ -16,10 +16,10 @@
 #include <math.h>
 #include <stdint.h>
 
-// attn_sm86.cu의 split-KV 스크래치 레이아웃(행 16 × q헤드 32 × 청크 16)과 1:1.
+// attn_sm86.cu의 split-KV 스크래치 레이아웃(행 32 × q헤드 32 × 청크 16)과 1:1.
 #define FITQ_PART_SPLITS 16
-#define FITQ_PART_O_FLOATS (16 * 32 * FITQ_PART_SPLITS * 128)
-#define FITQ_PART_STATS_FLOATS (16 * 32 * FITQ_PART_SPLITS)
+#define FITQ_PART_O_FLOATS (32 * 32 * FITQ_PART_SPLITS * 128)  // ATTN_SPLITKV_MAX_ROWS(=32)와 동기
+#define FITQ_PART_STATS_FLOATS (32 * 32 * FITQ_PART_SPLITS)
 
 // ---------------------------------------------------------------------------
 // FITQ 상수 (FORMAT.md §6.2 / §6.3)
