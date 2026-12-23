@@ -16,7 +16,9 @@
 - 서버 cargo는 PATH에 없음. `CARGO_HOME=/projects/.rustup/cargo RUSTUP_HOME=/projects/.rustup/rustup PATH=/projects/.rustup/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:...` 필요(기본 CARGO_HOME이면 chrono 못 찾음).
 - target 마운트 없이 기동 → backend=cpu_sim, 출력 깨짐(ready=true라 /health만으론 못 거름; backend 필드 확인).
 
-## 다음 할 일
-- 필요 시 `lineup.sh muse-glimmer`로 기동(ds-server GPU 사용은 팀장 지시 시에만). 속도 정식 측정은 별도.
-- `lineup.sh` wait_up_dolsoe가 ready만 보므로 backend=cuda_sm86 검사 추가 검토.
-- untracked `16이면` 파일은 add 금지. 남은 브랜치 정리는 팀장 판단.
+## 다음 할 일 (확정 업데이트 우선순위)
+1. **비전(Vision / 이미지 입력 `image_url`) 지원**
+2. **12GB 저-VRAM 지원 (경량화/오프로딩 최적화)**
+3. **능동 드래프터 Phase 3 (오프라인 LoRA 학습·검증·핫스왑)**
+4. **기타** (`lineup.sh` `wait_up_dolsoe`에 `backend=cuda_sm86` 검사 추가 등)
+- 필요 시 `lineup.sh muse-glimmer`로 기동(평소 `:8096` 내려둠, GPU0 비움). untracked `16이면`은 add 금지.
