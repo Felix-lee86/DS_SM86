@@ -2381,7 +2381,22 @@ fa2_decode_screen_16h_kernel(
 // 2) fa2_decode_screen_merge_kernel: grid=[1, num_kv_heads, 1], block=256.
 //    16슬라이스 후보(16*k_per_head)를 헤드별 내림차순 Top-k_per_head로
 //    병합한 뒤 기존과 동일한 Sink + 라운드로빈 + Local keep_blocks를 기록한다.
+// CUDA Graph 재생 시 committed < 0이면 device `positions`에서 동적 위치를 읽는다
+// (`attn_mma_i8_body`의 committed_len < 0 규약과 동일: rows>1이면 positions[0],
+// rows==1이면 positions[0] + 1).
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ int32_t fa2_screen_committed(
+    int32_t committed,
+    const int32_t* __restrict__ positions,
+    int32_t rows
+) {
+    if (committed >= 0) return committed;
+    if (positions == nullptr) return -1;
+    const int32_t p = positions[0];
+    if (p < 0) return -1;
+    return (rows > 1) ? p : (p + 1);
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void
 fa2_decode_screen_part_kernel(
     const float* __restrict__ q,
@@ -2393,7 +2408,8 @@ fa2_decode_screen_part_kernel(
     int32_t num_kv_heads,
     int32_t committed,
     int32_t top_k_blocks,
-    float rad_alpha
+    float rad_alpha,
+    const int32_t* __restrict__ positions
 ) {
     __shared__ uint4 sQ[FA2_I8_WARPS][4][32];       // 16384 B
     __shared__ float sQsc[FA2_I8_WARPS][16][2];     //  1024 B
@@ -2415,7 +2431,9 @@ fa2_decode_screen_part_kernel(
     const int32_t h_local = h_half * 8 + warp;
     const int32_t q_head = kv_head * group + h_local;
 
-    const int32_t committed_full = committed / FA2_I8_BC;
+    const int32_t committed_eff = fa2_screen_committed(committed, positions, rows);
+    if (committed_eff < 0) return;
+    const int32_t committed_full = committed_eff / FA2_I8_BC;
     const int32_t mid_lo = FA2_SPARSE_SINK_TILES;
     const int32_t mid_hi = max(mid_lo, committed_full - FA2_SPARSE_LOCAL_TILES);
     const int32_t n_mid = max(0, min(16384, mid_hi - mid_lo));
@@ -2635,12 +2653,17 @@ fa2_decode_screen_merge_kernel(
     int32_t num_q_heads,
     int32_t num_kv_heads,
     int32_t committed,
-    int32_t top_k_blocks
+    int32_t top_k_blocks,
+    int32_t rows,
+    const int32_t* __restrict__ positions
 ) {
     __shared__ float sTopSc[16][16];        // 1024 B
     __shared__ uint16_t sTopIdx[16][16];    //  512 B
     __shared__ uint32_t sMask[16][8];       //  512 B
     __shared__ uint32_t sSeen[512];         // 2048 B
+
+    const int32_t committed_eff = fa2_screen_committed(committed, positions, rows);
+    if (committed_eff < 0) return;
 
     const int32_t kv_head = static_cast<int32_t>(blockIdx.y);
     const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
@@ -2648,7 +2671,7 @@ fa2_decode_screen_merge_kernel(
     uint16_t* dst_keep = keep_blocks + static_cast<int64_t>(kv_head) * FA2_SPARSE_MAX_KEEP;
 
     const int32_t group = num_q_heads / num_kv_heads;
-    const int32_t committed_full = committed / FA2_I8_BC;
+    const int32_t committed_full = committed_eff / FA2_I8_BC;
     const int32_t mid_lo = FA2_SPARSE_SINK_TILES;
     const int32_t mid_hi = max(mid_lo, committed_full - FA2_SPARSE_LOCAL_TILES);
     const int32_t n_mid = max(0, min(16384, mid_hi - mid_lo));

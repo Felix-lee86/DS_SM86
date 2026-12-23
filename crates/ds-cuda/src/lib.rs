@@ -114,6 +114,7 @@ pub use muse_gpu_exec::{
     DflashDraftProposal, DflashDraftSampling, DflashGpuState, DflashRingSnapshot,
     DflashTreeCandidates,
     build_w8a8_prefill_trace, load_default_registry, muse_flash_attn2_enabled,
+    near_sparse_decode_eligible, near_sparse_decode_enabled,
     muse_prefill_w8a8_enabled, muse_split_kv_enabled, muse_split_kv_enabled_from,
     muse_w8a8_two_stream_budget_ok, muse_w8a8_two_stream_enabled,
     muse_w8a8_two_stream_enabled_from,

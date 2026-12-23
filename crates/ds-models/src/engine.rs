@@ -140,26 +140,29 @@ struct MuseGpuState {
     cuda_graph: Option<CudaGraphExec<'static>>,
     /// M=1 디코드 그래프 캡처 시점의 DFlash 탭 상태 스냅샷(재생 후 복원용).
     decode_graph_taps: Option<(usize, u8)>,
+    /// M=1 디코드 그래프가 Near-Sparse 모드로 캡처됐는지(모드 전환 시 1회 재캡처).
+    decode_graph_sparse: Option<bool>,
     /// 그래프 캡처/재생 상태 머신(캡처/재생 카운터 포함).
     graph: GraphStateMachine,
     /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
     graph_capture_failed: bool,
-    /// Near KV M=16 검증창 전용 그래프 상태 머신(세션 `verify_graph` 슬롯 연동).
-    verify_graph_state: GraphStateMachine,
+    /// Near KV M=16 검증창 전용 그래프 상태 머신(세션 `verify_graph`/`verify_sparse_graph`
+    /// 슬롯 연동, 인덱스 0=Dense / 1=Near-Sparse).
+    verify_graph_state: [GraphStateMachine; 2],
     /// 검증창 그래프 캡처 시점의 DFlash 탭 상태 스냅샷(재생 후 복원용).
-    verify_graph_taps: Option<(usize, u8)>,
+    verify_graph_taps: [Option<(usize, u8)>; 2],
     /// 검증창 그래프가 argmax(false)/GPU Top-K 샘플링(true) 중 어느 모드인지.
-    verify_graph_topkp: Option<bool>,
+    verify_graph_topkp: [Option<bool>; 2],
     /// 검증창 그래프 캡처 실패 후 eager 경로를 유지한다.
-    verify_graph_capture_failed: bool,
-    /// Near KV M=32 DDTree 검증창 전용 그래프 상태 머신.
-    tree_verify_graph_state: GraphStateMachine,
+    verify_graph_capture_failed: [bool; 2],
+    /// Near KV M=32 DDTree 검증창 전용 그래프 상태 머신(인덱스 0=Dense / 1=Near-Sparse).
+    tree_verify_graph_state: [GraphStateMachine; 2],
     /// M=32 DDTree 그래프 캡처 시점의 DFlash 탭 상태 스냅샷.
-    tree_verify_graph_taps: Option<(usize, u8)>,
+    tree_verify_graph_taps: [Option<(usize, u8)>; 2],
     /// M=32 DDTree 그래프가 greedy(false)/GPU 트리 샘플링(true) 모드인지.
-    tree_verify_graph_topkp: Option<bool>,
+    tree_verify_graph_topkp: [Option<bool>; 2],
     /// M=32 DDTree 그래프 캡처 실패 후 eager 경로를 유지한다.
-    tree_verify_graph_capture_failed: bool,
+    tree_verify_graph_capture_failed: [bool; 2],
     /// DFlash 구조·문맥을 보유하는 투기적 초안 공급기.
     drafter: DflashDrafter,
     /// 실제 `dflash.*` GPU 상주 5층 드래프터(팩에 없으면 `None` → 기존 폴백).
@@ -318,16 +321,17 @@ impl MuseGpuState {
             precomputed_token: None,
             cuda_graph: None,
             decode_graph_taps: None,
+            decode_graph_sparse: None,
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
-            verify_graph_state: GraphStateMachine::new(),
-            verify_graph_taps: None,
-            verify_graph_topkp: None,
-            verify_graph_capture_failed: false,
-            tree_verify_graph_state: GraphStateMachine::new(),
-            tree_verify_graph_taps: None,
-            tree_verify_graph_topkp: None,
-            tree_verify_graph_capture_failed: false,
+            verify_graph_state: std::array::from_fn(|_| GraphStateMachine::new()),
+            verify_graph_taps: [None, None],
+            verify_graph_topkp: [None, None],
+            verify_graph_capture_failed: [false, false],
+            tree_verify_graph_state: std::array::from_fn(|_| GraphStateMachine::new()),
+            tree_verify_graph_taps: [None, None],
+            tree_verify_graph_topkp: [None, None],
+            tree_verify_graph_capture_failed: [false, false],
             drafter: DflashDrafter::default(),
             dflash: None,
             vision: None,
@@ -377,18 +381,21 @@ impl MuseGpuState {
         // 기존 그래프/드래프터 상태 초기화
         self.cuda_graph = None;
         self.decode_graph_taps = None;
+        self.decode_graph_sparse = None;
         self.graph = GraphStateMachine::new();
         self.graph_capture_failed = false;
         self.session.clear_verify_graph();
-        self.verify_graph_state = GraphStateMachine::new();
-        self.verify_graph_taps = None;
-        self.verify_graph_topkp = None;
-        self.verify_graph_capture_failed = false;
+        self.session.clear_verify_sparse_graph();
+        self.verify_graph_state = std::array::from_fn(|_| GraphStateMachine::new());
+        self.verify_graph_taps = [None, None];
+        self.verify_graph_topkp = [None, None];
+        self.verify_graph_capture_failed = [false, false];
         self.session.clear_tree_verify_graph();
-        self.tree_verify_graph_state = GraphStateMachine::new();
-        self.tree_verify_graph_taps = None;
-        self.tree_verify_graph_topkp = None;
-        self.tree_verify_graph_capture_failed = false;
+        self.session.clear_tree_verify_sparse_graph();
+        self.tree_verify_graph_state = std::array::from_fn(|_| GraphStateMachine::new());
+        self.tree_verify_graph_taps = [None, None];
+        self.tree_verify_graph_topkp = [None, None];
+        self.tree_verify_graph_capture_failed = [false, false];
         if let Some(df) = self.dflash.as_mut() {
             df.clear_draft_graphs();
         }
@@ -3662,6 +3669,76 @@ pub fn muse_verify_graph_eligible(
         && near_kv_window_in_bounds(position, near_cells, rows)
 }
 
+/// Near VRAM Direct Sparse 검증창 활성 여부(엔진 그래프 슬롯 선택용).
+///
+/// `try_launch_mma_attention`의 Near-Sparse 판정과 동일한 기준을 사용한다.
+fn muse_near_sparse_window_enabled(
+    position: u32,
+    near_cells: u32,
+    rows: u32,
+    plan: &MuseExecutionPlan,
+    bindings0: &MuseLayerBindings,
+) -> bool {
+    rows == MUSE_TREE_VERIFY_GRAPH_ROWS
+        && ds_cuda::near_sparse_decode_eligible(
+            position,
+            near_cells,
+            plan.memory.global_bounds_bytes > 0,
+            bindings0.w8a8_out_i32 != 0,
+        )
+}
+
+/// 디코드·트리 경로가 새로 완성한 64토큰 블록의 Exact-Bound 색인을 갱신한다.
+///
+/// M=1 AR 디코드(`kv_append_int8_kernel` 직접 기록)와 DDTree 비연속 경로 커밋은
+/// `commit_batch_kv_rows`를 거치지 않으므로 완성 블록을 여기서 갱신해
+/// 장기 디코드에서도 Near-Sparse 스크리닝이 손상되지 않게 한다.
+fn update_muse_global_block_bounds_for_positions(
+    gpu: &MuseGpuState,
+    plan: &MuseExecutionPlan,
+    regions: &ArenaRegions,
+    bases: MuseArenaBases,
+    start_pos: u32,
+    rows: u32,
+) -> Result<()> {
+    if rows == 0 || plan.memory.global_bounds_bytes == 0 {
+        return Ok(());
+    }
+    let b_start = start_pos / 64;
+    let b_end = start_pos.saturating_add(rows) / 64;
+    if b_end <= b_start {
+        return Ok(());
+    }
+    let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
+        .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    for layer in 0..MUSE_NUM_LAYERS {
+        let layer_plan = MuseLayerPlan::from_index(layer);
+        if !matches!(layer_plan.kind, ds_cuda::MuseLayerKind::GlobalNoPe) {
+            continue;
+        }
+        let bindings = compose_muse_gpu_layer(gpu, plan, layer, regions, bases)?;
+        if bindings.global_bounds == 0 || bindings.global_near == 0 {
+            continue;
+        }
+        gpu.session
+            .update_global_block_bounds(
+                bindings.global_near,
+                bindings.far_host,
+                bindings.global_bounds,
+                b_start,
+                b_end - b_start,
+                bindings.far_at / 64,
+                0,
+                plan.meta.num_kv_heads,
+                cell_bytes,
+            )
+            .map_err(|err| {
+                EngineError::Gpu(format!("Muse Global 블록 바운드 갱신 실패: {err}"))
+            })?;
+    }
+    Ok(())
+}
+
 /// 배치 프리필 적격 판정: 두 토큰 이상이고 배치를 허용한 경우에 사용한다.
 pub fn muse_batch_prefill_eligible(remaining_tokens: usize, batch_enabled: bool) -> bool {
     batch_enabled && remaining_tokens >= MUSE_PREFILL_MIN_BATCH_TOKENS
@@ -4066,6 +4143,13 @@ fn run_muse_gpu_token(
     let near_cells = bindings0.far_at;
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, meta.valid_rows);
+    // M=1 AR 그래프도 장문 Near 구간에서는 Direct Sparse로 캡처한다.
+    let want_sparse = ds_cuda::near_sparse_decode_eligible(
+        position.saturating_add(1),
+        near_cells,
+        plan.memory.global_bounds_bytes > 0,
+        bindings0.w8a8_out_i32 != 0,
+    );
     let graph_eligible = !debug_trace
         && !in_image_span(gpu, position)
         && !gpu.fitq_host_embed
@@ -4073,6 +4157,13 @@ fn run_muse_gpu_token(
         && !gpu.graph_capture_failed
         && muse_decode_graph_eligible(position, near_cells, meta.valid_rows, far_needed);
     if graph_eligible {
+        // Dense ↔ Near-Sparse 모드 전환 시 기존 M=1 그래프를 1회 재캡처한다.
+        if gpu.cuda_graph.is_some() && gpu.decode_graph_sparse != Some(want_sparse) {
+            gpu.cuda_graph = None;
+            gpu.decode_graph_taps = None;
+            gpu.decode_graph_sparse = None;
+            gpu.graph = GraphStateMachine::new();
+        }
         {
             let token_ids_dev = gpu
                 .token_ids
@@ -4159,18 +4250,27 @@ fn run_muse_gpu_token(
                     let generation = gpu.executor.arena().generation();
                     if gpu.graph.capture(GraphBucket::M1, generation).is_ok() {
                         gpu.cuda_graph = Some(exec);
+                        gpu.decode_graph_sparse = Some(want_sparse);
                         // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
                         // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
                         gpu.decode_graph_taps = if spec_decode_enabled() { gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot()) } else { None };
+                        if want_sparse {
+                            eprintln!(
+                                "[near-sparse-graph] decode_sparse_graph captured position={}",
+                                position
+                            );
+                        }
                     } else {
                         gpu.graph = GraphStateMachine::new();
                         gpu.decode_graph_taps = None;
+                        gpu.decode_graph_sparse = None;
                         gpu.graph_capture_failed = true;
                     }
                 }
                 Err(_) => {
                     // 캡처 불가/실패: 이번 스텝과 이후 스텝은 eager로 안전 폴백한다.
                     gpu.decode_graph_taps = None;
+                    gpu.decode_graph_sparse = None;
                     gpu.graph_capture_failed = true;
                 }
             }
@@ -4272,13 +4372,28 @@ fn run_muse_gpu_token(
                         {
                             df.mark_taps_captured(rows, mask);
                         }
+                        if want_sparse && gpu.graph.status().replay_count == 1 {
+                            eprintln!(
+                                "[near-sparse-graph] decode_sparse_graph replayed position={}",
+                                position
+                            );
+                        }
                         commit_dflash_rows(gpu, position, 1)?;
+                        update_muse_global_block_bounds_for_positions(
+                            gpu,
+                            plan,
+                            &regions,
+                            bases,
+                            position,
+                            1,
+                        )?;
                         return Ok(());
                     }
                     Err(_) => {
                         let _ = gpu.graph.finish_replay(generation, GraphBucket::M1);
                         gpu.cuda_graph = None;
                         gpu.decode_graph_taps = None;
+                        gpu.decode_graph_sparse = None;
                         gpu.graph_capture_failed = true;
                     }
                 }
@@ -4286,6 +4401,7 @@ fn run_muse_gpu_token(
                 // 세대/상태 불일치 시 그래프를 폐기하고 eager로 폴백한다.
                 gpu.cuda_graph = None;
                 gpu.decode_graph_taps = None;
+                gpu.decode_graph_sparse = None;
                 gpu.graph = GraphStateMachine::new();
             }
         }
@@ -4350,6 +4466,7 @@ fn run_muse_gpu_token(
         eprintln!("{}", stats.format_line("after_layer51"));
     }
     commit_dflash_rows(gpu, position, 1)?;
+    update_muse_global_block_bounds_for_positions(gpu, plan, &regions, bases, position, 1)?;
 
     let MuseGpuState {
         session,
@@ -4546,18 +4663,27 @@ fn run_muse_gpu_spec_window(
     let near_cells = bindings0.far_at;
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, rows);
+    // Near VRAM Direct Sparse는 장문(> threshold) 구간에서 별도 그래프 슬롯을 쓴다.
+    // 짧은 문맥은 기존 Dense `verify_graph` 슬롯을 100% 그대로 재생한다.
+    let sparse_slot = usize::from(muse_near_sparse_window_enabled(
+        position,
+        near_cells,
+        rows,
+        plan,
+        &bindings0,
+    ));
     let verify_graph_eligible = gpu_verify_fast
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
-        && !gpu.verify_graph_capture_failed
+        && !gpu.verify_graph_capture_failed[sparse_slot]
         && muse_verify_graph_eligible(position, near_cells, rows, far_needed);
-    if verify_graph_eligible && gpu.verify_graph_topkp != Some(topkp_sampling) {
+    if verify_graph_eligible && gpu.verify_graph_topkp[sparse_slot] != Some(topkp_sampling) {
         // argmax 검증 그래프와 topkp 샘플링 그래프는 커널이 다르므로 모드 전환 시
-        // 세션 슬롯을 비우고 한 번만 새로 캡처한다.
-        gpu.session.clear_verify_graph();
-        gpu.verify_graph_state = GraphStateMachine::new();
-        gpu.verify_graph_taps = None;
-        gpu.verify_graph_topkp = Some(topkp_sampling);
+        // 해당 그래프 슬롯만 비우고 한 번만 새로 캡처한다.
+        gpu.session.clear_verify_graph_slot(sparse_slot != 0);
+        gpu.verify_graph_state[sparse_slot] = GraphStateMachine::new();
+        gpu.verify_graph_taps[sparse_slot] = None;
+        gpu.verify_graph_topkp[sparse_slot] = Some(topkp_sampling);
     }
 
     let draft_q_ptr = gpu
@@ -4578,7 +4704,7 @@ fn run_muse_gpu_spec_window(
                 })?;
         }
 
-        if !gpu.session.has_verify_graph() {
+        if !gpu.session.has_verify_graph_slot(sparse_slot != 0) {
             let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
             for layer in 1..MUSE_NUM_LAYERS {
                 layer_bindings[layer as usize] =
@@ -4600,7 +4726,7 @@ fn run_muse_gpu_spec_window(
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
                 let mut dflash_opt = if spec_decode_enabled() { dflash.as_mut() } else { None };
-                session.capture_verify_graph(|session| {
+                session.capture_verify_graph_slot(sparse_slot != 0, |session| {
                     session.embed_tokens_device(
                         rows as usize,
                         token_ids_dev,
@@ -4674,39 +4800,43 @@ fn run_muse_gpu_spec_window(
             match capture_result {
                 Ok(()) => {
                     let generation = gpu.executor.arena().generation();
-                    if gpu
-                        .verify_graph_state
+                    if gpu.verify_graph_state[sparse_slot]
                         .capture(GraphBucket::M17, generation)
                         .is_err()
                     {
-                        gpu.verify_graph_state = GraphStateMachine::new();
-                        gpu.verify_graph_taps = None;
-                        gpu.session.clear_verify_graph();
-                        gpu.verify_graph_capture_failed = true;
+                        gpu.verify_graph_state[sparse_slot] = GraphStateMachine::new();
+                        gpu.verify_graph_taps[sparse_slot] = None;
+                        gpu.session.clear_verify_graph_slot(sparse_slot != 0);
+                        gpu.verify_graph_capture_failed[sparse_slot] = true;
                     } else {
                         // 그래프 내부 D2D 탭 복사는 재생 시 디바이스에서만 수행되므로
                         // 캡처 시점의 호스트 캡처 상태를 스냅샷해 재생마다 복원한다.
-                        gpu.verify_graph_taps = if spec_decode_enabled() {
+                        gpu.verify_graph_taps[sparse_slot] = if spec_decode_enabled() {
                             gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot())
                         } else { None };
+                        if sparse_slot != 0 {
+                            eprintln!(
+                                "[near-sparse-graph] verify_sparse_graph captured position={} rows={}",
+                                position, rows
+                            );
+                        }
                     }
                 }
                 Err(err) => {
                     eprintln!(
                         "[cuda-graph-fallback] Muse 검증창 그래프 캡처 실패, eager 폴백: {err}"
                     );
-                    gpu.verify_graph_taps = None;
-                    gpu.session.clear_verify_graph();
-                    gpu.verify_graph_state = GraphStateMachine::new();
-                    gpu.verify_graph_capture_failed = true;
+                    gpu.verify_graph_taps[sparse_slot] = None;
+                    gpu.session.clear_verify_graph_slot(sparse_slot != 0);
+                    gpu.verify_graph_state[sparse_slot] = GraphStateMachine::new();
+                    gpu.verify_graph_capture_failed[sparse_slot] = true;
                 }
             }
         }
 
-        if gpu.session.has_verify_graph() {
+        if gpu.session.has_verify_graph_slot(sparse_slot != 0) {
             let generation = gpu.executor.arena().generation();
-            if gpu
-                .verify_graph_state
+            if gpu.verify_graph_state[sparse_slot]
                 .begin_replay(GraphBucket::M17, generation, &meta)
                 .is_ok()
             {
@@ -4731,7 +4861,7 @@ fn run_muse_gpu_spec_window(
                 }
                 let launch_result = (|| -> std::result::Result<ds_core::VerifyResult, String> {
                     gpu.session
-                        .launch_verify_graph()
+                        .launch_verify_graph_slot(sparse_slot != 0)
                         .map_err(|err| format!("Muse 검증 CUDA Graph 실행 실패: {err}"))?;
                     if greedy_argmax {
                         let ids = gpu
@@ -4753,13 +4883,23 @@ fn run_muse_gpu_spec_window(
                 })();
                 match launch_result {
                     Ok(verified) => {
-                        let _ = gpu
-                            .verify_graph_state
+                        let _ = gpu.verify_graph_state[sparse_slot]
                             .finish_replay(generation, GraphBucket::M17);
                         graph_verified = Some(verified);
+                        if sparse_slot != 0
+                            && gpu.verify_graph_state[sparse_slot]
+                                .status()
+                                .replay_count
+                                == 1
+                        {
+                            eprintln!(
+                                "[near-sparse-graph] verify_sparse_graph replayed position={} rows={}",
+                                position, rows
+                            );
+                        }
                         // 재생으로 그래프 내 D2D 탭 복사가 다시 기록됐음을 호스트에 반영한다.
                         if let (Some((rows, mask)), Some(df)) =
-                            (gpu.verify_graph_taps, gpu.dflash.as_mut())
+                            (gpu.verify_graph_taps[sparse_slot], gpu.dflash.as_mut())
                         {
                             df.mark_taps_captured(rows, mask);
                         }
@@ -4768,19 +4908,18 @@ fn run_muse_gpu_spec_window(
                         eprintln!(
                             "[cuda-graph-fallback] Muse 검증 그래프 재생 실패, eager 폴백: {err}"
                         );
-                        let _ = gpu
-                            .verify_graph_state
+                        let _ = gpu.verify_graph_state[sparse_slot]
                             .finish_replay(generation, GraphBucket::M17);
-                        gpu.verify_graph_state = GraphStateMachine::new();
-                        gpu.verify_graph_taps = None;
-                        gpu.session.clear_verify_graph();
-                        gpu.verify_graph_capture_failed = true;
+                        gpu.verify_graph_state[sparse_slot] = GraphStateMachine::new();
+                        gpu.verify_graph_taps[sparse_slot] = None;
+                        gpu.session.clear_verify_graph_slot(sparse_slot != 0);
+                        gpu.verify_graph_capture_failed[sparse_slot] = true;
                     }
                 }
             } else {
-                gpu.verify_graph_state = GraphStateMachine::new();
-                gpu.verify_graph_taps = None;
-                gpu.session.clear_verify_graph();
+                gpu.verify_graph_state[sparse_slot] = GraphStateMachine::new();
+                gpu.verify_graph_taps[sparse_slot] = None;
+                gpu.session.clear_verify_graph_slot(sparse_slot != 0);
             }
         }
     }
@@ -5146,23 +5285,32 @@ fn run_muse_gpu_tree_window(
     let span_rows = meta.max_pos.saturating_sub(position).saturating_add(1);
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, span_rows);
+    let tree_sparse_slot = usize::from(muse_near_sparse_window_enabled(
+        position,
+        near_cells,
+        rows as u32,
+        plan,
+        &bindings0,
+    ));
     let tree_graph_eligible = rows as u32 == MUSE_TREE_VERIFY_GRAPH_ROWS
         && !debug_top2_env_enabled()
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !far_needed
-        && !gpu.tree_verify_graph_capture_failed;
-    if tree_graph_eligible && gpu.tree_verify_graph_topkp != Some(topkp_sampling) {
-        gpu.session.clear_tree_verify_graph();
-        gpu.tree_verify_graph_state = GraphStateMachine::new();
-        gpu.tree_verify_graph_taps = None;
-        gpu.tree_verify_graph_topkp = Some(topkp_sampling);
+        && !gpu.tree_verify_graph_capture_failed[tree_sparse_slot];
+    if tree_graph_eligible
+        && gpu.tree_verify_graph_topkp[tree_sparse_slot] != Some(topkp_sampling)
+    {
+        gpu.session.clear_tree_verify_graph_slot(tree_sparse_slot != 0);
+        gpu.tree_verify_graph_state[tree_sparse_slot] = GraphStateMachine::new();
+        gpu.tree_verify_graph_taps[tree_sparse_slot] = None;
+        gpu.tree_verify_graph_topkp[tree_sparse_slot] = Some(topkp_sampling);
     }
 
     type TreeWindowOutcome = (ds_core::VerifyResult, Vec<usize>, u64, usize);
     let mut graph_outcome: Option<TreeWindowOutcome> = None;
     if tree_graph_eligible {
-        if !gpu.session.has_tree_verify_graph() {
+        if !gpu.session.has_tree_verify_graph_slot(tree_sparse_slot != 0) {
             let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
             for layer in 1..MUSE_NUM_LAYERS {
                 layer_bindings[layer as usize] =
@@ -5184,7 +5332,7 @@ fn run_muse_gpu_tree_window(
                     .as_ref()
                     .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
                 let mut dflash_opt = if spec_decode_enabled() { dflash.as_mut() } else { None };
-                session.capture_tree_verify_graph(|session| {
+                session.capture_tree_verify_graph_slot(tree_sparse_slot != 0, |session| {
                     session.embed_tokens_device(
                         rows,
                         token_ids_dev,
@@ -5257,42 +5405,46 @@ fn run_muse_gpu_tree_window(
             match capture_result {
                 Ok(()) => {
                     let generation = gpu.executor.arena().generation();
-                    if gpu
-                        .tree_verify_graph_state
+                    if gpu.tree_verify_graph_state[tree_sparse_slot]
                         .capture(GraphBucket::M32, generation)
                         .is_err()
                     {
-                        gpu.tree_verify_graph_state = GraphStateMachine::new();
-                        gpu.tree_verify_graph_taps = None;
-                        gpu.session.clear_tree_verify_graph();
-                        gpu.tree_verify_graph_capture_failed = true;
+                        gpu.tree_verify_graph_state[tree_sparse_slot] = GraphStateMachine::new();
+                        gpu.tree_verify_graph_taps[tree_sparse_slot] = None;
+                        gpu.session.clear_tree_verify_graph_slot(tree_sparse_slot != 0);
+                        gpu.tree_verify_graph_capture_failed[tree_sparse_slot] = true;
                     } else {
-                        gpu.tree_verify_graph_taps = if spec_decode_enabled() {
+                        gpu.tree_verify_graph_taps[tree_sparse_slot] = if spec_decode_enabled() {
                             gpu.dflash.as_ref().map(|df| df.tap_capture_snapshot())
                         } else { None };
+                        if tree_sparse_slot != 0 {
+                            eprintln!(
+                                "[near-sparse-graph] tree_verify_sparse_graph captured position={} rows={}",
+                                position, rows
+                            );
+                        }
                     }
                 }
                 Err(err) => {
                     eprintln!(
                         "[cuda-graph-fallback] Muse M32 DDTree 검증 그래프 캡처 실패, eager 폴백: {err}"
                     );
-                    gpu.tree_verify_graph_taps = None;
-                    gpu.session.clear_tree_verify_graph();
-                    gpu.tree_verify_graph_state = GraphStateMachine::new();
-                    gpu.tree_verify_graph_capture_failed = true;
+                    gpu.tree_verify_graph_taps[tree_sparse_slot] = None;
+                    gpu.session.clear_tree_verify_graph_slot(tree_sparse_slot != 0);
+                    gpu.tree_verify_graph_state[tree_sparse_slot] = GraphStateMachine::new();
+                    gpu.tree_verify_graph_capture_failed[tree_sparse_slot] = true;
                 }
             }
         }
-        if gpu.session.has_tree_verify_graph() {
+        if gpu.session.has_tree_verify_graph_slot(tree_sparse_slot != 0) {
             let generation = gpu.executor.arena().generation();
-            if gpu
-                .tree_verify_graph_state
+            if gpu.tree_verify_graph_state[tree_sparse_slot]
                 .begin_replay(GraphBucket::M32, generation, &meta)
                 .is_ok()
             {
                 let launch_result = (|| -> std::result::Result<TreeWindowOutcome, String> {
                     gpu.session
-                        .launch_tree_verify_graph()
+                        .launch_tree_verify_graph_slot(tree_sparse_slot != 0)
                         .map_err(|err| format!("Muse M32 검증 CUDA Graph 실행 실패: {err}"))?;
                     if greedy_argmax {
                         let ids = gpu
@@ -5331,12 +5483,23 @@ fn run_muse_gpu_tree_window(
                 })();
                 match launch_result {
                     Ok(outcome) => {
-                        let _ = gpu
-                            .tree_verify_graph_state
+                        let _ = gpu.tree_verify_graph_state[tree_sparse_slot]
                             .finish_replay(generation, GraphBucket::M32);
-                        if let (Some((tap_rows, mask)), Some(df)) =
-                            (gpu.tree_verify_graph_taps, gpu.dflash.as_mut())
+                        if tree_sparse_slot != 0
+                            && gpu.tree_verify_graph_state[tree_sparse_slot]
+                                .status()
+                                .replay_count
+                                == 1
                         {
+                            eprintln!(
+                                "[near-sparse-graph] tree_verify_sparse_graph replayed position={} rows={}",
+                                position, rows
+                            );
+                        }
+                        if let (Some((tap_rows, mask)), Some(df)) = (
+                            gpu.tree_verify_graph_taps[tree_sparse_slot],
+                            gpu.dflash.as_mut(),
+                        ) {
                             df.mark_taps_captured(tap_rows, mask);
                         }
                         graph_outcome = Some(outcome);
@@ -5345,19 +5508,18 @@ fn run_muse_gpu_tree_window(
                         eprintln!(
                             "[cuda-graph-fallback] Muse M32 DDTree 검증 그래프 재생 실패, eager 폴백: {err}"
                         );
-                        let _ = gpu
-                            .tree_verify_graph_state
+                        let _ = gpu.tree_verify_graph_state[tree_sparse_slot]
                             .finish_replay(generation, GraphBucket::M32);
-                        gpu.tree_verify_graph_state = GraphStateMachine::new();
-                        gpu.tree_verify_graph_taps = None;
-                        gpu.session.clear_tree_verify_graph();
-                        gpu.tree_verify_graph_capture_failed = true;
+                        gpu.tree_verify_graph_state[tree_sparse_slot] = GraphStateMachine::new();
+                        gpu.tree_verify_graph_taps[tree_sparse_slot] = None;
+                        gpu.session.clear_tree_verify_graph_slot(tree_sparse_slot != 0);
+                        gpu.tree_verify_graph_capture_failed[tree_sparse_slot] = true;
                     }
                 }
             } else {
-                gpu.tree_verify_graph_state = GraphStateMachine::new();
-                gpu.tree_verify_graph_taps = None;
-                gpu.session.clear_tree_verify_graph();
+                gpu.tree_verify_graph_state[tree_sparse_slot] = GraphStateMachine::new();
+                gpu.tree_verify_graph_taps[tree_sparse_slot] = None;
+                gpu.session.clear_tree_verify_graph_slot(tree_sparse_slot != 0);
             }
         }
     }
@@ -5520,6 +5682,14 @@ fn run_muse_gpu_tree_window(
                 })?;
         }
     }
+    update_muse_global_block_bounds_for_positions(
+        gpu,
+        plan,
+        &regions,
+        bases,
+        position,
+        path_len as u32,
+    )?;
     gpu.precomputed_token = Some(verified.bonus_token);
     Ok(Some((verified, path_len)))
 }
