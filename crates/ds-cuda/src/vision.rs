@@ -310,6 +310,75 @@ pub const fn vision_weight_scratch_bytes() -> usize {
     2 * slot_bytes() + MISC_BYTES
 }
 
+/// 슬롯 `slots`개(1=저-VRAM 단일 슬롯 스트리밍, 2=Ping-Pong) + misc에 필요한 바이트.
+pub const fn vision_weight_scratch_bytes_for(slots: usize) -> usize {
+    slots * slot_bytes() + MISC_BYTES
+}
+
+/// 24GB 고속 경로(2슬롯) 판정 하한: 활성화·가중치 스크래치가 각각 300 MiB 이상.
+pub const VISION_PINGPONG_MIN_BYTES: u64 = 300 << 20;
+/// 저-VRAM 모드 MLP 행 청크(활성화 상한 축소).
+const LOW_MLP_CHUNK: usize = 128;
+
+/// 비전 스크래치 분할 계획(추가 VRAM 0 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionScratchPlan {
+    /// 가중치 슬롯 수(2=Ping-Pong 24GB 경로, 1=저-VRAM 단일 슬롯).
+    pub slots: usize,
+    pub act: u64,
+    pub act_bytes: u64,
+    pub wts: u64,
+    pub w_bytes: u64,
+}
+
+impl VisionScratchPlan {
+    /// 저-VRAM 모드 여부.
+    pub fn low_vram(&self) -> bool {
+        self.slots == 1
+    }
+}
+
+/// 프리필 스크래치 포인터에서 비전 분할을 계산한다.
+///
+/// - 24GB: `out_i32`/`out2_i32` 각각 300 MiB 이상이면 기존 배치(활성화=out_i32, 가중치=out2) 그대로.
+/// - 저-VRAM: `arena_start..workspace`(프리필 시작 직전 100% 유휴)를 `[가중치 1슬롯+misc | 활성화]`로 분할.
+pub fn plan_vision_scratch(
+    arena_start: u64,
+    out_i32: u64,
+    out2_i32: u64,
+    workspace: u64,
+) -> VisionScratchPlan {
+    let act_bytes = out2_i32.saturating_sub(out_i32);
+    let w_bytes = workspace.saturating_sub(out2_i32);
+    if act_bytes >= VISION_PINGPONG_MIN_BYTES && w_bytes >= VISION_PINGPONG_MIN_BYTES {
+        return VisionScratchPlan { slots: 2, act: out_i32, act_bytes, wts: out2_i32, w_bytes };
+    }
+    let start = (arena_start + 255) & !255;
+    let w_len = ((vision_weight_scratch_bytes_for(1) + 255) & !255) as u64;
+    let act = start + w_len;
+    VisionScratchPlan {
+        slots: 1,
+        act,
+        act_bytes: workspace.saturating_sub(act),
+        wts: start,
+        w_bytes: w_len.min(workspace.saturating_sub(start)),
+    }
+}
+
+/// 활성화 바이트 `act_bytes`에 들어가는 최대 출력 토큰 수(패치/4).
+pub fn vision_max_out_tokens_for(act_bytes: u64, low: bool) -> usize {
+    let (mut lo, mut hi) = (0usize, 4096usize);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if act_scratch_bytes(4 * mid, low) <= act_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// 호스트 힙 가중치(상주 VRAM 0 B).
 pub struct VisionWeights {
     data: Vec<u8>,
@@ -713,20 +782,24 @@ struct ActLayout {
     total: u64,
 }
 
-fn act_layout(base: u64, n: usize) -> ActLayout {
+fn act_layout(base: u64, n: usize, low: bool) -> ActLayout {
     let mut cur = 0u64;
     let mut take = |bytes: usize| {
         let o = base + cur;
         cur += align256(bytes) as u64;
         o
     };
-    let ch = n.min(MLP_CHUNK);
+    let ch = n.min(if low { LOW_MLP_CHUNK } else { MLP_CHUNK });
     let x = take(n * VISION_HIDDEN * 4);
     let xtmp = take(n * VISION_HIDDEN * 4);
     let h = take(2 * n * VISION_HIDDEN * 2);
     let qkv = take(2 * n * 3 * VISION_HIDDEN * 4);
     let attn = take(2 * n * VISION_HIDDEN * 2);
-    let mlp_c_bytes = (2 * ch * VISION_INTER * 4) as u64;
+    let mut mlp_c_bytes = (2 * ch * VISION_INTER * 4) as u64;
+    if low {
+        // 프로젝터 FP32 출력 `[2*n_out, 6656]`도 같은 버퍼를 쓴다.
+        mlp_c_bytes = mlp_c_bytes.max((2 * (n / 4) * VISION_OUT_DIM * 4) as u64);
+    }
     let mlp_c = take(mlp_c_bytes as usize);
     let mlp_a = take(2 * ch * VISION_INTER * 2);
     let y = take(2 * n * VISION_HIDDEN * 4);
@@ -762,7 +835,16 @@ fn act_layout(base: u64, n: usize) -> ActLayout {
 
 /// `n`개 패치에 필요한 활성화 스크래치 바이트.
 pub fn vision_act_scratch_bytes(n_patches: usize) -> u64 {
-    act_layout(0, n_patches).total
+    act_layout(0, n_patches, false).total
+}
+
+fn act_scratch_bytes(n_patches: usize, low: bool) -> u64 {
+    act_layout(0, n_patches, low).total
+}
+
+/// 저-VRAM 모드에서 `n`개 패치에 필요한 활성화 스크래치 바이트.
+pub fn vision_act_scratch_bytes_low(n_patches: usize) -> u64 {
+    act_layout(0, n_patches, true).total
 }
 
 // ------------------------------------------------------------------ 실행기
@@ -786,8 +868,10 @@ pub struct VisionExecutor<'d> {
     /// 단독 실행용 자체 cuBLAS/스트림(공유 모드에서는 `None` → 세션 것을 재사용, 추가 VRAM 0).
     own: Option<(CublasBf16, CudaStream<'d>)>,
     copy: CudaStream<'d>,
-    /// Pinned 스테이징(호스트): 슬롯 2개 + misc.
+    /// Pinned 스테이징(호스트): 슬롯 `slots`개 + misc.
     staging: PinnedBuf<'d>,
+    /// 가중치 슬롯 수(2=Ping-Pong, 1=저-VRAM 단일 슬롯 스트리밍).
+    slots: usize,
 }
 
 // SAFETY: 실행기는 엔진 뮤텍스 아래에서 단일 소유로만 쓰이며, 사용 전에 세션이
@@ -862,6 +946,12 @@ impl<'d> VisionExecutor<'d> {
 
     /// 공유 모드: cuBLAS 핸들과 compute 스트림은 호출자(MuseGpuSession) 것을 쓴다.
     pub fn new_shared(driver: &'d CudaDriver) -> VisionResult<Self> {
+        Self::new_shared_slots(driver, 2)
+    }
+
+    /// 슬롯 수 지정 공유 모드(`1`=저-VRAM 단일 슬롯: Pinned 스테이징도 1슬롯만).
+    pub fn new_shared_slots(driver: &'d CudaDriver, slots: usize) -> VisionResult<Self> {
+        let slots = slots.clamp(1, 2);
         let path = std::env::var(KERNEL_FILE_ENV)
             .ok()
             .or_else(|| option_env!("DS_SM86_CUBIN_VISION_SM86").map(str::to_string))
@@ -869,13 +959,14 @@ impl<'d> VisionExecutor<'d> {
         let image = std::fs::read(&path)?;
         let module = driver.module_load_data(&image)?;
         let copy = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
-        let staging = driver.mem_host_alloc(2 * slot_bytes() + MISC_BYTES)?;
+        let staging = driver.mem_host_alloc(vision_weight_scratch_bytes_for(slots))?;
         Ok(Self {
             driver,
             module,
             own: None,
             copy,
             staging,
+            slots,
         })
     }
 
@@ -970,23 +1061,27 @@ impl<'d> VisionExecutor<'d> {
     ) -> VisionResult<VisionOutput> {
         let n = input.n;
         let n_out = input.n_out;
-        let lay = act_layout(scratch_act, n);
+        let low = self.slots == 1;
+        let lay = act_layout(scratch_act, n, low);
+        let chunk = if low { LOW_MLP_CHUNK } else { MLP_CHUNK };
+        let nsl = self.slots;
         if act_bytes < lay.total {
             return Err(VisionError::Scratch(format!(
                 "활성화 스크래치 부족: 필요 {} 가용 {act_bytes}",
                 lay.total
             )));
         }
-        if (weight_bytes as usize) < vision_weight_scratch_bytes() {
+        if (weight_bytes as usize) < vision_weight_scratch_bytes_for(nsl) {
             return Err(VisionError::Scratch(format!(
                 "가중치 스크래치 부족: 필요 {} 가용 {weight_bytes}",
-                vision_weight_scratch_bytes()
+                vision_weight_scratch_bytes_for(nsl)
             )));
         }
         let lp = layer_pack();
         let slot = slot_bytes() as u64;
-        let slot_ptr = [scratch_weights, scratch_weights + slot];
-        let misc_ptr = scratch_weights + 2 * slot;
+        // 단일 슬롯 모드에서는 slot_ptr[1]이 slot_ptr[0]과 같은 슬롯(항상 s = il % nsl 로만 접근).
+        let slot_ptr = [scratch_weights, scratch_weights + slot * (nsl as u64 - 1)];
+        let misc_ptr = scratch_weights + nsl as u64 * slot;
 
         let m = &self.module;
         let f_ln_bf = m.function("vision_layernorm_f32_to_bf16_kernel")?;
@@ -1005,10 +1100,10 @@ impl<'d> VisionExecutor<'d> {
         let ev_misc = self.driver.event_create(0)?;
 
         // --- 가중치 스트리밍 시작(보조 H2D 스트림).
-        let stage_off = [0usize, slot_bytes()];
-        let misc_stage = 2 * slot_bytes();
+        let stage_off = [0usize, slot_bytes() * (nsl - 1)];
+        let misc_stage = nsl * slot_bytes();
         self.stage_and_copy(misc_stage, weights.misc(), misc_ptr, None, &ev_misc)?;
-        for il in 0..2 {
+        for il in 0..nsl {
             self.stage_and_copy(stage_off[il], weights.layer(il), slot_ptr[il], None, &ev_copy[il])?;
         }
 
@@ -1081,7 +1176,7 @@ impl<'d> VisionExecutor<'d> {
         let mut after_layer0 = Vec::new();
         let mut after_layer49 = Vec::new();
         for il in 0..VISION_LAYERS {
-            let s = il % 2;
+            let s = il % nsl;
             let w = slot_ptr[s];
             compute.wait_event(&ev_copy[s])?;
             let is_global = il == VISION_LAYERS - 1 || (il + 1) % 4 == 0;
@@ -1129,7 +1224,7 @@ impl<'d> VisionExecutor<'d> {
                 // MLP 블록(행 청크).
                 let mut r0 = 0usize;
                 while r0 < n {
-                    let cr = (n - r0).min(MLP_CHUNK);
+                    let cr = (n - r0).min(chunk);
                     let cr_i = cr as i32;
                     let xc = lay.x + r0 as u64 * hidden_bytes;
                     let (c_hi, c_lo) = (lay.h, lay.h + cr as u64 * hl_bytes);
@@ -1173,10 +1268,10 @@ impl<'d> VisionExecutor<'d> {
                 }
             }
             ev_comp[s].record(compute)?;
-            if il + 2 < VISION_LAYERS {
+            if il + nsl < VISION_LAYERS {
                 self.stage_and_copy(
                     stage_off[s],
-                    weights.layer(il + 2),
+                    weights.layer(il + nsl),
                     slot_ptr[s],
                     Some(&ev_comp[s]),
                     &ev_copy[s],
@@ -1185,7 +1280,8 @@ impl<'d> VisionExecutor<'d> {
         }
 
         // --- 프로젝터 가중치 스트리밍(fc1→슬롯0, fc2→슬롯1; proj→슬롯0은 fc1 GEMM 후).
-        for i in 0..2 {
+        // 단일 슬롯: fc1만 먼저(fc2는 fc1 GEMM 후, proj는 fc2 GEMM 후 순차 H2D, 각 <= 55 MiB).
+        for i in 0..nsl {
             self.stage_and_copy(
                 stage_off[i],
                 weights.proj(i),
@@ -1249,15 +1345,17 @@ impl<'d> VisionExecutor<'d> {
                 &mut kargs!(cbuf, null_bias, a1_hi, a1_lo, nout_i, adapter_i),
             )?;
             ev_comp[0].record(compute)?;
+            // 2슬롯: proj→슬롯0 / 단일 슬롯: fc2→슬롯0(proj는 fc2 GEMM 후).
+            let next = if nsl == 2 { 2 } else { 1 };
             self.stage_and_copy(
                 stage_off[0],
-                weights.proj(2),
+                weights.proj(next),
                 slot_ptr[0],
                 Some(&ev_comp[0]),
                 &ev_copy[0],
             )?;
             // fc2: 4096 → 4096 + GELU.
-            compute.wait_event(&ev_copy[1])?;
+            compute.wait_event(&ev_copy[nsl - 1])?;
             self.gemm(cublas, compute, 2 * n_out, VISION_ADAPTER, VISION_ADAPTER, a1_hi, slot_ptr[1], cbuf, true)?;
             launch(
                 &f_gelu,
@@ -1266,6 +1364,16 @@ impl<'d> VisionExecutor<'d> {
                 compute,
                 &mut kargs!(cbuf, null_bias, a2_hi, a2_lo, nout_i, adapter_i),
             )?;
+            if nsl == 1 {
+                ev_comp[0].record(compute)?;
+                self.stage_and_copy(
+                    stage_off[0],
+                    weights.proj(2),
+                    slot_ptr[0],
+                    Some(&ev_comp[0]),
+                    &ev_copy[0],
+                )?;
+            }
             // proj: 4096 → 6656(FP32), hi/lo 합산.
             compute.wait_event(&ev_copy[0])?;
             self.gemm(cublas, compute, 2 * n_out, VISION_OUT_DIM, VISION_ADAPTER, a2_hi, slot_ptr[0], cbuf, true)?;
@@ -1338,6 +1446,47 @@ mod tests {
     fn act_scratch_fits_312mib_for_1196_patches() {
         assert!(vision_act_scratch_bytes(1196) < VISION_MIN_SCRATCH_BYTES);
         assert!(vision_act_scratch_bytes(1024) < vision_act_scratch_bytes(1196));
+    }
+
+    #[test]
+    fn scratch_plan_24gb_keeps_pingpong_layout() {
+        let mib = 1u64 << 20;
+        let (out, out2, ws) = (1000 * mib, 1312 * mib, 1624 * mib);
+        let p = plan_vision_scratch(900 * mib, out, out2, ws);
+        assert_eq!(p, VisionScratchPlan { slots: 2, act: out, act_bytes: 312 * mib, wts: out2, w_bytes: 312 * mib });
+        assert!(!p.low_vram());
+    }
+
+    #[test]
+    fn scratch_plan_low_vram_single_slot_fits_arena_with_zero_extra() {
+        let mib = 1u64 << 20;
+        // 12GB 모드 아레나 273 MiB(out2 75 MiB 단독 → 2슬롯 불가).
+        let (start, out, out2, ws) = (0x1000u64, 120 * mib, 195 * mib, 273 * mib);
+        let p = plan_vision_scratch(start, out, out2, ws);
+        assert!(p.low_vram());
+        // 가중치(1슬롯+misc) → 활성화가 겹치지 않고 아레나 안에 끝난다(추가 할당 0 B).
+        assert_eq!(p.wts, start);
+        assert!(p.wts + p.w_bytes <= p.act);
+        assert!(p.act + p.act_bytes <= ws);
+        assert!(p.w_bytes as usize >= vision_weight_scratch_bytes_for(1));
+        // 1슬롯(74 MiB 레이어) + misc < 2슬롯.
+        assert!(vision_weight_scratch_bytes_for(1) < vision_weight_scratch_bytes_for(2) / 2 + (8 << 20));
+    }
+
+    #[test]
+    fn low_vram_act_budget_accepts_test_images_and_clamps() {
+        let mib = 1u64 << 20;
+        // 활성화 195 MiB 가정: 448x448(1024패치)·640x360(1196패치) 무리사이즈 수용.
+        assert!(vision_act_scratch_bytes_low(1024) < 195 * mib);
+        assert!(vision_act_scratch_bytes_low(1196) < 195 * mib);
+        let fit = vision_max_out_tokens_for(195 * mib, true);
+        assert!(fit >= 512, "fit={fit}");
+        // 예산이 작으면 단조 감소하며 항상 act_bytes 이하.
+        let small = vision_max_out_tokens_for(60 * mib, true);
+        assert!(small < fit && vision_act_scratch_bytes_low(4 * small) <= 60 * mib);
+        // 프로젝터 FP32 출력(2*n_out*6656*4)이 mlp_c에 들어간다.
+        let lay = act_layout(0, 1196, true);
+        assert!(lay.mlp_c_bytes >= (2 * 299 * VISION_OUT_DIM * 4) as u64);
     }
 
     #[test]

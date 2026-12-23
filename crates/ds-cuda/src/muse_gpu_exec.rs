@@ -3764,9 +3764,10 @@ impl<'a> MuseGpuSession<'a> {
     /// 비전 실행기를 연다(세션의 컨텍스트에서 cubin만 로드, cuBLAS/스트림은 세션 것을 재사용).
     pub fn vision_open(
         &self,
+        slots: usize,
     ) -> Result<crate::vision::VisionExecutor<'a>, MuseExecError> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        crate::vision::VisionExecutor::new_shared(self.driver)
+        crate::vision::VisionExecutor::new_shared_slots(self.driver, slots)
             .map_err(|e| MuseExecError::InvalidConfig(e.to_string()))
     }
 

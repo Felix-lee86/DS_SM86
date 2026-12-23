@@ -184,6 +184,33 @@ struct VisionState {
     max_tokens: usize,
 }
 
+/// 저-VRAM 단일 슬롯 모드의 출력 토큰 상한(패치 2048개 = 토큰 512).
+const VISION_LOW_VRAM_MAX_TOKENS: usize = 512;
+
+/// 현재 프리필 스크래치 포인터로 비전 스크래치 분할을 계산한다(레이어 0 바인딩 기준).
+fn vision_scratch_plan(
+    gpu: &MuseGpuState,
+    plan: &MuseExecutionPlan,
+) -> Result<ds_cuda::vision::VisionScratchPlan> {
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64),
+    };
+    let b0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+    Ok(ds_cuda::vision::plan_vision_scratch(
+        b0.attn_norm_in,
+        b0.w8a8_out_i32,
+        b0.w8a8_out2_i32,
+        b0.w8a8_workspace,
+    ))
+}
+
 /// `DS_VISION_MAX_TOKENS`(기본 1024, 1..=4096 클램프).
 pub fn vision_max_tokens_from(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -999,15 +1026,28 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         let weights = ds_cuda::vision::VisionWeights::load(path)
             .map_err(|e| EngineError::Gpu(format!("비전 가중치 적재 실패: {e}")))?;
+        // 스크래치 분할(24GB=2슬롯 Ping-Pong / 저-VRAM=1슬롯 스트리밍)을 먼저 결정한다.
+        let ModelRuntime::Muse { plan, .. } = &self.runtime;
+        let sp = vision_scratch_plan(gpu, plan)?;
         let exec = gpu
             .session
-            .vision_open()
+            .vision_open(sp.slots)
             .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
+        let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
+        if sp.low_vram() {
+            let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
+            let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
+            eprintln!(
+                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, max_tokens {}→{} (가용 상한 {fit})",
+                sp.w_bytes, sp.act_bytes, max_tokens, max_tokens.min(cap)
+            );
+            max_tokens = max_tokens.min(cap);
+        }
         gpu.vision = Some(VisionState {
             weights,
             exec,
             norm: vision_norm_from(std::env::var("DS_VISION_NORM").ok().as_deref()),
-            max_tokens: vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref()),
+            max_tokens,
         });
         Ok(())
     }
@@ -1038,22 +1078,8 @@ impl InferenceEngine {
                 "비전 모델이 로드되지 않아 이미지를 처리할 수 없습니다".into(),
             ));
         }
-        let regions = gpu
-            .executor
-            .arena()
-            .regions()
-            .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
-        let bases = MuseArenaBases {
-            kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
-            scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
-            pinned: gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64),
-        };
-        let b0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
-        // 활성화 = w8a8_out_i32 영역, 가중치 Ping-Pong = w8a8_out2_i32 영역(둘 다 프리필 스크래치).
-        let act = b0.w8a8_out_i32;
-        let wts = b0.w8a8_out2_i32;
-        let act_bytes = wts.saturating_sub(act);
-        let w_bytes = b0.w8a8_workspace.saturating_sub(wts);
+        let sp = vision_scratch_plan(gpu, plan)?;
+        let (act, act_bytes, wts, w_bytes) = (sp.act, sp.act_bytes, sp.wts, sp.w_bytes);
         let vision = gpu.vision.as_ref().expect("위에서 확인");
         let mut out = Vec::with_capacity(images.len());
         for img in images {
@@ -1064,7 +1090,12 @@ impl InferenceEngine {
                 )));
             }
             let n_patches = (h / 14) * (w / 14);
-            if ds_cuda::vision::vision_act_scratch_bytes(n_patches) > act_bytes {
+            let need = if sp.low_vram() {
+                ds_cuda::vision::vision_act_scratch_bytes_low(n_patches)
+            } else {
+                ds_cuda::vision::vision_act_scratch_bytes(n_patches)
+            };
+            if need > act_bytes {
                 return Err(EngineError::InvalidConfig(format!(
                     "이미지가 스크래치 한도를 초과({n_patches} 패치): DS_VISION_MAX_TOKENS를 낮추세요"
                 )));
