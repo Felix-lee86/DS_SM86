@@ -1360,10 +1360,12 @@ __device__ __forceinline__ void attn_mma_i8_body(
         // 레인 0..15가 키 16t+lane의 셀 주소를 구한다(무효면 nullptr).
         if (lane < 16) {
             const uint8_t* p = nullptr;
-            if (SPARSE && ti < n_keep_tiles) {
+            if (SPARSE && ti < n_keep_tiles && staged_kv != nullptr) {
+                // Far PCIe 1M 경로: 선별 블록을 VRAM staged_kv로 1회 복사한 뒤 직결 읽는다.
                 p = staged_kv
                     + ((static_cast<int64_t>(kvh) * 256 * 64) + ti * 16 + lane) * cell_bytes;
             } else {
+                // Near VRAM Direct Sparse(staged_kv == nullptr)는 hist0에서 복사 없이 직접 읽는다.
                 const int j = t * 16 + lane;
                 if (j >= start && j <= pos) {
                     if (j < committed) {

@@ -242,6 +242,42 @@ fn fitq_cublas_prefill_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NEAR_SPARSE`(기본 ON, `0`/`false`/`off`면 비활성): Near VRAM(<=near_cells)
+/// Global NoPE 13층도 Direct Exact-Bound Sparse로 실행한다.
+pub fn near_sparse_decode_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("DS_NEAR_SPARSE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+        )
+    })
+}
+
+/// Near VRAM Direct Sparse 활성 조건(스크리닝 비용 > 이득 구간부터).
+///
+/// `committed / 64 > (Sink 4 + Local 32 + Top-K decode_topk)` 블록.
+/// Far(`committed > near_cells`)·토글 off·스크리닝 비활성·색인/작업 버퍼 부재면 false.
+pub fn near_sparse_decode_eligible(
+    committed: u32,
+    near_cells: u32,
+    has_bounds: bool,
+    has_out_i32: bool,
+) -> bool {
+    let topk = decode_sparse_topk();
+    near_sparse_decode_enabled()
+        && near_cells > 0
+        && committed <= near_cells
+        && fa2_sparse_topk() > 0
+        && topk > 0
+        && has_bounds
+        && has_out_i32
+        && committed / 64 > (4 + 32 + topk as u32)
+}
+
 /// `DS_FA2_SPARSE_TOPK`(기본 64, 0..=128) 1회 캐시.
 fn fa2_sparse_topk() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -3013,8 +3049,12 @@ pub struct MuseGpuSession<'a> {
     tree_result_pinned: PinnedBuf<'a>,
     /// Near KV M=16 검증창 전용 CUDA Graph 실행 핸들(가중치/아레나 세대 고정).
     verify_graph: Option<CudaGraphExec<'a>>,
+    /// Near VRAM Direct Sparse M=16 검증창 전용 CUDA Graph(장문 전용 별도 슬롯).
+    verify_sparse_graph: Option<CudaGraphExec<'a>>,
     /// Near KV M=32 DDTree 검증창 전용 CUDA Graph 실행 핸들(재캡처 0회).
     tree_verify_graph: Option<CudaGraphExec<'a>>,
+    /// Near VRAM Direct Sparse M=32 DDTree 검증창 전용 CUDA Graph(장문 전용 별도 슬롯).
+    tree_verify_sparse_graph: Option<CudaGraphExec<'a>>,
     /// cuBLAS BF16 Strided-Batched GEMM 래퍼(프리필 어텐션 Tensor Core용).
     cublas_bf16: Option<CublasBf16>,
     /// FITQ 가중치 모드 여부.
@@ -3071,7 +3111,9 @@ impl<'a> MuseGpuSession<'a> {
             tree_result_dev,
             tree_result_pinned,
             verify_graph: None,
+            verify_sparse_graph: None,
             tree_verify_graph: None,
+            tree_verify_sparse_graph: None,
             cublas_bf16,
             fitq_mode: false,
             fitq_lm: None,
@@ -3254,6 +3296,148 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         exec.launch(&self.stream)?;
         Ok(())
+    }
+
+    /// Near VRAM Direct Sparse M=16 검증창 전용 그래프 슬롯 캡처 여부.
+    pub fn has_verify_sparse_graph(&self) -> bool {
+        self.verify_sparse_graph.is_some()
+    }
+
+    /// Near VRAM Direct Sparse M=16 검증창 그래프 슬롯을 비운다.
+    pub fn clear_verify_sparse_graph(&mut self) {
+        self.verify_sparse_graph = None;
+    }
+
+    /// Near VRAM Direct Sparse M=16 검증창 그래프를 캡처한다.
+    pub fn capture_verify_sparse_graph<F>(&mut self, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if self.verify_sparse_graph.is_some() {
+            return Err(MuseExecError::InvalidConfig(
+                "Near-Sparse 검증창 CUDA Graph가 이미 캡처되어 있습니다".into(),
+            ));
+        }
+        let exec = self.capture_graph(build)?;
+        self.verify_sparse_graph = Some(exec);
+        Ok(())
+    }
+
+    /// Near VRAM Direct Sparse M=16 검증창 그래프를 재생한다.
+    pub fn launch_verify_sparse_graph(&self) -> Result<(), MuseExecError> {
+        let exec = self.verify_sparse_graph.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig(
+                "Near-Sparse 검증창 CUDA Graph가 캡처되지 않았습니다".into(),
+            )
+        })?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        exec.launch(&self.stream)?;
+        Ok(())
+    }
+
+    /// `sparse` 선택형 M=16 검증창 그래프 슬롯 헬퍼.
+    pub fn has_verify_graph_slot(&self, sparse: bool) -> bool {
+        if sparse {
+            self.has_verify_sparse_graph()
+        } else {
+            self.has_verify_graph()
+        }
+    }
+
+    pub fn clear_verify_graph_slot(&mut self, sparse: bool) {
+        if sparse {
+            self.clear_verify_sparse_graph();
+        } else {
+            self.clear_verify_graph();
+        }
+    }
+
+    pub fn capture_verify_graph_slot<F>(&mut self, sparse: bool, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if sparse {
+            self.capture_verify_sparse_graph(build)
+        } else {
+            self.capture_verify_graph(build)
+        }
+    }
+
+    pub fn launch_verify_graph_slot(&self, sparse: bool) -> Result<(), MuseExecError> {
+        if sparse {
+            self.launch_verify_sparse_graph()
+        } else {
+            self.launch_verify_graph()
+        }
+    }
+
+    /// Near VRAM Direct Sparse M=32 DDTree 검증창 그래프 슬롯 캡처 여부.
+    pub fn has_tree_verify_sparse_graph(&self) -> bool {
+        self.tree_verify_sparse_graph.is_some()
+    }
+
+    pub fn clear_tree_verify_sparse_graph(&mut self) {
+        self.tree_verify_sparse_graph = None;
+    }
+
+    pub fn capture_tree_verify_sparse_graph<F>(&mut self, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if self.tree_verify_sparse_graph.is_some() {
+            return Err(MuseExecError::InvalidConfig(
+                "Near-Sparse DDTree 검증 그래프가 이미 캡처되어 있습니다".into(),
+            ));
+        }
+        let exec = self.capture_graph(build)?;
+        self.tree_verify_sparse_graph = Some(exec);
+        Ok(())
+    }
+
+    pub fn launch_tree_verify_sparse_graph(&self) -> Result<(), MuseExecError> {
+        let exec = self.tree_verify_sparse_graph.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig(
+                "Near-Sparse DDTree 검증 그래프가 캡처되지 않았습니다".into(),
+            )
+        })?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        exec.launch(&self.stream)?;
+        Ok(())
+    }
+
+    pub fn has_tree_verify_graph_slot(&self, sparse: bool) -> bool {
+        if sparse {
+            self.has_tree_verify_sparse_graph()
+        } else {
+            self.has_tree_verify_graph()
+        }
+    }
+
+    pub fn clear_tree_verify_graph_slot(&mut self, sparse: bool) {
+        if sparse {
+            self.clear_tree_verify_sparse_graph();
+        } else {
+            self.clear_tree_verify_graph();
+        }
+    }
+
+    pub fn capture_tree_verify_graph_slot<F>(&mut self, sparse: bool, build: F) -> Result<(), MuseExecError>
+    where
+        F: FnOnce(&Self) -> Result<(), MuseExecError>,
+    {
+        if sparse {
+            self.capture_tree_verify_sparse_graph(build)
+        } else {
+            self.capture_tree_verify_graph(build)
+        }
+    }
+
+    pub fn launch_tree_verify_graph_slot(&self, sparse: bool) -> Result<(), MuseExecError> {
+        if sparse {
+            self.launch_tree_verify_sparse_graph()
+        } else {
+            self.launch_tree_verify_graph()
+        }
     }
 
     /// Near KV M=32 DDTree 검증창 그래프 슬롯 캡처 여부.
@@ -5282,7 +5466,9 @@ impl<'a> MuseGpuSession<'a> {
         let cell_bytes = cfg.kv_cell_bytes()? as i32;
         self.driver.ctx_set_current(self.context as CUcontext)?;
         // 1M Far 오프로딩 구간(committed > near_cells): 이미 VRAM에 상주한 Exact-Bound 색인으로
-        // 선별된 소수 블록만 읽어 PCIe 55 GiB 중복 읽기를 4 MiB로 축소한다(512K 이하 VRAM 구간은 100% Full-Exact 유지).
+        // 선별된 소수 블록만 읽어 PCIe 55 GiB 중복 읽기를 4 MiB로 축소한다.
+        // Near VRAM 구간(committed <= near_cells, far_cells == 0)도 임계 블록 초과 시
+        // staged_kv 복사 없이 hist0 Direct Sparse로 선별 블록만 읽는다.
         let sparse_topk: i32 = fa2_sparse_topk();
         let decode_topk = decode_sparse_topk();
         let rad_alpha: f32 = decode_rad_alpha();
@@ -5295,11 +5481,21 @@ impl<'a> MuseGpuSession<'a> {
             && bindings.w8a8_out_i32 != 0
             && bindings.w8a8_out2_i32 != 0
             && committed / 64 > (4 + 32 + decode_topk as u32);
-        if use_far_sparse {
+        let use_near_sparse = matches!(kind, MuseLayerKind::GlobalNoPe)
+            && far_cells == 0
+            && near_sparse_decode_eligible(
+                committed,
+                cfg.near_cells,
+                bindings.global_bounds != 0,
+                bindings.w8a8_out_i32 != 0,
+            );
+        if use_far_sparse || use_near_sparse {
             let keep_ptr = bindings.w8a8_out_i32;
             let part_sc_ptr = bindings.w8a8_out_i32 + 4096;
             let part_idx_ptr = bindings.w8a8_out_i32 + 4096 + 32768;
-            let staged_kv_ptr = bindings.w8a8_out2_i32;
+            // Near Direct Sparse는 staged_kv=0으로 hist0에서 복사 없이 직결 읽는다.
+            let staged_kv_ptr = if use_near_sparse { 0 } else { bindings.w8a8_out2_i32 };
+            let screen_committed = if dynamic_pos { -1 } else { committed as i32 };
             let mut sp = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut sp, 0, bindings.q_rope_out);
             set_ptr(&mut sp, 1, bindings.global_bounds);
@@ -5308,9 +5504,10 @@ impl<'a> MuseGpuSession<'a> {
             set_i32(&mut sp, 4, rows as i32);
             set_i32(&mut sp, 5, cfg.num_q_heads as i32);
             set_i32(&mut sp, 6, cfg.num_kv_heads as i32);
-            set_i32(&mut sp, 7, committed as i32);
+            set_i32(&mut sp, 7, screen_committed);
             set_i32(&mut sp, 8, decode_topk);
             set_f32(&mut sp, 9, rad_alpha);
+            set_ptr(&mut sp, 10, bindings.positions);
             self.launch_symbol(
                 &self.modules.flash_attn2,
                 "fa2_decode_screen_part_kernel",
@@ -5318,7 +5515,7 @@ impl<'a> MuseGpuSession<'a> {
                 [256, 1, 1],
                 0,
                 &mut sp,
-                10,
+                11,
             )?;
             let mut sm = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut sm, 0, part_sc_ptr);
@@ -5326,8 +5523,10 @@ impl<'a> MuseGpuSession<'a> {
             set_ptr(&mut sm, 2, keep_ptr);
             set_i32(&mut sm, 3, cfg.num_q_heads as i32);
             set_i32(&mut sm, 4, cfg.num_kv_heads as i32);
-            set_i32(&mut sm, 5, committed as i32);
+            set_i32(&mut sm, 5, screen_committed);
             set_i32(&mut sm, 6, decode_topk);
+            set_i32(&mut sm, 7, rows as i32);
+            set_ptr(&mut sm, 8, bindings.positions);
             self.launch_symbol(
                 &self.modules.flash_attn2,
                 "fa2_decode_screen_merge_kernel",
@@ -5335,24 +5534,26 @@ impl<'a> MuseGpuSession<'a> {
                 [256, 1, 1],
                 0,
                 &mut sm,
-                7,
+                9,
             )?;
-            let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut gw, 0, hist0);
-            set_ptr(&mut gw, 1, far);
-            set_ptr(&mut gw, 2, keep_ptr);
-            set_ptr(&mut gw, 3, staged_kv_ptr);
-            set_i32(&mut gw, 4, near_cells / 64);
-            set_i32(&mut gw, 5, cell_bytes);
-            self.launch_symbol(
-                &self.modules.kv,
-                "kv_gather_sparse_blocks_kernel",
-                [256, cfg.num_kv_heads, 1],
-                [256, 1, 1],
-                0,
-                &mut gw,
-                6,
-            )?;
+            if !use_near_sparse {
+                let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut gw, 0, hist0);
+                set_ptr(&mut gw, 1, far);
+                set_ptr(&mut gw, 2, keep_ptr);
+                set_ptr(&mut gw, 3, staged_kv_ptr);
+                set_i32(&mut gw, 4, near_cells / 64);
+                set_i32(&mut gw, 5, cell_bytes);
+                self.launch_symbol(
+                    &self.modules.kv,
+                    "kv_gather_sparse_blocks_kernel",
+                    [256, cfg.num_kv_heads, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut gw,
+                    6,
+                )?;
+            }
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             for (i, p) in [
                 bindings.q_rope_out,
