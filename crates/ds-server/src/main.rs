@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,7 @@ const STAGE: &str = "phase-1-server-wire";
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_MAX_BODY_MIB: usize = 32;
 
 /// P0 안전장치 설정(환경변수 오버레이, 모두 요청당/전역 상한).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1307,6 +1308,8 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
 }
 
 fn app(state: AppState) -> Router {
+    let max_body_mib = env_positive_usize("DS_MAX_BODY_MIB", DEFAULT_MAX_BODY_MIB);
+    let max_body_bytes = max_body_mib.saturating_mul(1024 * 1024);
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
@@ -1315,6 +1318,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
 
