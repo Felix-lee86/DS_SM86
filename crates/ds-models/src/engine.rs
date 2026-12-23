@@ -4805,6 +4805,15 @@ fn run_muse_gpu_spec_window(
                 .token_ids
                 .as_ref()
                 .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            // 호스트 임베딩 모드의 eager 경로는 임베딩만 H2D하므로, topkp 거절 커널이
+            // `token_ids_dev+4`에서 읽는 초안 ID를 여기서 반드시 올린다(미업로드 시 stale ID로 500).
+            if gpu.fitq_host_embed {
+                gpu.session
+                    .upload_token_ids(&token_ids[..rows as usize], token_ids_dev)
+                    .map_err(|err| {
+                        EngineError::Gpu(format!("Muse 검증 토큰 ID H2D 실패: {err}"))
+                    })?;
+            }
             gpu.session
                 .upload_sample_params(
                     verifier.config.seed,
