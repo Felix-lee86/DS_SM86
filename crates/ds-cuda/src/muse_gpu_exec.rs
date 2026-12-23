@@ -271,7 +271,6 @@ pub fn near_sparse_decode_eligible(
     near_sparse_decode_enabled()
         && near_cells > 0
         && committed <= near_cells
-        && fa2_sparse_topk() > 0
         && topk > 0
         && has_bounds
         && has_out_i32
@@ -9919,6 +9918,26 @@ mod tests {
     use crate::attn_ref::ATTN_SHARED_BYTES;
     use crate::kv_ref::KV_STAGE_BLOCK_THREADS;
     use crate::ops_ref::{RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES};
+
+    #[test]
+    fn near_sparse_decode_works_with_dense_prefill() {
+        const CHILD: &str = "DS_TEST_NEAR_SPARSE_DENSE_PREFILL";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(fa2_sparse_topk(), 0);
+            assert!(near_sparse_decode_eligible(57_176, 524_288, true, true));
+            assert!(!near_sparse_decode_eligible(57_176, 524_288, false, true));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "muse_gpu_exec::tests::near_sparse_decode_works_with_dense_prefill"])
+            .env(CHILD, "1")
+            .env("DS_FA2_SPARSE_TOPK", "0")
+            .env("DS_NEAR_SPARSE", "1")
+            .env("DS_DECODE_SPARSE_TOPK", "160")
+            .status()
+            .expect("격리된 테스트 실행 실패");
+        assert!(status.success(), "프리필 설정과 독립 동작 검증 실패");
+    }
 
     #[test]
     fn fitq_group_gemm_layout_toggle_and_members() {
