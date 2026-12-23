@@ -933,8 +933,11 @@ pub struct ChatImage {
     pub rgb: Vec<u8>,
 }
 
-/// 채팅 템플릿에서 이미지 1장 자리를 나타내는 토큰 텍스트(`image_token_id = 200092`).
+/// 채팅 템플릿이 렌더링하는 이미지 1장 자리 토큰 텍스트(`image_token_id = 200092`).
 pub const IMAGE_PLACEHOLDER: &str = "<|patch|>";
+/// `ChatMessage.content` 안에서 이미지 위치를 나타내는 내부 마커(사설 영역 문자).
+/// 템플릿이 이스케이프 후 `IMAGE_PLACEHOLDER`로 바꾼다(사용자 텍스트의 `<|patch|>`는 이스케이프됨).
+pub const IMAGE_MARKER: char = '\u{E000}';
 /// `IMAGE_PLACEHOLDER`의 토큰 ID.
 pub const IMAGE_TOKEN_ID: u32 = 200_092;
 
@@ -1109,7 +1112,14 @@ impl ChatTemplate {
                 }
                 Role::User => {
                     out.push_str("<|start|>user<|message|>");
-                    out.push_str(&escape(&msg.content));
+                    let body = escape(&msg.content);
+                    let marker = IMAGE_MARKER.to_string();
+                    let body = if msg.images.is_empty() {
+                        body.replace(&marker, "")
+                    } else {
+                        body.replace(&marker, IMAGE_PLACEHOLDER)
+                    };
+                    out.push_str(&body);
                     out.push_str("<|eot|>");
                 }
                 Role::Assistant => {

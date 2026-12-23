@@ -866,15 +866,23 @@ fn image_part_url(part: &Value) -> Option<&str> {
 fn parse_content(
     content: Option<&Value>,
     vision_max_tokens: Option<usize>,
+    allow_images: bool,
 ) -> Result<(String, Vec<ChatImage>), Response> {
+    let strip = |s: &str| s.replace(ds_core::IMAGE_MARKER, "");
     let Some(Value::Array(parts)) = content else {
-        return Ok((content_text(content), Vec::new()));
+        return Ok((strip(&content_text(content)), Vec::new()));
     };
     let mut pieces: Vec<String> = Vec::new();
     let mut images = Vec::new();
     for part in parts {
         let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(kind, "image_url" | "image" | "input_image") {
+            if !allow_images {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "이미지는 user 메시지에서만 지원합니다",
+                ));
+            }
             let Some(max_tokens) = vision_max_tokens else {
                 return Err(json_error(
                     StatusCode::BAD_REQUEST,
@@ -887,9 +895,9 @@ fn parse_content(
             let img = ds_models::vision_input::load_image_url(url, max_tokens)
                 .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
             images.push(img);
-            pieces.push(ds_core::IMAGE_PLACEHOLDER.to_string());
+            pieces.push(ds_core::IMAGE_MARKER.to_string());
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
-            pieces.push(t.to_string());
+            pieces.push(strip(t));
         }
     }
     // chat_template.jinja는 파트를 구분자 없이 이어 붙인다. 이미지가 있으면 그대로 따르고,
@@ -926,7 +934,7 @@ fn parse_messages(
                 ))
             }
         };
-        let (text, images) = parse_content(msg.get("content"), vision_max_tokens)?;
+        let (text, images) = parse_content(msg.get("content"), vision_max_tokens, role == Role::User)?;
         let mut parsed = ChatMessage::new(role, text).with_images(images);
         if role == Role::Assistant {
             let reasoning = msg
@@ -2493,29 +2501,39 @@ mod tests {
             {"type": "input_text", "text": "뒤"},
             {"type": "input_image", "image_url": PNG_1X1}
         ]);
-        let (text, images) = parse_content(Some(&content), Some(1024)).unwrap();
+        let (text, images) = parse_content(Some(&content), Some(1024), true).unwrap();
         assert_eq!(images.len(), 2);
-        assert_eq!(text, "앞<|patch|>뒤<|patch|>");
+        assert_eq!(text, "앞\u{E000}뒤\u{E000}");
         for img in &images {
             assert_eq!(img.width % 28, 0);
             assert_eq!(img.rgb.len(), img.width * img.height * 3);
         }
+        // 템플릿 렌더링: 마커 → `<|patch|>` 1개씩, 이미지 없는 메시지는 마커 제거.
+        let msg = ChatMessage::user(text.clone()).with_images(images.clone());
+        let prompt = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(&[msg], ReasoningEffort::None)
+            .unwrap();
+        assert!(prompt.contains("앞<|patch|>뒤<|patch|><|eot|>"), "{prompt}");
+        let plain = ChatTemplate::MuseGlimmer
+            .format_with_reasoning(&[ChatMessage::user("a<|patch|>b")], ReasoningEffort::None)
+            .unwrap();
+        assert!(plain.contains("a< |patch|>b"));
         // 문자열 content는 기존 그대로.
-        let (t, i) = parse_content(Some(&json!("hi")), None).unwrap();
+        let (t, i) = parse_content(Some(&json!("hi")), None, true).unwrap();
         assert_eq!((t.as_str(), i.len()), ("hi", 0));
     }
 
     #[test]
     fn parse_content_without_vision_rejects_image_with_400() {
         let content = json!([{"type": "image_url", "image_url": {"url": PNG_1X1}}]);
-        let err = parse_content(Some(&content), None).unwrap_err();
+        let err = parse_content(Some(&content), None, true).unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         // 텍스트 전용 배열은 비전 없이도 통과.
         let ok = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
-        assert_eq!(parse_content(Some(&ok), None).unwrap().0, "a b");
+        assert_eq!(parse_content(Some(&ok), None, true).unwrap().0, "a b");
         let bad = json!([{"type": "image_url", "image_url": {"url": "http://x/y.png"}}]);
         assert_eq!(
-            parse_content(Some(&bad), Some(1024)).unwrap_err().status(),
+            parse_content(Some(&bad), Some(1024), true).unwrap_err().status(),
             StatusCode::BAD_REQUEST
         );
     }

@@ -41,7 +41,7 @@ pub use chat_template::{
     ChannelDelta, MuseGlimmerOutputParser, OutputChannel, ReasoningEffort,
 };
 pub use tokenizer::{
-    ChatImage, ChatMessage, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
+    ChatImage, ChatMessage, IMAGE_MARKER, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
 };
 pub use types::{
     ArenaLayout, CacheRestoreMode, CommittedWindow, FarAccessPolicy, MemoryBudget, StepParams,
