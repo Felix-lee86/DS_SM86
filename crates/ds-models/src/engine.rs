@@ -376,6 +376,15 @@ impl MuseGpuState {
         let low_vram = ds_cuda::low_vram_budget_mib();
         let embed_on_host = low_vram.is_some()
             || std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+        // 저-VRAM 진단: 가중치 적재 전 기준 사용량(CUDA 컨텍스트·모듈·cuBLAS 등)
+        let base_used_mib = if low_vram.is_some() {
+            driver
+                .mem_get_info()
+                .map(|(f, t)| t.saturating_sub(f) as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let fitq = FitqVramWeights::load(driver, context, target, embed_on_host)
             .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
         let drafter_weights = match drafter {
@@ -482,7 +491,7 @@ impl MuseGpuState {
                 .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
             let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
             eprintln!(
-                "[low-vram] 예산 {budget_mib} MiB, 기동 직후 사용 {:.0} MiB (타깃 {:.0} + 드래프터 {:.0} + KV풀 {:.0} + 스크래치 {:.0}), 프리필 행 {}",
+                "[low-vram] 예산 {budget_mib} MiB, 적재 전 기준 {base_used_mib:.0} MiB, 기동 직후 사용 {:.0} MiB (타깃 {:.0} + 드래프터 {:.0} + KV풀 {:.0} + 스크래치 {:.0}), 프리필 행 {}",
                 mib(total.saturating_sub(free)),
                 mib(fitq_vram),
                 mib(drafter_vram),
