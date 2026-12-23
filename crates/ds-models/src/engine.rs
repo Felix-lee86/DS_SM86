@@ -1619,6 +1619,9 @@ impl InferenceEngine {
                         }
                     }
                     TokenFlow::Stop { emitted, reason } => {
+                        if std::env::var_os("DS_DEBUG_COMPAT_OUTPUT").is_some() {
+                            eprintln!("compat stop token={token} reason={reason:?}");
+                        }
                         if !emitted.is_empty() {
                             output.push_str(&emitted);
                             if !on_text(&emitted) {
@@ -1656,6 +1659,9 @@ impl InferenceEngine {
             }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
+        if std::env::var_os("DS_DEBUG_COMPAT_OUTPUT").is_some() {
+            eprintln!("compat raw output: {output:?}");
+        }
 
         // 5) 프롬프트를 레고 KV 캐시에 저장한다.
         // Approx 복원 세션 결과는 Exact 풀을 오염시키지 않도록 Approx 풀에만 저장한다.
