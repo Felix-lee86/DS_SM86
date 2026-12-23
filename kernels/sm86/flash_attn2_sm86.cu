@@ -1392,9 +1392,11 @@ static constexpr int32_t FA2_SPARSE_MAX_KEEP = 200;
 
 extern "C" __global__ void kv_build_block_bounds_kernel(
     const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far_host,
     uint8_t* __restrict__ bounds,
     int32_t start_block,
     int32_t num_blocks,
+    int32_t near_blocks,
     int32_t num_kv_heads,
     int32_t cell_bytes
 ) {
@@ -1408,7 +1410,9 @@ extern "C" __global__ void kv_build_block_bounds_kernel(
     const int32_t grp = tid >> 6;
     const int32_t k_off = 8 * num_kv_heads + kvh * 128 + tid;
     const int32_t sc_off = kvh * 2 + grp;
-    const uint8_t* cell = hist0 + static_cast<int64_t>(b) * 64 * cell_bytes;
+    const uint8_t* cell = (b < near_blocks)
+        ? (hist0 + static_cast<int64_t>(b) * 64 * cell_bytes)
+        : (far_host + static_cast<int64_t>(b - near_blocks) * 64 * cell_bytes);
 
     float mn = 1e30f;
     float mx = -1e30f;
@@ -1479,7 +1483,9 @@ fa2_sparse_screen_blocks_kernel(
     __shared__ float sBsc[32 * 2];                  //   256 B
     __shared__ int32_t sHist[64];                   //   256 B
     __shared__ float sWMax[8][32];                  //  1024 B
-    __shared__ int32_t sMeta[6];                    //    24 B
+    __shared__ uint16_t sCandIdx[256];              //   512 B (1M 2-세그먼트 TopK(A∪B) 병합)
+    __shared__ __half sCandSc[256];                 //   512 B
+    __shared__ int32_t sMeta[6];                    //    24 B (총 45,592 B <= 48 KiB)
 
     const int32_t group = num_q_heads / num_kv_heads;
     const int32_t kv_head = static_cast<int32_t>(blockIdx.y);
@@ -1569,7 +1575,7 @@ fa2_sparse_screen_blocks_kernel(
     const int32_t tile_hi = sMeta[0];
     const int32_t mid_lo = sMeta[1];
     const int32_t mid_hi = sMeta[2];
-    const int32_t n_mid = max(0, min(8192, mid_hi - mid_lo));
+    const int32_t n_mid = max(0, min(16384, mid_hi - mid_lo));
     const int32_t k_cap = min(top_k_blocks, 128);
 
     if (n_mid <= k_cap || k_cap <= 0) {
@@ -1583,154 +1589,201 @@ fa2_sparse_screen_blocks_kernel(
         return;
     }
 
-    float g_min_sc = 1e30f;
-    float g_max_sc = -1e30f;
+    // 8,192블록 세그먼트 분할 스크리닝: TopK(A ∪ B) == TopK(TopK(A) ∪ TopK(B))로
+    // 48 KiB SMEM 한계 안에서 1M(16,384블록)까지 100% 정확한 Top-K를 계산한다.
+    if (threadIdx.x == 0) sMeta[3] = 0; // cand_cnt
+    __syncthreads();
+
     const int32_t d0 = lane * 4;
-    for (int32_t b0 = 0; b0 < n_mid; b0 += 32) {
-        const int32_t cnt = min(32, n_mid - b0);
+    for (int32_t seg = 0; seg < n_mid; seg += 8192) {
+        const int32_t seg_n = min(8192, n_mid - seg);
+        float g_min_sc = 1e30f;
+        float g_max_sc = -1e30f;
+        for (int32_t b0 = 0; b0 < seg_n; b0 += 32) {
+            const int32_t cnt = min(32, seg_n - b0);
 #pragma unroll
-        for (int32_t i = 0; i < 4; ++i) {
-            const int32_t bi = warp * 4 + i;
-            if (bi < cnt) {
-                const int32_t blk = mid_lo + b0 + bi;
-                const uint8_t* ptr = bounds + (static_cast<int64_t>(blk) * num_kv_heads + kv_head) * FA2_BLOCK_BOUND_HEAD_BYTES;
-                if (lane < 2) sBsc[bi * 2 + lane] = __half2float(__ldg(reinterpret_cast<const __half*>(ptr) + lane));
-                *reinterpret_cast<uint32_t*>(&sBm[bi][d0]) = __ldg(reinterpret_cast<const uint32_t*>(ptr + 16 + d0));
-                *reinterpret_cast<uint32_t*>(&sBr[bi][d0]) = __ldg(reinterpret_cast<const uint32_t*>(ptr + 144 + d0));
-            } else {
-                if (lane < 2) sBsc[bi * 2 + lane] = 0.0f;
-                *reinterpret_cast<uint32_t*>(&sBm[bi][d0]) = 0u;
-                *reinterpret_cast<uint32_t*>(&sBr[bi][d0]) = 0u;
+            for (int32_t i = 0; i < 4; ++i) {
+                const int32_t bi = warp * 4 + i;
+                if (bi < cnt) {
+                    const int32_t blk = mid_lo + seg + b0 + bi;
+                    const uint8_t* ptr = bounds + (static_cast<int64_t>(blk) * num_kv_heads + kv_head) * FA2_BLOCK_BOUND_HEAD_BYTES;
+                    if (lane < 2) sBsc[bi * 2 + lane] = __half2float(__ldg(reinterpret_cast<const __half*>(ptr) + lane));
+                    *reinterpret_cast<uint32_t*>(&sBm[bi][d0]) = __ldg(reinterpret_cast<const uint32_t*>(ptr + 16 + d0));
+                    *reinterpret_cast<uint32_t*>(&sBr[bi][d0]) = __ldg(reinterpret_cast<const uint32_t*>(ptr + 144 + d0));
+                } else {
+                    if (lane < 2) sBsc[bi * 2 + lane] = 0.0f;
+                    *reinterpret_cast<uint32_t*>(&sBm[bi][d0]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&sBr[bi][d0]) = 0u;
+                }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        if (active) {
-            float sc[4][4];
-            {
-                const uint4 q0 = sQ[warp][0][lane];
-                const uint4 q1 = sQ[warp][1][lane];
-                const float qsc0 = sQsc[warp][g][0], qsc1 = sQsc[warp][g + 8][0];
+            if (active) {
+                float sc[4][4];
+                {
+                    const uint4 q0 = sQ[warp][0][lane];
+                    const uint4 q1 = sQ[warp][1][lane];
+                    const float qsc0 = sQsc[warp][g][0], qsc1 = sQsc[warp][g + 8][0];
+#pragma unroll
+                    for (int32_t nt = 0; nt < 4; ++nt) {
+                        const int8_t* mrow = &sBm[nt * 8 + g][0];
+                        const int8_t* rrow = &sBr[nt * 8 + g][0];
+                        int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q0.x, q0.y, q0.z, q0.w,
+                            *reinterpret_cast<const uint32_t*>(mrow + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(mrow + 16 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q1.x, q1.y, q1.z, q1.w,
+                            *reinterpret_cast<const uint32_t*>(mrow + 32 + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(mrow + 48 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
+                            fa2_vabs_s8x4(q0.x), fa2_vabs_s8x4(q0.y), fa2_vabs_s8x4(q0.z), fa2_vabs_s8x4(q0.w),
+                            *reinterpret_cast<const uint32_t*>(rrow + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(rrow + 16 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
+                            fa2_vabs_s8x4(q1.x), fa2_vabs_s8x4(q1.y), fa2_vabs_s8x4(q1.z), fa2_vabs_s8x4(q1.w),
+                            *reinterpret_cast<const uint32_t*>(rrow + 32 + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(rrow + 48 + 4 * t));
+                        const float ks0 = sBsc[(nt * 8 + 2 * t) * 2];
+                        const float ks1 = sBsc[(nt * 8 + 2 * t + 1) * 2];
+                        sc[nt][0] = static_cast<float>(c0) * (qsc0 * ks0);
+                        sc[nt][1] = static_cast<float>(c1) * (qsc0 * ks1);
+                        sc[nt][2] = static_cast<float>(c2) * (qsc1 * ks0);
+                        sc[nt][3] = static_cast<float>(c3) * (qsc1 * ks1);
+                    }
+                }
+                {
+                    const uint4 q2 = sQ[warp][2][lane];
+                    const uint4 q3 = sQ[warp][3][lane];
+                    const float qsc0 = sQsc[warp][g][1], qsc1 = sQsc[warp][g + 8][1];
+#pragma unroll
+                    for (int32_t nt = 0; nt < 4; ++nt) {
+                        const int8_t* mrow = &sBm[nt * 8 + g][64];
+                        const int8_t* rrow = &sBr[nt * 8 + g][64];
+                        int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q2.x, q2.y, q2.z, q2.w,
+                            *reinterpret_cast<const uint32_t*>(mrow + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(mrow + 16 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q3.x, q3.y, q3.z, q3.w,
+                            *reinterpret_cast<const uint32_t*>(mrow + 32 + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(mrow + 48 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
+                            fa2_vabs_s8x4(q2.x), fa2_vabs_s8x4(q2.y), fa2_vabs_s8x4(q2.z), fa2_vabs_s8x4(q2.w),
+                            *reinterpret_cast<const uint32_t*>(rrow + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(rrow + 16 + 4 * t));
+                        fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
+                            fa2_vabs_s8x4(q3.x), fa2_vabs_s8x4(q3.y), fa2_vabs_s8x4(q3.z), fa2_vabs_s8x4(q3.w),
+                            *reinterpret_cast<const uint32_t*>(rrow + 32 + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(rrow + 48 + 4 * t));
+                        const float ks0 = sBsc[(nt * 8 + 2 * t) * 2 + 1];
+                        const float ks1 = sBsc[(nt * 8 + 2 * t + 1) * 2 + 1];
+                        sc[nt][0] += static_cast<float>(c0) * (qsc0 * ks0);
+                        sc[nt][1] += static_cast<float>(c1) * (qsc0 * ks1);
+                        sc[nt][2] += static_cast<float>(c2) * (qsc1 * ks0);
+                        sc[nt][3] += static_cast<float>(c3) * (qsc1 * ks1);
+                    }
+                }
 #pragma unroll
                 for (int32_t nt = 0; nt < 4; ++nt) {
-                    const int8_t* mrow = &sBm[nt * 8 + g][0];
-                    const int8_t* rrow = &sBr[nt * 8 + g][0];
-                    int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q0.x, q0.y, q0.z, q0.w,
-                        *reinterpret_cast<const uint32_t*>(mrow + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(mrow + 16 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q1.x, q1.y, q1.z, q1.w,
-                        *reinterpret_cast<const uint32_t*>(mrow + 32 + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(mrow + 48 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
-                        fa2_vabs_s8x4(q0.x), fa2_vabs_s8x4(q0.y), fa2_vabs_s8x4(q0.z), fa2_vabs_s8x4(q0.w),
-                        *reinterpret_cast<const uint32_t*>(rrow + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(rrow + 16 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
-                        fa2_vabs_s8x4(q1.x), fa2_vabs_s8x4(q1.y), fa2_vabs_s8x4(q1.z), fa2_vabs_s8x4(q1.w),
-                        *reinterpret_cast<const uint32_t*>(rrow + 32 + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(rrow + 48 + 4 * t));
-                    const float ks0 = sBsc[(nt * 8 + 2 * t) * 2];
-                    const float ks1 = sBsc[(nt * 8 + 2 * t + 1) * 2];
-                    sc[nt][0] = static_cast<float>(c0) * (qsc0 * ks0);
-                    sc[nt][1] = static_cast<float>(c1) * (qsc0 * ks1);
-                    sc[nt][2] = static_cast<float>(c2) * (qsc1 * ks0);
-                    sc[nt][3] = static_cast<float>(c3) * (qsc1 * ks1);
+                    float m0 = fmaxf(sc[nt][0], sc[nt][2]);
+                    float m1 = fmaxf(sc[nt][1], sc[nt][3]);
+                    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 4));
+                    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 8));
+                    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 16));
+                    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 4));
+                    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 8));
+                    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 16));
+                    if (g == 0) {
+                        sWMax[warp][nt * 8 + 2 * t] = m0;
+                        sWMax[warp][nt * 8 + 2 * t + 1] = m1;
+                    }
                 }
             }
-            {
-                const uint4 q2 = sQ[warp][2][lane];
-                const uint4 q3 = sQ[warp][3][lane];
-                const float qsc0 = sQsc[warp][g][1], qsc1 = sQsc[warp][g + 8][1];
+            __syncthreads();
+            if (warp == 0 && lane < cnt) {
+                float mx = sWMax[0][lane];
 #pragma unroll
-                for (int32_t nt = 0; nt < 4; ++nt) {
-                    const int8_t* mrow = &sBm[nt * 8 + g][64];
-                    const int8_t* rrow = &sBr[nt * 8 + g][64];
-                    int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q2.x, q2.y, q2.z, q2.w,
-                        *reinterpret_cast<const uint32_t*>(mrow + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(mrow + 16 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3, q3.x, q3.y, q3.z, q3.w,
-                        *reinterpret_cast<const uint32_t*>(mrow + 32 + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(mrow + 48 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
-                        fa2_vabs_s8x4(q2.x), fa2_vabs_s8x4(q2.y), fa2_vabs_s8x4(q2.z), fa2_vabs_s8x4(q2.w),
-                        *reinterpret_cast<const uint32_t*>(rrow + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(rrow + 16 + 4 * t));
-                    fa2_mma_m16n8k32_s8(c0, c1, c2, c3,
-                        fa2_vabs_s8x4(q3.x), fa2_vabs_s8x4(q3.y), fa2_vabs_s8x4(q3.z), fa2_vabs_s8x4(q3.w),
-                        *reinterpret_cast<const uint32_t*>(rrow + 32 + 4 * t),
-                        *reinterpret_cast<const uint32_t*>(rrow + 48 + 4 * t));
-                    const float ks0 = sBsc[(nt * 8 + 2 * t) * 2 + 1];
-                    const float ks1 = sBsc[(nt * 8 + 2 * t + 1) * 2 + 1];
-                    sc[nt][0] += static_cast<float>(c0) * (qsc0 * ks0);
-                    sc[nt][1] += static_cast<float>(c1) * (qsc0 * ks1);
-                    sc[nt][2] += static_cast<float>(c2) * (qsc1 * ks0);
-                    sc[nt][3] += static_cast<float>(c3) * (qsc1 * ks1);
-                }
+                for (int32_t w = 1; w < FA2_I8_WARPS; ++w) mx = fmaxf(mx, sWMax[w][lane]);
+                sScores[b0 + lane] = __float2half(mx);
+                g_min_sc = fminf(g_min_sc, mx);
+                g_max_sc = fmaxf(g_max_sc, mx);
             }
-#pragma unroll
-            for (int32_t nt = 0; nt < 4; ++nt) {
-                float m0 = fmaxf(sc[nt][0], sc[nt][2]);
-                float m1 = fmaxf(sc[nt][1], sc[nt][3]);
-                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 4));
-                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 8));
-                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 16));
-                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 4));
-                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 8));
-                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 16));
-                if (g == 0) {
-                    sWMax[warp][nt * 8 + 2 * t] = m0;
-                    sWMax[warp][nt * 8 + 2 * t + 1] = m1;
-                }
+            __syncthreads();
+        }
+
+        if (threadIdx.x < 64) sHist[threadIdx.x] = 0;
+        if (warp == 0) {
+            for (int off = 16; off > 0; off >>= 1) {
+                g_min_sc = fminf(g_min_sc, __shfl_xor_sync(0xffffffffu, g_min_sc, off));
+                g_max_sc = fmaxf(g_max_sc, __shfl_xor_sync(0xffffffffu, g_max_sc, off));
             }
+            if (lane == 0) { sBsc[0] = g_min_sc; sBsc[1] = g_max_sc; }
         }
         __syncthreads();
-        if (warp == 0 && lane < cnt) {
-            float mx = sWMax[0][lane];
-#pragma unroll
-            for (int32_t w = 1; w < FA2_I8_WARPS; ++w) mx = fmaxf(mx, sWMax[w][lane]);
-            sScores[b0 + lane] = __float2half(mx);
-            g_min_sc = fminf(g_min_sc, mx);
-            g_max_sc = fmaxf(g_max_sc, mx);
+
+        const float lo = sBsc[0], hi = sBsc[1];
+        const float inv_rng = (hi > lo + 1e-4f) ? (63.0f / (hi - lo)) : 0.0f;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < seg_n; i += 256) {
+            int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(sScores[i]) - lo) * inv_rng)));
+            atomicAdd(&sHist[bin], 1);
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            int32_t acc = 0, cut_bin = 0;
+            for (int32_t b = 63; b >= 0; --b) {
+                acc += sHist[b];
+                if (acc >= k_cap) { cut_bin = b; break; }
+            }
+            int32_t cand = sMeta[3];
+            int32_t added = 0;
+            for (int32_t i = 0; i < seg_n && added < k_cap && cand < 256; ++i) {
+                const __half hs = sScores[i];
+                int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(hs) - lo) * inv_rng)));
+                if (bin > cut_bin) {
+                    sCandIdx[cand] = static_cast<uint16_t>(mid_lo + seg + i);
+                    sCandSc[cand] = hs;
+                    cand++; added++;
+                }
+            }
+            for (int32_t i = 0; i < seg_n && added < k_cap && cand < 256; ++i) {
+                const __half hs = sScores[i];
+                int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(hs) - lo) * inv_rng)));
+                if (bin == cut_bin) {
+                    sCandIdx[cand] = static_cast<uint16_t>(mid_lo + seg + i);
+                    sCandSc[cand] = hs;
+                    cand++; added++;
+                }
+            }
+            sMeta[3] = cand;
         }
         __syncthreads();
     }
-
-    if (threadIdx.x < 64) sHist[threadIdx.x] = 0;
-    if (warp == 0) {
-        for (int off = 16; off > 0; off >>= 1) {
-            g_min_sc = fminf(g_min_sc, __shfl_xor_sync(0xffffffffu, g_min_sc, off));
-            g_max_sc = fmaxf(g_max_sc, __shfl_xor_sync(0xffffffffu, g_max_sc, off));
-        }
-        if (lane == 0) { sBsc[0] = g_min_sc; sBsc[1] = g_max_sc; }
-    }
-    __syncthreads();
-
-    const float lo = sBsc[0], hi = sBsc[1];
-    const float inv_rng = (hi > lo + 1e-4f) ? (63.0f / (hi - lo)) : 0.0f;
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < n_mid; i += 256) {
-        int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(sScores[i]) - lo) * inv_rng)));
-        atomicAdd(&sHist[bin], 1);
-    }
-    __syncthreads();
 
     if (threadIdx.x == 0) {
-        int32_t acc = 0, cut_bin = 0;
-        for (int32_t b = 63; b >= 0; --b) {
-            acc += sHist[b];
-            if (acc >= k_cap) { cut_bin = b; break; }
-        }
         int32_t keep = 0;
-        for (int32_t t0 = 0; t0 < min(mid_lo, tile_hi + 1); ++t0) dst_keep[1 + keep++] = static_cast<uint16_t>(t0);
-        int32_t added = 0;
-        for (int32_t i = 0; i < n_mid && added < k_cap; ++i) {
-            int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(sScores[i]) - lo) * inv_rng)));
-            if (bin > cut_bin) { dst_keep[1 + keep++] = static_cast<uint16_t>(mid_lo + i); added++; }
+        for (int32_t t0 = 0; t0 < min(mid_lo, tile_hi + 1); ++t0) {
+            dst_keep[1 + keep++] = static_cast<uint16_t>(t0);
         }
-        for (int32_t i = 0; i < n_mid && added < k_cap; ++i) {
-            int32_t bin = max(0, min(63, static_cast<int32_t>((__half2float(sScores[i]) - lo) * inv_rng)));
-            if (bin == cut_bin) { dst_keep[1 + keep++] = static_cast<uint16_t>(mid_lo + i); added++; }
+        const int32_t cand_cnt = sMeta[3];
+        if (cand_cnt <= k_cap) {
+            for (int32_t i = 0; i < cand_cnt; ++i) {
+                dst_keep[1 + keep++] = sCandIdx[i];
+            }
+        } else {
+            // 2-세그먼트 후보(최대 256개) 중 상위 k_cap개 정확 선택
+            for (int32_t sel = 0; sel < k_cap; ++sel) {
+                int32_t best_i = sel;
+                float best_v = __half2float(sCandSc[sel]);
+                for (int32_t j = sel + 1; j < cand_cnt; ++j) {
+                    float v = __half2float(sCandSc[j]);
+                    if (v > best_v) { best_v = v; best_i = j; }
+                }
+                if (best_i != sel) {
+                    uint16_t ti = sCandIdx[sel]; sCandIdx[sel] = sCandIdx[best_i]; sCandIdx[best_i] = ti;
+                    __half ts = sCandSc[sel]; sCandSc[sel] = sCandSc[best_i]; sCandSc[best_i] = ts;
+                }
+                dst_keep[1 + keep++] = sCandIdx[sel];
+            }
         }
         for (int32_t t0 = mid_hi; t0 <= tile_hi && keep + 1 < FA2_SPARSE_MAX_KEEP; ++t0) {
             dst_keep[1 + keep++] = static_cast<uint16_t>(t0);

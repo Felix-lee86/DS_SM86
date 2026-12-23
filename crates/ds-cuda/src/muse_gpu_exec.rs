@@ -2139,12 +2139,21 @@ impl MuseLayerBindings {
         }
         for (name, ptr) in [
             ("near_kv", self.near_kv),
-            ("far_kv", self.far_kv),
             ("swa_ring", self.swa_ring),
             ("global_near", self.global_near),
-            ("far_stage", self.far_stage),
         ] {
             check_range(name, ptr, self.kv_base, self.kv_end)?;
+        }
+        // Zero-Copy Pinned Far KV 모드에서는 far_stage/far_kv가 pinned_host 범위를 직접 가리킨다.
+        for (name, ptr) in [("far_kv", self.far_kv), ("far_stage", self.far_stage)] {
+            if ptr != 0
+                && !binding_in_range(ptr, self.kv_base, self.kv_end)
+                && !binding_in_range(ptr, self.pinned_base, self.pinned_end)
+            {
+                return Err(MuseExecError::InvalidConfig(format!(
+                    "{name} 포인터가 KV/Pinned 아레나 범위를 벗어남: 0x{ptr:x}"
+                )));
+            }
         }
         check_range("far_host", self.far_host, self.pinned_base, self.pinned_end)?;
 
@@ -4624,17 +4633,20 @@ impl<'a> MuseGpuSession<'a> {
             &mut words,
             9,
         )?;
-        // Global NoPE 레이어는 완성된 64토큰 블록의 Exact-Bound 요약을 즉시 갱신한다.
+        // Global NoPE 레이어는 완성된 64토큰 블록(Near + Far 전체)의 Exact-Bound 요약을 즉시 갱신한다.
         if matches!(kind, MuseLayerKind::GlobalNoPe) && bindings.global_bounds != 0 {
-            let max_blocks = bindings.far_at / 64;
+            let max_blocks = bindings.ctx / 64;
+            let near_blocks = bindings.far_at / 64;
             let b_start = start_pos / 64;
             let b_end = (start_pos.saturating_add(rows) / 64).min(max_blocks);
             if b_end > b_start {
                 self.update_global_block_bounds(
                     bindings.global_near,
+                    bindings.far_host,
                     bindings.global_bounds,
                     b_start,
                     b_end - b_start,
+                    near_blocks,
                     MUSE_NUM_KV_HEADS,
                     cell_bytes,
                 )?;
@@ -4643,13 +4655,16 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
-    /// Global NoPE 64토큰 블록의 축별 `(k_mid, k_rad, bscale)` Exact-Bound 요약을 갱신한다.
+    /// Global NoPE 64토큰 블록(Near VRAM + Far Zero-Copy Pinned)의 Exact-Bound 요약을 갱신한다.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_global_block_bounds(
         &self,
         global_near: u64,
+        far_host: u64,
         global_bounds: u64,
         start_block: u32,
         num_blocks: u32,
+        near_blocks: u32,
         num_kv_heads: u32,
         cell_bytes: u32,
     ) -> Result<(), MuseExecError> {
@@ -4659,11 +4674,13 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, global_near);
-        set_ptr(&mut words, 1, global_bounds);
-        set_i32(&mut words, 2, start_block as i32);
-        set_i32(&mut words, 3, num_blocks as i32);
-        set_i32(&mut words, 4, num_kv_heads as i32);
-        set_i32(&mut words, 5, cell_bytes as i32);
+        set_ptr(&mut words, 1, far_host);
+        set_ptr(&mut words, 2, global_bounds);
+        set_i32(&mut words, 3, start_block as i32);
+        set_i32(&mut words, 4, num_blocks as i32);
+        set_i32(&mut words, 5, near_blocks as i32);
+        set_i32(&mut words, 6, num_kv_heads as i32);
+        set_i32(&mut words, 7, cell_bytes as i32);
         self.launch_symbol(
             &self.modules.flash_attn2,
             "kv_build_block_bounds_kernel",
@@ -4671,7 +4688,7 @@ impl<'a> MuseGpuSession<'a> {
             [128, 1, 1],
             0,
             &mut words,
-            6,
+            8,
         )
     }
 
@@ -5457,7 +5474,7 @@ impl<'a> MuseGpuSession<'a> {
                 && bindings.global_bounds != 0
                 && bindings.w8a8_out_i32 != 0
                 && mid_tiles > sparse_topk
-                && mid_tiles <= 8192
+                && mid_tiles <= 16384
             {
                 let keep_ptr = bindings.w8a8_out_i32;
                 let screen_grid = [(rows as u32).div_ceil(64), launch.grid[1], (group / 8) as u32];
@@ -7025,6 +7042,10 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut words, 11, bindings.positions);
             }
             MuseStepTag::KvStageFar => {
+                // Zero-Copy Pinned Far KV가 직접 바인딩되어 있으면 통째 복사(272 MiB)를 생략한다.
+                if bindings.far_stage == bindings.far_host {
+                    return Ok(());
+                }
                 set_ptr(&mut words, 0, bindings.far_host);
                 set_ptr(&mut words, 1, bindings.far_stage);
                 set_i32(&mut words, 2, 1);

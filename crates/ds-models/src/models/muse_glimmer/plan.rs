@@ -249,19 +249,12 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "WindowKvScratch 바이트",
     )?;
 
-    // Far Stage: 1층 최대 유효 구간 × 이중 버퍼
-    let far_stage_bytes = checked_mul(
-        checked_mul(
-            checked_mul(u64::from(far_cells), kv_cell_bytes, "Far 1층")?,
-            2,
-            "Far 이중 버퍼",
-        )?,
-        1,
-        "Far stage",
-    )?;
+    // Zero-Copy Pinned Far KV: GPU 커널이 DEVICEMAP Pinned RAM의 소수 선별 블록만
+    // 직접 읽으므로 별도 VRAM 스테이징 버퍼(570~1,040 MiB)가 불필요하다(0 B).
+    let far_stage_bytes = 0u64;
 
-    // Global NoPE 64토큰 블록 Exact-Bound 요약 버퍼(KV 헤드당 272 B = 16B 정렬, 원본 KV의 1/64).
-    let bound_blocks = u64::from(near_cells / 64);
+    // Global NoPE 64토큰 블록 Exact-Bound 요약 버퍼(max_context 전체 상주: 1M=110.5 MiB).
+    let bound_blocks = u64::from(cfg.max_context / 64);
     let per_block_bound_bytes = checked_mul(u64::from(meta.num_kv_heads), 272, "블록 바운드")?;
     let global_bounds_bytes = align_up(
         checked_mul(

@@ -320,7 +320,10 @@ impl MuseGpuState {
                 .map_err(|_| "FITQ Pinned 크기 usize 초과".to_string())?;
             Some(
                 driver
-                    .mem_host_alloc(len)
+                    .mem_host_alloc_with_flags(
+                        len,
+                        ds_cuda::CU_MEMHOSTALLOC_PORTABLE | ds_cuda::CU_MEMHOSTALLOC_DEVICEMAP,
+                    )
                     .map_err(|err| format!("FITQ Pinned 할당 실패: {err}"))?,
             )
         };
@@ -1724,8 +1727,9 @@ impl InferenceEngine {
 
     /// 1-슬롯 Prefix 캐시와 새 프롬프트의 LCP 재사용 길이를 계산한다.
     fn prefix_reuse_len(&self, prompt_tokens: &[u32]) -> usize {
-        let near_cells = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
+        // Near VRAM + Zero-Copy Pinned Far KV 모두 세션 내내 유지되므로 max_context까지 재사용한다.
+        let reuse_cap = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => plan.memory.max_context,
         };
         // 투기 디코드가 꺼져 있으면 DFlash2 링은 디코드 중 갱신되지 않고 쓰이지도
         // 않으므로 링 범위로 재사용을 거절하지 않는다(M=1·투기 모드의 프리필 구성을
@@ -1745,7 +1749,7 @@ impl InferenceEngine {
             &self.prefix_cache.tokens,
             self.prefix_cache.committed_len,
             prompt_tokens,
-            near_cells,
+            reuse_cap,
             dflash_ring,
         )
     }
@@ -1891,8 +1895,9 @@ impl InferenceEngine {
     ) -> Result<()> {
         let lcp_u32 = u32::try_from(lcp)
             .map_err(|_| EngineError::InvalidConfig("RAM KV 복원 위치 오버플로".into()))?;
-        let (near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) = match &self.runtime {
+        let (max_context, near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) = match &self.runtime {
             ModelRuntime::Muse { plan, .. } => (
+                plan.memory.max_context,
                 plan.memory.near_cells,
                 plan.memory.kv_cell_bytes,
                 plan.memory.near_kv_bytes,
@@ -1907,7 +1912,7 @@ impl InferenceEngine {
             .map_err(|_| EngineError::InvalidConfig("RAM KV 복사 바이트 오버플로".into()))?;
         let near_layer_stride = u64::from(near_cells) * cell_bytes;
         let bounds_base = near_kv_bytes + swa_ring_bytes + drafter_ring_bytes + far_stage_bytes;
-        let per_layer_bounds_bytes = u64::from(near_cells / 64) * u64::from(num_kv_heads) * 272;
+        let per_layer_bounds_bytes = u64::from(max_context / 64) * u64::from(num_kv_heads) * 272;
         if slot.global_layers.len() != num_global
             || slot.swa_ring.len() as u64 != swa_ring_bytes
             || slot.global_layers.iter().any(|b| b.len() < copy_bytes)
@@ -1928,6 +1933,7 @@ impl InferenceEngine {
                     .ctx_set_current(gpu.executor.context())
                     .map_err(|err| EngineError::Gpu(format!("RAM KV 복원 ctx 실패: {err}")))?;
                 let restore_blocks = lcp_u32 / 64;
+                let near_blocks = near_cells / 64;
                 for (g, layer_buf) in slot.global_layers.iter().enumerate() {
                     let dst = kv_base + (g as u64) * near_layer_stride;
                     driver
@@ -1940,9 +1946,11 @@ impl InferenceEngine {
                         gpu.session
                             .update_global_block_bounds(
                                 dst,
+                                0,
                                 bdst,
                                 0,
                                 restore_blocks,
+                                near_blocks,
                                 num_kv_heads,
                                 cell_bytes as u32,
                             )
@@ -2017,10 +2025,12 @@ impl InferenceEngine {
         prefill_end_len: usize,
     ) -> Result<()> {
         let committed_len = self.committed_kv_len();
-        let (near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) =
+        let (max_context, near_cells, far_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) =
             match &self.runtime {
                 ModelRuntime::Muse { plan, .. } => (
+                    plan.memory.max_context,
                     plan.memory.near_cells,
+                    plan.memory.far_cells,
                     plan.memory.kv_cell_bytes,
                     plan.memory.near_kv_bytes,
                     plan.memory.swa_ring_bytes,
@@ -2030,14 +2040,20 @@ impl InferenceEngine {
                 ),
             };
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
-            // 디코드 중 64토큰 블록 경계를 넘겨 새로 완성된 Global 블록의 바운드도 갱신한다.
-            let max_blocks = near_cells / 64;
+            // 디코드 중 64토큰 블록 경계를 넘겨 새로 완성된 Global 블록(Near+Far)의 바운드도 갱신한다.
+            let max_blocks = max_context / 64;
+            let near_blocks = near_cells / 64;
             let b_start = ((prefill_end_len as u32) / 64).min(max_blocks);
             let b_end = (committed_len / 64).min(max_blocks);
             if gpu.weights_loaded() && b_end > b_start {
                 if let Some(kv_pool) = gpu.kv_pool.as_ref() {
                     let kv_base = kv_pool.as_raw();
+                    let pinned_base = gpu
+                        .pinned_host
+                        .as_ref()
+                        .map_or(0, |buf| buf.as_ptr() as u64);
                     let near_layer_stride = u64::from(near_cells) * cell_bytes;
+                    let far_layer_stride = u64::from(far_cells) * cell_bytes;
                     let bounds_base =
                         near_kv_bytes + swa_ring_bytes + drafter_ring_bytes + far_stage_bytes;
                     let per_layer_bounds_bytes =
@@ -2045,13 +2061,20 @@ impl InferenceEngine {
                     let num_global = (MUSE_NUM_LAYERS / 4) as usize;
                     for g in 0..num_global {
                         let dst = kv_base + (g as u64) * near_layer_stride;
+                        let far_ptr = if far_layer_stride > 0 && pinned_base != 0 {
+                            pinned_base + (g as u64) * far_layer_stride
+                        } else {
+                            0
+                        };
                         let bdst = kv_base + bounds_base + (g as u64) * per_layer_bounds_bytes;
                         gpu.session
                             .update_global_block_bounds(
                                 dst,
+                                far_ptr,
                                 bdst,
                                 b_start,
                                 b_end - b_start,
+                                near_blocks,
                                 num_kv_heads,
                                 cell_bytes as u32,
                             )
@@ -2326,7 +2349,7 @@ fn compose_layer_bindings(
     let ring_base = plan.memory.near_kv_bytes;
     let swa_ring_off = ring_base + swa_idx * ring_bytes;
     let far_off = global_idx * far_bytes;
-    if far_off + far_bytes > regions.pinned_host.size || far_bytes > plan.memory.far_stage_bytes {
+    if far_off + far_bytes > regions.pinned_host.size {
         return Err(EngineError::InvalidConfig("Muse Far KV 범위 초과".into()));
     }
     let far_stage_off = checked_add_u64(
@@ -2339,7 +2362,7 @@ fn compose_layer_bindings(
     let bounds_base = checked_add_u64(far_stage_off, plan.memory.far_stage_bytes, "global bounds")
         .map_err(EngineError::InvalidConfig)?;
     let per_layer_bounds_bytes =
-        u64::from(plan.memory.near_cells / 64) * u64::from(meta.num_kv_heads) * 272;
+        u64::from(plan.memory.max_context / 64) * u64::from(meta.num_kv_heads) * 272;
     let global_bounds_off = bounds_base + global_idx * per_layer_bounds_bytes;
 
     let mut bindings = *weight_binding;
@@ -2413,19 +2436,20 @@ fn compose_layer_bindings(
         0
     };
     bindings.swa_ring = kv_ptr(swa_ring_off, ring_bytes, "SWA ring")?;
-    if plan.memory.far_stage_bytes == 0 {
-        bindings.far_stage = 0;
-        bindings.far_kv = 0;
-    } else {
-        let stage_ptr = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
-        bindings.far_stage = stage_ptr;
-        bindings.far_kv = stage_ptr;
-    }
     bindings.far_host = if far_bytes == 0 {
         0
     } else {
         bases.pinned + far_off
     };
+    if plan.memory.far_stage_bytes == 0 {
+        // Zero-Copy Pinned Far KV: GPU 커널이 far_host를 직접 읽고 쓴다(VRAM 570+ MiB 절감).
+        bindings.far_stage = bindings.far_host;
+        bindings.far_kv = bindings.far_host;
+    } else {
+        let stage_ptr = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
+        bindings.far_stage = stage_ptr;
+        bindings.far_kv = stage_ptr;
+    }
 
     // M=1이면 64행 Q 공간의 앞부분에 [Q | gate | K | V]를 연속 기록한다.
     if (2 * q_dim + 2 * kv_dim) <= q_dim * rows {
@@ -5499,7 +5523,7 @@ mod tests {
                 assert!(b.far_host + 64 * plan.memory.kv_cell_bytes <= bases.pinned + plan.memory.pinned_far_kv_bytes);
             } else {
                 assert!(rings.insert(b.swa_ring));
-                assert!(b.swa_ring + u64::from(meta.swa_window) * plan.memory.kv_cell_bytes <= b.far_stage);
+                assert!(b.swa_ring + u64::from(meta.swa_window) * plan.memory.kv_cell_bytes <= bases.kv + regions.kv_pages.size);
             }
         }
         assert_eq!((rings.len(), near.len(), far.len()), (39, 13, 13));
@@ -5560,7 +5584,7 @@ mod tests {
         assert_eq!(bindings.near_kv, bases.kv);
         assert_eq!(bindings.global_near, bases.kv);
         assert!(bindings.swa_ring > bindings.near_kv);
-        assert!(bindings.far_stage > bindings.swa_ring);
+        assert_eq!(bindings.far_stage, bindings.far_host);
         assert_eq!(bindings.kv_scratch, bases.scratch);
         assert!(bindings.attn_splitkv_scratch > bases.scratch);
         assert!(bindings.attn_splitkv_scratch < bases.scratch + regions.scratch.size);

@@ -158,6 +158,22 @@ fn memory_plan_512k_full_resident_fits_3090_gate() {
 }
 
 #[test]
+fn memory_plan_1m_512k_resident_zerocopy_fits_3090_and_pinned_gate() {
+    let meta = MuseMeta::from_static().unwrap();
+    let cfg = RuntimeConfig {
+        max_context: 1_048_576,
+        kv_resident: 524_288,
+    };
+    let plan = plan_muse(&meta, &cfg).expect("1M(512K VRAM + 512K Zero-Copy Pinned) 예산 산출");
+    assert_eq!(plan.near_cells, 524_288);
+    assert_eq!(plan.far_cells, 524_288);
+    assert_eq!(plan.far_stage_bytes, 0);
+    assert!(plan.budget.vram_bytes <= DEVICE_3090_GATE_BYTES);
+    assert!(plan.budget.pinned_bytes <= plan::PINNED_HOST_GATE_BYTES);
+    plan.validate_gates().expect("1M Zero-Copy 게이트 통과");
+}
+
+#[test]
 fn memory_plan_rejects_invalid_config() {
     let meta = MuseMeta::from_static().unwrap();
     let too_big = RuntimeConfig {
