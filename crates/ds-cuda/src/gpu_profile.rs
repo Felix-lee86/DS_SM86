@@ -14,8 +14,10 @@ pub const TIER_12G_MAX_MIB: u32 = 13_312;
 pub const TIER_16G_MAX_MIB: u32 = 18_432;
 /// 저-SM(RTX 3060 28 SM 등) 판정 상한.
 pub const LOW_SM_MAX: u32 = 36;
-/// 총 VRAM에서 예산으로 남겨 두는 여유(MiB).
+/// 총 VRAM에서 예산으로 남겨 두는 여유(MiB) — 16GB 등급.
 const BUDGET_MARGIN_MIB: u32 = 1024;
+/// 12GB 등급 여유(MiB). RTX 3060 실측: 11,909-512=11,397 ≥ 실점유 11,053.
+const BUDGET_MARGIN_12G_MIB: u32 = 512;
 
 /// VRAM 등급.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +78,8 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
     let user_budget = parse_low_vram_budget(get("DS_VRAM_BUDGET_MIB").as_deref());
     let auto_budget = match tier {
         GpuTier::G24 => None,
-        _ => Some(vram_mib.saturating_sub(BUDGET_MARGIN_MIB).max(1)),
+        GpuTier::G12 => Some(vram_mib.saturating_sub(BUDGET_MARGIN_12G_MIB).max(1)),
+        GpuTier::G16 => Some(vram_mib.saturating_sub(BUDGET_MARGIN_MIB).max(1)),
     };
     let budget = user_budget.or(auto_budget);
     let mut set: Vec<(&'static str, String)> = Vec::new();
@@ -185,14 +188,23 @@ mod tests {
     fn tier_12g_rtx3060() {
         let (p, set) = run(12_288, 28, &[]);
         assert_eq!(p.tier, GpuTier::G12);
-        assert_eq!(p.budget_mib, Some(11_264));
+        assert_eq!(p.budget_mib, Some(11_776));
         assert!(p.host_embed && !p.ddtree && p.low_sm);
         assert_eq!((p.m_cap, p.near_cells), (512, 16_384));
-        assert_eq!(set["DS_VRAM_BUDGET_MIB"], "11264");
+        assert_eq!(set["DS_VRAM_BUDGET_MIB"], "11776");
         assert_eq!(set["DS_DDTREE"], "0");
         assert_eq!(set["DS_FITQ_PREFILL_ROWS"], "512");
         assert_eq!(set["DS_KV_RESIDENT"], "16384");
         assert_eq!(set["DS_LOW_SM"], "1");
+    }
+
+    #[test]
+    fn tier_12g_real_rtx3060_budget_covers_footprint() {
+        let (p, set) = run(11_909, 28, &[]);
+        assert_eq!(p.tier, GpuTier::G12);
+        assert_eq!(p.budget_mib, Some(11_397));
+        assert!(p.budget_mib.unwrap() >= 11_053);
+        assert_eq!(set["DS_VRAM_BUDGET_MIB"], "11397");
     }
 
     #[test]
