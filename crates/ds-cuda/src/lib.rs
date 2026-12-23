@@ -104,7 +104,8 @@ pub use ops_ref::{
 pub use muse_gpu_exec::{
     build_layer_dispatch_trace, build_layer_dispatch_trace_with_config,
     dflash_tap_index_for_layer,
-    DflashDraftProposal, DflashDraftSampling, DflashGpuState, DflashTreeCandidates,
+    DflashDraftProposal, DflashDraftSampling, DflashGpuState, DflashRingSnapshot,
+    DflashTreeCandidates,
     build_w8a8_prefill_trace, load_default_registry, muse_flash_attn2_enabled,
     muse_prefill_w8a8_enabled, muse_split_kv_enabled, muse_split_kv_enabled_from,
     muse_w8a8_two_stream_budget_ok, muse_w8a8_two_stream_enabled,

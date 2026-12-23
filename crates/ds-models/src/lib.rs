@@ -7,6 +7,7 @@ pub mod engine;
 pub mod guards;
 pub mod models;
 pub mod online_collect;
+pub mod ram_kv_cache;
 pub mod spec_decode;
 
 pub use engine::{

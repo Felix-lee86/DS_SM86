@@ -5125,11 +5125,18 @@ impl<'a> MuseGpuSession<'a> {
                     && (committed <= cfg.near_cells || bindings.far_stage != 0)
             }
         };
+        // 긴 컨텍스트(16K+) Prefix/RAM 캐시 히트 후 소배치(2..=16) Global 프리필은
+        // FA2(4~8 CTA)보다 16-way split-KV MMA(최대 512 CTA + AttnGate 직접 병합)가 압도적으로 빠르다.
+        let prefill_long_global_splitkv = rows > 1
+            && !trace.uses_m17_verify
+            && !trace.uses_tree_mask
+            && matches!(kind, MuseLayerKind::GlobalNoPe)
+            && committed >= 16_384;
         muse_attn_mma_enabled()
             && kv_ok
             && rows >= 1
             && rows as usize <= ATTN_SPLITKV_MAX_ROWS
-            && (rows == 1 || trace.uses_m17_verify)
+            && (rows == 1 || trace.uses_m17_verify || prefill_long_global_splitkv)
             && cfg.head_dim == 128
             && cfg.num_kv_heads > 0
             && cfg.num_q_heads == cfg.num_kv_heads * 16
@@ -6814,7 +6821,9 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut words, 13, cell_bytes);
             }
             MuseStepTag::GlobalAttn => {
-                if trace.valid_rows > 1 {
+                if trace.valid_rows > 1
+                    && !self.mma_attention_ok(kind, trace, start_pos, bindings, cfg)
+                {
                     if muse_flash_attn2_enabled() {
                         match self.try_launch_flash_attn2(kind, trace, start_pos, bindings, cfg) {
                             Ok(true) => return Ok(()),
@@ -7212,6 +7221,22 @@ enum CommitPathSelection<'x> {
 ///
 /// 타깃 52층에서 캡처한 `target_layers` [1,13,25,37,49] 은닉 상태는
 /// `captured_rows`/`capture_mask`로 추적하며, 커밋 시에만 링에 반영한다.
+/// 호스트 RAM KV 캐시에 보관하는 DFlash2 5층 링 스냅샷.
+#[derive(Debug, Clone)]
+pub struct DflashRingSnapshot {
+    pub ring_k: Vec<u8>,
+    pub ring_v: Vec<u8>,
+    pub ring_from: i64,
+    pub ring_end: i64,
+}
+
+impl DflashRingSnapshot {
+    /// 스냅샷이 점유하는 총 바이트 수.
+    pub fn byte_len(&self) -> usize {
+        self.ring_k.len().saturating_add(self.ring_v.len())
+    }
+}
+
 pub struct DflashGpuState<'a> {
     weights: DflashVramWeights<'a>,
     /// FITQ 드래프터 모드 가중치(있으면 NVFP4 대신 fitq_sm86 커널 사용).
@@ -7399,6 +7424,91 @@ impl<'a> DflashGpuState<'a> {
     /// 현재 링이 보유한 유효 위치 구간 `[from, end)`.
     pub fn ring_range(&self) -> (i64, i64) {
         (self.ring_from, self.ring_end)
+    }
+
+    /// DFlash2 5층 링 버퍼(`ring_k`, `ring_v`)를 호스트 RAM으로 D2H 스냅샷한다.
+    ///
+    /// 호출 전후에 세션 스트림을 동기화해 일관된 스냅샷을 보장한다.
+    pub fn snapshot_ring(
+        &self,
+        session: &MuseGpuSession<'_>,
+    ) -> Result<DflashRingSnapshot, MuseExecError> {
+        let total_bytes = usize::try_from(
+            u64::from(crate::dflash_weights::DFLASH_LAYERS)
+                .checked_mul(self.layout.ring_layer_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 링 크기 오버플로".into()))?,
+        )
+        .map_err(|_| MuseExecError::InvalidConfig("DFlash 링 크기 usize 초과".into()))?;
+        let base = self.scratch.as_raw();
+        let k_ptr = base
+            .checked_add(self.layout.ring_k)
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash ring_k 포인터 오버플로".into()))?;
+        let v_ptr = base
+            .checked_add(self.layout.ring_v)
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash ring_v 포인터 오버플로".into()))?;
+        let mut ring_k = vec![0u8; total_bytes];
+        let mut ring_v = vec![0u8; total_bytes];
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        session
+            .driver
+            .memcpy_d2h_async_at(&mut ring_k, k_ptr, session.stream())?;
+        session
+            .driver
+            .memcpy_d2h_async_at(&mut ring_v, v_ptr, session.stream())?;
+        session.synchronize()?;
+        Ok(DflashRingSnapshot {
+            ring_k,
+            ring_v,
+            ring_from: self.ring_from,
+            ring_end: self.ring_end,
+        })
+    }
+
+    /// 호스트 RAM 스냅샷에서 DFlash2 5층 링 버퍼를 VRAM으로 H2D 복원하고 `rewind_pos`로 되감는다.
+    pub fn restore_ring(
+        &mut self,
+        session: &MuseGpuSession<'_>,
+        snap: &DflashRingSnapshot,
+        rewind_pos: u32,
+    ) -> Result<bool, MuseExecError> {
+        let pos = i64::from(rewind_pos);
+        if pos < snap.ring_from || pos > snap.ring_end {
+            return Ok(false);
+        }
+        let expected_bytes = usize::try_from(
+            u64::from(crate::dflash_weights::DFLASH_LAYERS)
+                .checked_mul(self.layout.ring_layer_bytes)
+                .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 링 크기 오버플로".into()))?,
+        )
+        .map_err(|_| MuseExecError::InvalidConfig("DFlash 링 크기 usize 초과".into()))?;
+        if snap.ring_k.len() != expected_bytes || snap.ring_v.len() != expected_bytes {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "DFlash 링 스냅샷 크기 불일치: k={} v={} expected={expected_bytes}",
+                snap.ring_k.len(),
+                snap.ring_v.len()
+            )));
+        }
+        let base = self.scratch.as_raw();
+        let k_ptr = base
+            .checked_add(self.layout.ring_k)
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash ring_k 포인터 오버플로".into()))?;
+        let v_ptr = base
+            .checked_add(self.layout.ring_v)
+            .ok_or_else(|| MuseExecError::InvalidConfig("DFlash ring_v 포인터 오버플로".into()))?;
+        session.driver.ctx_set_current(session.context as CUcontext)?;
+        session
+            .driver
+            .memcpy_h2d_async_at(k_ptr, &snap.ring_k, session.stream())?;
+        session
+            .driver
+            .memcpy_h2d_async_at(v_ptr, &snap.ring_v, session.stream())?;
+        self.ring_from = snap.ring_from;
+        self.ring_end = pos;
+        self.captured_rows = 0;
+        self.capture_mask = 0;
+        self.prefill_rows = 0;
+        self.prefill_mask = 0;
+        Ok(true)
     }
 
     /// 그래프 캡처 시점에 기록된 탭 캡처 상태 스냅샷 `(rows, mask)`.
