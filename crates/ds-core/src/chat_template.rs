@@ -118,6 +118,7 @@ pub struct MuseGlimmerOutputParser {
     buf: String,
     hints: crate::glimmer_tools::SchemaHints,
     calls: Vec<crate::glimmer_tools::ParsedToolCall>,
+    tool_had_invoke: bool,
 }
 
 impl MuseGlimmerOutputParser {
@@ -149,6 +150,7 @@ impl MuseGlimmerOutputParser {
             buf: String::new(),
             hints: Default::default(),
             calls: Vec::new(),
+            tool_had_invoke: false,
         }
     }
 
@@ -167,7 +169,7 @@ impl MuseGlimmerOutputParser {
         match self.state {
             ParserState::Body => {
                 if self.is_tool() {
-                    self.calls.extend(crate::glimmer_tools::parse_atem_calls(&buf, &self.hints));
+                    self.emit_unwrapped_tool(&buf, &mut out);
                 } else if !buf.is_empty() {
                     let channel = self.channel();
                     push_delta(&mut out, channel, buf);
@@ -194,6 +196,19 @@ impl MuseGlimmerOutputParser {
         } else {
             OutputChannel::Content
         }
+    }
+
+    fn emit_unwrapped_tool(&mut self, body: &str, out: &mut Vec<ChannelDelta>) {
+        if self.tool_had_invoke || !body.trim_start().starts_with("<atem:parameter")
+            || !body.trim_end().ends_with("</atem:parameter>") { return; }
+        let wrapped = format!("<atem:invoke name=\"{}\">{body}</atem:invoke>", crate::glimmer_tools::esc_attr(&self.recipient));
+        let calls = crate::glimmer_tools::parse_atem_calls(&wrapped, &self.hints);
+        for call in &calls {
+            let value = serde_json::json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments_json()}});
+            out.push(ChannelDelta { channel: OutputChannel::Tool, text: value.to_string() });
+        }
+        self.calls.extend(calls);
+        self.tool_had_invoke = true;
     }
 
     fn drain(&mut self, out: &mut Vec<ChannelDelta>) {
@@ -242,6 +257,7 @@ impl MuseGlimmerOutputParser {
             let head = self.buf[..pos].to_string();
             let after = self.buf[pos + MESSAGE.len()..].to_string();
             self.recipient = parse_header_recipient(&head);
+            self.tool_had_invoke = false;
             self.buf = after;
             self.state = ParserState::Body;
             return true;
@@ -268,10 +284,13 @@ impl MuseGlimmerOutputParser {
                     out.push(ChannelDelta { channel: OutputChannel::Tool, text: value.to_string() });
                 }
                 self.calls.extend(calls);
+                self.tool_had_invoke = true;
                 return true;
             }
             for marker in [EOM, EOT, START] {
                 if let Some(i) = self.buf.find(marker) {
+                    let body = self.buf[..i].to_string();
+                    self.emit_unwrapped_tool(&body, out);
                     self.buf.drain(..i + marker.len());
                     self.recipient.clear();
                     self.state = if marker == EOT { ParserState::Done } else { ParserState::Header };
@@ -420,6 +439,20 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls[0].text.contains("서울 & 부산"));
         assert!(out.iter().filter(|d| d.channel == OutputChannel::Content).all(|d| !d.text.contains("atem")));
+    }
+
+    #[test]
+    fn 래퍼_없는_모델_도구_출력도_수신자와_함께_해석한다() {
+        let mut parser = MuseGlimmerOutputParser::new(true);
+        let raw = " to=get_weather<|message|><atem:parameter name=\"city\">서울</atem:parameter>";
+        let mut deltas = parser.feed(raw);
+        assert!(deltas.is_empty());
+        deltas.extend(parser.finish());
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].channel, OutputChannel::Tool);
+        let call: serde_json::Value = serde_json::from_str(&deltas[0].text).unwrap();
+        assert_eq!(call["function"]["name"], "get_weather");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(call["function"]["arguments"].as_str().unwrap()).unwrap()["city"], "서울");
     }
 
     fn collect(parser: &mut MuseGlimmerOutputParser, raw: &str, step: usize) -> (String, String) {
