@@ -1489,7 +1489,8 @@ fa2_sparse_screen_blocks_kernel(
     const int32_t t = lane & 3;
     const int32_t q_head = kv_head * group + static_cast<int32_t>(blockIdx.z) * FA2_I8_WARPS + warp;
     const bool active = q_head < (kv_head + 1) * group && q_head < num_q_heads;
-    const int32_t q_row_base = static_cast<int32_t>(blockIdx.x) * FA2_BR;
+    // 64토큰(4개 16-행 타일) 단위로 4토큰 간격 16행을 샘플링해 스크리닝 비용을 4배 절감한다.
+    const int32_t q_row_base = static_cast<int32_t>(blockIdx.x) * (FA2_BR * 4);
     if (q_row_base >= rows) return;
 
     const int32_t cta_id = (static_cast<int32_t>(blockIdx.z) * num_kv_heads + kv_head)
@@ -1497,8 +1498,8 @@ fa2_sparse_screen_blocks_kernel(
     uint16_t* dst_keep = keep_blocks + static_cast<int64_t>(cta_id) * FA2_SPARSE_MAX_KEEP;
 
     {
-        const int32_t qr0 = q_row_base + g;
-        const int32_t qr1 = qr0 + 8;
+        const int32_t qr0 = q_row_base + g * 4;
+        const int32_t qr1 = qr0 + 32;
         const int64_t qb0 = (static_cast<int64_t>(qr0) * num_q_heads + q_head) * FA2_HEAD_DIM;
         const int64_t qb1 = (static_cast<int64_t>(qr1) * num_q_heads + q_head) * FA2_HEAD_DIM;
         auto f4max = [](float4 v) {
@@ -1552,7 +1553,7 @@ fa2_sparse_screen_blocks_kernel(
     }
 
     if (threadIdx.x == 0) {
-        const int32_t last_row = (q_row_base + FA2_BR - 1 < rows) ? (q_row_base + FA2_BR - 1) : (rows - 1);
+        const int32_t last_row = (q_row_base + FA2_BR * 4 - 1 < rows) ? (q_row_base + FA2_BR * 4 - 1) : (rows - 1);
         const int32_t max_qp = start_pos + last_row;
         const int32_t avail = committed + rows;
         const int32_t khi = (max_qp >= avail) ? (avail - 1) : max_qp;
@@ -1775,8 +1776,10 @@ flash_attn2_prefill_i8_gather_kernel(
     if (q_row_base >= rows) return;
 
     if (threadIdx.x < FA2_SPARSE_MAX_KEEP) {
+        const int32_t screen_gx = (static_cast<int32_t>(gridDim.x) + 3) >> 2;
+        const int32_t screen_bx = static_cast<int32_t>(blockIdx.x) >> 2;
         const int32_t cta_id = (static_cast<int32_t>(blockIdx.z) * num_kv_heads + kv_head)
-            * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);
+            * screen_gx + screen_bx;
         sKeep[threadIdx.x] = keep_blocks[static_cast<int64_t>(cta_id) * FA2_SPARSE_MAX_KEEP + threadIdx.x];
     }
     if (threadIdx.x == 0) {

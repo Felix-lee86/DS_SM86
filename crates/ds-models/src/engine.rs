@@ -644,7 +644,7 @@ impl InferenceEngine {
             verifier: SpeculativeVerifier::new(SamplerConfig::default()),
             model_sampler: ContractSampler::default(),
             max_new_tokens: 16,
-            prefill_chunk_tokens: 2048,
+            prefill_chunk_tokens: 4096,
             stop_sequences: Vec::new(),
             debug_logits_logged: false,
             spec_debug_windows: 0,
@@ -1662,14 +1662,28 @@ impl InferenceEngine {
                     if position >= 16_384 && remaining <= 64 {
                         batch_rows = batch_rows.min(ATTN_SPLITKV_MAX_ROWS);
                     }
+                    // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(160 MiB~)를 쓰므로
+                    // 마지막 2048토큰 캡처 구간만 배치 크기를 2048 이하로 맞춘다.
+                    let capture_dflash =
+                        position.saturating_add(batch_rows.min(remaining) as u32) > dflash_capture_from;
+                    if capture_dflash {
+                        if position < dflash_capture_from {
+                            let pre_gap = (dflash_capture_from - position) as usize;
+                            batch_rows = batch_rows.min(pre_gap.max(2));
+                        } else {
+                            batch_rows = batch_rows.min(2048);
+                        }
+                    }
                     let rows = batch_rows.min(remaining);
+                    let batch_captures_dflash =
+                        position.saturating_add(rows as u32) > dflash_capture_from;
                     run_muse_gpu_prefill_batch(
                         gpu,
                         plan,
                         &chunk_tokens[offset..offset + rows],
                         position,
                         is_final_chunk && rows == remaining,
-                        position.saturating_add(rows as u32) > dflash_capture_from,
+                        batch_captures_dflash,
                         sampler_cfg,
                     )?;
                     offset += rows;
@@ -2224,7 +2238,6 @@ fn compose_layer_bindings(
     let positions_off = take(rows * 4)?;
     let ancestor_off = take(rows * 4)?;
     let attn_norm_in_off = take(hidden * 4 * rows)?;
-    let attn_norm_out_off = take(hidden * 2 * rows)?;
     let q_rope_in_off = take(q_dim * 4 * rows)?;
     let q_rope_out_off = take(q_dim * 4 * rows)?;
     let k_rope_in_off = take(kv_dim * 4 * rows)?;
@@ -2233,15 +2246,9 @@ fn compose_layer_bindings(
     let attn_gate_out_off = take(q_dim * 4 * rows)?;
     let attn_out_off = take(q_dim * 4 * rows)?;
     let ffn_norm_in_off = take(hidden * 4 * rows)?;
-    let ffn_norm_q_off = take(hidden * 2 * rows)?;
     let rope_table_off = take(64 * 8 * rows)?;
-    // 투영과 잔차는 FP32, GEMV 입력 활성화는 BF16이다.
-    let gate_i32_off = take(intermediate * 4 * rows)?;
-    let up_i32_off = take(intermediate * 4 * rows)?;
-    // SwiGLU 출력은 intermediate 폭의 BF16이다(기존 hidden 크기는 underflow 원인).
-    let swiglu_out_off = take(intermediate * 2 * rows)?;
 
-    // W8A8 cuBLASLt 프리필 스크래치: 투영 전체 INT8 가중치 + INT8 활성 + INT32 출력.
+    // W8A8/FITQ cuBLAS 프리필 스크래치: INT8 가중치 + INT8 활성 + INT32 출력 2슬롯.
     let qgkv_rows = 2 * q_dim + 2 * kv_dim;
     let max_n = intermediate.max(qgkv_rows).max(hidden);
     let max_k = intermediate.max(hidden).max(q_dim);
@@ -2272,19 +2279,18 @@ fn compose_layer_bindings(
     let w8a8_act_scale_off = take(m_cap * 4)?;
     let w8a8_out_i32_off = take(m_cap * max_n * 4)?;
     let w8a8_out2_i32_off = take(m_cap * max_n * 4)?;
+    // FITQ-only 엔진은 FFN 직결 커널과 고속 norm 융합을 쓰므로 중복 FP32/BF16 버퍼를
+    // w8a8_out_i32/w8a8_out2_i32와 안전 공유해 M=4096에서도 VRAM 증가를 최소화한다.
+    let (attn_norm_out_off, ffn_norm_q_off, gate_i32_off, up_i32_off, swiglu_out_off) = (
+        w8a8_out_i32_off,
+        w8a8_out_i32_off,
+        w8a8_out_i32_off,
+        w8a8_out2_i32_off,
+        w8a8_out_i32_off,
+    );
     let w8a8_workspace_off = take(MUSE_W8A8_WORKSPACE_BYTES)?;
-    let w8a8_residual_backup_off = if weight_binding.fitq_enabled {
-        None
-    } else {
-        Some(take(
-            hidden
-                .checked_mul(4)
-                .and_then(|v| v.checked_mul(rows))
-                .ok_or_else(|| {
-                    EngineError::InvalidConfig("Muse W8A8 잔차 백업 크기 오버플로".into())
-                })?,
-        )?)
-    };
+    // FITQ-only 엔진은 레거시 NVFP4 W8A8 잔차 롤백 버퍼를 사용하지 않는다.
+    let w8a8_residual_backup_off: Option<u64> = None;
     let attn_splitkv_scratch_off = take(ATTN_SPLITKV_SCRATCH_BYTES)?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
@@ -2952,19 +2958,24 @@ fn run_muse_gpu_prefill_batch(
 
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
         .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
+    for layer in 1..MUSE_NUM_LAYERS {
+        layer_bindings[layer as usize] = compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
+    }
+    // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
+    gpu.session.link_fitq_graph_layers(&mut layer_bindings);
+    // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2048행=156MiB)와 겹치지 않도록
+    // w8a8_out2_i32(312MiB)의 160MiB 오프셋 후반부를 사용한다(추가 VRAM 0 B).
+    let dflash_concat_buf = bindings0.w8a8_out2_i32 + 160 * 1024 * 1024;
     for layer in 0..MUSE_NUM_LAYERS {
         let layer_plan = MuseLayerPlan::from_index(layer);
-        let bindings = if layer == 0 {
-            bindings0
-        } else {
-            compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?
-        };
+        let bindings = &layer_bindings[layer as usize];
         gpu.session
             .launch_prefill_layer_batch(
                 layer_plan.kind,
                 start_pos,
                 rows_u32,
-                &bindings,
+                bindings,
                 cell_bytes,
             )
             .map_err(|err| {
@@ -2976,12 +2987,12 @@ fn run_muse_gpu_prefill_batch(
                 layer,
                 rows_u32,
                 bindings0.attn_norm_in,
-                bindings0.w8a8_out2_i32,
+                dflash_concat_buf,
             );
         }
     }
     if capture_dflash {
-        commit_dflash_prefill_rows(gpu, start_pos, rows_u32, bindings0.w8a8_out2_i32)?;
+        commit_dflash_prefill_rows(gpu, start_pos, rows_u32, dflash_concat_buf)?;
     }
 
     if !last_batch {
@@ -5181,7 +5192,7 @@ mod tests {
         assert!(!muse_batch_prefill_eligible(1, true));
         assert!(!muse_batch_prefill_eligible(16, false));
         assert!(!muse_batch_prefill_eligible(0, true));
-        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 2048);
+        assert_eq!(MUSE_PREFILL_BATCH_ROWS, 4096);
         assert_eq!(MUSE_PREFILL_MIN_BATCH_TOKENS, 2);
     }
 
