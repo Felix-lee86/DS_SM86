@@ -4,10 +4,16 @@
 
 use crate::muse_gpu_exec::MUSE_PREFILL_BATCH_ROWS;
 
-/// 저-VRAM 모드로 간주하는 예산 상한(MiB).
-pub const LOW_VRAM_MAX_BUDGET_MIB: u32 = 12_288;
-/// 저-VRAM 모드 기본 프리필 스크래치 행 수.
-pub const LOW_VRAM_DEFAULT_PREFILL_ROWS: u32 = 1024;
+/// 저-VRAM 모드로 간주하는 예산 상한(MiB, 16GB 카드 포함).
+pub const LOW_VRAM_MAX_BUDGET_MIB: u32 = 18_432;
+/// 12GB급 예산(<=)의 기본값 경계: 이 이하면 DDTree off·행 512·Near 16K.
+pub const LOW_VRAM_12G_MAX_MIB: u32 = 12_288;
+/// 12GB급 기본 프리필 스크래치 행 수 / Near KV 셀 수.
+pub const LOW_VRAM_12G_ROWS: u32 = 512;
+pub const LOW_VRAM_12G_NEAR_CELLS: u32 = 16_384;
+/// 16GB급 기본 프리필 스크래치 행 수 / Near KV 셀 수.
+pub const LOW_VRAM_16G_ROWS: u32 = 2048;
+pub const LOW_VRAM_16G_NEAR_CELLS: u32 = 65_536;
 const MIB: u64 = 1024 * 1024;
 /// DFlash2 5탭 누적 버퍼를 `w8a8_out2_i32` 안에 두는 기본 오프셋(24GB 모드, 4096행 기준).
 const NORMAL_DFLASH_CONCAT_OFFSET: u64 = 182 * MIB;
@@ -25,13 +31,20 @@ pub fn low_vram_budget_mib() -> Option<u32> {
 
 /// 프리필 스크래치 행 용량. 24GB 모드는 `MUSE_PREFILL_BATCH_ROWS`(4096) 고정.
 pub fn scratch_rows_for(budget: Option<u32>, prefill_rows_env: Option<&str>) -> u32 {
-    if budget.is_none() {
+    let Some(b) = budget else {
         return MUSE_PREFILL_BATCH_ROWS;
-    }
+    };
+    let default_rows = if b <= LOW_VRAM_12G_MAX_MIB { LOW_VRAM_12G_ROWS } else { LOW_VRAM_16G_ROWS };
     prefill_rows_env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|v| v.clamp(32, MUSE_PREFILL_BATCH_ROWS))
-        .unwrap_or(LOW_VRAM_DEFAULT_PREFILL_ROWS)
+        .unwrap_or(default_rows)
+}
+
+/// 저-VRAM 12GB급(`예산 <= 12288`)에서는 DDTree 기본 off(드래프터 selector 코드북 201 MiB 미적재).
+/// `DS_DDTREE`를 명시하면 항상 그 값을 따른다.
+pub fn ddtree_default_off() -> bool {
+    low_vram_budget_mib().map_or(false, |b| b <= LOW_VRAM_12G_MAX_MIB)
 }
 
 /// 현재 프로세스 환경 기준 프리필 스크래치 행 용량.
@@ -77,6 +90,7 @@ mod tests {
         assert_eq!(parse_low_vram_budget(None), None);
         assert_eq!(parse_low_vram_budget(Some("11264")), Some(11264));
         assert_eq!(parse_low_vram_budget(Some("12288")), Some(12288));
+        assert_eq!(parse_low_vram_budget(Some("15360")), Some(15360));
         assert_eq!(parse_low_vram_budget(Some("22500")), None);
         assert_eq!(parse_low_vram_budget(Some("0")), None);
         assert_eq!(parse_low_vram_budget(Some("abc")), None);
@@ -86,7 +100,8 @@ mod tests {
     fn scratch_rows_default_unchanged() {
         assert_eq!(scratch_rows_for(None, None), 4096);
         assert_eq!(scratch_rows_for(None, Some("1024")), 4096);
-        assert_eq!(scratch_rows_for(Some(11264), None), 1024);
+        assert_eq!(scratch_rows_for(Some(11264), None), 512);
+        assert_eq!(scratch_rows_for(Some(15360), None), 2048);
         assert_eq!(scratch_rows_for(Some(11264), Some("2048")), 2048);
         assert_eq!(scratch_rows_for(Some(11264), Some("8")), 32);
         assert_eq!(scratch_rows_for(Some(11264), Some("99999")), 4096);

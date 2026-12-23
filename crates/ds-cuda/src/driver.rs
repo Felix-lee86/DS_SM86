@@ -145,10 +145,12 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 33] = [
+pub const REQUIRED_SYMBOLS: [&str; 35] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
+    "cuDeviceTotalMem_v2",
+    "cuDeviceGetAttribute",
     "cuDeviceGetUuid",
     "cuDevicePrimaryCtxRetain",
     "cuCtxSetCurrent",
@@ -184,6 +186,8 @@ pub const REQUIRED_SYMBOLS: [&str; 33] = [
 type FnCuInit = unsafe extern "C" fn(c_uint) -> CUresult;
 type FnCuDeviceGetCount = unsafe extern "C" fn(*mut c_int) -> CUresult;
 type FnCuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult;
+type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CUdevice) -> CUresult;
+type FnCuDeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult;
 type FnCuDeviceGetUuid = unsafe extern "C" fn(*mut CuUuid, CUdevice) -> CUresult;
 type FnCuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(CUdevice) -> CUresult;
@@ -238,6 +242,8 @@ struct DriverSymbols {
     cu_device_get_count: FnCuDeviceGetCount,
     cu_device_get: FnCuDeviceGet,
     cu_device_get_uuid: FnCuDeviceGetUuid,
+    cu_device_total_mem_v2: FnCuDeviceTotalMem,
+    cu_device_get_attribute: FnCuDeviceGetAttribute,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
@@ -288,6 +294,8 @@ impl DriverSymbols {
                 FnCuDeviceGetCount
             ),
             cu_device_get: load_symbol!(library, "cuDeviceGet", FnCuDeviceGet),
+            cu_device_total_mem_v2: load_symbol!(library, "cuDeviceTotalMem_v2", FnCuDeviceTotalMem),
+            cu_device_get_attribute: load_symbol!(library, "cuDeviceGetAttribute", FnCuDeviceGetAttribute),
             cu_device_get_uuid: load_symbol!(
                 library,
                 "cuDeviceGetUuid",
@@ -491,6 +499,26 @@ impl CudaDriver {
             unsafe { (self.symbols.cu_device_get)(&mut device, ordinal) },
         )?;
         Ok(device)
+    }
+
+    /// `cuDeviceTotalMem_v2` — 디바이스 전체 메모리(MiB, 컨텍스트 없이 조회 가능).
+    pub fn device_total_mem_mib(&self, device: CUdevice) -> CudaResult<u32> {
+        let mut bytes: usize = 0;
+        check(
+            "cuDeviceTotalMem_v2",
+            unsafe { (self.symbols.cu_device_total_mem_v2)(&mut bytes, device) },
+        )?;
+        Ok((bytes / (1024 * 1024)) as u32)
+    }
+
+    /// `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT=16)` — SM 개수.
+    pub fn device_sm_count(&self, device: CUdevice) -> CudaResult<u32> {
+        let mut value: c_int = 0;
+        check(
+            "cuDeviceGetAttribute",
+            unsafe { (self.symbols.cu_device_get_attribute)(&mut value, 16, device) },
+        )?;
+        Ok(value.max(0) as u32)
     }
 
     /// `cuDeviceGetUuid` — 디바이스 UUID 16바이트.
@@ -1265,7 +1293,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 33);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 35);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

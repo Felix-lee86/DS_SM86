@@ -42,9 +42,14 @@ pub fn ddtree_enabled_from(raw: Option<&str>) -> bool {
     )
 }
 
-/// `DS_DDTREE` 환경변수(기본 ON, `0`이면 기존 M=16 직선 체인 폴백).
+/// `DS_DDTREE` 환경변수(기본 ON, 저-VRAM 12GB급은 기본 OFF, `0`이면 기존 M=16 직선 체인 폴백).
 pub fn ddtree_enabled() -> bool {
-    ddtree_enabled_from(std::env::var("DS_DDTREE").ok().as_deref())
+    let raw = std::env::var("DS_DDTREE").ok();
+    // 저-VRAM(예산 <= 12288) 미지정 시 기본 off: selector 코드북(201 MiB)을 적재하지 않는다.
+    if raw.is_none() && ds_cuda::ddtree_default_off() {
+        return false;
+    }
+    ddtree_enabled_from(raw.as_deref())
 }
 
 /// 드래프터가 깊이별로 제안한 후보 토큰 1개.

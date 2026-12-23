@@ -1625,6 +1625,8 @@ async fn main() {
         println!("{USAGE}");
         return;
     }
+    // GPU 자동 감지 → 미지정 환경변수만 등급별 기본값으로 채운다(24GB+는 무변경, 사용자 값 우선).
+    let _ = ds_cuda::gpu_profile::apply_from_env();
     let cfg = match resolve_config(&cli) {
         Ok(v) => v,
         Err(e) => {

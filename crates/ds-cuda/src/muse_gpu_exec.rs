@@ -8096,6 +8096,12 @@ impl<'a> DflashGpuState<'a> {
         let draft_cfg_dev = driver.mem_alloc(20)?;
         let draft_params_dev = driver.mem_alloc(DFLASH_DRAFT_PARAMS_BYTES)?;
         let compat_dev = driver.mem_alloc(DFLASH_COMPAT_MAX_BYTES)?;
+        if fitq.selector_pred == 0 {
+            // selector 코드북 미적재(저-VRAM, DDTree off): 호환성 점수는 0으로 고정해 Top-1 경로를 쓴다.
+            let zero_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            driver.memcpy_h2d_async(&compat_dev, &vec![0u8; DFLASH_COMPAT_MAX_BYTES], &zero_stream)?;
+            zero_stream.synchronize()?;
+        }
         // FITQ 스크래치: 최대 32행 × K(33280) int8 + 스칼라 + 5탭 BF16 concat.
         let max_rows = DFLASH_CAPTURE_ROWS;
         let max_k = 5 * layout.hidden;
@@ -9570,7 +9576,7 @@ impl<'a> DflashGpuState<'a> {
                 Self::launch_dflash(session, MuseKernelId::DflashSelectorTopK, [rh as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
             }
         }
-        {
+        if fitq.selector_pred != 0 {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.sel_f32));
             set_ptr(&mut w, 1, fitq.selector_pred);

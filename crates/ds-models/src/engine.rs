@@ -396,7 +396,13 @@ impl MuseGpuState {
             .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
         mark("타깃 적재 후");
         let drafter_weights = match drafter {
-            Some(df) => match ds_cuda::FitqDrafterWeights::load(driver, context, df) {
+            Some(df) => match ds_cuda::FitqDrafterWeights::load(
+                driver,
+                context,
+                df,
+                ddtree_enabled(),
+                low_vram.is_some(),
+            ) {
                 Ok(w) => Some(w),
                 Err(err) => {
                     eprintln!("[dflash-fallback] FITQ 드래프터 적재 실패, 폴백: {err}");
