@@ -254,3 +254,14 @@ fn model_arch_prefill_decode_reset_flow() {
     MuseGlimmer::reset_session(&mut state).unwrap();
     assert_eq!(state.committed_kv_len, 0);
 }
+
+#[test]
+fn workspace_bytes_for_rows_keeps_24g_and_shrinks_low_vram() {
+    use super::plan::{workspace_bytes_for_rows, GRAPH_WORKSPACE_BYTES, MIB};
+    let meta = MuseMeta::from_static().unwrap();
+    // 24GB 모드(4096행)는 기존 상수 그대로.
+    assert_eq!(workspace_bytes_for_rows(&meta, 4096), GRAPH_WORKSPACE_BYTES);
+    // 저-VRAM(1024행)은 큰 폭으로 작아지되 0이 아니다.
+    let low = workspace_bytes_for_rows(&meta, 1024);
+    assert!(low > 100 * MIB && low < 600 * MIB, "low={} MiB", low / MIB);
+}

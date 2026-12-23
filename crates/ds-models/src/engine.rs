@@ -184,6 +184,33 @@ struct VisionState {
     max_tokens: usize,
 }
 
+/// 저-VRAM 단일 슬롯 모드의 출력 토큰 상한(패치 2048개 = 토큰 512).
+const VISION_LOW_VRAM_MAX_TOKENS: usize = 512;
+
+/// 현재 프리필 스크래치 포인터로 비전 스크래치 분할을 계산한다(레이어 0 바인딩 기준).
+fn vision_scratch_plan(
+    gpu: &MuseGpuState,
+    plan: &MuseExecutionPlan,
+) -> Result<ds_cuda::vision::VisionScratchPlan> {
+    let regions = gpu
+        .executor
+        .arena()
+        .regions()
+        .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+    let bases = MuseArenaBases {
+        kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+        scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+        pinned: gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64),
+    };
+    let b0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+    Ok(ds_cuda::vision::plan_vision_scratch(
+        b0.attn_norm_in,
+        b0.w8a8_out_i32,
+        b0.w8a8_out2_i32,
+        b0.w8a8_workspace,
+    ))
+}
+
 /// `DS_VISION_MAX_TOKENS`(기본 1024, 1..=4096 클램프).
 pub fn vision_max_tokens_from(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -372,11 +399,37 @@ impl MuseGpuState {
         // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
         let driver: &'static CudaDriver =
             unsafe { &*(self.executor.driver() as *const CudaDriver) };
-        let embed_on_host = std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+        // 저-VRAM(DS_VRAM_BUDGET_MIB<=12288)이면 2.5 GiB 임베딩을 Host RAM에 강제 상주시킨다.
+        let low_vram = ds_cuda::low_vram_budget_mib();
+        let embed_on_host = low_vram.is_some()
+            || std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+        // 저-VRAM 진단: 가중치 적재 전 기준 사용량(CUDA 컨텍스트·모듈·cuBLAS 등)
+        let base_used_mib = if low_vram.is_some() {
+            driver
+                .mem_get_info()
+                .map(|(f, t)| t.saturating_sub(f) as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let mark = |label: &str| {
+            if low_vram.is_some() {
+                if let Ok((f, t)) = driver.mem_get_info() {
+                    eprintln!("[low-vram] {label}: 사용 {:.0} MiB", t.saturating_sub(f) as f64 / 1048576.0);
+                }
+            }
+        };
         let fitq = FitqVramWeights::load(driver, context, target, embed_on_host)
             .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
+        mark("타깃 적재 후");
         let drafter_weights = match drafter {
-            Some(df) => match ds_cuda::FitqDrafterWeights::load(driver, context, df) {
+            Some(df) => match ds_cuda::FitqDrafterWeights::load(
+                driver,
+                context,
+                df,
+                ddtree_enabled(),
+                low_vram.is_some(),
+            ) {
                 Ok(w) => Some(w),
                 Err(err) => {
                     eprintln!("[dflash-fallback] FITQ 드래프터 적재 실패, 폴백: {err}");
@@ -386,6 +439,7 @@ impl MuseGpuState {
             None => None,
         };
 
+        mark("드래프터 적재 후");
         let config = muse_arena_config(0, &memory)?;
         let budget = memory.budget;
         let mut arena = GenerationArena::new(config);
@@ -439,11 +493,13 @@ impl MuseGpuState {
         let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
             .map_err(|_| "FITQ 로짓 원소 수 usize 초과".to_string())?;
 
+        mark("KV풀·스크래치·로짓 할당 후");
         *self.executor.arena_mut() = arena;
         let head = fitq.lm_head;
         self.session
             .configure_fitq(head)
             .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
+        mark("세션 configure_fitq 후");
         let fitq_vram = fitq.vram_bytes;
         let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
         let dflash = match drafter_weights {
@@ -469,6 +525,26 @@ impl MuseGpuState {
         self.logits_host = vec![0.0f32; logits_host_len];
         self.precomputed_token = None;
         let _ = meta;
+        // 하드 가드: 저-VRAM 예산 초과 시 기동을 거부한다(디바이스 사용량 = total - free).
+        if let Some(budget_mib) = low_vram {
+            driver
+                .ctx_set_current(context)
+                .map_err(|err| format!("저-VRAM 가드 컨텍스트 설정 실패: {err}"))?;
+            let (free, total) = driver
+                .mem_get_info()
+                .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
+            let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[low-vram] 예산 {budget_mib} MiB, 적재 전 기준 {base_used_mib:.0} MiB, 기동 직후 사용 {:.0} MiB (타깃 {:.0} + 드래프터 {:.0} + KV풀 {:.0} + 스크래치 {:.0}), 프리필 행 {}",
+                mib(total.saturating_sub(free)),
+                mib(fitq_vram),
+                mib(drafter_vram),
+                mib(regions.kv_pages.size),
+                mib(regions.scratch.size),
+                ds_cuda::muse_scratch_rows()
+            );
+            ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
+        }
         Ok(fitq_vram + drafter_vram)
     }
 }
@@ -950,15 +1026,28 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         let weights = ds_cuda::vision::VisionWeights::load(path)
             .map_err(|e| EngineError::Gpu(format!("비전 가중치 적재 실패: {e}")))?;
+        // 스크래치 분할(24GB=2슬롯 Ping-Pong / 저-VRAM=1슬롯 스트리밍)을 먼저 결정한다.
+        let ModelRuntime::Muse { plan, .. } = &self.runtime;
+        let sp = vision_scratch_plan(gpu, plan)?;
         let exec = gpu
             .session
-            .vision_open()
+            .vision_open(sp.slots)
             .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
+        let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
+        if sp.low_vram() {
+            let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
+            let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
+            eprintln!(
+                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, max_tokens {}→{} (가용 상한 {fit})",
+                sp.w_bytes, sp.act_bytes, max_tokens, max_tokens.min(cap)
+            );
+            max_tokens = max_tokens.min(cap);
+        }
         gpu.vision = Some(VisionState {
             weights,
             exec,
             norm: vision_norm_from(std::env::var("DS_VISION_NORM").ok().as_deref()),
-            max_tokens: vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref()),
+            max_tokens,
         });
         Ok(())
     }
@@ -989,22 +1078,8 @@ impl InferenceEngine {
                 "비전 모델이 로드되지 않아 이미지를 처리할 수 없습니다".into(),
             ));
         }
-        let regions = gpu
-            .executor
-            .arena()
-            .regions()
-            .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
-        let bases = MuseArenaBases {
-            kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
-            scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
-            pinned: gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64),
-        };
-        let b0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
-        // 활성화 = w8a8_out_i32 영역, 가중치 Ping-Pong = w8a8_out2_i32 영역(둘 다 프리필 스크래치).
-        let act = b0.w8a8_out_i32;
-        let wts = b0.w8a8_out2_i32;
-        let act_bytes = wts.saturating_sub(act);
-        let w_bytes = b0.w8a8_workspace.saturating_sub(wts);
+        let sp = vision_scratch_plan(gpu, plan)?;
+        let (act, act_bytes, wts, w_bytes) = (sp.act, sp.act_bytes, sp.wts, sp.w_bytes);
         let vision = gpu.vision.as_ref().expect("위에서 확인");
         let mut out = Vec::with_capacity(images.len());
         for img in images {
@@ -1015,7 +1090,12 @@ impl InferenceEngine {
                 )));
             }
             let n_patches = (h / 14) * (w / 14);
-            if ds_cuda::vision::vision_act_scratch_bytes(n_patches) > act_bytes {
+            let need = if sp.low_vram() {
+                ds_cuda::vision::vision_act_scratch_bytes_low(n_patches)
+            } else {
+                ds_cuda::vision::vision_act_scratch_bytes(n_patches)
+            };
+            if need > act_bytes {
                 return Err(EngineError::InvalidConfig(format!(
                     "이미지가 스크래치 한도를 초과({n_patches} 패치): DS_VISION_MAX_TOKENS를 낮추세요"
                 )));
@@ -1988,19 +2068,19 @@ impl InferenceEngine {
                     // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(182 MiB~)를 쓰므로
                     // 최대 2368행(Up 180.4 MiB + 5탭 130.0 MiB <= 312 MiB)까지 1청크로 처리해
                     // 마지막 꼬리 소청크(예: 18토큰)로 인한 30B 가중치 추가 스캔을 제거한다.
-                    const DFLASH_PREFILL_MAX_CHUNK: usize = 2368;
+                    let dflash_max_chunk: usize = 2368usize.min(ds_cuda::muse_scratch_rows() as usize);
                     let capture_dflash =
                         position.saturating_add(batch_rows.min(remaining) as u32) > dflash_capture_from;
                     if capture_dflash {
                         if position < dflash_capture_from {
                             let pre_gap = (dflash_capture_from - position) as usize;
-                            if remaining <= DFLASH_PREFILL_MAX_CHUNK {
+                            if remaining <= dflash_max_chunk {
                                 batch_rows = remaining;
                             } else {
                                 batch_rows = batch_rows.min(pre_gap.max(2));
                             }
                         } else {
-                            batch_rows = batch_rows.min(DFLASH_PREFILL_MAX_CHUNK);
+                            batch_rows = batch_rows.min(dflash_max_chunk);
                         }
                     }
                     let rows = batch_rows.min(remaining);
@@ -2998,7 +3078,7 @@ fn compose_layer_bindings(
     plan: &MuseExecutionPlan,
 ) -> Result<MuseLayerBindings> {
     let meta = &plan.meta;
-    let rows = u64::from(meta.spec_verify_rows.max(MUSE_PREFILL_BATCH_ROWS));
+    let rows = u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows()));
     let hidden = u64::from(meta.hidden_size);
     let intermediate = u64::from(meta.intermediate_size);
     // 실제 `.basalt` v2: Q 헤드 32 × 128 = 4096 (hidden 6656과 별개).
@@ -3059,6 +3139,10 @@ fn compose_layer_bindings(
         let elems = elems.ok_or_else(|| {
             EngineError::InvalidConfig(format!("Muse W8A8 {label} 가중치 크기 오버플로"))
         })?;
+        // 저-VRAM은 거대 FFN 가중치를 N 2분할로 디코드하므로 버퍼도 절반이면 된다.
+        let (wn, wk) = if label == "Down" { (hidden, intermediate) } else { (intermediate, hidden) };
+        let split = ds_cuda::weight_i8_n_split(wn as u64, wk as u64);
+        let elems = if label == "O" { elems } else { elems / split };
         w8a8_weight_elems = w8a8_weight_elems.max(elems);
     }
     let w8a8_weight_i8_off = take(w8a8_weight_elems)?;
@@ -3068,7 +3152,8 @@ fn compose_layer_bindings(
     let w8a8_act_i8_off = take(m_cap * max_k)?;
     let w8a8_act_scale_off = take(m_cap * 4)?;
     let w8a8_out_i32_off = take(m_cap * max_n * 4)?;
-    let w8a8_out2_i32_off = take(m_cap * max_n * 4)?;
+    let (out2_bytes, _) = ds_cuda::out2_layout(m_cap, max_n, intermediate, hidden);
+    let w8a8_out2_i32_off = take(out2_bytes)?;
     // FITQ-only 엔진은 FFN 직결 커널과 고속 norm 융합을 쓰므로 중복 FP32/BF16 버퍼를
     // w8a8_out_i32/w8a8_out2_i32와 안전 공유해 M=4096에서도 VRAM 증가를 최소화한다.
     let (attn_norm_out_off, ffn_norm_q_off, gate_i32_off, up_i32_off, swiglu_out_off) = (
@@ -3759,7 +3844,17 @@ fn run_muse_gpu_prefill_batch(
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
     // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
     // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
-    let dflash_concat_buf = bindings0.w8a8_out2_i32 + 182 * 1024 * 1024;
+    let (_, concat_off) = {
+        let m = &plan.meta;
+        let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
+        let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
+        let hidden = u64::from(m.hidden_size);
+        let inter = u64::from(m.intermediate_size);
+        let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
+        let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
+        ds_cuda::out2_layout(m_cap, max_n, inter, hidden)
+    };
+    let dflash_concat_buf = bindings0.w8a8_out2_i32 + concat_off;
     let df_skip = rows.saturating_sub(2048);
     let df_rows_u32 = (rows - df_skip) as u32;
     let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;
@@ -4751,6 +4846,15 @@ fn run_muse_gpu_spec_window(
                 .token_ids
                 .as_ref()
                 .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            // 호스트 임베딩 모드의 eager 경로는 임베딩만 H2D하므로, topkp 거절 커널이
+            // `token_ids_dev+4`에서 읽는 초안 ID를 여기서 반드시 올린다(미업로드 시 stale ID로 500).
+            if gpu.fitq_host_embed {
+                gpu.session
+                    .upload_token_ids(&token_ids[..rows as usize], token_ids_dev)
+                    .map_err(|err| {
+                        EngineError::Gpu(format!("Muse 검증 토큰 ID H2D 실패: {err}"))
+                    })?;
+            }
             gpu.session
                 .upload_sample_params(
                     verifier.config.seed,

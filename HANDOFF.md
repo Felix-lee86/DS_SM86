@@ -1,20 +1,21 @@
-# HANDOFF (2026-12-23 · 비전 main 병합 + 라인업 반영 완료)
+# HANDOFF (2026-12-23 · 12GB 저-VRAM 비전 완성 — feat/12g-low-vram-t3, main 미병합·팀장 검수 대기)
 
 ## 현재 상태
-- **1순위 비전(Zero-VRAM) 완료**: `feat/vision-zero-vram` → `main` 병합(`2c4118b`), 로컬·원격 브랜치 삭제.
-- Linux `/projects/DS_SM86` main pull + `ds-server` 정식 release 빌드(오프라인, 39s) 완료.
-- 대시보드 라인업 `muse-glimmer`만 갱신: `lineups.json`(label/note에 Vision), `sync_pi_8096.py`(이름 Vision, `input:["text","image"]`는 muse-glimmer만), `lineup.sh wait_up_dolsoe`(`ready==true` AND `backend==cuda_sm86`, 755 felix 유지).
-- 실기동 검증: `/health` `vision:true, backend:cuda_sm86, ready:true`; `lineups.state()` `active=muse-glimmer, script_ok=True`; GPU0 22,530 MiB. 이후 `lineup.sh stop` 완료(컨테이너·ds-server 0, :8096 down, GPU0 1 MiB/290W, GPU1 10,726 MiB 무변경).
-- 비전 구현 요약: `VisionExecutor` 세션 cuBLAS 공유, 50층 ViT 3.84GB를 +8MiB VRAM으로 처리(≈441ms/장), content 배열 image_url 파싱, 이미지 요청은 KV 캐시 전부 우회.
+- 브랜치 `feat/12g-low-vram-t3` 푸시 완료(비전 커밋 `429b20f`). 11 GiB 캡(11,264)에서 **t3 + Zero-VRAM 비전 동작**: 기동 11,206 MiB, 이미지 3종 처리 후 11,208 MiB(추가 VRAM 0 B).
+- 비전 저-VRAM 모드 = **단일 슬롯 스트리밍**: `attn_norm_in..w8a8_workspace` 아레나(프리필 직전 100% 유휴)를 `[가중치 1슬롯+misc 77.6MB | 활성화 177.8MB]`로 분할. ViT 50층·프로젝터 3층(fc1/fc2/proj) 순차 H2D, 호스트 Pinned도 1슬롯, MLP 청크 128, `max_tokens` 자동 클램프(1024→484).
+- 24GB(t4, out/out2 각 ≥300 MiB)는 기존 2슬롯 Ping-Pong 무변경: max_tokens=1024, 인코딩 433~545 ms.
+- 검증: 로컬/서버 `cargo test --workspace --offline` PASS(경고 0), 실이미지 3종 정답, t3 텍스트 spec vs AR **8/8 LOSSLESS**(이미지 요청 후).
 
 ## 확정된 결정
-- 정규화 기본 `VisionNorm::HALF`(`DS_VISION_NORM=imagenet` A/B), `DS_VISION_PATH`(기본 모델 dir `vision.safetensors`), `DS_VISION_MAX_TOKENS`(기본 1024, ≤4096).
-- 이미지 요청은 VRAM/RAM/Block-KV/Lego 매칭·selective prefill 우회, 요청 후 세션 리셋.
+- 저-VRAM 모드 판정은 `plan_vision_scratch`(vision.rs): out_i32·out2_i32 모두 300 MiB 이상이면 2슬롯, 아니면 1슬롯. `VisionExecutor::new_shared_slots`로 Pinned 스테이징 크기도 슬롯 수에 맞춤.
+- 저-VRAM 프로젝터 FP32 출력은 mlp_c 버퍼를 `max(청크, 2·n_out·6656·4)`로 확장해 수용.
+- 저-VRAM 기본 clamp 상한 `VISION_LOW_VRAM_MAX_TOKENS=512`(engine.rs), 실제 값은 가용 활성화 바이트로 재클램프.
 
-## 실패한 시도 (재시도 금지)
-- 사용자 content에 리터럴 `<|patch|>` 삽입: 템플릿 이스케이프로 토큰화 안 됨 → IMAGE_MARKER(U+E000) 방식 사용.
+## 실패/한계
+- 단일 슬롯은 레이어 프리패치 불가 → 인코딩 ~700~800 ms(24GB 0.44 s 대비 +60~80%), 총 응답 1.5~2.0 s.
+- 프리필 행 512 하락(Stage 3) 그대로. 이미지 > 484 토큰은 자동 리사이즈.
 
-## 다음 할 일 (순서)
-1. 12GB 저-VRAM 지원
-2. 능동 드래프터 Phase 3
-3. 기타 (비전 잔여 +8MiB 절감, 441ms 인코딩 최적화: `crates/ds-cuda/src/vision.rs`)
+## 다음 할 일
+1. 팀장 검수 후 `feat/12g-low-vram-t3` main 병합.
+2. 3060 12GB 실기 테스트: 서버 `/tmp/ds-server.12g`(비전 포함 12G 바이너리) 사용, `scripts/lowvram_bench.py` 병행.
+3. 프리필 청크 하락 완화(`low_vram.rs`).
