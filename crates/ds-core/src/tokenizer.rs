@@ -1381,6 +1381,15 @@ mod tests {
         assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
         assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n서울 맑음 22도\n</tool_output><|eot|>"));
     }
+
+    #[test]
+    fn 응답_스키마와_후속_developer_지시를_포함한다() {
+        let mut user = ChatMessage::user("응답");
+        user.response_format = Some(serde_json::json!({"type":"json_schema","json_schema":{"schema":{"type":"object"}}}));
+        let prompt = ChatTemplate::MuseGlimmer.format(&[user, ChatMessage::new(Role::Developer, "추가 지시")]).unwrap();
+        assert!(prompt.contains("In your final response to the user's latest message the output must adhere to the following json schema: {\"type\": \"object\"}"));
+        assert!(prompt.contains("<|start|>developer<|message|>추가 지시<|eot|>"));
+    }
     use serde_json::{json, Value};
     use std::str::FromStr;
 
