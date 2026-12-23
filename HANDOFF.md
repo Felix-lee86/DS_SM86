@@ -1,4 +1,4 @@
-# HANDOFF — DS_SM86 (2026-12-22)
+# HANDOFF — DS_SM86 (2026-12-23)
 
 ## 1. 현재 상태
 - **완료(main Lock-in, RTX 3090 GPU0 단독, GPU1 RTX 3060 무접촉):**
@@ -7,7 +7,8 @@
   - **치명 버그 완치:** `T=0.7→T=0.0` 전환 시 `tree_verify_graph`가 직선 창에서 `uses_tree_mask=false`로 캡처되던 버그를 `launch_layer_tree_graph_safe`로 수정(`T=0.0↔T=0.7` 교차 후 `AR M=1` 대비 **LOSSLESS 8/8**, `U+FFFD 0`).
   - **안전성 게이트 전량 PASS:** 8 cubin 104함수 **spill 0 B**, `memcheck 0`, `racecheck 0`, 로컬·Linux `cargo test --workspace --offline` **273 PASS / 경고 0**.
   - **`:8096` 정식 운영 중:** `FITQ-t4` + `lmhead_svd512.bin` + `DFlash2-FITQ-t2` + `DS_SPEC_DECODE=1 DS_DDTREE=1 DS_ADAPTIVE_SPEC=0 DS_ONLINE_COLLECT=1`.
-- **진행 중:** 없음(2차 트랙 완결, 3차 트랙 대기).
+- **트랙 ② 질문-우선 선별 프리필 완료 (`c32bac2`/`a26164a`):** `crates/ds-models/src/selective_prefill.rs` (BM25+IDF²+Bigram, 기본 비활성 `DS_SELECTIVE_PREFILL=false`, 명시 활성화 시에만 동작). 1M 생문서 3-Needle 4/4 PASS, 선별 `16,384` 토큰, 총 wall `5.70~5.82s` (체감 `170K+ tok/s`), 64K VRAM 컨텍스트 `19,334 MiB` 사용, 종료 후 GPU0 `1 MiB`/GPU1 `10,726 MiB` 무접촉. 로컬·Linux `cargo test --workspace --offline` **291 PASS / 경고 0**.
+- **진행 중:** 없음.
 
 ## 2. 확정된 결정
 - **프리필 Full-INT8 4배속 FlashAttention-2 (`flash_attn2_prefill_i8_kernel`):** VRAM INT8 KV를 역양자화 없이 SMEM에 적재, `QKᵀ`와 `PV`(V 그룹 스케일을 P에 흡수) 모두 `mma.sync.m16n8k32.s8`(284 TOPS)로 실행. 8워프 × 2-CTA/SM, `sQ`/`sML`/`sO_tail[3]` 배치로 `128 regs`, `48,920 B smem`, `spill 0 B` 달성. (`DS_FLASH_ATTN2_I8=0`으로 FP16 v2 폴백 가능)
@@ -21,6 +22,7 @@
 - `FA2` `Q`에 `LOG2E` 사전 곱셈 후 BF16 반올림: sharp softmax 오차 증폭(`maxerr 0.46`) → `exp2f((s-m)*LOG2E)` 유지.
 - 로컬 untracked 파일 `16이면`은 절대 `git add` 금지.
 
-## 4. 다음 할 일 (3차 트랙 후보)
-1. **VRAM 고정 점유 경량화 (`20.3 → ~16.5 GiB`) + `512K~1M` INT8 KV 검증:** `crates/ds-cuda/src/muse_gpu_exec.rs`, `crates/ds-models/src/models/muse_glimmer.rs` 아레나/KV 버퍼 정리.
-2. **능동 드래프터 Phase 3 (오프라인 LoRA 학습·핫스왑):** `/projects/DS_SM86/online_collect_shards` 적재 데이터 활용.
+## 4. 다음 할 일
+1. **트랙 ② 후속:** `:8096` 정식 서버에서 선택적 활성화 여부·프롬프트 형식(질문 위치) 검증. (`bench_track2_selective_1m.py`)
+2. **3차 트랙 후보 — VRAM 경량화(`20.3 → ~16.5 GiB`) + `512K~1M` INT8 KV 검증:** `muse_gpu_exec.rs`, `muse_glimmer.rs`.
+3. **능동 드래프터 Phase 3 (오프라인 LoRA 학습·핫스왑).**
