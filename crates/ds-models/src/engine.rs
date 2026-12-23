@@ -480,12 +480,17 @@ impl MuseGpuState {
             let (free, total) = driver
                 .mem_get_info()
                 .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
-            ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
+            let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
             eprintln!(
-                "[low-vram] 예산 {budget_mib} MiB, 기동 직후 사용 {:.0} MiB, 프리필 행 {}",
-                total.saturating_sub(free) as f64 / (1024.0 * 1024.0),
+                "[low-vram] 예산 {budget_mib} MiB, 기동 직후 사용 {:.0} MiB (타깃 {:.0} + 드래프터 {:.0} + KV풀 {:.0} + 스크래치 {:.0}), 프리필 행 {}",
+                mib(total.saturating_sub(free)),
+                mib(fitq_vram),
+                mib(drafter_vram),
+                mib(regions.kv_pages.size),
+                mib(regions.scratch.size),
                 ds_cuda::muse_scratch_rows()
             );
+            ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
         }
         Ok(fitq_vram + drafter_vram)
     }
