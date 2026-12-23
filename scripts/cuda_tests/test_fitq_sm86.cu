@@ -287,6 +287,17 @@ static void cpu_decode_tile(int mode, const uint32_t* tile, int8_t* ws8) {
             uint32_t f = (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
             r = c + 4u * f;
             for (int v = 0; v < 4; ++v) ws8[4 * t + v] = (int8_t)((r >> (8 * v)) & 0xFFu);
+        } else if (mode == 3) {
+            // FORMAT.md §6.2/§6.6 규범: 12비트/스텝, 창 시작 비트 (12t-20) mod 768, SyAv 디코더(t2와 공용)
+            static const uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
+            const int start = (12 * t - 20 + 768) % 768;
+            const int wi = start >> 5, bo = start & 31;
+            uint32_t a = tile[wi], b = tile[(wi + 1) % 24];
+            uint32_t x = bo ? ((a << bo) | (b >> (32 - bo))) : a;
+            uint32_t r1 = x * K[t & 3];
+            uint32_t rr = (r1 & 0x87878787u) * 0x11u + r1;
+            uint32_t u = rr ^ 0x80808080u;
+            for (int v = 0; v < 4; ++v) ws8[4 * t + v] = (int8_t)((u >> (8 * v)) & 0xFFu);
         } else {
             static const uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
             const int s = (t - 3) & 63;
@@ -319,9 +330,9 @@ static void cpu_gemm_ref(
     const uint32_t* streams, const uint8_t* u8, const uint16_t* s_row,
     const uint32_t* out_signs, float* out, int M, int N, int K, float unit, int rot_out
 ) {
-    const int W = (mode == 0) ? 32 : 16;
+    const int W = (mode == 0) ? 32 : ((mode == 3) ? 24 : 16);
     const int Ktiles = K / 16;
-    const int c256_eff = (mode == 0) ? 7296 : ((mode == 1) ? -421 : 0);
+    const int c256_eff = (mode == 0) ? 7296 : ((mode == 1 || mode == 3) ? -421 : 0);
     const float eff_unit = (mode == 2) ? 1.0f : unit;
     std::vector<int8_t> ws((size_t)N * K);
     if (mode == 2) {
@@ -762,7 +773,7 @@ static void test_fht_quant() {
 // GEMM(t4/t2/plain8, M=1/16/32, rot_out=1/128) 검증
 // ---------------------------------------------------------------------------
 static void test_gemm() {
-    printf("[3] FITQ t4/t2/plain8 MMA GEMM + 역-FHT 검증 (M=1/16/32, rot_out=1/128)\n");
+    printf("[3] FITQ t4/t2/plain8/t3 MMA GEMM + 역-FHT 검증 (M=1/16/32, rot_out=1/128)\n");
     const int Ms[3] = {1, 16, 32};
     const int N = 256, K = 128;
     const float unit_t4 = 0.12019883841276169f;
@@ -771,12 +782,12 @@ static void test_gemm() {
     memcpy(&unit_t2_spec, &unit_bits, 4);
 
     int total_cases = 0, passed = 0;
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         for (int mi = 0; mi < 3; ++mi) {
             const int M = Ms[mi];
             for (int ro = 0; ro < 2; ++ro) {
                 const int rot_out = (ro == 0) ? 1 : 128;
-                const int W = (mode == 0) ? 32 : 16;
+                const int W = (mode == 0) ? 32 : ((mode == 3) ? 24 : 16);
                 std::vector<uint32_t> streams;
                 std::vector<uint8_t> u8;
                 if (mode == 2) {
@@ -809,7 +820,7 @@ static void test_gemm() {
                              mode == 2 ? nullptr : streams.data(),
                              mode == 2 ? u8.data() : nullptr,
                              srow.data(), out_signs.empty() ? nullptr : out_signs.data(),
-                             ref.data(), M, N, K, mode == 1 ? unit_t2_spec : unit_t4, rot_out);
+                             ref.data(), M, N, K, (mode == 1 || mode == 3) ? unit_t2_spec : unit_t4, rot_out);
 
                 int8_t* da; float *damax, *dout; int32_t* dsum; uint16_t* dsrow; uint32_t* dsign;
                 uint32_t* dstreams = nullptr; uint8_t* du8 = nullptr;
@@ -851,6 +862,10 @@ static void test_gemm() {
                     fitq_packed_t2_mma_kernel<<<grid, 256>>>(
                         da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
                         dout, M, N, K, unit_t2_spec, rot_out);
+                } else if (mode == 3) {
+                    fitq_packed_t3_mma_kernel<<<grid, 256>>>(
+                        da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                        dout, M, N, K, unit_t2_spec, rot_out);
                 } else {
                     fitq_plain8_mma_kernel<<<grid, 256>>>(
                         da, damax, dsum, du8, dsrow, out_signs.empty() ? nullptr : dsign,
@@ -868,7 +883,7 @@ static void test_gemm() {
                 const bool ok = maxerr <= tol;
                 total_cases++;
                 if (ok) passed++;
-                const char* mname = mode == 0 ? "t4" : (mode == 1 ? "t2" : "plain8");
+                const char* mname = mode == 0 ? "t4" : (mode == 1 ? "t2" : (mode == 3 ? "t3" : "plain8"));
                 printf("  %-6s M=%2d rot_out=%3d maxabs=%.4e maxerr=%.3e %s\n",
                        mname, M, rot_out, maxabs, maxerr, ok ? "PASS" : "FAIL");
 
@@ -894,8 +909,8 @@ static void test_multistage() {
     printf("[3b] FITQ GEMM 다단계 K=512 검증 (t4/t2/plain8, M=16, rot_out=1/128)\n");
     const int M = 16, N = 256, K = 512;
     int total = 0, passed = 0;
-    for (int mode = 0; mode < 3; ++mode) {
-        const int W = (mode == 0) ? 32 : 16;
+    for (int mode = 0; mode < 4; ++mode) {
+        const int W = (mode == 0) ? 32 : ((mode == 3) ? 24 : 16);
         for (int ro = 0; ro < 2; ++ro) {
             const int rot_out = (ro == 0) ? 1 : 128;
             std::vector<uint32_t> streams;
@@ -925,7 +940,7 @@ static void test_multistage() {
                 sum_a[m] = sa;
             }
             const float unit_t2 = 0.01878814958035946f;
-            const float unit = (mode == 1) ? unit_t2 : 0.12019883841276169f;
+            const float unit = (mode == 1 || mode == 3) ? unit_t2 : 0.12019883841276169f;
             std::vector<float> ref((size_t)M * N), gpu((size_t)M * N);
             cpu_gemm_ref(mode, a.data(), amax.data(), sum_a.data(),
                          mode == 2 ? nullptr : streams.data(),
@@ -963,6 +978,10 @@ static void test_multistage() {
                     fitq_packed_t4_mma_kernel<<<grid, 256>>>(
                         da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
                         dout, M, N, K, unit, rot_out);
+                else if (mode == 3)
+                    fitq_packed_t3_mma_kernel<<<grid, 256>>>(
+                        da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                        dout, M, N, K, unit, rot_out);
                 else
                     fitq_packed_t2_mma_kernel<<<grid, 256>>>(
                         da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
@@ -979,7 +998,7 @@ static void test_multistage() {
             const float tol = 1e-4f * maxabs + 1e-5f;
             const bool ok = maxerr <= tol;
             total++; if (ok) passed++;
-            const char* mname = (mode == 0) ? "t4" : ((mode == 1) ? "t2" : "plain8");
+            const char* mname = (mode == 0) ? "t4" : ((mode == 1) ? "t2" : ((mode == 3) ? "t3" : "plain8"));
             printf("  %-6s K=%d rot_out=%3d maxerr=%.3e %s\n", mname, K, rot_out, maxerr, ok ? "PASS" : "FAIL");
             CUDA_CHECK(cudaFree(da));
             CUDA_CHECK(cudaFree(damax));
