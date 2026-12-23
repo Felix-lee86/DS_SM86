@@ -127,8 +127,13 @@ extern "C" __global__ void vision_rope_2d_bf16_kernel(
     const int k = i < 24 ? i : i - 24;
     const float inv_freq = 1.0f / powf(10000.0f, (float)(2 * k) / 48.0f);
     const float pos = (float)(i < 24 ? pos_w[row] : pos_h[row]);
+    // 각도(≤ 수백 rad)를 Cody-Waite로 [-π,π]에 환산 후 __sincosf(slow path/stack 회피).
+    const float ang = pos * inv_freq;
+    const float kq = rintf(ang * 0.15915494309189535f);
+    float rr = fmaf(-kq, 6.28318548202514648f, ang);
+    rr = fmaf(-kq, -1.7484556000744883e-07f, rr);
     float sn, cs;
-    sincosf(pos * inv_freq, &sn, &cs);
+    __sincosf(rr, &sn, &cs);
     __nv_bfloat16* p = qkv + (size_t)row * (3 * VIS_HIDDEN) + which * VIS_HIDDEN +
                        head * VIS_HEAD_DIM;
     const float a = vis_bf(p[i]);
