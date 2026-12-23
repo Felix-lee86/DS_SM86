@@ -122,8 +122,8 @@ fn memory_plan_1m_32768_fits_3090_and_pinned_gate() {
     let far_gib_tenths = plan.pinned_far_kv_bytes * 100 / plan::GIB;
     assert_eq!(far_gib_tenths, 669);
 
-    // WindowKvScratch = 52층 × 프리필 최대 배치(2048행) × 544B
-    assert_eq!(plan.window_scratch_bytes, 52 * 2048 * 544);
+    // WindowKvScratch = 52층 × 프리필 최대 배치(4096행) × 544B
+    assert_eq!(plan.window_scratch_bytes, 52 * u64::from(ds_cuda::MUSE_PREFILL_BATCH_ROWS) * 544);
 
     // RTX 3060 예산 0 B 완전 격리
     assert_eq!(plan.secondary_gpu_bytes, SECONDARY_GPU_BUDGET_BYTES);
@@ -133,6 +133,44 @@ fn memory_plan_1m_32768_fits_3090_and_pinned_gate() {
         validate_secondary_gpu_budget(1),
         Err(EngineError::BudgetExceeded(_))
     ));
+}
+
+#[test]
+fn memory_plan_512k_full_resident_fits_3090_gate() {
+    let meta = MuseMeta::from_static().unwrap();
+    let cfg = RuntimeConfig {
+        max_context: 524_288,
+        kv_resident: 524_288,
+    };
+    let plan = plan_muse(&meta, &cfg).expect("512K 전량 VRAM 상주 예산 산출");
+    assert_eq!(plan.near_cells, 524_288);
+    assert_eq!(plan.far_cells, 0);
+    assert_eq!(plan.far_stage_bytes, 0);
+    assert_eq!(plan.pinned_far_kv_bytes, 0);
+    assert_eq!(plan.near_kv_bytes, 524_288u64 * 13 * 544);
+    assert!(
+        plan.budget.vram_bytes <= DEVICE_3090_GATE_BYTES,
+        "512K VRAM {} B > {} MiB",
+        plan.budget.vram_bytes,
+        DEVICE_3090_GATE_BYTES / plan::MIB
+    );
+    plan.validate_gates().expect("512K 게이트 통과");
+}
+
+#[test]
+fn memory_plan_1m_512k_resident_zerocopy_fits_3090_and_pinned_gate() {
+    let meta = MuseMeta::from_static().unwrap();
+    let cfg = RuntimeConfig {
+        max_context: 1_048_576,
+        kv_resident: 524_288,
+    };
+    let plan = plan_muse(&meta, &cfg).expect("1M(512K VRAM + 512K Zero-Copy Pinned) 예산 산출");
+    assert_eq!(plan.near_cells, 524_288);
+    assert_eq!(plan.far_cells, 524_288);
+    assert_eq!(plan.far_stage_bytes, 0);
+    assert!(plan.budget.vram_bytes <= DEVICE_3090_GATE_BYTES);
+    assert!(plan.budget.pinned_bytes <= plan::PINNED_HOST_GATE_BYTES);
+    plan.validate_gates().expect("1M Zero-Copy 게이트 통과");
 }
 
 #[test]

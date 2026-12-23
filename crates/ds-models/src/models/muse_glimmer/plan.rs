@@ -21,8 +21,8 @@ pub const PINNED_HOST_GATE_BYTES: u64 = 7 * GIB;
 /// RTX 3060 추론 예산(음성 스택 격리, 항상 0 B).
 pub const SECONDARY_GPU_BUDGET_BYTES: u64 = 0;
 
-/// 디코드/프리필 그래프 작업 공간(W8A8 전체 투영 + BF16 어텐션 버퍼 포함).
-pub const GRAPH_WORKSPACE_BYTES: u64 = 2048 * MIB;
+/// 디코드/프리필 그래프 작업 공간(M=4096 FITQ cuBLAS INT8 프리필 + DFlash2 탭 수집, 중복 FFN 버퍼 alias 적용).
+pub const GRAPH_WORKSPACE_BYTES: u64 = 1360 * MIB;
 /// CUDA 문맥/런타임 예약.
 pub const RUNTIME_RESERVE_BYTES: u64 = 512 * MIB;
 /// Pinned DMA 링 + 고정 StepMeta.
@@ -44,6 +44,8 @@ pub struct MusePlan {
     pub drafter_ring_bytes: u64,
     pub window_scratch_bytes: u64,
     pub far_stage_bytes: u64,
+    /// Global NoPE 64토큰 블록 Exact-Bound 인덱스 바이트(블록당 272 B × KV헤드 × 13층).
+    pub global_bounds_bytes: u64,
     pub workspace_bytes: u64,
     pub runtime_reserve_bytes: u64,
     pub pinned_far_kv_bytes: u64,
@@ -247,15 +249,20 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "WindowKvScratch 바이트",
     )?;
 
-    // Far Stage: 1층 최대 유효 구간 × 이중 버퍼
-    let far_stage_bytes = checked_mul(
+    // Zero-Copy Pinned Far KV: GPU 커널이 DEVICEMAP Pinned RAM의 소수 선별 블록만
+    // 직접 읽으므로 별도 VRAM 스테이징 버퍼(570~1,040 MiB)가 불필요하다(0 B).
+    let far_stage_bytes = 0u64;
+
+    // Global NoPE 64토큰 블록 Exact-Bound 요약 버퍼(max_context 전체 상주: 1M=110.5 MiB).
+    let bound_blocks = u64::from(cfg.max_context / 64);
+    let per_block_bound_bytes = checked_mul(u64::from(meta.num_kv_heads), 272, "블록 바운드")?;
+    let global_bounds_bytes = align_up(
         checked_mul(
-            checked_mul(u64::from(far_cells), kv_cell_bytes, "Far 1층")?,
-            2,
-            "Far 이중 버퍼",
+            checked_mul(bound_blocks, u64::from(meta.num_global_layers), "Global 바운드 블록")?,
+            per_block_bound_bytes,
+            "Global 바운드 바이트",
         )?,
-        1,
-        "Far stage",
+        256,
     )?;
 
     let vram_bytes = checked_add(
@@ -265,21 +272,25 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
                     checked_add(
                         checked_add(
                             checked_add(
-                                checked_add(weights_main_bytes, weights_drafter_bytes, "가중치")?,
-                                near_kv_bytes,
-                                "Near KV",
+                                checked_add(
+                                    checked_add(weights_main_bytes, weights_drafter_bytes, "가중치")?,
+                                    near_kv_bytes,
+                                    "Near KV",
+                                )?,
+                                swa_ring_bytes,
+                                "SWA 링",
                             )?,
-                            swa_ring_bytes,
-                            "SWA 링",
+                            drafter_ring_bytes,
+                            "드래프터 링",
                         )?,
-                        drafter_ring_bytes,
-                        "드래프터 링",
+                        window_scratch_bytes,
+                        "Window scratch",
                     )?,
-                    window_scratch_bytes,
-                    "Window scratch",
+                    far_stage_bytes,
+                    "Far stage",
                 )?,
-                far_stage_bytes,
-                "Far stage",
+                global_bounds_bytes,
+                "Global 블록 바운드",
             )?,
             GRAPH_WORKSPACE_BYTES,
             "워크스페이스",
@@ -316,6 +327,7 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         drafter_ring_bytes,
         window_scratch_bytes,
         far_stage_bytes,
+        global_bounds_bytes,
         workspace_bytes: GRAPH_WORKSPACE_BYTES,
         runtime_reserve_bytes: RUNTIME_RESERVE_BYTES,
         pinned_far_kv_bytes,

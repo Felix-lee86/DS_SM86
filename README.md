@@ -1,151 +1,128 @@
 # DS_SM86 — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
 
-RTX 3090 24GB(`sm_86`) 단독 추론을 목표로 하는 Rust + PTX 기반 LLM 추론 엔진입니다.
-CUDA 커널을 오프라인 `.cubin`으로 빌드해 단일 바이너리(`ds-server`)에 내장하며,
-Python 런타임이나 외부 CDN 없이 추론·HTTP/SSE 서빙·내장 UI를 제공합니다.
+**RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
+모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(8개 cubin / 116함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-## 주요 기능
+---
 
-- **NVFP4 가중치 추론**: 256-entry Shared LUT 기반 `sm_86` NVFP4 GEMV/GEMM과
-  `M=16` `mma.sync` 융합 검증 커널.
-- **2-Stream W8A8 `cuBLASLt` Prefill**: NVFP4→INT8 변환과 `cuBLASLt` GEMM을
-  두 스트림으로 겹치고, 2단계 잔차 보정(residual correction)으로 프리필 정합성을 유지.
-- **자체 SRAM FlashAttention-2**: `sm_86` Shared Memory 기반 프리필 커널과
-  M=16 Split-KV FlashDecoding(GQA KV 공유).
-- **DFlash2 투기 디코딩**: GPU 상주 5층 드래프터와 `M=17` 검증 창,
-  GPU Top-K/Top-P `p/q` 거절 샘플링(무손실).
-- **1-슬롯 Prefix Caching**: 멀티턴 대화의 공통 프리픽스를 재사용해 TTFT를 단축.
-- **실시간 SSE 스트리밍**: 토큰 도착 즉시 flush하는 `mpsc` 기반 스트리밍 응답.
-- **OpenAI / Anthropic 호환 API**: `/v1/chat/completions`, `/v1/messages`,
-  `/v1/models`, `/health`, `/metrics`, `/admin/events` 및 내장 한국어 UI.
-- **프로덕션 안전장치**: 전역 추론 직렬화, 대기열 초과 시 즉시 `429`,
-  요청 타임아웃, 워밍업, RAII 취소·정리 복구, 반복 토큰 회로차단기.
+## RTX 3090 24GB (1장, `290 W` 전력 캡) 실측 하이라이트
 
-## RTX 3090 실측 벤치마크
+> 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`CUDA_VISIBLE_DEVICES=0`, `power.limit=290 W`), 모델 `Muse-Glimmer-1.5-30B-FITQ-t4` + `lmhead_svd512.bin` + 드래프터 `Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`.  
+> 상세 보고서: [docs/BENCHMARK_REPORT_2026-12-23.md](docs/BENCHMARK_REPORT_2026-12-23.md)
 
-커밋 `fc4bed8`, 샘플링 `temperature=0.6, top_p=0.95, top_k=40` 기준입니다.
+### 1. 순수 콜드 프리필 (`DS_PREFIX_CACHE=0`, `DS_SELECTIVE_PREFILL=0`, 100% 전체 정독)
 
-| 시나리오 | 측정 결과 |
-|---|---|
-| 512 tok 자유 생성 | TTFT `0.163s` / Decode `47.78 tok/s` |
-| 2K ~ 8K Prefill | `2,000+ tok/s` |
-| 4K / 8K 요약 Decode | `97.86 / 102.73 tok/s` |
-| 4K 멀티턴 Warm TTFT | `0.219s` (10.3× 단축) / Decode `114.78 tok/s` |
-| 피크 VRAM | 요청 간 고정(추론 중 동적 GPU 할당 0회) |
+| 구간 | 컨텍스트 계층 | 누적 속도 | 구간(밴드) 속도 | 소요 시간 |
+|---|---|---:|---:|---:|
+| **4K** (`4,106` tok) | Near VRAM | **`2,902.8 tok/s`** | `2,902.8 tok/s` | `1.41 s` |
+| **16K** (`15,878` tok) | Near VRAM | **`3,076.6 tok/s`** | `3,076.6 tok/s` | `5.16 s` |
+| **32K** (`30,738` tok) | Near VRAM | **`3,103.4 tok/s`** | `3,103.4 tok/s` | **`9.90 s`** |
+| **128K** (`127,585` tok) | Near VRAM | **`3,040.3 tok/s`** | `3,056.5 tok/s` | `40.21 s` |
+| **256K** (`255,135` tok) | Near VRAM | **`3,030.2 tok/s`** | `3,020.6 tok/s` | `82.44 s` |
+| **512K** (`508,917` tok) | **512K Full-VRAM (`22.5 GiB`)** | **`3,013.0 tok/s`** | `2,996.3 tok/s` | `167.14 s` |
+| **1M** (`989,249` tok) | **512K VRAM + 512K Zero-Copy Pinned** | **`2,508.7 tok/s`** | `1,966.8 tok/s` | `392.22 s` |
+
+### 2. 비(非)-행렬곱 가속 모드 (장문·재조합 실사용 TTFT 혁신)
+
+| 모드 | 캐시 여부 | 테스트 조건 | 프리필 / 총 응답 | **실효 속도** | 정확성 |
+|---|---|---|---:|---:|---|
+| **트랙 ① 블록 KV 실조립** (`DS_BLOCK_KV=1`) | 캐시 재조립 | `90K` 문서 순서 역전(`A+B+C → C+A+B`, Prefix LCP=0) | **`2.205 s`** (`87,040` tok 행렬곱 0회) | **`40,828.5 tok/s`** | 콜드 전량 재계산과 **100% 동일** |
+| **트랙 ② 질문-우선 선별** (`DS_SELECTIVE_PREFILL=1`) | **완전 콜드 (`0%`)** | **생전 처음 보는 `1M`** (`989K` tok) 3-Needle 질의 (`VRAM 19.3 GiB`) | **`5.29 s`** / **`wall 5.70–5.82 s`** | **`170K–173.4K tok/s`** | **4/4 (100%) PASS** |
+
+### 3. 디코드 & 무손실 게이트 (`AR M=1` 대비 `direct 8/8 · cross 8/8 LOSSLESS`)
+
+| 항목 | 속도 (`tok/s`) | 라운드 시간 (`ms/rnd`) | 비고 |
+|---|---:|---:|---|
+| **단문 `sparkDash 8종` (`T=0.0` / `T=0.7`)** | **`318.2` / `345.6 tok/s`** *(최대 `618 tok/s`)* | `25.96` / `26.32 ms` | `U+FFFD = 0`, `AR M=1` 대비 **`8/8 LOSSLESS`** |
+| **순수 AR (`M=1`, `DS_SPEC_DECODE=0`)** | `46.66 tok/s` | `21.30 ms` | 무손실 기준선 |
+| **`1M` (`989K` ctx) 장문 디코드 (`128` tok)** | **`152.5 tok/s`** | **`34.9 ms`** | 64-CTA 병렬 스크리닝 + 1-Shot VRAM 스테이징 (`wall 1.24 s`) |
+| **`1M` 45-토큰 질문 델타 프리필 (ALL-3)** | — | **`116.0 ms`** (`wall 0.840 s`) | `ORION-10001, LYRA-50002, DRACO-95003` **3/3 정확 회수** |
+
+---
+
+## 핵심 아키텍처
+
+- **FITQ-only `sm_86` 커널 엔진**: 4-bit Hadamard 회전 가중치(`.fitq`) 전용. 8개 cubin / 116함수 전원 `spill 0 B`.
+- **1-Pass 프리필 융합 파이프라인**:
+  - `QGKV` 1-Shot GEMM → `fitq_i32_qgkv_prep_append_kernel` (H128 역회전 + Q/K RMSNorm + NeoX RoPE + INT8 KV Append 단일 패스)
+  - `Gate`+`Up` `c_i32` 직결 `fitq_i32_swiglu_down_quant_kernel` (SwiGLU + FHT512 + INT8 양자화 단일 패스)
+  - `O`/`Down` `c_i32` 직결 `fitq_i32_postnorm_rmsnorm_quant_kernel` (역회전 + PostNorm + Residual + 다음 RMSNorm + FHT + INT8 양자화 단일 패스)
+- **2-Level Tensor-Core Exact-Bound Block-Sparse Global FA2**: 64-토큰 블록별 `(K_mid, K_rad)` 상한 색인을 VRAM(`110.5 MiB` @ 1M)에 상주시켜 `mma.sync.m16n8k32.s8`로 스크리닝 → `32K→512K` 프리필 속도 `3,000+ tok/s` 평탄 유지.
+- **1M Zero-Copy Pinned + 64-CTA 스크리닝 + 1-Shot VRAM 스테이징**: `512K` Near VRAM + `512K` Zero-Copy Pinned RAM으로 RTX 3090 24GB 단 1장(`22.5 GiB`)에서 1M 컨텍스트 수용. 디코드 시 64-CTA 병렬 스크리닝 + 선별 블록 1회 VRAM 스테이징으로 `1M` 디코드 **`34.9 ms/rnd (152.5 tok/s)`** 달성.
+- **DFlash2 동적 트리 투기 디코딩 (`DDTree`) + SVD Draft LM-Head**: `T=0.0↔T=0.7` 교차 스트레스 후 `AR M=1` 대비 **`8/8 LOSSLESS`**.
+- **멀티 계층 KV 메모리**: 1-슬롯 VRAM Prefix Cache + 16 GiB Host RAM 멀티-슬롯 LRU(`ram_kv_cache`) + **NoPE 4,096-토큰 동적 블록 KV 실조립(`block_kv_store`)** + **질문-우선 선별 프리필(`selective_prefill`)**.
+
+---
 
 ## 저장소 구성
 
 | 경로 | 역할 |
 |---|---|
-| `crates/ds-core` | 공통 타입·가중치 팩(`.ds86`/`.basalt`/`.safetensors`) 로더·토크나이저·샘플러 |
-| `crates/ds-cuda` | 오프라인 `nvcc -arch=sm_86` cubin 빌드, CUDA Driver 래퍼, GPU 실행기 |
-| `crates/ds-models` | 모델 레지스트리(Muse Glimmer / Mistral-5 Nano)·추론 파이프라인 |
-| `crates/ds-server` | axum HTTP/SSE 서버, 내장 UI(`rust-embed`) |
-| `crates/ds-pack` | `ds-pack` 가중치 팩 검사·변환 CLI |
-| `kernels/sm86` | `sm_86` CUDA/PTX 커널 소스 |
-| `scripts` | cubin 빌드·SASS 감사 스크립트 및 CUDA 마이크로테스트 |
+| `crates/ds-core` | 공통 타입, `.fitq` 로더, 고속 Zero-Alloc BPE 토크나이저, 샘플러, Lego-KV 플래너 |
+| `crates/ds-cuda` | 오프라인 `nvcc -arch=sm_86` cubin 빌드, CUDA Driver 래퍼, GPU 실행기·CUDA Graph |
+| `crates/ds-models` | Muse Glimmer 실행기, Host RAM KV 캐시, 동적 블록 KV 조립(`block_kv_store`), 질문-우선 선별(`selective_prefill`) |
+| `crates/ds-server` | axum HTTP/SSE 서버(`/v1/chat/completions`, `/v1/messages`, `/health`, `/metrics`), 내장 한국어 UI |
+| `kernels/sm86` | `sm_86` CUDA/PTX 커널 8종 (`fitq_sm86`, `flash_attn2_sm86`, `attn_sm86`, `kv_stage`, `dflash2`, `embed_lmhead`, `rmsnorm_rope`, `sdsa_gdp`) |
+| `scripts` | `build_sm86_cubins.sh` (cubin 빌드 + `cuobjdump` SASS 스필/스택 감사) |
+| `docs` | [BENCHMARK_REPORT_2026-12-23.md](docs/BENCHMARK_REPORT_2026-12-23.md) 등 설계·실측 보고서 |
+
+---
 
 ## Quick Start
 
-### 빌드 요구사항
-
-- Rust (edition 2021)
-- CUDA Toolkit 12.x (`nvcc`, `cuobjdump`, `sm_86` 타깃)
-- NVIDIA RTX 3090 24GB (`sm_86`) 및 CUDA Driver
+### 빌드 (Linux + CUDA Toolkit 12.x + Rust)
 
 ```bash
-# 1) sm_86 커널 cubin 오프라인 빌드 (build/sm86-cubins/ 에 산출)
+# 1) sm_86 커널 8종 cubin 빌드 및 SASS 감사 (build/sm86-cubins/sass_audit.tsv)
 bash scripts/build_sm86_cubins.sh
 
-# 2) 워크스페이스 릴리즈 빌드
-cargo build --release --workspace
-
-# 3) 대상 GPU 아키텍처 지정 빌드 (CUDA Toolkit 설치 환경)
-cargo build --release -p ds-server
+# 2) 테스트 (291 PASS) 및 릴리즈 빌드
+cargo test --workspace --offline
+cargo build --release --offline -p ds-server
 ```
 
-`nvcc`가 없는 환경에서는 `crates/ds-cuda/build.rs`가 cubin 컴파일을 건너뛰고
-mock 모드로 빌드·테스트를 통과합니다.
+### 실행 예시 (목적별 3가지 프로필)
 
-### 서버 실행
-
+#### ① 표준 512K~1M 풀 컨텍스트 모드 (`512K` VRAM + `512K` Zero-Copy Pinned RAM, `22.5 GiB` VRAM)
 ```bash
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_DDTREE=1 DS_ADAPTIVE_SPEC=0 DS_DRAFT_SVD_HEAD=1 \
+DS_MAX_CONTEXT=1048576 DS_KV_RESIDENT=524288 DS_MAX_PROMPT_TOKENS=1048576 \
+DS_RAM_KV_CACHE_MIB=16384 DS_BLOCK_KV=1 DS_MAX_BODY_MIB=64 \
 ./target/release/ds-server \
-  --bind 127.0.0.1:8096 \
-  --model-kind muse \
-  --model-path /path/to/model.basalt
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq
 ```
 
-- 모델 종류: `--model-kind muse` (Muse Glimmer) 또는 `nano` (Mistral-5 Nano)
-- 가중치 팩: `.basalt`, `.ds86`, `.safetensors` 지원
-- 실행 후 내장 UI: `http://127.0.0.1:8096/`
-- 헬스 체크: `curl http://127.0.0.1:8096/health`
-
-### API 호출 예시
-
+#### ② 초고속 완전 콜드 1M 질의응답 모드 (`DS_SELECTIVE_PREFILL=1`, `19.3 GiB` VRAM, 1M `< 6초`)
 ```bash
-curl http://127.0.0.1:8096/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "muse-glimmer-1.5",
-    "messages": [{"role": "user", "content": "안녕하세요"}],
-    "max_tokens": 128,
-    "temperature": 0.6,
-    "top_p": 0.95,
-    "top_k": 40,
-    "stream": true
-  }'
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_DDTREE=1 DS_ADAPTIVE_SPEC=0 DS_DRAFT_SVD_HEAD=1 \
+DS_SELECTIVE_PREFILL=1 DS_SELECTIVE_BUDGET_TOKENS=16384 \
+DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BODY_MIB=64 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq
 ```
 
-Anthropic 호환 엔드포인트는 `POST /v1/messages`를 사용합니다.
+---
 
-### 주요 환경변수
+## 주요 환경변수
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `DS_BIND_ADDR` | `0.0.0.0:8096` | HTTP 바인딩 주소 (`--bind`로 덮어쓰기 가능) |
-| `DS_MODEL_PATH` | (없음) | 모델 가중치 팩 경로 (`--model-path`로 덮어쓰기 가능) |
-| `DS_GPU_UUID` | (없음) | 사용할 GPU UUID 고정 |
-| `DS_VRAM_LIMIT_MIB` | `22500` | VRAM 사용 상한(MiB, 최대 `23500`) |
-| `DS_MAX_CONTEXT` | `1048576` | 최대 컨텍스트 토큰 수 |
-| `DS_KV_RESIDENT` | `32768` | VRAM 상주 KV 토큰 수 |
-| `DS_MAX_QUEUE_DEPTH` | `4` | 추론 대기열 상한(초과 시 `429`) |
-| `DS_MAX_PROMPT_TOKENS` | `32768` | 요청 프롬프트 토큰 상한 |
-| `DS_REQUEST_TIMEOUT_SECS` | `180` | 요청 타임아웃(초) |
-| `DS_PREFIX_CACHE` | ON | 1-슬롯 Prefix Caching (`0`/`off`/`false` 비활성) |
-| `DS_SPEC_DECODE` | OFF | DFlash2 투기 디코딩 (`1` 활성) |
-| `DS_PREFILL_W8A8` | ON | W8A8 `cuBLASLt` 프리필 (`0` 비활성) |
-| `DS_W8A8_2STREAM` | ON | W8A8 2-Stream 겹치기 (`0` 비활성) |
-| `DS_FLASH_ATTN2` | ON | SRAM FlashAttention-2 프리필 (`0` 비활성) |
-| `DS_CUDA_GRAPH` | ON | CUDA Graph 캡처·재생 (`0` 비활성) |
-| `DS_SPLIT_KV` | OFF | M=16 Split-KV FlashDecoding (`1` 활성) |
-| `DS_DFLASH_GRAPH` | OFF | DFlash2 드래프터 CUDA Graph (`1` 활성, `DS_CUDA_GRAPH!=0` 필요) |
-| `DS_SKIP_WARMUP` | OFF | `1`이면 시작 워밍업 생략 |
-| `DS_MAX_REPEAT_TOKEN` | `64` | 동일 토큰 연속 반복 회로차단 임계값 |
-| `DS_DEBUG_LOGITS` / `DS_DEBUG_SPEC` | OFF | 로짓·투기 디코딩 진단 로그 |
-
-## 가중치 팩 변환 CLI
-
-```bash
-# 팩 검사
-./target/release/ds-pack inspect /path/to/model.basalt
-
-# safetensors/.basalt → .ds86 스트리밍 변환
-./target/release/ds-pack convert /path/to/model.safetensors /path/to/model.ds86 --model muse
-./target/release/ds-pack convert /path/to/model.basalt /path/to/model.ds86 --model muse
-```
-
-## 테스트
-
-```bash
-cargo test --workspace --offline
-```
-
-## 설계 문서
-
-상세 아키텍처와 단계별 설계는 [`docs/DESIGN_SPEC.md`](docs/DESIGN_SPEC.md),
-커널 구성은 [`kernels/sm86/README.md`](kernels/sm86/README.md)를 참고하세요.
-
-## 라이선스
-
-MIT License — [`LICENSE`](LICENSE) 참조.
+| `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
+| `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
+| `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
+| `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
+| `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
+| `DS_DRAFT_SVD_HEAD` | `0` | SVD-512 드래프터 LM-Head 활성 (`1`) |
+| `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) |
+| `DS_DECODE_SPARSE_TOPK` / `DS_DECODE_RAD_ALPHA` | `160` / `0.25` | 1M Far 오프로딩 디코드 Per-Head Fair Top-K 및 `K_rad` 가중치 |
+| `DS_PREFIX_CACHE` | `1` | 1-슬롯 VRAM Prefix Caching (`0` 비활성) |
+| `DS_RAM_KV_CACHE_MIB` | `16384` | 멀티-슬롯 Host RAM LRU KV 캐시 예산(MiB) |
+| `DS_BLOCK_KV` / `DS_BLOCK_KV_RAM_MIB` | `1` / `16384` | 트랙 ① `NoPE + SWA` 동적 블록 KV 실조립 활성 및 RAM 예산(MiB) |
+| `DS_SELECTIVE_PREFILL` / `DS_SELECTIVE_BUDGET_TOKENS` | `0` / `16384` | 트랙 ② 완전 콜드 질문-우선 선별 프리필 활성 및 예산 토큰 수 |
+| `DS_REQUEST_TIMEOUT_SECS` | `180` | 요청 타임아웃(초, 1M 풀 프리필 시 `600`+ 권장) |

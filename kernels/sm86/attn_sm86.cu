@@ -1259,13 +1259,15 @@ struct AmmaSmem {
     const uint8_t* ptr[AMMA_WARPS][16];
 };
 
-extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel(
+template <bool SPARSE>
+__device__ __forceinline__ void attn_mma_i8_body(
     const float* __restrict__ q,
     const uint8_t* __restrict__ hist0,
     const uint8_t* __restrict__ far,
     const uint8_t* __restrict__ scratch,
     const int32_t* __restrict__ positions,
     const uint32_t* __restrict__ ancestor_mask,
+    const uint16_t* __restrict__ keep_blocks,
     float* __restrict__ partials,
     int32_t rows,
     int32_t num_q_heads,
@@ -1275,7 +1277,8 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel
     int32_t near_cells,
     int32_t far_cells,
     int32_t committed_len,
-    int32_t cell_bytes
+    int32_t cell_bytes,
+    const uint8_t* __restrict__ staged_kv
 ) {
     __shared__ AmmaSmem sm;
     const int slot = static_cast<int>(blockIdx.x);
@@ -1295,8 +1298,13 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel
     if (!ring && committed > near_cells + far_cells) committed = near_cells + far_cells;
     int start = 0;
     if (ring) start = max(max(0, pos + 1 - window), committed - ring_cells);
-    const int t_lo = start >> 4;
-    const int t_hi = pos >> 4;
+
+    // Sparse 모드(1M Far 오프로딩): keep_blocks[kvh * 200]의 선별 64-토큰 블록 + 꼬리 부분 블록만 순회.
+    const uint16_t* kb = SPARSE ? (keep_blocks + static_cast<int64_t>(kvh) * 200) : nullptr;
+    const int n_keep_tiles = SPARSE ? (static_cast<int>(kb[0]) * 4) : 0;
+    const int tail_lo = SPARSE ? ((committed / 64) * 4) : 0;
+    const int t_lo = SPARSE ? 0 : (start >> 4);
+    const int t_hi = SPARSE ? (n_keep_tiles + max(0, (pos >> 4) - tail_lo)) : (pos >> 4);
     int tpc = 4;
     while ((t_hi / tpc) - (t_lo / tpc) + 1 > AMMA_MAX_CHUNKS) tpc <<= 1;
     const int c = t_lo / tpc + slot;
@@ -1342,27 +1350,37 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel
     float lrow[2] = {0.0f, 0.0f};
 
     const int t_end = min((c + 1) * tpc - 1, t_hi);
-    for (int t = c * tpc + warp; t <= t_end; t += AMMA_WARPS) {
-        if (t < t_lo) continue;
+    for (int ti = c * tpc + warp; ti <= t_end; ti += AMMA_WARPS) {
+        if (ti < t_lo) continue;
+        const int t = SPARSE
+            ? ((ti < n_keep_tiles)
+                ? (static_cast<int>(kb[1 + (ti >> 2)]) * 4 + (ti & 3))
+                : (tail_lo + (ti - n_keep_tiles)))
+            : ti;
         // 레인 0..15가 키 16t+lane의 셀 주소를 구한다(무효면 nullptr).
         if (lane < 16) {
-            const int j = t * 16 + lane;
             const uint8_t* p = nullptr;
-            if (j >= start && j <= pos) {
-                if (j < committed) {
-                    if (ring) p = hist0 + static_cast<int64_t>(j % ring_cells) * cell_bytes;
-                    else if (j < near_cells) p = hist0 + static_cast<int64_t>(j) * cell_bytes;
-                    else p = far + static_cast<int64_t>(j - near_cells) * cell_bytes;
-                } else if (scratch != nullptr) {
-                    if (ancestor_mask != nullptr) {
-                        for (int n = 0; n < rows; ++n) {
-                            if (((tree_mask >> n) & 1u) != 0u && positions[n] == j) {
-                                p = scratch + static_cast<int64_t>(n) * cell_bytes;
-                                break;
+            if (SPARSE && ti < n_keep_tiles) {
+                p = staged_kv
+                    + ((static_cast<int64_t>(kvh) * 200 * 64) + ti * 16 + lane) * cell_bytes;
+            } else {
+                const int j = t * 16 + lane;
+                if (j >= start && j <= pos) {
+                    if (j < committed) {
+                        if (ring) p = hist0 + static_cast<int64_t>(j % ring_cells) * cell_bytes;
+                        else if (j < near_cells) p = hist0 + static_cast<int64_t>(j) * cell_bytes;
+                        else p = far + static_cast<int64_t>(j - near_cells) * cell_bytes;
+                    } else if (scratch != nullptr) {
+                        if (ancestor_mask != nullptr) {
+                            for (int n = 0; n < rows; ++n) {
+                                if (((tree_mask >> n) & 1u) != 0u && positions[n] == j) {
+                                    p = scratch + static_cast<int64_t>(n) * cell_bytes;
+                                    break;
+                                }
                             }
+                        } else if (j - committed < rows) {
+                            p = scratch + static_cast<int64_t>(j - committed) * cell_bytes;
                         }
-                    } else if (j - committed < rows) {
-                        p = scratch + static_cast<int64_t>(j - committed) * cell_bytes;
                     }
                 }
             }
@@ -1538,4 +1556,54 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel
             partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = l;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    const int32_t* __restrict__ positions,
+    const uint32_t* __restrict__ ancestor_mask,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t ring_cells,
+    int32_t window,
+    int32_t near_cells,
+    int32_t far_cells,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    attn_mma_i8_body<false>(
+        q, hist0, far, scratch, positions, ancestor_mask, nullptr, partials,
+        rows, num_q_heads, num_kv_heads, ring_cells, window, near_cells, far_cells,
+        committed_len, cell_bytes, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_sparse_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    const int32_t* __restrict__ positions,
+    const uint32_t* __restrict__ ancestor_mask,
+    const uint16_t* __restrict__ keep_blocks,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t ring_cells,
+    int32_t window,
+    int32_t near_cells,
+    int32_t far_cells,
+    int32_t committed_len,
+    int32_t cell_bytes,
+    const uint8_t* __restrict__ staged_kv
+) {
+    attn_mma_i8_body<true>(
+        q, hist0, far, scratch, positions, ancestor_mask, keep_blocks, partials,
+        rows, num_q_heads, num_kv_heads, ring_cells, window, near_cells, far_cells,
+        committed_len, cell_bytes, staged_kv);
 }

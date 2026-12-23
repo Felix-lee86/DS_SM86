@@ -32,6 +32,12 @@ pub struct Tokenizer {
     added_tokens: Vec<(String, u32)>,
     /// `"a b"` 형태의 병합 규칙 → 우선순위(낮을수록 먼저).
     merge_ranks: HashMap<String, usize>,
+    /// 고속 정수 BPE 병합 테이블: `(left_id << 32 | right_id) -> (rank, merged_id)`.
+    pair_merges: HashMap<u64, (usize, u32)>,
+    /// 단일 문자 → 토큰 ID 테이블(고속 정수 BPE용).
+    char_to_id: HashMap<char, u32>,
+    /// 모든 `added_tokens`가 `"<|"`로 시작하는지 여부(O(N) 고속 스캔 최적화).
+    added_all_angle: bool,
     byte_level: bool,
     muse_pattern: Option<regex::Regex>,
     byte_encoder: Vec<char>,
@@ -149,6 +155,10 @@ impl Tokenizer {
             .and_then(Value::as_str)
             .and_then(|t| vocab.get(t).copied());
 
+        let (pair_merges, char_to_id) = build_fast_bpe_tables(&vocab, &merge_ranks);
+        let added_all_angle = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+
         Ok(Self {
             vocab,
             id_to_token,
@@ -156,6 +166,9 @@ impl Tokenizer {
             literal_ids,
             added_tokens,
             merge_ranks,
+            pair_merges,
+            char_to_id,
+            added_all_angle,
             byte_level,
             muse_pattern: None,
             byte_encoder,
@@ -280,6 +293,10 @@ impl Tokenizer {
         }
         added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
+        let (pair_merges, char_to_id) = build_fast_bpe_tables(&vocab, &merge_ranks);
+        let added_all_angle = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+
         Ok(Self {
             vocab,
             id_to_token,
@@ -287,6 +304,9 @@ impl Tokenizer {
             literal_ids,
             added_tokens,
             merge_ranks,
+            pair_merges,
+            char_to_id,
+            added_all_angle,
             byte_level,
             muse_pattern,
             byte_encoder,
@@ -312,28 +332,49 @@ impl Tokenizer {
 
     /// 텍스트를 토큰 ID 열로 인코딩한다.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut piece_cache: HashMap<&str, (usize, usize)> = HashMap::new();
+        if self.added_tokens.is_empty() {
+            self.encode_segment(text, &mut out, &mut piece_cache)?;
+            return Ok(out);
+        }
         let mut segment_start = 0usize;
         let mut i = 0usize;
-        while i < text.len() {
-            if let Some((content, id)) = self.match_added(&text[i..]) {
-                if segment_start < i {
-                    self.encode_segment(&text[segment_start..i], &mut out)?;
+        if self.added_all_angle {
+            while let Some(rel) = text[i..].find("<|") {
+                let pos = i + rel;
+                if let Some((content, id)) = self.match_added(&text[pos..]) {
+                    if segment_start < pos {
+                        self.encode_segment(&text[segment_start..pos], &mut out, &mut piece_cache)?;
+                    }
+                    out.push(id);
+                    i = pos + content.len();
+                    segment_start = i;
+                } else {
+                    i = pos + 2;
                 }
-                out.push(id);
-                i += content.len();
-                segment_start = i;
-            } else {
-                let len = text[i..]
-                    .chars()
-                    .next()
-                    .map(|c| c.len_utf8())
-                    .unwrap_or(1);
-                i += len;
+            }
+        } else {
+            while i < text.len() {
+                if let Some((content, id)) = self.match_added(&text[i..]) {
+                    if segment_start < i {
+                        self.encode_segment(&text[segment_start..i], &mut out, &mut piece_cache)?;
+                    }
+                    out.push(id);
+                    i += content.len();
+                    segment_start = i;
+                } else {
+                    let len = text[i..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    i += len;
+                }
             }
         }
         if segment_start < text.len() {
-            self.encode_segment(&text[segment_start..], &mut out)?;
+            self.encode_segment(&text[segment_start..], &mut out, &mut piece_cache)?;
         }
         Ok(out)
     }
@@ -348,7 +389,12 @@ impl Tokenizer {
             .map(|(content, id)| (content.as_str(), *id))
     }
 
-    fn encode_segment(&self, segment: &str, out: &mut Vec<u32>) -> Result<()> {
+    fn encode_segment<'a>(
+        &self,
+        segment: &'a str,
+        out: &mut Vec<u32>,
+        piece_cache: &mut HashMap<&'a str, (usize, usize)>,
+    ) -> Result<()> {
         if segment.is_empty() {
             return Ok(());
         }
@@ -357,29 +403,96 @@ impl Tokenizer {
                 Some(pattern) => muse_pretokenize(segment, pattern)?,
                 None => pretokenize(segment),
             };
+            let mut encoded = String::new();
+            let mut ids_scratch = Vec::new();
             for piece in pieces {
-                let encoded: String = piece
-                    .as_bytes()
-                    .iter()
-                    .map(|&b| self.byte_encoder[b as usize])
-                    .collect();
+                if let Some(&(start, end)) = piece_cache.get(piece) {
+                    out.extend_from_within(start..end);
+                    continue;
+                }
+                let out_start = out.len();
+                encoded.clear();
+                for &b in piece.as_bytes() {
+                    encoded.push(self.byte_encoder[b as usize]);
+                }
                 // Basalt의 ignore_merges 옵션은 완전 일치하는 일반 토큰을 우선한다.
+                let mut matched_whole = false;
                 if self.muse_pattern.is_some() {
                     if let Some(&id) = self.vocab.get(&encoded) {
                         if !self.special_ids.contains(&id) {
                             out.push(id);
-                            continue;
+                            matched_whole = true;
                         }
                     }
                 }
-                self.bpe(&encoded, out)?;
+                if !matched_whole {
+                    self.bpe_fast(&encoded, out, &mut ids_scratch)?;
+                }
+                let out_end = out.len();
+                if piece_cache.len() < 65_536 {
+                    piece_cache.insert(piece, (out_start, out_end));
+                }
             }
         } else {
+            let mut ids_scratch = Vec::new();
             for piece in pretokenize(segment) {
-                self.bpe(piece, out)?;
+                if let Some(&(start, end)) = piece_cache.get(piece) {
+                    out.extend_from_within(start..end);
+                    continue;
+                }
+                let out_start = out.len();
+                self.bpe_fast(piece, out, &mut ids_scratch)?;
+                let out_end = out.len();
+                if piece_cache.len() < 65_536 {
+                    piece_cache.insert(piece, (out_start, out_end));
+                }
             }
         }
         Ok(())
+    }
+
+    fn bpe_fast(&self, word: &str, out: &mut Vec<u32>, ids: &mut Vec<u32>) -> Result<()> {
+        if word.is_empty() {
+            return Ok(());
+        }
+        // 고속 정수 BPE 경로: 모든 문자가 vocab에 있고 모든 병합 규칙이 정수 테이블에 매핑된 경우.
+        if self.pair_merges.len() == self.merge_ranks.len() {
+            ids.clear();
+            let mut all_mapped = true;
+            for ch in word.chars() {
+                if let Some(&id) = self.char_to_id.get(&ch) {
+                    ids.push(id);
+                } else {
+                    all_mapped = false;
+                    break;
+                }
+            }
+            if all_mapped {
+                while ids.len() > 1 {
+                    let mut best_rank = usize::MAX;
+                    let mut best_pos = 0usize;
+                    let mut best_merged = 0u32;
+                    for i in 0..ids.len() - 1 {
+                        let key = (u64::from(ids[i]) << 32) | u64::from(ids[i + 1]);
+                        if let Some(&(rank, merged)) = self.pair_merges.get(&key) {
+                            if rank < best_rank {
+                                best_rank = rank;
+                                best_pos = i;
+                                best_merged = merged;
+                            }
+                        }
+                    }
+                    if best_rank == usize::MAX {
+                        break;
+                    }
+                    ids[best_pos] = best_merged;
+                    ids.remove(best_pos + 1);
+                }
+                out.extend_from_slice(ids);
+                return Ok(());
+            }
+        }
+        self.bpe(word, out)
     }
 
     fn bpe(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {
@@ -528,6 +641,35 @@ fn parse_merge_entry(entry: &Value, rank: usize) -> Result<(String, String)> {
             "merge entry #{rank} must be a 'a b' string or [a, b] array"
         ))),
     }
+}
+
+fn build_fast_bpe_tables(
+    vocab: &HashMap<String, u32>,
+    merge_ranks: &HashMap<String, usize>,
+) -> (HashMap<u64, (usize, u32)>, HashMap<char, u32>) {
+    let mut char_to_id = HashMap::with_capacity(512);
+    for (tok, &id) in vocab {
+        let mut chars = tok.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            char_to_id.insert(ch, id);
+        }
+    }
+    let mut pair_merges = HashMap::with_capacity(merge_ranks.len());
+    let mut merged_buf = String::with_capacity(64);
+    for (pair, &rank) in merge_ranks {
+        if let Some((a, b)) = pair.split_once(' ') {
+            if let (Some(&a_id), Some(&b_id)) = (vocab.get(a), vocab.get(b)) {
+                merged_buf.clear();
+                merged_buf.push_str(a);
+                merged_buf.push_str(b);
+                if let Some(&m_id) = vocab.get(&merged_buf) {
+                    let key = (u64::from(a_id) << 32) | u64::from(b_id);
+                    pair_merges.insert(key, (rank, m_id));
+                }
+            }
+        }
+    }
+    (pair_merges, char_to_id)
 }
 
 /// JSON 트리 어디에든 `"type": target` 객체가 있는지 검사한다.
