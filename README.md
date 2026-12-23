@@ -10,7 +10,9 @@
 > 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`CUDA_VISIBLE_DEVICES=0`, `power.limit=290 W`), 모델 `Muse-Glimmer-1.5-30B-FITQ-t4` + `lmhead_svd512.bin` + 드래프터 `Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`.  
 > 상세 보고서: [docs/BENCHMARK_REPORT_2026-12-23.md](docs/BENCHMARK_REPORT_2026-12-23.md)
 
-### 1. 순수 콜드 프리필 (`DS_PREFIX_CACHE=0`, `DS_SELECTIVE_PREFILL=0`, 100% 전체 정독)
+### 1. 순수 콜드 프리필 (`DS_SELECTIVE_PREFILL=0`, 100% 전체 정독)
+
+> `4K / 16K / 32K`는 `DS_PREFIX_CACHE=0` 완전 콜드 1-Shot(Best-of-3), `128K ~ 1M`은 각 구간 **신규(미계산) 토큰만 전량 계산**해 `누적 신규 토큰 ÷ 누적 프리필 시간`으로 산출한 순수 콜드 속도입니다.
 
 | 구간 | 컨텍스트 계층 | 누적 속도 | 구간(밴드) 속도 | 소요 시간 |
 |---|---|---:|---:|---:|
