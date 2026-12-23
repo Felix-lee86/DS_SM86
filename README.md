@@ -1,7 +1,24 @@
 # 돌쇠엔진 (DS_SM86) — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
 
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
-모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(8개 cubin / 116함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
+모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
+
+**현재 버전:** [`v2.1.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.0 주요 업데이트
+
+1. **OpenAI 7종 호환성 & 공식 도구 호출**: 기본 `max_new_tokens=4096`, CORS/`OPTIONS 204`, 표준 SSE(`stream_options.include_usage`), `stop` 문자열·배열, `developer`/`tool` role, `finish_reason`, `reasoning_effort`(`high`/`xhigh`)와 함께 Muse-Glimmer 공식 `tools` / `tool_calls` / `tool_choice` / `response_format`(비스트리밍·스트리밍 `delta.tool_calls`)를 지원합니다.
+2. **Near-VRAM `O(1)` Direct Sparse 디코드**: `DS_NEAR_SPARSE=1`, `DS_DECODE_SPARSE_TOPK=160`으로 `kv_gather` 복사 없이 Near VRAM을 직접 희소 디코드합니다(`DS_FA2_SPARSE_TOPK=0`과 독립 동작, 1K~12K 단문은 기존 Dense 그래프 유지로 0 회귀).
+3. **24GB 대형 비전 수정**: `~690토큰` 초과 이미지의 스크래치 오류를 해결했습니다(프로젝터 FP32 출력 버퍼 포함 + 활성화 스크래치 수용 상한 자동 클램프, `1920×1080` PNG 858토큰 HTTP 200 PASS).
+
+| 구간 (RTX 3090 290W, `DFlash2-FITQ-t2`) | 기존 Dense | Near-VRAM `O(1)` Sparse | 개선 |
+|---|---:|---:|---|
+| **55K** | `32.80 ms/rnd` | `29.33~29.70 ms/rnd` | `-3.1~3.5 ms` |
+| **100K** | `37.78 ms/rnd` | `29.68 ms/rnd` | `-8.10 ms` (`P1 69.1 → 89.8 tok/s` `+30.0%`, `P3 40.4 → 50.7 tok/s` `+25.5%`) |
+| **57,176토큰 3종 바늘 (45% 위치)** | `31.966 ms` | `29.713 ms` | `3/3` 정확 일치 + `tree_verify_sparse_graph` 캡처·재생 |
+| **1K 단문 6종 (P1/P2/P3 + Spark 3종)** | — | 비트 동일 | `round_ms` 회귀 0 |
+
+> 알려진 이슈: `DS_FA2_SPARSE_TOPK=64` 장문 스파스 프리필의 중간 바늘 누락은 `v2.1.1`에서 수정 예정이며, 현재는 `DS_FA2_SPARSE_TOPK=0` + `DS_NEAR_SPARSE=1` 조합을 권장합니다.
 
 ---
 
@@ -94,7 +111,7 @@
 
 ## 핵심 아키텍처
 
-- **FITQ-only `sm_86` 커널 엔진**: 4-bit Hadamard 회전 가중치(`.fitq`) 전용. 8개 cubin / 116함수 전원 `spill 0 B`.
+- **FITQ-only `sm_86` 커널 엔진**: 4-bit Hadamard 회전 가중치(`.fitq`) 전용. 9개 cubin / 132함수 전원 `spill 0 B`.
 - **1-Pass 프리필 융합 파이프라인**:
   - `QGKV` 1-Shot GEMM → `fitq_i32_qgkv_prep_append_kernel` (H128 역회전 + Q/K RMSNorm + NeoX RoPE + INT8 KV Append 단일 패스)
   - `Gate`+`Up` `c_i32` 직결 `fitq_i32_swiglu_down_quant_kernel` (SwiGLU + FHT512 + INT8 양자화 단일 패스)
@@ -115,7 +132,7 @@
 | `crates/ds-cuda` | 오프라인 `nvcc -arch=sm_86` cubin 빌드, CUDA Driver 래퍼, GPU 실행기·CUDA Graph |
 | `crates/ds-models` | Muse Glimmer 실행기, Host RAM KV 캐시, 동적 블록 KV 조립(`block_kv_store`), 질문-우선 선별(`selective_prefill`) |
 | `crates/ds-server` | axum HTTP/SSE 서버(`/v1/chat/completions`, `/v1/messages`, `/health`, `/metrics`), 내장 한국어 UI |
-| `kernels/sm86` | `sm_86` CUDA/PTX 커널 8종 (`fitq_sm86`, `flash_attn2_sm86`, `attn_sm86`, `kv_stage`, `dflash2`, `embed_lmhead`, `rmsnorm_rope`, `sdsa_gdp`) |
+| `kernels/sm86` | `sm_86` CUDA/PTX 커널 9종 (`fitq_sm86`, `flash_attn2_sm86`, `attn_sm86`, `kv_stage`, `dflash2`, `embed_lmhead`, `rmsnorm_rope`, `sdsa_gdp`, `vision_sm86`) |
 | `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 벤치·변환 보조 스크립트 |
 | `scripts/download_models.py` | 모델·드래프터·SVD 헤드·비전 원클릭 다운로더 (표준 라이브러리만 사용) |
 | `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트 |
@@ -148,10 +165,10 @@ python3 scripts/download_models.py --dir /projects/models/fitq --tier t3   # 12G
 ### 빌드 (Linux + CUDA Toolkit 12.x + Rust)
 
 ```bash
-# 1) sm_86 커널 8종 cubin 빌드 및 SASS 감사 (build/sm86-cubins/sass_audit.tsv)
+# 1) sm_86 커널 9종 cubin 빌드 및 SASS 감사 (build/sm86-cubins/sass_audit.tsv)
 bash scripts/build_sm86_cubins.sh
 
-# 2) 테스트 (291 PASS) 및 릴리즈 빌드
+# 2) 테스트 (358 PASS) 및 릴리스 빌드
 cargo test --workspace --offline
 cargo build --release --offline -p ds-server
 ```
