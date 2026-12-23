@@ -5173,7 +5173,7 @@ impl<'a> MuseGpuSession<'a> {
         if dynamic_pos {
             if step_meta.valid_rows != 1
                 && step_meta.valid_rows != MUSE_VERIFY_GRAPH_ROWS
-                && step_meta.valid_rows != MUSE_TREE_VERIFY_GRAPH_ROWS
+                && !(2..=MAX_STEP_ROWS as u32).contains(&step_meta.valid_rows)
             {
                 return Err(MuseExecError::InvalidConfig(format!(
                     "CUDA Graph 동적 위치 모드는 valid_rows=1/{MUSE_VERIFY_GRAPH_ROWS}/2..={MAX_STEP_ROWS} 전용"
