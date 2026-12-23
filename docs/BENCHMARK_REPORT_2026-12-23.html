@@ -116,6 +116,21 @@
       border-color: #c7dcff;
     }
 
+    .kpi.teal {
+      background: var(--teal-soft);
+      border-color: #a7e3d8;
+    }
+
+    .row-label {
+      margin-top: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--muted);
+    }
+
+    .row-label + .kpi-grid { margin-top: 6px; }
+
     .kpi-k {
       font-size: 11.8px;
       font-weight: 700;
@@ -403,6 +418,7 @@
         <span class="pill">안전 게이트: 8/8 LOSSLESS · spill 0 B · 291 PASS</span>
       </div>
 
+      <div class="row-label">RTX 3090 24GB · 290 W · FITQ-t4 (1M 기동 22,530 MiB)</div>
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-k">표준 디코드 (무손실)</div>
@@ -425,6 +441,31 @@
           <div class="kpi-s">순서역전 재조립 / 콜드 1M QA</div>
         </div>
       </div>
+
+      <div class="row-label" style="color:var(--teal);">RTX 3060 12GB · 170 W · FITQ-t3 (128K 기동 11,053 MiB)</div>
+      <div class="kpi-grid">
+        <div class="kpi teal">
+          <div class="kpi-k">VRAM 점유</div>
+          <div class="kpi-v">11.05 GB</div>
+          <div class="kpi-s">11,053 MiB · 오프로딩 0층</div>
+        </div>
+        <div class="kpi teal">
+          <div class="kpi-k">표준 디코드 (T=0.0)</div>
+          <div class="kpi-v">193.5 tok/s</div>
+          <div class="kpi-s">T=0.7 190.3 · AR 26.4 대비 7.3×</div>
+        </div>
+        <div class="kpi teal">
+          <div class="kpi-k">무손실 검증</div>
+          <div class="kpi-v">8/8</div>
+          <div class="kpi-s">direct 8/8 · cross 8/8 · U+FFFD 0</div>
+        </div>
+        <div class="kpi teal">
+          <div class="kpi-k">비전 추가 VRAM</div>
+          <div class="kpi-v">+2 MiB</div>
+          <div class="kpi-s">E2E 3/3 PASS · 인코딩 1.59~1.72 s</div>
+        </div>
+      </div>
+
     </section>
 
     <!-- STEP 1: 기본기 (가장 이해 쉽고 의심 여지 없는 표준 디코드 + 무손실) -->
@@ -439,110 +480,109 @@
 
       <div class="panel">
         <div class="panel-title">
-          <span>sparkDash 8종 실측 (Best-of-3, 1M-ready 바이너리)</span>
-          <span class="mono" style="color:var(--muted); font-size:12px;">평균 T=0.0 318.2 · T=0.7 345.6 · AR 46.7 tok/s</span>
+          <span>sparkDash 8종 실측 (Best-of-3, 단일 바이너리)</span>
+          <span style="display:flex; gap:6px; flex-wrap:wrap;">
+            <span class="badge b-blue">3090 AVG 318.2 / 345.6 · 8/8</span>
+            <span class="badge b-teal">3060 AVG 193.5 / 190.3 · 8/8</span>
+          </span>
         </div>
 
         <!-- SVG 1: Horizontal Grouped Bar Chart -->
-        <svg class="chart" viewBox="0 0 900 296" role="img" aria-label="sparkDash 8종 디코드 속도 차트">
-          <!-- Vertical Grid Lines (x=135..805, width=670 for 0..650 tok/s => 1.0308 px/tok) -->
+        <svg class="chart" viewBox="0 0 900 390" role="img" aria-label="sparkDash 8종 디코드 속도 차트 (RTX 3090 T=0.0/0.7, RTX 3060 T=0.0)">
           <g stroke="#e5eaf2" stroke-width="1">
-            <line x1="135" y1="12" x2="135" y2="262"/>
-            <line x1="238" y1="12" x2="238" y2="262"/>
-            <line x1="341" y1="12" x2="341" y2="262"/>
-            <line x1="444" y1="12" x2="444" y2="262"/>
-            <line x1="547" y1="12" x2="547" y2="262"/>
-            <line x1="650" y1="12" x2="650" y2="262"/>
-            <line x1="753" y1="12" x2="753" y2="262"/>
+            <line x1="135" y1="26" x2="135" y2="366"/>
+            <line x1="238" y1="26" x2="238" y2="366"/>
+            <line x1="341" y1="26" x2="341" y2="366"/>
+            <line x1="444" y1="26" x2="444" y2="366"/>
+            <line x1="547" y1="26" x2="547" y2="366"/>
+            <line x1="650" y1="26" x2="650" y2="366"/>
+            <line x1="753" y1="26" x2="753" y2="366"/>
           </g>
-          <!-- AR M=1 Baseline (46.7 tok/s => x = 135 + 48.1 = 183) -->
-          <line x1="183" y1="12" x2="183" y2="262" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
-          <text x="188" y="9" font-size="10.5" fill="#64748b" font-family="monospace">AR 46.7</text>
-
-          <!-- X Axis Labels -->
+          <!-- AR 기준선: 3060 26.4 / 3090 46.7 -->
+          <line x1="162.3" y1="26" x2="162.3" y2="366" stroke="#0d9488" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <line x1="183.1" y1="26" x2="183.1" y2="366" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <text x="158.3" y="18" font-size="10.5" fill="#0f766e" font-family="monospace" font-weight="700" text-anchor="end">3060 AR 26.4</text>
+          <text x="187.1" y="18" font-size="10.5" fill="#64748b" font-family="monospace" font-weight="700">3090 AR 46.7</text>
           <g font-size="11" fill="#64748b" font-family="monospace" text-anchor="middle">
-            <text x="135" y="282">0</text>
-            <text x="238" y="282">100</text>
-            <text x="341" y="282">200</text>
-            <text x="444" y="282">300</text>
-            <text x="547" y="282">400</text>
-            <text x="650" y="282">500</text>
-            <text x="753" y="282">600 tok/s</text>
+            <text x="135" y="384">0</text><text x="238" y="384">100</text><text x="341" y="384">200</text><text x="444" y="384">300</text>
+            <text x="547" y="384">400</text><text x="650" y="384">500</text><text x="753" y="384">600 tok/s</text>
           </g>
-
-          <!-- 8 Rows (step=30px, y0=18) -->
           <g font-size="12" fill="#111827" font-weight="600">
-            <!-- 1. KO 구조화: 618.1 (637) / 608.2 (627) -->
-            <text x="126" y="34" text-anchor="end">KO 구조화</text>
-            <rect x="135" y="18" width="637" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="30" width="627" height="10" rx="2" fill="#0d9488"/>
-            <text x="778" y="27" font-size="10.8" font-family="monospace" fill="#1e40af">618.1</text>
-            <text x="768" y="39" font-size="10.8" font-family="monospace" fill="#0f766e">608.2</text>
-            <text x="858" y="34" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 2. EN 구조화: 276.2 (285) / 573.0 (591) -->
-            <text x="126" y="64" text-anchor="end">EN 구조화</text>
-            <rect x="135" y="48" width="285" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="60" width="591" height="10" rx="2" fill="#0d9488"/>
-            <text x="426" y="57" font-size="10.8" font-family="monospace" fill="#1e40af">276.2</text>
-            <text x="732" y="69" font-size="10.8" font-family="monospace" fill="#0f766e">573.0</text>
-            <text x="858" y="64" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 3. KO 코드: 364.3 (376) / 261.3 (269) -->
-            <text x="126" y="94" text-anchor="end">KO 코드</text>
-            <rect x="135" y="78" width="376" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="90" width="269" height="10" rx="2" fill="#0d9488"/>
-            <text x="517" y="87" font-size="10.8" font-family="monospace" fill="#1e40af">364.3</text>
-            <text x="410" y="99" font-size="10.8" font-family="monospace" fill="#0f766e">261.3</text>
-            <text x="858" y="94" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 4. EN 코드: 350.9 (362) / 356.7 (368) -->
-            <text x="126" y="124" text-anchor="end">EN 코드</text>
-            <rect x="135" y="108" width="362" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="120" width="368" height="10" rx="2" fill="#0d9488"/>
-            <text x="503" y="117" font-size="10.8" font-family="monospace" fill="#1e40af">350.9</text>
-            <text x="509" y="129" font-size="10.8" font-family="monospace" fill="#0f766e">356.7</text>
-            <text x="858" y="124" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 5. KO JSON: 338.6 (349) / 293.3 (302) -->
-            <text x="126" y="154" text-anchor="end">KO 자유 JSON</text>
-            <rect x="135" y="138" width="349" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="150" width="302" height="10" rx="2" fill="#0d9488"/>
-            <text x="490" y="147" font-size="10.8" font-family="monospace" fill="#1e40af">338.6</text>
-            <text x="443" y="159" font-size="10.8" font-family="monospace" fill="#0f766e">293.3</text>
-            <text x="858" y="154" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 6. EN JSON: 306.8 (316) / 285.1 (294) -->
-            <text x="126" y="184" text-anchor="end">EN 자유 JSON</text>
-            <rect x="135" y="168" width="316" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="180" width="294" height="10" rx="2" fill="#0d9488"/>
-            <text x="457" y="177" font-size="10.8" font-family="monospace" fill="#1e40af">306.8</text>
-            <text x="435" y="189" font-size="10.8" font-family="monospace" fill="#0f766e">285.1</text>
-            <text x="858" y="184" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 7. KO 산문: 115.1 (119) / 225.9 (233) -->
-            <text x="126" y="214" text-anchor="end">KO 산문</text>
-            <rect x="135" y="198" width="119" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="210" width="233" height="10" rx="2" fill="#0d9488"/>
-            <text x="260" y="207" font-size="10.8" font-family="monospace" fill="#1e40af">115.1</text>
-            <text x="374" y="219" font-size="10.8" font-family="monospace" fill="#0f766e">225.9</text>
-            <text x="858" y="214" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
-
-            <!-- 8. EN 산문: 175.2 (181) / 161.5 (166) -->
-            <text x="126" y="244" text-anchor="end">EN 산문</text>
-            <rect x="135" y="228" width="181" height="10" rx="2" fill="#2563eb"/>
-            <rect x="135" y="240" width="166" height="10" rx="2" fill="#0d9488"/>
-            <text x="322" y="237" font-size="10.8" font-family="monospace" fill="#1e40af">175.2</text>
-            <text x="307" y="249" font-size="10.8" font-family="monospace" fill="#0f766e">161.5</text>
-            <text x="858" y="244" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="49" text-anchor="end">KO 구조화</text>
+            <rect x="135" y="30" width="637" height="10" rx="2" fill="#2563eb"/>
+            <text x="778" y="39" font-size="10.8" font-family="monospace" fill="#1e40af">618.1</text>
+            <rect x="135" y="42" width="627" height="10" rx="2" fill="#93b4f8"/>
+            <text x="768" y="51" font-size="10.8" font-family="monospace" fill="#3b6fc4">608.2</text>
+            <rect x="135" y="54" width="346" height="10" rx="2" fill="#0d9488"/>
+            <text x="487" y="63" font-size="10.8" font-family="monospace" fill="#0f766e">335.6</text>
+            <text x="858" y="49" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="91" text-anchor="end">EN 구조화</text>
+            <rect x="135" y="72" width="285" height="10" rx="2" fill="#2563eb"/>
+            <text x="426" y="81" font-size="10.8" font-family="monospace" fill="#1e40af">276.2</text>
+            <rect x="135" y="84" width="591" height="10" rx="2" fill="#93b4f8"/>
+            <text x="732" y="93" font-size="10.8" font-family="monospace" fill="#3b6fc4">573.0</text>
+            <rect x="135" y="96" width="326" height="10" rx="2" fill="#0d9488"/>
+            <text x="467" y="105" font-size="10.8" font-family="monospace" fill="#0f766e">316.2</text>
+            <text x="858" y="91" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="133" text-anchor="end">KO 코드</text>
+            <rect x="135" y="114" width="376" height="10" rx="2" fill="#2563eb"/>
+            <text x="517" y="123" font-size="10.8" font-family="monospace" fill="#1e40af">364.3</text>
+            <rect x="135" y="126" width="269" height="10" rx="2" fill="#93b4f8"/>
+            <text x="410" y="135" font-size="10.8" font-family="monospace" fill="#3b6fc4">261.3</text>
+            <rect x="135" y="138" width="210" height="10" rx="2" fill="#0d9488"/>
+            <text x="351" y="147" font-size="10.8" font-family="monospace" fill="#0f766e">203.9</text>
+            <text x="858" y="133" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="175" text-anchor="end">EN 코드</text>
+            <rect x="135" y="156" width="362" height="10" rx="2" fill="#2563eb"/>
+            <text x="503" y="165" font-size="10.8" font-family="monospace" fill="#1e40af">350.9</text>
+            <rect x="135" y="168" width="368" height="10" rx="2" fill="#93b4f8"/>
+            <text x="509" y="177" font-size="10.8" font-family="monospace" fill="#3b6fc4">356.7</text>
+            <rect x="135" y="180" width="171" height="10" rx="2" fill="#0d9488"/>
+            <text x="312" y="189" font-size="10.8" font-family="monospace" fill="#0f766e">166.2</text>
+            <text x="858" y="175" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="217" text-anchor="end">KO 자유 JSON</text>
+            <rect x="135" y="198" width="349" height="10" rx="2" fill="#2563eb"/>
+            <text x="490" y="207" font-size="10.8" font-family="monospace" fill="#1e40af">338.6</text>
+            <rect x="135" y="210" width="302" height="10" rx="2" fill="#93b4f8"/>
+            <text x="443" y="219" font-size="10.8" font-family="monospace" fill="#3b6fc4">293.3</text>
+            <rect x="135" y="222" width="197" height="10" rx="2" fill="#0d9488"/>
+            <text x="338" y="231" font-size="10.8" font-family="monospace" fill="#0f766e">190.7</text>
+            <text x="858" y="217" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="259" text-anchor="end">EN 자유 JSON</text>
+            <rect x="135" y="240" width="316" height="10" rx="2" fill="#2563eb"/>
+            <text x="457" y="249" font-size="10.8" font-family="monospace" fill="#1e40af">306.8</text>
+            <rect x="135" y="252" width="294" height="10" rx="2" fill="#93b4f8"/>
+            <text x="435" y="261" font-size="10.8" font-family="monospace" fill="#3b6fc4">285.1</text>
+            <rect x="135" y="264" width="231" height="10" rx="2" fill="#0d9488"/>
+            <text x="372" y="273" font-size="10.8" font-family="monospace" fill="#0f766e">223.7</text>
+            <text x="858" y="259" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="301" text-anchor="end">KO 산문</text>
+            <rect x="135" y="282" width="119" height="10" rx="2" fill="#2563eb"/>
+            <text x="260" y="291" font-size="10.8" font-family="monospace" fill="#1e40af">115.1</text>
+            <rect x="135" y="294" width="233" height="10" rx="2" fill="#93b4f8"/>
+            <text x="374" y="303" font-size="10.8" font-family="monospace" fill="#3b6fc4">225.9</text>
+            <rect x="135" y="306" width="48" height="10" rx="2" fill="#0d9488"/>
+            <text x="189" y="315" font-size="10.8" font-family="monospace" fill="#0f766e">46.1</text>
+            <text x="858" y="301" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+            <text x="126" y="343" text-anchor="end">EN 산문</text>
+            <rect x="135" y="324" width="181" height="10" rx="2" fill="#2563eb"/>
+            <text x="322" y="333" font-size="10.8" font-family="monospace" fill="#1e40af">175.2</text>
+            <rect x="135" y="336" width="166" height="10" rx="2" fill="#93b4f8"/>
+            <text x="307" y="345" font-size="10.8" font-family="monospace" fill="#3b6fc4">161.5</text>
+            <rect x="135" y="348" width="67" height="10" rx="2" fill="#0d9488"/>
+            <text x="208" y="357" font-size="10.8" font-family="monospace" fill="#0f766e">65.4</text>
+            <text x="858" y="343" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
           </g>
         </svg>
 
         <div class="legend-row">
-          <span><i class="dot" style="background:#2563eb"></i>T=0.0 (평균 318.2 tok/s · 25.96 ms/rnd)</span>
-          <span><i class="dot" style="background:#0d9488"></i>T=0.7 (평균 345.6 tok/s · 26.32 ms/rnd)</span>
-          <span><i class="dot" style="background:#94a3b8"></i>AR M=1 기준선 (46.66 tok/s)</span>
+          <span><i class="dot" style="background:#2563eb"></i>3090 T=0.0 (평균 318.2 · 25.96 ms/rnd)</span>
+          <span><i class="dot" style="background:#93b4f8"></i>3090 T=0.7 (평균 345.6 · 26.32 ms/rnd)</span>
+          <span><i class="dot" style="background:#0d9488"></i>3060 T=0.0 (평균 193.5 · 47.67 ms/rnd)</span>
+          <span><i class="dot" style="background:#94a3b8"></i>3090 AR 46.66</span>
+          <span><i class="dot" style="background:#0d9488; opacity:.55"></i>3060 AR 26.44</span>
         </div>
+        <div class="note-line">3060 T=0.7 평균 190.3 tok/s (48.59 ms/rnd)는 하단 원본 표 참조 · 3060은 128K 기동(170 W, FITQ-t3).</div>
       </div>
     </section>
 
@@ -561,7 +601,7 @@
         <div class="panel">
           <div class="panel-title">
             <span>컨텍스트 길이별 순수 정독 속도 (tok/s)</span>
-            <span class="mono" style="color:var(--blue); font-size:12px;">512K까지 Full-VRAM 유지</span>
+            <span class="mono" style="color:var(--blue); font-size:12px;">3090: 512K까지 Full-VRAM 유지</span>
           </div>
           <svg class="chart" viewBox="0 0 600 292" role="img" aria-label="컨텍스트 길이별 순수 프리필 속도 그래프">
             <!-- Top Region Header Pills (플롯 바깥 전용 띠, 점선과 완전 분리) -->
@@ -617,6 +657,15 @@
               <circle cx="570" cy="127" r="5"   fill="#334155" stroke="#fff" stroke-width="1.6"/><text x="566" y="113" fill="#111827">2,509</text>
             </g>
 
+            <!-- RTX 3060 12GB (4K/16K/32K 실측, 32K 이후 미실측 → 선 끊김) -->
+            <polyline points="76,197.1 147,196.9 218,200.8" fill="none" stroke="#0d9488" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+            <g font-family="monospace" font-size="10.4" font-weight="700" text-anchor="middle">
+              <circle cx="76" cy="197.1" r="4.2" fill="#0d9488" stroke="#fff" stroke-width="1.2"/><text x="76" y="214.1" fill="#0f766e">893.5</text>
+              <circle cx="147" cy="196.9" r="4.2" fill="#0d9488" stroke="#fff" stroke-width="1.2"/><text x="147" y="213.9" fill="#0f766e">897.0</text>
+              <circle cx="218" cy="200.8" r="4.2" fill="#0d9488" stroke="#fff" stroke-width="1.2"/><text x="218" y="217.8" fill="#0f766e">808.2</text>
+            </g>
+            <text x="232" y="204.8" font-size="10" fill="#0f766e" font-weight="700">▏3060 32K 이후 미실측</text>
+
             <!-- X Labels + Elapsed Time -->
             <g font-family="monospace" font-size="11" text-anchor="middle">
               <text x="76"  y="256" fill="#111827" font-weight="700">4K</text>  <text x="76"  y="272" fill="#64748b" font-size="9.8">1.4s</text>
@@ -629,14 +678,18 @@
               <text x="570" y="256" fill="#111827" font-weight="700">1M</text>  <text x="570" y="272" fill="#64748b" font-size="9.8">392s</text>
             </g>
           </svg>
-          <div class="note-line">4K~32K: 완전 콜드 1-Shot · 128K~1M: 신규 미계산 토큰만 누적 측정 (총 983,910 tok / 392.2 s)</div>
+          <div class="legend-row" style="margin-top:2px;">
+            <span><i class="dot" style="background:#2563eb"></i>RTX 3090 24GB · 290 W (4K~1M)</span>
+            <span><i class="dot" style="background:#0d9488"></i>RTX 3060 12GB · 170 W (4K 4.62 s · 16K 17.72 s · 32K 38.05 s)</span>
+          </div>
+          <div class="note-line">3090 4K~32K: 완전 콜드 1-Shot · 128K~1M: 신규 미계산 토큰만 누적 측정 (총 983,910 tok / 392.2 s). 3060은 32K까지만 실측하였으며 32K 3-Needle PASS (32K 이후 미실측).</div>
         </div>
 
         <!-- SVG 3: Donut Chart nsys breakdown (여유 범례 배치) -->
         <div class="panel">
           <div class="panel-title">
-            <span>32K GPU 시간 분해 (nsys)</span>
-            <span class="mono" style="color:var(--muted); font-size:11.5px;">9.97 s @ 290 W</span>
+            <span>32K 시간 분해 (nsys)</span>
+            <span class="mono" style="color:var(--muted); font-size:11.5px;">3090 290 W · 9.97 s</span>
           </div>
           <svg class="chart" viewBox="0 0 290 242" role="img" aria-label="32K nsys GPU 커널 시간 비중 도넛 차트">
             <g transform="translate(145, 96) rotate(-90)">
@@ -891,29 +944,39 @@
       <div class="step-head">
         <div class="step-title">
           <span class="step-num core">핵심 3</span>
-          <h2>Zero-VRAM 비전 — 3.84 GB 50층 ViT, 상주 VRAM +0~8 MiB</h2>
+          <h2>Zero-VRAM 비전 — 3.84 GB 50층 ViT, 3090 +0~8 MiB · 3060 +2 MiB</h2>
         </div>
         <span class="badge b-ok">코사인 1.000000 · spill 0 B · 8/8 LOSSLESS</span>
       </div>
       <div class="panel">
         <div class="panel-title">
-          <span>비전 가중치 VRAM 상주량 비교 (1M 기동, Host RAM 상주 + 요청 시 On-Demand 스트리밍)</span>
-          <span class="mono" style="color:var(--muted); font-size:12px;">99.8% 절감</span>
+          <span>비전 가중치 VRAM 상주량 비교 (3090 1M 기동 · 3060 128K 기동, Host RAM 상주 + On-Demand 스트리밍)</span>
+          <span class="mono" style="color:var(--muted); font-size:12px;">3090 99.8% · 3060 99.95% 절감</span>
         </div>
-        <svg class="chart" viewBox="0 0 900 130" role="img" aria-label="비전 가중치 VRAM 상주량 비교">
+<svg class="chart" viewBox="0 0 900 190" role="img" aria-label="비전 가중치 VRAM 상주량 3단 비교">
           <text x="10" y="34" font-size="13" font-weight="700" fill="#5b6577">기존 방식 (VRAM 상주)</text>
           <rect x="210" y="16" width="560" height="28" rx="5" fill="#fef0f0" stroke="#fca5a5"/>
-          <text x="780" y="35" font-family="monospace" font-size="13" font-weight="800" fill="#dc2626">3,840 MiB</text>
-          <text x="10" y="90" font-size="13" font-weight="700" fill="#111827">돌쇠엔진 Zero-VRAM</text>
-          <rect x="210" y="72" width="4" height="28" rx="2" fill="#15803d"/>
-          <text x="226" y="91" font-family="monospace" font-size="13" font-weight="800" fill="#15803d">+0 ~ +8 MiB (GPU0 22,530 ~ 22,538 MiB)</text>
+          <text x="760" y="35" text-anchor="end" font-family="monospace" font-size="13" font-weight="800" fill="#dc2626">상주 시 3,840 MiB</text>
+          <text x="10" y="90" font-size="13" font-weight="700" fill="#111827">3090 돌쇠엔진 (2슬롯)</text>
+          <rect x="210" y="72" width="4" height="28" rx="2" fill="#2563eb"/>
+          <text x="226" y="91" font-family="monospace" font-size="13" font-weight="800" fill="#1d4ed8">+0 ~ +8 MiB · 2슬롯 Ping-Pong · 인코딩 0.44 s (GPU0 22,530 ~ 22,538)</text>
+          <text x="10" y="146" font-size="13" font-weight="700" fill="#0f766e">3060 12GB 돌쇠엔진 (단일슬롯)</text>
+          <rect x="210" y="128" width="4" height="28" rx="2" fill="#0d9488"/>
+          <text x="226" y="147" font-family="monospace" font-size="13" font-weight="800" fill="#0f766e">+2 MiB · 단일슬롯 · 인코딩 1.59~1.72 s (11,053 → 11,055 MiB)</text>
+          <text x="10" y="182" font-size="11" fill="#5b6577">막대 길이는 상주 3,840 MiB 기준 선형 스케일 (+2 ~ +8 MiB는 최소 폭 4 px로 표시)</text>
         </svg>
       </div>
       <div class="kpi-grid" style="margin-top:14px;">
         <div class="kpi"><div class="kpi-k">영문 OCR · 도형 · 색상</div><div class="kpi-v">PASS</div><div class="kpi-s">DOLSOE 2026 · HELLO VISION</div></div>
         <div class="kpi"><div class="kpi-k">한국어 질의</div><div class="kpi-v">PASS</div><div class="kpi-s">E2E 정확 3/3</div></div>
         <div class="kpi"><div class="kpi-k">연속 이미지 전환</div><div class="kpi-v">PASS</div><div class="kpi-s">캐시 오염 0건</div></div>
-        <div class="kpi accent"><div class="kpi-k">인코딩 / 전체 응답</div><div class="kpi-v">~0.44 s</div><div class="kpi-s">전체 0.85 ~ 1.47 s (T=0.0)</div></div>
+        <div class="kpi accent"><div class="kpi-k">3090 인코딩 / 전체 응답</div><div class="kpi-v">~0.44 s</div><div class="kpi-s">전체 0.85 ~ 1.47 s (T=0.0)</div></div>
+      </div>
+      <div class="kpi-grid" style="margin-top:10px;">
+        <div class="kpi teal"><div class="kpi-k">3060 E2E (T=0.0)</div><div class="kpi-v">3/3 PASS</div><div class="kpi-s">응답 2.49 ~ 3.43 s</div></div>
+        <div class="kpi teal"><div class="kpi-k">3060 인코딩</div><div class="kpi-v">1.59~1.72 s</div><div class="kpi-s">test_sign EN/KO · test_rect EN</div></div>
+        <div class="kpi teal"><div class="kpi-k">3060 VRAM 변화</div><div class="kpi-v">+2 MiB</div><div class="kpi-s">11,053 → 11,055 MiB</div></div>
+        <div class="kpi teal"><div class="kpi-k">3060 슬롯 구성</div><div class="kpi-v">단일 슬롯</div><div class="kpi-s">3090은 2슬롯 Ping-Pong</div></div>
       </div>
       <div class="note-line">HF 골든 코사인 1.000000 (448×448, 640×360) · vision_sm86.cubin 10커널 stack 0 B / spill 0 B · 텍스트 4K 2,920 / 16K 3,087 / 32K 3,096 tok/s · sparkDash 322.7 / 351.2 tok/s · 8/8 LOSSLESS</div>
     </section>
@@ -953,7 +1016,7 @@
 <rect x="150" y="302" width="369" height="24" rx="4" fill="#2563eb"/><text x="527" y="319" font-family="monospace" font-size="13" font-weight="800" fill="#2563eb">3,103.4</text>
 <rect x="150" y="330" width="96" height="24" rx="4" fill="#0d9488"/><text x="254" y="347" font-family="monospace" font-size="13" font-weight="800" fill="#0d9488">808.2</text>
 </svg>
-          <div class="note-line">3090 VRAM은 1M(512K Full-VRAM + 512K Pinned) 기동 기준, 3060은 128K 기동 기준입니다. 3090 디코드·프리필은 위 본문 실측값, 3060은 FITQ-t3 + DFlash2-t2 실측(Best-of-3)입니다.</div>
+          <div class="note-line">3090 VRAM = 1M 기동, 3060 VRAM = 128K 기동 기준. 속도 상세는 STEP 1·2 참조.</div>
         </div>
 
         <div class="panel">
@@ -976,16 +1039,9 @@
             <span class="badge b-ok">32K 3-Needle PASS</span>
             <span class="badge b-ok">U+FFFD = 0</span>
           </div>
-          <table>
-            <thead><tr><th>Zero-VRAM 비전 (T=0.0)</th><th class="num">응답</th><th class="num">인코딩</th></tr></thead>
-            <tbody>
-              <tr><td>test_sign EN</td><td class="num">3.43 s</td><td class="num">1.68 s</td></tr>
-              <tr><td>test_rect EN</td><td class="num">3.11 s</td><td class="num">1.72 s</td></tr>
-              <tr><td>test_sign KO</td><td class="num">2.49 s</td><td class="num">1.59 s</td></tr>
-            </tbody>
-          </table>
+          <div class="note-line" style="margin:0 0 4px;">비전 상세(+2 MiB · E2E 3/3 · 1.59~1.72 s)는 핵심 3 참조.</div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:10px;" aria-label="GPU 자동 감지 등급">
-            <span class="badge b-teal">12G → t3 · 예산 −512 · 기본 256K</span>
+            <span class="badge b-teal">12G → t3 · 예산 −512 · 기본 256K · 11,053 / 11,397 MiB</span>
             <span class="badge b-blue">16G → 예산 총VRAM−1024</span>
             <span class="badge b-ok">24G+ → t4 · 무제한</span>
           </div>
