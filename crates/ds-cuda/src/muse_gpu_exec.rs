@@ -1857,6 +1857,8 @@ pub struct MuseLayerBindings {
     pub far_kv: u64,
     pub swa_ring: u64,
     pub global_near: u64,
+    /// Global NoPE 64토큰 블록 Exact-Bound 요약 VRAM 포인터(0이면 Dense FA2 사용).
+    pub global_bounds: u64,
     pub far_host: u64,
     pub far_stage: u64,
     pub kv_scratch: u64,
@@ -1954,6 +1956,7 @@ impl Default for MuseLayerBindings {
             far_kv: 0,
             swa_ring: 0,
             global_near: 0,
+            global_bounds: 0,
             far_host: 0,
             far_stage: 0,
             kv_scratch: 0,
@@ -4620,6 +4623,55 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut words,
             9,
+        )?;
+        // Global NoPE 레이어는 완성된 64토큰 블록의 Exact-Bound 요약을 즉시 갱신한다.
+        if matches!(kind, MuseLayerKind::GlobalNoPe) && bindings.global_bounds != 0 {
+            let max_blocks = bindings.far_at / 64;
+            let b_start = start_pos / 64;
+            let b_end = (start_pos.saturating_add(rows) / 64).min(max_blocks);
+            if b_end > b_start {
+                self.update_global_block_bounds(
+                    bindings.global_near,
+                    bindings.global_bounds,
+                    b_start,
+                    b_end - b_start,
+                    MUSE_NUM_KV_HEADS,
+                    cell_bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Global NoPE 64토큰 블록의 축별 `(k_mid, k_rad, bscale)` Exact-Bound 요약을 갱신한다.
+    pub fn update_global_block_bounds(
+        &self,
+        global_near: u64,
+        global_bounds: u64,
+        start_block: u32,
+        num_blocks: u32,
+        num_kv_heads: u32,
+        cell_bytes: u32,
+    ) -> Result<(), MuseExecError> {
+        if num_blocks == 0 || global_near == 0 || global_bounds == 0 || num_kv_heads == 0 {
+            return Ok(());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut words, 0, global_near);
+        set_ptr(&mut words, 1, global_bounds);
+        set_i32(&mut words, 2, start_block as i32);
+        set_i32(&mut words, 3, num_blocks as i32);
+        set_i32(&mut words, 4, num_kv_heads as i32);
+        set_i32(&mut words, 5, cell_bytes as i32);
+        self.launch_symbol(
+            &self.modules.flash_attn2,
+            "kv_build_block_bounds_kernel",
+            [num_blocks, num_kv_heads, 1],
+            [128, 1, 1],
+            0,
+            &mut words,
+            6,
         )
     }
 
@@ -5389,12 +5441,74 @@ impl<'a> MuseGpuSession<'a> {
             && std::env::var("DS_FLASH_ATTN2_V2").ok().as_deref() != Some("0");
         if use_v2 {
             let use_i8 = std::env::var("DS_FLASH_ATTN2_I8").ok().as_deref() != Some("0");
+            let grid_v2 = [launch.grid[0], launch.grid[1], (group / 8) as u32];
+            // Global NoPE 장문 컨텍스트: Exact-Bound 2-Level Coarse-to-Fine Block-Sparse FA2.
+            // DS_FA2_SPARSE_TOPK=0으로 완전 비활성화(100% Dense 폴백), 기본값 64(4,096 tok + Sink 256 + Local 2,048).
+            let sparse_topk: usize = std::env::var("DS_FA2_SPARSE_TOPK")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(64)
+                .min(128);
+            let committed_full_tiles = committed / 64;
+            let mid_tiles = committed_full_tiles.saturating_sub(4 + 32);
+            if use_i8
+                && !is_swa
+                && sparse_topk > 0
+                && bindings.global_bounds != 0
+                && bindings.w8a8_out_i32 != 0
+                && mid_tiles > sparse_topk
+                && mid_tiles <= 8192
+            {
+                let keep_ptr = bindings.w8a8_out_i32;
+                let mut sw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut sw, 0, bindings.q_rope_out);
+                set_ptr(&mut sw, 1, bindings.global_bounds);
+                set_ptr(&mut sw, 2, keep_ptr);
+                set_i32(&mut sw, 3, rows as i32);
+                set_i32(&mut sw, 4, q_heads as i32);
+                set_i32(&mut sw, 5, kv_heads as i32);
+                set_i32(&mut sw, 6, committed_i32);
+                set_i32(&mut sw, 7, committed_i32);
+                set_i32(&mut sw, 8, sparse_topk as i32);
+                self.launch_symbol(
+                    &self.modules.flash_attn2,
+                    "fa2_sparse_screen_blocks_kernel",
+                    grid_v2,
+                    [256, 1, 1],
+                    0,
+                    &mut sw,
+                    9,
+                )?;
+                let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut gw, 0, bindings.q_rope_out);
+                set_ptr(&mut gw, 1, bindings.attn_out);
+                set_ptr(&mut gw, 2, hist0);
+                set_ptr(&mut gw, 3, far);
+                set_ptr(&mut gw, 4, bindings.kv_scratch);
+                set_ptr(&mut gw, 5, keep_ptr);
+                set_i32(&mut gw, 6, rows as i32);
+                set_i32(&mut gw, 7, q_heads as i32);
+                set_i32(&mut gw, 8, kv_heads as i32);
+                set_i32(&mut gw, 9, committed_i32);
+                set_i32(&mut gw, 10, committed_i32);
+                set_i32(&mut gw, 11, near_cells as i32);
+                set_i32(&mut gw, 12, cell_bytes as i32);
+                self.launch_symbol(
+                    &self.modules.flash_attn2,
+                    "flash_attn2_prefill_i8_gather_kernel",
+                    grid_v2,
+                    [256, 1, 1],
+                    0,
+                    &mut gw,
+                    13,
+                )?;
+                return Ok(true);
+            }
             let sym = if use_i8 {
                 "flash_attn2_prefill_i8_kernel"
             } else {
                 "flash_attn2_prefill_bf16_v2_kernel"
             };
-            let grid_v2 = [launch.grid[0], launch.grid[1], (group / 8) as u32];
             self.launch_symbol(
                 &self.modules.flash_attn2,
                 sym,

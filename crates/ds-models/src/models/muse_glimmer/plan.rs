@@ -44,6 +44,8 @@ pub struct MusePlan {
     pub drafter_ring_bytes: u64,
     pub window_scratch_bytes: u64,
     pub far_stage_bytes: u64,
+    /// Global NoPE 64토큰 블록 Exact-Bound 인덱스 바이트(블록당 272 B × KV헤드 × 13층).
+    pub global_bounds_bytes: u64,
     pub workspace_bytes: u64,
     pub runtime_reserve_bytes: u64,
     pub pinned_far_kv_bytes: u64,
@@ -258,6 +260,18 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "Far stage",
     )?;
 
+    // Global NoPE 64토큰 블록 Exact-Bound 요약 버퍼(KV 헤드당 272 B = 16B 정렬, 원본 KV의 1/64).
+    let bound_blocks = u64::from(near_cells / 64);
+    let per_block_bound_bytes = checked_mul(u64::from(meta.num_kv_heads), 272, "블록 바운드")?;
+    let global_bounds_bytes = align_up(
+        checked_mul(
+            checked_mul(bound_blocks, u64::from(meta.num_global_layers), "Global 바운드 블록")?,
+            per_block_bound_bytes,
+            "Global 바운드 바이트",
+        )?,
+        256,
+    )?;
+
     let vram_bytes = checked_add(
         checked_add(
             checked_add(
@@ -265,21 +279,25 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
                     checked_add(
                         checked_add(
                             checked_add(
-                                checked_add(weights_main_bytes, weights_drafter_bytes, "가중치")?,
-                                near_kv_bytes,
-                                "Near KV",
+                                checked_add(
+                                    checked_add(weights_main_bytes, weights_drafter_bytes, "가중치")?,
+                                    near_kv_bytes,
+                                    "Near KV",
+                                )?,
+                                swa_ring_bytes,
+                                "SWA 링",
                             )?,
-                            swa_ring_bytes,
-                            "SWA 링",
+                            drafter_ring_bytes,
+                            "드래프터 링",
                         )?,
-                        drafter_ring_bytes,
-                        "드래프터 링",
+                        window_scratch_bytes,
+                        "Window scratch",
                     )?,
-                    window_scratch_bytes,
-                    "Window scratch",
+                    far_stage_bytes,
+                    "Far stage",
                 )?,
-                far_stage_bytes,
-                "Far stage",
+                global_bounds_bytes,
+                "Global 블록 바운드",
             )?,
             GRAPH_WORKSPACE_BYTES,
             "워크스페이스",
@@ -316,6 +334,7 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         drafter_ring_bytes,
         window_scratch_bytes,
         far_stage_bytes,
+        global_bounds_bytes,
         workspace_bytes: GRAPH_WORKSPACE_BYTES,
         runtime_reserve_bytes: RUNTIME_RESERVE_BYTES,
         pinned_far_kv_bytes,
