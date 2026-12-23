@@ -892,7 +892,10 @@ fn parse_content(
             pieces.push(t.to_string());
         }
     }
-    Ok((pieces.join(" "), images))
+    // chat_template.jinja는 파트를 구분자 없이 이어 붙인다. 이미지가 있으면 그대로 따르고,
+    // 텍스트 전용 배열은 기존 동작(공백 결합)을 유지한다.
+    let sep = if images.is_empty() { " " } else { "" };
+    Ok((pieces.join(sep), images))
 }
 
 fn parse_messages(
@@ -2492,7 +2495,7 @@ mod tests {
         ]);
         let (text, images) = parse_content(Some(&content), Some(1024)).unwrap();
         assert_eq!(images.len(), 2);
-        assert_eq!(text, "앞 <|patch|> 뒤 <|patch|>");
+        assert_eq!(text, "앞<|patch|>뒤<|patch|>");
         for img in &images {
             assert_eq!(img.width % 28, 0);
             assert_eq!(img.rgb.len(), img.width * img.height * 3);
