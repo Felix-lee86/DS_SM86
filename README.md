@@ -1,6 +1,6 @@
-# DS_SM86 — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
+# 돌쇠엔진 (DS_SM86) — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
 
-**RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
+**돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(8개 cubin / 116함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
 ---
@@ -8,7 +8,23 @@
 ## RTX 3090 24GB (1장, `290 W` 전력 캡) 실측 하이라이트
 
 > 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`CUDA_VISIBLE_DEVICES=0`, `power.limit=290 W`), 모델 `Muse-Glimmer-1.5-30B-FITQ-t4` + `lmhead_svd512.bin` + 드래프터 `Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`.  
-> 상세 보고서: [docs/BENCHMARK_REPORT_2026-12-23.md](docs/BENCHMARK_REPORT_2026-12-23.md)
+
+### 📊 공식 벤치마크 보고서
+
+| 형식 | 링크 |
+|---|---|
+| **시각화 장표** (HTML, PNG 저장 지원) | [`docs/BENCHMARK_REPORT_2026-12-23.html`](docs/BENCHMARK_REPORT_2026-12-23.html) |
+| **상세 마크다운 보고서** (수치 원본) | [`docs/BENCHMARK_REPORT_2026-12-23.md`](docs/BENCHMARK_REPORT_2026-12-23.md) |
+
+### 프리필 측정 방식 3종 비교
+
+| 구분 | 캐시 | 무엇을 계산하나 | 용도 |
+|---|---|---|---|
+| **순수 전체 정독** (`DS_SELECTIVE_PREFILL=0`) | 없음 | 모든 토큰 전량 | 엔진 기본 성능·정확도 기준선 |
+| **트랙 ① 캐시 재조립** (`DS_BLOCK_KV=1`) | 있음 | 캐시된 블록 KV 조립 + 끝 2,048토큰 보정 | 문서 순서·앞머리가 바뀌는 반복 질의 |
+| **트랙 ② 콜드 1M 선별 QA** (`DS_SELECTIVE_PREFILL=1`) | 없음 | 질문 관련 ≤16,384토큰만 | 처음 보는 초장문 대상 질의응답 |
+
+> 트랙 ②의 `170K tok/s`는 선별 계산 후 환산한 **체감 실효 속도**이며, 순수 프리필 속도(`~3K tok/s`)와 직접 비교할 수 없습니다.
 
 ### 1. 순수 콜드 프리필 (`DS_SELECTIVE_PREFILL=0`, 100% 전체 정독)
 
@@ -65,8 +81,9 @@
 | `crates/ds-models` | Muse Glimmer 실행기, Host RAM KV 캐시, 동적 블록 KV 조립(`block_kv_store`), 질문-우선 선별(`selective_prefill`) |
 | `crates/ds-server` | axum HTTP/SSE 서버(`/v1/chat/completions`, `/v1/messages`, `/health`, `/metrics`), 내장 한국어 UI |
 | `kernels/sm86` | `sm_86` CUDA/PTX 커널 8종 (`fitq_sm86`, `flash_attn2_sm86`, `attn_sm86`, `kv_stage`, `dflash2`, `embed_lmhead`, `rmsnorm_rope`, `sdsa_gdp`) |
-| `scripts` | `build_sm86_cubins.sh` (cubin 빌드 + `cuobjdump` SASS 스필/스택 감사) |
-| `docs` | [BENCHMARK_REPORT_2026-12-23.md](docs/BENCHMARK_REPORT_2026-12-23.md) 등 설계·실측 보고서 |
+| `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 벤치·변환 보조 스크립트 |
+| `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트 |
+| `ui` | 내장 한국어 웹 UI |
 
 ---
 

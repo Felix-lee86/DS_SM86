@@ -10,3 +10,10 @@ build/
 .env
 *.log
 .DS_Store
+
+# 임시 산출물
+/*.png
+online_collect_shards/
+*.nsys-rep
+*.sqlite
+*.tmp
