@@ -25,9 +25,7 @@
 
 사람과 AI 에이전트 모두 대상 장비의 GPU VRAM(`nvidia-smi --query-gpu=memory.total --format=csv`)과 호스트 RAM(`free -g`)을 확인한 뒤 아래 표에서 행을 고르세요. **사용자가 명시한 환경변수가 항상 최우선**이며, 시스템 VRAM·RAM 여유에 맞춰 유동 조정할 수 있습니다.
 
-| GPU VRAM | 호스트 RAM | 모델 (`--tier`) | `DS_REQUIRE_GPU` / `--require-gpu` | `0` | `1`/`true`/`on`이면 GPU 초기화·가중치 적재 실패 시 `cpu_sim` 폴백 없이 즉시 종료 |
-| `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
-| `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_RAM_KV_CACHE_MIB` |
+| GPU VRAM | 호스트 RAM | 모델 (`--tier`) | `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_RAM_KV_CACHE_MIB` |
 |---|---|---|---|---|---|
 | 12GB | 16GB | `t3` | `131072`~`262144` (자동 기본 `262144`, 비전 동시 사용 시 `131072` 권장) | `16384` (자동) | `2048` |
 | 12GB | 32GB+ | `t3` | `262144`~`524288` (필요 시 `1048576` 확장 가능) | `16384` (자동) | 선택 |
@@ -230,6 +228,8 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
+| `DS_REQUIRE_GPU` / `--require-gpu` | `0` | `1`/`true`/`on`이면 GPU 초기화·가중치 적재 실패 시 `cpu_sim` 폴백 없이 즉시 종료 |
+| `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
 | `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
