@@ -213,6 +213,48 @@ pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
     value != Some("0")
 }
 
+/// `DS_FITQ_CUBLAS_PREFILL=0`이 아니면 대형 프리필 cuBLAS INT8 경로를 사용한다(1회 캐시).
+fn fitq_cublas_prefill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fitq_cublas_prefill_enabled())
+}
+
+/// `DS_FA2_SPARSE_TOPK`(기본 64, 0..=128) 1회 캐시.
+fn fa2_sparse_topk() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DS_FA2_SPARSE_TOPK")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(64)
+            .clamp(0, 128)
+    })
+}
+
+/// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=160) 1회 캐시.
+fn decode_sparse_topk() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DS_DECODE_SPARSE_TOPK")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(160)
+            .clamp(0, 160)
+    })
+}
+
+/// `DS_DECODE_RAD_ALPHA`(기본 0.25, 0.0..=2.0) 1회 캐시.
+fn decode_rad_alpha() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DS_DECODE_RAD_ALPHA")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.25)
+            .clamp(0.0, 2.0)
+    })
+}
+
 /// K128 레지스터 직결 경로에서는 SM당 4개 CTA가 상주해 Gate+Up 312개가 한 웨이브에 들어간다.
 fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag])> {
     const GU: [MuseStepTag; 2] = [MuseStepTag::GateProj, MuseStepTag::UpProj];
@@ -2665,6 +2707,7 @@ impl<'a> MuseModules<'a> {
             "fitq_decode_t4_to_i8_kernel",
             "fitq_i32_epilogue_kernel",
             "fitq_i32_postnorm_rmsnorm_quant_kernel",
+            "fitq_i32_qgkv_prep_append_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -3087,7 +3130,7 @@ impl<'a> MuseGpuSession<'a> {
     pub fn prefill_batch_rows(&self) -> usize {
         if self.fitq_mode {
             if self.cublas_bf16.is_none()
-                || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+                || !fitq_cublas_prefill_enabled()
             {
                 return 32;
             }
@@ -5142,21 +5185,9 @@ impl<'a> MuseGpuSession<'a> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         // 1M Far 오프로딩 구간(committed > near_cells): 이미 VRAM에 상주한 Exact-Bound 색인으로
         // 선별된 소수 블록만 읽어 PCIe 55 GiB 중복 읽기를 4 MiB로 축소한다(512K 이하 VRAM 구간은 100% Full-Exact 유지).
-        let sparse_topk: i32 = std::env::var("DS_FA2_SPARSE_TOPK")
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(64)
-            .clamp(0, 128);
-        let decode_topk = std::env::var("DS_DECODE_SPARSE_TOPK")
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(160)
-            .clamp(0, 160);
-        let rad_alpha: f32 = std::env::var("DS_DECODE_RAD_ALPHA")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.25)
-            .clamp(0.0, 2.0);
+        let sparse_topk: i32 = fa2_sparse_topk();
+        let decode_topk = decode_sparse_topk();
+        let rad_alpha: f32 = decode_rad_alpha();
         let use_far_sparse = !dynamic_pos
             && matches!(kind, MuseLayerKind::GlobalNoPe)
             && far_cells > 0
@@ -5570,11 +5601,7 @@ impl<'a> MuseGpuSession<'a> {
             let grid_v2 = [launch.grid[0], launch.grid[1], (group / 8) as u32];
             // Global NoPE 장문 컨텍스트: Exact-Bound 2-Level Coarse-to-Fine Block-Sparse FA2.
             // DS_FA2_SPARSE_TOPK=0으로 완전 비활성화(100% Dense 폴백), 기본값 64(4,096 tok + Sink 256 + Local 2,048).
-            let sparse_topk: usize = std::env::var("DS_FA2_SPARSE_TOPK")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(64)
-                .min(128);
+            let sparse_topk: usize = fa2_sparse_topk().max(0) as usize;
             let committed_full_tiles = committed / 64;
             let mid_tiles = committed_full_tiles.saturating_sub(4 + 32);
             if use_i8
@@ -6359,7 +6386,7 @@ impl<'a> MuseGpuSession<'a> {
             || self.cublas_bf16.is_none()
             || bindings.w8a8_weight_i8 == 0
             || bindings.w8a8_out_i32 == 0
-            || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+            || !fitq_cublas_prefill_enabled()
         {
             return false;
         }
@@ -6801,7 +6828,7 @@ impl<'a> MuseGpuSession<'a> {
             || self.cublas_bf16.is_none()
             || bindings.w8a8_weight_i8 == 0
             || bindings.w8a8_out_i32 == 0
-            || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+            || !fitq_cublas_prefill_enabled()
         {
             return false;
         }
@@ -6815,6 +6842,26 @@ impl<'a> MuseGpuSession<'a> {
             && fq.rot_out == 128 && fg.rot_out == 128 && fk.rot_out == 128 && fv.rot_out == 128
     }
 
+    /// 대형 프리필 QGKV GEMM 에필로그 + Q/K Prep + KV INT8 append 1-Pass 융합 적격성.
+    fn fitq_prefill_qgkv_prep_append_ok(
+        &self,
+        rows: u32,
+        bindings: &MuseLayerBindings,
+        dynamic_pos: bool,
+    ) -> bool {
+        !dynamic_pos
+            && rows >= 48
+            && bindings.fitq_enabled
+            && fitq_fuse_enabled()
+            && self.fitq_prefill_qgkv_fused_ok(rows, bindings, false)
+            && bindings.rope_table != 0
+            && bindings.kv_scratch != 0
+            && bindings.q_rope_out != 0
+            && bindings.attn_gate_out != 0
+            && bindings.q_rope_out % 16 == 0
+            && bindings.attn_gate_out % 16 == 0
+    }
+
     /// 대형 프리필 `Gate+Up c_i32` 직결 Fused SwiGLU (`fitq_i32_swiglu_down_quant_kernel`) 적격성.
     fn fitq_prefill_swiglu_i32_ok(&self, rows: u32, bindings: &MuseLayerBindings, graph: bool) -> bool {
         if graph
@@ -6824,7 +6871,7 @@ impl<'a> MuseGpuSession<'a> {
             || bindings.w8a8_weight_i8 == 0
             || bindings.w8a8_out_i32 == 0
             || bindings.w8a8_out2_i32 == 0
-            || std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() == Some("0")
+            || !fitq_cublas_prefill_enabled()
         {
             return false;
         }
@@ -6886,6 +6933,8 @@ impl<'a> MuseGpuSession<'a> {
         tag: MuseStepTag,
         rows: u32,
         bindings: &MuseLayerBindings,
+        cfg: &MuseExecConfig,
+        kind: MuseLayerKind,
         graph: bool,
     ) -> Result<(), MuseExecError> {
         let proj = match tag {
@@ -6984,6 +7033,44 @@ impl<'a> MuseGpuSession<'a> {
                         MuseExecError::InvalidConfig(format!("FITQ QGKV 융합 cuBLAS i8 GEMM 실패: {err}"))
                     })?;
             }
+            if self.fitq_prefill_qgkv_prep_append_ok(rows, bindings, graph) {
+                let cell_bytes = cfg.kv_cell_bytes()? as i32;
+                let rotate = matches!(kind, MuseLayerKind::Swa { .. });
+                let mut ew = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                set_ptr(&mut ew, 0, bindings.w8a8_out_i32);
+                set_ptr(&mut ew, 1, amax);
+                set_ptr(&mut ew, 2, sum_a);
+                set_ptr(&mut ew, 3, fq.s_row);
+                set_ptr(&mut ew, 4, fq.out_signs);
+                set_ptr(&mut ew, 5, bindings.q_rope_out);
+                set_f32(&mut ew, 6, fq.unit);
+                set_ptr(&mut ew, 7, fg.s_row);
+                set_ptr(&mut ew, 8, fg.out_signs);
+                set_ptr(&mut ew, 9, bindings.attn_gate_out);
+                set_f32(&mut ew, 10, fg.unit);
+                set_ptr(&mut ew, 11, fk.s_row);
+                set_ptr(&mut ew, 12, fk.out_signs);
+                set_f32(&mut ew, 13, fk.unit);
+                set_ptr(&mut ew, 14, fv.s_row);
+                set_ptr(&mut ew, 15, fv.out_signs);
+                set_f32(&mut ew, 16, fv.unit);
+                set_ptr(&mut ew, 17, bindings.rope_table);
+                set_ptr(&mut ew, 18, bindings.kv_scratch);
+                set_f32(&mut ew, 19, if rotate { 10000.0 } else { 0.0 });
+                set_f32(&mut ew, 20, 3.87 / 128.0f32.sqrt());
+                set_i32(&mut ew, 21, rows as i32);
+                set_i32(&mut ew, 22, 7296);
+                set_i32(&mut ew, 23, cell_bytes);
+                return self.launch_symbol(
+                    &self.modules.fitq,
+                    "fitq_i32_qgkv_prep_append_kernel",
+                    [8704 / 128, rows.div_ceil(16), 1],
+                    [128, 1, 1],
+                    0,
+                    &mut ew,
+                    24,
+                );
+            }
             let mut ew = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut ew, 0, bindings.w8a8_out_i32);
             set_ptr(&mut ew, 1, amax);
@@ -7059,7 +7146,7 @@ impl<'a> MuseGpuSession<'a> {
             && self.cublas_bf16.is_some()
             && bindings.w8a8_weight_i8 != 0
             && bindings.w8a8_out_i32 != 0
-            && std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0");
+            && fitq_cublas_prefill_enabled();
         if use_cublas_i8 {
             return self.fitq_prefill_gemm_cublas_i8(
                 fb,
@@ -7212,9 +7299,26 @@ impl<'a> MuseGpuSession<'a> {
             | MuseStepTag::UpProj
             | MuseStepTag::DownProj => {
                 if bindings.fitq_enabled {
-                    return self.launch_fitq_projection(step.tag, rows as u32, bindings, dynamic_pos);
+                    return self.launch_fitq_projection(
+                        step.tag,
+                        rows as u32,
+                        bindings,
+                        cfg,
+                        kind,
+                        dynamic_pos,
+                    );
                 }
                 return Err(MuseExecError::InvalidConfig("FITQ 투영 경로가 아닙니다".into()));
+            }
+            MuseStepTag::PrepQ | MuseStepTag::PrepK
+                if self.fitq_prefill_qgkv_prep_append_ok(rows as u32, bindings, dynamic_pos) =>
+            {
+                return Ok(());
+            }
+            MuseStepTag::KvAppend
+                if self.fitq_prefill_qgkv_prep_append_ok(rows as u32, bindings, dynamic_pos) =>
+            {
+                return Ok(());
             }
             MuseStepTag::PrepQ | MuseStepTag::PrepK
                 if self.qkv_prep_fusion_ok(trace, cfg, bindings) =>
