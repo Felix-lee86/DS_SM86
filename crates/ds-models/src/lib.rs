@@ -14,7 +14,7 @@ pub mod spec_decode;
 pub mod vision_input;
 
 pub use engine::{
-    muse_decode_graph_eligible, muse_gpu_available, muse_verify_graph_eligible, CompletionStats,
+    default_reasoning_effort_from, default_reasoning_effort_from_env, muse_decode_graph_eligible, muse_gpu_available, muse_verify_graph_eligible, CompletionStats,
     ExecutionBackend, InferenceEngine, LoadedPackInfo,
 };
 pub use guards::{

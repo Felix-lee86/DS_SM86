@@ -195,6 +195,13 @@ pub fn muse_attn_mma_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ATTN_MMA").ok().as_deref() != Some("0"))
 }
 
+/// `DS_ATTN_MULTIROW=0`이 아니면 rows>=2(트리/선형 검증, 비희소 Near/SWA)에서 KV 셀을 CTA 안에서
+/// 8행이 공유하는 `attn_mma_i8_multirow_kernel`을 쓴다(기본 활성, 0이면 기존 행별 커널로 A/B).
+pub fn muse_attn_multirow_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ATTN_MULTIROW").ok().as_deref() != Some("0"))
+}
+
 /// `DS_FITQ_FUSE=0`이면 검증·디코드 프로로그/에필로그 융합(PostNorm+RMSNorm+FHT+INT8,
 /// AttnGate+O-proj FHT+INT8)을 끄고 단건 커널로 되돌린다(기본 활성).
 pub fn fitq_fuse_enabled() -> bool {
@@ -2677,6 +2684,7 @@ impl<'a> MuseModules<'a> {
             "attn_global_splitkv_i8_kernel",
             "attn_splitkv_reduce_kernel",
             "attn_mma_i8_kernel",
+            "attn_mma_i8_multirow_kernel",
         ] {
             let _ = self.attention.function(sym)?;
         }
@@ -5419,11 +5427,16 @@ impl<'a> MuseGpuSession<'a> {
             {
                 set_i32(&mut w, 7 + i, v);
             }
+            let (sym, grid_z, block) = if rows >= 2 && muse_attn_multirow_enabled() {
+                ("attn_mma_i8_multirow_kernel", rows.div_ceil(8), 256)
+            } else {
+                ("attn_mma_i8_kernel", rows, 128)
+            };
             self.launch_symbol(
                 &self.modules.attention,
-                "attn_mma_i8_kernel",
-                [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, rows],
-                [128, 1, 1],
+                sym,
+                [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, grid_z],
+                [block, 1, 1],
                 0,
                 &mut w,
                 16,

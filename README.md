@@ -244,7 +244,8 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_SELECTIVE_PREFILL` / `DS_SELECTIVE_BUDGET_TOKENS` | `0` / `16384` | 트랙 ② 완전 콜드 질문-우선 선별 프리필 활성 및 예산 토큰 수 |
 | `DS_REQUEST_TIMEOUT_SECS` | `180` | 요청 타임아웃(초, 1M 풀 프리필 시 `600`+ 권장) |
 | `DS_VISION_PATH` | 자동 감지 | 비전 가중치 경로 (미지정 시 모델 폴더의 `vision.safetensors` 자동 감지) |
-| `DS_VISION_MAX_TOKENS` | `1024` | 이미지 1장당 최대 비전 토큰 수 (최대 `4096`) |
+| `DS_VISION_MAX_TOKENS` | `1024` | 이미지 1장당 최대 비전 토큰 수 (최대 `4096`, 기동 시 활성화 스크래치 수용 한도로 자동 클램프되며 로그 `[vision]`에 표시) |
+| `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 `reasoning_effort`가 없을 때 적용할 기본 추론 강도 (`none`\|`low`\|`medium`\|`high`\|`xhigh`). 요청에 `reasoning_effort`(`none` 포함)를 명시하면 항상 요청 값이 우선하며, 현재 값은 `/health`의 `default_reasoning_effort`에 표시된다. 순수 속도 측정·단답 용도는 `none`으로 낮춘다 |
 | `DS_VISION_NORM` | `half` | 이미지 정규화 (`half` = mean/std `0.5/0.5`) |
 
 ### 이미지 입력 예시 (OpenAI 호환)

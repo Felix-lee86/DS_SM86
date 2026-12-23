@@ -23,7 +23,10 @@ use ds_core::{
 };
 use ds_models::contract::RuntimeConfig;
 use ds_models::models::ModelKind;
-use ds_models::{CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo};
+use ds_models::{
+    default_reasoning_effort_from_env, CompletionStats, ExecutionBackend, InferenceEngine,
+    LoadedPackInfo,
+};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
@@ -178,6 +181,8 @@ struct ServerInner {
     degraded: bool,
     /// 비전 로드 시 이미지 리사이즈 최대 출력 토큰(미로드면 `None` → 이미지 요청 400).
     vision_max_tokens: Option<usize>,
+    /// 요청에 `reasoning_effort`가 없을 때 적용하는 기본 추론 강도(`DS_DEFAULT_REASONING_EFFORT`, 기본 high).
+    default_reasoning: ReasoningEffort,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -257,6 +262,7 @@ impl AppState {
                 gpu_error,
                 degraded,
                 vision_max_tokens,
+                default_reasoning: default_reasoning_effort_from_env(),
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(1)),
@@ -787,6 +793,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
+        "default_reasoning_effort": state.inner.default_reasoning.as_str(),
     });
     (status, Json(body)).into_response()
 }
@@ -982,19 +989,21 @@ fn parse_messages(
     Ok(out)
 }
 
-/// `reasoning_effort`(none|low|medium|high)와 `enable_thinking`(bool)을 해석한다.
+/// `reasoning_effort`(none|low|medium|high|xhigh)와 `enable_thinking`(bool)을 해석한다.
 ///
-/// `enable_thinking: true`만 지정된 경우 기본 `medium` 수준으로 활성화한다.
+/// 우선순위: 요청의 명시 `reasoning_effort`(`none` 포함) > `enable_thinking` > 서버 기본값
+/// (`default`, `DS_DEFAULT_REASONING_EFFORT`). `enable_thinking: true`만 지정되면 기본값이
+/// 켜져 있을 때 그 값을, 꺼져 있으면 `medium`을 쓰고, `enable_thinking: false`만 지정되면 Off다.
 /// 잘못된 타입/값은 400으로 거부한다.
-fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
-    let effort = match req.get("reasoning_effort") {
-        None | Some(Value::Null) => ReasoningEffort::None,
-        Some(Value::String(raw)) => ReasoningEffort::parse(raw).ok_or_else(|| {
+fn parse_reasoning_effort(req: &Value, default: ReasoningEffort) -> Result<ReasoningEffort, Response> {
+    let explicit = match req.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(ReasoningEffort::parse(raw).ok_or_else(|| {
             json_error(
                 StatusCode::BAD_REQUEST,
-                "reasoning_effort는 none|low|medium|high 중 하나여야 합니다",
+                "reasoning_effort는 none|low|medium|high|xhigh 중 하나여야 합니다",
             )
-        })?,
+        })?),
         Some(_) => {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
@@ -1003,8 +1012,8 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
         }
     };
     let enable_thinking = match req.get("enable_thinking") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(v)) => *v,
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
         Some(_) => {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
@@ -1012,10 +1021,13 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
             ))
         }
     };
-    Ok(if enable_thinking && effort == ReasoningEffort::None {
-        ReasoningEffort::Medium
-    } else {
-        effort
+    Ok(match (explicit, enable_thinking) {
+        (Some(ReasoningEffort::None), Some(true)) => ReasoningEffort::Medium,
+        (Some(e), _) => e,
+        (None, Some(true)) if default.is_enabled() => default,
+        (None, Some(true)) => ReasoningEffort::Medium,
+        (None, Some(false)) => ReasoningEffort::None,
+        (None, None) => default,
     })
 }
 
@@ -1163,7 +1175,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let reasoning = match parse_reasoning_effort(&req) {
+    let reasoning = match parse_reasoning_effort(&req, state.inner.default_reasoning) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2583,9 +2595,9 @@ mod tests {
 
     #[test]
     fn parse_reasoning_effort_accepts_levels_and_enable_thinking() {
-        assert_eq!(parse_reasoning_effort(&json!({})).unwrap(), ReasoningEffort::None);
+        assert_eq!(parse_reasoning_effort(&json!({}), ReasoningEffort::None).unwrap(), ReasoningEffort::None);
         assert_eq!(
-            parse_reasoning_effort(&json!({"reasoning_effort": "none"})).unwrap(),
+            parse_reasoning_effort(&json!({"reasoning_effort": "none"}), ReasoningEffort::None).unwrap(),
             ReasoningEffort::None
         );
         for (raw, expected) in [
@@ -2595,20 +2607,20 @@ mod tests {
             (" HIGH ", ReasoningEffort::High),
         ] {
             assert_eq!(
-                parse_reasoning_effort(&json!({"reasoning_effort": raw})).unwrap(),
+                parse_reasoning_effort(&json!({"reasoning_effort": raw}), ReasoningEffort::None).unwrap(),
                 expected
             );
         }
         assert_eq!(
-            parse_reasoning_effort(&json!({"enable_thinking": true})).unwrap(),
+            parse_reasoning_effort(&json!({"enable_thinking": true}), ReasoningEffort::None).unwrap(),
             ReasoningEffort::Medium
         );
         assert_eq!(
-            parse_reasoning_effort(&json!({"enable_thinking": false})).unwrap(),
+            parse_reasoning_effort(&json!({"enable_thinking": false}), ReasoningEffort::None).unwrap(),
             ReasoningEffort::None
         );
         assert_eq!(
-            parse_reasoning_effort(&json!({"reasoning_effort": "high", "enable_thinking": true}))
+            parse_reasoning_effort(&json!({"reasoning_effort": "high", "enable_thinking": true}), ReasoningEffort::None)
                 .unwrap(),
             ReasoningEffort::High
         );
@@ -2625,10 +2637,63 @@ mod tests {
             json!({"enable_thinking": 1}),
         ] {
             assert!(
-                parse_reasoning_effort(&bad).is_err(),
+                parse_reasoning_effort(&bad, ReasoningEffort::High).is_err(),
                 "잘못된 Reasoning 요청이 허용됨: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_reasoning_effort_applies_server_default_and_request_wins() {
+        let high = ReasoningEffort::High;
+        // 미지정 → 서버 기본값
+        assert_eq!(parse_reasoning_effort(&json!({}), high).unwrap(), high);
+        assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": null}), high).unwrap(), high);
+        // 요청 명시값(none 포함)이 항상 최우선
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "none"}), high).unwrap(),
+            ReasoningEffort::None
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "low"}), high).unwrap(),
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "xhigh"}), ReasoningEffort::None)
+                .unwrap(),
+            ReasoningEffort::XHigh
+        );
+        // enable_thinking: false는 기본값이 켜져 있어도 Off, true는 기본값(켜짐)을 따른다.
+        assert_eq!(
+            parse_reasoning_effort(&json!({"enable_thinking": false}), high).unwrap(),
+            ReasoningEffort::None
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"enable_thinking": true}), ReasoningEffort::XHigh).unwrap(),
+            ReasoningEffort::XHigh
+        );
+    }
+
+    #[test]
+    fn default_reasoning_effort_env_parsing() {
+        use ds_models::default_reasoning_effort_from as parse;
+        assert_eq!(parse(None), ReasoningEffort::High);
+        assert_eq!(parse(Some("")), ReasoningEffort::High);
+        assert_eq!(parse(Some("garbage")), ReasoningEffort::High);
+        assert_eq!(parse(Some("none")), ReasoningEffort::None);
+        assert_eq!(parse(Some(" Low ")), ReasoningEffort::Low);
+        assert_eq!(parse(Some("medium")), ReasoningEffort::Medium);
+        assert_eq!(parse(Some("xhigh")), ReasoningEffort::XHigh);
+    }
+
+    #[tokio::test]
+    async fn health_reports_default_reasoning_effort() {
+        let state = test_state(ModelKind::Muse, true);
+        let want = state.inner.default_reasoning.as_str();
+        let resp = health(State(state)).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["default_reasoning_effort"], json!(want));
     }
 
     #[test]

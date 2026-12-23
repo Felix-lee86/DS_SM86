@@ -10,7 +10,7 @@
 //! `low`(강도 8)로 렌더링하고, 엔진이 생성 프롬프트 뒤에 ` to=user<|message|>`를
 //! 프리필해 사고 메시지 없이 답변 본문부터 생성하도록 강제한다.
 
-/// 요청의 Reasoning 조절 수준. 기본값은 `None`(Off).
+/// 요청의 Reasoning 조절 수준. `Default`는 `None`(Off)이며, 서버 기본값은 `DS_DEFAULT_REASONING_EFFORT`(기본 `high`)로 정한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReasoningEffort {
     #[default]
@@ -18,11 +18,13 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    /// 공식 템플릿 기본(`xhigh`, 강도 512).
+    XHigh,
 }
 
 impl ReasoningEffort {
     /// CLI/API에서 허용하는 전체 수준.
-    pub const ALL: [Self; 4] = [Self::None, Self::Low, Self::Medium, Self::High];
+    pub const ALL: [Self; 5] = [Self::None, Self::Low, Self::Medium, Self::High, Self::XHigh];
 
     /// 소문자/공백을 정리한 API 문자열을 해석한다.
     pub fn parse(raw: &str) -> Option<Self> {
@@ -31,6 +33,7 @@ impl ReasoningEffort {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
             _ => None,
         }
     }
@@ -42,6 +45,7 @@ impl ReasoningEffort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
@@ -56,6 +60,7 @@ impl ReasoningEffort {
             Self::None | Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
@@ -65,6 +70,7 @@ impl ReasoningEffort {
             Self::None | Self::Low => 8,
             Self::Medium => 32,
             Self::High => 256,
+            Self::XHigh => Self::GLIMMER_DEFAULT_STRENGTH,
         }
     }
 
@@ -400,7 +406,10 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("LOW"), Some(ReasoningEffort::Low));
         assert_eq!(ReasoningEffort::parse("medium"), Some(ReasoningEffort::Medium));
         assert_eq!(ReasoningEffort::parse("high"), Some(ReasoningEffort::High));
-        assert_eq!(ReasoningEffort::parse("xhigh"), None);
+        assert_eq!(ReasoningEffort::parse("xhigh"), Some(ReasoningEffort::XHigh));
+        assert_eq!(ReasoningEffort::parse("extreme"), None);
+        assert_eq!(ReasoningEffort::XHigh.glimmer_strength(), 512);
+        assert_eq!(ReasoningEffort::XHigh.as_str(), "xhigh");
         assert_eq!(ReasoningEffort::None.as_str(), "none");
         assert!(!ReasoningEffort::None.is_enabled());
         assert!(ReasoningEffort::High.is_enabled());

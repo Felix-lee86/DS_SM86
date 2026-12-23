@@ -1607,3 +1607,332 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_sparse
         rows, num_q_heads, num_kv_heads, ring_cells, window, near_cells, far_cells,
         committed_len, cell_bytes, staged_kv);
 }
+
+// ===== 멀티행 KV 재사용 텐서코어 어텐션 (rows >= 2, 비희소 Near/SWA 경로) =====
+// 기존 `attn_mma_i8_kernel`은 (청크 슬롯, KV 헤드, 행) 그리드라 M=16 검증에서 같은 히스토리 KV를
+// 16번 중복해 읽는다. 이 커널은 CTA(8워프 = 256스레드)가 최대 8개 행을 맡고, 확정 히스토리 타일
+// (모든 j < committed)의 16개 KV 셀을 CTA가 협력해 SMEM에 한 번만 적재한 뒤 8워프가 각자 행의
+// Q 프래그먼트로 Q·K^T / P·V를 수행한다(KV 읽기 16× → 2×).
+// - 워프 w = 행 r0+w 하나(자기 행의 qa/o/mrow/lrow만 레지스터 보유 → 추가 레지스터 0).
+// - 청크 분할(tpc, 슬롯)은 행별로 기존 커널과 동일하게 정한다. CTA는 8행 청크 범위의 합집합을 순회하고
+//   워프는 자기 행 범위 밖의 타일에서는 연산만 건너뛴다.
+// - 창 타일(j >= committed 포함)은 행마다 트리 마스크/start가 다르므로 SMEM 없이 기존 방식으로
+//   전역 포인터를 직접 읽는다. 부분합 레이아웃은 기존과 동일해 reduce/융합 경로와 호환된다.
+// - 행 안의 타일 누산 순서는 4워프 병합 대신 순차(워프 1개)라 기존 커널과 부동소수점 반올림만 다르다.
+#define AMR_WARPS 8
+#define AMR_CELL_STRIDE 272
+#define AMR_SK_OFF 256
+#define AMR_SV_OFF 260
+
+struct AmrSmem {
+    alignas(16) uint8_t cell[2][16 * AMR_CELL_STRIDE];
+    const uint8_t* ptr[AMR_WARPS][16];
+};
+
+struct AmrRange {
+    int pos, start, t_first, t_end;
+    bool active;
+};
+
+__device__ __forceinline__ AmrRange amr_range(
+    int row, int slot, const int32_t* __restrict__ positions, int committed, int ring_cells,
+    int window
+) {
+    AmrRange r;
+    r.pos = positions[row];
+    r.start = 0;
+    if (ring_cells > 0) r.start = max(max(0, r.pos + 1 - window), committed - ring_cells);
+    const int t_lo = r.start >> 4;
+    const int t_hi = r.pos >> 4;
+    int tpc = 4;
+    while ((t_hi / tpc) - (t_lo / tpc) + 1 > AMMA_MAX_CHUNKS) tpc <<= 1;
+    const int c = t_lo / tpc + slot;
+    r.active = r.pos >= 0 && r.start <= r.pos && c <= t_hi / tpc;
+    r.t_first = max(c * tpc, t_lo);
+    r.t_end = min((c + 1) * tpc - 1, t_hi);
+    return r;
+}
+
+extern "C" __global__ void __launch_bounds__(AMR_WARPS * 32) attn_mma_i8_multirow_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint8_t* __restrict__ scratch,
+    const int32_t* __restrict__ positions,
+    const uint32_t* __restrict__ ancestor_mask,
+    float* __restrict__ partials,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t ring_cells,
+    int32_t window,
+    int32_t near_cells,
+    int32_t far_cells,
+    int32_t committed_len,
+    int32_t cell_bytes
+) {
+    __shared__ AmrSmem sm;
+    const int slot = static_cast<int>(blockIdx.x);
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int r0 = static_cast<int>(blockIdx.z) * AMR_WARPS;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    if (r0 >= rows || rows > ATTN_SPLITKV_MAX_ROWS || num_q_heads != num_kv_heads * 16
+        || num_q_heads > ATTN_SPLITKV_MAX_Q_HEADS || kvh >= num_kv_heads) {
+        return;  // CTA 단위 균일 조건
+    }
+    const bool ring = ring_cells > 0;
+    int committed = (committed_len < 0) ? ((rows > 1) ? positions[0] : positions[r0] + 1)
+                                        : committed_len;
+    if (!ring && committed > near_cells + far_cells) committed = near_cells + far_cells;
+
+    // CTA 합집합 타일 범위(모든 스레드가 동일하게 계산 → 분기 균일)
+    int u_lo = 0x7fffffff, u_hi = -1;
+    for (int w = 0; w < AMR_WARPS && r0 + w < rows; ++w) {
+        const AmrRange rg = amr_range(r0 + w, slot, positions, committed, ring_cells, window);
+        if (rg.active) {
+            u_lo = min(u_lo, rg.t_first);
+            u_hi = max(u_hi, rg.t_end);
+        }
+    }
+    const int row = r0 + warp;
+    const bool row_ok = row < rows;
+    AmrRange me;
+    me.pos = 0; me.start = 0; me.t_first = 1; me.t_end = 0; me.active = false;
+    if (row_ok) me = amr_range(row, slot, positions, committed, ring_cells, window);
+    const int qh0 = kvh * 16;
+    const int64_t stat_base = static_cast<int64_t>(row) * num_q_heads;
+    if (row_ok && !me.active && lane < 16) {
+        const int64_t hi = (stat_base + qh0 + lane) * ATTN_SPLITKV_SPLITS + slot;
+        partials[ATTN_SPLITKV_O_FLOATS + hi] = -INFINITY;
+        partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = 0.0f;
+    }
+    if (u_hi < u_lo) return;  // 활성 행 없음(CTA 균일)
+
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) qa[s][0] = qa[s][1] = qa[s][2] = qa[s][3] = 0u;
+    if (me.active) {
+        const float* q0 = q + (static_cast<int64_t>(row) * num_q_heads + qh0 + g) * 128;
+        const float* q1 = q0 + 8 * 128;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int d = 64 * (s >> 2) + 16 * t4 + 4 * (s & 3);
+            const float4 x = *reinterpret_cast<const float4*>(q0 + d);
+            const float4 y = *reinterpret_cast<const float4*>(q1 + d);
+            qa[s][0] = amma_pack_h2(x.x, x.y);
+            qa[s][1] = amma_pack_h2(y.x, y.y);
+            qa[s][2] = amma_pack_h2(x.z, x.w);
+            qa[s][3] = amma_pack_h2(y.z, y.w);
+        }
+    }
+    const int k_off = 8 * num_kv_heads + kvh * 128;
+    const int v_off = k_off + 128 * num_kv_heads;
+    const int sk_off = 4 * kvh;
+    const int sv_off = 4 * num_kv_heads + 4 * kvh;
+    const uint32_t tree_mask = (me.active && ancestor_mask != nullptr) ? ancestor_mask[row] : 0u;
+
+    float o[16][4];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) o[u][0] = o[u][1] = o[u][2] = o[u][3] = 0.0f;
+    float mrow[2] = {-INFINITY, -INFINITY};
+    float lrow[2] = {0.0f, 0.0f};
+
+    // 협력 적재 레지스터: 스레드당 K/V 16B 1개(256스레드 = 16셀 × 16청크) + 스케일 4B(스레드 0..31).
+    uint4 pre_kv = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t pre_sc = 0u;
+    const int ld_cell = tid >> 4;
+    const int ld_ch = tid & 15;
+    auto cell_ptr = [&](int j) -> const uint8_t* {
+        if (ring) return hist0 + static_cast<int64_t>(j % ring_cells) * cell_bytes;
+        if (j < near_cells) return hist0 + static_cast<int64_t>(j) * cell_bytes;
+        return far + static_cast<int64_t>(j - near_cells) * cell_bytes;
+    };
+    auto fetch = [&](int ti) {
+        if (ti * 16 + 15 >= committed) return;  // 창 타일은 전역 직접 읽기
+        const uint8_t* p = cell_ptr(ti * 16 + ld_cell);
+        pre_kv = *reinterpret_cast<const uint4*>(
+            ld_ch < 8 ? (p + k_off + 16 * ld_ch) : (p + v_off + 16 * (ld_ch - 8)));
+        if (tid < 32) {
+            const uint8_t* ps = cell_ptr(ti * 16 + (tid >> 1));
+            pre_sc = *reinterpret_cast<const uint32_t*>(ps + ((tid & 1) ? sv_off : sk_off));
+        }
+    };
+
+    int buf = 0;
+    fetch(u_lo);
+    for (int ti = u_lo; ti <= u_hi; ++ti) {
+        const bool tail = (ti * 16 + 15 >= committed);
+        uint8_t* stage = sm.cell[buf];
+        if (!tail) {
+            *reinterpret_cast<uint4*>(stage + ld_cell * AMR_CELL_STRIDE + ld_ch * 16) = pre_kv;
+            if (tid < 32) {
+                *reinterpret_cast<uint32_t*>(stage + (tid >> 1) * AMR_CELL_STRIDE
+                                             + ((tid & 1) ? AMR_SV_OFF : AMR_SK_OFF)) = pre_sc;
+            }
+        }
+        __syncthreads();
+        if (ti + 1 <= u_hi) fetch(ti + 1);
+        buf ^= 1;
+        if (!me.active || ti < me.t_first || ti > me.t_end) continue;
+
+        if (lane < 16) {
+            const uint8_t* p = nullptr;
+            const int j = ti * 16 + lane;
+            if (j >= me.start && j <= me.pos) {
+                if (!tail) {
+                    p = stage + lane * AMR_CELL_STRIDE;
+                } else if (j < committed) {
+                    p = cell_ptr(j);
+                } else if (scratch != nullptr) {
+                    if (ancestor_mask != nullptr) {
+                        for (int n = 0; n < rows; ++n) {
+                            if (((tree_mask >> n) & 1u) != 0u && positions[n] == j) {
+                                p = scratch + static_cast<int64_t>(n) * cell_bytes;
+                                break;
+                            }
+                        }
+                    } else if (j - committed < rows) {
+                        p = scratch + static_cast<int64_t>(j - committed) * cell_bytes;
+                    }
+                }
+            }
+            sm.ptr[warp][lane] = p;
+        }
+        __syncwarp();
+        const int ko = tail ? k_off : 0;
+        const int vo = tail ? v_off : 128;
+        const int sko = tail ? sk_off : AMR_SK_OFF;
+        const int svo = tail ? sv_off : AMR_SV_OFF;
+        float sc[2][2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const uint8_t* pk = sm.ptr[warp][nt * 8 + g];
+            uint4 kw[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+            if (pk != nullptr) {
+                kw[0] = *reinterpret_cast<const uint4*>(pk + ko + 16 * t4);
+                kw[1] = *reinterpret_cast<const uint4*>(pk + ko + 64 + 16 * t4);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                sc[h][nt][0] = sc[h][nt][1] = sc[h][nt][2] = sc[h][nt][3] = 0.0f;
+                const uint32_t w4[4] = {kw[h].x ^ 0x80808080u, kw[h].y ^ 0x80808080u,
+                                        kw[h].z ^ 0x80808080u, kw[h].w ^ 0x80808080u};
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    amma_m16n8k16(sc[h][nt], qa[h * 4 + sub],
+                                  amma_i8x2_to_h2(w4[sub], 0x4140u),
+                                  amma_i8x2_to_h2(w4[sub], 0x4342u));
+                }
+            }
+        }
+        float sk0[4], sk1[4], sv0[4], sv1[4];
+        uint2 vw[4][2];
+        bool valid[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint8_t* pv = sm.ptr[warp][(e >> 1) * 8 + 2 * t4 + (e & 1)];
+            valid[e] = pv != nullptr;
+            if (pv != nullptr) {
+                const __half2 ks = *reinterpret_cast<const __half2*>(pv + sko);
+                const __half2 vs = *reinterpret_cast<const __half2*>(pv + svo);
+                sk0[e] = __low2float(ks); sk1[e] = __high2float(ks);
+                sv0[e] = __low2float(vs); sv1[e] = __high2float(vs);
+                vw[e][0] = *reinterpret_cast<const uint2*>(pv + vo + 8 * g);
+                vw[e][1] = *reinterpret_cast<const uint2*>(pv + vo + 64 + 8 * g);
+            } else {
+                sk0[e] = sk1[e] = sv0[e] = sv1[e] = 0.0f;
+                vw[e][0] = vw[e][1] = make_uint2(0u, 0u);
+            }
+        }
+        float p[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int e = nt * 2 + (i & 1);
+                const float s = fmaf(sk1[e], sc[1][nt][i], sk0[e] * sc[0][nt][i]);
+                p[nt][i] = valid[e] ? s : -INFINITY;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float tmax = fmaxf(fmaxf(p[0][2 * r], p[0][2 * r + 1]),
+                               fmaxf(p[1][2 * r], p[1][2 * r + 1]));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            const float mn = fmaxf(mrow[r], tmax);
+            float alpha = 1.0f;
+            if (mn == -INFINITY) {
+                p[0][2 * r] = p[0][2 * r + 1] = p[1][2 * r] = p[1][2 * r + 1] = 0.0f;
+            } else {
+                alpha = __expf(mrow[r] - mn);
+                p[0][2 * r] = __expf(p[0][2 * r] - mn);
+                p[0][2 * r + 1] = __expf(p[0][2 * r + 1] - mn);
+                p[1][2 * r] = __expf(p[1][2 * r] - mn);
+                p[1][2 * r + 1] = __expf(p[1][2 * r + 1] - mn);
+            }
+            mrow[r] = mn;
+            lrow[r] = lrow[r] * alpha
+                + ((p[0][2 * r] + p[0][2 * r + 1]) + (p[1][2 * r] + p[1][2 * r + 1]));
+#pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                o[u][2 * r] *= alpha;
+                o[u][2 * r + 1] *= alpha;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float* sv = h ? sv1 : sv0;
+            uint32_t pa[4];
+            pa[0] = amma_pack_h2(p[0][0] * sv[0], p[0][1] * sv[1]);
+            pa[1] = amma_pack_h2(p[0][2] * sv[0], p[0][3] * sv[1]);
+            pa[2] = amma_pack_h2(p[1][0] * sv[2], p[1][1] * sv[3]);
+            pa[3] = amma_pack_h2(p[1][2] * sv[2], p[1][3] * sv[3]);
+            const uint32_t x0[2] = {vw[0][h].x ^ 0x80808080u, vw[0][h].y ^ 0x80808080u};
+            const uint32_t x1[2] = {vw[1][h].x ^ 0x80808080u, vw[1][h].y ^ 0x80808080u};
+            const uint32_t x2[2] = {vw[2][h].x ^ 0x80808080u, vw[2][h].y ^ 0x80808080u};
+            const uint32_t x3[2] = {vw[3][h].x ^ 0x80808080u, vw[3][h].y ^ 0x80808080u};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t sel = static_cast<uint32_t>((j & 3) | ((4 + (j & 3)) << 4));
+                const uint32_t b01 = amma_i8x2_to_h2(__byte_perm(x0[j >> 2], x1[j >> 2], sel), 0x4140u);
+                const uint32_t b23 = amma_i8x2_to_h2(__byte_perm(x2[j >> 2], x3[j >> 2], sel), 0x4140u);
+                amma_m16n8k16(o[h * 8 + j], pa, b01, b23);
+            }
+        }
+        __syncwarp();
+    }
+    if (!me.active) return;
+    lrow[0] += __shfl_xor_sync(0xffffffffu, lrow[0], 1);
+    lrow[0] += __shfl_xor_sync(0xffffffffu, lrow[0], 2);
+    lrow[1] += __shfl_xor_sync(0xffffffffu, lrow[1], 1);
+    lrow[1] += __shfl_xor_sync(0xffffffffu, lrow[1], 2);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int hd = g + 8 * r;
+        const float peak = mrow[r];
+        const int64_t hi = (stat_base + qh0 + hd) * ATTN_SPLITKV_SPLITS + slot;
+        float* po = partials + hi * 128;
+        if (peak == -INFINITY) {
+            if (t4 == 0) {
+                partials[ATTN_SPLITKV_O_FLOATS + hi] = -INFINITY;
+                partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = 0.0f;
+            }
+            continue;
+        }
+#pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const int d = 64 * (u >> 3) + 16 * t4 + (u & 7);
+            po[d] = o[u][2 * r];
+            po[d + 8] = o[u][2 * r + 1];
+        }
+        if (t4 == 0) {
+            partials[ATTN_SPLITKV_O_FLOATS + hi] = peak;
+            partials[ATTN_SPLITKV_O_FLOATS + ATTN_SPLITKV_STATS_FLOATS + hi] = lrow[r];
+        }
+    }
+}

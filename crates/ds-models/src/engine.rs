@@ -219,6 +219,26 @@ pub fn vision_max_tokens_from(raw: Option<&str>) -> usize {
         .min(4096)
 }
 
+/// 서버 기본 추론 강도(요청에 `reasoning_effort`가 없을 때 적용).
+pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
+
+/// `DS_DEFAULT_REASONING_EFFORT`(none|low|medium|high|xhigh, 기본 `high`) 해석.
+/// 미설정·빈 값·잘못된 값은 `high`로 폴백한다.
+pub fn default_reasoning_effort_from(raw: Option<&str>) -> ReasoningEffort {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_REASONING_EFFORT,
+        Some(v) => ReasoningEffort::parse(v).unwrap_or_else(|| {
+            eprintln!("[config] DS_DEFAULT_REASONING_EFFORT={v:?} 인식 불가 → high 사용");
+            DEFAULT_REASONING_EFFORT
+        }),
+    }
+}
+
+/// 환경변수 `DS_DEFAULT_REASONING_EFFORT`에서 서버 기본 추론 강도를 읽는다.
+pub fn default_reasoning_effort_from_env() -> ReasoningEffort {
+    default_reasoning_effort_from(std::env::var("DS_DEFAULT_REASONING_EFFORT").ok().as_deref())
+}
+
 /// `DS_VISION_NORM`: `imagenet`이면 ImageNet, 그 외(기본)는 processor_config 공식 값 HALF.
 pub fn vision_norm_from(raw: Option<&str>) -> ds_cuda::vision::VisionNorm {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -1050,6 +1070,15 @@ impl InferenceEngine {
             .vision_open(sp.slots)
             .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
         let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
+        if !sp.low_vram() {
+            // 24GB 2슬롯: 활성화 스크래치가 수용하는 한도로 클램프(요청 시점 스크래치 초과 방지, 추가 VRAM 0).
+            let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, false);
+            eprintln!(
+                "[vision] 활성화 {} B → 수용 상한 {fit} 토큰, max_tokens {}→{}",
+                sp.act_bytes, max_tokens, max_tokens.min(fit.max(1))
+            );
+            max_tokens = max_tokens.min(fit.max(1));
+        }
         if sp.low_vram() {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
             let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
