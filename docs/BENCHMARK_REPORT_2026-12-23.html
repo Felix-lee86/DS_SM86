@@ -3,24 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>돌쇠엔진 실측 장표 — RTX 3090 24GB 1장 (290 W) · 30B · 512K/1M</title>
+  <title>돌쇠엔진 실측 리포트 — RTX 3090 24GB 1장 (290 W) · 30B · 512K/1M</title>
   <style>
     :root {
-      --bg: #f4f6f9;
+      --bg: #f3f5f9;
       --card: #ffffff;
-      --surface: #f8f9fc;
-      --border: #dfe4ec;
-      --border-strong: #c5cedb;
-      --text: #141923;
-      --muted: #525d6d;
-      --blue: #1d5bd6;
-      --blue-bg: #eef4ff;
-      --green: #12713a;
-      --green-bg: #e7f6ed;
-      --red: #b42318;
-      --red-bg: #fdecec;
-      --amber: #9a5b00;
-      --amber-bg: #fff6e5;
+      --surface: #f7f9fc;
+      --border: #e1e6ef;
+      --border-strong: #c7d0df;
+      --text: #111827;
+      --muted: #5b6577;
+      --blue: #2563eb;
+      --blue-soft: #eff5ff;
+      --teal: #0d9488;
+      --teal-soft: #ecfdf8;
+      --green: #15803d;
+      --green-soft: #eaf8ef;
+      --amber: #b45309;
+      --amber-soft: #fff7e6;
+      --red: #dc2626;
+      --red-soft: #fef0f0;
       --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Pretendard", "Malgun Gothic", "Segoe UI", sans-serif;
     }
@@ -29,17 +31,17 @@
 
     body {
       margin: 0;
-      padding: 28px 16px 56px;
+      padding: 28px 16px 60px;
       background: var(--bg);
       color: var(--text);
       font-family: var(--sans);
       font-size: 14px;
-      line-height: 1.55;
+      line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
 
-    .sheet {
-      max-width: 980px;
+    .wrap {
+      max-width: 1000px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
@@ -49,389 +51,291 @@
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
       padding: 22px 24px;
     }
 
-    /* Header */
-    .header-card {
+    /* Hero */
+    .hero {
       border-top: 4px solid var(--text);
     }
 
-    .eyebrow {
+    .hero-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
       font-family: var(--mono);
       font-size: 12px;
       color: var(--muted);
       margin-bottom: 6px;
-      display: flex;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px;
     }
 
     h1 {
-      margin: 0 0 8px;
-      font-size: 23px;
+      margin: 0;
+      font-size: 24px;
       font-weight: 800;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
       line-height: 1.3;
     }
 
-    .spec-strip {
+    .pills {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 7px;
       margin-top: 12px;
     }
 
     .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
       padding: 4px 10px;
       border-radius: 999px;
       background: var(--surface);
       border: 1px solid var(--border);
-      font-size: 12.2px;
+      font-family: var(--mono);
+      font-size: 12px;
       color: var(--text);
-      font-family: var(--mono);
     }
 
-    .pill strong { font-weight: 700; }
-
-    /* Section Title */
-    .sec-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 14px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .sec-head h2 {
-      margin: 0;
-      font-size: 16.5px;
-      font-weight: 800;
-      letter-spacing: -0.015em;
-    }
-
-    .sec-tag {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 4px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--muted);
-    }
-
-    .sec-tag.pure { background: var(--blue-bg); border-color: #c5daff; color: var(--blue); }
-    .sec-tag.opt  { background: var(--green-bg); border-color: #bfe8cf; color: var(--green); }
-
-    /* KPI 3-column (Pure First) */
-    .kpi-3 {
+    .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-
-    @media (max-width: 720px) {
-      .kpi-3, .grid-2 { grid-template-columns: 1fr !important; }
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 16px;
     }
 
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 14px 16px;
+      padding: 12px 14px;
     }
 
-    .kpi.primary {
-      background: var(--blue-bg);
-      border-color: #c5daff;
+    .kpi.accent {
+      background: var(--blue-soft);
+      border-color: #c7dcff;
     }
 
     .kpi-k {
-      font-size: 12px;
+      font-size: 11.8px;
       font-weight: 700;
       color: var(--muted);
-      margin-bottom: 4px;
     }
 
     .kpi-v {
       font-family: var(--mono);
-      font-size: 22px;
+      font-size: 21px;
       font-weight: 800;
       letter-spacing: -0.02em;
-      color: var(--text);
+      margin: 3px 0 2px;
     }
 
     .kpi-s {
-      margin-top: 4px;
-      font-size: 12px;
+      font-size: 11.8px;
       color: var(--muted);
     }
 
-    /* Visual Compare Boxes ("기존과 뭐가 다른가?") */
+    /* Step Header */
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .step-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 6px;
+      background: var(--text);
+      color: #fff;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 800;
+    }
+
+    .step-num.core { background: var(--blue); }
+
+    h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .caption {
+      font-size: 12.8px;
+      color: var(--muted);
+    }
+
+    /* Layouts */
     .grid-2 {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 14px;
+      gap: 16px;
+      align-items: stretch;
     }
 
-    .diff-box {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px 16px;
-      background: var(--surface);
-    }
-
-    .diff-box.good {
-      background: #f7fcf9;
-      border-color: #bfe8cf;
-    }
-
-    .diff-box.bad {
-      background: #fff9f9;
-      border-color: #f3c8c8;
-    }
-
-    .diff-title {
-      font-size: 13px;
-      font-weight: 800;
-      margin-bottom: 8px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .diff-box.bad .diff-title { color: var(--red); }
-    .diff-box.good .diff-title { color: var(--green); }
-
-    /* Block Flow Diagram */
-    .flow-row {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      flex-wrap: wrap;
-      margin: 7px 0;
-      font-family: var(--mono);
-      font-size: 12px;
-    }
-
-    .blk {
-      padding: 4px 8px;
-      border-radius: 4px;
-      border: 1px solid var(--border-strong);
-      background: #fff;
-      font-weight: 700;
-    }
-
-    .blk.miss {
-      background: var(--red-bg);
-      border-color: #ebb5b5;
-      color: var(--red);
-    }
-
-    .blk.hit {
-      background: var(--green-bg);
-      border-color: #a7dfbe;
-      color: var(--green);
-    }
-
-    .blk.tail {
-      background: var(--amber-bg);
-      border-color: #ebd09e;
-      color: var(--amber);
-    }
-
-    .flow-label {
-      font-size: 11.5px;
-      color: var(--muted);
-      min-width: 48px;
-      font-weight: 700;
-    }
-
-    .flow-result {
-      margin-top: 8px;
-      padding-top: 8px;
-      border-top: 1px dashed var(--border-strong);
-      font-size: 12.8px;
-      font-weight: 700;
-    }
-
-    /* Q&A Strip */
-    .qa-grid {
+    .grid-65-35 {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
+      grid-template-columns: 1.85fr 1fr;
+      gap: 16px;
+      align-items: stretch;
     }
 
-    @media (max-width: 780px) {
-      .qa-grid { grid-template-columns: 1fr; }
-    }
-
-    .qa {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 13px 14px;
-      background: var(--surface);
-    }
-
-    .qa-q {
-      font-size: 12.5px;
-      font-weight: 800;
-      color: var(--red);
-      margin-bottom: 6px;
-    }
-
-    .qa-a {
-      font-size: 13px;
-      color: var(--text);
-      margin: 0;
-    }
-
-    /* Bar Chart (nsys + Speed Retention) */
-    .bar-wrap {
-      margin-top: 12px;
-      padding: 12px 14px;
+    .panel {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
-    }
-
-    .bar-head {
-      display: flex;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 6px;
-      font-size: 12.5px;
-      font-weight: 700;
-      margin-bottom: 8px;
-    }
-
-    .stack-bar {
-      display: flex;
-      height: 18px;
-      border-radius: 4px;
-      overflow: hidden;
-      background: #e4e9f2;
-      margin-bottom: 8px;
-    }
-
-    .stack-bar > span { height: 100%; display: block; }
-    .c-gemm { width: 73.9%; background: #1d5bd6; }
-    .c-fa2  { width: 11.6%; background: #4d88f7; }
-    .c-fuse { width: 10.0%; background: #8bb4fb; }
-    .c-deq  { width: 4.5%;  background: #c1cde0; }
-
-    .legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      font-size: 12px;
-      color: var(--muted);
-    }
-
-    .legend span { display: inline-flex; align-items: center; gap: 5px; }
-    .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
-
-    /* Horizontal Speed Bars */
-    .hbars {
+      border-radius: 9px;
+      padding: 14px 16px;
       display: flex;
       flex-direction: column;
-      gap: 7px;
-      margin-top: 10px;
+      justify-content: space-between;
     }
 
-    .hbar-row {
-      display: grid;
-      grid-template-columns: 56px 1fr 185px;
+    .panel-title {
+      font-size: 13px;
+      font-weight: 800;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
       align-items: center;
-      gap: 10px;
-      font-size: 12.5px;
+      gap: 6px;
+    }
+
+    svg.chart {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 5px;
       font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      white-space: nowrap;
     }
 
-    @media (max-width: 600px) {
-      .hbar-row { grid-template-columns: 48px 1fr 140px; font-size: 11.5px; }
+    .b-ok   { background: var(--green-soft); color: var(--green); }
+    .b-blue { background: var(--blue-soft);  color: var(--blue); }
+    .b-teal { background: var(--teal-soft);  color: var(--teal); }
+    .b-warn { background: var(--amber-soft); color: var(--amber); }
+    .b-red  { background: var(--red-soft);   color: var(--red); }
+
+    .legend-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 8px;
     }
 
-    .hbar-track {
-      height: 14px;
-      background: #e8edf5;
-      border-radius: 3px;
-      overflow: hidden;
+    .legend-row span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
 
-    .hbar-fill {
-      height: 100%;
-      background: var(--blue);
-      border-radius: 3px;
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      display: inline-block;
     }
 
-    .hbar-fill.pin { background: #6b88b8; }
+    .note-line {
+      margin-top: 10px;
+      font-size: 12.2px;
+      color: var(--muted);
+    }
 
-    /* Tables */
-    .table-wrap { overflow-x: auto; margin-top: 10px; }
+    .mode-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .mode-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--surface);
+      font-size: 12.5px;
+    }
+
+    .mode-item strong {
+      display: block;
+      margin-bottom: 3px;
+      font-size: 12.8px;
+    }
+
+    /* Compact Raw Data Details */
+    details {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 20px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    summary::-webkit-details-marker { display: none; }
+
+    .table-wrap { overflow-x: auto; margin-top: 12px; }
 
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 13px;
+      font-size: 12.6px;
       font-variant-numeric: tabular-nums;
     }
 
     th, td {
-      padding: 7px 9px;
+      padding: 6px 8px;
       border-bottom: 1px solid var(--border);
       text-align: left;
-      vertical-align: middle;
     }
 
     thead th {
       background: var(--surface);
       border-top: 1px solid var(--border-strong);
       border-bottom: 1px solid var(--border-strong);
-      font-size: 12px;
-      font-weight: 700;
       color: var(--muted);
+      font-size: 11.8px;
       white-space: nowrap;
     }
-
-    tbody tr.hl { background: var(--blue-bg); font-weight: 700; }
-    tbody tr.sum { background: var(--surface); border-top: 1.5px solid var(--border-strong); font-weight: 700; }
 
     .num { text-align: right; font-family: var(--mono); white-space: nowrap; }
-    .mono { font-family: var(--mono); font-size: 12.3px; }
+    .mono { font-family: var(--mono); }
 
-    .badge {
-      display: inline-block;
-      padding: 1px 7px;
-      border-radius: 4px;
-      font-family: var(--mono);
-      font-size: 11.2px;
-      font-weight: 700;
-      white-space: nowrap;
-    }
-
-    .b-ok   { background: var(--green-bg); color: var(--green); }
-    .b-warn { background: var(--amber-bg); color: var(--amber); }
-    .b-blue { background: var(--blue-bg);  color: var(--blue); }
-
-    .footnote {
-      margin-top: 10px;
-      font-size: 12.3px;
-      color: var(--muted);
-    }
-
-    .footer-bar {
+    footer {
       display: flex;
       justify-content: space-between;
       flex-wrap: wrap;
@@ -439,380 +343,583 @@
       font-family: var(--mono);
       font-size: 12px;
       color: var(--muted);
-      padding: 2px 4px;
+      padding: 0 4px;
+    }
+
+    @media (max-width: 780px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-65-35, .mode-strip { grid-template-columns: 1fr; }
     }
 
     @media print {
       body { background: #fff; padding: 0; }
-      .card { break-inside: avoid; border-color: #ccc; }
+      .card, details { break-inside: avoid; }
     }
   </style>
 </head>
 <body>
-  <div class="sheet">
+  <div class="wrap">
 
-    <!-- HEADER -->
-    <section class="card header-card">
-      <div class="eyebrow">
-        <span>돌쇠엔진 · SINGLE-GPU BENCHMARK SHEET</span>
+    <!-- HERO -->
+    <section class="card hero">
+      <div class="hero-top">
+        <span>돌쇠엔진 · BENCHMARK VISUAL REPORT</span>
         <span>2026-12-23 · main (54425d8)</span>
       </div>
-      <h1>RTX 3090 24GB 단 1장(290 W) · 30B 모델 512K / 1M 실측 장표</h1>
-      <div class="spec-strip">
-        <span class="pill"><strong>GPU</strong> RTX 3090 24GB (1장 단독)</span>
-        <span class="pill"><strong>전력캡</strong> 290 W 고정</span>
-        <span class="pill"><strong>모델</strong> Muse-Glimmer-1.5-30B-FITQ-t4 (17.58 GiB)</span>
-        <span class="pill"><strong>드래프터</strong> DFlash2-FITQ-t2</span>
-        <span class="pill"><strong>게이트</strong> 8/8 LOSSLESS · spill 0 B · 291 PASS</span>
-      </div>
-    </section>
-
-    <!-- 0. 오해 먼저 차단 (독자 질문 3개 즉답) -->
-    <section class="card">
-      <div class="sec-head">
-        <h2>먼저 짚고 가는 3가지 — "그냥 캐시 쓴 거 아니야?"</h2>
-        <span class="sec-tag">핵심 구분</span>
-      </div>
-      <div class="qa-grid">
-        <div class="qa">
-          <div class="qa-q">Q1. 512K 3,013 tok/s, 캐시 꼼수인가?</div>
-          <p class="qa-a"><strong>아닙니다. 100% 노캐시 순수 정독입니다.</strong> 이미 읽은 토큰은 빼고, <strong>미계산 신규 토큰 983,910개</strong>를 전부 30B 모델에 통과시킨 시간으로 나눴습니다. (VRAM 512K 내 속도 저하 0%)</p>
-        </div>
-        <div class="qa">
-          <div class="qa-q">Q2. 2.2초(트랙 ①)는 그냥 Prefix Cache 아닌가?</div>
-          <p class="qa-a"><strong>기존 Prefix Cache가 0% 깨지는 상황에서 동작합니다.</strong> 문서 순서를 뒤집거나 앞머리를 바꿔 기존 캐시가 전량 미스날 때, 조각을 재조립해 40.9초 → 2.2초로 줄입니다. <em>(신규 생문서에는 미적용)</em></p>
-        </div>
-        <div class="qa">
-          <div class="qa-q">Q3. 콜드 1M 5.7초(트랙 ②)는 다 읽은 건가?</div>
-          <p class="qa-a"><strong>아닙니다.</strong> 캐시 0% 생문서에서 질문 관련 <strong>16K(1.6%)만 엔진 내부 색인으로 선별 정독</strong>한 결과입니다. QA·정보 검색 전용이며, 전체 요약·번역은 순수 정독(기본값)을 씁니다.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 1. 순수 노캐시 엔진 실력 (가장 먼저, 가장 크게) -->
-    <section class="card">
-      <div class="sec-head">
-        <h2>1. 순수 노캐시 실력 — 캐시 0% · 100% 전체 정독</h2>
-        <span class="sec-tag pure">NO CACHE · FULL COMPUTE</span>
+      <h1>RTX 3090 24GB 단 1장 (290 W) · 30B 모델 512K / 1M 실측</h1>
+      <div class="pills">
+        <span class="pill">GPU: RTX 3090 24GB (1장)</span>
+        <span class="pill">전력캡: 290 W 고정</span>
+        <span class="pill">모델: Muse-Glimmer-1.5-30B-FITQ-t4</span>
+        <span class="pill">드래프터: DFlash2-FITQ-t2</span>
+        <span class="pill">안전 게이트: 8/8 LOSSLESS · spill 0 B · 291 PASS</span>
       </div>
 
-      <div class="kpi-3">
-        <div class="kpi primary">
-          <div class="kpi-k">32K 완전 콜드 1-Shot</div>
-          <div class="kpi-v">3,103 tok/s</div>
-          <div class="kpi-s">9.90 s · 기존 대비 +32.4% (290 W)</div>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-k">표준 디코드 (무손실)</div>
+          <div class="kpi-v">345.6 tok/s</div>
+          <div class="kpi-s">T=0.7 평균 · AR 대비 7.4×</div>
         </div>
-        <div class="kpi primary">
-          <div class="kpi-k">512K Full-VRAM 순수 프리필</div>
-          <div class="kpi-v">3,013 tok/s</div>
-          <div class="kpi-s">167.1 s · 32K→512K 속도 유지 101%</div>
+        <div class="kpi accent">
+          <div class="kpi-k">순수 프리필 (노캐시)</div>
+          <div class="kpi-v">3,103 / 3,013</div>
+          <div class="kpi-s">32K / 512K Full-VRAM tok/s</div>
         </div>
-        <div class="kpi primary">
-          <div class="kpi-k">1M 컨텍스트 실제 디코드</div>
+        <div class="kpi accent">
+          <div class="kpi-k">1M 컨텍스트 디코드</div>
           <div class="kpi-v">152.5 tok/s</div>
-          <div class="kpi-s">34.9 ms/rnd · 128 tok 1.24 s (762×)</div>
+          <div class="kpi-s">34.9 ms/rnd · 128 tok 1.24 s</div>
         </div>
-      </div>
-
-      <!-- 512K까지 속도 유지 바 -->
-      <div class="bar-wrap">
-        <div class="bar-head">
-          <span>컨텍스트 길이별 순수 프리필 속도 (VRAM 22.0 GiB · 512K VRAM + 512K Pinned RAM)</span>
-          <span class="mono">소요시간 = 신규 토큰 수 ÷ 속도</span>
-        </div>
-        <div class="hbars">
-          <div class="hbar-row">
-            <span>32K</span>
-            <div class="hbar-track"><div class="hbar-fill" style="width:96%"></div></div>
-            <span>2,981 tok/s · 8.7 s</span>
-          </div>
-          <div class="hbar-row">
-            <span>128K</span>
-            <div class="hbar-track"><div class="hbar-fill" style="width:98%"></div></div>
-            <span>3,040 tok/s · 40.2 s</span>
-          </div>
-          <div class="hbar-row">
-            <span>256K</span>
-            <div class="hbar-track"><div class="hbar-fill" style="width:98%"></div></div>
-            <span>3,030 tok/s · 82.4 s</span>
-          </div>
-          <div class="hbar-row">
-            <span><strong>512K</strong></span>
-            <div class="hbar-track"><div class="hbar-fill" style="width:97%"></div></div>
-            <span><strong>3,013 tok/s · 167.1 s</strong></span>
-          </div>
-          <div class="hbar-row">
-            <span>768K</span>
-            <div class="hbar-track"><div class="hbar-fill pin" style="width:88%"></div></div>
-            <span>2,733 tok/s · 277.3 s</span>
-          </div>
-          <div class="hbar-row">
-            <span><strong>1M</strong></span>
-            <div class="hbar-track"><div class="hbar-fill pin" style="width:81%"></div></div>
-            <span><strong>2,509 tok/s · 392.2 s</strong></span>
-          </div>
-        </div>
-      </div>
-
-      <!-- nsys 290W 천장 증명 바 -->
-      <div class="bar-wrap">
-        <div class="bar-head">
-          <span>왜 3,103 tok/s가 290 W RTX 3090 물리 한계 근처인가? (32K nsys 9.97 s 분해)</span>
-          <span class="mono">290 W GEMM 이론 상한 ~4,113 tok/s 중 75.4% 도달</span>
-        </div>
-        <div class="stack-bar">
-          <span class="c-gemm"></span>
-          <span class="c-fa2"></span>
-          <span class="c-fuse"></span>
-          <span class="c-deq"></span>
-        </div>
-        <div class="legend">
-          <span><i class="dot" style="background:#1d5bd6"></i>순수 INT8 행렬곱(cuBLAS) 7,472 ms (74.6%)</span>
-          <span><i class="dot" style="background:#4d88f7"></i>FA2 어텐션 1,172 ms (11.7%)</span>
-          <span><i class="dot" style="background:#8bb4fb"></i>1-Pass 융합 비선형 1,017 ms (10.2%)</span>
-          <span><i class="dot" style="background:#c1cde0"></i>4-bit 역양자화 455 ms (4.5%)</span>
+        <div class="kpi">
+          <div class="kpi-k">비-행렬곱 우회 가속</div>
+          <div class="kpi-v">2.2 s / 5.7 s</div>
+          <div class="kpi-s">순서역전 재조립 / 콜드 1M QA</div>
         </div>
       </div>
     </section>
 
-    <!-- 2. 기존 방식 vs DS_SM86 구조 비교 (핵심 장표!) -->
+    <!-- STEP 1: 기본기 (가장 이해 쉽고 의심 여지 없는 표준 디코드 + 무손실) -->
     <section class="card">
-      <div class="sec-head">
-        <h2>2. 기존 엔진과 정확히 뭐가 다른가? — 구조 비교</h2>
-        <span class="sec-tag opt">ARCHITECTURAL DIFF</span>
+      <div class="step-head">
+        <div class="step-title">
+          <span class="step-num">STEP 1</span>
+          <h2>기본기 확인 — 표준 디코드 속도 &amp; 8/8 무손실</h2>
+        </div>
+        <span class="badge b-ok">AR M=1 대비 8/8 LOSSLESS · U+FFFD = 0</span>
       </div>
 
-      <!-- 비교 A: 트랙 1 (캐시 재조립) -->
-      <div class="grid-2" style="margin-bottom:14px;">
-        <div class="diff-box bad">
-          <div class="diff-title">
-            <span>기존 Prefix Cache (vLLM · llama.cpp 등)</span>
-            <span class="mono">적중률 0%</span>
-          </div>
-          <div class="flow-row">
-            <span class="flow-label">1차 저장</span>
-            <span class="blk">SYS</span><span class="blk">문서 A</span><span class="blk">문서 B</span><span class="blk">문서 C</span>
-          </div>
-          <div class="flow-row">
-            <span class="flow-label">순서변경</span>
-            <span class="blk">SYS</span><span class="blk miss">문서 C ✗</span><span class="blk miss">문서 A ✗</span><span class="blk miss">문서 B ✗</span>
-          </div>
-          <div class="flow-result">앞에서 1블록만 어긋나도 전부 폐기 → <span class="mono">40.9 s</span> 전량 재계산</div>
+      <div class="panel">
+        <div class="panel-title">
+          <span>sparkDash 8종 실측 (Best-of-3, 1M-ready 바이너리)</span>
+          <span class="mono" style="color:var(--muted); font-size:12px;">평균 T=0.0 318.2 · T=0.7 345.6 · AR 46.7 tok/s</span>
         </div>
 
-        <div class="diff-box good">
-          <div class="diff-title">
-            <span>돌쇠엔진 트랙 ① (NoPE+SWA 블록 조립)</span>
-            <span class="mono">적중률 96.7%</span>
-          </div>
-          <div class="flow-row">
-            <span class="flow-label">1차 저장</span>
-            <span class="blk">SYS</span><span class="blk">문서 A</span><span class="blk">문서 B</span><span class="blk">문서 C</span>
-          </div>
-          <div class="flow-row">
-            <span class="flow-label">순서변경</span>
-            <span class="blk tail">보정</span><span class="blk hit">문서 C ✓</span><span class="blk hit">문서 A ✓</span><span class="blk hit">문서 B ✓</span><span class="blk tail">끝2K</span>
-          </div>
-          <div class="flow-result">위치 무관 조각 조립(행렬곱 0회) → <span class="mono">2.21 s (18×)</span> · 콜드와 출력 100% 동일</div>
-        </div>
-      </div>
+        <!-- SVG 1: Horizontal Grouped Bar Chart -->
+        <svg class="chart" viewBox="0 0 900 296" role="img" aria-label="sparkDash 8종 디코드 속도 차트">
+          <!-- Vertical Grid Lines (x=135..805, width=670 for 0..650 tok/s => 1.0308 px/tok) -->
+          <g stroke="#e5eaf2" stroke-width="1">
+            <line x1="135" y1="12" x2="135" y2="262"/>
+            <line x1="238" y1="12" x2="238" y2="262"/>
+            <line x1="341" y1="12" x2="341" y2="262"/>
+            <line x1="444" y1="12" x2="444" y2="262"/>
+            <line x1="547" y1="12" x2="547" y2="262"/>
+            <line x1="650" y1="12" x2="650" y2="262"/>
+            <line x1="753" y1="12" x2="753" y2="262"/>
+          </g>
+          <!-- AR M=1 Baseline (46.7 tok/s => x = 135 + 48.1 = 183) -->
+          <line x1="183" y1="12" x2="183" y2="262" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <text x="187" y="274" font-size="10.5" fill="#64748b" font-family="monospace">AR 46.7</text>
 
-      <!-- 비교 B: 1M 디코드 PCIe 병목 제거 -->
-      <div class="grid-2" style="margin-bottom:14px;">
-        <div class="diff-box bad">
-          <div class="diff-title">
-            <span>일반 RAM 오프로딩 1M 디코드 (v1)</span>
-            <span class="mono">0.2 tok/s</span>
-          </div>
-          <div class="flow-row">
-            <span class="blk miss">1M KV 전체 PCIe 16중복 읽기</span>
-            <span>→</span>
-            <span class="blk miss">8,506 ms / 라운드</span>
-          </div>
-          <div class="flow-result">48토큰 생성에 ~69.5초 소요 (실사용 불가)</div>
-        </div>
+          <!-- X Axis Labels -->
+          <g font-size="11" fill="#64748b" font-family="monospace" text-anchor="middle">
+            <text x="135" y="282">0</text>
+            <text x="238" y="282">100</text>
+            <text x="341" y="282">200</text>
+            <text x="444" y="282">300</text>
+            <text x="547" y="282">400</text>
+            <text x="650" y="282">500</text>
+            <text x="753" y="282">600 tok/s</text>
+          </g>
 
-        <div class="diff-box good">
-          <div class="diff-title">
-            <span>돌쇠엔진 1M 디코드 v3 (64-CTA + 1-Shot)</span>
-            <span class="mono">152.5 tok/s</span>
-          </div>
-          <div class="flow-row">
-            <span class="blk hit">64-CTA 핵심블록 선별</span>
-            <span>→</span>
-            <span class="blk hit">VRAM 1회 스테이징</span>
-            <span>→</span>
-            <span class="blk hit">34.9 ms</span>
-          </div>
-          <div class="flow-result">989K 문맥 위 128토큰 생성 <span class="mono">1.243 s</span> (속도 <strong>762×</strong>, 라운드 <strong>244×</strong>)</div>
-        </div>
-      </div>
+          <!-- 8 Rows (step=30px, y0=18) -->
+          <g font-size="12" fill="#111827" font-weight="600">
+            <!-- 1. KO 구조화: 618.1 (637) / 608.2 (627) -->
+            <text x="126" y="34" text-anchor="end">KO 구조화</text>
+            <rect x="135" y="18" width="637" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="30" width="627" height="10" rx="2" fill="#0d9488"/>
+            <text x="778" y="27" font-size="10.8" font-family="monospace" fill="#1e40af">618.1</text>
+            <text x="768" y="39" font-size="10.8" font-family="monospace" fill="#0f766e">608.2</text>
+            <text x="858" y="34" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
 
-      <!-- 비교 C: 트랙 2 (완전 콜드 1M QA) -->
-      <div class="grid-2">
-        <div class="diff-box">
-          <div class="diff-title" style="color:var(--text);">
-            <span>순수 전체 정독 (기본값 · DS_SELECTIVE_PREFILL=0)</span>
-            <span class="mono">392.2 s / 1M</span>
-          </div>
-          <div class="flow-row">
-            <span class="blk">생문서 1M (100% 통과)</span>
-            <span>→</span>
-            <span class="blk">VRAM 22.0 GiB + Pinned</span>
-          </div>
-          <div class="flow-result">전체 요약·번역·무손실 분석용 (100만 자 전부 정독)</div>
-        </div>
+            <!-- 2. EN 구조화: 276.2 (285) / 573.0 (591) -->
+            <text x="126" y="64" text-anchor="end">EN 구조화</text>
+            <rect x="135" y="48" width="285" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="60" width="591" height="10" rx="2" fill="#0d9488"/>
+            <text x="426" y="57" font-size="10.8" font-family="monospace" fill="#1e40af">276.2</text>
+            <text x="732" y="69" font-size="10.8" font-family="monospace" fill="#0f766e">573.0</text>
+            <text x="858" y="64" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
 
-        <div class="diff-box good">
-          <div class="diff-title">
-            <span>트랙 ② 질문-우선 선별 (옵션 · 캐시 0% 생문서)</span>
-            <span class="mono">5.7~5.8 s / 1M</span>
-          </div>
-          <div class="flow-row">
-            <span class="blk hit">CPU 0.1s 색인</span>
-            <span>→</span>
-            <span class="blk hit">질문 관련 16K(1.6%) 정독</span>
-            <span>→</span>
-            <span class="blk hit">VRAM 19.3 GiB</span>
-          </div>
-          <div class="flow-result">외부 벡터DB 없이 엔진 내 자동 선별 · 1M 3-Needle <strong>4/4 PASS</strong> (QA 전용)</div>
+            <!-- 3. KO 코드: 364.3 (376) / 261.3 (269) -->
+            <text x="126" y="94" text-anchor="end">KO 코드</text>
+            <rect x="135" y="78" width="376" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="90" width="269" height="10" rx="2" fill="#0d9488"/>
+            <text x="517" y="87" font-size="10.8" font-family="monospace" fill="#1e40af">364.3</text>
+            <text x="410" y="99" font-size="10.8" font-family="monospace" fill="#0f766e">261.3</text>
+            <text x="858" y="94" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+
+            <!-- 4. EN 코드: 350.9 (362) / 356.7 (368) -->
+            <text x="126" y="124" text-anchor="end">EN 코드</text>
+            <rect x="135" y="108" width="362" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="120" width="368" height="10" rx="2" fill="#0d9488"/>
+            <text x="503" y="117" font-size="10.8" font-family="monospace" fill="#1e40af">350.9</text>
+            <text x="509" y="129" font-size="10.8" font-family="monospace" fill="#0f766e">356.7</text>
+            <text x="858" y="124" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+
+            <!-- 5. KO JSON: 338.6 (349) / 293.3 (302) -->
+            <text x="126" y="154" text-anchor="end">KO 자유 JSON</text>
+            <rect x="135" y="138" width="349" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="150" width="302" height="10" rx="2" fill="#0d9488"/>
+            <text x="490" y="147" font-size="10.8" font-family="monospace" fill="#1e40af">338.6</text>
+            <text x="443" y="159" font-size="10.8" font-family="monospace" fill="#0f766e">293.3</text>
+            <text x="858" y="154" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+
+            <!-- 6. EN JSON: 306.8 (316) / 285.1 (294) -->
+            <text x="126" y="184" text-anchor="end">EN 자유 JSON</text>
+            <rect x="135" y="168" width="316" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="180" width="294" height="10" rx="2" fill="#0d9488"/>
+            <text x="457" y="177" font-size="10.8" font-family="monospace" fill="#1e40af">306.8</text>
+            <text x="435" y="189" font-size="10.8" font-family="monospace" fill="#0f766e">285.1</text>
+            <text x="858" y="184" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+
+            <!-- 7. KO 산문: 115.1 (119) / 225.9 (233) -->
+            <text x="126" y="214" text-anchor="end">KO 산문</text>
+            <rect x="135" y="198" width="119" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="210" width="233" height="10" rx="2" fill="#0d9488"/>
+            <text x="260" y="207" font-size="10.8" font-family="monospace" fill="#1e40af">115.1</text>
+            <text x="374" y="219" font-size="10.8" font-family="monospace" fill="#0f766e">225.9</text>
+            <text x="858" y="214" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+
+            <!-- 8. EN 산문: 175.2 (181) / 161.5 (166) -->
+            <text x="126" y="244" text-anchor="end">EN 산문</text>
+            <rect x="135" y="228" width="181" height="10" rx="2" fill="#2563eb"/>
+            <rect x="135" y="240" width="166" height="10" rx="2" fill="#0d9488"/>
+            <text x="322" y="237" font-size="10.8" font-family="monospace" fill="#1e40af">175.2</text>
+            <text x="307" y="249" font-size="10.8" font-family="monospace" fill="#0f766e">161.5</text>
+            <text x="858" y="244" font-size="10.5" font-family="monospace" fill="#15803d" text-anchor="middle">✓ PASS</text>
+          </g>
+        </svg>
+
+        <div class="legend-row">
+          <span><i class="dot" style="background:#2563eb"></i>T=0.0 (평균 318.2 tok/s · 25.96 ms/rnd)</span>
+          <span><i class="dot" style="background:#0d9488"></i>T=0.7 (평균 345.6 tok/s · 26.32 ms/rnd)</span>
+          <span><i class="dot" style="background:#94a3b8"></i>AR M=1 기준선 (46.66 tok/s)</span>
         </div>
       </div>
     </section>
 
-    <!-- 3. 검증 근거 데이터 (컴팩트 테이블) -->
+    <!-- STEP 2: 순수 프리필 실력 (노캐시 100% 정독 + 290W 천장 증명) -->
     <section class="card">
-      <div class="sec-head">
-        <h2>3. 전체 실측 데이터 및 한계 공개</h2>
-        <span class="sec-tag">RAW NUMBERS</span>
+      <div class="step-head">
+        <div class="step-title">
+          <span class="step-num">STEP 2</span>
+          <h2>순수 프리필 실력 — 4K → 512K → 1M (노캐시 100% 정독)</h2>
+        </div>
+        <span class="badge b-blue">캐시 0% · 미계산 신규 토큰 전량 30B 통과</span>
       </div>
 
-      <!-- 3.1 1M 3-Needle & 트랙 1·2 실측 -->
-      <div class="grid-2">
-        <div>
-          <strong style="font-size:13px;">A. 1M 3-Needle 회수 (전체 정독 vs 선별 모드)</strong>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>질의</th>
-                  <th class="num">전체 정독 (989K 적재)</th>
-                  <th class="num">선별 모드 (콜드 0%)</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>ALL-3 일괄</strong></td>
-                  <td class="num">0.84 s <span class="badge b-ok">3/3 PASS</span></td>
-                  <td class="num">5.82 s <span class="badge b-ok">3/3 PASS</span></td>
-                </tr>
-                <tr>
-                  <td>EARLY (2.7K)</td>
-                  <td class="num">0.44 s <span class="badge b-ok">PASS</span></td>
-                  <td class="num">5.70 s <span class="badge b-ok">PASS</span></td>
-                </tr>
-                <tr>
-                  <td>MID (500K)</td>
-                  <td class="num">0.45 s <span class="badge b-warn">LYRA-5002*</span></td>
-                  <td class="num">5.71 s <span class="badge b-ok">PASS</span></td>
-                </tr>
-                <tr>
-                  <td>LATE (950K)</td>
-                  <td class="num">0.48 s <span class="badge b-ok">PASS</span></td>
-                  <td class="num">5.77 s <span class="badge b-ok">PASS</span></td>
-                </tr>
-              </tbody>
-            </table>
+      <div class="grid-65-35">
+        <!-- SVG 2: Line Chart 4K -> 1M -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>컨텍스트 길이별 순수 정독 속도 (tok/s)</span>
+            <span class="mono" style="color:var(--blue); font-size:12px;">512K까지 Full-VRAM 유지</span>
           </div>
-          <div class="footnote">
-            * 한계 공개: 전체 정독 1M의 단일 MID(500K 경계)에서 숫자 <span class="mono">0</span> 1자 누락(<span class="mono">LYRA-5002</span>, 기대 <span class="mono">LYRA-50002</span>). ALL-3 일괄·선별 모드에서는 정확.
-          </div>
+          <svg class="chart" viewBox="0 0 580 265" role="img" aria-label="컨텍스트 길이별 순수 프리필 속도 그래프">
+            <!-- Region Shading: VRAM (4K..512K) vs Pinned (512K..1M) -->
+            <rect x="52" y="24" width="356" height="190" fill="#eff5ff" opacity="0.65"/>
+            <rect x="408" y="24" width="144" height="190" fill="#f1f5f9" opacity="0.9"/>
+            <text x="230" y="40" font-size="11" fill="#1d4ed8" font-weight="700" text-anchor="middle">512K Full-VRAM (22.0 GiB)</text>
+            <text x="480" y="40" font-size="11" fill="#475569" font-weight="700" text-anchor="middle">Zero-Copy Pinned</text>
+
+            <!-- Y Grid (0..4500 => y=214..24, 190px) -->
+            <g stroke="#dce3ee" stroke-width="1">
+              <line x1="52" y1="214" x2="552" y2="214"/>
+              <line x1="52" y1="172" x2="552" y2="172"/>
+              <line x1="52" y1="130" x2="552" y2="130"/>
+              <line x1="52" y1="87"  x2="552" y2="87"/>
+              <line x1="52" y1="45"  x2="552" y2="45"/>
+            </g>
+
+            <!-- 290W GEMM Ceiling Line (4,113 => y=40.3) -->
+            <line x1="52" y1="40" x2="552" y2="40" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="5 4"/>
+            <text x="548" y="34" font-size="10.2" fill="#dc2626" font-family="monospace" text-anchor="end">290W GEMM 이론상한 ~4,113</text>
+
+            <!-- Y Axis Labels -->
+            <g font-size="10.5" fill="#64748b" font-family="monospace" text-anchor="end">
+              <text x="46" y="218">0</text>
+              <text x="46" y="176">1K</text>
+              <text x="46" y="134">2K</text>
+              <text x="46" y="91">3K</text>
+              <text x="46" y="49">4K</text>
+            </g>
+
+            <!-- Area Under Curve -->
+            <polygon points="74,91 141,84 208,83 275,86 341,86 408,87 475,99 542,108 542,214 74,214"
+                     fill="#2563eb" opacity="0.12"/>
+
+            <!-- Main Line -->
+            <polyline points="74,91 141,84 208,83 275,86 341,86 408,87 475,99 542,108"
+                      fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+
+            <!-- Data Points + Labels -->
+            <g font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+              <circle cx="74"  cy="91"  r="4.2" fill="#2563eb"/><text x="74"  y="79"  fill="#1e3a8a">2,903</text>
+              <circle cx="141" cy="84"  r="4.2" fill="#2563eb"/><text x="141" y="72"  fill="#1e3a8a">3,077</text>
+              <circle cx="208" cy="83"  r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.5"/><text x="208" y="68" fill="#1d4ed8">3,103</text>
+              <circle cx="275" cy="86"  r="4.2" fill="#2563eb"/><text x="275" y="74"  fill="#1e3a8a">3,040</text>
+              <circle cx="341" cy="86"  r="4.2" fill="#2563eb"/><text x="341" y="74"  fill="#1e3a8a">3,030</text>
+              <circle cx="408" cy="87"  r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.5"/><text x="408" y="72" fill="#1d4ed8">3,013</text>
+              <circle cx="475" cy="99"  r="4.2" fill="#475569"/><text x="475" y="87"  fill="#334155">2,733</text>
+              <circle cx="542" cy="108" r="5"   fill="#334155" stroke="#fff" stroke-width="1.5"/><text x="536" y="95" fill="#111827">2,509</text>
+            </g>
+
+            <!-- X Labels + Elapsed Time -->
+            <g font-family="monospace" font-size="10.8" text-anchor="middle">
+              <text x="74"  y="232" fill="#111827" font-weight="700">4K</text>  <text x="74"  y="246" fill="#64748b" font-size="9.5">1.4s</text>
+              <text x="141" y="232" fill="#111827" font-weight="700">16K</text> <text x="141" y="246" fill="#64748b" font-size="9.5">5.2s</text>
+              <text x="208" y="232" fill="#1d4ed8" font-weight="700">32K</text> <text x="208" y="246" fill="#1d4ed8" font-size="9.5">9.9s</text>
+              <text x="275" y="232" fill="#111827" font-weight="700">128K</text><text x="275" y="246" fill="#64748b" font-size="9.5">40s</text>
+              <text x="341" y="232" fill="#111827" font-weight="700">256K</text><text x="341" y="246" fill="#64748b" font-size="9.5">82s</text>
+              <text x="408" y="232" fill="#1d4ed8" font-weight="700">512K</text><text x="408" y="246" fill="#1d4ed8" font-size="9.5">167s</text>
+              <text x="475" y="232" fill="#475569" font-weight="700">768K</text><text x="475" y="246" fill="#64748b" font-size="9.5">277s</text>
+              <text x="542" y="232" fill="#111827" font-weight="700">1M</text>  <text x="542" y="246" fill="#64748b" font-size="9.5">392s</text>
+            </g>
+          </svg>
+          <div class="note-line">4K~32K: 완전 콜드 1-Shot · 128K~1M: 신규 미계산 토큰만 누적 측정 (총 983,910 tok / 392.2 s)</div>
         </div>
 
-        <div>
-          <strong style="font-size:13px;">B. 트랙 ① 캐시 재조립 실측 (기존 캐시 LCP=0)</strong>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>시나리오</th>
-                  <th class="num">조립 / 전체</th>
-                  <th class="num">프리필</th>
-                  <th>검증</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>콜드 A+B+C</td>
-                  <td class="num">0.2% / 90K</td>
-                  <td class="num">39.60 s</td>
-                  <td>기준선</td>
-                </tr>
-                <tr class="hl">
-                  <td>순서 역전 C+A+B</td>
-                  <td class="num">96.7% / 90K</td>
-                  <td class="num">2.21 s</td>
-                  <td><span class="badge b-ok">콜드 100% 일치</span></td>
-                </tr>
-                <tr>
-                  <td>앞머리 변경 B+C</td>
-                  <td class="num">95.4% / 60K</td>
-                  <td class="num">1.80 s</td>
-                  <td><span class="badge b-ok">2/2 PASS</span></td>
-                </tr>
-              </tbody>
-            </table>
+        <!-- SVG 3: Donut Chart nsys breakdown -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>32K GPU 시간 분해 (nsys)</span>
+            <span class="mono" style="color:var(--muted); font-size:11.5px;">9.97 s @ 290 W</span>
           </div>
-          <div class="footnote">
-            * 단문 1-Shot(노캐시 Best-of-3): 4K <span class="mono">2,902.8</span> (1.41 s) · 16K <span class="mono">3,076.6</span> (5.16 s) · 32K <span class="mono">3,103.4 tok/s</span> (9.90 s).
-          </div>
-        </div>
-      </div>
+          <svg class="chart" viewBox="0 0 260 225" role="img" aria-label="32K nsys GPU 커널 시간 비중 도넛 차트">
+            <g transform="translate(130, 102) rotate(-90)">
+              <!-- r=66, C = 414.69 -->
+              <!-- GEMM 73.9% = 306.5 -->
+              <circle r="66" cx="0" cy="0" fill="none" stroke="#2563eb" stroke-width="24"
+                      stroke-dasharray="306.5 414.69" stroke-dashoffset="0"/>
+              <!-- FA2 11.6% = 48.1 -->
+              <circle r="66" cx="0" cy="0" fill="none" stroke="#0d9488" stroke-width="24"
+                      stroke-dasharray="48.1 414.69" stroke-dashoffset="-306.5"/>
+              <!-- Fused 10.0% = 41.5 -->
+              <circle r="66" cx="0" cy="0" fill="none" stroke="#f59e0b" stroke-width="24"
+                      stroke-dasharray="41.5 414.69" stroke-dashoffset="-354.6"/>
+              <!-- Dequant 4.5% = 18.6 -->
+              <circle r="66" cx="0" cy="0" fill="none" stroke="#94a3b8" stroke-width="24"
+                      stroke-dasharray="18.6 414.69" stroke-dashoffset="-396.1"/>
+            </g>
+            <text x="130" y="96" text-anchor="middle" font-family="monospace" font-size="22" font-weight="800" fill="#1e3a8a">74.6%</text>
+            <text x="130" y="114" text-anchor="middle" font-size="11.5" font-weight="700" fill="#475569">순수 행렬곱</text>
+            <text x="130" y="128" text-anchor="middle" font-family="monospace" font-size="10.2" fill="#64748b">7,472 ms</text>
 
-      <!-- 3.2 표준 디코드 + 8/8 무손실 -->
-      <div style="margin-top:18px;">
-        <strong style="font-size:13px;">C. 표준 디코드 (sparkDash 8종, 1M-ready 바이너리 Best-of-3) &amp; 무손실 검증</strong>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>항목</th>
-                <th class="num">T=0.0 tok/s</th>
-                <th class="num">ms/rnd</th>
-                <th class="num">T=0.7 tok/s</th>
-                <th class="num">ms/rnd</th>
-                <th class="num">AR M=1</th>
-                <th>AR 대비 무손실 (direct / cross)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr><td>EN 구조화 (1→200)</td><td class="num">276.2</td><td class="num">25.33</td><td class="num">573.0</td><td class="num">26.27</td><td class="num">46.04</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>KO 구조화 (1→200)</td><td class="num">618.1</td><td class="num">25.87</td><td class="num">608.2</td><td class="num">26.30</td><td class="num">47.03</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>EN 코드 (binary)</td><td class="num">350.9</td><td class="num">26.05</td><td class="num">356.7</td><td class="num">26.35</td><td class="num">46.89</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>KO 코드 (binary)</td><td class="num">364.3</td><td class="num">26.07</td><td class="num">261.3</td><td class="num">26.20</td><td class="num">46.67</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>KO 자유 JSON</td><td class="num">338.6</td><td class="num">26.06</td><td class="num">293.3</td><td class="num">26.44</td><td class="num">46.74</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>EN 자유 JSON</td><td class="num">306.8</td><td class="num">26.07</td><td class="num">285.1</td><td class="num">26.40</td><td class="num">46.70</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>EN 산문 (hash-map)</td><td class="num">175.2</td><td class="num">26.08</td><td class="num">161.5</td><td class="num">26.42</td><td class="num">46.61</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr><td>KO 산문 (hash-map)</td><td class="num">115.1</td><td class="num">26.16</td><td class="num">225.9</td><td class="num">26.15</td><td class="num">46.58</td><td><span class="badge b-ok">PASS / PASS</span></td></tr>
-              <tr class="sum">
-                <td>평균 / 게이트</td>
-                <td class="num">318.2</td>
-                <td class="num">25.96</td>
-                <td class="num">345.6</td>
-                <td class="num">26.32</td>
-                <td class="num">46.66</td>
-                <td><span class="badge b-ok">8/8 · 8/8 LOSSLESS (U+FFFD=0)</span></td>
-              </tr>
-            </tbody>
-          </table>
+            <!-- Mini Legend inside SVG -->
+            <g font-size="11" fill="#334155">
+              <rect x="16"  y="188" width="9" height="9" rx="2" fill="#2563eb"/><text x="30"  y="196">GEMM 74.6%</text>
+              <rect x="140" y="188" width="9" height="9" rx="2" fill="#0d9488"/><text x="154" y="196">FA2 11.7%</text>
+              <rect x="16"  y="206" width="9" height="9" rx="2" fill="#f59e0b"/><text x="30"  y="214">1-Pass 융합 10.2%</text>
+              <rect x="140" y="206" width="9" height="9" rx="2" fill="#94a3b8"/><text x="154" y="214">역양자화 4.5%</text>
+            </g>
+          </svg>
+          <div class="note-line">290 W 물리 천장의 75% 도달 → 추가 가속은 '안 읽을 구간 건너뛰기' 영역</div>
         </div>
       </div>
     </section>
 
-    <div class="footer-bar">
+    <!-- STEP 3: 핵심 돌파 ① — 1M 컨텍스트 디코드 762배 -->
+    <section class="card">
+      <div class="step-head">
+        <div class="step-title">
+          <span class="step-num core">핵심 1</span>
+          <h2>24GB 1장으로 1M 컨텍스트 디코드 — 0.2 → 152.5 tok/s (762×)</h2>
+        </div>
+        <span class="badge b-blue">64-CTA 병렬 스크리닝 + 1-Shot VRAM 스테이징</span>
+      </div>
+
+      <div class="grid-2">
+        <!-- SVG 4: 1M Decode v1 -> v2 -> v3 Bar Chart -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>989K 컨텍스트 위 128토큰 생성 속도 진화</span>
+            <span class="badge b-ok">라운드 244× 단축</span>
+          </div>
+          <svg class="chart" viewBox="0 0 430 220" role="img" aria-label="1M 디코드 v1 v2 v3 속도 비교 그래프">
+            <!-- Horizontal grid -->
+            <g stroke="#e2e8f0" stroke-width="1">
+              <line x1="46" y1="175" x2="412" y2="175"/>
+              <line x1="46" y1="130" x2="412" y2="130"/>
+              <line x1="46" y1="85"  x2="412" y2="85"/>
+              <line x1="46" y1="40"  x2="412" y2="40"/>
+            </g>
+            <g font-family="monospace" font-size="10.5" fill="#64748b" text-anchor="end">
+              <text x="40" y="179">0</text>
+              <text x="40" y="134">50</text>
+              <text x="40" y="89">100</text>
+              <text x="40" y="44">150</text>
+            </g>
+
+            <!-- v1: 0.2 tok/s -->
+            <rect x="80" y="171" width="76" height="4" rx="2" fill="#dc2626"/>
+            <text x="118" y="160" text-anchor="middle" font-family="monospace" font-size="13" font-weight="800" fill="#dc2626">0.2 tok/s</text>
+            <text x="118" y="145" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#991b1b">8,506 ms/rnd</text>
+            <text x="118" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">v1 일반 오프로딩</text>
+            <text x="118" y="208" text-anchor="middle" font-size="10.5" fill="#64748b">PCIe 16중복</text>
+
+            <!-- v2: 25.4 tok/s (22.9px) -->
+            <rect x="196" y="152" width="76" height="23" rx="4" fill="#64748b"/>
+            <text x="234" y="142" text-anchor="middle" font-family="monospace" font-size="13" font-weight="800" fill="#334155">25.4 tok/s</text>
+            <text x="234" y="128" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#64748b">136.1 ms/rnd</text>
+            <text x="234" y="193" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">v2 Top-K (2-SM)</text>
+            <text x="234" y="208" text-anchor="middle" font-size="10.5" fill="#64748b">단일 스테이징 전</text>
+
+            <!-- v3: 152.5 tok/s (137.3px -> y=37.7) -->
+            <rect x="312" y="38" width="76" height="137" rx="5" fill="#2563eb"/>
+            <text x="350" y="27" text-anchor="middle" font-family="monospace" font-size="14" font-weight="800" fill="#1d4ed8">152.5 tok/s</text>
+            <text x="350" y="60" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#ffffff">34.9 ms</text>
+            <text x="350" y="76" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#dbeafe">762×</text>
+            <text x="350" y="193" text-anchor="middle" font-size="12" font-weight="800" fill="#1d4ed8">v3 돌쇠엔진</text>
+            <text x="350" y="208" text-anchor="middle" font-size="10.5" fill="#1e40af">64-CTA + 1-Shot</text>
+          </svg>
+        </div>
+
+        <!-- SVG 5: 1M Needle Timeline & Recall -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>1M (989K) 3-Needle 위치별 회수 결과</span>
+            <span class="badge b-ok">ALL-3 일괄 3/3 · 0.84 s</span>
+          </div>
+          <svg class="chart" viewBox="0 0 430 205" role="img" aria-label="1M 컨텍스트 3-Needle 위치 타임라인">
+            <!-- Memory Track Bar -->
+            <rect x="20" y="54" width="195" height="22" rx="4" fill="#dbeafe" stroke="#93c5fd"/>
+            <rect x="215" y="54" width="195" height="22" rx="4" fill="#e2e8f0" stroke="#cbd5e1"/>
+            <text x="117" y="69" text-anchor="middle" font-size="11" font-weight="700" fill="#1e40af">Near VRAM (0 ~ 512K)</text>
+            <text x="312" y="69" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">Far Pinned RAM (512K ~ 1M)</text>
+
+            <!-- Markers -->
+            <!-- EARLY 2.7K -->
+            <line x1="34" y1="76" x2="34" y2="108" stroke="#15803d" stroke-width="2"/>
+            <circle cx="34" cy="54" r="5.5" fill="#15803d"/>
+            <rect x="16" y="108" width="114" height="44" rx="5" fill="#eaf8ef" stroke="#a7dfbe"/>
+            <text x="73" y="124" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#15803d">EARLY 2.7K ✓</text>
+            <text x="73" y="140" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">0.44 s · PASS</text>
+
+            <!-- MID 500K -->
+            <line x1="210" y1="76" x2="210" y2="108" stroke="#b45309" stroke-width="2"/>
+            <circle cx="210" cy="54" r="5.5" fill="#b45309"/>
+            <rect x="148" y="108" width="134" height="44" rx="5" fill="#fff7e6" stroke="#f2cf8d"/>
+            <text x="215" y="124" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#b45309">MID 500K (경계)*</text>
+            <text x="215" y="140" text-anchor="middle" font-family="monospace" font-size="10" fill="#92400e">0.45 s · 1자 누락</text>
+
+            <!-- LATE 950K -->
+            <line x1="388" y1="76" x2="388" y2="108" stroke="#15803d" stroke-width="2"/>
+            <circle cx="388" cy="54" r="5.5" fill="#15803d"/>
+            <rect x="300" y="108" width="114" height="44" rx="5" fill="#eaf8ef" stroke="#a7dfbe"/>
+            <text x="357" y="124" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#15803d">LATE 950K ✓</text>
+            <text x="357" y="140" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">0.48 s · PASS</text>
+
+            <!-- ALL-3 Box -->
+            <rect x="16" y="164" width="398" height="32" rx="6" fill="#eff5ff" stroke="#bfdbfe"/>
+            <text x="215" y="184" text-anchor="middle" font-family="monospace" font-size="11.2" font-weight="800" fill="#1d4ed8">ALL-3 일괄 질의: 116 ms 델타 · 0.84 s 응답 · 3/3 완전 일치 ✓</text>
+
+            <!-- Top labels -->
+            <text x="20"  y="42" font-family="monospace" font-size="10" fill="#64748b">0K</text>
+            <text x="215" y="42" font-family="monospace" font-size="10" fill="#64748b" text-anchor="middle">512K</text>
+            <text x="410" y="42" font-family="monospace" font-size="10" fill="#64748b" text-anchor="end">1M</text>
+          </svg>
+          <div class="note-line">* 단일 MID 질의만 LYRA-5002(0 한 자리 누락) 발생 — ALL-3 일괄 및 트랙 ②에서는 정확</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 4: 핵심 돌파 ② — 비-행렬곱 우회 가속 2종 (기존 엔진과 무엇이 다른가) -->
+    <section class="card">
+      <div class="step-head">
+        <div class="step-title">
+          <span class="step-num core">핵심 2</span>
+          <h2>물리 한계(3,103 tok/s) 밖의 해법 — 비(非)-행렬곱 가속 2트랙</h2>
+        </div>
+        <span class="caption">순수 정독과 별도 분리 · 용도에 맞게 선택</span>
+      </div>
+
+      <div class="grid-2">
+        <!-- 트랙 1 SVG: Prefix Cache 0% -> Block Assembly 96.7% -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>트랙 ① 동적 블록 KV 조립 (기존 캐시 0% 깨질 때)</span>
+            <span class="badge b-ok">18.5× · 출력 100% 동일</span>
+          </div>
+          <svg class="chart" viewBox="0 0 430 225" role="img" aria-label="기존 Prefix Cache 대비 트랙 1 블록 KV 조립 비교">
+            <!-- Existing Prefix Cache -->
+            <text x="10" y="18" font-size="11.5" font-weight="800" fill="#dc2626">기존 Prefix Cache (순서 역전 C+A+B → 적중 0%)</text>
+            <rect x="10"  y="26" width="52"  height="24" rx="4" fill="#f1f5f9" stroke="#cbd5e1"/><text x="36"  y="42" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#475569">SYS</text>
+            <rect x="68"  y="26" width="84"  height="24" rx="4" fill="#fef0f0" stroke="#fca5a5"/><text x="110" y="42" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#dc2626">C ✗ 재계산</text>
+            <rect x="158" y="26" width="84"  height="24" rx="4" fill="#fef0f0" stroke="#fca5a5"/><text x="200" y="42" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#dc2626">A ✗ 재계산</text>
+            <rect x="248" y="26" width="84"  height="24" rx="4" fill="#fef0f0" stroke="#fca5a5"/><text x="290" y="42" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#dc2626">B ✗ 재계산</text>
+            <text x="342" y="42" font-family="monospace" font-size="11.5" font-weight="800" fill="#dc2626">40.9 s</text>
+
+            <!-- Dolsoe Track 1 -->
+            <text x="10" y="76" font-size="11.5" font-weight="800" fill="#15803d">돌쇠엔진 트랙 ① (NoPE+SWA 위치 무관 조립 → 96.7%)</text>
+            <rect x="10"  y="84" width="44"  height="24" rx="4" fill="#fff7e6" stroke="#f2cf8d"/><text x="32"  y="100" text-anchor="middle" font-family="monospace" font-size="10" fill="#b45309">보정</text>
+            <rect x="60"  y="84" width="82"  height="24" rx="4" fill="#eaf8ef" stroke="#86efac"/><text x="101" y="100" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#15803d">C ✓ 조립</text>
+            <rect x="148" y="84" width="82"  height="24" rx="4" fill="#eaf8ef" stroke="#86efac"/><text x="189" y="100" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#15803d">A ✓ 조립</text>
+            <rect x="236" y="84" width="82"  height="24" rx="4" fill="#eaf8ef" stroke="#86efac"/><text x="277" y="100" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#15803d">B ✓ 조립</text>
+            <rect x="324" y="84" width="44"  height="24" rx="4" fill="#fff7e6" stroke="#f2cf8d"/><text x="346" y="100" text-anchor="middle" font-family="monospace" font-size="10" fill="#b45309">끝2K</text>
+            <text x="376" y="100" font-family="monospace" font-size="11.5" font-weight="800" fill="#15803d">2.2 s</text>
+
+            <!-- Time Comparison Bars -->
+            <line x1="10" y1="126" x2="420" y2="126" stroke="#e2e8f0"/>
+            <text x="10" y="146" font-size="11" font-weight="700" fill="#475569">90K 순서 역전 프리필 시간 비교</text>
+
+            <text x="10" y="170" font-size="11" fill="#64748b">기존 캐시 0%</text>
+            <rect x="96" y="158" width="265" height="16" rx="3" fill="#fca5a5"/>
+            <text x="368" y="170" font-family="monospace" font-size="11.5" font-weight="800" fill="#dc2626">40.9 s</text>
+
+            <text x="10" y="198" font-size="11" font-weight="700" fill="#15803d">트랙 ① 조립</text>
+            <rect x="96" y="186" width="15" height="16" rx="3" fill="#16a34a"/>
+            <text x="118" y="198" font-family="monospace" font-size="11.5" font-weight="800" fill="#15803d">2.21 s (실효 40,828 tok/s · 앞머리 수정 1.80 s)</text>
+          </svg>
+          <div class="note-line">문서 재조합·프롬프트 수정 전용 (처음 보는 생문서에는 미적용)</div>
+        </div>
+
+        <!-- 트랙 2 SVG: Cold 1M Selective Prefill -->
+        <div class="panel">
+          <div class="panel-title">
+            <span>트랙 ② 질문-우선 선별 프리필 (완전 콜드 0% · 1M)</span>
+            <span class="badge b-teal">VRAM 19.3 GiB · 4/4 PASS</span>
+          </div>
+          <svg class="chart" viewBox="0 0 430 225" role="img" aria-label="완전 콜드 1M 질문 우선 선별 프리필 파이프라인과 응답시간">
+            <!-- Pipeline visual -->
+            <text x="10" y="18" font-size="11.5" font-weight="800" fill="#0f766e">생문서 1M (캐시 0%) → 엔진 내부 CPU 색인(&lt;0.1s) → 1.6%만 GPU 정독</text>
+            <!-- Full 1M bar with 1.6% highlighted slices -->
+            <rect x="10" y="28" width="410" height="22" rx="4" fill="#e2e8f0" stroke="#cbd5e1"/>
+            <rect x="10"  y="28" width="10" height="22" rx="2" fill="#0d9488"/>
+            <rect x="122" y="28" width="8"  height="22" rx="1" fill="#0d9488"/>
+            <rect x="218" y="28" width="9"  height="22" rx="1" fill="#0d9488"/>
+            <rect x="364" y="28" width="8"  height="22" rx="1" fill="#0d9488"/>
+            <rect x="404" y="28" width="16" height="22" rx="2" fill="#0d9488"/>
+            <text x="215" y="64" text-anchor="middle" font-family="monospace" font-size="10.8" fill="#475569">원본 989,278 tok 중 질문 관련 16,384 tok (1.6%)만 추출 · 외부 DB 불필요</text>
+
+            <!-- 4-Case Response Time Bars (max 10s => 260px) -->
+            <line x1="10" y1="78" x2="420" y2="78" stroke="#e2e8f0"/>
+            <text x="10" y="96" font-size="11" font-weight="700" fill="#475569">완전 콜드 1M 총 응답 시간 (목표 &lt;10 s · Pinned RAM 0 B)</text>
+
+            <!-- 10s goal dashed line (96 + 300 = 396) -->
+            <line x1="396" y1="104" x2="396" y2="212" stroke="#94a3b8" stroke-dasharray="3 3"/>
+            <text x="396" y="222" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#64748b">목표 10s</text>
+
+            <text x="10" y="121" font-family="monospace" font-size="11" fill="#111827">EARLY 2.7K</text>
+            <rect x="96" y="109" width="171" height="16" rx="3" fill="#0d9488"/>
+            <text x="273" y="121" font-family="monospace" font-size="11" font-weight="800" fill="#0f766e">5.70 s · PASS ✓</text>
+
+            <text x="10" y="147" font-family="monospace" font-size="11" fill="#111827">MID 500K</text>
+            <rect x="96" y="135" width="171" height="16" rx="3" fill="#0d9488"/>
+            <text x="273" y="147" font-family="monospace" font-size="11" font-weight="800" fill="#0f766e">5.71 s · PASS ✓</text>
+
+            <text x="10" y="173" font-family="monospace" font-size="11" fill="#111827">LATE 950K</text>
+            <rect x="96" y="161" width="173" height="16" rx="3" fill="#0d9488"/>
+            <text x="275" y="173" font-family="monospace" font-size="11" font-weight="800" fill="#0f766e">5.77 s · PASS ✓</text>
+
+            <text x="10" y="199" font-family="monospace" font-size="11" font-weight="800" fill="#0f766e">ALL-3 일괄</text>
+            <rect x="96" y="187" width="175" height="16" rx="3" fill="#15803d"/>
+            <text x="277" y="199" font-family="monospace" font-size="11" font-weight="800" fill="#15803d">5.82 s · 3/3 ✓</text>
+          </svg>
+          <div class="note-line">1M 생문서 QA·정보 검색 전용 (전체 요약·번역은 기본 정독 모드 사용)</div>
+        </div>
+      </div>
+
+      <!-- 한 줄 용도 선택 가이드 -->
+      <div class="mode-strip">
+        <div class="mode-item">
+          <strong>전체 요약 · 번역 · 정밀 분석</strong>
+          기본 순수 정독 (<span class="mono">DS_SELECTIVE_PREFILL=0</span>) · 3,013 tok/s
+        </div>
+        <div class="mode-item">
+          <strong>문서 재조합 · 앞머리 수정</strong>
+          트랙 ① 블록 KV 조립 (<span class="mono">DS_BLOCK_KV=1</span>) · 2.21 s
+        </div>
+        <div class="mode-item">
+          <strong>생문서 1M 정보 검색 · QA</strong>
+          트랙 ② 질문 선별 (<span class="mono">DS_SELECTIVE_PREFILL=1</span>) · 5.7~5.8 s
+        </div>
+      </div>
+    </section>
+
+    <!-- 접이식 원본 데이터 (전문가 검증용) -->
+    <details>
+      <summary>
+        <span>원본 실측 데이터 전체 보기 (4K~1M 프리필 · 1M 디코드 · sparkDash 8종)</span>
+        <span class="mono" style="font-size:12px; color:var(--muted);">클릭하여 펼치기 ▾</span>
+      </summary>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>구간 (순수 정독)</th>
+              <th class="num">토큰 수</th>
+              <th class="num">구간 속도</th>
+              <th class="num">누적 속도</th>
+              <th class="num">누적 시간</th>
+              <th>저장 계층</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>4K (1-Shot)</td><td class="num">4,106</td><td class="num">2,902.8 tok/s</td><td class="num">2,902.8 tok/s</td><td class="num">1.41 s</td><td>Near VRAM</td></tr>
+            <tr><td>16K (1-Shot)</td><td class="num">15,878</td><td class="num">3,076.6 tok/s</td><td class="num">3,076.6 tok/s</td><td class="num">5.16 s</td><td>Near VRAM</td></tr>
+            <tr><td>32K (1-Shot)</td><td class="num">30,738</td><td class="num">3,103.4 tok/s</td><td class="num">3,103.4 tok/s</td><td class="num">9.90 s</td><td>Near VRAM</td></tr>
+            <tr><td>128K (누적)</td><td class="num">127,585</td><td class="num">3,056.5 tok/s</td><td class="num">3,040.3 tok/s</td><td class="num">40.21 s</td><td>Near VRAM</td></tr>
+            <tr><td>256K (누적)</td><td class="num">255,135</td><td class="num">3,020.6 tok/s</td><td class="num">3,030.2 tok/s</td><td class="num">82.44 s</td><td>Near VRAM</td></tr>
+            <tr><td><strong>512K (누적)</strong></td><td class="num">508,917</td><td class="num">2,996.3 tok/s</td><td class="num"><strong>3,013.0 tok/s</strong></td><td class="num">167.14 s</td><td><strong>512K Full-VRAM</strong></td></tr>
+            <tr><td>768K (누적)</td><td class="num">763,299</td><td class="num">2,308.6 tok/s</td><td class="num">2,733.1 tok/s</td><td class="num">277.33 s</td><td>VRAM + Pinned</td></tr>
+            <tr><td><strong>1M (누적)</strong></td><td class="num">989,249</td><td class="num">1,966.8 tok/s</td><td class="num"><strong>2,508.7 tok/s</strong></td><td class="num">392.22 s</td><td>VRAM 512K + Pinned 512K</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>sparkDash 항목</th>
+              <th class="num">T=0.0 tok/s</th>
+              <th class="num">ms/rnd</th>
+              <th class="num">T=0.7 tok/s</th>
+              <th class="num">ms/rnd</th>
+              <th class="num">AR M=1</th>
+              <th>direct / cross 무손실</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>EN 구조화 (1→200)</td><td class="num">276.2</td><td class="num">25.33</td><td class="num">573.0</td><td class="num">26.27</td><td class="num">46.04</td><td>PASS / PASS</td></tr>
+            <tr><td>KO 구조화 (1→200)</td><td class="num">618.1</td><td class="num">25.87</td><td class="num">608.2</td><td class="num">26.30</td><td class="num">47.03</td><td>PASS / PASS</td></tr>
+            <tr><td>EN 코드 (binary)</td><td class="num">350.9</td><td class="num">26.05</td><td class="num">356.7</td><td class="num">26.35</td><td class="num">46.89</td><td>PASS / PASS</td></tr>
+            <tr><td>KO 코드 (binary)</td><td class="num">364.3</td><td class="num">26.07</td><td class="num">261.3</td><td class="num">26.20</td><td class="num">46.67</td><td>PASS / PASS</td></tr>
+            <tr><td>KO 자유 JSON</td><td class="num">338.6</td><td class="num">26.06</td><td class="num">293.3</td><td class="num">26.44</td><td class="num">46.74</td><td>PASS / PASS</td></tr>
+            <tr><td>EN 자유 JSON</td><td class="num">306.8</td><td class="num">26.07</td><td class="num">285.1</td><td class="num">26.40</td><td class="num">46.70</td><td>PASS / PASS</td></tr>
+            <tr><td>EN 산문 (hash-map)</td><td class="num">175.2</td><td class="num">26.08</td><td class="num">161.5</td><td class="num">26.42</td><td class="num">46.61</td><td>PASS / PASS</td></tr>
+            <tr><td>KO 산문 (hash-map)</td><td class="num">115.1</td><td class="num">26.16</td><td class="num">225.9</td><td class="num">26.15</td><td class="num">46.58</td><td>PASS / PASS</td></tr>
+            <tr><td><strong>평균</strong></td><td class="num"><strong>318.2</strong></td><td class="num"><strong>25.96</strong></td><td class="num"><strong>345.6</strong></td><td class="num"><strong>26.32</strong></td><td class="num"><strong>46.66</strong></td><td><strong>8/8 · 8/8 LOSSLESS</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+
+    <footer>
       <span>돌쇠엔진 · github.com/Felix-lee86/DS_SM86</span>
       <span>RTX 3090 24GB (290 W) Single-GPU · 8 cubin 116 funcs spill 0 B · 291 tests PASS</span>
-    </div>
+    </footer>
   </div>
 </body>
 </html>
