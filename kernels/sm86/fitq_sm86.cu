@@ -3123,3 +3123,72 @@ extern "C" __global__ void __launch_bounds__(640) fitq_i32_swiglu_down_quant_ker
         if (!lane && out_sum_a) out_sum_a[row] = total;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 대형 프리필 FFN W4A4 시뮬레이션용 fake-quant 커널 (DS_PREFILL_W4A4_SIM)
+// - fitq_fake_a4_i8_kernel: 행별 INT8 활성값 -> 4-bit 대칭 (-7..7) -> INT8 재양자화.
+//   호출자는 sum_a를 fitq_i8_row_sum_kernel로 재계산해야 한다.
+// - fitq_fake_w4_i8_kernel: FITQ t4 디코드 가중치(0..57, 중심 28.5) -> 4-bit fake quant.
+//   mode 1: 고정 step=4, mode 2: 행별 동적 step=max(amax/7, 1e-4).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) fitq_fake_a4_i8_kernel(
+    int8_t* __restrict__ a, int M, int K
+) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)M * (size_t)K;
+    if (i >= total) return;
+    const int v = (int)a[i];
+    int q = (int)rintf((float)v * (7.0f / 127.0f));
+    q = q < -7 ? -7 : (q > 7 ? 7 : q);
+    a[i] = (int8_t)rintf((float)q * (127.0f / 7.0f));
+}
+
+extern "C" __global__ void __launch_bounds__(256) fitq_fake_w4_i8_kernel(
+    int8_t* __restrict__ w, int N, int K, int mode
+) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    int8_t* __restrict__ wr = w + (size_t)row * K;
+    const int tid = threadIdx.x;
+    const float center = 28.5f;
+    if (mode == 1) {
+        for (int c = tid; c < K; c += blockDim.x) {
+            const float wc = (float)(int)wr[c] - center;
+            int q = (int)rintf(wc / 4.0f);
+            q = q < -7 ? -7 : (q > 7 ? 7 : q);
+            // 대칭 15레벨(28.5 중심) 편향 0 매핑: q>=0 -> 29+4q, q<0 -> 28+4q.
+            int wn = 28 + (q >= 0 ? 1 : 0) + q * 4;
+            wn = wn < 0 ? 0 : (wn > 57 ? 57 : wn);
+            wr[c] = (int8_t)wn;
+        }
+        return;
+    }
+    __shared__ float red[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float amax = 0.0f;
+    for (int c = tid; c < K; c += blockDim.x) {
+        amax = fmaxf(amax, fabsf((float)(int)wr[c] - center));
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (lane == 0) red[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        const int nwarps = (int)(blockDim.x >> 5);
+        amax = lane < nwarps ? red[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        if (lane == 0) red[0] = amax;
+    }
+    __syncthreads();
+    const float step = fmaxf(red[0] / 7.0f, 1.e-4f);
+    for (int c = tid; c < K; c += blockDim.x) {
+        const float wc = (float)(int)wr[c] - center;
+        int q = (int)rintf(wc / step);
+        q = q < -7 ? -7 : (q > 7 ? 7 : q);
+        int wn = (int)rintf(center + (float)q * step);
+        wn = wn < 0 ? 0 : (wn > 57 ? 57 : wn);
+        wr[c] = (int8_t)wn;
+    }
+}

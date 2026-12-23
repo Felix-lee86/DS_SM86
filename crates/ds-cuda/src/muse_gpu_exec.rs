@@ -219,6 +219,17 @@ fn fitq_cublas_prefill_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
 }
 
+/// `DS_PREFILL_W4A4_SIM` (기본 0=비활성, 1=고정 step4 가중치, 2=행별 동적 가중치).
+/// 대형 프리필(`rows >= 48 && !graph`) FFN Gate/Up/Down 전용 A4/W4 fake-quant 모드.
+fn fitq_prefill_w4a4_sim_mode() -> i32 {
+    static MODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DS_PREFILL_W4A4_SIM").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
 /// `DS_FA2_SPARSE_TOPK`(기본 64, 0..=128) 1회 캐시.
 fn fa2_sparse_topk() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -2708,6 +2719,8 @@ impl<'a> MuseModules<'a> {
             "fitq_i32_epilogue_kernel",
             "fitq_i32_postnorm_rmsnorm_quant_kernel",
             "fitq_i32_qgkv_prep_append_kernel",
+            "fitq_fake_a4_i8_kernel",
+            "fitq_fake_w4_i8_kernel",
         ] {
             let _ = self.fitq.function(sym)?;
         }
@@ -6595,6 +6608,56 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
+    /// W4A4 시뮬레이션: 활성 INT8(`a`)을 4-bit로 fake-quant하고 `sum_a`를 재계산.
+    fn fitq_fake_a4(&self, a: u64, sum_a: u64, rows: u32, k: u32) -> Result<(), MuseExecError> {
+        if fitq_prefill_w4a4_sim_mode() == 0 {
+            return Ok(());
+        }
+        let total = (rows as u64).saturating_mul(k as u64);
+        let grid_x = total.div_ceil(256).min(u64::from(u32::MAX)) as u32;
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, a);
+        set_i32(&mut w, 1, rows as i32);
+        set_i32(&mut w, 2, k as i32);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_fake_a4_i8_kernel",
+            [grid_x, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut w,
+            3,
+        )?;
+        self.fitq_row_sum(a, sum_a, rows, k)
+    }
+
+    /// W4A4 시뮬레이션: 디코드된 가중치 `w_i8 [N, K]`를 4-bit로 fake-quant.
+    fn fitq_fake_w4_weight(
+        &self,
+        w_i8: u64,
+        n: u32,
+        k: u32,
+    ) -> Result<(), MuseExecError> {
+        let mode = fitq_prefill_w4a4_sim_mode();
+        if mode == 0 {
+            return Ok(());
+        }
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, w_i8);
+        set_i32(&mut w, 1, n as i32);
+        set_i32(&mut w, 2, k as i32);
+        set_i32(&mut w, 3, mode);
+        self.launch_symbol(
+            &self.modules.fitq,
+            "fitq_fake_w4_i8_kernel",
+            [n, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut w,
+            4,
+        )
+    }
+
     fn fitq_gemm(
         &self,
         proj: &FitqProjBinding,
@@ -6821,6 +6884,7 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
         w_i8: u64,
         c_i32: u64,
+        fake_w4: bool,
     ) -> Result<(), MuseExecError> {
         let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
@@ -6842,6 +6906,9 @@ impl<'a> MuseGpuSession<'a> {
                 &mut w,
                 4,
             )?;
+        }
+        if fake_w4 {
+            self.fitq_fake_w4_weight(w_i8, fb.n, fb.k)?;
         }
         let m_pad = ((rows as usize) + 3) & !3;
         unsafe {
@@ -6936,8 +7003,9 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
         w_i8: u64,
         c_i32: u64,
+        fake_w4: bool,
     ) -> Result<(), MuseExecError> {
-        self.fitq_prefill_gemm_cublas_i8_raw(fb, a, rows, w_i8, c_i32)?;
+        self.fitq_prefill_gemm_cublas_i8_raw(fb, a, rows, w_i8, c_i32, fake_w4)?;
         // 3) FITQ 에필로그: scale + sum_a 보정 + rot_out=128 워프 역-FHT + out_signs -> FP32 out
         {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -6992,6 +7060,13 @@ impl<'a> MuseGpuSession<'a> {
         let a = bindings.w8a8_act_i8;
         let amax = bindings.w8a8_act_scale;
         let sum_a = bindings.w8a8_weight_scale;
+        // 대형 프리필(`rows >= 48 && !graph`) FFN Gate/Up·Down 입력 활성 A4 fake-quant.
+        if rows >= 48
+            && !graph
+            && matches!(tag, MuseStepTag::GateProj | MuseStepTag::DownProj)
+        {
+            self.fitq_fake_a4(a, sum_a, rows, fb.k)?;
+        }
         // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 디코드/소배치(rows<=32) 전용.
         if rows <= MAX_STEP_ROWS as u32 {
             if let Some((lead, group)) = fitq_group_of(tag) {
@@ -7156,6 +7231,7 @@ impl<'a> MuseGpuSession<'a> {
                     rows,
                     bindings.w8a8_weight_i8,
                     bindings.w8a8_out_i32,
+                    tag == MuseStepTag::DownProj,
                 );
             }
         }
@@ -7174,6 +7250,7 @@ impl<'a> MuseGpuSession<'a> {
                 rows,
                 bindings.w8a8_weight_i8,
                 c_dst,
+                true,
             );
         }
         // 대형 배치 프리필(rows >= 48): FITQ-t4 -> INT8 고속 디코드 + cuBLAS INT8 IMMA (284 TOPS).
@@ -7196,6 +7273,10 @@ impl<'a> MuseGpuSession<'a> {
                 rows,
                 bindings.w8a8_weight_i8,
                 bindings.w8a8_out_i32,
+                matches!(
+                    tag,
+                    MuseStepTag::GateProj | MuseStepTag::UpProj | MuseStepTag::DownProj
+                ),
             );
         }
         self.fitq_gemm(fb, a, amax, sum_a, proj.output, rows)
