@@ -1013,6 +1013,85 @@ static void test_multistage() {
 }
 
 // ---------------------------------------------------------------------------
+// t3 본체 그룹 GEMM(2텐서, M=1/17/32, 비분할/분할)이 단일 t3 GEMM과 비트 동일한지 검증
+// ---------------------------------------------------------------------------
+static void test_t3_group() {
+    printf("[3d] FITQ t3 그룹 GEMM(group/group_splitws) = 단일 t3 GEMM 동일성 (M=1/17/32)\n");
+    const int N = 256, K = 1024;
+    int total = 0, passed = 0;
+    for (int M : {1, 17, 32}) {
+        for (int splits : {1, 4}) {
+            std::vector<uint32_t> st[2];
+            std::vector<uint16_t> sr[2];
+            for (int j = 0; j < 2; ++j) {
+                st[j].resize((size_t)(N / 16) * (K / 16) * 24);
+                for (auto& w : st[j]) w = xorshift32();
+                sr[j].resize(N);
+                for (auto& v : sr[j]) v = host_f32_to_f16(frand(0.05f, 0.5f));
+            }
+            std::vector<int8_t> a((size_t)M * K);
+            std::vector<float> amax(M);
+            std::vector<int32_t> sum_a(M, 0);
+            for (int m = 0; m < M; ++m) {
+                amax[m] = frand(0.5f, 2.0f);
+                for (int k = 0; k < K; ++k) {
+                    int v = (int)(xorshift32() % 255u) - 127;
+                    a[(size_t)m * K + k] = (int8_t)v;
+                    sum_a[m] += v;
+                }
+            }
+            int8_t* da; float* damax; int32_t* dsum;
+            CUDA_CHECK(cudaMalloc(&da, (size_t)M * K));
+            CUDA_CHECK(cudaMalloc(&damax, M * 4));
+            CUDA_CHECK(cudaMalloc(&dsum, M * 4));
+            CUDA_CHECK(cudaMemcpy(da, a.data(), (size_t)M * K, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dsum, sum_a.data(), M * 4, cudaMemcpyHostToDevice));
+            uint32_t* dst[2]; uint16_t* dsr[2]; float* dref[2]; float* dgrp[2];
+            for (int j = 0; j < 2; ++j) {
+                CUDA_CHECK(cudaMalloc(&dst[j], st[j].size() * 4));
+                CUDA_CHECK(cudaMalloc(&dsr[j], N * 2));
+                CUDA_CHECK(cudaMalloc(&dref[j], (size_t)M * N * 4));
+                CUDA_CHECK(cudaMalloc(&dgrp[j], (size_t)M * N * 4));
+                CUDA_CHECK(cudaMemcpy(dst[j], st[j].data(), st[j].size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dsr[j], sr[j].data(), N * 2, cudaMemcpyHostToDevice));
+                dim3 grid((N + 127) / 128, (M + 15) / 16);
+                fitq_packed_t3_mma_kernel<<<grid, 256>>>(da, damax, dsum, dst[j], dsr[j], nullptr,
+                                                         dref[j], M, N, K, 0.0187f, 1);
+            }
+            const int gx = 2 * ((N + 127) / 128), gy = (M + 15) / 16;
+            int32_t* dws; uint32_t* dcnt;
+            CUDA_CHECK(cudaMalloc(&dws, (size_t)gx * gy * 4 * 2048 * 4));
+            CUDA_CHECK(cudaMalloc(&dcnt, (size_t)gx * gy * 4));
+            CUDA_CHECK(cudaMemset(dcnt, 0, (size_t)gx * gy * 4));
+            FitqGroupArgs ga;
+            memset(&ga, 0, sizeof(ga));
+            ga.a = da; ga.amax = damax; ga.sum_a = dsum; ga.workspace = dws; ga.counters = dcnt;
+            ga.M = M; ga.K = K; ga.count = 2; ga.slot_rows = 0;
+            for (int j = 0; j < 2; ++j) {
+                ga.d[j].streams = dst[j]; ga.d[j].s_row = dsr[j]; ga.d[j].out_signs = nullptr;
+                ga.d[j].out = dgrp[j]; ga.d[j].n = N; ga.d[j].tile_begin = j * 2;
+                ga.d[j].unit = 0.0187f; ga.d[j].rot_out = 1;
+            }
+            if (splits == 1) fitq_packed_t3_group_kernel<<<dim3(gx, gy, 1), 256>>>(ga);
+            else fitq_packed_t3_group_splitws_kernel<<<dim3(gx, gy, splits), 256>>>(ga);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            bool ok = true;
+            for (int j = 0; j < 2; ++j) {
+                std::vector<float> r((size_t)M * N), g((size_t)M * N);
+                CUDA_CHECK(cudaMemcpy(r.data(), dref[j], r.size() * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(g.data(), dgrp[j], g.size() * 4, cudaMemcpyDeviceToHost));
+                if (memcmp(r.data(), g.data(), r.size() * 4) != 0) ok = false;
+            }
+            total++; if (ok) passed++;
+            printf("  t3 group M=%2d splits=%d %s\n", M, splits, ok ? "PASS(bit-identical)" : "FAIL");
+        }
+    }
+    REQUIRE(passed == total);
+    printf("  t3 그룹 %d/%d PASS\n", passed, total);
+}
+
+// ---------------------------------------------------------------------------
 // split-K workspace 신규 심볼 검증 (t4/t2, K=512, split=2/3, rot_out=1/128)
 // 마지막 블록이 counters를 0으로 복원하므로 재실행도 검증한다.
 // ---------------------------------------------------------------------------
@@ -1020,8 +1099,8 @@ static void test_splitws() {
     printf("[3c] FITQ split-K workspace 심볼 검증 (K=512, split=2/3)\n");
     const int M = 16, N = 256, K = 512;
     int total = 0, passed = 0;
-    for (int mode = 0; mode < 2; ++mode) {
-        const int W = (mode == 0) ? 32 : 16;
+    for (int mode : {0, 1, 3}) {
+        const int W = (mode == 0) ? 32 : ((mode == 3) ? 24 : 16);
         for (int ro = 0; ro < 2; ++ro) {
             const int rot_out = (ro == 0) ? 1 : 128;
             for (int splits : {2, 3}) {
@@ -1044,7 +1123,7 @@ static void test_splitws() {
                     }
                     sum_a[m] = sa;
                 }
-                const float unit = (mode == 1) ? 0.01878814958035946f : 0.12019883841276169f;
+                const float unit = (mode == 1 || mode == 3) ? 0.01878814958035946f : 0.12019883841276169f;
                 std::vector<float> ref((size_t)M * N), gpu((size_t)M * N);
                 cpu_gemm_ref(mode, a.data(), amax.data(), sum_a.data(), streams.data(), nullptr,
                              srow.data(), out_signs.empty() ? nullptr : out_signs.data(),
@@ -1076,6 +1155,10 @@ static void test_splitws() {
                         fitq_packed_t4_mma_splitws_kernel<<<grid, 256>>>(
                             da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
                             dout, M, N, K, unit, rot_out, dws, dcnt);
+                    else if (mode == 3)
+                        fitq_packed_t3_mma_splitws_kernel<<<grid, 256>>>(
+                            da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
+                            dout, M, N, K, unit, rot_out, dws, dcnt);
                     else
                         fitq_packed_t2_mma_splitws_kernel<<<grid, 256>>>(
                             da, damax, dsum, dstreams, dsrow, out_signs.empty() ? nullptr : dsign,
@@ -1092,7 +1175,7 @@ static void test_splitws() {
                 const bool ok = maxerr <= tol;
                 total++; if (ok) passed++;
                 printf("  %-3s split=%d rot_out=%3d maxerr=%.3e %s\n",
-                       mode == 0 ? "t4" : "t2", splits, rot_out, maxerr, ok ? "PASS" : "FAIL");
+                       mode == 0 ? "t4" : (mode == 3 ? "t3" : "t2"), splits, rot_out, maxerr, ok ? "PASS" : "FAIL");
                 CUDA_CHECK(cudaFree(da));
                 CUDA_CHECK(cudaFree(damax));
                 CUDA_CHECK(cudaFree(dsum));
@@ -1288,6 +1371,7 @@ int main(int argc, char** argv) {
     test_gemm();
     test_multistage();
     test_splitws();
+    test_t3_group();
     if (bench) run_bench();
     printf("모든 FITQ sm_86 검증 PASS\n");
     return 0;
