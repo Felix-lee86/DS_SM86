@@ -1,24 +1,24 @@
-# HANDOFF (2026-12-23 스냅샷 · 라인업 교체)
+# HANDOFF (2026-12-23 · 비전 Stage 3 Zero-VRAM 엔진 통합)
 
 ## 현재 상태
-- 대시보드 라인업 `muse-glimmer`: Basalt NVFP4 → 돌쇠엔진(DS_SM86 `main` 4fb82d6 · FITQ-t4 · DFlash2-t2 · 1M) 교체·검증 완료.
-- 서버 `/projects/DS_SM86/target/release/ds-server`를 main 4fb82d6으로 재빌드(38초).
-- 실기동 검증: `/health` backend=cuda_sm86 ready=true, `/v1/models` id=`muse-glimmer-1.5`, `lineups.state()` active=muse-glimmer·script_ok=True·unmanaged=False, 채팅 16토큰 정상(decode ~95 t/s 단발), GPU0 22,530 MiB.
-- 검증 후 `lineup.sh stop` 완료: 컨테이너·ds-server 0, :8096 내림, GPU0 1 MiB, GPU1 10,726 MiB, 전력 290 W 무변경.
+- 브랜치 `feat/vision-zero-vram`(main 병합은 팀장 검수 후). Stage 3 구현·서버 E2E 검증 완료.
+- `ds-cuda`: `VisionExecutor::new_shared`/`encode_shared`(세션 cuBLAS·스트림 재사용), `MuseGpuSession::vision_open/vision_encode`.
+- `ds-core`: `ChatImage`, `ChatMessage.images`, `IMAGE_MARKER`(U+E000)→템플릿이 `<|patch|>`(200092)로 렌더(사용자 텍스트의 `<|`는 기존대로 이스케이프).
+- `ds-models`: `vision_input.rs`(Pure Rust base64 + `image` 0.25 png/jpeg/webp/bmp + Lanczos3 + `muse_glimmer_grid_size`), `engine.rs`(`load_vision`, `encode_request_images`, `expand_image_tokens`, `overlay_image_embeds`).
+- `ds-server`: content 배열(text/input_text/image_url/image/input_image) 파싱, 비전 미로드 시 이미지 요청 400, `/health.vision`.
+- 서버 E2E(3090, GPU0, :18096): 1M 기동 GPU0 22,538 MiB(기존 22,530 대비 +8), 3종+전환 모두 정확, 인코딩 ≈ 441 ms/장.
 
 ## 확정된 결정
-- 컨테이너 `dolsoe-muse-glimmer` = 기존 이미지 `strata-opt:sm86`(glibc 2.39) + 바이너리 마운트(새 이미지 없음).
-- **`/projects/DS_SM86/target`을 같은 경로로 ro 마운트 필수**: cubin이 빌드 OUT_DIR 절대경로로 로드됨. 없으면 조용히 cpu_sim 폴백(쓰레기 출력).
-- 온라인 수집 shard 호스트 경로 `/mnt/data/dolsoe-online-collect` → 컨테이너 `/opt/dolsoe/online_collect_shards`(/opt/dolsoe는 호스트에 쓰기 불가).
-- 수정 3파일: `lineup.sh`(755), `lineups.json`, `sync_pi_8096.py` — muse-glimmer만. 백업 `*.bak.20261223`.
+- 정규화 기본 `VisionNorm::HALF`(`DS_VISION_NORM=imagenet`로 A/B; 출력 정확도 동일 수준). `vision_golden_parity`는 IMAGENET 유지.
+- `DS_VISION_PATH`(미지정 시 모델 디렉터리 `vision.safetensors`), `DS_VISION_MAX_TOKENS`(기본 1024, ≤4096).
+- 스크래치: 활성화=`w8a8_out_i32`, 가중치 Ping-Pong=`w8a8_out2_i32`(요청 시작 시 1회, 프리필 전이라 충돌 없음). 크기 초과 이미지는 400/오류.
+- 이미지 포함 요청은 VRAM/RAM/Block-KV/Lego 매칭·저장·selective prefill 전부 우회(KV 오염 차단), 요청 후 세션 리셋. 텍스트 전용은 무변경.
+- 토큰 이동(CUDA graph M1)은 이미지 구간에서 우회.
 
-## 실패한 시도
-- 서버 cargo는 PATH에 없음. `CARGO_HOME=/projects/.rustup/cargo RUSTUP_HOME=/projects/.rustup/rustup PATH=/projects/.rustup/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:...` 필요(기본 CARGO_HOME이면 chrono 못 찾음).
-- target 마운트 없이 기동 → backend=cpu_sim, 출력 깨짐(ready=true라 /health만으론 못 거름; backend 필드 확인).
+## 실패한 시도 (재시도 금지)
+- 사용자 content에 리터럴 `<|patch|>`를 넣는 방식: 템플릿 이스케이프(`< |`)로 토큰화 안 됨 → 마커 방식으로 해결.
 
-## 다음 할 일 (확정 업데이트 우선순위)
-1. **비전(Vision / 이미지 입력 `image_url`) 지원**
-2. **12GB 저-VRAM 지원 (경량화/오프로딩 최적화)**
-3. **능동 드래프터 Phase 3 (오프라인 LoRA 학습·검증·핫스왑)**
-4. **기타** (`lineup.sh` `wait_up_dolsoe`에 `backend=cuda_sm86` 검사 추가 등)
-- 필요 시 `lineup.sh muse-glimmer`로 기동(평소 `:8096` 내려둠, GPU0 비움). untracked `16이면`은 add 금지.
+## 다음 할 일
+1. 잔여 +8~10 MiB(cubin 모듈·복사 스트림·이벤트) 추가 절감 필요 시 지연 로드/모듈 해제 검토(`crates/ds-cuda/src/vision.rs`).
+2. 인코딩 441 ms 최적화(호스트 memcpy·분할 GEMM·어텐션), 다중 이미지/긴 이미지 한도 검증.
+3. 팀장 검수 후 `main` 병합, `:8096` 배포 시 `DS_VISION_*` 확인.

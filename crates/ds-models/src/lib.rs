@@ -11,6 +11,7 @@ pub mod online_collect;
 pub mod ram_kv_cache;
 pub mod selective_prefill;
 pub mod spec_decode;
+pub mod vision_input;
 
 pub use engine::{
     muse_decode_graph_eligible, muse_gpu_available, muse_verify_graph_eligible, CompletionStats,

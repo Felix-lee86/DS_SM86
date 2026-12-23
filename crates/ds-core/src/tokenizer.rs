@@ -925,13 +925,32 @@ impl std::str::FromStr for Role {
     }
 }
 
+/// 비전 입력 이미지(디코드·리사이즈 완료된 RGB, HWC u8, 가로·세로는 28의 배수).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+}
+
+/// 채팅 템플릿이 렌더링하는 이미지 1장 자리 토큰 텍스트(`image_token_id = 200092`).
+pub const IMAGE_PLACEHOLDER: &str = "<|patch|>";
+/// `ChatMessage.content` 안에서 이미지 위치를 나타내는 내부 마커(사설 영역 문자).
+/// 템플릿이 이스케이프 후 `IMAGE_PLACEHOLDER`로 바꾼다(사용자 텍스트의 `<|patch|>`는 이스케이프됨).
+pub const IMAGE_MARKER: char = '\u{E000}';
+/// `IMAGE_PLACEHOLDER`의 토큰 ID.
+pub const IMAGE_TOKEN_ID: u32 = 200_092;
+
 /// 채팅 메시지 1건.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
+    /// 본문. 이미지는 등장 순서대로 `IMAGE_PLACEHOLDER`가 삽입된다.
     pub content: String,
     /// Assistant 이전 턴의 네이티브 Reasoning(`to=self`) 본문.
     pub reasoning_content: Option<String>,
+    /// `content` 안 `IMAGE_PLACEHOLDER`와 순서대로 대응하는 이미지(없으면 텍스트 전용).
+    pub images: Vec<ChatImage>,
 }
 
 impl ChatMessage {
@@ -940,7 +959,13 @@ impl ChatMessage {
             role,
             content: content.into(),
             reasoning_content: None,
+            images: Vec::new(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<ChatImage>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn with_reasoning_content(mut self, reasoning: impl Into<String>) -> Self {
@@ -1087,7 +1112,14 @@ impl ChatTemplate {
                 }
                 Role::User => {
                     out.push_str("<|start|>user<|message|>");
-                    out.push_str(&escape(&msg.content));
+                    let body = escape(&msg.content);
+                    let marker = IMAGE_MARKER.to_string();
+                    let body = if msg.images.is_empty() {
+                        body.replace(&marker, "")
+                    } else {
+                        body.replace(&marker, IMAGE_PLACEHOLDER)
+                    };
+                    out.push_str(&body);
                     out.push_str("<|eot|>");
                 }
                 Role::Assistant => {
