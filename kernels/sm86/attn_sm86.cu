@@ -1299,8 +1299,8 @@ __device__ __forceinline__ void attn_mma_i8_body(
     int start = 0;
     if (ring) start = max(max(0, pos + 1 - window), committed - ring_cells);
 
-    // Sparse 모드(1M Far 오프로딩): keep_blocks[kvh * 300]의 선별 64-토큰 블록 + 꼬리 부분 블록만 순회.
-    const uint16_t* kb = SPARSE ? (keep_blocks + static_cast<int64_t>(kvh) * 300) : nullptr;
+    // Sparse 모드(1M Far 오프로딩): keep_blocks[kvh * 256]의 선별 64-토큰 블록 + 꼬리 부분 블록만 순회.
+    const uint16_t* kb = SPARSE ? (keep_blocks + static_cast<int64_t>(kvh) * 256) : nullptr;
     const int n_keep_tiles = SPARSE ? (static_cast<int>(kb[0]) * 4) : 0;
     const int tail_lo = SPARSE ? ((committed / 64) * 4) : 0;
     const int t_lo = SPARSE ? 0 : (start >> 4);
@@ -1362,7 +1362,7 @@ __device__ __forceinline__ void attn_mma_i8_body(
             const uint8_t* p = nullptr;
             if (SPARSE && ti < n_keep_tiles) {
                 p = staged_kv
-                    + ((static_cast<int64_t>(kvh) * 300 * 64) + ti * 16 + lane) * cell_bytes;
+                    + ((static_cast<int64_t>(kvh) * 256 * 64) + ti * 16 + lane) * cell_bytes;
             } else {
                 const int j = t * 16 + lane;
                 if (j >= start && j <= pos) {

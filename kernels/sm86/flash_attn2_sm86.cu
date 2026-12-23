@@ -1386,7 +1386,7 @@ flash_attn2_prefill_i8_kernel(
 static constexpr int32_t FA2_BLOCK_BOUND_HEAD_BYTES = 272;
 static constexpr int32_t FA2_SPARSE_SINK_TILES = 4;
 static constexpr int32_t FA2_SPARSE_LOCAL_TILES = 32;
-static constexpr int32_t FA2_SPARSE_MAX_KEEP = 300;
+static constexpr int32_t FA2_SPARSE_MAX_KEEP = 256;
 
 extern "C" __global__ void kv_build_block_bounds_kernel(
     const uint8_t* __restrict__ hist0,
@@ -2744,6 +2744,18 @@ fa2_decode_screen_merge_kernel(
                     sSeen[blk >> 5] |= bit;
                 }
                 dst_keep[1 + keep++] = blk;
+                if (r == 0) {
+                    const int32_t b = static_cast<int32_t>(blk);
+                    for (int32_t d = -1; d <= 1; d += 2) {
+                        const int32_t nb = b + d;
+                        if ((d < 0 && b <= mid_lo) || (d > 0 && nb >= mid_hi)) continue;
+                        if (keep >= mid_limit) break;
+                        const uint32_t nbit = 1u << (nb & 31);
+                        if ((sSeen[nb >> 5] & nbit) != 0u) continue;
+                        sSeen[nb >> 5] |= nbit;
+                        dst_keep[1 + keep++] = static_cast<uint16_t>(nb);
+                    }
+                }
             }
         }
         for (int32_t t0 = mid_hi; t0 < committed_full && keep + 1 < FA2_SPARSE_MAX_KEEP; ++t0) {
