@@ -23,7 +23,6 @@ use ds_cuda::{
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
     MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS, TREE_VERIFY_MAX_ACCEPTED,
-    MUSE_TREE_VERIFY_GRAPH_ROWS,
 };
 
 use crate::block_kv_store::{BlockAssemblyPlan, BlockKvStore, BlockSegment};
@@ -1902,9 +1901,8 @@ impl InferenceEngine {
                             .and_then(|p| p.tree.as_ref())
                             .and_then(|tc| {
                                 // basalt: 블록 B(=후보 행 수 + 1)개 노드, 최대 32(kTreeNodes).
-                                let nodes =
-                                    (tc.depth_tokens.len() + 1).min(verify_tree_size());
-                                build_engine_ddtree(next_token, tc, nodes)
+                                // 후보 행(depth)×top-k로 노드 수가 depth+1을 넘을 수 있어 상한은 verify_tree_size.
+                                build_engine_ddtree(next_token, tc, verify_tree_size())
                             })
                     } else {
                         None
@@ -3501,14 +3499,14 @@ fn gpu_dflash_proposals(
     }
 }
 
-/// 검증 트리 최대 노드 수(`DS_VERIFY_TREE_SIZE`, 기본/상한 32).
+/// 검증 트리 최대 노드 수(`DS_VERIFY_TREE_SIZE`, 2..=32, 기본 16).
 fn verify_tree_size() -> usize {
     std::env::var("DS_VERIFY_TREE_SIZE")
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .filter(|&n| n >= 2)
         .map(|n| n.min(MAX_TREE_NODES))
-        .unwrap_or(MAX_TREE_NODES)
+        .unwrap_or(16)
 }
 
 /// DFlash2 1회 포워드 후보·selector 호환성 점수에서 동적 M=32 DDTree를 구성한다.
@@ -5130,7 +5128,9 @@ fn run_muse_gpu_tree_window(
     let span_rows = meta.max_pos.saturating_sub(position).saturating_add(1);
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, span_rows);
-    let tree_graph_eligible = rows as u32 == MUSE_TREE_VERIFY_GRAPH_ROWS
+    // rows는 프로세스 내 verify_tree_size()로 고정되므로 해당 크기만 그래프화, 그 외(트리가 덜 찬 경우)는 eager.
+    let tree_graph_eligible = rows == verify_tree_size()
+        && (2..=MAX_STEP_ROWS).contains(&rows)
         && !debug_top2_env_enabled()
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
@@ -6771,7 +6771,7 @@ mod tests {
             "capture_tree_verify_graph",
             "launch_tree_verify_graph",
             "GraphBucket::M32",
-            "MUSE_TREE_VERIFY_GRAPH_ROWS",
+            "rows == verify_tree_size()",
             "tree_verify_path_indices_ptr",
             "commit_tree_kv_path_device",
             "commit_dflash_rows_path_device",
