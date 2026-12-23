@@ -13,7 +13,7 @@
 | **호스트 RAM** | 128 GiB DDR4 (1M Far Zero-Copy Pinned `3.45 GiB` + Host RAM KV 캐시 `16 GiB`) |
 | **타깃 모델** | `Muse-Glimmer-1.5-30B-FITQ-t4` (52층: SWA-2048 39층 + Global NoPE 13층, 4-bit Hadamard 회전, `17.58 GiB` VRAM) |
 | **드래프터** | `Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2` + `lmhead_svd512.bin` (`93.2 MiB`) |
-| **엔진 리포지토리** | `DS_SM86` (Rust + 오프라인 `sm_86` CUDA/PTX cubin, 커밋 `fb7b353` / `main`) |
+| **엔진 리포지토리** | `DS_SM86` (Rust + 오프라인 `sm_86` CUDA/PTX cubin, 커밋 `a0637bf` / `main`) |
 | **품질·안전 게이트** | 8개 cubin / 116함수 전원 **`spill 0 B`**, 로컬·Linux `cargo test --workspace --offline` **291 PASS / 경고 0** |
 
 ---
@@ -125,3 +125,45 @@
    - **트랙 ① (캐시 재조립):** 순서 역전/앞머리 변경에도 **`40,828 tok/s` (`2.2 s`)**, 콜드 출력과 100% 일치.
    - **트랙 ② (완전 콜드 1M):** 생전 처음 보는 1M 문서 **`5.7~5.8 s` (`170K~173K tok/s`)**, `4/4` 100% 정확 회수, VRAM `19.3 GiB`.
 5. **안전성·무손실 검증 전량 통과:** `AR M=1` 대비 **`8/8 LOSSLESS`** (`T=0.7→T=0.0` 교차 스트레스 포함), `U+FFFD = 0`, 8 cubin 116함수 **`spill 0 B`**, 단위 테스트 **291 PASS / 경고 0**.
+
+---
+
+## 7. Zero-VRAM 비전(Vision) 실측 (`main` `a0637bf`)
+
+`Muse-Glimmer-1.5-30B` 50층 ViT + 3층 프로젝터(`1.92 B`, `BF16 3.84 GB`, `vision.safetensors` 809텐서)를 VRAM에 상주시키지 않고 **Host RAM 상주 + 이미지 요청 시에만 기존 LLM 프리필 스크래치를 재활용하는 On-Demand 스트리밍**으로 구현했습니다.
+
+### 7.1 VRAM 점유 (1M = `512K Full-VRAM + 512K Pinned` 기동)
+
+| 방식 | GPU0 VRAM | 비전 추가 상주 |
+|---|---:|---:|
+| 기존 방식 (비전 가중치 VRAM 상주) | — | `3,840 MiB` |
+| **돌쇠엔진 Zero-VRAM** | **`22,530 ~ 22,538 MiB`** | **`0 ~ +8 MiB`** (**`99.8%` 절감**) |
+
+비전 미탑재 기준 `22,530 MiB` 대비 추가 상주는 `0 ~ +8 MiB`입니다.
+
+### 7.2 정밀도 & 안전
+
+| 항목 | 결과 |
+|---|---|
+| PyTorch/HF 5.17 골든 대조 코사인 유사도 | **`1.000000`** (`test_sign 448×448`, `test_rect 640×360`) |
+| 신규 `vision_sm86.cubin` 10커널 | 전원 **`stack 0 B / spill 0 B`** |
+| 텍스트 프리필 회귀 | `4K 2,920` / `16K 3,087` / `32K 3,096 tok/s` |
+| 텍스트 디코드 회귀 | `sparkDash 322.7 / 351.2 tok/s`, **`8/8 LOSSLESS` PASS** |
+
+### 7.3 실이미지 E2E (`T=0.0`, OpenAI `/v1/chat/completions` `image_url` base64, PNG/JPEG/WebP/BMP + Lanczos3)
+
+| 항목 | 결과 |
+|---|---|
+| 1장 인코딩 시간 | `~0.43 ~ 0.44 s` |
+| 전체 응답 시간 | `0.85 ~ 1.47 s` |
+| 영문 OCR·도형·색상 (`DOLSOE 2026`, `HELLO VISION`) | 정확 — **PASS** |
+| 한국어 질의 | 정확 — **PASS** (영문+한국어 합계 `3/3`) |
+| 연속 다른 이미지 전환 캐시 오염 | **`0건`** — **PASS** |
+
+### 7.4 환경변수
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `DS_VISION_PATH` | 자동 감지 | 미지정 시 모델 폴더의 `vision.safetensors` 사용 |
+| `DS_VISION_MAX_TOKENS` | `1024` | 최대 `4096` |
+| `DS_VISION_NORM` | `half` | `0.5/0.5` 정규화 |

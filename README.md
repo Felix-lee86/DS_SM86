@@ -68,6 +68,7 @@
 - **2-Level Tensor-Core Exact-Bound Block-Sparse Global FA2**: 64-토큰 블록별 `(K_mid, K_rad)` 상한 색인을 VRAM(`110.5 MiB` @ 1M)에 상주시켜 `mma.sync.m16n8k32.s8`로 스크리닝 → `32K→512K` 프리필 속도 `3,000+ tok/s` 평탄 유지.
 - **1M Zero-Copy Pinned + 64-CTA 스크리닝 + 1-Shot VRAM 스테이징**: `512K` Near VRAM + `512K` Zero-Copy Pinned RAM으로 RTX 3090 24GB 단 1장(`22.5 GiB`)에서 1M 컨텍스트 수용. 디코드 시 64-CTA 병렬 스크리닝 + 선별 블록 1회 VRAM 스테이징으로 `1M` 디코드 **`34.9 ms/rnd (152.5 tok/s)`** 달성.
 - **DFlash2 동적 트리 투기 디코딩 (`DDTree`) + SVD Draft LM-Head**: `T=0.0↔T=0.7` 교차 스트레스 후 `AR M=1` 대비 **`8/8 LOSSLESS`**.
+- **Zero-VRAM Vision (3.84 GB 50층 ViT → 상주 VRAM `+0~8 MiB`)**: `Muse-Glimmer-1.5-30B` 50층 ViT + 3층 프로젝터(`1.92 B`, `BF16 3.84 GB`, `vision.safetensors` 809텐서)를 **Host RAM에 상주**시키고, 이미지 요청 시에만 기존 LLM 프리필 스크래치를 재활용해 **On-Demand 스트리밍**. 1M 기동 시 GPU0 `22,530 ~ 22,538 MiB`(기존 `22,530 MiB` 대비 `3,840 MiB`의 **99.8% 절감**). OpenAI `image_url`(base64, PNG/JPEG/WebP/BMP) 지원, 1장 인코딩 `~0.44 s`, HF 골든 코사인 `1.000000`, 신규 10커널 `spill 0 B`, 텍스트 회귀 없음(`8/8 LOSSLESS`).
 - **멀티 계층 KV 메모리**: 1-슬롯 VRAM Prefix Cache + 16 GiB Host RAM 멀티-슬롯 LRU(`ram_kv_cache`) + **NoPE 4,096-토큰 동적 블록 KV 실조립(`block_kv_store`)** + **질문-우선 선별 프리필(`selective_prefill`)**.
 
 ---
@@ -84,6 +85,7 @@
 | `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 벤치·변환 보조 스크립트 |
 | `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트 |
 | `ui` | 내장 한국어 웹 UI |
+| `vision.rs` · `vision_input.rs` · `vision_sm86.cu` | Zero-VRAM 비전: Host RAM 가중치 스트리밍 실행기 · 이미지 디코드/Lanczos3 전처리 · `sm_86` 비전 10커널(`vision_sm86.cubin`) |
 
 ---
 
@@ -145,3 +147,16 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_BLOCK_KV` / `DS_BLOCK_KV_RAM_MIB` | `1` / `16384` | 트랙 ① `NoPE + SWA` 동적 블록 KV 실조립 활성 및 RAM 예산(MiB) |
 | `DS_SELECTIVE_PREFILL` / `DS_SELECTIVE_BUDGET_TOKENS` | `0` / `16384` | 트랙 ② 완전 콜드 질문-우선 선별 프리필 활성 및 예산 토큰 수 |
 | `DS_REQUEST_TIMEOUT_SECS` | `180` | 요청 타임아웃(초, 1M 풀 프리필 시 `600`+ 권장) |
+| `DS_VISION_PATH` | 자동 감지 | 비전 가중치 경로 (미지정 시 모델 폴더의 `vision.safetensors` 자동 감지) |
+| `DS_VISION_MAX_TOKENS` | `1024` | 이미지 1장당 최대 비전 토큰 수 (최대 `4096`) |
+| `DS_VISION_NORM` | `half` | 이미지 정규화 (`half` = mean/std `0.5/0.5`) |
+
+### 이미지 입력 예시 (OpenAI 호환)
+
+```bash
+curl http://localhost:8096/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":[
+    {"type":"text","text":"이 이미지의 글자를 읽어줘."},
+    {"type":"image_url","image_url":{"url":"data:image/png;base64,<BASE64>"}}]}],
+  "temperature":0.0}'
+```

@@ -384,7 +384,7 @@
     <!-- HERO -->
     <section class="card hero">
       <div class="hero-top">
-        <span>돌쇠엔진 · BENCHMARK VISUAL REPORT · 2026-12-23 · main (fb7b353)</span>
+        <span>돌쇠엔진 · BENCHMARK VISUAL REPORT · 2026-12-23 · main (a0637bf)</span>
         <button id="savePngBtn" class="export-btn" type="button" data-export-hide>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -886,6 +886,39 @@
     </section>
 
     <!-- 접이식 원본 데이터 (전문가 검증용) -->
+    <!-- ZERO-VRAM VISION -->
+    <section class="card">
+      <div class="step-head">
+        <div class="step-title">
+          <span class="step-num core">핵심 3</span>
+          <h2>Zero-VRAM 비전 — 3.84 GB 50층 ViT, 상주 VRAM +0~8 MiB</h2>
+        </div>
+        <span class="badge b-ok">코사인 1.000000 · spill 0 B · 8/8 LOSSLESS</span>
+      </div>
+      <div class="panel">
+        <div class="panel-title">
+          <span>비전 가중치 VRAM 상주량 비교 (1M 기동, Host RAM 상주 + 요청 시 On-Demand 스트리밍)</span>
+          <span class="mono" style="color:var(--muted); font-size:12px;">99.8% 절감</span>
+        </div>
+        <svg class="chart" viewBox="0 0 900 130" role="img" aria-label="비전 가중치 VRAM 상주량 비교">
+          <text x="10" y="34" font-size="13" font-weight="700" fill="#5b6577">기존 방식 (VRAM 상주)</text>
+          <rect x="210" y="16" width="560" height="28" rx="5" fill="#fef0f0" stroke="#fca5a5"/>
+          <text x="780" y="35" font-family="monospace" font-size="13" font-weight="800" fill="#dc2626">3,840 MiB</text>
+          <text x="10" y="90" font-size="13" font-weight="700" fill="#111827">돌쇠엔진 Zero-VRAM</text>
+          <rect x="210" y="72" width="4" height="28" rx="2" fill="#15803d"/>
+          <text x="226" y="91" font-family="monospace" font-size="13" font-weight="800" fill="#15803d">+0 ~ +8 MiB (GPU0 22,530 ~ 22,538 MiB)</text>
+        </svg>
+      </div>
+      <div class="kpi-grid" style="margin-top:14px;">
+        <div class="kpi"><div class="kpi-k">영문 OCR · 도형 · 색상</div><div class="kpi-v">PASS</div><div class="kpi-s">DOLSOE 2026 · HELLO VISION</div></div>
+        <div class="kpi"><div class="kpi-k">한국어 질의</div><div class="kpi-v">PASS</div><div class="kpi-s">E2E 정확 3/3</div></div>
+        <div class="kpi"><div class="kpi-k">연속 이미지 전환</div><div class="kpi-v">PASS</div><div class="kpi-s">캐시 오염 0건</div></div>
+        <div class="kpi accent"><div class="kpi-k">인코딩 / 전체 응답</div><div class="kpi-v">~0.44 s</div><div class="kpi-s">전체 0.85 ~ 1.47 s (T=0.0)</div></div>
+      </div>
+      <div class="note-line">HF 골든 코사인 1.000000 (448×448, 640×360) · vision_sm86.cubin 10커널 stack 0 B / spill 0 B · 텍스트 4K 2,920 / 16K 3,087 / 32K 3,096 tok/s · sparkDash 322.7 / 351.2 tok/s · 8/8 LOSSLESS</div>
+    </section>
+
+
     <details>
       <summary>
         <span>원본 실측 데이터 전체 보기 (4K~1M 프리필 · 1M 디코드 · sparkDash 8종)</span>
