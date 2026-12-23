@@ -16,6 +16,8 @@ pub const TIER_16G_MAX_MIB: u32 = 18_432;
 pub const LOW_SM_MAX: u32 = 36;
 /// 총 VRAM에서 예산으로 남겨 두는 여유(MiB) — 16GB 등급.
 const BUDGET_MARGIN_MIB: u32 = 1024;
+/// 12GB 등급 기본 컨텍스트(256K): 16~32GB RAM PC에서 Pinned KV·Host Embed·비전 합산 OOM 방지.
+pub const G12_DEFAULT_MAX_CONTEXT: u32 = 262_144;
 /// 12GB 등급 여유(MiB). RTX 3060 실측: 11,909-512=11,397 ≥ 실점유 11,053.
 const BUDGET_MARGIN_12G_MIB: u32 = 512;
 
@@ -108,7 +110,12 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
     if budget.is_some() {
         put("DS_FITQ_PREFILL_ROWS", rows_def.to_string());
         // kv_resident가 max_context를 넘으면 설정 검증이 실패하므로 max_context로 상한을 둔다.
-        let near_set = env_u32(get, "DS_MAX_CONTEXT").map_or(near_def, |m| near_def.min(m.max(1)));
+        // 12G 등급은 사용자가 미지정이면 256K를 기본으로 채운다(사용자 값 최우선).
+        if tier == GpuTier::G12 {
+            put("DS_MAX_CONTEXT", G12_DEFAULT_MAX_CONTEXT.to_string());
+        }
+        let eff_ctx = env_u32(get, "DS_MAX_CONTEXT").or((tier == GpuTier::G12).then_some(G12_DEFAULT_MAX_CONTEXT));
+        let near_set = eff_ctx.map_or(near_def, |m| near_def.min(m.max(1)));
         put("DS_KV_RESIDENT", near_set.to_string());
         if low {
             put("DS_DDTREE", "0".to_string());
@@ -196,6 +203,28 @@ mod tests {
         assert_eq!(set["DS_FITQ_PREFILL_ROWS"], "512");
         assert_eq!(set["DS_KV_RESIDENT"], "16384");
         assert_eq!(set["DS_LOW_SM"], "1");
+    }
+
+    #[test]
+    fn tier_12g_default_max_context_256k() {
+        let (_, set) = run(12_288, 28, &[]);
+        assert_eq!(set["DS_MAX_CONTEXT"], "262144");
+        assert_eq!(set["DS_KV_RESIDENT"], "16384");
+    }
+
+    #[test]
+    fn tier_12g_user_max_context_wins() {
+        let (_, set) = run(12_288, 28, &[("DS_MAX_CONTEXT", "524288")]);
+        assert!(!set.contains_key("DS_MAX_CONTEXT"));
+        assert_eq!(set["DS_KV_RESIDENT"], "16384");
+    }
+
+    #[test]
+    fn tier_16g_24g_do_not_inject_max_context() {
+        let (_, s16) = run(16_384, 60, &[]);
+        let (_, s24) = run(24_576, 82, &[]);
+        assert!(!s16.contains_key("DS_MAX_CONTEXT"));
+        assert!(!s24.contains_key("DS_MAX_CONTEXT"));
     }
 
     #[test]
