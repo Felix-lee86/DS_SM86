@@ -231,7 +231,7 @@ fn fa2_sparse_topk() -> i32 {
     })
 }
 
-/// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=160) 1회 캐시.
+/// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=256) 1회 캐시.
 fn decode_sparse_topk() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -239,7 +239,7 @@ fn decode_sparse_topk() -> i32 {
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(160)
-            .clamp(0, 160)
+            .clamp(0, 256)
     })
 }
 
@@ -5186,8 +5186,19 @@ impl<'a> MuseGpuSession<'a> {
         // 1M Far 오프로딩 구간(committed > near_cells): 이미 VRAM에 상주한 Exact-Bound 색인으로
         // 선별된 소수 블록만 읽어 PCIe 55 GiB 중복 읽기를 4 MiB로 축소한다(512K 이하 VRAM 구간은 100% Full-Exact 유지).
         let sparse_topk: i32 = fa2_sparse_topk();
-        let decode_topk = decode_sparse_topk();
-        let rad_alpha: f32 = decode_rad_alpha();
+        let mut decode_topk = decode_sparse_topk();
+        let mut rad_alpha: f32 = decode_rad_alpha();
+        // 1-Shot 진단 전용 런타임 오버라이드: /tmp/ds_sparse_override 파일에 "<topk> <alpha>"가
+        // 있으면 decode_topk/rad_alpha를 덮어쓴다(topk==0이면 Full-Exact 경로). 파일 없으면 기본값.
+        if let Ok(s) = std::fs::read_to_string("/tmp/ds_sparse_override") {
+            let mut it = s.split_whitespace();
+            if let Some(t) = it.next().and_then(|x| x.parse::<i32>().ok()) {
+                decode_topk = t.clamp(0, 256);
+            }
+            if let Some(a) = it.next().and_then(|x| x.parse::<f32>().ok()) {
+                rad_alpha = a.clamp(0.0, 2.0);
+            }
+        }
         let use_far_sparse = !dynamic_pos
             && matches!(kind, MuseLayerKind::GlobalNoPe)
             && far_cells > 0
@@ -5249,7 +5260,7 @@ impl<'a> MuseGpuSession<'a> {
             self.launch_symbol(
                 &self.modules.kv,
                 "kv_gather_sparse_blocks_kernel",
-                [200, cfg.num_kv_heads, 1],
+                [300, cfg.num_kv_heads, 1],
                 [256, 1, 1],
                 0,
                 &mut gw,

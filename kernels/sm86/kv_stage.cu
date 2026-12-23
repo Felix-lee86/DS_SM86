@@ -502,10 +502,10 @@ extern "C" __global__ void __launch_bounds__(32) muse_qkv_prep_append_kernel(
 }
 
 // 1-Shot Far+Near KV VRAM 스테이징(1M 디코드 sparse 경로 전용).
-// keep_blocks[kvh*200]의 선별 64-토큰 블록을 Near VRAM(hist0) 또는 Far Pinned RAM에서
+// keep_blocks[kvh*300]의 선별 64-토큰 블록을 Near VRAM(hist0) 또는 Far Pinned RAM에서
 // VRAM `staged_kv`로 1회만 코얼레싱 복사한다. 이후 attn 커널 16행은 PCIe 요청 없이
 // VRAM 연속 배열을 직결 읽는다.
-// 그리드: dim3(200, num_kv_heads, 1), 블록: 256스레드.
+// 그리드: dim3(300, num_kv_heads, 1), 블록: 256스레드.
 extern "C" __global__ void kv_gather_sparse_blocks_kernel(
     const uint8_t* __restrict__ hist0,
     const uint8_t* __restrict__ far,
@@ -516,7 +516,7 @@ extern "C" __global__ void kv_gather_sparse_blocks_kernel(
 ) {
     const int32_t kvh = static_cast<int32_t>(blockIdx.y);
     const int32_t idx = static_cast<int32_t>(blockIdx.x);
-    const uint16_t* keep = keep_blocks + static_cast<int64_t>(kvh) * 200;
+    const uint16_t* keep = keep_blocks + static_cast<int64_t>(kvh) * 300;
     if (idx >= static_cast<int32_t>(keep[0])) return;
     if (cell_bytes <= 0) return;
     const int32_t blk = static_cast<int32_t>(keep[1 + idx]);
@@ -525,7 +525,7 @@ extern "C" __global__ void kv_gather_sparse_blocks_kernel(
         ? (hist0 + static_cast<int64_t>(blk) * 64 * cell_bytes)
         : (far + static_cast<int64_t>(blk - near_blocks) * 64 * cell_bytes);
     uint8_t* dst = staged_kv
-        + (static_cast<int64_t>(kvh) * 200 + idx) * 64 * cell_bytes;
+        + (static_cast<int64_t>(kvh) * 300 + idx) * 64 * cell_bytes;
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     if ((cell_bytes & 15) == 0) {
         const int64_t total_u4 = total_bytes >> 4;

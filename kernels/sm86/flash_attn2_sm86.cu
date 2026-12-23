@@ -1386,7 +1386,7 @@ flash_attn2_prefill_i8_kernel(
 static constexpr int32_t FA2_BLOCK_BOUND_HEAD_BYTES = 272;
 static constexpr int32_t FA2_SPARSE_SINK_TILES = 4;
 static constexpr int32_t FA2_SPARSE_LOCAL_TILES = 32;
-static constexpr int32_t FA2_SPARSE_MAX_KEEP = 200;
+static constexpr int32_t FA2_SPARSE_MAX_KEEP = 300;
 
 extern "C" __global__ void kv_build_block_bounds_kernel(
     const uint8_t* __restrict__ hist0,
