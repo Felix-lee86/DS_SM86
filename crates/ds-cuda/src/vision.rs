@@ -795,11 +795,10 @@ fn act_layout(base: u64, n: usize, low: bool) -> ActLayout {
     let h = take(2 * n * VISION_HIDDEN * 2);
     let qkv = take(2 * n * 3 * VISION_HIDDEN * 4);
     let attn = take(2 * n * VISION_HIDDEN * 2);
-    let mut mlp_c_bytes = (2 * ch * VISION_INTER * 4) as u64;
-    if low {
-        // 프로젝터 FP32 출력 `[2*n_out, 6656]`도 같은 버퍼를 쓴다.
-        mlp_c_bytes = mlp_c_bytes.max((2 * (n / 4) * VISION_OUT_DIM * 4) as u64);
-    }
+    // 프로젝터 FP32 출력 `[2*n_out, 6656]`도 같은 버퍼를 쓴다. 24GB 모드도 큰 이미지(~690토큰 초과)에서
+    // 청크 버퍼보다 커지므로 항상 둘 중 큰 쪽으로 잡는다(작은 이미지는 레이아웃 불변).
+    let mlp_c_bytes = ((2 * ch * VISION_INTER * 4) as u64)
+        .max((2 * (n / 4) * VISION_OUT_DIM * 4) as u64);
     let mlp_c = take(mlp_c_bytes as usize);
     let mlp_a = take(2 * ch * VISION_INTER * 2);
     let y = take(2 * n * VISION_HIDDEN * 4);
@@ -1479,6 +1478,18 @@ mod tests {
         assert!(p.w_bytes as usize >= vision_weight_scratch_bytes_for(1));
         // 1슬롯(74 MiB 레이어) + misc < 2슬롯.
         assert!(vision_weight_scratch_bytes_for(1) < vision_weight_scratch_bytes_for(2) / 2 + (8 << 20));
+    }
+
+    #[test]
+    fn normal_mode_projector_output_fits_mlp_buffer_at_max_tokens() {
+        // 24GB 2슬롯 활성화 312 MiB: 수용 상한 토큰에서도 프로젝터 FP32 출력이 mlp_c에 들어가야 한다.
+        let fit = vision_max_out_tokens_for(312 << 20, false);
+        assert!(fit >= 800, "fit={fit}");
+        let lay = act_layout(0, 4 * fit, false);
+        assert!(lay.mlp_c_bytes >= (2 * fit * VISION_OUT_DIM * 4) as u64);
+        assert!(lay.total <= 312 << 20);
+        // 작은 이미지(1196 패치)는 기존 청크 버퍼 크기 그대로.
+        assert_eq!(act_layout(0, 1196, false).mlp_c_bytes, (2 * 512 * VISION_INTER * 4) as u64);
     }
 
     #[test]
