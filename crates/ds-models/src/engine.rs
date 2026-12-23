@@ -372,7 +372,10 @@ impl MuseGpuState {
         // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
         let driver: &'static CudaDriver =
             unsafe { &*(self.executor.driver() as *const CudaDriver) };
-        let embed_on_host = std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+        // 저-VRAM(DS_VRAM_BUDGET_MIB<=12288)이면 2.5 GiB 임베딩을 Host RAM에 강제 상주시킨다.
+        let low_vram = ds_cuda::low_vram_budget_mib();
+        let embed_on_host = low_vram.is_some()
+            || std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
         let fitq = FitqVramWeights::load(driver, context, target, embed_on_host)
             .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
         let drafter_weights = match drafter {
@@ -469,6 +472,21 @@ impl MuseGpuState {
         self.logits_host = vec![0.0f32; logits_host_len];
         self.precomputed_token = None;
         let _ = meta;
+        // 하드 가드: 저-VRAM 예산 초과 시 기동을 거부한다(디바이스 사용량 = total - free).
+        if let Some(budget_mib) = low_vram {
+            driver
+                .ctx_set_current(context)
+                .map_err(|err| format!("저-VRAM 가드 컨텍스트 설정 실패: {err}"))?;
+            let (free, total) = driver
+                .mem_get_info()
+                .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
+            ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
+            eprintln!(
+                "[low-vram] 예산 {budget_mib} MiB, 기동 직후 사용 {:.0} MiB, 프리필 행 {}",
+                total.saturating_sub(free) as f64 / (1024.0 * 1024.0),
+                ds_cuda::muse_scratch_rows()
+            );
+        }
         Ok(fitq_vram + drafter_vram)
     }
 }
@@ -1988,19 +2006,19 @@ impl InferenceEngine {
                     // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(182 MiB~)를 쓰므로
                     // 최대 2368행(Up 180.4 MiB + 5탭 130.0 MiB <= 312 MiB)까지 1청크로 처리해
                     // 마지막 꼬리 소청크(예: 18토큰)로 인한 30B 가중치 추가 스캔을 제거한다.
-                    const DFLASH_PREFILL_MAX_CHUNK: usize = 2368;
+                    let dflash_max_chunk: usize = 2368usize.min(ds_cuda::muse_scratch_rows() as usize);
                     let capture_dflash =
                         position.saturating_add(batch_rows.min(remaining) as u32) > dflash_capture_from;
                     if capture_dflash {
                         if position < dflash_capture_from {
                             let pre_gap = (dflash_capture_from - position) as usize;
-                            if remaining <= DFLASH_PREFILL_MAX_CHUNK {
+                            if remaining <= dflash_max_chunk {
                                 batch_rows = remaining;
                             } else {
                                 batch_rows = batch_rows.min(pre_gap.max(2));
                             }
                         } else {
-                            batch_rows = batch_rows.min(DFLASH_PREFILL_MAX_CHUNK);
+                            batch_rows = batch_rows.min(dflash_max_chunk);
                         }
                     }
                     let rows = batch_rows.min(remaining);
@@ -2998,7 +3016,7 @@ fn compose_layer_bindings(
     plan: &MuseExecutionPlan,
 ) -> Result<MuseLayerBindings> {
     let meta = &plan.meta;
-    let rows = u64::from(meta.spec_verify_rows.max(MUSE_PREFILL_BATCH_ROWS));
+    let rows = u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows()));
     let hidden = u64::from(meta.hidden_size);
     let intermediate = u64::from(meta.intermediate_size);
     // 실제 `.basalt` v2: Q 헤드 32 × 128 = 4096 (hidden 6656과 별개).
@@ -3068,7 +3086,8 @@ fn compose_layer_bindings(
     let w8a8_act_i8_off = take(m_cap * max_k)?;
     let w8a8_act_scale_off = take(m_cap * 4)?;
     let w8a8_out_i32_off = take(m_cap * max_n * 4)?;
-    let w8a8_out2_i32_off = take(m_cap * max_n * 4)?;
+    let (out2_bytes, _) = ds_cuda::out2_layout(m_cap, max_n, intermediate, hidden);
+    let w8a8_out2_i32_off = take(out2_bytes)?;
     // FITQ-only 엔진은 FFN 직결 커널과 고속 norm 융합을 쓰므로 중복 FP32/BF16 버퍼를
     // w8a8_out_i32/w8a8_out2_i32와 안전 공유해 M=4096에서도 VRAM 증가를 최소화한다.
     let (attn_norm_out_off, ffn_norm_q_off, gate_i32_off, up_i32_off, swiglu_out_off) = (
@@ -3759,7 +3778,17 @@ fn run_muse_gpu_prefill_batch(
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
     // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
     // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
-    let dflash_concat_buf = bindings0.w8a8_out2_i32 + 182 * 1024 * 1024;
+    let (_, concat_off) = {
+        let m = &plan.meta;
+        let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
+        let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
+        let hidden = u64::from(m.hidden_size);
+        let inter = u64::from(m.intermediate_size);
+        let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
+        let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
+        ds_cuda::out2_layout(m_cap, max_n, inter, hidden)
+    };
+    let dflash_concat_buf = bindings0.w8a8_out2_i32 + concat_off;
     let df_skip = rows.saturating_sub(2048);
     let df_rows_u32 = (rows - df_skip) as u32;
     let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;

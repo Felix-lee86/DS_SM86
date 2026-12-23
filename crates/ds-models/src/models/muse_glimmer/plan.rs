@@ -244,7 +244,7 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "드래프터 링 바이트",
     )?;
     let window_scratch_bytes = checked_mul(
-        checked_mul(layers, u64::from(meta.spec_verify_rows.max(ds_cuda::MUSE_PREFILL_BATCH_ROWS)), "WindowKvScratch")?,
+        checked_mul(layers, u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows())), "WindowKvScratch")?,
         kv_cell_bytes,
         "WindowKvScratch 바이트",
     )?;

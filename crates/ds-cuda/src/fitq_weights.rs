@@ -18,10 +18,11 @@ use crate::muse_gpu_exec::{
 };
 use crate::muse_gpu_exec::MUSE_VOCAB_SIZE;
 
-/// `fitq_sm86.cu` GEMM 코드 모드(0=t4, 1=t2, 2=plain8).
+/// `fitq_sm86.cu` GEMM 코드 모드(0=t4, 1=t2, 2=plain8, 3=t3).
 pub const FITQ_MODE_T4: u8 = 0;
 pub const FITQ_MODE_T2: u8 = 1;
 pub const FITQ_MODE_PLAIN8: u8 = 2;
+pub const FITQ_MODE_T3: u8 = 3;
 
 /// FITQ 선형 1건의 디바이스 바인딩.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,9 +121,20 @@ fn upload_parts<'a>(
         for (pname, part) in &meta.parts {
             let pad_this = pad_head
                 && head_name.as_deref() == Some(tname.as_str())
-                && matches!(pname.as_str(), "u8" | "s_row");
+                && matches!(pname.as_str(), "u8" | "s_row" | "streams");
             let dst_nbytes = if pad_this {
-                if pname == "u8" {
+                if pname == "streams" {
+                    // t4 LM-head: [vocab/16 x K/16 타일] x (W u32) 로 패딩(0 채움, s_row=0이라 로짓 0).
+                    let k = *meta.shape.get(1).ok_or("FITQ LM-head shape 누락")?;
+                    let w = match &meta.kind {
+                        FitqKind::Packed { tier } => tier.words_per_tile() as u64,
+                        _ => return Err("FITQ LM-head streams 패딩은 packed 전용".into()),
+                    };
+                    (MUSE_VOCAB_SIZE / 16)
+                        .checked_mul(k / 16)
+                        .and_then(|v| v.checked_mul(w * 4))
+                        .ok_or("FITQ LM-head 패딩 크기 오버플로")?
+                } else if pname == "u8" {
                     let k = *meta.shape.get(1).ok_or("FITQ LM-head shape 누락")?;
                     MUSE_VOCAB_SIZE
                         .checked_mul(k)
@@ -204,6 +216,11 @@ fn upload_parts<'a>(
     Ok((buf, PartPtrs { map }, cursor))
 }
 
+/// LM-head 허용 모드: plain8(기존) 또는 t4(저-VRAM t3 모델, 641 MiB).
+pub fn lm_head_mode_ok(mode: u8) -> bool {
+    mode == FITQ_MODE_PLAIN8 || mode == FITQ_MODE_T4
+}
+
 fn proj_binding(
     file: &FitqFile,
     ptrs: &PartPtrs,
@@ -219,9 +236,10 @@ fn proj_binding(
         FitqKind::Packed { tier } => match tier {
             FitqCodeType::T4 => (FITQ_MODE_T4, meta.unit.ok_or("FITQ unit 누락")? as f32),
             FitqCodeType::T2 => (FITQ_MODE_T2, meta.unit.ok_or("FITQ unit 누락")? as f32),
+            FitqCodeType::T3 => (FITQ_MODE_T3, meta.unit.ok_or("FITQ unit 누락")? as f32),
             other => {
                 return Err(format!(
-                    "FITQ 코드 타입 미지원(커널 t4/t2만): {name} = {}",
+                    "FITQ 코드 타입 미지원(커널 t4/t3/t2만): {name} = {}",
                     other.name()
                 ))
             }
@@ -506,7 +524,7 @@ impl<'a> FitqVramWeights<'a> {
             for (slot, suffix) in slots {
                 let name = format!("{p}{suffix}");
                 let mut fb = proj_binding(&file, &ptrs, &name)?;
-                if fb.mode == FITQ_MODE_T4 {
+                if fb.mode == FITQ_MODE_T4 || fb.mode == FITQ_MODE_T3 {
                     fb.splitws = match (suffix, fb.n) {
                         ("self_attn.q_proj.weight", 4096) => 4,
                         ("self_attn.gate_proj.weight", 4096) => 4,
@@ -532,19 +550,24 @@ impl<'a> FitqVramWeights<'a> {
             .clone()
             .or_else(|| file.header().model_type.clone())
             .unwrap_or_default();
-        // LM-head는 plain8, 임베딩은 BF16, 나머지 packed t4 검증.
-        if lm_head.mode != FITQ_MODE_PLAIN8 || lm_head.rot_out != 1 {
-            return Err("FITQ LM-head plain8/rot_out=1 계약 위반".into());
+        // LM-head는 plain8 또는 t4(저-VRAM t3 모델), 임베딩은 BF16, 나머지 packed 검증.
+        if !lm_head_mode_ok(lm_head.mode) || lm_head.rot_out != 1 {
+            return Err("FITQ LM-head plain8|t4 / rot_out=1 계약 위반".into());
         }
-        let lm_svd = load_lm_head_svd(
-            driver,
-            context,
-            file.path(),
-            lm_head.k,
-            lm_head.n,
-            lm_head.sign_in,
-            lm_head.rot_in,
-        );
+        // SVD 드래프터 헤드는 plain8 LM-head를 전제로 한다(t4 헤드면 자동 스킵).
+        let lm_svd = if lm_head.mode == FITQ_MODE_PLAIN8 {
+            load_lm_head_svd(
+                driver,
+                context,
+                file.path(),
+                lm_head.k,
+                lm_head.n,
+                lm_head.sign_in,
+                lm_head.rot_in,
+            )
+        } else {
+            None
+        };
         let total_vram = vram_bytes + lm_svd.as_ref().map_or(0, |s| s.vram_bytes);
         Ok(Self {
             _buf: buf,
