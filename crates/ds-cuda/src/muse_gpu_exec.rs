@@ -3197,9 +3197,18 @@ impl<'a> MuseGpuSession<'a> {
     }
 
     /// 대형 프리필 비동기 QGKV 선예약 상태를 초기화한다(배치 진입 전 호출).
+    /// 이전 배치/동기 폴백 구간의 메인 스트림 슬롯 사용까지 끝나도록 두 슬롯 이벤트를 기록한다.
     pub fn reset_fitq_async_prefill_state(&self) {
         self.async_slot.set(0);
         self.async_qgkv_ready.set(false);
+        if self.fitq_weight_i8_b.is_some() {
+            if self.ev_buf_free[0].record(&self.stream).is_ok() {
+                self.async_buf_used[0].set(true);
+            }
+            if self.ev_buf_free[1].record(&self.stream).is_ok() {
+                self.async_buf_used[1].set(true);
+            }
+        }
     }
 
     /// 스트림 캡처로 커널 시퀀스를 그래프로 기록하고 실행 핸들을 인스턴스화한다.
