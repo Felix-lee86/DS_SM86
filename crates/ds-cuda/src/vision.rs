@@ -290,9 +290,10 @@ pub const fn slot_bytes() -> usize {
     (layer_pack().total + 4095) & !4095
 }
 
-/// misc 패키지: patch_w[1536,592] | ln_pre w,b | ln_post w,b.
+/// misc 패키지: patch_w hi[1536,592] | patch_w lo | ln_pre w,b | ln_post w,b.
 const MISC_PATCH_W: usize = 0;
-const MISC_LNPRE_W: usize = align256(VISION_HIDDEN * VISION_PATCH_K_PAD * 2);
+const MISC_PATCH_WLO: usize = align256(VISION_HIDDEN * VISION_PATCH_K_PAD * 2);
+const MISC_LNPRE_W: usize = align256(MISC_PATCH_WLO + VISION_HIDDEN * VISION_PATCH_K_PAD * 2);
 const MISC_LNPRE_B: usize = align256(MISC_LNPRE_W + VISION_HIDDEN * 2);
 const MISC_LNPOST_W: usize = align256(MISC_LNPRE_B + VISION_HIDDEN * 2);
 const MISC_LNPOST_B: usize = align256(MISC_LNPOST_W + VISION_HIDDEN * 2);
@@ -349,9 +350,12 @@ impl VisionWeights {
             for j in 0..VISION_PATCH_K {
                 let a = bf16_to_f32(raw16[r * 1176 + j]);
                 let b = bf16_to_f32(raw16[r * 1176 + VISION_PATCH_K + j]);
-                let v = f32_to_bf16_rne(a + b).to_le_bytes();
-                let o = MISC_PATCH_W + (r * VISION_PATCH_K_PAD + j) * 2;
-                buf[o..o + 2].copy_from_slice(&v);
+                let sum = a + b;
+                let hi = f32_to_bf16_rne(sum);
+                let lo = f32_to_bf16_rne(sum - bf16_to_f32(hi));
+                let o = (r * VISION_PATCH_K_PAD + j) * 2;
+                buf[MISC_PATCH_W + o..MISC_PATCH_W + o + 2].copy_from_slice(&hi.to_le_bytes());
+                buf[MISC_PATCH_WLO + o..MISC_PATCH_WLO + o + 2].copy_from_slice(&lo.to_le_bytes());
             }
         }
         for (name, off) in [
@@ -504,7 +508,7 @@ pub struct VisionInput {
     pub n: usize,
     /// 출력 토큰 수 `n/4`.
     pub n_out: usize,
-    /// BF16 `[n, 592]`(raster 패치 순서, 원소 순서 C,ph,pw, K 패딩 0).
+    /// BF16 hi/lo `[2n, 592]`(행 [0,n)=hi, [n,2n)=lo; raster 패치 순서, 원소 순서 C,ph,pw, K 패딩 0).
     pub patches: Vec<u16>,
     /// FP32 `[n,1536]` raster 위치 임베딩(HF zeros 보간).
     pub pos_emb: Vec<f32>,
@@ -623,7 +627,8 @@ pub fn preprocess_rgb_patches(
     }
     let (gh, gw) = (height / VISION_PATCH, width / VISION_PATCH);
     let n = gh * gw;
-    let mut patches = vec![0u16; n * VISION_PATCH_K_PAD];
+    let mut patches_lo = vec![0u16; n * VISION_PATCH_K_PAD];
+    let mut patches = vec![0u16; 2 * n * VISION_PATCH_K_PAD];
     for gy in 0..gh {
         for gx in 0..gw {
             let row = &mut patches[(gy * gw + gx) * VISION_PATCH_K_PAD..][..VISION_PATCH_K_PAD];
@@ -634,12 +639,16 @@ pub fn preprocess_rgb_patches(
                         let x = gx * VISION_PATCH + pw;
                         let p = rgb[(y * width + x) * 3 + c] as f32;
                         let v = (p / 255.0 - norm.mean[c]) / norm.std[c];
-                        row[c * 196 + ph * 14 + pw] = f32_to_bf16_rne(v);
+                        let hi = f32_to_bf16_rne(v);
+                        row[c * 196 + ph * 14 + pw] = hi;
+                        patches_lo[((gy * gw + gx) * VISION_PATCH_K_PAD) + c * 196 + ph * 14 + pw] =
+                            f32_to_bf16_rne(v - bf16_to_f32(hi));
                     }
                 }
             }
         }
     }
+    patches[n * VISION_PATCH_K_PAD..].copy_from_slice(&patches_lo);
     let (sp_perm, sp_slens) = window_perm(gh, gw);
     let mut inv_perm = vec![0i32; n];
     for (r, &o) in sp_perm.iter().enumerate() {
@@ -721,7 +730,7 @@ fn act_layout(base: u64, n: usize) -> ActLayout {
     let mlp_c = take(mlp_c_bytes as usize);
     let mlp_a = take(2 * ch * VISION_INTER * 2);
     let y = take(2 * n * VISION_HIDDEN * 4);
-    let patches = take(n * VISION_PATCH_K_PAD * 2);
+    let patches = take(2 * n * VISION_PATCH_K_PAD * 2);
     let sp_perm = take(n * 4);
     let inv_perm = take(n * 4);
     let ds_perm = take(n * 4);
@@ -981,7 +990,7 @@ impl<'d> VisionExecutor<'d> {
         let rr_glob: Vec<i32> = (0..n).flat_map(|_| [0, n as i32]).collect();
         self.enqueue_h2d(lay.rr_win, as_bytes_i32(&rr_win))?;
         self.enqueue_h2d(lay.rr_glob, as_bytes_i32(&rr_glob))?;
-        self.enqueue_h2d(lay.y, as_bytes_f32(&input.pos_emb))?;
+        self.enqueue_h2d(lay.x, as_bytes_f32(&input.pos_emb))?;
         self.compute.wait_event(&ev_misc)?;
 
         let (rows_i, hid_i) = (n as i32, VISION_HIDDEN as i32);
@@ -989,19 +998,20 @@ impl<'d> VisionExecutor<'d> {
         let hidden_bytes = (VISION_HIDDEN * 4) as u64; // FP32 행 바이트
         let hl_bytes = (VISION_HIDDEN * 2) as u64; // BF16 행 바이트
         unsafe {
-            // 패치 임베딩은 BF16 단일 GEMM(입력 pre-rounding 영향은 레이어 0 탭으로 확인).
-            self.gemm(
-                n,
-                VISION_HIDDEN,
-                VISION_PATCH_K_PAD,
-                lay.patches,
-                misc_ptr + MISC_PATCH_W as u64,
-                lay.x,
-                true,
-            )?;
+            // 패치 임베딩: (hi+lo 픽셀) × (hi+lo 가중치) 3항(lo·lo 생략). x에는 pos_emb가 선적재됨.
+            let (x, y, xtmp, cbuf) = (lay.x, lay.y, lay.xtmp, lay.qkv);
+            let wlo = misc_ptr + MISC_PATCH_WLO as u64;
+            self.gemm(2 * n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, misc_ptr + MISC_PATCH_W as u64, cbuf, true)?;
+            self.gemm(n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, wlo, y, true)?;
             let null_bias = 0u64;
-            let zero = 0i32;
-            let (x, y, xtmp) = (lay.x, lay.y, lay.xtmp);
+            let (zero, one0) = (0i32, 1i32);
+            launch(
+                &f_res,
+                grid_for(n * VISION_HIDDEN, 256),
+                256,
+                &self.compute,
+                &mut kargs!(x, cbuf, null_bias, rows_i, hid_i, one0),
+            )?;
             launch(
                 &f_res,
                 grid_for(n * VISION_HIDDEN, 256),
@@ -1342,7 +1352,7 @@ mod tests {
         let table = vec![0.5f32; 1024 * VISION_HIDDEN];
         let inp = preprocess_rgb_patches(&rgb, h, w, &table, &VisionNorm::HALF).unwrap();
         assert_eq!((inp.grid_h, inp.grid_w, inp.n, inp.n_out), (4, 6, 24, 6));
-        assert_eq!(inp.patches.len(), 24 * VISION_PATCH_K_PAD);
+        assert_eq!(inp.patches.len(), 2 * 24 * VISION_PATCH_K_PAD);
         // 첫 패치 첫 원소: 채널 0 픽셀(0,0)=0 → (0-0.5)/0.5 = -1.
         assert_eq!(bf16_to_f32(inp.patches[0]), -1.0);
         // K 패딩은 0.
