@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>돌쇠엔진 실측 리포트 — RTX 3090 24GB 1장 (290 W) · 30B · 512K/1M</title>
   <style>
-    :root {
+    :root, .export-root {
       --bg: #f3f5f9;
       --card: #ffffff;
       --surface: #f7f9fc;
@@ -351,9 +351,30 @@
       .grid-2, .grid-65-35, .mode-strip { grid-template-columns: 1fr; }
     }
 
+    .export-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 13px;
+      border-radius: 7px;
+      border: 1px solid #1d4ed8;
+      background: var(--blue);
+      color: #ffffff;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    .export-btn:hover { background: #1d4ed8; }
+    .export-btn:active { transform: translateY(1px); }
+    .export-btn:disabled { opacity: 0.65; cursor: wait; }
+
     @media print {
       body { background: #fff; padding: 0; }
       .card, details { break-inside: avoid; }
+      [data-export-hide] { display: none !important; }
     }
   </style>
 </head>
@@ -363,8 +384,15 @@
     <!-- HERO -->
     <section class="card hero">
       <div class="hero-top">
-        <span>돌쇠엔진 · BENCHMARK VISUAL REPORT</span>
-        <span>2026-12-23 · main (54425d8)</span>
+        <span>돌쇠엔진 · BENCHMARK VISUAL REPORT · 2026-12-23 · main (54425d8)</span>
+        <button id="savePngBtn" class="export-btn" type="button" data-export-hide>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>PNG로 저장</span>
+        </button>
       </div>
       <h1>RTX 3090 24GB 단 1장 (290 W) · 30B 모델 512K / 1M 실측</h1>
       <div class="pills">
@@ -429,7 +457,7 @@
           </g>
           <!-- AR M=1 Baseline (46.7 tok/s => x = 135 + 48.1 = 183) -->
           <line x1="183" y1="12" x2="183" y2="262" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
-          <text x="187" y="274" font-size="10.5" fill="#64748b" font-family="monospace">AR 46.7</text>
+          <text x="188" y="9" font-size="10.5" fill="#64748b" font-family="monospace">AR 46.7</text>
 
           <!-- X Axis Labels -->
           <g font-size="11" fill="#64748b" font-family="monospace" text-anchor="middle">
@@ -529,108 +557,109 @@
       </div>
 
       <div class="grid-65-35">
-        <!-- SVG 2: Line Chart 4K -> 1M -->
+        <!-- SVG 2: Line Chart 4K -> 1M (겹침 0 배치) -->
         <div class="panel">
           <div class="panel-title">
             <span>컨텍스트 길이별 순수 정독 속도 (tok/s)</span>
             <span class="mono" style="color:var(--blue); font-size:12px;">512K까지 Full-VRAM 유지</span>
           </div>
-          <svg class="chart" viewBox="0 0 580 265" role="img" aria-label="컨텍스트 길이별 순수 프리필 속도 그래프">
-            <!-- Region Shading: VRAM (4K..512K) vs Pinned (512K..1M) -->
-            <rect x="52" y="24" width="356" height="190" fill="#eff5ff" opacity="0.65"/>
-            <rect x="408" y="24" width="144" height="190" fill="#f1f5f9" opacity="0.9"/>
-            <text x="230" y="40" font-size="11" fill="#1d4ed8" font-weight="700" text-anchor="middle">512K Full-VRAM (22.0 GiB)</text>
-            <text x="480" y="40" font-size="11" fill="#475569" font-weight="700" text-anchor="middle">Zero-Copy Pinned</text>
+          <svg class="chart" viewBox="0 0 600 292" role="img" aria-label="컨텍스트 길이별 순수 프리필 속도 그래프">
+            <!-- Top Region Header Pills (플롯 바깥 전용 띠, 점선과 완전 분리) -->
+            <rect x="52"  y="4" width="406" height="22" rx="4" fill="#dbeafe"/>
+            <text x="255" y="19" font-size="11" fill="#1e40af" font-weight="700" text-anchor="middle">512K Full-VRAM (22.0 GiB)</text>
+            <rect x="464" y="4" width="124" height="22" rx="4" fill="#e2e8f0"/>
+            <text x="526" y="19" font-size="11" fill="#334155" font-weight="700" text-anchor="middle">Zero-Copy Pinned</text>
 
-            <!-- Y Grid (0..4500 => y=214..24, 190px) -->
+            <!-- Plot Background Shading (y=36..236, height=200px for 0..4500) -->
+            <rect x="52"  y="36" width="408" height="200" fill="#eff5ff" opacity="0.55"/>
+            <rect x="460" y="36" width="128" height="200" fill="#f1f5f9" opacity="0.85"/>
+            <line x1="460" y1="36" x2="460" y2="236" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3"/>
+
+            <!-- Y Grid (0..4500 => y = 236 - v/4500 * 196) -->
             <g stroke="#dce3ee" stroke-width="1">
-              <line x1="52" y1="214" x2="552" y2="214"/>
-              <line x1="52" y1="172" x2="552" y2="172"/>
-              <line x1="52" y1="130" x2="552" y2="130"/>
-              <line x1="52" y1="87"  x2="552" y2="87"/>
-              <line x1="52" y1="45"  x2="552" y2="45"/>
+              <line x1="52" y1="236" x2="588" y2="236"/>
+              <line x1="52" y1="192" x2="588" y2="192"/>
+              <line x1="52" y1="149" x2="588" y2="149"/>
+              <line x1="52" y1="105" x2="588" y2="105"/>
+              <line x1="52" y1="62"  x2="588" y2="62"/>
             </g>
 
-            <!-- 290W GEMM Ceiling Line (4,113 => y=40.3) -->
-            <line x1="52" y1="40" x2="552" y2="40" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="5 4"/>
-            <text x="548" y="34" font-size="10.2" fill="#dc2626" font-family="monospace" text-anchor="end">290W GEMM 이론상한 ~4,113</text>
+            <!-- 290W GEMM Ceiling Line (4,113 => y=56.9) -->
+            <line x1="52" y1="57" x2="588" y2="57" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="5 4"/>
+            <text x="584" y="50" font-size="10.2" fill="#dc2626" font-family="monospace" font-weight="700" text-anchor="end">290W GEMM 이론상한 ~4,113</text>
 
             <!-- Y Axis Labels -->
             <g font-size="10.5" fill="#64748b" font-family="monospace" text-anchor="end">
-              <text x="46" y="218">0</text>
-              <text x="46" y="176">1K</text>
-              <text x="46" y="134">2K</text>
-              <text x="46" y="91">3K</text>
-              <text x="46" y="49">4K</text>
+              <text x="45" y="240">0</text>
+              <text x="45" y="196">1K</text>
+              <text x="45" y="153">2K</text>
+              <text x="45" y="109">3K</text>
+              <text x="45" y="66">4K</text>
             </g>
 
-            <!-- Area Under Curve -->
-            <polygon points="74,91 141,84 208,83 275,86 341,86 408,87 475,99 542,108 542,214 74,214"
+            <!-- Area Under Curve (x=76,147,218,289,360,431,502,570) -->
+            <polygon points="76,110 147,102 218,101 289,104 360,104 431,105 502,117 570,127 570,236 76,236"
                      fill="#2563eb" opacity="0.12"/>
 
             <!-- Main Line -->
-            <polyline points="74,91 141,84 208,83 275,86 341,86 408,87 475,99 542,108"
+            <polyline points="76,110 147,102 218,101 289,104 360,104 431,105 502,117 570,127"
                       fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
 
-            <!-- Data Points + Labels -->
-            <g font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">
-              <circle cx="74"  cy="91"  r="4.2" fill="#2563eb"/><text x="74"  y="79"  fill="#1e3a8a">2,903</text>
-              <circle cx="141" cy="84"  r="4.2" fill="#2563eb"/><text x="141" y="72"  fill="#1e3a8a">3,077</text>
-              <circle cx="208" cy="83"  r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.5"/><text x="208" y="68" fill="#1d4ed8">3,103</text>
-              <circle cx="275" cy="86"  r="4.2" fill="#2563eb"/><text x="275" y="74"  fill="#1e3a8a">3,040</text>
-              <circle cx="341" cy="86"  r="4.2" fill="#2563eb"/><text x="341" y="74"  fill="#1e3a8a">3,030</text>
-              <circle cx="408" cy="87"  r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.5"/><text x="408" y="72" fill="#1d4ed8">3,013</text>
-              <circle cx="475" cy="99"  r="4.2" fill="#475569"/><text x="475" y="87"  fill="#334155">2,733</text>
-              <circle cx="542" cy="108" r="5"   fill="#334155" stroke="#fff" stroke-width="1.5"/><text x="536" y="95" fill="#111827">2,509</text>
+            <!-- Data Points + Well-Spaced Value Labels (간격 71px, 겹침 0) -->
+            <g font-family="monospace" font-size="10.4" font-weight="700" text-anchor="middle">
+              <circle cx="76"  cy="110" r="4.2" fill="#2563eb"/><text x="76"  y="96"  fill="#1e3a8a">2,903</text>
+              <circle cx="147" cy="102" r="4.2" fill="#2563eb"/><text x="147" y="88"  fill="#1e3a8a">3,077</text>
+              <circle cx="218" cy="101" r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.6"/><text x="218" y="85" fill="#1d4ed8">3,103</text>
+              <circle cx="289" cy="104" r="4.2" fill="#2563eb"/><text x="289" y="90"  fill="#1e3a8a">3,040</text>
+              <circle cx="360" cy="104" r="4.2" fill="#2563eb"/><text x="360" y="90"  fill="#1e3a8a">3,030</text>
+              <circle cx="431" cy="105" r="5"   fill="#1d4ed8" stroke="#fff" stroke-width="1.6"/><text x="431" y="89" fill="#1d4ed8">3,013</text>
+              <circle cx="502" cy="117" r="4.2" fill="#475569"/><text x="502" y="103" fill="#334155">2,733</text>
+              <circle cx="570" cy="127" r="5"   fill="#334155" stroke="#fff" stroke-width="1.6"/><text x="566" y="113" fill="#111827">2,509</text>
             </g>
 
             <!-- X Labels + Elapsed Time -->
-            <g font-family="monospace" font-size="10.8" text-anchor="middle">
-              <text x="74"  y="232" fill="#111827" font-weight="700">4K</text>  <text x="74"  y="246" fill="#64748b" font-size="9.5">1.4s</text>
-              <text x="141" y="232" fill="#111827" font-weight="700">16K</text> <text x="141" y="246" fill="#64748b" font-size="9.5">5.2s</text>
-              <text x="208" y="232" fill="#1d4ed8" font-weight="700">32K</text> <text x="208" y="246" fill="#1d4ed8" font-size="9.5">9.9s</text>
-              <text x="275" y="232" fill="#111827" font-weight="700">128K</text><text x="275" y="246" fill="#64748b" font-size="9.5">40s</text>
-              <text x="341" y="232" fill="#111827" font-weight="700">256K</text><text x="341" y="246" fill="#64748b" font-size="9.5">82s</text>
-              <text x="408" y="232" fill="#1d4ed8" font-weight="700">512K</text><text x="408" y="246" fill="#1d4ed8" font-size="9.5">167s</text>
-              <text x="475" y="232" fill="#475569" font-weight="700">768K</text><text x="475" y="246" fill="#64748b" font-size="9.5">277s</text>
-              <text x="542" y="232" fill="#111827" font-weight="700">1M</text>  <text x="542" y="246" fill="#64748b" font-size="9.5">392s</text>
+            <g font-family="monospace" font-size="11" text-anchor="middle">
+              <text x="76"  y="256" fill="#111827" font-weight="700">4K</text>  <text x="76"  y="272" fill="#64748b" font-size="9.8">1.4s</text>
+              <text x="147" y="256" fill="#111827" font-weight="700">16K</text> <text x="147" y="272" fill="#64748b" font-size="9.8">5.2s</text>
+              <text x="218" y="256" fill="#1d4ed8" font-weight="700">32K</text> <text x="218" y="272" fill="#1d4ed8" font-size="9.8">9.9s</text>
+              <text x="289" y="256" fill="#111827" font-weight="700">128K</text><text x="289" y="272" fill="#64748b" font-size="9.8">40s</text>
+              <text x="360" y="256" fill="#111827" font-weight="700">256K</text><text x="360" y="272" fill="#64748b" font-size="9.8">82s</text>
+              <text x="431" y="256" fill="#1d4ed8" font-weight="700">512K</text><text x="431" y="272" fill="#1d4ed8" font-size="9.8">167s</text>
+              <text x="502" y="256" fill="#475569" font-weight="700">768K</text><text x="502" y="272" fill="#64748b" font-size="9.8">277s</text>
+              <text x="570" y="256" fill="#111827" font-weight="700">1M</text>  <text x="570" y="272" fill="#64748b" font-size="9.8">392s</text>
             </g>
           </svg>
           <div class="note-line">4K~32K: 완전 콜드 1-Shot · 128K~1M: 신규 미계산 토큰만 누적 측정 (총 983,910 tok / 392.2 s)</div>
         </div>
 
-        <!-- SVG 3: Donut Chart nsys breakdown -->
+        <!-- SVG 3: Donut Chart nsys breakdown (여유 범례 배치) -->
         <div class="panel">
           <div class="panel-title">
             <span>32K GPU 시간 분해 (nsys)</span>
             <span class="mono" style="color:var(--muted); font-size:11.5px;">9.97 s @ 290 W</span>
           </div>
-          <svg class="chart" viewBox="0 0 260 225" role="img" aria-label="32K nsys GPU 커널 시간 비중 도넛 차트">
-            <g transform="translate(130, 102) rotate(-90)">
-              <!-- r=66, C = 414.69 -->
-              <!-- GEMM 73.9% = 306.5 -->
-              <circle r="66" cx="0" cy="0" fill="none" stroke="#2563eb" stroke-width="24"
-                      stroke-dasharray="306.5 414.69" stroke-dashoffset="0"/>
-              <!-- FA2 11.6% = 48.1 -->
-              <circle r="66" cx="0" cy="0" fill="none" stroke="#0d9488" stroke-width="24"
-                      stroke-dasharray="48.1 414.69" stroke-dashoffset="-306.5"/>
-              <!-- Fused 10.0% = 41.5 -->
-              <circle r="66" cx="0" cy="0" fill="none" stroke="#f59e0b" stroke-width="24"
-                      stroke-dasharray="41.5 414.69" stroke-dashoffset="-354.6"/>
-              <!-- Dequant 4.5% = 18.6 -->
-              <circle r="66" cx="0" cy="0" fill="none" stroke="#94a3b8" stroke-width="24"
-                      stroke-dasharray="18.6 414.69" stroke-dashoffset="-396.1"/>
+          <svg class="chart" viewBox="0 0 290 242" role="img" aria-label="32K nsys GPU 커널 시간 비중 도넛 차트">
+            <g transform="translate(145, 96) rotate(-90)">
+              <!-- r=64, C = 402.12 -->
+              <circle r="64" cx="0" cy="0" fill="none" stroke="#2563eb" stroke-width="24"
+                      stroke-dasharray="297.2 402.12" stroke-dashoffset="0"/>
+              <circle r="64" cx="0" cy="0" fill="none" stroke="#0d9488" stroke-width="24"
+                      stroke-dasharray="46.6 402.12" stroke-dashoffset="-297.2"/>
+              <circle r="64" cx="0" cy="0" fill="none" stroke="#f59e0b" stroke-width="24"
+                      stroke-dasharray="40.2 402.12" stroke-dashoffset="-343.8"/>
+              <circle r="64" cx="0" cy="0" fill="none" stroke="#94a3b8" stroke-width="24"
+                      stroke-dasharray="18.1 402.12" stroke-dashoffset="-384.0"/>
             </g>
-            <text x="130" y="96" text-anchor="middle" font-family="monospace" font-size="22" font-weight="800" fill="#1e3a8a">74.6%</text>
-            <text x="130" y="114" text-anchor="middle" font-size="11.5" font-weight="700" fill="#475569">순수 행렬곱</text>
-            <text x="130" y="128" text-anchor="middle" font-family="monospace" font-size="10.2" fill="#64748b">7,472 ms</text>
+            <text x="145" y="90"  text-anchor="middle" font-family="monospace" font-size="22" font-weight="800" fill="#1e3a8a">74.6%</text>
+            <text x="145" y="108" text-anchor="middle" font-size="11.5" font-weight="700" fill="#475569">순수 행렬곱</text>
+            <text x="145" y="123" text-anchor="middle" font-family="monospace" font-size="10.4" fill="#64748b">7,472 ms</text>
 
-            <!-- Mini Legend inside SVG -->
-            <g font-size="11" fill="#334155">
-              <rect x="16"  y="188" width="9" height="9" rx="2" fill="#2563eb"/><text x="30"  y="196">GEMM 74.6%</text>
-              <rect x="140" y="188" width="9" height="9" rx="2" fill="#0d9488"/><text x="154" y="196">FA2 11.7%</text>
-              <rect x="16"  y="206" width="9" height="9" rx="2" fill="#f59e0b"/><text x="30"  y="214">1-Pass 융합 10.2%</text>
-              <rect x="140" y="206" width="9" height="9" rx="2" fill="#94a3b8"/><text x="154" y="214">역양자화 4.5%</text>
+            <!-- 2x2 Legend with wide column gap -->
+            <g font-size="11.2" fill="#334155">
+              <rect x="12"  y="192" width="10" height="10" rx="2" fill="#2563eb"/><text x="27"  y="201">GEMM 74.6%</text>
+              <rect x="164" y="192" width="10" height="10" rx="2" fill="#0d9488"/><text x="179" y="201">FA2 11.7%</text>
+              <rect x="12"  y="214" width="10" height="10" rx="2" fill="#f59e0b"/><text x="27"  y="223">1-Pass 융합 10.2%</text>
+              <rect x="164" y="214" width="10" height="10" rx="2" fill="#94a3b8"/><text x="179" y="223">역양자화 4.5%</text>
             </g>
           </svg>
           <div class="note-line">290 W 물리 천장의 75% 도달 → 추가 가속은 '안 읽을 구간 건너뛰기' 영역</div>
@@ -731,7 +760,7 @@
 
             <!-- ALL-3 Box -->
             <rect x="16" y="164" width="398" height="32" rx="6" fill="#eff5ff" stroke="#bfdbfe"/>
-            <text x="215" y="184" text-anchor="middle" font-family="monospace" font-size="11.2" font-weight="800" fill="#1d4ed8">ALL-3 일괄 질의: 116 ms 델타 · 0.84 s 응답 · 3/3 완전 일치 ✓</text>
+            <text x="215" y="184" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#1d4ed8">ALL-3 일괄: 116 ms 델타 · 0.84 s · 3/3 일치 ✓</text>
 
             <!-- Top labels -->
             <text x="20"  y="42" font-family="monospace" font-size="10" fill="#64748b">0K</text>
@@ -757,7 +786,7 @@
         <!-- 트랙 1 SVG: Prefix Cache 0% -> Block Assembly 96.7% -->
         <div class="panel">
           <div class="panel-title">
-            <span>트랙 ① 동적 블록 KV 조립 (기존 캐시 0% 깨질 때)</span>
+            <span>트랙 ① 동적 블록 KV 조립</span>
             <span class="badge b-ok">18.5× · 출력 100% 동일</span>
           </div>
           <svg class="chart" viewBox="0 0 430 225" role="img" aria-label="기존 Prefix Cache 대비 트랙 1 블록 KV 조립 비교">
@@ -788,7 +817,7 @@
 
             <text x="10" y="198" font-size="11" font-weight="700" fill="#15803d">트랙 ① 조립</text>
             <rect x="96" y="186" width="15" height="16" rx="3" fill="#16a34a"/>
-            <text x="118" y="198" font-family="monospace" font-size="11.5" font-weight="800" fill="#15803d">2.21 s (실효 40,828 tok/s · 앞머리 수정 1.80 s)</text>
+            <text x="118" y="198" font-family="monospace" font-size="11" font-weight="800" fill="#15803d">2.21 s · 실효 40,828 tok/s</text>
           </svg>
           <div class="note-line">문서 재조합·프롬프트 수정 전용 (처음 보는 생문서에는 미적용)</div>
         </div>
@@ -796,7 +825,7 @@
         <!-- 트랙 2 SVG: Cold 1M Selective Prefill -->
         <div class="panel">
           <div class="panel-title">
-            <span>트랙 ② 질문-우선 선별 프리필 (완전 콜드 0% · 1M)</span>
+            <span>트랙 ② 질문 우선 선별 프리필</span>
             <span class="badge b-teal">VRAM 19.3 GiB · 4/4 PASS</span>
           </div>
           <svg class="chart" viewBox="0 0 430 225" role="img" aria-label="완전 콜드 1M 질문 우선 선별 프리필 파이프라인과 응답시간">
@@ -921,5 +950,104 @@
       <span>RTX 3090 24GB (290 W) Single-GPU · 8 cubin 116 funcs spill 0 B · 291 tests PASS</span>
     </footer>
   </div>
+
+  <script>
+    (function () {
+      const btn = document.getElementById('savePngBtn');
+      if (!btn) return;
+
+      async function exportViaSvgForeignObject(targetEl) {
+        const pad = 28;
+        const rect = targetEl.getBoundingClientRect();
+        const width = Math.ceil(rect.width) + pad * 2;
+        const height = Math.ceil(rect.height) + pad * 2;
+        const scale = 2;
+
+        const clone = targetEl.cloneNode(true);
+        clone.querySelectorAll('[data-export-hide]').forEach(el => el.remove());
+
+        const cssText = Array.from(document.querySelectorAll('style'))
+          .map(s => s.textContent)
+          .join('\n');
+
+        const wrapper = document.createElement('div');
+        wrapper.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+        wrapper.className = 'export-root';
+        wrapper.style.cssText =
+          'margin:0;padding:' + pad + 'px;background:#f3f5f9;color:#111827;' +
+          'font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Malgun Gothic","Segoe UI",sans-serif;' +
+          'font-size:14px;line-height:1.5;width:' + width + 'px;box-sizing:border-box;';
+
+        const styleEl = document.createElement('style');
+        styleEl.textContent = cssText;
+        wrapper.appendChild(styleEl);
+        wrapper.appendChild(clone);
+
+        const xhtml = new XMLSerializer().serializeToString(wrapper);
+        const svgStr =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height + '" viewBox="0 0 ' + width + ' ' + height + '">' +
+          '<foreignObject width="100%" height="100%">' + xhtml + '</foreignObject>' +
+          '</svg>';
+
+        const img = new Image();
+        img.decoding = 'async';
+        const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
+
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error('SVG 이미지 렌더링 실패'));
+          img.src = dataUrl;
+        });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width * scale;
+        canvas.height = height * scale;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#f3f5f9';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        return await new Promise((resolve, reject) => {
+          try {
+            canvas.toBlob(blob => {
+              if (blob) resolve(blob);
+              else reject(new Error('PNG 인코딩 실패'));
+            }, 'image/png');
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+
+      btn.addEventListener('click', async () => {
+        const label = btn.querySelector('span');
+        const origText = label ? label.textContent : 'PNG로 저장';
+        btn.disabled = true;
+        if (label) label.textContent = 'PNG 생성 중...';
+
+        try {
+          const wrap = document.querySelector('.wrap');
+          const blob = await exportViaSvgForeignObject(wrap);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = '돌쇠엔진_벤치마크_2026-12-23.png';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+          if (label) label.textContent = '저장 완료 ✓';
+          setTimeout(() => { if (label) label.textContent = origText; }, 1800);
+        } catch (err) {
+          console.error(err);
+          alert('이 브라우저 보안 정책으로 자동 PNG 저장이 차단되었습니다. Chrome/Edge에서 열거나 Ctrl+P로 저장해 주세요.\n(' + err.message + ')');
+          if (label) label.textContent = origText;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    })();
+  </script>
 </body>
 </html>
