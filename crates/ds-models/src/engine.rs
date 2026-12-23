@@ -92,6 +92,8 @@ pub struct CompletionStats {
     pub prefill_toks: usize,
     /// 디코드 루프에서 확정·방출한 토큰 수(스톱 토큰 제외).
     pub decode_toks: usize,
+    /// 종료 토큰보다 먼저 생성 또는 문맥 한도에 도달했는지 여부.
+    pub reached_length: bool,
     /// 레고 KV 캐시에서 복원한 토큰 수.
     pub cached_toks: usize,
     /// 프리필 처리량(tokens/s). 계산 토큰이 없으면 0.
@@ -1294,6 +1296,7 @@ impl InferenceEngine {
             .format_with_reasoning(messages, self.reasoning_effort)?;
         if self.template == ChatTemplate::MuseGlimmer
             && self.reasoning_effort == ReasoningEffort::None
+            && messages.first().is_none_or(|m| m.tools.is_empty())
         {
             // Off일 때만 답변 채널(`to=user`)을 프리필해 사고 메시지 없이 바로 답변한다.
             // On이면 `<|start|>assistant` 뒤에서 모델이 `to=self` → `to=user`를 생성한다.
@@ -1568,6 +1571,7 @@ impl InferenceEngine {
         let decode_started = Instant::now();
         let mut cancelled = false;
         let mut abnormal = false;
+        let mut stopped = false;
         let mut committed_tokens = prompt_tokens.clone();
         let mut decode_rounds = 0usize;
         let mut spec_rounds = 0usize;
@@ -1629,6 +1633,7 @@ impl InferenceEngine {
                         if reason == StopReason::CircuitBreaker {
                             abnormal = true;
                         }
+                        stopped = true;
                         stop_all = true;
                         break;
                     }
@@ -1688,6 +1693,7 @@ impl InferenceEngine {
         Ok(CompletionStats {
             prefill_toks,
             decode_toks,
+            reached_length: !stopped && !cancelled && (decode_toks >= self.max_new_tokens || self.remaining_context() == 0),
             cached_toks,
             prefill_tps,
             decode_tps,

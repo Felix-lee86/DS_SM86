@@ -1,21 +1,21 @@
-# HANDOFF (2026-12-23 · 이슈 #1/#2 해결 — main)
+﻿# 인수인계 — OpenAI 호환성 검증 중
 
 ## 현재 상태
-- 완료(main fb99885): 로컬·서버 `cargo test --workspace` PASS, release 경고 0, :18096 실기(정상/--require-gpu 실패 exit 1/폴백 ready=false) 및 Edge 대시보드(LIVE, 콘솔 오류 0) 검증.
-- #1: `ui/index.html` 없는 ID 전수 수정(모드 버튼 `mode-*`, `m-meta`, `vram-title`), VRAM 카드 실측화(총량 0이면 "미확인").
-  `ds_cuda::query_gpu_telemetry()`(cuDeviceGetName+cuMemGetInfo, 전용 스레드·Primary ctx retain, 1초 캐시).
-  `/health`·`telemetry()`에 gpu_name/vram_total/used/free(null 가능)·vram_weights_bytes·gpu_error. 24GiB 하드코드 제거.
-- #2: `DS_CUBIN_DIR`(build.rs, `src/cubin_dir.rs` 공유), cubin `include_bytes!` 내장(`embedded_cubins.rs`), 조회 순서 내장→런타임 env→디스크.
-  `InferenceEngine::gpu_init_error()`/`record_gpu_error()`, `--require-gpu`/`DS_REQUIRE_GPU`, 실모델 적재 실패 시 ready=false(503, status=degraded).
-  README Windows 가이드 추가.
+- 도구 렌더링·파서, SSE 도구 청크, 종료 사유와 본문 중단 문자열 처리 구현.
+- 로컬 오프라인 전체 테스트 356개 통과, 1개 무시. Linux release 빌드 경고 없음.
+- GPU 실기 5종 통과: CORS, 토큰 한도, stop, 도구 호출 비스트리밍·스트리밍 2턴, developer+xhigh.
+- 18096 테스트 서버 종료. 다른 sparse 작업이 GPU0 잠금을 넘겨받아 GPU0 1 MiB 및 전체 ds-server 0개는 확인 불가.
 
 ## 확정된 결정
-- 텔레메트리는 NVML 없이 CUDA 드라이버만 사용. 실패 시 null.
-- degraded = `.fitq` 경로 지정 && !weights_loaded && gpu_error 있음. 모델 경로 없는 mock은 ready 유지.
+- 공식 모델 템플릿은 서버 chat_template.jinja 사용. 외부 의존성 추가 금지.
+- GPU0은 /tmp/gpu3090.lock 적용, GPU1 및 8096 금지.
+- 실기 전 GPU0 1 MiB, 전력 제한 290 W, ds-server 미실행 확인.
 
-## 실패/한계
-- 서버 UFW가 18096 차단 → Edge 검증은 SSH 터널 사용. GPU0은 타 팀 학습이 /tmp/gpu3090.lock으로 점유할 수 있어 flock 필수.
+## 실패한 시도
+- serde_json의 입력 순서 보존 기능은 오프라인에 없는 foldhash 추가를 요구하여 사용하지 않음. JSON 객체 키 순서가 공식 템플릿과 다를 수 있음.
+- 마지막 tool 메시지는 기존 user 종결 검사에서 거부되어 해당 제약 제거.
+- 실모델은 호출 래퍼 없이 매개변수만 생성하는 경우가 있어 수신자 기반 파싱 추가 후 실기 통과.
 
 ## 다음 할 일
-1. (없음) 이슈 #1/#2 팀장 검수·코멘트 대기.
-2. 이전: 능동 드래프터 Phase 3, `DS_PREFIX_CACHE=1` 교차 스트레스 조사.
+- 원격 브랜치 `feat/openai-compat-tools`를 검토하고 필요 시 후속 수정. main 미병합.
+- 다른 sparse 작업 종료 후에만 GPU0 1 MiB 및 전체 ds-server 0개를 확인할 수 있음.
