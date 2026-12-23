@@ -2744,17 +2744,22 @@ fa2_decode_screen_merge_kernel(
                     sSeen[blk >> 5] |= bit;
                 }
                 dst_keep[1 + keep++] = blk;
-                if (r == 0) {
-                    const int32_t b = static_cast<int32_t>(blk);
-                    for (int32_t d = -1; d <= 1; d += 2) {
-                        const int32_t nb = b + d;
-                        if ((d < 0 && b <= mid_lo) || (d > 0 && nb >= mid_hi)) continue;
-                        if (keep >= mid_limit) break;
-                        const uint32_t nbit = 1u << (nb & 31);
-                        if ((sSeen[nb >> 5] & nbit) != 0u) continue;
-                        sSeen[nb >> 5] |= nbit;
-                        dst_keep[1 + keep++] = static_cast<uint16_t>(nb);
-                    }
+            }
+        }
+        // 각 헤드 Top-1(및 여유 슬롯 범위의 상위 랭크) 적중 블록의 좌우 ±1 인접 블록을
+        // 여유 슬롯에 추가한다(경계 걸침 면역). Top-K 기본 블록은 먼저 전부 보존한다.
+        for (int32_t r = 0; r < k_per_head && keep < mid_limit; ++r) {
+            for (int32_t h = 0; h < g_clamped && keep < mid_limit; ++h) {
+                if (sTopSc[h][r] == -INFINITY) continue;
+                const int32_t b = static_cast<int32_t>(sTopIdx[h][r]);
+                for (int32_t d = -1; d <= 1; d += 2) {
+                    const int32_t nb = b + d;
+                    if ((d < 0 && b <= mid_lo) || (d > 0 && nb >= mid_hi)) continue;
+                    if (keep >= mid_limit) break;
+                    const uint32_t nbit = 1u << (nb & 31);
+                    if ((sSeen[nb >> 5] & nbit) != 0u) continue;
+                    sSeen[nb >> 5] |= nbit;
+                    dst_keep[1 + keep++] = static_cast<uint16_t>(nb);
                 }
             }
         }
