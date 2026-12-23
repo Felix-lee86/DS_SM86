@@ -83,9 +83,27 @@
 | `crates/ds-server` | axum HTTP/SSE 서버(`/v1/chat/completions`, `/v1/messages`, `/health`, `/metrics`), 내장 한국어 UI |
 | `kernels/sm86` | `sm_86` CUDA/PTX 커널 8종 (`fitq_sm86`, `flash_attn2_sm86`, `attn_sm86`, `kv_stage`, `dflash2`, `embed_lmhead`, `rmsnorm_rope`, `sdsa_gdp`) |
 | `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 벤치·변환 보조 스크립트 |
+| `scripts/download_models.py` | 모델·드래프터·SVD 헤드·비전 원클릭 다운로더 (표준 라이브러리만 사용) |
 | `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트 |
 | `ui` | 내장 한국어 웹 UI |
 | `vision.rs` · `vision_input.rs` · `vision_sm86.cu` | Zero-VRAM 비전: Host RAM 가중치 스트리밍 실행기 · 이미지 디코드/Lanczos3 전처리 · `sm_86` 비전 10커널(`vision_sm86.cubin`) |
+
+---
+
+## 모델·비전·SVD 헤드 다운로드
+
+```bash
+python3 scripts/download_models.py --dir /projects/models/fitq   # --no-vision / --no-drafter / --dry-run
+```
+
+외부 패키지 없이 동작하며, 기존 파일은 크기·해시가 맞으면 건너뛰고 중단된 다운로드는 이어받는다.
+
+| 파일 | 출처 | 검증 |
+|---|---|---|
+| `model.fitq` (타깃) | [HF `pora1245/Muse-Glimmer-1.5-30B-FITQ-t4`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t4) | 동봉 `model.fitq.sha256` |
+| `drafter.fitq` | [HF `pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2) | 동봉 `drafter.fitq.sha256` |
+| `lmhead_svd512.bin` (97,754,688 B) | [Release v2.0.0](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.0.0) | `857b96d478b79ecb1078db70834ccd06775cc06c46d247d92ea387a8c40f8298` |
+| `vision.safetensors` (3.58 GiB) | HF `meta-models/Muse-Glimmer-1.5-30B` 의 `model-00012-of-00012.safetensors` 에서 비전 텐서 809개만 추출 | `f20caf48080d2466f715501cab9b5811d709002c9f9bc72d7f2ed63d97c3406d` |
 
 ---
 
