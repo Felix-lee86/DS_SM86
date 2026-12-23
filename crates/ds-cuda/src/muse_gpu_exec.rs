@@ -299,6 +299,12 @@ fn fitq_group_of(tag: MuseStepTag) -> Option<(MuseStepTag, &'static [MuseStepTag
 
 /// q+gate+k+v는 K128 타일 52개를 반으로 나눠 분할별 반복 수를 맞춘다.
 /// (int32 누산이라 분할 수와 무관하게 출력 비트 동일). `DS_FITQ_GROUP_SPLITS`로 재정의.
+/// 검증 행 수가 17..=32이면 가중치를 1회만 읽는 M=32 단일 타일(gy=1) 커널을 쓴다.
+/// 행 타일 수: M<=16 또는 M32 미적격이면 `ceil(rows/16)`, M32면 1.
+fn fitq_m32_rows(rows: u32) -> bool {
+    rows > 16 && rows <= MAX_STEP_ROWS as u32
+}
+
 fn fitq_group_splits(projs: &[(FitqProjBinding, u64)]) -> u32 {
     if projs.len() == 2 { return 1; }
     // 드래프터 Q/K/V 48타일 × 3분할은 144 CTA다.
@@ -2695,6 +2701,14 @@ impl<'a> MuseModules<'a> {
             "fitq_rmsnorm_fht_quant_i8_kernel",
             "fitq_swiglu_fht_quant_i8_kernel",
             "fitq_packed_t4_mma_kernel",
+            "fitq_packed_t4_mma_m32_kernel",
+            "fitq_packed_t4_mma_splitws_m32_kernel",
+            "fitq_packed_t4_mma_lmhead_m32_kernel",
+            "fitq_packed_t4_group_m32_kernel",
+            "fitq_packed_t4_group_splitws_m32_kernel",
+            "fitq_plain8_mma_m32_kernel",
+            "fitq_plain8_mma_splitws_m32_kernel",
+            "fitq_plain8_mma_lmhead_m32_kernel",
             "fitq_packed_t2_mma_kernel",
             "fitq_packed_t4_mma_splitws_kernel",
             "fitq_packed_t2_mma_splitws_kernel",
@@ -3881,8 +3895,8 @@ impl<'a> MuseGpuSession<'a> {
                 set_f32(&mut gw, 14, fitq.head.unit);
                 return self.launch_symbol(
                     &self.modules.fitq,
-                    "fitq_packed_t4_mma_lmhead_kernel",
-                    [fitq.nblocks, rows.div_ceil(16), 1],
+                    if fitq_m32_rows(rows) { "fitq_packed_t4_mma_lmhead_m32_kernel" } else { "fitq_packed_t4_mma_lmhead_kernel" },
+                    [fitq.nblocks, if fitq_m32_rows(rows) { 1 } else { rows.div_ceil(16) }, 1],
                     [256, 1, 1],
                     0,
                     &mut gw,
@@ -3891,8 +3905,8 @@ impl<'a> MuseGpuSession<'a> {
             }
             return self.launch_symbol(
                 &self.modules.fitq,
-                "fitq_plain8_mma_lmhead_kernel",
-                [fitq.nblocks, rows.div_ceil(16), 1],
+                if fitq_m32_rows(rows) { "fitq_plain8_mma_lmhead_m32_kernel" } else { "fitq_plain8_mma_lmhead_kernel" },
+                [fitq.nblocks, if fitq_m32_rows(rows) { 1 } else { rows.div_ceil(16) }, 1],
                 [256, 1, 1],
                 0,
                 &mut gw,
@@ -6702,7 +6716,13 @@ impl<'a> MuseGpuSession<'a> {
             ));
         }
         let gx = proj.n.div_ceil(128);
-        let gy = rows.div_ceil(16);
+        // M=32 단일 타일: t4 packed / plain8만, K·N이 128 배수일 때 가중치를 1회만 읽는다.
+        let m32 = fitq_m32_rows(rows)
+            && proj.k % 128 == 0
+            && proj.n % 128 == 0
+            && (proj.mode == 0 || proj.mode == 2);
+        let gy = if m32 { 1 } else { rows.div_ceil(16) };
+        let mt: usize = if m32 { 2 } else { 1 };
         let tiles = gx as usize * gy as usize;
         let split_ok = proj.splitws > 1
             && proj.k % 128 == 0
@@ -6710,8 +6730,8 @@ impl<'a> MuseGpuSession<'a> {
             && self.fitq_splitws_ws.is_some()
             && self.fitq_splitws_counters.is_some()
             && tiles <= self.fitq_splitws_tiles
-            // 워크스페이스는 tile×splits×2048로 인덱싱하므로 총량만 넘지 않으면 된다.
-            && tiles * proj.splitws as usize
+            // 워크스페이스는 tile×splits×(2048·MT)로 인덱싱하므로 총량만 넘지 않으면 된다.
+            && tiles * mt * proj.splitws as usize
                 <= self.fitq_splitws_tiles * self.fitq_splitws_splits as usize;
         let grid = [gx, gy, if split_ok { proj.splitws } else { 1 }];
         let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -6736,7 +6756,7 @@ impl<'a> MuseGpuSession<'a> {
                 );
                 return self.launch_symbol(
                     &self.modules.fitq,
-                    "fitq_plain8_mma_splitws_kernel",
+                    if m32 { "fitq_plain8_mma_splitws_m32_kernel" } else { "fitq_plain8_mma_splitws_kernel" },
                     grid,
                     [256, 1, 1],
                     0,
@@ -6746,7 +6766,7 @@ impl<'a> MuseGpuSession<'a> {
             }
             self.launch_symbol(
                 &self.modules.fitq,
-                "fitq_plain8_mma_kernel",
+                if m32 { "fitq_plain8_mma_m32_kernel" } else { "fitq_plain8_mma_kernel" },
                 grid,
                 [256, 1, 1],
                 0,
@@ -6770,6 +6790,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_ptr(&mut w, 12, ws);
                 set_ptr(&mut w, 13, cnt);
                 let symbol = match proj.mode {
+                    0 if m32 => "fitq_packed_t4_mma_splitws_m32_kernel",
                     0 => "fitq_packed_t4_mma_splitws_kernel",
                     3 => "fitq_packed_t3_mma_splitws_kernel",
                     _ => "fitq_packed_t2_mma_splitws_kernel",
@@ -6785,6 +6806,7 @@ impl<'a> MuseGpuSession<'a> {
                 )
             } else {
                 let symbol = match proj.mode {
+                    0 if m32 => "fitq_packed_t4_mma_m32_kernel",
                     0 => "fitq_packed_t4_mma_kernel",
                     3 => "fitq_packed_t3_mma_kernel",
                     _ => "fitq_packed_t2_mma_kernel",
@@ -6826,11 +6848,13 @@ impl<'a> MuseGpuSession<'a> {
             return true;
         }
         let gx: usize = projs.iter().map(|(fb, _)| fb.n.div_ceil(128) as usize).sum();
-        let tiles = gx * rows.div_ceil(16) as usize;
+        let m32 = !draft && fitq_m32_rows(rows) && first.mode == 0;
+        let (gy, mt) = if m32 { (1usize, 2usize) } else { (rows.div_ceil(16) as usize, 1usize) };
+        let tiles = gx * gy;
         self.fitq_splitws_ws.is_some()
             && self.fitq_splitws_counters.is_some()
             && tiles <= self.fitq_splitws_tiles
-            && tiles * splits as usize
+            && tiles * mt * splits as usize
                 <= self.fitq_splitws_tiles * self.fitq_splitws_splits as usize
     }
 
@@ -6878,7 +6902,10 @@ impl<'a> MuseGpuSession<'a> {
             args.workspace = self.fitq_splitws_ws.as_ref().map_or(0, |b| b.as_raw());
             args.counters = self.fitq_splitws_counters.as_ref().map_or(0, |b| b.as_raw());
         }
+        let m32 = !draft && fitq_m32_rows(rows) && projs[0].0.mode == 0;
         let symbol = match (draft, projs[0].0.mode, splits > 1) {
+            (false, 0, true) if m32 => "fitq_packed_t4_group_splitws_m32_kernel",
+            (false, 0, false) if m32 => "fitq_packed_t4_group_m32_kernel",
             (false, 0, true) => "fitq_packed_t4_group_splitws_kernel",
             (false, 0, false) => "fitq_packed_t4_group_kernel",
             (false, 3, true) => "fitq_packed_t3_group_splitws_kernel",
@@ -6889,7 +6916,7 @@ impl<'a> MuseGpuSession<'a> {
             (true, 1, false) => "fitq_packed_t2_draft_gu_kernel",
             _ => return Err(MuseExecError::InvalidConfig("FITQ 그룹 형식 오류".into())),
         };
-        let grid = [tile, rows.div_ceil(16), splits.max(1)];
+        let grid = [tile, if m32 { 1 } else { rows.div_ceil(16) }, splits.max(1)];
         let func = self.modules.fitq.function(symbol)?;
         let mut params = [(&mut args as *mut FitqGroupArgs).cast::<c_void>()];
         // SAFETY: `FitqGroupArgs`는 커널의 `FitqGroupArgs` 값 인자와 같은 #[repr(C)]

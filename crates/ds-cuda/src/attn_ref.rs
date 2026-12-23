@@ -31,7 +31,7 @@ pub const ATTN_SHARED_BYTES: u32 = ATTN_SHARED_RED_FLOATS * 4;
 pub const ATTN_MAX_BLOCK_THREADS: u32 = 1_024;
 
 /// Split-KV(FlashDecoding) 검증/디코드 지원 최대 행 수.
-pub const ATTN_SPLITKV_MAX_ROWS: usize = 16;
+pub const ATTN_SPLITKV_MAX_ROWS: usize = 32;
 /// Split-KV 분할 수(고정 그리드, CUDA Graph 호환).
 pub const ATTN_SPLITKV_SPLITS: usize = 16;
 /// Split-KV 병렬 분할을 시작하는 최소 KV 길이.
@@ -843,7 +843,7 @@ pub struct SplitKvLaunch {
 
 /// Split-KV 형상 적격성 및 런치 파라미터 계산.
 ///
-/// `rows=1..=16`, `head_dim=128`, GQA 그룹 크기 `1..=32`(블록 ≤1024스레드)만
+/// `rows=1..=32`, `head_dim=128`, GQA 그룹 크기 `1..=32`(블록 ≤1024스레드)만
 /// 지원한다. 그리드는 `(splits, num_kv_heads, rows)`이며 각 워프가 GQA 그룹의
 /// Q 헤드 1개를 담당해 같은 KV 셀을 블록 내에서 공유한다.
 pub fn attn_splitkv_launch(
@@ -2546,9 +2546,11 @@ mod tests {
         assert_eq!(launch.split_grid, [16, 2, 16]);
         assert_eq!(launch.reduce_grid, [32, 16, 1]);
         assert_eq!(launch.block, [512, 1, 1]);
-        assert_eq!(ATTN_SPLITKV_SCRATCH_BYTES, 4_259_840);
+        assert_eq!(ATTN_SPLITKV_SCRATCH_BYTES, 8_519_680);
         assert_eq!(ATTN_SPLITKV_SCRATCH_BYTES % 256, 0);
-        assert!(attn_splitkv_launch(17, 32, 2, 128).is_err());
+        assert!(attn_splitkv_launch(17, 32, 2, 128).is_ok());
+        assert!(attn_splitkv_launch(32, 32, 2, 128).is_ok());
+        assert!(attn_splitkv_launch(33, 32, 2, 128).is_err());
         assert!(attn_splitkv_launch(16, 32, 2, 64).is_err());
         assert!(attn_splitkv_launch(16, 33, 1, 128).is_err());
         assert!(attn_splitkv_launch(16, 32, 3, 128).is_err());

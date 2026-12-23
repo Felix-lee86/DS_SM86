@@ -18,7 +18,7 @@ use ds_cuda::{
     DflashTreeCandidates, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     FitqVramWeights, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    PinnedBuf, StepMeta, ATTN_SPLITKV_MAX_ROWS, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN,
+    PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN,
     MAX_STEP_ROWS,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
@@ -2061,7 +2061,7 @@ impl InferenceEngine {
                     // 긴 컨텍스트(16K+) 캐시 히트 후 소배치 델타(<=64토큰)는
                     // 16행 단위로 잘라 16-way split-KV MMA(512 CTA) 경로를 타게 해 TTFT를 단축한다.
                     if position >= 16_384 && remaining <= 64 {
-                        batch_rows = batch_rows.min(ATTN_SPLITKV_MAX_ROWS);
+                        batch_rows = batch_rows.min(16);
                     }
                     // DFlash2 5탭 누적은 w8a8_out2_i32 후반부(182 MiB~)를 쓰므로
                     // 최대 2368행(Up 180.4 MiB + 5탭 130.0 MiB <= 312 MiB)까지 1청크로 처리해

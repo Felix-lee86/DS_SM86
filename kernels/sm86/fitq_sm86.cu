@@ -1609,10 +1609,11 @@ __device__ __forceinline__ void fitq_plain8_gemm_main(
 #ifndef FITQ_T4_LUT
 #define FITQ_T4_LUT 0
 #endif
-template <int MODE, int STAGES>
+// MT=1: M<=16 한 타일. MT=2: M<=32 단일 타일(A 32행, 가중치 B는 1회만 읽고 1회만 언팩).
+template <int MODE, int STAGES, int MT = 1>
 struct FitqPacked128Smem {
     static constexpr int RAW_WORDS = MODE == 0 ? 2048 : (MODE == 3 ? 1536 : 1024);
-    static constexpr int A_STAGE_BYTES = 16 * 128;
+    static constexpr int A_STAGE_BYTES = 16 * 128 * MT;
     union U {
         struct P {
             alignas(16) uint32_t raw[STAGES][RAW_WORDS];
@@ -1624,8 +1625,8 @@ struct FitqPacked128Smem {
         struct End {
             alignas(16) float C[16 * 128];
             float srow[128];
-            float scale[16];
-            int32_t suma[16];
+            float scale[16 * MT];
+            int32_t suma[16 * MT];
             int is_last;
         } end;
     } u;
@@ -1679,6 +1680,52 @@ __device__ __forceinline__ void fitq_mma_direct(
                     : "+r"(acc[n][0]), "+r"(acc[n][1]), "+r"(acc[n][2]), "+r"(acc[n][3])
                     : "r"(i ? a.z : a.x), "r"(i ? b.z : b.x), "r"(i ? a.w : a.y),
                       "r"(i ? b.w : b.y), "r"(q[i*2]), "r"(q[i*2+1]));
+            }
+        }
+    }
+}
+
+// M=32 단일 타일(MT=2): t4 B를 한 번만 언팩해 q[0..3]을 두 A 타일(행 0..15 / 16..31)에 재사용한다.
+// fitq_mma_direct(MT=1)와 B 디코드·K 순열이 같고 acc1만 추가된다(레지스터 +8).
+template <int STAGES>
+__device__ __forceinline__ void fitq_mma_direct_m32(
+    int32_t acc0[2][4], int32_t acc1[2][4], const FitqPacked128Smem<0, STAGES, 2>& sm,
+    int slot, int aslot, int warp, int g, int t
+) {
+    constexpr int stride = 128;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t* raw = sm.u.p.raw[slot] + (warp * 2 + h) * stride + t * 8;
+        const int off = g * 128 + ((h ^ (g & 1)) * 64 + t * 16);
+        const uint4 a = *reinterpret_cast<const uint4*>(sm.u.p.A[aslot] + off);
+        const uint4 b = *reinterpret_cast<const uint4*>(sm.u.p.A[aslot] + off + 1024);
+        const uint4 a2 = *reinterpret_cast<const uint4*>(sm.u.p.A[aslot] + 2048 + off);
+        const uint4 b2 = *reinterpret_cast<const uint4*>(sm.u.p.A[aslot] + 2048 + off + 1024);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int r = n * 8 + g, prev = (r + 15) & 15;
+            uint32_t q[4];
+            uint32_t x = raw[n * 32 + g], y = raw[(prev >> 3) * 32 + (prev & 7)];
+            const uint32_t wf = raw[64 + n * 32 + g];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t v = c == 3 ? x : __funnelshift_l(x, y, 8 * (c + 1));
+                q[c] = fitq_dec_t4_chunk(v, wf, c);
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+r"(acc0[n][0]), "+r"(acc0[n][1]), "+r"(acc0[n][2]), "+r"(acc0[n][3])
+                    : "r"(i ? a.z : a.x), "r"(i ? b.z : b.x), "r"(i ? a.w : a.y),
+                      "r"(i ? b.w : b.y), "r"(q[i*2]), "r"(q[i*2+1]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+r"(acc1[n][0]), "+r"(acc1[n][1]), "+r"(acc1[n][2]), "+r"(acc1[n][3])
+                    : "r"(i ? a2.z : a2.x), "r"(i ? b2.z : b2.x), "r"(i ? a2.w : a2.y),
+                      "r"(i ? b2.w : b2.y), "r"(q[i*2]), "r"(q[i*2+1]));
             }
         }
     }
@@ -1770,9 +1817,9 @@ __device__ __forceinline__ void fitq_lmhead_epilogue(
     }
 }
 
-template <int MODE, int STAGES, bool WSPLIT, bool LMHEAD = false>
+template <int MODE, int STAGES, bool WSPLIT, bool LMHEAD = false, int MT = 1>
 __device__ __forceinline__ void fitq_packed_gemm_main_k128(
-    FitqPacked128Smem<MODE, STAGES>& sm,
+    FitqPacked128Smem<MODE, STAGES, MT>& sm,
     const int8_t* __restrict__ a, const float* __restrict__ amax,
     const int32_t* __restrict__ sum_a, const void* __restrict__ weights,
     const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
@@ -1781,7 +1828,8 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     int n_tile, int tile_id, const FitqLmArgs lm = FitqLmArgs()
 ) {
     constexpr int W = (MODE == 0) ? 32 : ((MODE == 3) ? 24 : 16);
-    constexpr int RAW_WORDS = FitqPacked128Smem<MODE, STAGES>::RAW_WORDS;
+    constexpr int RAW_WORDS = FitqPacked128Smem<MODE, STAGES, MT>::RAW_WORDS;
+    static_assert(MT == 1 || (MT == 2 && MODE == 0 && !FITQ_T4_LUT), "MT=2는 t4(MODE 0) 전용");
 #if FITQ_T4_LUT
     if (MODE == 0) {
 #pragma unroll
@@ -1799,7 +1847,7 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     const int g = lane >> 2;
     const int t = lane & 3;
     const int n0 = n_tile * 128;
-    const int m0 = blockIdx.y * 16;
+    const int m0 = blockIdx.y * 16 * MT;
     const int total_stages = K >> 7;
     int stage_begin = 0;
     int num = total_stages;
@@ -1838,12 +1886,20 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     const bool valid = m0 + arow < M;
     const int8_t* ax = a + (valid ? m0 + arow : 0)*K + achunk*16 + stage_begin*128;
     const uint32_t ad = fitq_smem_u32(sm.u.p.A) + (arow * 128 + ((achunk ^ ((arow & 1) * 4)) << 4));
+    // MT=2: 같은 스레드가 두 번째 타일(행 16..31)도 적재한다(스테이지당 cp.async 1건 추가).
+    const bool valid2 = MT == 2 && (m0 + 16 + arow < M);
+    const int8_t* ax2 = a + (valid2 ? m0 + 16 + arow : 0)*K + achunk*16 + stage_begin*128;
     // B는 워프 전용이다. A는 짝수 단계에서 2개씩 발행하고 다음 짝수
     // 단계의 블록 장벽에서 가시성을 보장한다. 홀수 단계는 워프 동기화만 필요하다.
     auto pair_a = [&](int i) {
         const int j = i + (tid >> 7);
-        if (j < num) fitq_cp_async16_addr(ad + (j & 3)*FitqPacked128Smem<MODE, STAGES>::A_STAGE_BYTES,
-                                         ax + j*128, valid ? 16u : 0u);
+        if (j < num) {
+            fitq_cp_async16_addr(ad + (j & 3)*FitqPacked128Smem<MODE, STAGES, MT>::A_STAGE_BYTES,
+                                 ax + j*128, valid ? 16u : 0u);
+            if (MT == 2)
+                fitq_cp_async16_addr(ad + (j & 3)*FitqPacked128Smem<MODE, STAGES, MT>::A_STAGE_BYTES + 2048,
+                                     ax2 + j*128, valid2 ? 16u : 0u);
+        }
     };
     pair_a(0);
     int issue_s = 0;
@@ -1872,6 +1928,7 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     };
 
     int32_t acc[2][4] = {};
+    int32_t acc2[2][4] = {};  // MT=2에서만 사용(MT=1은 소거)
     if (num) issue_next();
     for (int it = 0; it < num; ++it) {
         fitq_cp_wait<0>();
@@ -1880,11 +1937,15 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
             pair_a(it + 2);
         } else __syncwarp();
         if (it + 1 < num) issue_next();
-        fitq_mma_direct(acc, sm, it & (STAGES-1), it & 3, warp, g, t);
+        if constexpr (MT == 2) {
+            if constexpr (MODE == 0) fitq_mma_direct_m32<STAGES>(acc, acc2, sm, it & (STAGES-1), it & 3, warp, g, t);
+        } else {
+            fitq_mma_direct(acc, sm, it & (STAGES-1), it & 3, warp, g, t);
+        }
     }
     // 24 KiB 한도 안에서 4 CTA를 유지하기 위해 에필로그가 복사 버퍼를 재사용한다.
     __syncthreads();
-    if (tid < 16) {
+    if (tid < 16 * MT) {
         const int r = m0 + tid;
         if (r < M) {
             sm.u.end.scale[tid] = (amax[r] / 127.0f) * unit / 256.0f;
@@ -1904,10 +1965,21 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
         if (LMHEAD) {
             fitq_lmhead_epilogue(acc, sm.u.end.C, sm.u.end.scale, sm.u.end.suma, sm.u.end.srow,
                                  c256_eff, out, lm, M, N, m0, n0);
+            if (MT == 2) {
+                // 같은 C 버퍼를 순차 재사용(SMEM 증가 0): 앞선 읽기가 끝난 뒤 두 번째 타일 기록.
+                __syncthreads();
+                fitq_lmhead_epilogue(acc2, sm.u.end.C, sm.u.end.scale + 16, sm.u.end.suma + 16,
+                                     sm.u.end.srow, c256_eff, out, lm, M, N, m0 + 16, n0);
+            }
             return;
         }
         fitq_epilogue(acc, sm.u.end.C, sm.u.end.scale, sm.u.end.suma, sm.u.end.srow, out_signs, out,
                              M, N, m0, n0, c256_eff, rot_out, threadIdx.x, true);
+        if (MT == 2) {
+            __syncthreads();
+            fitq_epilogue(acc2, sm.u.end.C, sm.u.end.scale + 16, sm.u.end.suma + 16, sm.u.end.srow,
+                          out_signs, out, M, N, m0 + 16, n0, c256_eff, rot_out, threadIdx.x, true);
+        }
         return;
     }
     // CTA의 쓰기는 블록 배리어로 모으고 카운터 한 곳에서만 GPU 범위로 공개한다.
@@ -1915,10 +1987,15 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     const int splits = gridDim.z, self = blockIdx.z;
     const int ltid = threadIdx.x;
     // 카운터가 마지막 도착 시 0으로 돌아간다. 흔한 2·3분할은 루프 없이 읽는다.
-    int4* ws = reinterpret_cast<int4*>(workspace) + (size_t)tile_id * splits * 512 + ltid;
+    int4* ws = reinterpret_cast<int4*>(workspace) + (size_t)tile_id * splits * 512 * MT + ltid;
 #pragma unroll
     for (int n = 0; n < 2; ++n)
-        ws[self * 512 + n * 256] = make_int4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
+        ws[self * 512 * MT + n * 256] = make_int4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
+    if (MT == 2) {
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+            ws[self * 1024 + 512 + n * 256] = make_int4(acc2[n][0], acc2[n][1], acc2[n][2], acc2[n][3]);
+    }
     __syncthreads();
     if (!ltid) {
         uint32_t old;
@@ -1931,8 +2008,15 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     auto add = [&](int sp) {
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-            const int4 v = __ldcg(ws + sp * 512 + n * 256);
+            const int4 v = __ldcg(ws + sp * 512 * MT + n * 256);
             acc[n][0] += v.x; acc[n][1] += v.y; acc[n][2] += v.z; acc[n][3] += v.w;
+        }
+        if (MT == 2) {
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int4 v = __ldcg(ws + sp * 1024 + 512 + n * 256);
+                acc2[n][0] += v.x; acc2[n][1] += v.y; acc2[n][2] += v.z; acc2[n][3] += v.w;
+            }
         }
     };
     if (splits == 2) add(1-self);
@@ -1945,6 +2029,11 @@ __device__ __forceinline__ void fitq_packed_gemm_main_k128(
     }
     fitq_epilogue(acc, sm.u.end.C, sm.u.end.scale, sm.u.end.suma, sm.u.end.srow, out_signs, out,
                          M, N, m0, n0, c256_eff, rot_out, ltid, true);
+    if (MT == 2) {
+        __syncthreads();
+        fitq_epilogue(acc2, sm.u.end.C, sm.u.end.scale + 16, sm.u.end.suma + 16, sm.u.end.srow,
+                      out_signs, out, M, N, m0 + 16, n0, c256_eff, rot_out, ltid, true);
+    }
 }
 
 template <bool WSPLIT>
@@ -2108,6 +2197,341 @@ __device__ __forceinline__ void fitq_plain8_gemm_main_k128(
                          M, N, m0, n0, 0, rot_out, threadIdx.x, true);
 }
 
+// ---------------------------------------------------------------------------
+// M=32 단일 타일(MT=2) plain8: 가중치 B(128행×128B)를 1회만 적재/XOR하고 A 32행에 재사용한다.
+// SMEM: B 2스테이지(144B 패딩) + A 2스테이지(32행×144B) <= 48 KiB. A 행 144B(128+16 패딩)는
+// 단어 stride 36이라 g(0..7)·t(0..3) 접근이 뱅크 충돌 없다. 기존 MT=1 경로와 코드를 공유하지 않는다.
+// ---------------------------------------------------------------------------
+struct FitqPlain128SmemM32 {
+    static constexpr int B_ROW_BYTES = 144;
+    static constexpr int A_ROW_BYTES = 144;
+    static constexpr int B_STAGE_BYTES = 128 * B_ROW_BYTES;
+    static constexpr int A_STAGE_BYTES = 32 * A_ROW_BYTES;
+    union U {
+        struct P {
+            alignas(16) int8_t B[2][128 * B_ROW_BYTES];
+            alignas(16) int8_t A[2][32 * A_ROW_BYTES];
+        } p;
+        alignas(16) float C[16 * 128];
+    } u;
+    float srow[128];
+    float scale[32];
+    int32_t suma[32];
+    int is_last;
+};
+
+__device__ __forceinline__ void fitq_mma_k32_k128_m32(
+    int32_t acc0[2][4], int32_t acc1[2][4], const int8_t* __restrict__ Ap, const int8_t* __restrict__ Bp,
+    int seg, int warp, int g, int t
+) {
+    constexpr int AR = FitqPlain128SmemM32::A_ROW_BYTES;
+    constexpr int BR = FitqPlain128SmemM32::B_ROW_BYTES;
+    const int8_t* A0 = Ap + seg * 32;
+    const int8_t* A1 = A0 + 16 * AR;
+    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(A0 + g * AR + 4 * t);
+    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(A0 + (g + 8) * AR + 4 * t);
+    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(A0 + g * AR + 16 + 4 * t);
+    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(A0 + (g + 8) * AR + 16 + 4 * t);
+    const uint32_t c0 = *reinterpret_cast<const uint32_t*>(A1 + g * AR + 4 * t);
+    const uint32_t c1 = *reinterpret_cast<const uint32_t*>(A1 + (g + 8) * AR + 4 * t);
+    const uint32_t c2 = *reinterpret_cast<const uint32_t*>(A1 + g * AR + 16 + 4 * t);
+    const uint32_t c3 = *reinterpret_cast<const uint32_t*>(A1 + (g + 8) * AR + 16 + 4 * t);
+    const int8_t* Bseg = Bp + seg * 32;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int ncol = warp * 16 + nt * 8;
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(Bseg + (ncol + g) * BR + 4 * t);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(Bseg + (ncol + g) * BR + 16 + 4 * t);
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(acc0[nt][0]), "+r"(acc0[nt][1]), "+r"(acc0[nt][2]), "+r"(acc0[nt][3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(acc1[nt][0]), "+r"(acc1[nt][1]), "+r"(acc1[nt][2]), "+r"(acc1[nt][3])
+            : "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(b0), "r"(b1));
+    }
+}
+
+// plain8 M=32 본체: scale/suma/srow 준비 + K 루프. 호출 뒤 acc0(행 0..15)/acc1(행 16..31)에 부분합이 남는다.
+__device__ __forceinline__ void fitq_plain8_m32_mainloop(
+    FitqPlain128SmemM32& sm,
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row, int M, int N, int K,
+    int n0, int m0, int stage_begin, int num, int32_t acc0[2][4], int32_t acc1[2][4]
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    if (tid < 32) {
+        const int r = m0 + tid;
+        if (r < M) {
+            sm.scale[tid] = (amax[r] / 127.0f) / 256.0f;
+            sm.suma[tid] = sum_a[r];
+        } else {
+            sm.scale[tid] = 0.0f;
+            sm.suma[tid] = 0;
+        }
+    }
+    if (tid < 128) {
+        const int gn = n0 + tid;
+        sm.srow[tid] = (gn < N) ? __half2float(__ushort_as_half(s_row[gn])) : 0.0f;
+    }
+    const int chunk = lane & 7;
+    const int lane_row = lane >> 3;
+    const int brow0 = warp * 16 + lane_row;
+    const uint8_t* bsrc0 = u8;
+    const uint8_t* bsrc1 = u8;
+    const uint8_t* bsrc2 = u8;
+    const uint8_t* bsrc3 = u8;
+    const bool bvalid0 = (n0 + brow0 < N);
+    const bool bvalid1 = (n0 + brow0 + 4 < N);
+    const bool bvalid2 = (n0 + brow0 + 8 < N);
+    const bool bvalid3 = (n0 + brow0 + 12 < N);
+    const size_t kofs = (size_t)stage_begin * 128;
+    if (bvalid0) bsrc0 = u8 + (size_t)(n0 + brow0) * K + (chunk << 4) + kofs;
+    if (bvalid1) bsrc1 = u8 + (size_t)(n0 + brow0 + 4) * K + (chunk << 4) + kofs;
+    if (bvalid2) bsrc2 = u8 + (size_t)(n0 + brow0 + 8) * K + (chunk << 4) + kofs;
+    if (bvalid3) bsrc3 = u8 + (size_t)(n0 + brow0 + 12) * K + (chunk << 4) + kofs;
+    constexpr int BR = FitqPlain128SmemM32::B_ROW_BYTES;
+    constexpr int AR = FitqPlain128SmemM32::A_ROW_BYTES;
+    const uint32_t bdst0 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 0) * BR + (chunk << 4)]);
+    const uint32_t bdst1 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 4) * BR + (chunk << 4)]);
+    const uint32_t bdst2 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 8) * BR + (chunk << 4)]);
+    const uint32_t bdst3 = fitq_smem_u32(&sm.u.p.B[0][(brow0 + 12) * BR + (chunk << 4)]);
+    // A: 256스레드가 32행(스레드 128개씩 16행)을 동시에 적재한다.
+    const int arow = tid >> 3;  // 0..31
+    const int achunk = tid & 7;
+    const bool a_ok = (m0 + arow < M);
+    const int8_t* a_src = a_ok ? a + (size_t)(m0 + arow) * K + (achunk << 4) + kofs : a;
+    const uint32_t a_dst_base = fitq_smem_u32(&sm.u.p.A[0][0]) + (uint32_t)(arow * AR + (achunk << 4));
+
+    int issue_s = 0;
+    auto issue_next = [&]() {
+        const int slot = issue_s & 1;
+        const uint32_t bstage = (uint32_t)(slot * FitqPlain128SmemM32::B_STAGE_BYTES);
+        fitq_cp_async16_addr(bdst0 + bstage, bvalid0 ? (const void*)bsrc0 : (const void*)u8, bvalid0 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst1 + bstage, bvalid1 ? (const void*)bsrc1 : (const void*)u8, bvalid1 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst2 + bstage, bvalid2 ? (const void*)bsrc2 : (const void*)u8, bvalid2 ? 16u : 0u);
+        fitq_cp_async16_addr(bdst3 + bstage, bvalid3 ? (const void*)bsrc3 : (const void*)u8, bvalid3 ? 16u : 0u);
+        if (bvalid0) bsrc0 += 128;
+        if (bvalid1) bsrc1 += 128;
+        if (bvalid2) bsrc2 += 128;
+        if (bvalid3) bsrc3 += 128;
+        fitq_cp_async16_addr(
+            a_dst_base + (uint32_t)(slot * FitqPlain128SmemM32::A_STAGE_BYTES),
+            a_ok ? (const void*)a_src : (const void*)a, a_ok ? 16u : 0u);
+        if (a_ok) a_src += 128;
+        fitq_cp_commit();
+        issue_s++;
+    };
+
+    if (num > 0) issue_next();
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { acc0[nt][i] = 0; acc1[nt][i] = 0; }
+    for (int it = 0; it < num; ++it) {
+        fitq_cp_wait<0>();
+        __syncthreads();
+        if (it + 1 < num) issue_next();
+        const int slot = it & 1;
+        const int xr0 = warp * 16 + lane_row;
+        uint4* p0 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 0) * BR + (chunk << 4)]);
+        uint4* p1 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 4) * BR + (chunk << 4)]);
+        uint4* p2 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 8) * BR + (chunk << 4)]);
+        uint4* p3 = reinterpret_cast<uint4*>(&sm.u.p.B[slot][(xr0 + 12) * BR + (chunk << 4)]);
+        uint4 v0 = *p0, v1 = *p1, v2 = *p2, v3 = *p3;
+        v0.x ^= 0x80808080u; v0.y ^= 0x80808080u; v0.z ^= 0x80808080u; v0.w ^= 0x80808080u;
+        v1.x ^= 0x80808080u; v1.y ^= 0x80808080u; v1.z ^= 0x80808080u; v1.w ^= 0x80808080u;
+        v2.x ^= 0x80808080u; v2.y ^= 0x80808080u; v2.z ^= 0x80808080u; v2.w ^= 0x80808080u;
+        v3.x ^= 0x80808080u; v3.y ^= 0x80808080u; v3.z ^= 0x80808080u; v3.w ^= 0x80808080u;
+        *p0 = v0; *p1 = v1; *p2 = v2; *p3 = v3;
+        __syncwarp();
+        const int8_t* Ap = &sm.u.p.A[slot][0];
+        const int8_t* Bp = &sm.u.p.B[slot][0];
+#pragma unroll
+        for (int seg = 0; seg < 4; ++seg)
+            fitq_mma_k32_k128_m32(acc0, acc1, Ap, Bp, seg, warp, g, t);
+    }
+}
+
+template <bool WSPLIT>
+__device__ __forceinline__ void fitq_plain8_gemm_main_k128_m32(
+    FitqPlain128SmemM32& sm,
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, int rot_out,
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
+) {
+    const int tid = threadIdx.x;
+    const int n0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 32;
+    int stage_begin = 0;
+    int num = K >> 7;
+    if (WSPLIT) {
+        const int total_stages = K >> 7;
+        const int splits = gridDim.z;
+        stage_begin = (int)(((long long)total_stages * blockIdx.z) / splits);
+        const int stage_end = (int)(((long long)total_stages * (blockIdx.z + 1)) / splits);
+        num = stage_end - stage_begin;
+    }
+    int32_t acc0[2][4], acc1[2][4];
+    fitq_plain8_m32_mainloop(sm, a, amax, sum_a, u8, s_row, M, N, K, n0, m0, stage_begin, num, acc0, acc1);
+    if (WSPLIT) {
+        // split-K: 타일당 splits×4096 int32(MT=1의 2타일분과 같은 용량).
+        int32_t* a0f = reinterpret_cast<int32_t*>(acc0);
+        int32_t* a1f = reinterpret_cast<int32_t*>(acc1);
+        const int tile_id = blockIdx.y * gridDim.x + blockIdx.x;
+        const int splits = gridDim.z;
+        int32_t* ws_tile = workspace + (size_t)tile_id * ((size_t)splits * 4096);
+        int4* ws4 = reinterpret_cast<int4*>(ws_tile + (size_t)blockIdx.z * 4096);
+        ws4[tid] = make_int4(a0f[0], a0f[1], a0f[2], a0f[3]);
+        ws4[256 + tid] = make_int4(a0f[4], a0f[5], a0f[6], a0f[7]);
+        ws4[512 + tid] = make_int4(a1f[0], a1f[1], a1f[2], a1f[3]);
+        ws4[768 + tid] = make_int4(a1f[4], a1f[5], a1f[6], a1f[7]);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t old = atomicAdd(&counters[tile_id], 1u);
+            sm.is_last = (old == (uint32_t)(splits - 1)) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!sm.is_last) return;
+        if (tid == 0) counters[tile_id] = 0u;
+        int4 s0 = make_int4(0, 0, 0, 0), s1 = make_int4(0, 0, 0, 0);
+        int4 s2 = make_int4(0, 0, 0, 0), s3 = make_int4(0, 0, 0, 0);
+        for (int sp = 0; sp < splits; ++sp) {
+            const int4* q4 = reinterpret_cast<const int4*>(ws_tile + (size_t)sp * 4096);
+            const int4 x = __ldcg(&q4[tid]);
+            const int4 y = __ldcg(&q4[256 + tid]);
+            const int4 z = __ldcg(&q4[512 + tid]);
+            const int4 w = __ldcg(&q4[768 + tid]);
+            s0.x += x.x; s0.y += x.y; s0.z += x.z; s0.w += x.w;
+            s1.x += y.x; s1.y += y.y; s1.z += y.z; s1.w += y.w;
+            s2.x += z.x; s2.y += z.y; s2.z += z.z; s2.w += z.w;
+            s3.x += w.x; s3.y += w.y; s3.z += w.z; s3.w += w.w;
+        }
+        a0f[0] = s0.x; a0f[1] = s0.y; a0f[2] = s0.z; a0f[3] = s0.w;
+        a0f[4] = s1.x; a0f[5] = s1.y; a0f[6] = s1.z; a0f[7] = s1.w;
+        a1f[0] = s2.x; a1f[1] = s2.y; a1f[2] = s2.z; a1f[3] = s2.w;
+        a1f[4] = s3.x; a1f[5] = s3.y; a1f[6] = s3.z; a1f[7] = s3.w;
+    }
+    __syncthreads();
+    fitq_epilogue(acc0, sm.u.C, sm.scale, sm.suma, sm.srow, out_signs, out,
+                  M, N, m0, n0, 0, rot_out, tid, true);
+    __syncthreads();
+    fitq_epilogue(acc1, sm.u.C, sm.scale + 16, sm.suma + 16, sm.srow, out_signs, out,
+                  M, N, m0 + 16, n0, 0, rot_out, tid, true);
+}
+
+// ---------------------------------------------------------------------------
+// M=32 단일 타일 노출 커널(rows 17..32). rows<=16은 기존 커널을 그대로 쓴다.
+// 호스트는 gy=1, K%128==0, N%128==0일 때만 호출한다.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void fitq_packed_t4_mma_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, float unit, int rot_out
+) {
+    __shared__ FitqPacked128Smem<0, 2, 2> sm;
+    fitq_packed_gemm_main_k128<0, 2, false, false, 2>(sm, a, amax, sum_a, streams, s_row, out_signs,
+                                                      out, M, N, K, unit, rot_out, nullptr, nullptr,
+                                                      (int)blockIdx.x, 0);
+}
+
+extern "C" __global__ void fitq_packed_t4_mma_splitws_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, float unit, int rot_out,
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
+) {
+    __shared__ FitqPacked128Smem<0, 2, 2> sm;
+    fitq_packed_gemm_main_k128<0, 2, true, false, 2>(sm, a, amax, sum_a, streams, s_row, out_signs,
+                                                     out, M, N, K, unit, rot_out, workspace, counters,
+                                                     (int)blockIdx.x, (int)(blockIdx.y * gridDim.x + blockIdx.x));
+}
+
+extern "C" __global__ void fitq_packed_t4_mma_lmhead_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row,
+    float* __restrict__ out,
+    float* __restrict__ block_max_v,
+    uint32_t* __restrict__ block_max_i,
+    int M, int N, int K, int vocab,
+    float logit_scale, float logit_cap, float unit
+) {
+    __shared__ FitqPacked128Smem<0, 2, 2> sm;
+    FitqLmArgs lm;
+    lm.block_max_v = block_max_v;
+    lm.block_max_i = block_max_i;
+    lm.vocab = vocab;
+    lm.logit_scale = logit_scale;
+    lm.logit_cap = logit_cap;
+    fitq_packed_gemm_main_k128<0, 2, false, true, 2>(sm, a, amax, sum_a, streams, s_row, nullptr, out,
+                                                     M, N, K, unit, 1, nullptr, nullptr,
+                                                     (int)blockIdx.x, 0, lm);
+}
+
+extern "C" __global__ void fitq_plain8_mma_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, int rot_out
+) {
+    __shared__ FitqPlain128SmemM32 sm;
+    fitq_plain8_gemm_main_k128_m32<false>(sm, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out,
+                                          nullptr, nullptr);
+}
+
+extern "C" __global__ void fitq_plain8_mma_splitws_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row, const uint32_t* __restrict__ out_signs,
+    float* __restrict__ out, int M, int N, int K, int rot_out,
+    int32_t* __restrict__ workspace, uint32_t* __restrict__ counters
+) {
+    __shared__ FitqPlain128SmemM32 sm;
+    fitq_plain8_gemm_main_k128_m32<true>(sm, a, amax, sum_a, u8, s_row, out_signs, out, M, N, K, rot_out,
+                                         workspace, counters);
+}
+
+extern "C" __global__ void fitq_plain8_mma_lmhead_m32_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a, const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row,
+    float* __restrict__ out,
+    float* __restrict__ block_max_v,
+    uint32_t* __restrict__ block_max_i,
+    int M, int N, int K, int vocab,
+    float logit_scale, float logit_cap
+) {
+    __shared__ FitqPlain128SmemM32 sm;
+    const int n0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 32;
+    int32_t acc0[2][4], acc1[2][4];
+    fitq_plain8_m32_mainloop(sm, a, amax, sum_a, u8, s_row, M, N, K, n0, m0, 0, K >> 7, acc0, acc1);
+    __syncthreads();
+    FitqLmArgs lm;
+    lm.block_max_v = block_max_v;
+    lm.block_max_i = block_max_i;
+    lm.vocab = vocab;
+    lm.logit_scale = logit_scale;
+    lm.logit_cap = logit_cap;
+    fitq_lmhead_epilogue(acc0, sm.u.C, sm.scale, sm.suma, sm.srow, 0, out, lm, M, N, m0, n0);
+    __syncthreads();
+    fitq_lmhead_epilogue(acc1, sm.u.C, sm.scale + 16, sm.suma + 16, sm.srow, 0, out, lm, M, N, m0 + 16, n0);
+}
+
 extern "C" __global__ void fitq_packed_t4_mma_kernel(
     const int8_t* __restrict__ a, const float* __restrict__ amax,
     const int32_t* __restrict__ sum_a, const uint32_t* __restrict__ streams,
@@ -2250,9 +2674,9 @@ struct FitqGroupArgs {
     FitqGroupDesc d[4];
 };
 
-template <int MODE, int STAGES, bool WSPLIT, bool DRAFT>
+template <int MODE, int STAGES, bool WSPLIT, bool DRAFT, int MT = 1>
 __device__ __forceinline__ void fitq_group_main(const FitqGroupArgs& p) {
-    __shared__ FitqPacked128Smem<MODE, STAGES> sm;
+    __shared__ FitqPacked128Smem<MODE, STAGES, MT> sm;
     const int bx = (int)blockIdx.x;
     FitqGroupDesc d = p.d[0];
     int row = 0;
@@ -2263,7 +2687,7 @@ __device__ __forceinline__ void fitq_group_main(const FitqGroupArgs& p) {
             if (DRAFT) row = j * p.slot_rows;
         }
     }
-    fitq_packed_gemm_main_k128<MODE, STAGES, WSPLIT>(
+    fitq_packed_gemm_main_k128<MODE, STAGES, WSPLIT, false, MT>(
         sm, p.a + row*p.K, p.amax + row, p.sum_a + row, d.streams, d.s_row, d.out_signs, d.out,
         p.M, d.n, p.K, d.unit, d.rot_out, p.workspace, p.counters,
         bx - d.tile_begin, (int)(blockIdx.y * gridDim.x + blockIdx.x));
@@ -2280,6 +2704,13 @@ extern "C" __global__ void fitq_packed_t3_group_kernel(const FitqGroupArgs p) {
 }
 extern "C" __global__ void fitq_packed_t3_group_splitws_kernel(const FitqGroupArgs p) {
     fitq_group_main<3, 2, true, false>(p);
+}
+// M=32 단일 타일 그룹(rows 17..32, 본체 t4 전용). grid=[tiles, 1, splits].
+extern "C" __global__ void fitq_packed_t4_group_m32_kernel(const FitqGroupArgs p) {
+    fitq_group_main<0, 2, false, false, 2>(p);
+}
+extern "C" __global__ void fitq_packed_t4_group_splitws_m32_kernel(const FitqGroupArgs p) {
+    fitq_group_main<0, 2, true, false, 2>(p);
 }
 extern "C" __global__ void fitq_packed_t4_draft_gu_kernel(const FitqGroupArgs p) {
     fitq_group_main<0, 2, false, true>(p);

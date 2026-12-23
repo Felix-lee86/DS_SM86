@@ -849,13 +849,13 @@ extern "C" __global__ void attn_global_nope_i8_kernel(
 }
 
 // ===== Split-KV(FlashDecoding) 검증/디코드 어텐션 =====
-// M=1..16, head_dim=128, GQA 그룹(1..32)에서 KV 시퀀스를 16개 split으로
+// M=1..32, head_dim=128, GQA 그룹(1..32)에서 KV 시퀀스를 16개 split으로
 // 나눠 여러 CTA가 부분 (m_i, l_i, o_i)를 계산하고 리덕션 커널이 합산한다.
 // 한 CTA가 (row, kv_head, split)을 맡고, GQA 그룹의 Q 헤드마다 워프 1개가
 // 같은 KV 셀을 읽어 L1에서 KV 트래픽을 공유한다. 선할당 스크래치 레이아웃은
 // Rust `attn_ref.rs`의 상수와 1:1로 맞춘다.
 
-#define ATTN_SPLITKV_MAX_ROWS 16
+#define ATTN_SPLITKV_MAX_ROWS 32
 #define ATTN_SPLITKV_MAX_Q_HEADS 32
 #define ATTN_SPLITKV_SPLITS 16
 #define ATTN_SPLITKV_MIN_KV_LEN 512
