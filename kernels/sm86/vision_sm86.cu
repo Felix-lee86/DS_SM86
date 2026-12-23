@@ -1,7 +1,9 @@
 // Muse-Glimmer 비전 ViT(50층) + 프로젝터 sm_86 보조 커널.
 //
 // GEMM은 cuBLAS(BF16, FP32 누산)가 담당하고, 이 파일은 그 사이의 원소 단위 연산만 둔다.
-// residual `x`는 항상 FP32. 모든 커널은 로컬 메모리 spill/stack 0 B를 목표로 한다.
+// residual `x`와 모든 GEMM 출력은 FP32. GEMM 입력 활성화는 BF16 hi/lo 2항 분할
+// (a = hi + lo, 행 [0,n)=hi, [n,2n)=lo)로 반올림 오차를 ~2^-17까지 줄이고,
+// GEMM(m=2n) 결과의 두 행 블록을 후속 커널이 합산한다. 모든 커널은 spill/stack 0 B.
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -13,10 +15,10 @@ __device__ __forceinline__ float vis_bf(const __nv_bfloat16 v) { return __bfloat
 
 // ---------------------------------------------------------------- LayerNorm
 // 행당 1 블록(256 스레드), 스레드당 6원소(cols = 1536 고정). FP32 2-pass.
-template <typename OutT>
+// out_lo == nullptr 이면 FP32 출력(out_hi를 float*로 사용), 아니면 BF16 hi/lo 분할 출력.
 __device__ __forceinline__ void vis_layernorm_body(
     const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-    const __nv_bfloat16* __restrict__ b, OutT* __restrict__ out, float eps) {
+    const __nv_bfloat16* __restrict__ b, void* out_hi, __nv_bfloat16* out_lo, float eps) {
   __shared__ float red[8];
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -51,73 +53,81 @@ __device__ __forceinline__ void vis_layernorm_body(
 #pragma unroll
   for (int i = 0; i < 8; ++i) qt += red[i];
   const float rstd = rsqrtf(qt * (1.0f / VIS_HIDDEN) + eps);
-  OutT* orow = out + (size_t)row * VIS_HIDDEN;
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
     const int c = tid + i * 256;
     const float y = (v[i] - mean) * rstd * vis_bf(w[c]) + vis_bf(b[c]);
-    if constexpr (sizeof(OutT) == 4) {
-      orow[c] = y;
+    const size_t o = (size_t)row * VIS_HIDDEN + c;
+    if (out_lo == nullptr) {
+      reinterpret_cast<float*>(out_hi)[o] = y;
     } else {
-      orow[c] = __float2bfloat16_rn(y);
+      const __nv_bfloat16 hi = __float2bfloat16_rn(y);
+      reinterpret_cast<__nv_bfloat16*>(out_hi)[o] = hi;
+      out_lo[o] = __float2bfloat16_rn(y - __bfloat162float(hi));
     }
   }
 }
 
+// BF16 hi/lo 분할 출력(GEMM 입력용): hi=out_hi, lo=out_lo.
 extern "C" __global__ void vision_layernorm_f32_to_bf16_kernel(
-    const float* x, const __nv_bfloat16* w, const __nv_bfloat16* b, __nv_bfloat16* out,
-    float eps) {
-  vis_layernorm_body<__nv_bfloat16>(x, w, b, out, eps);
+    const float* x, const __nv_bfloat16* w, const __nv_bfloat16* b, __nv_bfloat16* out_hi,
+    __nv_bfloat16* out_lo, float eps) {
+  vis_layernorm_body(x, w, b, out_hi, out_lo, eps);
 }
 
 // ln_pre 전용: FP32 → FP32(residual 스트림 시작값).
 extern "C" __global__ void vision_layernorm_f32_to_f32_kernel(
     const float* x, const __nv_bfloat16* w, const __nv_bfloat16* b, float* out, float eps) {
-  vis_layernorm_body<float>(x, w, b, out, eps);
+  vis_layernorm_body(x, w, b, out, nullptr, eps);
 }
 
 // ------------------------------------------------------------ 바이어스/residual
-// x[r,c] = bf16(x) + bias[c]  (BF16 in-place, cols 임의)
-extern "C" __global__ void vision_add_bias_bf16_kernel(
-    __nv_bfloat16* x, const __nv_bfloat16* bias, int rows, int cols) {
+// GEMM(m=2n) 출력 c[2n, cols]의 hi/lo 블록 합산 + 바이어스: c[r] = c[r] + c[n+r] + bias (in-place).
+extern "C" __global__ void vision_add_bias_split_f32_kernel(
+    float* c, const __nv_bfloat16* bias, int rows, int cols) {
   const size_t total = (size_t)rows * cols;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (size_t)gridDim.x * blockDim.x) {
-    const int c = (int)(i % cols);
-    x[i] = __float2bfloat16_rn(vis_bf(x[i]) + vis_bf(bias[c]));
+    float v = c[i] + c[i + total];
+    if (bias != nullptr) v += vis_bf(bias[(int)(i % cols)]);
+    c[i] = v;
   }
 }
 
-// x_f32[r,c] += y_f32[r,c] + (bias ? bias[c] : 0)   (residual 가산, FP32)
+// x_f32[r,c] += y[r,c] (+ y[rows+r,c] if split) + (bias ? bias[c] : 0)   (residual 가산, FP32)
 extern "C" __global__ void vision_add_bias_residual_f32_kernel(
-    float* x, const float* y, const __nv_bfloat16* bias, int rows, int cols) {
+    float* x, const float* y, const __nv_bfloat16* bias, int rows, int cols, int split) {
   const size_t total = (size_t)rows * cols;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (size_t)gridDim.x * blockDim.x) {
     float add = y[i];
+    if (split) add += y[i + total];
     if (bias != nullptr) add += vis_bf(bias[(int)(i % cols)]);
     x[i] += add;
   }
 }
 
-// x_bf16 = gelu_erf(x_bf16 + bias)   (bias == nullptr 허용, BF16 in-place)
+// g = gelu_erf(c[r] + c[rows+r] + bias) → BF16 hi/lo (out_hi[r], out_lo[r]). bias == nullptr 허용.
 extern "C" __global__ void vision_add_bias_gelu_erf_bf16_kernel(
-    __nv_bfloat16* x, const __nv_bfloat16* bias, int rows, int cols) {
+    const float* c, const __nv_bfloat16* bias, __nv_bfloat16* out_hi, __nv_bfloat16* out_lo,
+    int rows, int cols) {
   const size_t total = (size_t)rows * cols;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (size_t)gridDim.x * blockDim.x) {
-    float v = vis_bf(x[i]);
+    float v = c[i] + c[i + total];
     if (bias != nullptr) v += vis_bf(bias[(int)(i % cols)]);
     const float g = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f));
-    x[i] = __float2bfloat16_rn(g);
+    const __nv_bfloat16 hi = __float2bfloat16_rn(g);
+    out_hi[i] = hi;
+    out_lo[i] = __float2bfloat16_rn(g - __bfloat162float(hi));
   }
 }
 
 // -------------------------------------------------------------------- RoPE
-// qkv[n, 3*1536] (BF16) 의 q, k 구간에 2D RoPE(rotate_half, 짝 (i, i+48))를 in-place 적용.
+// qkv[n, 3*1536] (FP32, 행 stride = 4608) 의 q, k 구간에 2D RoPE(rotate_half, 짝 (i, i+48))를 in-place 적용.
 // i in 0..24: pos_w * inv_freq[i], i in 24..48: pos_h * inv_freq[i-24]. pos는 1-indexed.
 extern "C" __global__ void vision_rope_2d_bf16_kernel(
-    __nv_bfloat16* qkv, const int* pos_w, const int* pos_h, int n) {
+    float* qkv, const int* pos_w, const int* pos_h, int n) {
   const int total = n * VIS_HEADS * 48 * 2;  // (row, head, i, q/k)
   for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += gridDim.x * blockDim.x) {
     const int i = t % 48;
@@ -134,12 +144,11 @@ extern "C" __global__ void vision_rope_2d_bf16_kernel(
     rr = fmaf(-kq, -1.7484556000744883e-07f, rr);
     float sn, cs;
     __sincosf(rr, &sn, &cs);
-    __nv_bfloat16* p = qkv + (size_t)row * (3 * VIS_HIDDEN) + which * VIS_HIDDEN +
-                       head * VIS_HEAD_DIM;
-    const float a = vis_bf(p[i]);
-    const float b = vis_bf(p[i + 48]);
-    p[i] = __float2bfloat16_rn(a * cs - b * sn);
-    p[i + 48] = __float2bfloat16_rn(b * cs + a * sn);
+    float* p = qkv + (size_t)row * (3 * VIS_HIDDEN) + which * VIS_HIDDEN + head * VIS_HEAD_DIM;
+    const float a = p[i];
+    const float b = p[i + 48];
+    p[i] = a * cs - b * sn;
+    p[i + 48] = b * cs + a * sn;
   }
 }
 
@@ -147,10 +156,11 @@ extern "C" __global__ void vision_rope_2d_bf16_kernel(
 // 워프 1개 = (쿼리 행, 헤드) 1개. 키 32개씩 타일: lane j가 키 j의 전체 96차원 내적을 계산하고,
 // 워프 shuffle로 online softmax(FP32) 후 P·V는 lane이 출력 3차원(lane, lane+32, lane+64)을 담당.
 // row_range[r] = {key_start, key_end}(sp 정렬 기준, window는 연속 슬라이스).
-// qkv: [n, 4608] BF16 (q|k|v), out: [n, 1536] BF16.
+// qkv: [n, 4608] FP32 (q|k|v), 출력: BF16 hi/lo (out_hi[r], out_lo[r]; GEMM 입력).
 extern "C" __global__ void vision_attn_bf16_kernel(
-    const __nv_bfloat16* __restrict__ qkv, const int2* __restrict__ row_range,
-    __nv_bfloat16* __restrict__ out, int n, float scale_log2e) {
+    const float* __restrict__ qkv, const int2* __restrict__ row_range,
+    __nv_bfloat16* __restrict__ out_hi, __nv_bfloat16* __restrict__ out_lo, int n,
+    float scale_log2e) {
   __shared__ __align__(16) float qs[4][VIS_HEAD_DIM];
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -160,8 +170,8 @@ extern "C" __global__ void vision_attn_bf16_kernel(
   const int head = item % VIS_HEADS;
   const int2 rg = row_range[row];
   const size_t stride = 3 * VIS_HIDDEN;
-  const __nv_bfloat16* qp = qkv + (size_t)row * stride + head * VIS_HEAD_DIM;
-  for (int d = lane; d < VIS_HEAD_DIM; d += 32) qs[warp][d] = vis_bf(qp[d]) * scale_log2e;
+  const float* qp = qkv + (size_t)row * stride + head * VIS_HEAD_DIM;
+  for (int d = lane; d < VIS_HEAD_DIM; d += 32) qs[warp][d] = qp[d] * scale_log2e;
   __syncwarp();
 
   float m = -INFINITY, l = 0.f;
@@ -170,21 +180,14 @@ extern "C" __global__ void vision_attn_bf16_kernel(
     const int kj = t0 + lane;
     float s = -INFINITY;
     if (kj < rg.y) {
-      const uint4* kp = reinterpret_cast<const uint4*>(qkv + (size_t)kj * stride + VIS_HIDDEN +
-                                                       head * VIS_HEAD_DIM);
+      const float4* kp =
+          reinterpret_cast<const float4*>(qkv + (size_t)kj * stride + VIS_HIDDEN + head * VIS_HEAD_DIM);
       float acc = 0.f;
 #pragma unroll
-      for (int c = 0; c < VIS_HEAD_DIM / 8; ++c) {
-        const uint4 u = kp[c];
-        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&u);
-        const float4 qa = *reinterpret_cast<const float4*>(&qs[warp][c * 8]);
-        const float4 qb = *reinterpret_cast<const float4*>(&qs[warp][c * 8 + 4]);
-        const float2 f0 = __bfloat1622float2(h2[0]);
-        const float2 f1 = __bfloat1622float2(h2[1]);
-        const float2 f2 = __bfloat1622float2(h2[2]);
-        const float2 f3 = __bfloat1622float2(h2[3]);
-        acc += f0.x * qa.x + f0.y * qa.y + f1.x * qa.z + f1.y * qa.w;
-        acc += f2.x * qb.x + f2.y * qb.y + f3.x * qb.z + f3.y * qb.w;
+      for (int c = 0; c < VIS_HEAD_DIM / 4; ++c) {
+        const float4 kv = kp[c];
+        const float4 qa = *reinterpret_cast<const float4*>(&qs[warp][c * 4]);
+        acc += kv.x * qa.x + kv.y * qa.y + kv.z * qa.z + kv.w * qa.w;
       }
       s = acc;
     }
@@ -203,20 +206,26 @@ extern "C" __global__ void vision_attn_bf16_kernel(
     a2 *= corr;
     m = m_new;
     const int cnt = min(32, rg.y - t0);
-    const __nv_bfloat16* vbase = qkv + 2 * VIS_HIDDEN + head * VIS_HEAD_DIM;
+    const float* vbase = qkv + 2 * VIS_HIDDEN + head * VIS_HEAD_DIM;
     for (int j = 0; j < cnt; ++j) {
       const float pj = __shfl_sync(0xffffffffu, p, j);
-      const __nv_bfloat16* vp = vbase + (size_t)(t0 + j) * stride;
-      a0 += pj * vis_bf(vp[lane]);
-      a1 += pj * vis_bf(vp[lane + 32]);
-      a2 += pj * vis_bf(vp[lane + 64]);
+      const float* vp = vbase + (size_t)(t0 + j) * stride;
+      a0 += pj * vp[lane];
+      a1 += pj * vp[lane + 32];
+      a2 += pj * vp[lane + 64];
     }
   }
   const float inv = 1.0f / l;
-  __nv_bfloat16* op = out + (size_t)row * VIS_HIDDEN + head * VIS_HEAD_DIM;
-  op[lane] = __float2bfloat16_rn(a0 * inv);
-  op[lane + 32] = __float2bfloat16_rn(a1 * inv);
-  op[lane + 64] = __float2bfloat16_rn(a2 * inv);
+  const size_t o = (size_t)row * VIS_HIDDEN + head * VIS_HEAD_DIM;
+  const float r0 = a0 * inv, r1 = a1 * inv, r2 = a2 * inv;
+  const __nv_bfloat16 h0 = __float2bfloat16_rn(r0), h1 = __float2bfloat16_rn(r1),
+                      h2 = __float2bfloat16_rn(r2);
+  out_hi[o + lane] = h0;
+  out_hi[o + lane + 32] = h1;
+  out_hi[o + lane + 64] = h2;
+  out_lo[o + lane] = __float2bfloat16_rn(r0 - __bfloat162float(h0));
+  out_lo[o + lane + 32] = __float2bfloat16_rn(r1 - __bfloat162float(h1));
+  out_lo[o + lane + 64] = __float2bfloat16_rn(r2 - __bfloat162float(h2));
 }
 
 // ---------------------------------------------------------------- 재배열

@@ -673,14 +673,25 @@ pub fn preprocess_rgb_patches(
 }
 
 // ------------------------------------------------------------- 스크래치 배치
+/// MLP 행 청크 크기(활성화 스크래치 상한 제어).
+const MLP_CHUNK: usize = 512;
+
 #[derive(Debug, Clone, Copy)]
 struct ActLayout {
     x: u64,
     xtmp: u64,
+    /// BF16 hi/lo `[2n,1536]`(GEMM 입력).
     h: u64,
+    /// FP32 `[2n,4608]`(GEMM 출력 → hi/lo 합산 후 앞 n행이 qkv).
     qkv: u64,
+    /// BF16 hi/lo `[2n,1536]`(어텐션 출력).
     attn: u64,
-    fc1: u64,
+    /// FP32 `[2ch,8960]`(MLP fc1 GEMM 출력 / 프로젝터 GEMM 출력 공용).
+    mlp_c: u64,
+    mlp_c_bytes: u64,
+    /// BF16 hi/lo `[2ch,8960]`(gelu 출력).
+    mlp_a: u64,
+    /// FP32 `[2n,1536]`(GEMM 출력; 시작 시 pos_emb 임시 보관).
     y: u64,
     patches: u64,
     sp_perm: u64,
@@ -690,7 +701,6 @@ struct ActLayout {
     pos_h: u64,
     rr_win: u64,
     rr_glob: u64,
-    proj_out: u64,
     total: u64,
 }
 
@@ -701,14 +711,16 @@ fn act_layout(base: u64, n: usize) -> ActLayout {
         cur += align256(bytes) as u64;
         o
     };
-    let n_out = n / 4;
+    let ch = n.min(MLP_CHUNK);
     let x = take(n * VISION_HIDDEN * 4);
     let xtmp = take(n * VISION_HIDDEN * 4);
-    let h = take(n * VISION_HIDDEN * 2);
-    let qkv = take(n * 3 * VISION_HIDDEN * 2);
-    let attn = take(n * VISION_HIDDEN * 2);
-    let fc1 = take(n * VISION_INTER * 2);
-    let y = take(n * VISION_HIDDEN * 4);
+    let h = take(2 * n * VISION_HIDDEN * 2);
+    let qkv = take(2 * n * 3 * VISION_HIDDEN * 4);
+    let attn = take(2 * n * VISION_HIDDEN * 2);
+    let mlp_c_bytes = (2 * ch * VISION_INTER * 4) as u64;
+    let mlp_c = take(mlp_c_bytes as usize);
+    let mlp_a = take(2 * ch * VISION_INTER * 2);
+    let y = take(2 * n * VISION_HIDDEN * 4);
     let patches = take(n * VISION_PATCH_K_PAD * 2);
     let sp_perm = take(n * 4);
     let inv_perm = take(n * 4);
@@ -717,14 +729,15 @@ fn act_layout(base: u64, n: usize) -> ActLayout {
     let pos_h = take(n * 4);
     let rr_win = take(n * 8);
     let rr_glob = take(n * 8);
-    let proj_out = take(n_out * VISION_OUT_DIM * 4);
     ActLayout {
         x,
         xtmp,
         h,
         qkv,
         attn,
-        fc1,
+        mlp_c,
+        mlp_c_bytes,
+        mlp_a,
         y,
         patches,
         sp_perm,
@@ -734,7 +747,6 @@ fn act_layout(base: u64, n: usize) -> ActLayout {
         pos_h,
         rr_win,
         rr_glob,
-        proj_out,
         total: cur,
     }
 }
@@ -937,7 +949,7 @@ impl<'d> VisionExecutor<'d> {
         let m = &self.module;
         let f_ln_bf = m.function("vision_layernorm_f32_to_bf16_kernel")?;
         let f_ln_f32 = m.function("vision_layernorm_f32_to_f32_kernel")?;
-        let f_bias = m.function("vision_add_bias_bf16_kernel")?;
+        let f_bias = m.function("vision_add_bias_split_f32_kernel")?;
         let f_res = m.function("vision_add_bias_residual_f32_kernel")?;
         let f_gelu = m.function("vision_add_bias_gelu_erf_bf16_kernel")?;
         let f_rope = m.function("vision_rope_2d_bf16_kernel")?;
@@ -974,7 +986,10 @@ impl<'d> VisionExecutor<'d> {
 
         let (rows_i, hid_i) = (n as i32, VISION_HIDDEN as i32);
         let eps = VISION_LN_EPS;
+        let hidden_bytes = (VISION_HIDDEN * 4) as u64; // FP32 행 바이트
+        let hl_bytes = (VISION_HIDDEN * 2) as u64; // BF16 행 바이트
         unsafe {
+            // 패치 임베딩은 BF16 단일 GEMM(입력 pre-rounding 영향은 레이어 0 탭으로 확인).
             self.gemm(
                 n,
                 VISION_HIDDEN,
@@ -985,13 +1000,14 @@ impl<'d> VisionExecutor<'d> {
                 true,
             )?;
             let null_bias = 0u64;
+            let zero = 0i32;
             let (x, y, xtmp) = (lay.x, lay.y, lay.xtmp);
             launch(
                 &f_res,
                 grid_for(n * VISION_HIDDEN, 256),
                 256,
                 &self.compute,
-                &mut kargs!(x, y, null_bias, rows_i, hid_i),
+                &mut kargs!(x, y, null_bias, rows_i, hid_i, zero),
             )?;
             let sp = lay.sp_perm;
             launch(
@@ -1018,6 +1034,7 @@ impl<'d> VisionExecutor<'d> {
         let scale_log2e = (1.0f32 / (VISION_HEAD_DIM as f32).sqrt()) * std::f32::consts::LOG2_E;
         let (n_i, qkv_cols) = (n as i32, (3 * VISION_HIDDEN) as i32);
         let inter_i = VISION_INTER as i32;
+        let one = 1i32;
         let mut after_layer0 = Vec::new();
         let mut after_layer49 = Vec::new();
         for il in 0..VISION_LAYERS {
@@ -1027,12 +1044,13 @@ impl<'d> VisionExecutor<'d> {
             let is_global = il == VISION_LAYERS - 1 || (il + 1) % 4 == 0;
             let rr = if is_global { lay.rr_glob } else { lay.rr_win };
             unsafe {
-                let (x, h, qkv, attn, fc1, y) =
-                    (lay.x, lay.h, lay.qkv, lay.attn, lay.fc1, lay.y);
+                let (x, qkv, y) = (lay.x, lay.qkv, lay.y);
+                let (h_hi, h_lo) = (lay.h, lay.h + (n as u64) * hl_bytes);
+                let (a_hi, a_lo) = (lay.attn, lay.attn + (n as u64) * hl_bytes);
                 // 어텐션 블록.
                 let (nw, nb) = (w + lp.n1_w as u64, w + lp.n1_b as u64);
-                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h, eps))?;
-                self.gemm(n, 3 * VISION_HIDDEN, VISION_HIDDEN, h, w + lp.qkv_w as u64, qkv, false)?;
+                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h_hi, h_lo, eps))?;
+                self.gemm(2 * n, 3 * VISION_HIDDEN, VISION_HIDDEN, lay.h, w + lp.qkv_w as u64, qkv, true)?;
                 let qb = w + lp.qkv_b as u64;
                 launch(
                     &f_bias,
@@ -1054,38 +1072,51 @@ impl<'d> VisionExecutor<'d> {
                     (n * VISION_HEADS).div_ceil(4) as u32,
                     128,
                     &self.compute,
-                    &mut kargs!(qkv, rr, attn, n_i, scale_log2e),
+                    &mut kargs!(qkv, rr, a_hi, a_lo, n_i, scale_log2e),
                 )?;
-                self.gemm(n, VISION_HIDDEN, VISION_HIDDEN, attn, w + lp.proj_w as u64, y, true)?;
+                self.gemm(2 * n, VISION_HIDDEN, VISION_HIDDEN, lay.attn, w + lp.proj_w as u64, y, true)?;
                 let pb = w + lp.proj_b as u64;
                 launch(
                     &f_res,
                     grid_for(n * VISION_HIDDEN, 256),
                     256,
                     &self.compute,
-                    &mut kargs!(x, y, pb, rows_i, hid_i),
+                    &mut kargs!(x, y, pb, rows_i, hid_i, one),
                 )?;
-                // MLP 블록.
-                let (nw, nb) = (w + lp.n2_w as u64, w + lp.n2_b as u64);
-                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h, eps))?;
-                self.gemm(n, VISION_INTER, VISION_HIDDEN, h, w + lp.fc1_w as u64, fc1, false)?;
-                let b1 = w + lp.fc1_b as u64;
-                launch(
-                    &f_gelu,
-                    grid_for(n * VISION_INTER, 256),
-                    256,
-                    &self.compute,
-                    &mut kargs!(fc1, b1, rows_i, inter_i),
-                )?;
-                self.gemm(n, VISION_HIDDEN, VISION_INTER, fc1, w + lp.fc2_w as u64, y, true)?;
-                let b2 = w + lp.fc2_b as u64;
-                launch(
-                    &f_res,
-                    grid_for(n * VISION_HIDDEN, 256),
-                    256,
-                    &self.compute,
-                    &mut kargs!(x, y, b2, rows_i, hid_i),
-                )?;
+                // MLP 블록(행 청크).
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let cr = (n - r0).min(MLP_CHUNK);
+                    let cr_i = cr as i32;
+                    let xc = lay.x + r0 as u64 * hidden_bytes;
+                    let (c_hi, c_lo) = (lay.h, lay.h + cr as u64 * hl_bytes);
+                    let (nw, nb) = (w + lp.n2_w as u64, w + lp.n2_b as u64);
+                    launch(&f_ln_bf, cr as u32, 256, &self.compute, &mut kargs!(xc, nw, nb, c_hi, c_lo, eps))?;
+                    let cbuf = lay.mlp_c;
+                    self.gemm(2 * cr, VISION_INTER, VISION_HIDDEN, lay.h, w + lp.fc1_w as u64, cbuf, true)?;
+                    let b1 = w + lp.fc1_b as u64;
+                    let (g_hi, g_lo) = (
+                        lay.mlp_a,
+                        lay.mlp_a + (cr * VISION_INTER * 2) as u64,
+                    );
+                    launch(
+                        &f_gelu,
+                        grid_for(cr * VISION_INTER, 256),
+                        256,
+                        &self.compute,
+                        &mut kargs!(cbuf, b1, g_hi, g_lo, cr_i, inter_i),
+                    )?;
+                    self.gemm(2 * cr, VISION_HIDDEN, VISION_INTER, lay.mlp_a, w + lp.fc2_w as u64, y, true)?;
+                    let b2 = w + lp.fc2_b as u64;
+                    launch(
+                        &f_res,
+                        grid_for(cr * VISION_HIDDEN, 256),
+                        256,
+                        &self.compute,
+                        &mut kargs!(xc, y, b2, cr_i, hid_i, one),
+                    )?;
+                    r0 += cr;
+                }
             }
             if capture_taps && (il == 0 || il == VISION_LAYERS - 1) {
                 let mut v = vec![0f32; n * VISION_HIDDEN];
@@ -1121,13 +1152,25 @@ impl<'d> VisionExecutor<'d> {
             )?;
         }
 
-        // --- ln_post 직전 inv_perm → ln_post → 2×2 Pixel-Shuffle → 프로젝터.
+        // --- inv_perm → ln_post → 2×2 Pixel-Shuffle → 프로젝터(전 GEMM FP32 출력, 입력 hi/lo 분할).
         let (nout_i, adapter_i, out_i) = (n_out as i32, VISION_ADAPTER as i32, VISION_OUT_DIM as i32);
-        let enc = lay.qkv;
-        let a1 = lay.fc1;
-        let a2 = lay.fc1 + align256(n_out * VISION_ADAPTER * 2) as u64;
+        let need_c = (2 * n_out * VISION_OUT_DIM * 4) as u64;
+        if need_c > lay.mlp_c_bytes {
+            return Err(VisionError::Scratch(format!(
+                "프로젝터 FP32 출력 {need_c} B > MLP 청크 버퍼 {} B",
+                lay.mlp_c_bytes
+            )));
+        }
+        let enc_hi = lay.qkv;
+        let enc_lo = enc_hi + (n_out * VISION_SHUFFLED * 2) as u64;
+        let a1_hi = enc_lo + (n_out * VISION_SHUFFLED * 2) as u64;
+        let a1_lo = a1_hi + (n_out * VISION_ADAPTER * 2) as u64;
+        let a2_hi = a1_lo + (n_out * VISION_ADAPTER * 2) as u64;
+        let a2_lo = a2_hi + (n_out * VISION_ADAPTER * 2) as u64;
+        let cbuf = lay.mlp_c;
         unsafe {
-            let (x, xtmp, h) = (lay.x, lay.xtmp, lay.h);
+            let (x, xtmp) = (lay.x, lay.xtmp);
+            let (h_hi, h_lo) = (lay.h, lay.h + (n as u64) * hl_bytes);
             let inv = lay.inv_perm;
             launch(
                 &f_gather,
@@ -1140,25 +1183,27 @@ impl<'d> VisionExecutor<'d> {
                 misc_ptr + MISC_LNPOST_W as u64,
                 misc_ptr + MISC_LNPOST_B as u64,
             );
-            launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(xtmp, lw, lb, h, eps))?;
+            launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(xtmp, lw, lb, h_hi, h_lo, eps))?;
             let ds = lay.ds_perm;
-            launch(
-                &f_shuffle,
-                grid_for(n_out * 4 * VISION_HIDDEN, 256),
-                256,
-                &self.compute,
-                &mut kargs!(h, ds, enc, nout_i),
-            )?;
+            for (src, dst) in [(h_hi, enc_hi), (h_lo, enc_lo)] {
+                launch(
+                    &f_shuffle,
+                    grid_for(n_out * 4 * VISION_HIDDEN, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(src, ds, dst, nout_i),
+                )?;
+            }
             let null_bias = 0u64;
             // fc1: [n_out,6144] → [n_out,4096] + GELU.
             self.compute.wait_event(&ev_copy[0])?;
-            self.gemm(n_out, VISION_ADAPTER, VISION_SHUFFLED, enc, slot_ptr[0], a1, false)?;
+            self.gemm(2 * n_out, VISION_ADAPTER, VISION_SHUFFLED, enc_hi, slot_ptr[0], cbuf, true)?;
             launch(
                 &f_gelu,
                 grid_for(n_out * VISION_ADAPTER, 256),
                 256,
                 &self.compute,
-                &mut kargs!(a1, null_bias, nout_i, adapter_i),
+                &mut kargs!(cbuf, null_bias, a1_hi, a1_lo, nout_i, adapter_i),
             )?;
             ev_comp[0].record(&self.compute)?;
             self.stage_and_copy(
@@ -1170,30 +1215,33 @@ impl<'d> VisionExecutor<'d> {
             )?;
             // fc2: 4096 → 4096 + GELU.
             self.compute.wait_event(&ev_copy[1])?;
-            self.gemm(n_out, VISION_ADAPTER, VISION_ADAPTER, a1, slot_ptr[1], a2, false)?;
+            self.gemm(2 * n_out, VISION_ADAPTER, VISION_ADAPTER, a1_hi, slot_ptr[1], cbuf, true)?;
             launch(
                 &f_gelu,
                 grid_for(n_out * VISION_ADAPTER, 256),
                 256,
                 &self.compute,
-                &mut kargs!(a2, null_bias, nout_i, adapter_i),
+                &mut kargs!(cbuf, null_bias, a2_hi, a2_lo, nout_i, adapter_i),
             )?;
-            // proj: 4096 → 6656(FP32).
+            // proj: 4096 → 6656(FP32), hi/lo 합산.
             self.compute.wait_event(&ev_copy[0])?;
-            self.gemm(n_out, VISION_OUT_DIM, VISION_ADAPTER, a2, slot_ptr[0], lay.proj_out, true)?;
+            self.gemm(2 * n_out, VISION_OUT_DIM, VISION_ADAPTER, a2_hi, slot_ptr[0], cbuf, true)?;
+            launch(
+                &f_bias,
+                grid_for(n_out * VISION_OUT_DIM, 256),
+                256,
+                &self.compute,
+                &mut kargs!(cbuf, null_bias, nout_i, out_i),
+            )?;
         }
         self.compute.synchronize()?;
         self.copy.synchronize()?;
 
         let mut projected = vec![0f32; n_out * VISION_OUT_DIM];
-        self.driver.memcpy_d2h_async_at(
-            as_bytes_f32_mut(&mut projected),
-            lay.proj_out,
-            &self.compute,
-        )?;
+        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected), lay.mlp_c, &self.compute)?;
         self.compute.synchronize()?;
         unsafe {
-            let (p, eps_rms) = (lay.proj_out, VISION_LN_EPS);
+            let (p, eps_rms) = (lay.mlp_c, VISION_LN_EPS);
             launch(
                 &f_rms,
                 n_out as u32,
@@ -1203,11 +1251,7 @@ impl<'d> VisionExecutor<'d> {
             )?;
         }
         let mut projected_norm = vec![0f32; n_out * VISION_OUT_DIM];
-        self.driver.memcpy_d2h_async_at(
-            as_bytes_f32_mut(&mut projected_norm),
-            lay.proj_out,
-            &self.compute,
-        )?;
+        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected_norm), lay.mlp_c, &self.compute)?;
         self.compute.synchronize()?;
         Ok(VisionOutput {
             n_out,
