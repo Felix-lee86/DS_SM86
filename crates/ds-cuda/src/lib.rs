@@ -9,6 +9,7 @@
 //! - [`driver`]: `libloading` 기반 CUDA Driver API 동적 래퍼와 RAII 자원 관리.
 //! - [`fitq_weights`]: FITQ(`.fitq`) 가중치 VRAM 로더.
 //! - [`muse_gpu_exec`]: FITQ Muse-Glimmer 1.5 GPU 커널 디스패치·DFlash2 드래프터.
+//! - [`vision`]: Muse-Glimmer 비전 ViT 제로-VRAM 스트리밍 인코더.
 //! - [`embed_ref`]: BF16 임베딩 룩업 + LM-Head GEMV + 샘플링 CPU 참조.
 
 pub mod attn_ref;
@@ -24,6 +25,7 @@ pub mod gpu_worker;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
 pub mod ops_ref;
+pub mod vision;
 
 pub use attn_ref::{
     attn_global_nope_i8_launch, attn_global_nope_i8_ref,

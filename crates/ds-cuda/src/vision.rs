@@ -1,0 +1,1400 @@
+//! Muse-Glimmer 비전(ViT 50층 + 3층 프로젝터) 제로-VRAM 스트리밍 인코더.
+//!
+//! - 가중치는 호스트 Pinned 메모리에만 상주한다(`VisionWeights`, 상주 VRAM 0 B).
+//! - 실행기(`VisionExecutor`)는 호출자가 넘긴 **기존 프리필 스크래치** 안에서만
+//!   활성화와 레이어 가중치 Ping-Pong 슬롯 2개를 사용한다(별도 H2D 스트림으로 오버랩).
+//! - residual `x`는 FP32, GEMM은 cuBLAS BF16(FP32 누산), 요소 연산은 `vision_sm86.cu`.
+//!
+//! 수치 스펙은 `/tmp/vision_golden/README.md`(Stage 1 골든)를 따른다.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::cublas_bf16::{CublasBf16, CublasBf16Error};
+use crate::driver::{CudaDriver, CudaError, CudaFunc, CudaModule, CudaStream, PinnedBuf};
+use crate::ops_ref::{bf16_to_f32, f32_to_bf16_rne};
+
+// ------------------------------------------------------------------ 상수
+pub const VISION_HIDDEN: usize = 1536;
+pub const VISION_INTER: usize = 8960;
+pub const VISION_LAYERS: usize = 50;
+pub const VISION_HEADS: usize = 16;
+pub const VISION_HEAD_DIM: usize = 96;
+pub const VISION_PATCH: usize = 14;
+/// `C=3 × 14 × 14`(temporal 2개 합산 후).
+pub const VISION_PATCH_K: usize = 588;
+/// cuBLAS 16B 정렬을 위해 0 패딩한 K.
+pub const VISION_PATCH_K_PAD: usize = 592;
+pub const VISION_POS_SIDE: usize = 32;
+pub const VISION_WINDOW: usize = 32;
+pub const VISION_SHUFFLED: usize = 6144;
+pub const VISION_ADAPTER: usize = 4096;
+pub const VISION_OUT_DIM: usize = 6656;
+pub const VISION_LN_EPS: f32 = 1e-5;
+pub const VISION_MERGE_UNIT: usize = 28;
+/// 스크래치 최소 요구(프리필 스크래치 규격).
+pub const VISION_MIN_SCRATCH_BYTES: u64 = 312 << 20;
+
+/// 입력 정규화(평균/표준편차). 골든 레퍼런스는 ImageNet 값을 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisionNorm {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl VisionNorm {
+    /// Stage 1 골든(`ref_vision.py`)이 사용한 ImageNet 정규화.
+    pub const IMAGENET: Self = Self {
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+    };
+    /// `(p/255 - 0.5)/0.5`.
+    pub const HALF: Self = Self {
+        mean: [0.5; 3],
+        std: [0.5; 3],
+    };
+}
+
+// ------------------------------------------------------------------ 오류
+#[derive(Debug)]
+pub enum VisionError {
+    Cuda(CudaError),
+    Cublas(CublasBf16Error),
+    Io(std::io::Error),
+    Format(String),
+    Scratch(String),
+}
+
+impl std::fmt::Display for VisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cuda(e) => write!(f, "비전 CUDA 오류: {e}"),
+            Self::Cublas(e) => write!(f, "비전 cuBLAS 오류: {e}"),
+            Self::Io(e) => write!(f, "비전 I/O 오류: {e}"),
+            Self::Format(m) => write!(f, "비전 포맷 오류: {m}"),
+            Self::Scratch(m) => write!(f, "비전 스크래치 오류: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for VisionError {}
+
+impl From<CudaError> for VisionError {
+    fn from(e: CudaError) -> Self {
+        Self::Cuda(e)
+    }
+}
+impl From<CublasBf16Error> for VisionError {
+    fn from(e: CublasBf16Error) -> Self {
+        Self::Cublas(e)
+    }
+}
+impl From<std::io::Error> for VisionError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+pub type VisionResult<T> = Result<T, VisionError>;
+
+// -------------------------------------------------------------- SafeTensors
+#[derive(Debug, Clone)]
+pub struct StTensor {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// 최소 SafeTensors 리더(헤더 파싱 + 텐서 바이트 순차/임의 읽기).
+pub struct SafeTensorsFile {
+    file: File,
+    data_base: u64,
+    tensors: std::collections::BTreeMap<String, StTensor>,
+}
+
+impl SafeTensorsFile {
+    pub fn open(path: &Path) -> VisionResult<Self> {
+        let mut file = File::open(path)?;
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)?;
+        let header_len = u64::from_le_bytes(len_buf);
+        if header_len == 0 || header_len > (256 << 20) {
+            return Err(VisionError::Format(format!("비정상 헤더 길이 {header_len}")));
+        }
+        let mut header = vec![0u8; header_len as usize];
+        file.read_exact(&mut header)?;
+        let tensors = parse_safetensors_header(&header)?;
+        Ok(Self {
+            file,
+            data_base: 8 + header_len,
+            tensors,
+        })
+    }
+
+    pub fn tensor(&self, name: &str) -> VisionResult<&StTensor> {
+        self.tensors
+            .get(name)
+            .ok_or_else(|| VisionError::Format(format!("텐서 없음: {name}")))
+    }
+
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
+    }
+
+    /// 텐서 바이트를 `dst`에 정확히 읽는다(dtype BF16, shape 검증).
+    pub fn read_bf16_into(
+        &mut self,
+        name: &str,
+        shape: &[usize],
+        dst: &mut [u8],
+    ) -> VisionResult<()> {
+        let t = self.tensor(name)?.clone();
+        if t.dtype != "BF16" || t.shape != shape {
+            return Err(VisionError::Format(format!(
+                "{name}: dtype/shape 불일치 {} {:?} (기대 BF16 {:?})",
+                t.dtype, t.shape, shape
+            )));
+        }
+        let nbytes = (t.end - t.start) as usize;
+        if nbytes != dst.len() {
+            return Err(VisionError::Format(format!(
+                "{name}: 바이트 {nbytes} != 대상 {}",
+                dst.len()
+            )));
+        }
+        self.file.seek(SeekFrom::Start(self.data_base + t.start))?;
+        self.file.read_exact(dst)?;
+        Ok(())
+    }
+}
+
+/// SafeTensors JSON 헤더 → 텐서 맵(`__metadata__` 제외).
+pub fn parse_safetensors_header(
+    header: &[u8],
+) -> VisionResult<std::collections::BTreeMap<String, StTensor>> {
+    let v: serde_json::Value =
+        serde_json::from_slice(header).map_err(|e| VisionError::Format(format!("JSON: {e}")))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| VisionError::Format("헤더가 객체가 아님".into()))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (name, val) in obj {
+        if name == "__metadata__" {
+            continue;
+        }
+        let bad = || VisionError::Format(format!("텐서 항목 오류: {name}"));
+        let dtype = val["dtype"].as_str().ok_or_else(bad)?.to_string();
+        let shape = val["shape"]
+            .as_array()
+            .ok_or_else(bad)?
+            .iter()
+            .map(|x| x.as_u64().map(|u| u as usize))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(bad)?;
+        let offs = val["data_offsets"].as_array().ok_or_else(bad)?;
+        if offs.len() != 2 {
+            return Err(bad());
+        }
+        let start = offs[0].as_u64().ok_or_else(bad)?;
+        let end = offs[1].as_u64().ok_or_else(bad)?;
+        out.insert(
+            name.clone(),
+            StTensor {
+                dtype,
+                shape,
+                start,
+                end,
+            },
+        );
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------ 가중치 레이아웃
+const fn align256(x: usize) -> usize {
+    (x + 255) & !255
+}
+
+/// 레이어 1개 패키지 내부 오프셋(바이트, 256 정렬). q|k|v 가중치/바이어스는 연결 저장.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerPack {
+    pub qkv_w: usize,
+    pub qkv_b: usize,
+    pub proj_w: usize,
+    pub proj_b: usize,
+    pub fc1_w: usize,
+    pub fc1_b: usize,
+    pub fc2_w: usize,
+    pub fc2_b: usize,
+    pub n1_w: usize,
+    pub n1_b: usize,
+    pub n2_w: usize,
+    pub n2_b: usize,
+    pub total: usize,
+}
+
+pub const fn layer_pack() -> LayerPack {
+    let h = VISION_HIDDEN;
+    let mut off = 0usize;
+    let qkv_w = off;
+    off = align256(off + 3 * h * h * 2);
+    let qkv_b = off;
+    off = align256(off + 3 * h * 2);
+    let proj_w = off;
+    off = align256(off + h * h * 2);
+    let proj_b = off;
+    off = align256(off + h * 2);
+    let fc1_w = off;
+    off = align256(off + VISION_INTER * h * 2);
+    let fc1_b = off;
+    off = align256(off + VISION_INTER * 2);
+    let fc2_w = off;
+    off = align256(off + h * VISION_INTER * 2);
+    let fc2_b = off;
+    off = align256(off + h * 2);
+    let n1_w = off;
+    off = align256(off + h * 2);
+    let n1_b = off;
+    off = align256(off + h * 2);
+    let n2_w = off;
+    off = align256(off + h * 2);
+    let n2_b = off;
+    off = align256(off + h * 2);
+    LayerPack {
+        qkv_w,
+        qkv_b,
+        proj_w,
+        proj_b,
+        fc1_w,
+        fc1_b,
+        fc2_w,
+        fc2_b,
+        n1_w,
+        n1_b,
+        n2_w,
+        n2_b,
+        total: off,
+    }
+}
+
+/// 슬롯 1개 크기(4 KiB 정렬).
+pub const fn slot_bytes() -> usize {
+    (layer_pack().total + 4095) & !4095
+}
+
+/// misc 패키지: patch_w[1536,592] | ln_pre w,b | ln_post w,b.
+const MISC_PATCH_W: usize = 0;
+const MISC_LNPRE_W: usize = align256(VISION_HIDDEN * VISION_PATCH_K_PAD * 2);
+const MISC_LNPRE_B: usize = align256(MISC_LNPRE_W + VISION_HIDDEN * 2);
+const MISC_LNPOST_W: usize = align256(MISC_LNPRE_B + VISION_HIDDEN * 2);
+const MISC_LNPOST_B: usize = align256(MISC_LNPOST_W + VISION_HIDDEN * 2);
+const MISC_BYTES: usize = align256(MISC_LNPOST_B + VISION_HIDDEN * 2);
+
+const PROJ_BYTES: [usize; 3] = [
+    VISION_ADAPTER * VISION_SHUFFLED * 2,
+    VISION_ADAPTER * VISION_ADAPTER * 2,
+    VISION_OUT_DIM * VISION_ADAPTER * 2,
+];
+
+/// `scratch_weights`에 필요한 최소 바이트(슬롯 2 + misc).
+pub const fn vision_weight_scratch_bytes() -> usize {
+    2 * slot_bytes() + MISC_BYTES
+}
+
+/// Pinned 호스트 가중치(상주 VRAM 0 B).
+pub struct VisionWeights<'d> {
+    pinned: PinnedBuf<'d>,
+    pos_table: Vec<f32>,
+    layers_off: usize,
+    proj_off: [usize; 3],
+}
+
+impl<'d> VisionWeights<'d> {
+    /// `vision.safetensors`를 읽어 레이어 단위 연속 패키지로 Pinned 호스트 버퍼에 적재한다.
+    /// 호출 전 해당 스레드에 CUDA 컨텍스트가 current여야 한다(호스트 Pinned 할당 전용).
+    pub fn load(driver: &'d CudaDriver, path: &Path) -> VisionResult<Self> {
+        let mut st = SafeTensorsFile::open(path)?;
+        let layers_off = MISC_BYTES;
+        let proj_base = layers_off + VISION_LAYERS * slot_bytes();
+        let mut proj_off = [0usize; 3];
+        let mut cur = proj_base;
+        for (i, b) in PROJ_BYTES.iter().enumerate() {
+            proj_off[i] = cur;
+            cur = align256(cur + b);
+        }
+        let mut pinned = driver.mem_host_alloc(cur)?;
+        let buf = pinned.as_mut_slice();
+        buf.fill(0);
+        let p = "model.vision_tower.";
+        let h = VISION_HIDDEN;
+
+        // patch_embedding [1536,1176] → temporal 합산 [1536,588] → K 패딩 592.
+        let mut raw = vec![0u8; h * 1176 * 2];
+        st.read_bf16_into(
+            &format!("{p}patch_embedder.patch_embedding.weight"),
+            &[h, 1176],
+            &mut raw,
+        )?;
+        let raw16: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        for r in 0..h {
+            for j in 0..VISION_PATCH_K {
+                let a = bf16_to_f32(raw16[r * 1176 + j]);
+                let b = bf16_to_f32(raw16[r * 1176 + VISION_PATCH_K + j]);
+                let v = f32_to_bf16_rne(a + b).to_le_bytes();
+                let o = MISC_PATCH_W + (r * VISION_PATCH_K_PAD + j) * 2;
+                buf[o..o + 2].copy_from_slice(&v);
+            }
+        }
+        for (name, off) in [
+            ("ln_pre.weight", MISC_LNPRE_W),
+            ("ln_pre.bias", MISC_LNPRE_B),
+            ("ln_post.weight", MISC_LNPOST_W),
+            ("ln_post.bias", MISC_LNPOST_B),
+        ] {
+            st.read_bf16_into(&format!("{p}{name}"), &[h], &mut buf[off..off + h * 2])?;
+        }
+
+        // 위치 임베딩 테이블(보간용 FP32 호스트 복사본).
+        let mut pos_raw = vec![0u8; VISION_POS_SIDE * VISION_POS_SIDE * h * 2];
+        st.read_bf16_into(
+            &format!("{p}patch_embedder.position_embedding_table.weight"),
+            &[VISION_POS_SIDE * VISION_POS_SIDE, h],
+            &mut pos_raw,
+        )?;
+        let pos_table = pos_raw
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+
+        // 레이어 50개.
+        let lp = layer_pack();
+        for il in 0..VISION_LAYERS {
+            let base = layers_off + il * slot_bytes();
+            let lay = format!("{p}layers.{il}.");
+            let dst = &mut buf[base..base + slot_bytes()];
+            let w2 = h * h * 2;
+            for (k, nm) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
+                st.read_bf16_into(
+                    &format!("{lay}attn.{nm}.weight"),
+                    &[h, h],
+                    &mut dst[lp.qkv_w + k * w2..lp.qkv_w + (k + 1) * w2],
+                )?;
+                st.read_bf16_into(
+                    &format!("{lay}attn.{nm}.bias"),
+                    &[h],
+                    &mut dst[lp.qkv_b + k * h * 2..lp.qkv_b + (k + 1) * h * 2],
+                )?;
+            }
+            let items: [(&str, &[usize], usize, usize); 10] = [
+                ("attn.proj.weight", &[h, h], lp.proj_w, h * h * 2),
+                ("attn.proj.bias", &[h], lp.proj_b, h * 2),
+                ("mlp.fc1.weight", &[VISION_INTER, h], lp.fc1_w, VISION_INTER * h * 2),
+                ("mlp.fc1.bias", &[VISION_INTER], lp.fc1_b, VISION_INTER * 2),
+                ("mlp.fc2.weight", &[h, VISION_INTER], lp.fc2_w, h * VISION_INTER * 2),
+                ("mlp.fc2.bias", &[h], lp.fc2_b, h * 2),
+                ("norm1.weight", &[h], lp.n1_w, h * 2),
+                ("norm1.bias", &[h], lp.n1_b, h * 2),
+                ("norm2.weight", &[h], lp.n2_w, h * 2),
+                ("norm2.bias", &[h], lp.n2_b, h * 2),
+            ];
+            for (nm, shape, off, len) in items {
+                st.read_bf16_into(&format!("{lay}{nm}"), shape, &mut dst[off..off + len])?;
+            }
+        }
+
+        // 프로젝터(어댑터 fc1/fc2 + vision_projection).
+        let proj_names = [
+            ("model.vision_adapter.fc1.weight", [VISION_ADAPTER, VISION_SHUFFLED]),
+            ("model.vision_adapter.fc2.weight", [VISION_ADAPTER, VISION_ADAPTER]),
+            ("model.vision_projection.weight", [VISION_OUT_DIM, VISION_ADAPTER]),
+        ];
+        for (i, (nm, shape)) in proj_names.iter().enumerate() {
+            st.read_bf16_into(nm, shape, &mut buf[proj_off[i]..proj_off[i] + PROJ_BYTES[i]])?;
+        }
+        Ok(Self {
+            pinned,
+            pos_table,
+            layers_off,
+            proj_off,
+        })
+    }
+
+    pub fn pinned_bytes(&self) -> usize {
+        self.pinned.len()
+    }
+
+    pub fn pos_table(&self) -> &[f32] {
+        &self.pos_table
+    }
+
+    fn misc(&self) -> &[u8] {
+        &self.pinned.as_slice()[..MISC_BYTES]
+    }
+
+    fn layer(&self, il: usize) -> &[u8] {
+        let o = self.layers_off + il * slot_bytes();
+        &self.pinned.as_slice()[o..o + layer_pack().total]
+    }
+
+    fn proj(&self, i: usize) -> &[u8] {
+        let o = self.proj_off[i];
+        &self.pinned.as_slice()[o..o + PROJ_BYTES[i]]
+    }
+}
+
+// ---------------------------------------------------------------- 전처리
+/// HF `smart_resize` 이식. 반환은 (target_w, target_h) 픽셀(`patch28`의 배수).
+pub fn muse_glimmer_grid_size(
+    width: usize,
+    height: usize,
+    patch28: usize,
+    max_tokens: usize,
+) -> (usize, usize) {
+    let (h, w) = (height as f64, width as f64);
+    let ps = patch28 as f64;
+    let mut iph = h / ps;
+    let mut ipw = w / ps;
+    let ratio = if iph > 0.0 { ipw / iph } else { 1.0 };
+    let maxt = max_tokens as f64;
+    if iph * ipw > maxt {
+        iph = (maxt / ratio).sqrt();
+        ipw = iph * ratio;
+    }
+    let mut cands: Vec<(usize, usize)> = Vec::new();
+    for a in [iph.floor() as usize, iph.ceil() as usize] {
+        for b in [ipw.floor() as usize, ipw.ceil() as usize] {
+            if a >= 1 && b >= 1 && a * b <= max_tokens && !cands.contains(&(a, b)) {
+                cands.push((a, b));
+            }
+        }
+    }
+    if cands.is_empty() {
+        cands.push((
+            (iph.round_ties_even() as usize).max(1),
+            (ipw.round_ties_even() as usize).max(1),
+        ));
+    }
+    let target = h / w;
+    let mut best = cands[0];
+    let mut best_d = f64::MAX;
+    for &(a, b) in &cands {
+        let d = (a as f64 / b as f64 - target).abs();
+        if d < best_d {
+            best_d = d;
+            best = (a, b);
+        }
+    }
+    (best.1 * patch28, best.0 * patch28)
+}
+
+/// 전처리 결과(CPU). 모든 인덱스는 i32.
+pub struct VisionInput {
+    pub grid_h: usize,
+    pub grid_w: usize,
+    /// 패치 수 `grid_h*grid_w`.
+    pub n: usize,
+    /// 출력 토큰 수 `n/4`.
+    pub n_out: usize,
+    /// BF16 `[n, 592]`(raster 패치 순서, 원소 순서 C,ph,pw, K 패딩 0).
+    pub patches: Vec<u16>,
+    /// FP32 `[n,1536]` raster 위치 임베딩(HF zeros 보간).
+    pub pos_emb: Vec<f32>,
+    pub sp_perm: Vec<i32>,
+    pub inv_perm: Vec<i32>,
+    pub ds_perm: Vec<i32>,
+    /// sp 정렬 기준 1-indexed 좌표.
+    pub pos_w: Vec<i32>,
+    pub pos_h: Vec<i32>,
+    pub sp_slens: Vec<usize>,
+    /// sp 정렬 행별 window `[start,end)`.
+    pub row_range_win: Vec<[i32; 2]>,
+}
+
+/// HF `get_vision_window_index`(window=32 패치) → (sp_perm, 윈도우별 길이).
+pub fn window_perm(grid_h: usize, grid_w: usize) -> (Vec<i32>, Vec<usize>) {
+    let mut perm = Vec::with_capacity(grid_h * grid_w);
+    let mut slens = Vec::new();
+    for wy in 0..grid_h.div_ceil(VISION_WINDOW) {
+        for wx in 0..grid_w.div_ceil(VISION_WINDOW) {
+            let y1 = ((wy + 1) * VISION_WINDOW).min(grid_h);
+            let x1 = ((wx + 1) * VISION_WINDOW).min(grid_w);
+            let before = perm.len();
+            for y in wy * VISION_WINDOW..y1 {
+                for x in wx * VISION_WINDOW..x1 {
+                    perm.push((y * grid_w + x) as i32);
+                }
+            }
+            slens.push(perm.len() - before);
+        }
+    }
+    (perm, slens)
+}
+
+/// 2×2 Pixel-Shuffle 순서: `ds_perm[o*4+s]` = raster 패치 인덱스(`s=ry*2+rx`).
+pub fn pixel_shuffle_perm(grid_h: usize, grid_w: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(grid_h * grid_w);
+    for by in 0..grid_h / 2 {
+        for bx in 0..grid_w / 2 {
+            for s in 0..4 {
+                out.push(((2 * by + s / 2) * grid_w + 2 * bx + s % 2) as i32);
+            }
+        }
+    }
+    out
+}
+
+fn interp_axis(size: usize, side: usize) -> Vec<([usize; 2], [f32; 2])> {
+    (0..size)
+        .map(|i| {
+            let src = (i as f32 + 0.5) * side as f32 / size as f32 - 0.5;
+            let fl = src.floor();
+            let mut taps = [0usize; 2];
+            let mut wts = [0f32; 2];
+            for o in 0..2 {
+                let raw = fl as i64 + o as i64;
+                taps[o] = raw.clamp(0, side as i64 - 1) as usize;
+                let dist = (src - fl - o as f32).abs();
+                let mut w = (1.0 - dist).max(0.0);
+                if raw < 0 || raw > side as i64 - 1 {
+                    w = 0.0; // HF padding_mode="zeros"
+                }
+                wts[o] = w;
+            }
+            (taps, wts)
+        })
+        .collect()
+}
+
+/// 위치 임베딩 테이블 `[32*32, 1536]` → bilinear(`align_corners=False`, zeros) `[gh*gw, 1536]`.
+pub fn interpolate_pos_emb(table: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
+    let side = VISION_POS_SIDE;
+    let ha = interp_axis(grid_h, side);
+    let wa = interp_axis(grid_w, side);
+    let mut out = vec![0f32; grid_h * grid_w * VISION_HIDDEN];
+    for y in 0..grid_h {
+        for x in 0..grid_w {
+            let dst = &mut out[(y * grid_w + x) * VISION_HIDDEN..][..VISION_HIDDEN];
+            let (ht, hw) = &ha[y];
+            let (wt, ww) = &wa[x];
+            for a in 0..2 {
+                for b in 0..2 {
+                    let wgt = hw[a] * ww[b];
+                    let src = &table[(ht[a] * side + wt[b]) * VISION_HIDDEN..][..VISION_HIDDEN];
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d += s * wgt;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// raw RGB(HWC u8, 크기는 28의 배수) → 비전 입력. `pos_table`은 `VisionWeights::pos_table()`.
+pub fn preprocess_rgb_patches(
+    rgb: &[u8],
+    height: usize,
+    width: usize,
+    pos_table: &[f32],
+    norm: &VisionNorm,
+) -> VisionResult<VisionInput> {
+    if rgb.len() != height * width * 3 {
+        return Err(VisionError::Format(format!(
+            "RGB 길이 {} != {}x{}x3",
+            rgb.len(),
+            height,
+            width
+        )));
+    }
+    if height % VISION_MERGE_UNIT != 0 || width % VISION_MERGE_UNIT != 0 || height == 0 || width == 0
+    {
+        return Err(VisionError::Format(format!(
+            "이미지 크기 {width}x{height}가 28의 배수가 아님"
+        )));
+    }
+    let (gh, gw) = (height / VISION_PATCH, width / VISION_PATCH);
+    let n = gh * gw;
+    let mut patches = vec![0u16; n * VISION_PATCH_K_PAD];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let row = &mut patches[(gy * gw + gx) * VISION_PATCH_K_PAD..][..VISION_PATCH_K_PAD];
+            for c in 0..3 {
+                for ph in 0..VISION_PATCH {
+                    for pw in 0..VISION_PATCH {
+                        let y = gy * VISION_PATCH + ph;
+                        let x = gx * VISION_PATCH + pw;
+                        let p = rgb[(y * width + x) * 3 + c] as f32;
+                        let v = (p / 255.0 - norm.mean[c]) / norm.std[c];
+                        row[c * 196 + ph * 14 + pw] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+        }
+    }
+    let (sp_perm, sp_slens) = window_perm(gh, gw);
+    let mut inv_perm = vec![0i32; n];
+    for (r, &o) in sp_perm.iter().enumerate() {
+        inv_perm[o as usize] = r as i32;
+    }
+    let pos_w = sp_perm.iter().map(|&o| (o as usize % gw) as i32 + 1).collect();
+    let pos_h = sp_perm.iter().map(|&o| (o as usize / gw) as i32 + 1).collect();
+    let mut row_range_win = Vec::with_capacity(n);
+    let mut start = 0i32;
+    for &l in &sp_slens {
+        for _ in 0..l {
+            row_range_win.push([start, start + l as i32]);
+        }
+        start += l as i32;
+    }
+    Ok(VisionInput {
+        grid_h: gh,
+        grid_w: gw,
+        n,
+        n_out: n / 4,
+        patches,
+        pos_emb: interpolate_pos_emb(pos_table, gh, gw),
+        sp_perm,
+        inv_perm,
+        ds_perm: pixel_shuffle_perm(gh, gw),
+        pos_w,
+        pos_h,
+        sp_slens,
+        row_range_win,
+    })
+}
+
+// ------------------------------------------------------------- 스크래치 배치
+#[derive(Debug, Clone, Copy)]
+struct ActLayout {
+    x: u64,
+    xtmp: u64,
+    h: u64,
+    qkv: u64,
+    attn: u64,
+    fc1: u64,
+    y: u64,
+    patches: u64,
+    sp_perm: u64,
+    inv_perm: u64,
+    ds_perm: u64,
+    pos_w: u64,
+    pos_h: u64,
+    rr_win: u64,
+    rr_glob: u64,
+    proj_out: u64,
+    total: u64,
+}
+
+fn act_layout(base: u64, n: usize) -> ActLayout {
+    let mut cur = 0u64;
+    let mut take = |bytes: usize| {
+        let o = base + cur;
+        cur += align256(bytes) as u64;
+        o
+    };
+    let n_out = n / 4;
+    let x = take(n * VISION_HIDDEN * 4);
+    let xtmp = take(n * VISION_HIDDEN * 4);
+    let h = take(n * VISION_HIDDEN * 2);
+    let qkv = take(n * 3 * VISION_HIDDEN * 2);
+    let attn = take(n * VISION_HIDDEN * 2);
+    let fc1 = take(n * VISION_INTER * 2);
+    let y = take(n * VISION_HIDDEN * 4);
+    let patches = take(n * VISION_PATCH_K_PAD * 2);
+    let sp_perm = take(n * 4);
+    let inv_perm = take(n * 4);
+    let ds_perm = take(n * 4);
+    let pos_w = take(n * 4);
+    let pos_h = take(n * 4);
+    let rr_win = take(n * 8);
+    let rr_glob = take(n * 8);
+    let proj_out = take(n_out * VISION_OUT_DIM * 4);
+    ActLayout {
+        x,
+        xtmp,
+        h,
+        qkv,
+        attn,
+        fc1,
+        y,
+        patches,
+        sp_perm,
+        inv_perm,
+        ds_perm,
+        pos_w,
+        pos_h,
+        rr_win,
+        rr_glob,
+        proj_out,
+        total: cur,
+    }
+}
+
+/// `n`개 패치에 필요한 활성화 스크래치 바이트.
+pub fn vision_act_scratch_bytes(n_patches: usize) -> u64 {
+    act_layout(0, n_patches).total
+}
+
+// ------------------------------------------------------------------ 실행기
+/// 인코딩 결과.
+pub struct VisionOutput {
+    pub n_out: usize,
+    /// `[n_out, 6656]` FP32(프로젝터 출력).
+    pub projected: Vec<f32>,
+    /// `projected`에 scaleless RMSNorm(eps 1e-5) 적용.
+    pub projected_norm: Vec<f32>,
+    /// 디버그 탭(요청 시): 레이어 0/49 직후 residual(`sp` 정렬, `[n,1536]`).
+    pub after_layer0: Vec<f32>,
+    pub after_layer49: Vec<f32>,
+}
+
+const KERNEL_FILE_ENV: &str = "DS_VISION_CUBIN";
+
+pub struct VisionExecutor<'d> {
+    driver: &'d CudaDriver,
+    module: CudaModule<'d>,
+    cublas: CublasBf16,
+    compute: CudaStream<'d>,
+    copy: CudaStream<'d>,
+}
+
+macro_rules! kargs {
+    ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut c_void ),*] };
+}
+
+fn grid_for(total: usize, block: usize) -> u32 {
+    total.div_ceil(block).clamp(1, 8192) as u32
+}
+
+unsafe fn launch(
+    f: &CudaFunc<'_, '_>,
+    grid: u32,
+    block: u32,
+    stream: &CudaStream<'_>,
+    params: &mut [*mut c_void],
+) -> VisionResult<()> {
+    f.launch_raw(
+        [grid, 1, 1],
+        [block, 1, 1],
+        0,
+        stream,
+        params.as_mut_ptr(),
+        std::ptr::null_mut(),
+    )?;
+    Ok(())
+}
+
+fn as_bytes_i32(v: &[i32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+fn as_bytes_u16(v: &[u16]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+fn as_bytes_f32(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+fn as_bytes_f32_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+impl<'d> VisionExecutor<'d> {
+    /// 현재 스레드에 CUDA 컨텍스트가 current여야 한다.
+    pub fn new(driver: &'d CudaDriver) -> VisionResult<Self> {
+        let path = std::env::var(KERNEL_FILE_ENV)
+            .ok()
+            .or_else(|| option_env!("DS_SM86_CUBIN_VISION_SM86").map(str::to_string))
+            .ok_or_else(|| VisionError::Format("vision_sm86 cubin 경로 없음(mock 빌드)".into()))?;
+        let image = std::fs::read(&path)?;
+        let module = driver.module_load_data(&image)?;
+        let cublas = CublasBf16::load()?;
+        let compute = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
+        let copy = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
+        Ok(Self {
+            driver,
+            module,
+            cublas,
+            compute,
+            copy,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: u64,
+        w: u64,
+        c: u64,
+        out_f32: bool,
+    ) -> VisionResult<()> {
+        self.cublas.gemm_bf16_row_nt(
+            m,
+            n,
+            k,
+            a as *const u8,
+            w as *const u8,
+            c as *mut u8,
+            out_f32,
+            self.compute.handle(),
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_h2d(&self, dst: u64, src: &[u8]) -> VisionResult<()> {
+        self.driver.memcpy_h2d_async_at(dst, src, &self.compute)?;
+        Ok(())
+    }
+
+    /// 입력 1장을 기존 스크래치 안에서 인코딩한다(추가 VRAM 할당 없음).
+    ///
+    /// `scratch_act`/`scratch_weights`는 각각 `act_bytes`/`weight_bytes` 이상인 디바이스 포인터.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_on_scratch(
+        &self,
+        weights: &VisionWeights<'_>,
+        input: &VisionInput,
+        scratch_act: u64,
+        act_bytes: u64,
+        scratch_weights: u64,
+        weight_bytes: u64,
+        capture_taps: bool,
+    ) -> VisionResult<VisionOutput> {
+        let n = input.n;
+        let n_out = input.n_out;
+        let lay = act_layout(scratch_act, n);
+        if act_bytes < lay.total {
+            return Err(VisionError::Scratch(format!(
+                "활성화 스크래치 부족: 필요 {} 가용 {act_bytes}",
+                lay.total
+            )));
+        }
+        if (weight_bytes as usize) < vision_weight_scratch_bytes() {
+            return Err(VisionError::Scratch(format!(
+                "가중치 스크래치 부족: 필요 {} 가용 {weight_bytes}",
+                vision_weight_scratch_bytes()
+            )));
+        }
+        let lp = layer_pack();
+        let slot = slot_bytes() as u64;
+        let slot_ptr = [scratch_weights, scratch_weights + slot];
+        let misc_ptr = scratch_weights + 2 * slot;
+
+        let m = &self.module;
+        let f_ln_bf = m.function("vision_layernorm_f32_to_bf16_kernel")?;
+        let f_ln_f32 = m.function("vision_layernorm_f32_to_f32_kernel")?;
+        let f_bias = m.function("vision_add_bias_bf16_kernel")?;
+        let f_res = m.function("vision_add_bias_residual_f32_kernel")?;
+        let f_gelu = m.function("vision_add_bias_gelu_erf_bf16_kernel")?;
+        let f_rope = m.function("vision_rope_2d_bf16_kernel")?;
+        let f_attn = m.function("vision_attn_bf16_kernel")?;
+        let f_gather = m.function("vision_gather_rows_f32_kernel")?;
+        let f_shuffle = m.function("vision_pixel_shuffle_bf16_kernel")?;
+        let f_rms = m.function("vision_rmsnorm_f32_inplace_kernel")?;
+
+        let ev_copy = [self.driver.event_create(0)?, self.driver.event_create(0)?];
+        let ev_comp = [self.driver.event_create(0)?, self.driver.event_create(0)?];
+        let ev_misc = self.driver.event_create(0)?;
+
+        // --- 가중치 스트리밍 시작(보조 H2D 스트림).
+        self.driver
+            .memcpy_h2d_async_at(misc_ptr, weights.misc(), &self.copy)?;
+        ev_misc.record(&self.copy)?;
+        for il in 0..2 {
+            self.driver
+                .memcpy_h2d_async_at(slot_ptr[il], weights.layer(il), &self.copy)?;
+            ev_copy[il].record(&self.copy)?;
+        }
+
+        // --- 입력 업로드 + 패치 임베딩 + 위치 임베딩 + sp 재배열 + ln_pre.
+        self.enqueue_h2d(lay.patches, as_bytes_u16(&input.patches))?;
+        self.enqueue_h2d(lay.sp_perm, as_bytes_i32(&input.sp_perm))?;
+        self.enqueue_h2d(lay.inv_perm, as_bytes_i32(&input.inv_perm))?;
+        self.enqueue_h2d(lay.ds_perm, as_bytes_i32(&input.ds_perm))?;
+        self.enqueue_h2d(lay.pos_w, as_bytes_i32(&input.pos_w))?;
+        self.enqueue_h2d(lay.pos_h, as_bytes_i32(&input.pos_h))?;
+        let rr_win: Vec<i32> = input.row_range_win.iter().flatten().copied().collect();
+        let rr_glob: Vec<i32> = (0..n).flat_map(|_| [0, n as i32]).collect();
+        self.enqueue_h2d(lay.rr_win, as_bytes_i32(&rr_win))?;
+        self.enqueue_h2d(lay.rr_glob, as_bytes_i32(&rr_glob))?;
+        self.enqueue_h2d(lay.y, as_bytes_f32(&input.pos_emb))?;
+        self.compute.wait_event(&ev_misc)?;
+
+        let (rows_i, hid_i) = (n as i32, VISION_HIDDEN as i32);
+        let eps = VISION_LN_EPS;
+        unsafe {
+            self.gemm(
+                n,
+                VISION_HIDDEN,
+                VISION_PATCH_K_PAD,
+                lay.patches,
+                misc_ptr + MISC_PATCH_W as u64,
+                lay.x,
+                true,
+            )?;
+            let null_bias = 0u64;
+            let (x, y, xtmp) = (lay.x, lay.y, lay.xtmp);
+            launch(
+                &f_res,
+                grid_for(n * VISION_HIDDEN, 256),
+                256,
+                &self.compute,
+                &mut kargs!(x, y, null_bias, rows_i, hid_i),
+            )?;
+            let sp = lay.sp_perm;
+            launch(
+                &f_gather,
+                grid_for(n * VISION_HIDDEN, 256),
+                256,
+                &self.compute,
+                &mut kargs!(x, sp, xtmp, rows_i, hid_i),
+            )?;
+            let (lw, lb) = (
+                misc_ptr + MISC_LNPRE_W as u64,
+                misc_ptr + MISC_LNPRE_B as u64,
+            );
+            launch(
+                &f_ln_f32,
+                n as u32,
+                256,
+                &self.compute,
+                &mut kargs!(xtmp, lw, lb, x, eps),
+            )?;
+        }
+
+        // --- 50개 레이어.
+        let scale_log2e = (1.0f32 / (VISION_HEAD_DIM as f32).sqrt()) * std::f32::consts::LOG2_E;
+        let (n_i, qkv_cols) = (n as i32, (3 * VISION_HIDDEN) as i32);
+        let inter_i = VISION_INTER as i32;
+        let mut after_layer0 = Vec::new();
+        let mut after_layer49 = Vec::new();
+        for il in 0..VISION_LAYERS {
+            let s = il % 2;
+            let w = slot_ptr[s];
+            self.compute.wait_event(&ev_copy[s])?;
+            let is_global = il == VISION_LAYERS - 1 || (il + 1) % 4 == 0;
+            let rr = if is_global { lay.rr_glob } else { lay.rr_win };
+            unsafe {
+                let (x, h, qkv, attn, fc1, y) =
+                    (lay.x, lay.h, lay.qkv, lay.attn, lay.fc1, lay.y);
+                // 어텐션 블록.
+                let (nw, nb) = (w + lp.n1_w as u64, w + lp.n1_b as u64);
+                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h, eps))?;
+                self.gemm(n, 3 * VISION_HIDDEN, VISION_HIDDEN, h, w + lp.qkv_w as u64, qkv, false)?;
+                let qb = w + lp.qkv_b as u64;
+                launch(
+                    &f_bias,
+                    grid_for(n * 3 * VISION_HIDDEN, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(qkv, qb, rows_i, qkv_cols),
+                )?;
+                let (pw, ph) = (lay.pos_w, lay.pos_h);
+                launch(
+                    &f_rope,
+                    grid_for(n * VISION_HEADS * 48 * 2, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(qkv, pw, ph, n_i),
+                )?;
+                launch(
+                    &f_attn,
+                    (n * VISION_HEADS).div_ceil(4) as u32,
+                    128,
+                    &self.compute,
+                    &mut kargs!(qkv, rr, attn, n_i, scale_log2e),
+                )?;
+                self.gemm(n, VISION_HIDDEN, VISION_HIDDEN, attn, w + lp.proj_w as u64, y, true)?;
+                let pb = w + lp.proj_b as u64;
+                launch(
+                    &f_res,
+                    grid_for(n * VISION_HIDDEN, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(x, y, pb, rows_i, hid_i),
+                )?;
+                // MLP 블록.
+                let (nw, nb) = (w + lp.n2_w as u64, w + lp.n2_b as u64);
+                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h, eps))?;
+                self.gemm(n, VISION_INTER, VISION_HIDDEN, h, w + lp.fc1_w as u64, fc1, false)?;
+                let b1 = w + lp.fc1_b as u64;
+                launch(
+                    &f_gelu,
+                    grid_for(n * VISION_INTER, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(fc1, b1, rows_i, inter_i),
+                )?;
+                self.gemm(n, VISION_HIDDEN, VISION_INTER, fc1, w + lp.fc2_w as u64, y, true)?;
+                let b2 = w + lp.fc2_b as u64;
+                launch(
+                    &f_res,
+                    grid_for(n * VISION_HIDDEN, 256),
+                    256,
+                    &self.compute,
+                    &mut kargs!(x, y, b2, rows_i, hid_i),
+                )?;
+            }
+            if capture_taps && (il == 0 || il == VISION_LAYERS - 1) {
+                let mut v = vec![0f32; n * VISION_HIDDEN];
+                self.driver
+                    .memcpy_d2h_async_at(as_bytes_f32_mut(&mut v), lay.x, &self.compute)?;
+                self.compute.synchronize()?;
+                if il == 0 {
+                    after_layer0 = v;
+                } else {
+                    after_layer49 = v;
+                }
+            }
+            ev_comp[s].record(&self.compute)?;
+            if il + 2 < VISION_LAYERS {
+                self.copy.wait_event(&ev_comp[s])?;
+                self.driver
+                    .memcpy_h2d_async_at(slot_ptr[s], weights.layer(il + 2), &self.copy)?;
+                ev_copy[s].record(&self.copy)?;
+            }
+        }
+
+        // --- 프로젝터 가중치 스트리밍(fc1→슬롯0, fc2→슬롯1; proj→슬롯0은 fc1 GEMM 후).
+        for i in 0..2 {
+            self.copy.wait_event(&ev_comp[i])?;
+            self.driver
+                .memcpy_h2d_async_at(slot_ptr[i], weights.proj(i), &self.copy)?;
+            ev_copy[i].record(&self.copy)?;
+        }
+
+        // --- ln_post 직전 inv_perm → ln_post → 2×2 Pixel-Shuffle → 프로젝터.
+        let (nout_i, adapter_i, out_i) = (n_out as i32, VISION_ADAPTER as i32, VISION_OUT_DIM as i32);
+        let enc = lay.qkv;
+        let a1 = lay.fc1;
+        let a2 = lay.fc1 + align256(n_out * VISION_ADAPTER * 2) as u64;
+        unsafe {
+            let (x, xtmp, h) = (lay.x, lay.xtmp, lay.h);
+            let inv = lay.inv_perm;
+            launch(
+                &f_gather,
+                grid_for(n * VISION_HIDDEN, 256),
+                256,
+                &self.compute,
+                &mut kargs!(x, inv, xtmp, rows_i, hid_i),
+            )?;
+            let (lw, lb) = (
+                misc_ptr + MISC_LNPOST_W as u64,
+                misc_ptr + MISC_LNPOST_B as u64,
+            );
+            launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(xtmp, lw, lb, h, eps))?;
+            let ds = lay.ds_perm;
+            launch(
+                &f_shuffle,
+                grid_for(n_out * 4 * VISION_HIDDEN, 256),
+                256,
+                &self.compute,
+                &mut kargs!(h, ds, enc, nout_i),
+            )?;
+            let null_bias = 0u64;
+            // fc1: [n_out,6144] → [n_out,4096] + GELU.
+            self.compute.wait_event(&ev_copy[0])?;
+            self.gemm(n_out, VISION_ADAPTER, VISION_SHUFFLED, enc, slot_ptr[0], a1, false)?;
+            launch(
+                &f_gelu,
+                grid_for(n_out * VISION_ADAPTER, 256),
+                256,
+                &self.compute,
+                &mut kargs!(a1, null_bias, nout_i, adapter_i),
+            )?;
+            ev_comp[0].record(&self.compute)?;
+            self.copy.wait_event(&ev_comp[0])?;
+            self.driver
+                .memcpy_h2d_async_at(slot_ptr[0], weights.proj(2), &self.copy)?;
+            ev_copy[0].record(&self.copy)?;
+            // fc2: 4096 → 4096 + GELU.
+            self.compute.wait_event(&ev_copy[1])?;
+            self.gemm(n_out, VISION_ADAPTER, VISION_ADAPTER, a1, slot_ptr[1], a2, false)?;
+            launch(
+                &f_gelu,
+                grid_for(n_out * VISION_ADAPTER, 256),
+                256,
+                &self.compute,
+                &mut kargs!(a2, null_bias, nout_i, adapter_i),
+            )?;
+            // proj: 4096 → 6656(FP32).
+            self.compute.wait_event(&ev_copy[0])?;
+            self.gemm(n_out, VISION_OUT_DIM, VISION_ADAPTER, a2, slot_ptr[0], lay.proj_out, true)?;
+        }
+        self.compute.synchronize()?;
+        self.copy.synchronize()?;
+
+        let mut projected = vec![0f32; n_out * VISION_OUT_DIM];
+        self.driver.memcpy_d2h_async_at(
+            as_bytes_f32_mut(&mut projected),
+            lay.proj_out,
+            &self.compute,
+        )?;
+        self.compute.synchronize()?;
+        unsafe {
+            let (p, eps_rms) = (lay.proj_out, VISION_LN_EPS);
+            launch(
+                &f_rms,
+                n_out as u32,
+                256,
+                &self.compute,
+                &mut kargs!(p, out_i, eps_rms),
+            )?;
+        }
+        let mut projected_norm = vec![0f32; n_out * VISION_OUT_DIM];
+        self.driver.memcpy_d2h_async_at(
+            as_bytes_f32_mut(&mut projected_norm),
+            lay.proj_out,
+            &self.compute,
+        )?;
+        self.compute.synchronize()?;
+        Ok(VisionOutput {
+            n_out,
+            projected,
+            projected_norm,
+            after_layer0,
+            after_layer49,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ 테스트
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_size_matches_hf_smart_resize() {
+        // 448x448 → 16x16 유닛(256 토큰), 640x360 → 23x13 유닛(299 토큰).
+        assert_eq!(muse_glimmer_grid_size(448, 448, 28, 4096), (448, 448));
+        assert_eq!(muse_glimmer_grid_size(640, 360, 28, 4096), (644, 364));
+        // 토큰 상한 초과 시 축소.
+        let (w, h) = muse_glimmer_grid_size(8000, 8000, 28, 4096);
+        assert!((w / 28) * (h / 28) <= 4096 && w == h);
+    }
+
+    #[test]
+    fn layer_pack_layout_is_aligned_and_sized() {
+        let lp = layer_pack();
+        let payload = 4 * 1536 * 1536 * 2 + 2 * 8960 * 1536 * 2;
+        assert!(lp.total >= payload && lp.total < payload + (64 << 10));
+        for o in [lp.qkv_w, lp.qkv_b, lp.proj_w, lp.fc1_w, lp.fc1_b, lp.fc2_w, lp.n2_b] {
+            assert_eq!(o % 256, 0);
+        }
+        // 74 MB급 레이어, 슬롯 2개 + misc는 프리필 스크래치 312 MiB 안.
+        assert!((vision_weight_scratch_bytes() as u64) < VISION_MIN_SCRATCH_BYTES);
+        assert_eq!(slot_bytes() % 4096, 0);
+    }
+
+    #[test]
+    fn act_scratch_fits_312mib_for_1196_patches() {
+        assert!(vision_act_scratch_bytes(1196) < VISION_MIN_SCRATCH_BYTES);
+        assert!(vision_act_scratch_bytes(1024) < vision_act_scratch_bytes(1196));
+    }
+
+    #[test]
+    fn window_perm_blocks_and_slens() {
+        let (perm, slens) = window_perm(26, 46);
+        assert_eq!(perm.len(), 26 * 46);
+        assert_eq!(slens, vec![26 * 32, 26 * 14]);
+        assert_eq!(&perm[..3], &[0, 1, 2]);
+        assert_eq!(perm[32], 46); // 두 번째 행 시작
+        let mut sorted = perm.clone();
+        sorted.sort();
+        assert!(sorted.iter().enumerate().all(|(i, &v)| v as usize == i));
+        let (p32, s32) = window_perm(32, 32);
+        assert_eq!(s32, vec![1024]);
+        assert!(p32.iter().enumerate().all(|(i, &v)| v as usize == i));
+    }
+
+    #[test]
+    fn pixel_shuffle_perm_order() {
+        let p = pixel_shuffle_perm(4, 4);
+        assert_eq!(&p[..4], &[0, 1, 4, 5]);
+        assert_eq!(&p[4..8], &[2, 3, 6, 7]);
+        assert_eq!(&p[8..12], &[8, 9, 12, 13]);
+    }
+
+    #[test]
+    fn pos_emb_identity_at_32x32_and_zero_pad_edges() {
+        let mut table = vec![0f32; 1024 * VISION_HIDDEN];
+        for (i, v) in table.iter_mut().enumerate() {
+            *v = (i % 977) as f32 * 0.001;
+        }
+        let e = interpolate_pos_emb(&table, 32, 32);
+        assert_eq!(e.len(), table.len());
+        assert!(e.iter().zip(&table).all(|(a, b)| (a - b).abs() < 1e-6));
+        // 26x46: 가장자리 탭은 zeros 패딩으로 가중치가 줄어든다(border clamp와 다름).
+        let e2 = interpolate_pos_emb(&table, 26, 46);
+        assert_eq!(e2.len(), 26 * 46 * VISION_HIDDEN);
+        assert!(e2.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn preprocess_normalizes_and_builds_indices() {
+        let (h, w) = (56usize, 84usize);
+        let rgb: Vec<u8> = (0..h * w * 3).map(|i| (i % 251) as u8).collect();
+        let table = vec![0.5f32; 1024 * VISION_HIDDEN];
+        let inp = preprocess_rgb_patches(&rgb, h, w, &table, &VisionNorm::HALF).unwrap();
+        assert_eq!((inp.grid_h, inp.grid_w, inp.n, inp.n_out), (4, 6, 24, 6));
+        assert_eq!(inp.patches.len(), 24 * VISION_PATCH_K_PAD);
+        // 첫 패치 첫 원소: 채널 0 픽셀(0,0)=0 → (0-0.5)/0.5 = -1.
+        assert_eq!(bf16_to_f32(inp.patches[0]), -1.0);
+        // K 패딩은 0.
+        assert_eq!(inp.patches[VISION_PATCH_K], 0);
+        // pos는 1-indexed, sp_perm=항등(단일 윈도우).
+        assert_eq!(inp.pos_w[0], 1);
+        assert_eq!(inp.pos_w[7], 2);
+        assert_eq!(inp.pos_h[7], 2);
+        assert_eq!(inp.row_range_win[5], [0, 24]);
+        assert!(preprocess_rgb_patches(&rgb[..10], h, w, &table, &VisionNorm::HALF).is_err());
+        assert!(preprocess_rgb_patches(&rgb, h, w + 1, &table, &VisionNorm::HALF).is_err());
+    }
+
+    #[test]
+    fn safetensors_header_parse_and_read() {
+        let hdr = br#"{"__metadata__":{"format":"pt"},"a.w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
+        let t = parse_safetensors_header(hdr).unwrap();
+        assert_eq!(t.len(), 1);
+        let a = &t["a.w"];
+        assert_eq!((a.dtype.as_str(), a.shape.clone(), a.start, a.end), ("BF16", vec![2, 2], 0, 8));
+
+        let dir = std::env::temp_dir().join(format!("ds_vision_st_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.safetensors");
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr);
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut st = SafeTensorsFile::open(&path).unwrap();
+        let mut dst = [0u8; 8];
+        st.read_bf16_into("a.w", &[2, 2], &mut dst).unwrap();
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(st.read_bf16_into("a.w", &[4], &mut dst).is_err());
+        assert!(st.read_bf16_into("none", &[2, 2], &mut dst).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- Linux RTX 3090 골든 검증(수동 실행) ----------------
+    fn read_npy_f32(path: &Path) -> Vec<f32> {
+        let b = std::fs::read(path).unwrap();
+        assert_eq!(&b[..6], b"\x93NUMPY");
+        let (hl, off) = if b[6] == 1 {
+            (u16::from_le_bytes([b[8], b[9]]) as usize, 10)
+        } else {
+            (u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize, 12)
+        };
+        let hdr = std::str::from_utf8(&b[off..off + hl]).unwrap();
+        assert!(hdr.contains("<f4") && hdr.contains("False"), "{hdr}");
+        b[off + hl..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn compare(name: &str, got: &[f32], want: &[f32]) -> f64 {
+        assert_eq!(got.len(), want.len(), "{name} 길이");
+        let (mut dot, mut ng, mut nw, mut maxd, mut sumd) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        for (&a, &b) in got.iter().zip(want) {
+            let (a, b) = (a as f64, b as f64);
+            dot += a * b;
+            ng += a * a;
+            nw += b * b;
+            let d = (a - b).abs();
+            maxd = maxd.max(d);
+            sumd += d;
+        }
+        let cos = dot / (ng.sqrt() * nw.sqrt());
+        println!(
+            "[golden] {name}: cos={cos:.6} max_abs={maxd:.4e} mean_abs={:.4e}",
+            sumd / got.len() as f64
+        );
+        cos
+    }
+
+    #[test]
+    #[ignore = "Linux RTX 3090 + /tmp/vision_golden 필요"]
+    fn vision_golden_parity() {
+        let st_path = std::env::var("DS_VISION_SAFETENSORS").unwrap_or_else(|_| {
+            "/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/vision.safetensors".into()
+        });
+        let golden = std::env::var("DS_VISION_GOLDEN").unwrap_or_else(|_| "/tmp/vision_golden".into());
+        let driver = CudaDriver::load().unwrap();
+        driver.init().unwrap();
+        let dev = driver.device(0).unwrap();
+        let ctx = driver.primary_ctx_retain(dev).unwrap();
+        driver.ctx_set_current(ctx).unwrap();
+
+        let (free0, _) = driver.mem_get_info().unwrap();
+        let t0 = std::time::Instant::now();
+        let weights = VisionWeights::load(&driver, Path::new(&st_path)).unwrap();
+        let (free1, _) = driver.mem_get_info().unwrap();
+        println!(
+            "[golden] load {:.2}s pinned={} MiB VRAM 증가={} MiB",
+            t0.elapsed().as_secs_f64(),
+            weights.pinned_bytes() >> 20,
+            (free0 as i64 - free1 as i64) >> 20
+        );
+        assert_eq!(free0, free1, "VisionWeights::load는 VRAM을 쓰면 안 됨");
+
+        let exec = VisionExecutor::new(&driver).unwrap();
+        // 프리필 스크래치 대역(테스트에서는 별도 할당으로 모사).
+        let act = driver.mem_alloc(VISION_MIN_SCRATCH_BYTES as usize).unwrap();
+        let wts = driver.mem_alloc(VISION_MIN_SCRATCH_BYTES as usize).unwrap();
+        let mut failed = false;
+        for tag in ["test_sign", "test_rect"] {
+            let raw = std::fs::read(format!("{golden}/{tag}_rgb.bin")).unwrap();
+            let h = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+            let w = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let input =
+                preprocess_rgb_patches(&raw[8..], h, w, weights.pos_table(), &VisionNorm::IMAGENET)
+                    .unwrap();
+            println!("[golden] {tag}: {w}x{h} grid={}x{} n={} n_out={}", input.grid_w, input.grid_h, input.n, input.n_out);
+            let mut best = f64::MAX;
+            let mut out = None;
+            for run in 0..4 {
+                let t = std::time::Instant::now();
+                let o = exec
+                    .encode_on_scratch(
+                        &weights,
+                        &input,
+                        act.as_raw(),
+                        act.len() as u64,
+                        wts.as_raw(),
+                        wts.len() as u64,
+                        run == 0,
+                    )
+                    .unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                println!("[golden] {tag} run{run}: {ms:.1} ms");
+                if run > 0 {
+                    best = best.min(ms);
+                }
+                if run == 0 {
+                    out = Some(o);
+                }
+            }
+            println!("[golden] {tag} best-of-3(워밍업 후) = {best:.1} ms");
+            let o = out.unwrap();
+            let dir = format!("{golden}/{tag}");
+            let c0 = compare("after_layer0", &o.after_layer0, &read_npy_f32(Path::new(&format!("{dir}/after_layer0.npy"))));
+            let c49 = compare("after_layer49", &o.after_layer49, &read_npy_f32(Path::new(&format!("{dir}/after_layer49.npy"))));
+            let cp = compare("projected", &o.projected, &read_npy_f32(Path::new(&format!("{dir}/projected.npy"))));
+            let cn = compare("projected_perception_norm", &o.projected_norm, &read_npy_f32(Path::new(&format!("{dir}/projected_perception_norm.npy"))));
+            let _ = (c0, c49);
+            failed |= cp < 0.999 || cn < 0.999;
+        }
+        assert!(!failed, "코사인 유사도 0.999 미달");
+    }
+}
