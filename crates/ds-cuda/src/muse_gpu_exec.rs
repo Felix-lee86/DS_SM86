@@ -195,11 +195,14 @@ pub fn muse_attn_mma_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ATTN_MMA").ok().as_deref() != Some("0"))
 }
 
-/// `DS_ATTN_MULTIROW=0`이 아니면 rows>=2(트리/선형 검증, 비희소 Near/SWA)에서 KV 셀을 CTA 안에서
-/// 8행이 공유하는 `attn_mma_i8_multirow_kernel`을 쓴다(기본 활성, 0이면 기존 행별 커널로 A/B).
+/// `DS_ATTN_MULTIROW=1`이면 rows>=2(트리/선형 검증, 비희소 Near/SWA)에서 KV 셀을 CTA 안에서
+/// 8행이 공유하는 `attn_mma_i8_multirow_kernel`을 쓴다(실험적, 기본 비활성).
+///
+/// 2026-12-23 RTX 3090 실측: 행 내부 누산 순서가 4워프 병합과 달라 AR(M=1)과 검증 출력이
+/// 비트 단위로 달라지고(sparkDash 8종 LOSSLESS 4/8), 디코드도 이득이 없어(55K 0.91×) 기본은 꺼 둔다.
 pub fn muse_attn_multirow_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_ATTN_MULTIROW").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_ATTN_MULTIROW").ok().as_deref() == Some("1"))
 }
 
 /// `DS_FITQ_FUSE=0`이면 검증·디코드 프로로그/에필로그 융합(PostNorm+RMSNorm+FHT+INT8,
