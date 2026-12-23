@@ -9,6 +9,18 @@
 
 > 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`CUDA_VISIBLE_DEVICES=0`, `power.limit=290 W`), 모델 `Muse-Glimmer-1.5-30B-FITQ-t4` + `lmhead_svd512.bin` + 드래프터 `Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`.  
 
+### RTX 3090 24GB vs RTX 3060 12GB (단일 바이너리, GPU 자동 감지)
+
+| 항목 | RTX 3090 24GB (`290 W`, `FITQ-t4`) | RTX 3060 12GB (`170 W`, `FITQ-t3`) |
+|---|---:|---:|
+| VRAM 점유 | `22,530 MiB` (1M 기동) | `11,053 MiB` (비전 후 `11,055 MiB`) |
+| 디코드 `T=0.0` / `T=0.7` | `318.2` / `345.6 tok/s` | `193.5` / `190.3 tok/s` |
+| `AR M=1` | `46.66 tok/s` | `26.44 tok/s` |
+| 순수 프리필 `32K` | `3,103.4 tok/s` | `808.2 tok/s` |
+| 무손실 · 비전 | `8/8 LOSSLESS` · PASS | `8/8 LOSSLESS` · `3/3 PASS` (`2.49~3.43 s`) |
+
+**GPU 자동 감지 프로파일** (환경변수 0개, 사용자 환경변수가 항상 우선): `12G` 예산 = 총 VRAM − `512 MiB` · `16G` 예산 = 총 VRAM − `1024 MiB` · `24G+` 변경 없음. 12GB 카드는 `--tier t3`로 받은 모델을 사용합니다.
+
 ### 📊 공식 벤치마크 보고서
 
 | 형식 | 링크 |
@@ -93,14 +105,16 @@
 ## 모델·비전·SVD 헤드 다운로드
 
 ```bash
-python3 scripts/download_models.py --dir /projects/models/fitq   # --no-vision / --no-drafter / --dry-run
+python3 scripts/download_models.py --dir /projects/models/fitq             # 24GB (t4, 기본)
+python3 scripts/download_models.py --dir /projects/models/fitq --tier t3   # 12GB (FITQ-t3, model.fitq 12.81 GB)
+# 공통 옵션: --no-vision / --no-drafter / --dry-run
 ```
 
 외부 패키지 없이 동작하며, 기존 파일은 크기·해시가 맞으면 건너뛰고 중단된 다운로드는 이어받는다.
 
 | 파일 | 출처 | 검증 |
 |---|---|---|
-| `model.fitq` (타깃) | [HF `pora1245/Muse-Glimmer-1.5-30B-FITQ-t4`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t4) | 동봉 `model.fitq.sha256` |
+| `model.fitq` (타깃) | [HF `…-FITQ-t4`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t4) (`--tier t3`: [`…-FITQ-t3`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t3)) | 동봉 `model.fitq.sha256` |
 | `drafter.fitq` | [HF `pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2) | 동봉 `drafter.fitq.sha256` |
 | `lmhead_svd512.bin` (97,754,688 B) | [Release v2.0.0](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.0.0) | `857b96d478b79ecb1078db70834ccd06775cc06c46d247d92ea387a8c40f8298` |
 | `vision.safetensors` (3.58 GiB) | HF `meta-models/Muse-Glimmer-1.5-30B` 의 `model-00012-of-00012.safetensors` 에서 비전 텐서 809개만 추출 | `f20caf48080d2466f715501cab9b5811d709002c9f9bc72d7f2ed63d97c3406d` |

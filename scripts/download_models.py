@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """돌쇠엔진(DS_SM86) 원클릭 모델/드래프터/SVD 헤드/비전 다운로더 (Python 3 표준 라이브러리만 사용).
 
-사용: python3 scripts/download_models.py --dir /projects/models/fitq [--no-vision] [--no-drafter] [--dry-run]
+사용: python3 scripts/download_models.py --dir /projects/models/fitq [--no-vision] [--no-drafter] [--tier t4|t3] [--dry-run]
+--tier t4(기본, 24GB 카드) | t3(12GB 카드, model.fitq 12.81 GB)
 기존 파일은 크기(+SHA-256 가능 시)가 맞으면 건너뛰고, 중단된 다운로드는 .part 로 이어받는다.
 """
 import argparse
@@ -16,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 HF = "https://huggingface.co"
-TARGET_REPO = "pora1245/Muse-Glimmer-1.5-30B-FITQ-t4"
+TARGET_REPOS = {"t4": "pora1245/Muse-Glimmer-1.5-30B-FITQ-t4", "t3": "pora1245/Muse-Glimmer-1.5-30B-FITQ-t3"}
 DRAFTER_REPO = "pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2"
 VISION_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 VISION_SHARD = "model-00012-of-00012.safetensors"
@@ -187,6 +188,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default="./models", help="목적지 디렉터리 (기본 ./models)")
+    ap.add_argument("--tier", choices=sorted(TARGET_REPOS), default="t4", help="모델 등급: t4(24GB, 기본) | t3(12GB)")
     ap.add_argument("--no-vision", action="store_true", help="비전 제외")
     ap.add_argument("--no-drafter", action="store_true", help="드래프터 제외")
     ap.add_argument("--dry-run", action="store_true", help="계획만 출력")
@@ -195,8 +197,8 @@ def main():
     if a.selftest:
         return selftest()
     root = Path(a.dir)
-    tdir, ddir = root / "Muse-Glimmer-1.5-30B-FITQ-t4", root / "Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2"
-    jobs = [(hf_url(TARGET_REPO, n), tdir / n, None, None) for n in TARGET_FILES]
+    tdir, ddir = root / f"Muse-Glimmer-1.5-30B-FITQ-{a.tier}", root / "Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2"
+    jobs = [(hf_url(TARGET_REPOS[a.tier], n), tdir / n, None, None) for n in TARGET_FILES]
     if not a.no_drafter:
         jobs += [(hf_url(DRAFTER_REPO, n), ddir / n, None, None) for n in DRAFTER_FILES]
     jobs.append((HEAD_URL, tdir / "lmhead_svd512.bin", HEAD_SIZE, HEAD_SHA))
