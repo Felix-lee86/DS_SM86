@@ -4634,28 +4634,45 @@ impl<'a> MuseGpuSession<'a> {
             9,
         )?;
         // Global NoPE 레이어는 완성된 64토큰 블록(Near + Far 전체)의 Exact-Bound 요약을 즉시 갱신한다.
+        // start_pos가 64의 배수이면 아직 VRAM kv_scratch에 살아있는 원본에서 936 GB/s로 직결 빌드해
+        // Pinned RAM PCIe 읽기 왕복을 0 B로 제거한다.
         if matches!(kind, MuseLayerKind::GlobalNoPe) && bindings.global_bounds != 0 {
             let max_blocks = bindings.ctx / 64;
             let near_blocks = bindings.far_at / 64;
             let b_start = start_pos / 64;
             let b_end = (start_pos.saturating_add(rows) / 64).min(max_blocks);
             if b_end > b_start {
-                self.update_global_block_bounds(
-                    bindings.global_near,
-                    bindings.far_host,
-                    bindings.global_bounds,
-                    b_start,
-                    b_end - b_start,
-                    near_blocks,
-                    MUSE_NUM_KV_HEADS,
-                    cell_bytes,
-                )?;
+                if start_pos % 64 == 0 && bindings.kv_scratch != 0 {
+                    self.update_global_block_bounds(
+                        bindings.kv_scratch,
+                        0,
+                        bindings.global_bounds,
+                        b_start,
+                        b_end - b_start,
+                        u32::MAX / 2,
+                        b_start,
+                        MUSE_NUM_KV_HEADS,
+                        cell_bytes,
+                    )?;
+                } else {
+                    self.update_global_block_bounds(
+                        bindings.global_near,
+                        bindings.far_host,
+                        bindings.global_bounds,
+                        b_start,
+                        b_end - b_start,
+                        near_blocks,
+                        0,
+                        MUSE_NUM_KV_HEADS,
+                        cell_bytes,
+                    )?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Global NoPE 64토큰 블록(Near VRAM + Far Zero-Copy Pinned)의 Exact-Bound 요약을 갱신한다.
+    /// Global NoPE 64토큰 블록(Near VRAM / kv_scratch 직결 / Far Zero-Copy Pinned)의 Exact-Bound 요약을 갱신한다.
     #[allow(clippy::too_many_arguments)]
     pub fn update_global_block_bounds(
         &self,
@@ -4665,6 +4682,7 @@ impl<'a> MuseGpuSession<'a> {
         start_block: u32,
         num_blocks: u32,
         near_blocks: u32,
+        src_block_offset: u32,
         num_kv_heads: u32,
         cell_bytes: u32,
     ) -> Result<(), MuseExecError> {
@@ -4679,8 +4697,9 @@ impl<'a> MuseGpuSession<'a> {
         set_i32(&mut words, 3, start_block as i32);
         set_i32(&mut words, 4, num_blocks as i32);
         set_i32(&mut words, 5, near_blocks as i32);
-        set_i32(&mut words, 6, num_kv_heads as i32);
-        set_i32(&mut words, 7, cell_bytes as i32);
+        set_i32(&mut words, 6, src_block_offset as i32);
+        set_i32(&mut words, 7, num_kv_heads as i32);
+        set_i32(&mut words, 8, cell_bytes as i32);
         self.launch_symbol(
             &self.modules.flash_attn2,
             "kv_build_block_bounds_kernel",
@@ -4688,7 +4707,7 @@ impl<'a> MuseGpuSession<'a> {
             [128, 1, 1],
             0,
             &mut words,
-            8,
+            9,
         )
     }
 
@@ -5120,38 +5139,116 @@ impl<'a> MuseGpuSession<'a> {
         };
         let cell_bytes = cfg.kv_cell_bytes()? as i32;
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-        for (i, p) in [bindings.q_rope_out, hist0, far, scratch, bindings.positions, mask, partials]
+        // 1M Far 오프로딩 구간(committed > near_cells): 이미 VRAM에 상주한 Exact-Bound 색인으로
+        // 선별된 소수 블록만 읽어 PCIe 55 GiB 중복 읽기를 4 MiB로 축소한다(512K 이하 VRAM 구간은 100% Full-Exact 유지).
+        let sparse_topk: i32 = std::env::var("DS_FA2_SPARSE_TOPK")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(64)
+            .clamp(0, 128);
+        let decode_topk = sparse_topk.max(96).min(128);
+        let use_far_sparse = !dynamic_pos
+            && matches!(kind, MuseLayerKind::GlobalNoPe)
+            && far_cells > 0
+            && sparse_topk > 0
+            && bindings.global_bounds != 0
+            && bindings.w8a8_out_i32 != 0
+            && committed / 64 > (4 + 32 + decode_topk as u32);
+        if use_far_sparse {
+            let keep_ptr = bindings.w8a8_out_i32;
+            let mut sw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut sw, 0, bindings.q_rope_out);
+            set_ptr(&mut sw, 1, bindings.global_bounds);
+            set_ptr(&mut sw, 2, keep_ptr);
+            set_i32(&mut sw, 3, rows as i32);
+            set_i32(&mut sw, 4, cfg.num_q_heads as i32);
+            set_i32(&mut sw, 5, cfg.num_kv_heads as i32);
+            set_i32(&mut sw, 6, committed as i32);
+            set_i32(&mut sw, 7, decode_topk);
+            self.launch_symbol(
+                &self.modules.flash_attn2,
+                "fa2_decode_screen_16h_kernel",
+                [1, cfg.num_kv_heads, 1],
+                [256, 1, 1],
+                0,
+                &mut sw,
+                8,
+            )?;
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            for (i, p) in [
+                bindings.q_rope_out,
+                hist0,
+                far,
+                scratch,
+                bindings.positions,
+                mask,
+                keep_ptr,
+                partials,
+            ]
             .into_iter()
             .enumerate()
-        {
-            set_ptr(&mut w, i, p);
+            {
+                set_ptr(&mut w, i, p);
+            }
+            for (i, v) in [
+                rows as i32,
+                cfg.num_q_heads as i32,
+                cfg.num_kv_heads as i32,
+                ring_cells,
+                window,
+                near_cells,
+                far_cells,
+                committed_len,
+                cell_bytes,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                set_i32(&mut w, 8 + i, v);
+            }
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_mma_i8_sparse_kernel",
+                [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, rows],
+                [128, 1, 1],
+                0,
+                &mut w,
+                17,
+            )?;
+        } else {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            for (i, p) in [bindings.q_rope_out, hist0, far, scratch, bindings.positions, mask, partials]
+                .into_iter()
+                .enumerate()
+            {
+                set_ptr(&mut w, i, p);
+            }
+            for (i, v) in [
+                rows as i32,
+                cfg.num_q_heads as i32,
+                cfg.num_kv_heads as i32,
+                ring_cells,
+                window,
+                near_cells,
+                far_cells,
+                committed_len,
+                cell_bytes,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                set_i32(&mut w, 7 + i, v);
+            }
+            self.launch_symbol(
+                &self.modules.attention,
+                "attn_mma_i8_kernel",
+                [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, rows],
+                [128, 1, 1],
+                0,
+                &mut w,
+                16,
+            )?;
         }
-        for (i, v) in [
-            rows as i32,
-            cfg.num_q_heads as i32,
-            cfg.num_kv_heads as i32,
-            ring_cells,
-            window,
-            near_cells,
-            far_cells,
-            committed_len,
-            cell_bytes,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            set_i32(&mut w, 7 + i, v);
-        }
-        self.launch_symbol(
-            &self.modules.attention,
-            "attn_mma_i8_kernel",
-            [ATTN_SPLITKV_SPLITS as u32, cfg.num_kv_heads, rows],
-            [128, 1, 1],
-            0,
-            &mut w,
-            16,
-        )?;
         // AttnGate 융합 경로는 부분합을 직접 병합하므로 별도 리덕션을 생략한다.
         if self.fitq_gate_fusion_ok(bindings, rows) {
             return Ok(true);

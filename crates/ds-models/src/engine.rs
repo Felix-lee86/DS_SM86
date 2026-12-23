@@ -1951,6 +1951,7 @@ impl InferenceEngine {
                                 0,
                                 restore_blocks,
                                 near_blocks,
+                                0,
                                 num_kv_heads,
                                 cell_bytes as u32,
                             )
@@ -2075,6 +2076,7 @@ impl InferenceEngine {
                                 b_start,
                                 b_end - b_start,
                                 near_blocks,
+                                0,
                                 num_kv_heads,
                                 cell_bytes as u32,
                             )
