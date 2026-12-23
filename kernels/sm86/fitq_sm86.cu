@@ -880,7 +880,7 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
     const TX* __restrict__ x, const TX* __restrict__ aux, const uint32_t* __restrict__ sign_bits,
     int8_t* __restrict__ a, float* __restrict__ amax_out, int32_t* __restrict__ sum_a, int M
 ) {
-    __shared__ float sh[4096];
+    __shared__ __align__(16) float sh[4096];
     __shared__ int red_m[8];
     __shared__ int red_q[8];
     const int row = blockIdx.x;
@@ -933,6 +933,7 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
     const float qscale = 127.0f / amax;
     int32_t isum = 0;
     int8_t* ar = a + (size_t)row * 4096;
+    int8_t* sh_i8 = reinterpret_cast<int8_t*>(sh);
 #pragma unroll
     for (int cc = 0; cc < 2; ++cc) {
         const int j = threadIdx.x + cc * 256;
@@ -941,9 +942,12 @@ __device__ __forceinline__ void fitq_fht4096_quant_body(
             int q = __float2int_rn(r[cc][w] * qscale);
             q = max(-127, min(127, q));
             isum += q;
-            ar[w * 512 + j] = (int8_t)q;
+            sh_i8[w * 512 + j] = (int8_t)q;
         }
     }
+    __syncthreads();
+    *reinterpret_cast<uint4*>(ar + threadIdx.x * 16) =
+        *reinterpret_cast<const uint4*>(sh_i8 + threadIdx.x * 16);
     if (sum_a) {
         const int part = __reduce_add_sync(0xffffffffu, isum);
         if (!lane) red_q[warp] = part;
@@ -2538,6 +2542,7 @@ extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_i32_postnor
 
     float vv[4][4];
     float sum_sq = 0.0f;
+    float ss = 0.0f;
 #pragma unroll
     for (int bi = 0; bi < 4; ++bi) {
         const int blk = warp + bi * 16;
@@ -2606,15 +2611,11 @@ extern "C" __global__ void __launch_bounds__(FITQ_FAST_THREADS) fitq_i32_postnor
         *reinterpret_cast<uint2*>(values + col0) = make_uint2(
             static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
             static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
-    }
-    __syncthreads();
-
-    float ss = 0.0f;
-    if (tid < 416) {
-        float x[16];
-        fitq_load16_bf16(values + tid * 16, x);
-#pragma unroll
-        for (int e = 0; e < 16; ++e) ss = fmaf(x[e], x[e], ss);
+        const float f0 = __bfloat162float(__ushort_as_bfloat16(b0));
+        const float f1 = __bfloat162float(__ushort_as_bfloat16(b1));
+        const float f2 = __bfloat162float(__ushort_as_bfloat16(b2));
+        const float f3 = __bfloat162float(__ushort_as_bfloat16(b3));
+        ss = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, fmaf(f3, f3, ss))));
     }
     ss = fitq_warp_reduce_sum(ss);
     if (!lane) red[warp] = ss;
@@ -2940,66 +2941,47 @@ extern "C" __global__ void __launch_bounds__(128) fitq_i32_qgkv_prep_append_kern
     }
 }
 
-__device__ __forceinline__ void fitq_epilogue_block128_i32(
-    const int32_t* __restrict__ c_row,
-    const uint16_t* __restrict__ s_row,
-    const uint32_t* __restrict__ out_signs,
-    float sc,
-    float su,
-    float c256f,
-    int col0,
+__device__ __forceinline__ void fitq_inv128_fht_bf16(
+    float& v0, float& v1, float& v2, float& v3,
     int lane,
-    float out_v[16]
+    const uint32_t* __restrict__ out_signs,
+    int col_b
 ) {
     const float inv128 = 0.08838834764831845f; // 1/sqrt(128)
-    const int4* c4 = reinterpret_cast<const int4*>(c_row + col0);
-    const uint2* s2 = reinterpret_cast<const uint2*>(s_row + col0);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int4 ci = __ldg(c4 + i);
-        const uint2 sr = __ldg(s2 + i);
-        const float sr0 = __half2float(__ushort_as_half(sr.x & 0xFFFFu));
-        const float sr1 = __half2float(__ushort_as_half(sr.x >> 16));
-        const float sr2 = __half2float(__ushort_as_half(sr.y & 0xFFFFu));
-        const float sr3 = __half2float(__ushort_as_half(sr.y >> 16));
-        out_v[4 * i + 0] = (256.0f * (float)ci.x - c256f * su) * sc * sr0;
-        out_v[4 * i + 1] = (256.0f * (float)ci.y - c256f * su) * sc * sr1;
-        out_v[4 * i + 2] = (256.0f * (float)ci.z - c256f * su) * sc * sr2;
-        out_v[4 * i + 3] = (256.0f * (float)ci.w - c256f * su) * sc * sr3;
+    {
+        const float a = v0, b = v1; v0 = a + b; v1 = a - b;
     }
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        const int len = 1 << s;
-#pragma unroll
-        for (int e = 0; e < 16; ++e) {
-            if ((e & len) == 0) {
-                const float a = out_v[e], b = out_v[e + len];
-                out_v[e] = a + b;
-                out_v[e + len] = a - b;
-            }
-        }
+    {
+        const float a = v2, b = v3; v2 = a + b; v3 = a - b;
     }
-#pragma unroll
-    for (int s = 0; s < 3; ++s) {
-        const int lm = 1 << s;
-        const bool upper = (lane & lm) != 0;
-#pragma unroll
-        for (int e = 0; e < 16; ++e) {
-            const float o = __shfl_xor_sync(0xffffffffu, out_v[e], lm);
-            out_v[e] = upper ? (o - out_v[e]) : (out_v[e] + o);
-        }
+    {
+        const float a = v0, b = v2; v0 = a + b; v2 = a - b;
     }
-    const uint32_t sbits = out_signs ? ((out_signs[col0 >> 5] >> (col0 & 31)) & 0xFFFFu) : 0u;
-#pragma unroll
-    for (int e = 0; e < 16; ++e) {
-        float y = out_v[e] * inv128;
-        if ((sbits >> e) & 1u) y = -y;
-        out_v[e] = __bfloat162float(__float2bfloat16_rn(y));
+    {
+        const float a = v1, b = v3; v1 = a + b; v3 = a - b;
     }
+    fitq_fht_warp_stage<1>(v0, v1, v2, v3, lane);
+    fitq_fht_warp_stage<2>(v0, v1, v2, v3, lane);
+    fitq_fht_warp_stage<4>(v0, v1, v2, v3, lane);
+    fitq_fht_warp_stage<8>(v0, v1, v2, v3, lane);
+    fitq_fht_warp_stage<16>(v0, v1, v2, v3, lane);
+    v0 *= inv128; v1 *= inv128; v2 *= inv128; v3 *= inv128;
+    if (out_signs) {
+        const uint32_t sb = (out_signs[col_b >> 5] >> (col_b & 31)) & 0xFu;
+        if (sb & 1u) v0 = -v0;
+        if (sb & 2u) v1 = -v1;
+        if (sb & 4u) v2 = -v2;
+        if (sb & 8u) v3 = -v3;
+    }
+    v0 = __bfloat162float(__float2bfloat16_rn(v0));
+    v1 = __bfloat162float(__float2bfloat16_rn(v1));
+    v2 = __bfloat162float(__float2bfloat16_rn(v2));
+    v3 = __bfloat162float(__float2bfloat16_rn(v3));
 }
 
 // 대형 프리필 FFN 직결 커널: Gate/Up c_i32 -> 128-역FHT -> SiLU*Up -> 512-순FHT -> Down INT8 A.
 // Gate/Up epilogue 2회와 FP32 중간 VRAM 왕복(33 GB/청크)을 완전 제거한다(0 B stack / 0 B spill).
+// Block-128 풀-코얼레싱(int4/uint2 로드, uint32 저장) + 레지스터 절감. 
 extern "C" __global__ void __launch_bounds__(640) fitq_i32_swiglu_down_quant_kernel(
     const int32_t* __restrict__ c_gate,
     const int32_t* __restrict__ c_up,
@@ -3044,41 +3026,89 @@ extern "C" __global__ void __launch_bounds__(640) fitq_i32_swiglu_down_quant_ker
     for (int i = 0; i < ROUNDS; ++i) {
         const int c = warp + i * WARPS;
         if (c < CHUNKS) {
-            const int col0 = c * 512 + lane * 16;
-            float g[16], u[16];
-            fitq_epilogue_block128_i32(cg_row, srow_gate, osign_gate, sc_g, su, c256f, col0, lane, g);
-            fitq_epilogue_block128_i32(cu_row, srow_up, osign_up, sc_u, su, c256f, col0, lane, u);
 #pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                v[i][e] = (g[e] / (1.0f + expf(-g[e]))) * u[e];
+            for (int bi = 0; bi < 4; ++bi) {
+                const int col_b = c * 512 + bi * 128 + lane * 4;
+                const int4 gc = __ldg(reinterpret_cast<const int4*>(cg_row + col_b));
+                const int4 uc = __ldg(reinterpret_cast<const int4*>(cu_row + col_b));
+                const uint2 gs = __ldg(reinterpret_cast<const uint2*>(srow_gate + col_b));
+                const uint2 us = __ldg(reinterpret_cast<const uint2*>(srow_up + col_b));
+                const float gs0 = __half2float(__ushort_as_half(gs.x & 0xFFFFu));
+                const float gs1 = __half2float(__ushort_as_half(gs.x >> 16));
+                const float gs2 = __half2float(__ushort_as_half(gs.y & 0xFFFFu));
+                const float gs3 = __half2float(__ushort_as_half(gs.y >> 16));
+                const float us0 = __half2float(__ushort_as_half(us.x & 0xFFFFu));
+                const float us1 = __half2float(__ushort_as_half(us.x >> 16));
+                const float us2 = __half2float(__ushort_as_half(us.y & 0xFFFFu));
+                const float us3 = __half2float(__ushort_as_half(us.y >> 16));
+                float g0 = (256.0f * (float)gc.x - c256f * su) * sc_g * gs0;
+                float g1 = (256.0f * (float)gc.y - c256f * su) * sc_g * gs1;
+                float g2 = (256.0f * (float)gc.z - c256f * su) * sc_g * gs2;
+                float g3 = (256.0f * (float)gc.w - c256f * su) * sc_g * gs3;
+                float u0 = (256.0f * (float)uc.x - c256f * su) * sc_u * us0;
+                float u1 = (256.0f * (float)uc.y - c256f * su) * sc_u * us1;
+                float u2 = (256.0f * (float)uc.z - c256f * su) * sc_u * us2;
+                float u3 = (256.0f * (float)uc.w - c256f * su) * sc_u * us3;
+                fitq_inv128_fht_bf16(g0, g1, g2, g3, lane, osign_gate, col_b);
+                fitq_inv128_fht_bf16(u0, u1, u2, u3, lane, osign_up, col_b);
+                float y0 = (g0 / (1.0f + expf(-g0))) * u0;
+                float y1 = (g1 / (1.0f + expf(-g1))) * u1;
+                float y2 = (g2 / (1.0f + expf(-g2))) * u2;
+                float y3 = (g3 / (1.0f + expf(-g3))) * u3;
+                if (down_signs) {
+                    const uint32_t ds = (down_signs[col_b >> 5] >> (col_b & 31)) & 0xFu;
+                    if (ds & 1u) y0 = -y0;
+                    if (ds & 2u) y1 = -y1;
+                    if (ds & 4u) y2 = -y2;
+                    if (ds & 8u) y3 = -y3;
+                }
+                v[i][bi * 4 + 0] = y0;
+                v[i][bi * 4 + 1] = y1;
+                v[i][bi * 4 + 2] = y2;
+                v[i][bi * 4 + 3] = y3;
             }
-            if (down_signs) {
-                const uint32_t sw = (down_signs[col0 >> 5] >> (col0 & 31)) & 0xFFFFu;
+            // 512순 FHT: 비트 0,1 (각 128블록 내부 레지스터)
 #pragma unroll
-                for (int e = 0; e < 16; ++e)
-                    if ((sw >> e) & 1u) v[i][e] = -v[i][e];
-            }
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const int len = 1 << s;
-#pragma unroll
-                for (int e = 0; e < 16; ++e) {
-                    if ((e & len) == 0) {
-                        const float a = v[i][e], b = v[i][e + len];
-                        v[i][e] = a + b;
-                        v[i][e + len] = a - b;
-                    }
+            for (int bi = 0; bi < 4; ++bi) {
+                const int o = bi * 4;
+                {
+                    const float a = v[i][o + 0], b = v[i][o + 1];
+                    v[i][o + 0] = a + b; v[i][o + 1] = a - b;
+                    const float c2 = v[i][o + 2], d2 = v[i][o + 3];
+                    v[i][o + 2] = c2 + d2; v[i][o + 3] = c2 - d2;
+                }
+                {
+                    const float a = v[i][o + 0], b = v[i][o + 2];
+                    v[i][o + 0] = a + b; v[i][o + 2] = a - b;
+                    const float c2 = v[i][o + 1], d2 = v[i][o + 3];
+                    v[i][o + 1] = c2 + d2; v[i][o + 3] = c2 - d2;
                 }
             }
+            // 비트 2..6 (워프 스테이지)
 #pragma unroll
-            for (int s = 0; s < 5; ++s) {
-                const int lm = 1 << s;
-                const bool upper = (lane & lm) != 0;
+            for (int bi = 0; bi < 4; ++bi) {
+                const int o = bi * 4;
+                fitq_fht_warp_stage<1>(v[i][o + 0], v[i][o + 1], v[i][o + 2], v[i][o + 3], lane);
+                fitq_fht_warp_stage<2>(v[i][o + 0], v[i][o + 1], v[i][o + 2], v[i][o + 3], lane);
+                fitq_fht_warp_stage<4>(v[i][o + 0], v[i][o + 1], v[i][o + 2], v[i][o + 3], lane);
+                fitq_fht_warp_stage<8>(v[i][o + 0], v[i][o + 1], v[i][o + 2], v[i][o + 3], lane);
+                fitq_fht_warp_stage<16>(v[i][o + 0], v[i][o + 1], v[i][o + 2], v[i][o + 3], lane);
+            }
+            // 비트 7 (bi bit0): (0,1), (2,3)
 #pragma unroll
-                for (int e = 0; e < 16; ++e) {
-                    const float o = __shfl_xor_sync(0xffffffffu, v[i][e], lm);
-                    v[i][e] = upper ? (o - v[i][e]) : (v[i][e] + o);
-                }
+            for (int e = 0; e < 4; ++e) {
+                const float a = v[i][e], b = v[i][4 + e];
+                v[i][e] = a + b; v[i][4 + e] = a - b;
+                const float c2 = v[i][8 + e], d2 = v[i][12 + e];
+                v[i][8 + e] = c2 + d2; v[i][12 + e] = c2 - d2;
+            }
+            // 비트 8 (bi bit1): (0,2), (1,3)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float a = v[i][e], b = v[i][8 + e];
+                v[i][e] = a + b; v[i][8 + e] = a - b;
+                const float c2 = v[i][4 + e], d2 = v[i][12 + e];
+                v[i][4 + e] = c2 + d2; v[i][12 + e] = c2 - d2;
             }
 #pragma unroll
             for (int e = 0; e < 16; ++e) {
@@ -3099,20 +3129,19 @@ extern "C" __global__ void __launch_bounds__(640) fitq_i32_swiglu_down_quant_ker
     for (int i = 0; i < ROUNDS; ++i) {
         const int c = warp + i * WARPS;
         if (c < CHUNKS) {
-            uint32_t words[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int bi = 0; bi < 4; ++bi) {
+                const int o = bi * 4;
                 uint32_t w = 0;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const int q = __float2int_rn(v[i][4 * j + e] * scale);
+                    const int q = __float2int_rn(v[i][o + e] * scale);
                     w |= (q & 255u) << (8 * e);
                 }
-                words[j] = w;
                 sum = __dp4a((int)w, 0x01010101, sum);
+                *reinterpret_cast<uint32_t*>(out_a + ((size_t)row * CHUNKS + c) * 512 +
+                    bi * 128 + lane * 4) = w;
             }
-            *reinterpret_cast<uint4*>(out_a + ((size_t)row * CHUNKS + c) * 512 + lane * 16) =
-                make_uint4(words[0], words[1], words[2], words[3]);
         }
     }
     const int warp_sum = __reduce_add_sync(0xffffffffu, sum);
