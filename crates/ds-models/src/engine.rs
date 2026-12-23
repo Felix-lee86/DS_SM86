@@ -26,6 +26,7 @@ use ds_cuda::{
     MUSE_TREE_VERIFY_GRAPH_ROWS,
 };
 
+use crate::block_kv_store::{BlockAssemblyPlan, BlockKvStore, BlockSegment};
 use crate::contract::{ModelArch, RuntimeConfig, Sampler as ContractSampler};
 use crate::guards::{
     max_repeat_token_limit, reject_non_finite_logits, DecodeOutputFilter, ScopeDropGuard,
@@ -574,6 +575,8 @@ pub struct InferenceEngine {
     prefix_cache_enabled: bool,
     /// 멀티-세션 512K 전환 TTFT 최소화용 Host RAM LRU KV 캐시(`DS_RAM_KV_CACHE_MIB`).
     ram_kv: RamKvCache,
+    /// 문서 재조합 시 Global NoPE 13층 INT8 KV 블록을 memcpy 조립하는 블록 캐시.
+    block_kv: BlockKvStore,
     /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 OFF, `1`이면 활성).
     adaptive_spec_gate: AdaptiveSpecGate,
     /// 온라인 검증 표본 수집기(env로 활성).
@@ -658,6 +661,7 @@ impl InferenceEngine {
             prefix_cache: PrefixCacheSlot::default(),
             prefix_cache_enabled: prefix_cache_enabled(),
             ram_kv: RamKvCache::from_env(),
+            block_kv: BlockKvStore::from_env(),
             adaptive_spec_gate: AdaptiveSpecGate::new(adaptive_spec_enabled()),
             online_collect: OnlineCollector::from_env(),
             online_model_type: "muse-glimmer".to_string(),
@@ -1065,7 +1069,29 @@ impl InferenceEngine {
             None
         };
         let ram_lcp = ram_match.map_or(0, |(_, lcp)| lcp);
-        let store_mode_for_session = if vram_lcp > 0 && vram_lcp >= ram_lcp {
+        let mut block_assembly: Option<(usize, BlockAssemblyPlan)> = None;
+        if self.prefix_cache_enabled && self.block_kv.enabled() {
+            let usable_end = prompt_tokens.len().saturating_sub(2048);
+            if usable_end >= self.block_kv.block_tokens() {
+                let plan = self.block_kv.plan_assembly(&prompt_tokens[..usable_end]);
+                if plan.copy_tokens > vram_lcp.max(ram_lcp) && plan.copy_tokens > 0 {
+                    block_assembly = Some((usable_end, plan));
+                }
+            }
+        }
+        let store_mode_for_session = if let Some((usable_end, plan)) = block_assembly.take() {
+            self.archive_vram_prefix_to_ram();
+            self.invalidate_prefix_cache();
+            self.reset_model_session()?;
+            self.clear_swa_ring_for_block_assembly()?;
+            if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+                gpu.drafter.reset();
+                gpu.drafter.record_committed(&prompt_tokens[..usable_end]);
+            }
+            cached_toks = plan.copy_tokens;
+            block_assembly = Some((usable_end, plan));
+            CacheRestoreMode::Exact
+        } else if vram_lcp > 0 && vram_lcp >= ram_lcp {
             self.rewind_model_session_to(vram_lcp, &prompt_tokens[..vram_lcp])?;
             cached_toks = vram_lcp;
             segments.clear();
@@ -1104,38 +1130,77 @@ impl InferenceEngine {
             gpu.precomputed_token = None;
         }
 
-        for (start, end, kind) in segments {
-            let slice = &prompt_tokens[start..end];
-            match kind {
-                SegmentKind::Restore => {
-                    // 실제 모델은 try_restore_cache가 KV를 복원한다. 스텁(0 반환)은
-                    // CPU 시뮬레이션에서 나머지 구간을 프리필로 전진시켜 상태를 맞춘다.
-                    let restored = self.restore_cache_tokens(slice, plan.mode)?;
-                    if restored < slice.len() {
-                        let remaining = &slice[restored..];
-                        self.forward_prefill(
-                            remaining,
-                            u32::try_from(start + restored).map_err(|_| {
-                                EngineError::InvalidConfig("프리필 위치 오버플로".into())
-                            })?,
+        if let Some((usable_end, block_plan)) = block_assembly {
+            let total_len = prompt_tokens.len();
+            let mut merged = block_plan.segments;
+            let last_merges = matches!(
+                merged.last(),
+                Some(BlockSegment::Compute { end, .. }) if *end == usable_end
+            );
+            if last_merges {
+                if let Some(BlockSegment::Compute { end, .. }) = merged.last_mut() {
+                    *end = total_len;
+                }
+            } else {
+                merged.push(BlockSegment::Compute {
+                    start: usable_end,
+                    end: total_len,
+                });
+            }
+            for seg in merged {
+                match seg {
+                    BlockSegment::Copy {
+                        dst_start,
+                        len: _,
+                        token_hash,
+                    } => {
+                        self.copy_block_segment_to_vram(token_hash, dst_start)?;
+                    }
+                    BlockSegment::Compute { start, end } => {
+                        self.run_block_compute_segment(
+                            &prompt_tokens,
+                            start,
+                            end,
+                            usable_end as u32,
+                            &mut prefill_toks,
                         )?;
                     }
                 }
-                SegmentKind::Compute => {
-                    let prompt_total = prompt_tokens.len();
-                    for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
-                        let chunk_start = start + offset * self.prefill_chunk_tokens;
-                        let is_final = chunk_start + chunk.len() == prompt_total;
-                        let dflash_from = prompt_total.saturating_sub(2048) as u32;
-                        self.forward_prefill_with_meta(
-                            chunk,
-                            u32::try_from(chunk_start).map_err(|_| {
-                                EngineError::InvalidConfig("프리필 위치 오버플로".into())
-                            })?,
-                            is_final,
-                            dflash_from,
-                        )?;
-                        prefill_toks += chunk.len();
+            }
+        } else {
+            for (start, end, kind) in segments {
+                let slice = &prompt_tokens[start..end];
+                match kind {
+                    SegmentKind::Restore => {
+                        // 실제 모델은 try_restore_cache가 KV를 복원한다. 스텁(0 반환)은
+                        // CPU 시뮬레이션에서 나머지 구간을 프리필로 전진시켜 상태를 맞춘다.
+                        let restored = self.restore_cache_tokens(slice, plan.mode)?;
+                        if restored < slice.len() {
+                            let remaining = &slice[restored..];
+                            self.forward_prefill(
+                                remaining,
+                                u32::try_from(start + restored).map_err(|_| {
+                                    EngineError::InvalidConfig("프리필 위치 오버플로".into())
+                                })?,
+                            )?;
+                        }
+                    }
+                    SegmentKind::Compute => {
+                        let prompt_total = prompt_tokens.len();
+                        for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
+                            let chunk_start = start + offset * self.prefill_chunk_tokens;
+                            let is_final = chunk_start + chunk.len() == prompt_total;
+                            let dflash_from = prompt_total.saturating_sub(2048) as u32;
+                            self.forward_prefill_with_meta(
+                                chunk,
+                                u32::try_from(chunk_start).map_err(|_| {
+                                    EngineError::InvalidConfig("프리필 위치 오버플로".into())
+                                })?,
+                                is_final,
+                                dflash_from,
+                            )?;
+                            prefill_toks += chunk.len();
+                        }
                     }
                 }
             }
@@ -2101,11 +2166,449 @@ impl InferenceEngine {
         if tokens.len() > committed_len as usize {
             tokens.truncate(committed_len as usize);
         }
+        let tokens_clone = tokens.clone();
         self.prefix_cache = PrefixCacheSlot {
             valid: true,
             tokens,
             committed_len,
         };
+        if let Err(err) = self.store_committed_blocks_to_block_kv(committed_len, &tokens_clone) {
+            eprintln!("[block-kv] 블록 저장 실패(요청 결과 유지): {err}");
+        }
+        Ok(())
+    }
+
+    /// 블록 조립 재생 시 SWA 링을 0으로 초기화해 미기록 슬롯의 NaN/쓰레기 값을 차단한다.
+    fn clear_swa_ring_for_block_assembly(&mut self) -> Result<()> {
+        let (near_kv_bytes, swa_ring_bytes) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => {
+                (plan.memory.near_kv_bytes, plan.memory.swa_ring_bytes)
+            }
+        };
+        if swa_ring_bytes == 0 {
+            return Ok(());
+        }
+        let Some(gpu) = self.muse_gpu.as_deref_mut() else {
+            return Ok(());
+        };
+        if !gpu.weights_loaded() {
+            return Ok(());
+        }
+        let Some(kv_pool) = gpu.kv_pool.as_ref() else {
+            return Ok(());
+        };
+        let kv_base = kv_pool.as_raw();
+        let swa_bytes = usize::try_from(swa_ring_bytes)
+            .map_err(|_| EngineError::InvalidConfig("SWA 링 크기 오버플로".into()))?;
+        let zeros = vec![0u8; swa_bytes];
+        let driver = gpu.executor.driver();
+        driver
+            .ctx_set_current(gpu.executor.context())
+            .map_err(|err| EngineError::Gpu(format!("SWA 링 초기화 ctx 실패: {err}")))?;
+        driver
+            .memcpy_h2d_async_at(kv_base + near_kv_bytes, &zeros, gpu.session.stream())
+            .map_err(|err| EngineError::Gpu(format!("SWA 링 0 초기화 H2D 실패: {err}")))?;
+        Ok(())
+    }
+
+    /// `BlockSegment::Compute` 구간을 기존 프리필 청크 경로로 계산한다.
+    fn run_block_compute_segment(
+        &mut self,
+        prompt_tokens: &[u32],
+        start: usize,
+        end: usize,
+        dflash_capture_from: u32,
+        prefill_toks: &mut usize,
+    ) -> Result<()> {
+        if start >= end {
+            return Ok(());
+        }
+        let total = prompt_tokens.len();
+        let chunk_size = self.prefill_chunk_tokens.max(1);
+        let mut pos = start;
+        while pos < end {
+            let chunk_end = (pos + chunk_size).min(end);
+            let is_final = chunk_end == total;
+            let start_u32 = u32::try_from(pos)
+                .map_err(|_| EngineError::InvalidConfig("프리필 위치 오버플로".into()))?;
+            self.forward_prefill_with_meta(
+                &prompt_tokens[pos..chunk_end],
+                start_u32,
+                is_final,
+                dflash_capture_from,
+            )?;
+            *prefill_toks += chunk_end - pos;
+            pos = chunk_end;
+        }
+        Ok(())
+    }
+
+    /// 저장된 Global NoPE 13층 INT8 KV 블록을 VRAM/Far Pinned RAM의 `dst_start` 위치로 복사한다.
+    fn copy_block_segment_to_vram(
+        &mut self,
+        token_hash: u64,
+        dst_start: usize,
+    ) -> Result<()> {
+        let Self {
+            block_kv,
+            muse_gpu,
+            runtime,
+            ..
+        } = self;
+        let entry = block_kv
+            .get_entry(token_hash)
+            .ok_or_else(|| EngineError::InvalidConfig("Block KV 블록 누락".into()))?;
+        let len = entry.tokens.len();
+        let ModelRuntime::Muse { plan, state } = runtime;
+        let near_cells = plan.memory.near_cells as usize;
+        let far_cells = plan.memory.far_cells;
+        let cell_bytes = plan.memory.kv_cell_bytes as usize;
+        let near_kv_bytes = plan.memory.near_kv_bytes;
+        let swa_ring_bytes = plan.memory.swa_ring_bytes;
+        let drafter_ring_bytes = plan.memory.drafter_ring_bytes;
+        let far_stage_bytes = plan.memory.far_stage_bytes;
+        let num_kv_heads = plan.meta.num_kv_heads;
+        let max_context = plan.memory.max_context;
+        if cell_bytes == 0 || len == 0 || dst_start.saturating_add(len) > max_context as usize {
+            return Err(EngineError::InvalidConfig("Block KV 복사 범위 오류".into()));
+        }
+        let end = dst_start + len;
+        let num_global = (MUSE_NUM_LAYERS / 4) as usize;
+        if entry.global_layers.len() != num_global {
+            return Err(EngineError::InvalidConfig(format!(
+                "Block KV 레이어 수 {} != {}",
+                entry.global_layers.len(),
+                num_global
+            )));
+        }
+        if end > near_cells && far_stage_bytes != 0 {
+            return Err(EngineError::InvalidConfig(
+                "Block KV Far 복사는 Zero-Copy Pinned 모드만 지원".into(),
+            ));
+        }
+        let Some(gpu) = muse_gpu.as_deref_mut() else {
+            return Err(EngineError::Gpu("Muse CUDA 실행기 누락".into()));
+        };
+        if !gpu.weights_loaded() {
+            return Err(EngineError::Gpu("Block KV 복사 시 가중치 미적재".into()));
+        }
+        let kv_base = gpu
+            .kv_pool
+            .as_ref()
+            .ok_or_else(|| EngineError::Gpu("Muse KV 풀 미할당".into()))?
+            .as_raw();
+        let pinned_base = gpu
+            .pinned_host
+            .as_ref()
+            .map_or(0, |buf| buf.as_ptr() as u64);
+        let driver = gpu.executor.driver();
+        driver
+            .ctx_set_current(gpu.executor.context())
+            .map_err(|err| EngineError::Gpu(format!("Block KV 복사 ctx 실패: {err}")))?;
+        let near_layer_stride = (near_cells * cell_bytes) as u64;
+        let far_layer_stride = (far_cells as usize * cell_bytes) as u64;
+        let bounds_base = near_kv_bytes + swa_ring_bytes + drafter_ring_bytes + far_stage_bytes;
+        let per_layer_bounds_bytes =
+            u64::from(max_context / 64) * u64::from(num_kv_heads) * 272;
+        let layer_bytes = len
+            .checked_mul(cell_bytes)
+            .ok_or_else(|| EngineError::InvalidConfig("Block KV 바이트 오버플로".into()))?;
+        // 완성된 64토큰 블록 범위만 Exact-Bound 를 재빌드한다.
+        let b_start = ((dst_start + 63) / 64) as u32;
+        let b_end = (end / 64) as u32;
+        let near_end = end.min(near_cells);
+        let far_start = dst_start.max(near_cells);
+        for g in 0..num_global {
+            let src_layer = &entry.global_layers[g];
+            if src_layer.len() < layer_bytes {
+                return Err(EngineError::InvalidConfig(format!(
+                    "Block KV 레이어 {g} 바이트 부족: {} < {layer_bytes}",
+                    src_layer.len()
+                )));
+            }
+            if dst_start < near_end {
+                let dst_off = (dst_start - dst_start) * cell_bytes;
+                let nbytes = (near_end - dst_start) * cell_bytes;
+                let dst = kv_base
+                    + (g as u64) * near_layer_stride
+                    + (dst_start as u64) * (cell_bytes as u64);
+                driver
+                    .memcpy_h2d_async_at(dst, &src_layer[dst_off..dst_off + nbytes], gpu.session.stream())
+                    .map_err(|err| {
+                        EngineError::Gpu(format!("Block KV 레이어 {g} Near H2D 실패: {err}"))
+                    })?;
+            }
+            if far_start < end {
+                let Some(pinned) = gpu.pinned_host.as_mut() else {
+                    return Err(EngineError::Gpu("Block KV Far Pinned 버퍼 누락".into()));
+                };
+                let src_off = (far_start - dst_start) * cell_bytes;
+                let nbytes = (end - far_start) * cell_bytes;
+                let dst_off = (g as u64 * far_layer_stride) as usize
+                    + (far_start - near_cells) * cell_bytes;
+                let host = pinned.as_mut_slice();
+                if dst_off + nbytes > host.len() {
+                    return Err(EngineError::Gpu("Block KV Far Pinned 범위 초과".into()));
+                }
+                host[dst_off..dst_off + nbytes]
+                    .copy_from_slice(&src_layer[src_off..src_off + nbytes]);
+            }
+            if b_end > b_start && per_layer_bounds_bytes > 0 {
+                let dst_near = kv_base + (g as u64) * near_layer_stride;
+                let far_ptr = if far_layer_stride > 0 && pinned_base != 0 {
+                    pinned_base + (g as u64) * far_layer_stride
+                } else {
+                    0
+                };
+                let bdst = kv_base + bounds_base + (g as u64) * per_layer_bounds_bytes;
+                gpu.session
+                    .update_global_block_bounds(
+                        dst_near,
+                        far_ptr,
+                        bdst,
+                        b_start,
+                        b_end - b_start,
+                        (near_cells / 64) as u32,
+                        0,
+                        num_kv_heads,
+                        cell_bytes as u32,
+                    )
+                    .map_err(|err| {
+                        EngineError::Gpu(format!("Block KV 레이어 {g} 바운드 갱신 실패: {err}"))
+                    })?;
+            }
+        }
+        state.committed_kv_len = end as u32;
+        Ok(())
+    }
+
+    /// 정상 완료 요청의 committed 토큰열에서 `BlockKvStore` 블록들을 채운다.
+    fn store_committed_blocks_to_block_kv(
+        &mut self,
+        committed_len: u32,
+        tokens: &[u32],
+    ) -> Result<()> {
+        if !self.prefix_cache_enabled || !self.block_kv.enabled() {
+            return Ok(());
+        }
+        let block_tokens = self.block_kv.block_tokens();
+        let available = tokens.len().min(committed_len as usize);
+        if available < block_tokens {
+            return Ok(());
+        }
+        let (
+            near_cells,
+            far_cells,
+            cell_bytes,
+            near_kv_bytes,
+            swa_ring_bytes,
+            drafter_ring_bytes,
+            far_stage_bytes,
+            max_context,
+        ) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => (
+                plan.memory.near_cells,
+                plan.memory.far_cells,
+                plan.memory.kv_cell_bytes,
+                plan.memory.near_kv_bytes,
+                plan.memory.swa_ring_bytes,
+                plan.memory.drafter_ring_bytes,
+                plan.memory.far_stage_bytes,
+                plan.memory.max_context,
+            ),
+        };
+        if cell_bytes == 0 || far_stage_bytes != 0 {
+            return Ok(());
+        }
+        let Self {
+            block_kv,
+            muse_gpu,
+            tokenizer,
+            ..
+        } = self;
+        let Some(gpu) = muse_gpu.as_deref_mut() else {
+            return Ok(());
+        };
+        if !gpu.weights_loaded() {
+            return Ok(());
+        }
+        let Some(kv_pool) = gpu.kv_pool.as_ref() else {
+            return Ok(());
+        };
+        let kv_base = kv_pool.as_raw();
+        let pinned_base = gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64);
+        if pinned_base == 0 && far_cells > 0 {
+            return Ok(());
+        }
+        let driver = gpu.executor.driver();
+        if let Err(err) = driver.ctx_set_current(gpu.executor.context()) {
+            return Err(EngineError::Gpu(format!("Block KV 저장 ctx 실패: {err}")));
+        }
+        let num_global = (MUSE_NUM_LAYERS / 4) as usize;
+        let near_layer_stride = u64::from(near_cells) * cell_bytes;
+        let far_layer_stride = u64::from(far_cells) * cell_bytes;
+        // 예산에 맞는 저장 stride 선택(블록 토큰 길이는 block_tokens 유지).
+        let est_entry_bytes = block_tokens
+            .saturating_mul(cell_bytes as usize)
+            .saturating_mul(num_global)
+            .saturating_add(block_tokens * 4);
+        let budget = block_kv.config().budget_bytes;
+        let max_blocks = if est_entry_bytes > 0 {
+            budget / est_entry_bytes
+        } else {
+            0
+        };
+        let stride = block_tokens;
+        // 문서 블록 경계를 놓치지 않도록 1024토큰 청크로도 중첩 저장한다(스펙 허용 범위).
+        let short_len = block_tokens.min(1024);
+        let short_stride = if short_len >= 1024 && short_len < block_tokens {
+            let est_short = short_len
+                .saturating_mul(cell_bytes as usize)
+                .saturating_mul(num_global)
+                .saturating_add(short_len * 4);
+            let max_short = if est_short > 0 {
+                (budget / est_short).saturating_mul(3) / 5
+            } else {
+                0
+            };
+            let mut chosen = short_len;
+            for cand in [256usize, 512, 1024, 2048] {
+                if cand < short_len && short_len % cand == 0 {
+                    let windows = (available - short_len) / cand + 1;
+                    if windows <= max_short {
+                        chosen = cand;
+                        break;
+                    }
+                }
+            }
+            chosen
+        } else {
+            short_len
+        };
+        let mut start = 0usize;
+        while start + block_tokens <= available {
+            let slice_tokens = &tokens[start..start + block_tokens];
+            let th = crate::block_kv_store::token_hash(slice_tokens);
+            if !block_kv.contains_hash(th) {
+                let end = start + block_tokens;
+                let block_bytes = block_tokens * cell_bytes as usize;
+                let mut layers = Vec::with_capacity(num_global);
+                for g in 0..num_global {
+                    let mut buf = vec![0u8; block_bytes];
+                    let near_start = start.min(near_cells as usize);
+                    let near_end = end.min(near_cells as usize);
+                    if near_start < near_end {
+                        let dst_off = (near_start - start) * cell_bytes as usize;
+                        let nbytes = (near_end - near_start) * cell_bytes as usize;
+                        let src = kv_base
+                            + (g as u64) * near_layer_stride
+                            + (near_start as u64) * cell_bytes;
+                        driver
+                            .memcpy_d2h_async_at(
+                                &mut buf[dst_off..dst_off + nbytes],
+                                src,
+                                gpu.session.stream(),
+                            )
+                            .map_err(|err| {
+                                EngineError::Gpu(format!(
+                                    "Block KV 저장 레이어 {g} Near D2H 실패: {err}"
+                                ))
+                            })?;
+                    }
+                    let far_start = start.max(near_cells as usize);
+                    if far_start < end {
+                        let dst_off = (far_start - start) * cell_bytes as usize;
+                        let nbytes = (end - far_start) * cell_bytes as usize;
+                        let src_off = (g as u64 * far_layer_stride) as usize
+                            + (far_start - near_cells as usize) * cell_bytes as usize;
+                        let host = gpu
+                            .pinned_host
+                            .as_ref()
+                            .ok_or_else(|| EngineError::Gpu("Block KV Far Pinned 누락".into()))?
+                            .as_slice();
+                        if src_off + nbytes > host.len() {
+                            return Err(EngineError::Gpu("Block KV Far Pinned 범위 초과".into()));
+                        }
+                        buf[dst_off..dst_off + nbytes]
+                            .copy_from_slice(&host[src_off..src_off + nbytes]);
+                    }
+                    layers.push(buf);
+                }
+                gpu.session.synchronize().map_err(|err| {
+                    EngineError::Gpu(format!("Block KV 저장 스트림 동기화 실패: {err}"))
+                })?;
+                if !block_kv.insert_block(slice_tokens.to_vec(), layers) {
+                    break;
+                }
+            }
+            start += stride;
+        }
+        // 짧은(1024) 토큰 블록도 중첩 저장해 문서 경계 손실을 줄인다.
+        if short_len >= 1024 && short_len < block_tokens {
+            let mut s = 0usize;
+            while s + short_len <= available {
+                let slice_tokens = &tokens[s..s + short_len];
+                let th = crate::block_kv_store::token_hash(slice_tokens);
+                if !block_kv.contains_hash(th) {
+                    let end = s + short_len;
+                    let block_bytes = short_len * cell_bytes as usize;
+                    let mut layers = Vec::with_capacity(num_global);
+                    for g in 0..num_global {
+                        let mut buf = vec![0u8; block_bytes];
+                        let near_start = s.min(near_cells as usize);
+                        let near_end = end.min(near_cells as usize);
+                        if near_start < near_end {
+                            let dst_off = (near_start - s) * cell_bytes as usize;
+                            let nbytes = (near_end - near_start) * cell_bytes as usize;
+                            let src = kv_base
+                                + (g as u64) * near_layer_stride
+                                + (near_start as u64) * cell_bytes;
+                            driver
+                                .memcpy_d2h_async_at(
+                                    &mut buf[dst_off..dst_off + nbytes],
+                                    src,
+                                    gpu.session.stream(),
+                                )
+                                .map_err(|err| {
+                                    EngineError::Gpu(format!(
+                                        "Block KV 저장(short) 레이어 {g} D2H 실패: {err}"
+                                    ))
+                                })?;
+                        }
+                        let far_start = s.max(near_cells as usize);
+                        if far_start < end {
+                            let dst_off = (far_start - s) * cell_bytes as usize;
+                            let nbytes = (end - far_start) * cell_bytes as usize;
+                            let src_off = (g as u64 * far_layer_stride) as usize
+                                + (far_start - near_cells as usize) * cell_bytes as usize;
+                            let host = gpu
+                                .pinned_host
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    EngineError::Gpu("Block KV Far Pinned 누락".into())
+                                })?
+                                .as_slice();
+                            if src_off + nbytes > host.len() {
+                                return Err(EngineError::Gpu(
+                                    "Block KV Far Pinned 범위 초과".into(),
+                                ));
+                            }
+                            buf[dst_off..dst_off + nbytes]
+                                .copy_from_slice(&host[src_off..src_off + nbytes]);
+                        }
+                        layers.push(buf);
+                    }
+                    gpu.session.synchronize().map_err(|err| {
+                        EngineError::Gpu(format!("Block KV 저장(short) 동기화 실패: {err}"))
+                    })?;
+                    if !block_kv.insert_block(slice_tokens.to_vec(), layers) {
+                        break;
+                    }
+                }
+                s += short_stride;
+            }
+        }
+        let _ = (tokenizer, max_context, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, max_blocks);
         Ok(())
     }
 
