@@ -219,6 +219,15 @@ fn fitq_cublas_mode(mode: u8) -> bool {
     mode == 0 || mode == 3
 }
 
+/// 대형 프리필 INT8 디코드 커널 심볼(t3=3 → t3 디코더, 그 외 t4).
+fn fitq_decode_to_i8_symbol(mode: u8) -> &'static str {
+    if mode == 3 {
+        "fitq_decode_t3_to_i8_kernel"
+    } else {
+        "fitq_decode_t4_to_i8_kernel"
+    }
+}
+
 /// 모드별 에필로그 중심 보정값 `c256_eff`: t4=7296, t2/t3=-421(부호 있는 q-128 디코드).
 fn fitq_c256_eff(mode: u8) -> i32 {
     if mode == 0 {
@@ -6919,11 +6928,7 @@ impl<'a> MuseGpuSession<'a> {
             let gy = fb.n.div_ceil(16);
             self.launch_symbol(
                 &self.modules.fitq,
-                if fb.mode == 3 {
-                    "fitq_decode_t3_to_i8_kernel"
-                } else {
-                    "fitq_decode_t4_to_i8_kernel"
-                },
+                fitq_decode_to_i8_symbol(fb.mode),
                 [gx, gy, 1],
                 [128, 1, 1],
                 0,
@@ -7134,7 +7139,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut w, 3, f.k as i32);
                 self.launch_symbol(
                     &self.modules.fitq,
-                    "fitq_decode_t4_to_i8_kernel",
+                    fitq_decode_to_i8_symbol(f.mode),
                     [f.k.div_ceil(128), f.n.div_ceil(16), 1],
                     [128, 1, 1],
                     0,
