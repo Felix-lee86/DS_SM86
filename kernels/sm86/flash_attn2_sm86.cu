@@ -1296,25 +1296,52 @@ flash_attn2_prefill_i8_kernel(
                 }
 
                 float sum0 = 0.0f, sum1 = 0.0f;
+                uint32_t pa[2][4];
                 if (full_unmasked) {
 #pragma unroll
-                    for (int32_t nt = 0; nt < 4; ++nt) {
-                        s[nt][0] = exp2f(s[nt][0] - new_m0);
-                        s[nt][1] = exp2f(s[nt][1] - new_m0);
-                        s[nt][2] = exp2f(s[nt][2] - new_m1);
-                        s[nt][3] = exp2f(s[nt][3] - new_m1);
-                        sum0 += s[nt][0] + s[nt][1];
-                        sum1 += s[nt][2] + s[nt][3];
+                    for (int32_t ks = 0; ks < 2; ++ks) {
+                        const int32_t n0 = ks * 2;
+                        const float p00 = exp2f(s[n0][0] - new_m0);
+                        const float p01 = exp2f(s[n0][1] - new_m0);
+                        const float p10 = exp2f(s[n0][2] - new_m1);
+                        const float p11 = exp2f(s[n0][3] - new_m1);
+                        const float q00 = exp2f(s[n0 + 1][0] - new_m0);
+                        const float q01 = exp2f(s[n0 + 1][1] - new_m0);
+                        const float q10 = exp2f(s[n0 + 1][2] - new_m1);
+                        const float q11 = exp2f(s[n0 + 1][3] - new_m1);
+                        sum0 += (p00 + p01) + (q00 + q01);
+                        sum1 += (p10 + p11) + (q10 + q11);
+                        __half2 h0 = __floats2half2_rn(p00, p01);
+                        __half2 h1 = __floats2half2_rn(p10, p11);
+                        __half2 h2 = __floats2half2_rn(q00, q01);
+                        __half2 h3 = __floats2half2_rn(q10, q11);
+                        pa[ks][0] = *reinterpret_cast<uint32_t*>(&h0);
+                        pa[ks][1] = *reinterpret_cast<uint32_t*>(&h1);
+                        pa[ks][2] = *reinterpret_cast<uint32_t*>(&h2);
+                        pa[ks][3] = *reinterpret_cast<uint32_t*>(&h3);
                     }
                 } else {
 #pragma unroll
-                    for (int32_t nt = 0; nt < 4; ++nt) {
-                        s[nt][0] = (s[nt][0] == -INFINITY) ? 0.0f : exp2f(s[nt][0] - new_m0);
-                        s[nt][1] = (s[nt][1] == -INFINITY) ? 0.0f : exp2f(s[nt][1] - new_m0);
-                        s[nt][2] = (s[nt][2] == -INFINITY) ? 0.0f : exp2f(s[nt][2] - new_m1);
-                        s[nt][3] = (s[nt][3] == -INFINITY) ? 0.0f : exp2f(s[nt][3] - new_m1);
-                        sum0 += s[nt][0] + s[nt][1];
-                        sum1 += s[nt][2] + s[nt][3];
+                    for (int32_t ks = 0; ks < 2; ++ks) {
+                        const int32_t n0 = ks * 2;
+                        const float p00 = (s[n0][0] == -INFINITY) ? 0.0f : exp2f(s[n0][0] - new_m0);
+                        const float p01 = (s[n0][1] == -INFINITY) ? 0.0f : exp2f(s[n0][1] - new_m0);
+                        const float p10 = (s[n0][2] == -INFINITY) ? 0.0f : exp2f(s[n0][2] - new_m1);
+                        const float p11 = (s[n0][3] == -INFINITY) ? 0.0f : exp2f(s[n0][3] - new_m1);
+                        const float q00 = (s[n0 + 1][0] == -INFINITY) ? 0.0f : exp2f(s[n0 + 1][0] - new_m0);
+                        const float q01 = (s[n0 + 1][1] == -INFINITY) ? 0.0f : exp2f(s[n0 + 1][1] - new_m0);
+                        const float q10 = (s[n0 + 1][2] == -INFINITY) ? 0.0f : exp2f(s[n0 + 1][2] - new_m1);
+                        const float q11 = (s[n0 + 1][3] == -INFINITY) ? 0.0f : exp2f(s[n0 + 1][3] - new_m1);
+                        sum0 += (p00 + p01) + (q00 + q01);
+                        sum1 += (p10 + p11) + (q10 + q11);
+                        __half2 h0 = __floats2half2_rn(p00, p01);
+                        __half2 h1 = __floats2half2_rn(p10, p11);
+                        __half2 h2 = __floats2half2_rn(q00, q01);
+                        __half2 h3 = __floats2half2_rn(q10, q11);
+                        pa[ks][0] = *reinterpret_cast<uint32_t*>(&h0);
+                        pa[ks][1] = *reinterpret_cast<uint32_t*>(&h1);
+                        pa[ks][2] = *reinterpret_cast<uint32_t*>(&h2);
+                        pa[ks][3] = *reinterpret_cast<uint32_t*>(&h3);
                     }
                 }
                 sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
@@ -1340,18 +1367,6 @@ flash_attn2_prefill_i8_kernel(
 
                 const int32_t ldm_r = ((lane & 8) ? 8 : 0) + (lane & 7);
                 const int32_t ldm_c = (lane & 16) ? 8 : 0;
-                uint32_t pa[2][4];
-#pragma unroll
-                for (int32_t ks = 0; ks < 2; ++ks) {
-                    __half2 h0 = __floats2half2_rn(s[ks * 2 + 0][0], s[ks * 2 + 0][1]);
-                    __half2 h1 = __floats2half2_rn(s[ks * 2 + 0][2], s[ks * 2 + 0][3]);
-                    __half2 h2 = __floats2half2_rn(s[ks * 2 + 1][0], s[ks * 2 + 1][1]);
-                    __half2 h3 = __floats2half2_rn(s[ks * 2 + 1][2], s[ks * 2 + 1][3]);
-                    pa[ks][0] = *reinterpret_cast<uint32_t*>(&h0);
-                    pa[ks][1] = *reinterpret_cast<uint32_t*>(&h1);
-                    pa[ks][2] = *reinterpret_cast<uint32_t*>(&h2);
-                    pa[ks][3] = *reinterpret_cast<uint32_t*>(&h3);
-                }
                 const int32_t k0_a = h_off + ldm_r;
                 const int32_t k0_b = h_off + 16 + ldm_r;
 #pragma unroll
