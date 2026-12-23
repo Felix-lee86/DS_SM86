@@ -385,8 +385,16 @@ impl MuseGpuState {
         } else {
             0.0
         };
+        let mark = |label: &str| {
+            if low_vram.is_some() {
+                if let Ok((f, t)) = driver.mem_get_info() {
+                    eprintln!("[low-vram] {label}: 사용 {:.0} MiB", t.saturating_sub(f) as f64 / 1048576.0);
+                }
+            }
+        };
         let fitq = FitqVramWeights::load(driver, context, target, embed_on_host)
             .map_err(|err| format!("FITQ 타깃 VRAM 적재 실패: {err}"))?;
+        mark("타깃 적재 후");
         let drafter_weights = match drafter {
             Some(df) => match ds_cuda::FitqDrafterWeights::load(driver, context, df) {
                 Ok(w) => Some(w),
@@ -398,6 +406,7 @@ impl MuseGpuState {
             None => None,
         };
 
+        mark("드래프터 적재 후");
         let config = muse_arena_config(0, &memory)?;
         let budget = memory.budget;
         let mut arena = GenerationArena::new(config);
@@ -451,11 +460,13 @@ impl MuseGpuState {
         let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
             .map_err(|_| "FITQ 로짓 원소 수 usize 초과".to_string())?;
 
+        mark("KV풀·스크래치·로짓 할당 후");
         *self.executor.arena_mut() = arena;
         let head = fitq.lm_head;
         self.session
             .configure_fitq(head)
             .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
+        mark("세션 configure_fitq 후");
         let fitq_vram = fitq.vram_bytes;
         let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
         let dflash = match drafter_weights {
