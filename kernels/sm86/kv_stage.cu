@@ -500,3 +500,46 @@ extern "C" __global__ void __launch_bounds__(32) muse_qkv_prep_append_kernel(
     kv_store_head(k_out + base, codes + head_base, scales + 2 * kh, lane);
     kv_store_head(v_in + base, codes + hk * 128 + head_base, scales + 2 * (hk + kh), lane);
 }
+
+// 1-Shot Far+Near KV VRAM 스테이징(1M 디코드 sparse 경로 전용).
+// keep_blocks[kvh*200]의 선별 64-토큰 블록을 Near VRAM(hist0) 또는 Far Pinned RAM에서
+// VRAM `staged_kv`로 1회만 코얼레싱 복사한다. 이후 attn 커널 16행은 PCIe 요청 없이
+// VRAM 연속 배열을 직결 읽는다.
+// 그리드: dim3(200, num_kv_heads, 1), 블록: 256스레드.
+extern "C" __global__ void kv_gather_sparse_blocks_kernel(
+    const uint8_t* __restrict__ hist0,
+    const uint8_t* __restrict__ far,
+    const uint16_t* __restrict__ keep_blocks,
+    uint8_t* __restrict__ staged_kv,
+    int32_t near_blocks,
+    int32_t cell_bytes
+) {
+    const int32_t kvh = static_cast<int32_t>(blockIdx.y);
+    const int32_t idx = static_cast<int32_t>(blockIdx.x);
+    const uint16_t* keep = keep_blocks + static_cast<int64_t>(kvh) * 200;
+    if (idx >= static_cast<int32_t>(keep[0])) return;
+    if (cell_bytes <= 0) return;
+    const int32_t blk = static_cast<int32_t>(keep[1 + idx]);
+    const int64_t total_bytes = static_cast<int64_t>(64) * cell_bytes;
+    const uint8_t* src = (blk < near_blocks)
+        ? (hist0 + static_cast<int64_t>(blk) * 64 * cell_bytes)
+        : (far + static_cast<int64_t>(blk - near_blocks) * 64 * cell_bytes);
+    uint8_t* dst = staged_kv
+        + (static_cast<int64_t>(kvh) * 200 + idx) * 64 * cell_bytes;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if ((cell_bytes & 15) == 0) {
+        const int64_t total_u4 = total_bytes >> 4;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int64_t i = tid; i < total_u4; i += 256) {
+            d4[i] = s4[i];
+        }
+    } else {
+        const int64_t total_u32 = total_bytes >> 2;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
+        for (int64_t i = tid; i < total_u32; i += 256) {
+            d32[i] = s32[i];
+        }
+    }
+}

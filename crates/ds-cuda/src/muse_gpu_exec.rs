@@ -5195,27 +5195,65 @@ impl<'a> MuseGpuSession<'a> {
             && decode_topk > 0
             && bindings.global_bounds != 0
             && bindings.w8a8_out_i32 != 0
+            && bindings.w8a8_out2_i32 != 0
             && committed / 64 > (4 + 32 + decode_topk as u32);
         if use_far_sparse {
             let keep_ptr = bindings.w8a8_out_i32;
-            let mut sw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut sw, 0, bindings.q_rope_out);
-            set_ptr(&mut sw, 1, bindings.global_bounds);
-            set_ptr(&mut sw, 2, keep_ptr);
-            set_i32(&mut sw, 3, rows as i32);
-            set_i32(&mut sw, 4, cfg.num_q_heads as i32);
-            set_i32(&mut sw, 5, cfg.num_kv_heads as i32);
-            set_i32(&mut sw, 6, committed as i32);
-            set_i32(&mut sw, 7, decode_topk);
-            set_f32(&mut sw, 8, rad_alpha);
+            let part_sc_ptr = bindings.w8a8_out_i32 + 4096;
+            let part_idx_ptr = bindings.w8a8_out_i32 + 4096 + 32768;
+            let staged_kv_ptr = bindings.w8a8_out2_i32;
+            let mut sp = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut sp, 0, bindings.q_rope_out);
+            set_ptr(&mut sp, 1, bindings.global_bounds);
+            set_ptr(&mut sp, 2, part_sc_ptr);
+            set_ptr(&mut sp, 3, part_idx_ptr);
+            set_i32(&mut sp, 4, rows as i32);
+            set_i32(&mut sp, 5, cfg.num_q_heads as i32);
+            set_i32(&mut sp, 6, cfg.num_kv_heads as i32);
+            set_i32(&mut sp, 7, committed as i32);
+            set_i32(&mut sp, 8, decode_topk);
+            set_f32(&mut sp, 9, rad_alpha);
             self.launch_symbol(
                 &self.modules.flash_attn2,
-                "fa2_decode_screen_16h_kernel",
+                "fa2_decode_screen_part_kernel",
+                [16, cfg.num_kv_heads, 2],
+                [256, 1, 1],
+                0,
+                &mut sp,
+                10,
+            )?;
+            let mut sm = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut sm, 0, part_sc_ptr);
+            set_ptr(&mut sm, 1, part_idx_ptr);
+            set_ptr(&mut sm, 2, keep_ptr);
+            set_i32(&mut sm, 3, cfg.num_q_heads as i32);
+            set_i32(&mut sm, 4, cfg.num_kv_heads as i32);
+            set_i32(&mut sm, 5, committed as i32);
+            set_i32(&mut sm, 6, decode_topk);
+            self.launch_symbol(
+                &self.modules.flash_attn2,
+                "fa2_decode_screen_merge_kernel",
                 [1, cfg.num_kv_heads, 1],
                 [256, 1, 1],
                 0,
-                &mut sw,
-                9,
+                &mut sm,
+                7,
+            )?;
+            let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut gw, 0, hist0);
+            set_ptr(&mut gw, 1, far);
+            set_ptr(&mut gw, 2, keep_ptr);
+            set_ptr(&mut gw, 3, staged_kv_ptr);
+            set_i32(&mut gw, 4, near_cells / 64);
+            set_i32(&mut gw, 5, cell_bytes);
+            self.launch_symbol(
+                &self.modules.kv,
+                "kv_gather_sparse_blocks_kernel",
+                [200, cfg.num_kv_heads, 1],
+                [256, 1, 1],
+                0,
+                &mut gw,
+                6,
             )?;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             for (i, p) in [
@@ -5249,6 +5287,7 @@ impl<'a> MuseGpuSession<'a> {
             {
                 set_i32(&mut w, 8 + i, v);
             }
+            set_ptr(&mut w, 17, staged_kv_ptr);
             self.launch_symbol(
                 &self.modules.attention,
                 "attn_mma_i8_sparse_kernel",
@@ -5256,7 +5295,7 @@ impl<'a> MuseGpuSession<'a> {
                 [128, 1, 1],
                 0,
                 &mut w,
-                17,
+                18,
             )?;
         } else {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
