@@ -345,6 +345,7 @@ impl AppState {
             .map_err(|e| format!("프롬프트 토큰화 실패: {e}"))
     }
 
+    #[cfg(test)]
     fn prompt_token_count(
         &self,
         messages: &[ChatMessage],
