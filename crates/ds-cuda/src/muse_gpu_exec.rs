@@ -5146,11 +5146,21 @@ impl<'a> MuseGpuSession<'a> {
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(64)
             .clamp(0, 128);
-        let decode_topk = sparse_topk.max(96).min(128);
+        let decode_topk = std::env::var("DS_DECODE_SPARSE_TOPK")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(160)
+            .clamp(0, 160);
+        let rad_alpha: f32 = std::env::var("DS_DECODE_RAD_ALPHA")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.25)
+            .clamp(0.0, 2.0);
         let use_far_sparse = !dynamic_pos
             && matches!(kind, MuseLayerKind::GlobalNoPe)
             && far_cells > 0
             && sparse_topk > 0
+            && decode_topk > 0
             && bindings.global_bounds != 0
             && bindings.w8a8_out_i32 != 0
             && committed / 64 > (4 + 32 + decode_topk as u32);
@@ -5165,6 +5175,7 @@ impl<'a> MuseGpuSession<'a> {
             set_i32(&mut sw, 5, cfg.num_kv_heads as i32);
             set_i32(&mut sw, 6, committed as i32);
             set_i32(&mut sw, 7, decode_topk);
+            set_f32(&mut sw, 8, rad_alpha);
             self.launch_symbol(
                 &self.modules.flash_attn2,
                 "fa2_decode_screen_16h_kernel",
@@ -5172,7 +5183,7 @@ impl<'a> MuseGpuSession<'a> {
                 [256, 1, 1],
                 0,
                 &mut sw,
-                8,
+                9,
             )?;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             for (i, p) in [
