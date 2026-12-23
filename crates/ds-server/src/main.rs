@@ -505,7 +505,7 @@ fn parse_stop(req: &Value) -> Result<Vec<String>, Response> {
     let values = match req.get("stop") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "stop은 문자열 배열이어야 합니다"))).collect::<Result<Vec<_>, _>>()?,
+        Some(Value::Array(items)) => items.iter().filter(|v| !v.is_null()).map(|v| v.as_str().map(str::to_owned).ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "stop은 문자열 배열이어야 합니다"))).collect::<Result<Vec<_>, _>>()?,
         _ => return Err(json_error(StatusCode::BAD_REQUEST, "stop은 문자열 또는 문자열 배열이어야 합니다")),
     };
     Ok(values.into_iter().filter(|s| !s.is_empty()).collect())
@@ -1939,7 +1939,7 @@ mod tests {
     #[test]
     fn 중단_문자열은_조각_경계를_넘어도_숨긴다() {
         assert_eq!(parse_stop(&json!({"stop":"중단"})).unwrap(), vec!["중단"]);
-        assert_eq!(parse_stop(&json!({"stop":["3","끝"]})).unwrap(), vec!["3", "끝"]);
+        assert_eq!(parse_stop(&json!({"stop":["3",null,"끝"]})).unwrap(), vec!["3", "끝"]);
         let mut filter = ContentStopFilter::new(vec!["중단".to_string()]);
         assert_eq!(filter.push("안녕 중"), "안녕 ");
         assert_eq!(filter.push("단 이후"), "");
@@ -2732,6 +2732,18 @@ mod tests {
         let done_pos = res.find("data: [DONE]").expect("[DONE] 누락");
         assert!(finish_pos < done_pos, "finish_reason 뒤에 [DONE]이어야 합니다");
         assert!(res.contains("\"decode_toks\":4"));
+    }
+
+    #[tokio::test]
+    async fn 스트리밍_사용량은_요청한_경우에만_포함한다() {
+        let addr = spawn_server().await;
+        for (options, expected) in [("", false), (",\"stream_options\":{\"include_usage\":true}", true)] {
+            let body = format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"stream\":true{options}}}");
+            let res = request(addr, &post_req("/v1/chat/completions", &body)).await;
+            assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+            assert_eq!(res.contains("\"usage\":"), expected);
+            assert!(!res.contains("event:"));
+        }
     }
 
     #[tokio::test]

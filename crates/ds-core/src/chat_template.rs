@@ -455,6 +455,22 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(call["function"]["arguments"].as_str().unwrap()).unwrap()["city"], "서울");
     }
 
+    #[test]
+    fn 연속된_서로_다른_도구_블록을_분리한다() {
+        let raw = concat!(" to=first<|message|><atem:parameter name=\"x\">true</atem:parameter><|eom|>",
+            "<|start|>assistant to=second<|message|><atem:parameter name=\"y\">&lt;x&gt;</atem:parameter><|eot|>");
+        let mut parser = MuseGlimmerOutputParser::new(true);
+        let mut deltas = Vec::new();
+        for ch in raw.chars() { deltas.extend(parser.feed(&ch.to_string())); }
+        deltas.extend(parser.finish());
+        let calls: Vec<_> = deltas.iter().filter(|d| d.channel == OutputChannel::Tool)
+            .map(|d| serde_json::from_str::<serde_json::Value>(&d.text).unwrap()).collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "first");
+        assert_eq!(calls[1]["function"]["name"], "second");
+        assert!(calls[1]["function"]["arguments"].as_str().unwrap().contains("<x>"));
+    }
+
     fn collect(parser: &mut MuseGlimmerOutputParser, raw: &str, step: usize) -> (String, String) {
         let mut reasoning = String::new();
         let mut content = String::new();
