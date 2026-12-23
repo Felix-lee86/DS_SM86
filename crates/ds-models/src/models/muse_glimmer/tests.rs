@@ -136,6 +136,28 @@ fn memory_plan_1m_32768_fits_3090_and_pinned_gate() {
 }
 
 #[test]
+fn memory_plan_512k_full_resident_fits_3090_gate() {
+    let meta = MuseMeta::from_static().unwrap();
+    let cfg = RuntimeConfig {
+        max_context: 524_288,
+        kv_resident: 524_288,
+    };
+    let plan = plan_muse(&meta, &cfg).expect("512K 전량 VRAM 상주 예산 산출");
+    assert_eq!(plan.near_cells, 524_288);
+    assert_eq!(plan.far_cells, 0);
+    assert_eq!(plan.far_stage_bytes, 0);
+    assert_eq!(plan.pinned_far_kv_bytes, 0);
+    assert_eq!(plan.near_kv_bytes, 524_288u64 * 13 * 544);
+    assert!(
+        plan.budget.vram_bytes <= DEVICE_3090_GATE_BYTES,
+        "512K VRAM {} B > {} MiB",
+        plan.budget.vram_bytes,
+        DEVICE_3090_GATE_BYTES / plan::MIB
+    );
+    plan.validate_gates().expect("512K 게이트 통과");
+}
+
+#[test]
 fn memory_plan_rejects_invalid_config() {
     let meta = MuseMeta::from_static().unwrap();
     let too_big = RuntimeConfig {

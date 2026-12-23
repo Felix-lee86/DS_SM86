@@ -2289,7 +2289,9 @@ impl MuseLayerBindings {
                     require("k_rope_out", self.k_rope_out)?;
                     require("v_in", self.v_in)?;
                     require("near_kv", self.near_kv)?;
-                    require("far_kv", self.far_kv)?;
+                    if self.far_at < self.ctx {
+                        require("far_kv", self.far_kv)?;
+                    }
                 }
                 MuseStepTag::KvStageFar => {
                     require("far_host", self.far_host)?;

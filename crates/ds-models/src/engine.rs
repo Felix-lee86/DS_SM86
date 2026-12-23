@@ -18,7 +18,7 @@ use ds_cuda::{
     DflashTreeCandidates, GenerationArena,
     GraphBucket, GraphStateMachine, MuseExecError, MuseGpuExecutor, MuseGpuSession,
     FitqVramWeights, MuseLayerBindings, MuseLayerPlan, MuseProjection,
-    PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS, MUSE_ATTN_BF16_SCRATCH_BYTES,
+    PinnedBuf, StepMeta, ATTN_SPLITKV_SCRATCH_BYTES, DEVICE_ALIGN, MAX_STEP_ROWS,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_NUM_Q_HEADS, MUSE_PREFILL_BATCH_ROWS,
     MUSE_PREFILL_MIN_BATCH_TOKENS, MUSE_VERIFY_GRAPH_ROWS, MUSE_VOCAB_SIZE,
     MUSE_W8A8_WORKSPACE_BYTES, SAMPLE_TOPK_MAX_ROWS, TREE_VERIFY_MAX_ACCEPTED,
@@ -1940,15 +1940,18 @@ fn compose_layer_bindings(
     let w8a8_out_i32_off = take(m_cap * max_n * 4)?;
     let w8a8_out2_i32_off = take(m_cap * max_n * 4)?;
     let w8a8_workspace_off = take(MUSE_W8A8_WORKSPACE_BYTES)?;
-    let w8a8_residual_backup_off = take(
-        hidden
-            .checked_mul(4)
-            .and_then(|v| v.checked_mul(rows))
-            .ok_or_else(|| {
-                EngineError::InvalidConfig("Muse W8A8 잔차 백업 크기 오버플로".into())
-            })?,
-    )?;
-    let attn_bf16_scratch_off = take(MUSE_ATTN_BF16_SCRATCH_BYTES)?;
+    let w8a8_residual_backup_off = if weight_binding.fitq_enabled {
+        None
+    } else {
+        Some(take(
+            hidden
+                .checked_mul(4)
+                .and_then(|v| v.checked_mul(rows))
+                .ok_or_else(|| {
+                    EngineError::InvalidConfig("Muse W8A8 잔차 백업 크기 오버플로".into())
+                })?,
+        )?)
+    };
     let attn_splitkv_scratch_off = take(ATTN_SPLITKV_SCRATCH_BYTES)?;
 
     let scratch_ptr = |offset: u64| -> Result<u64> {
@@ -2049,8 +2052,11 @@ fn compose_layer_bindings(
     bindings.w8a8_out_i32 = scratch_ptr(w8a8_out_i32_off)?;
     bindings.w8a8_out2_i32 = scratch_ptr(w8a8_out2_i32_off)?;
     bindings.w8a8_workspace = scratch_ptr(w8a8_workspace_off)?;
-    bindings.w8a8_residual_backup = scratch_ptr(w8a8_residual_backup_off)?;
-    bindings.attn_bf16_scratch = scratch_ptr(attn_bf16_scratch_off)?;
+    bindings.w8a8_residual_backup = match w8a8_residual_backup_off {
+        Some(off) => scratch_ptr(off)?,
+        None => 0,
+    };
+    bindings.attn_bf16_scratch = 0;
     bindings.attn_splitkv_scratch = scratch_ptr(attn_splitkv_scratch_off)?;
     bindings.ctx = plan.memory.max_context;
     bindings.far_at = plan.memory.near_cells;
@@ -2058,9 +2064,19 @@ fn compose_layer_bindings(
     bindings.near_kv = kv_ptr(near_kv_off, near_bytes, "near KV")?;
     bindings.global_near = kv_ptr(near_kv_off, near_bytes, "global near KV")?;
     bindings.swa_ring = kv_ptr(swa_ring_off, ring_bytes, "SWA ring")?;
-    bindings.far_stage = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
-    bindings.far_kv = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far host->stage")?;
-    bindings.far_host = bases.pinned + far_off;
+    if plan.memory.far_stage_bytes == 0 {
+        bindings.far_stage = 0;
+        bindings.far_kv = 0;
+    } else {
+        let stage_ptr = kv_ptr(far_stage_off, plan.memory.far_stage_bytes, "far stage")?;
+        bindings.far_stage = stage_ptr;
+        bindings.far_kv = stage_ptr;
+    }
+    bindings.far_host = if far_bytes == 0 {
+        0
+    } else {
+        bases.pinned + far_off
+    };
 
     // M=1이면 64행 Q 공간의 앞부분에 [Q | gate | K | V]를 연속 기록한다.
     if (2 * q_dim + 2 * kv_dim) <= q_dim * rows {
