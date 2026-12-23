@@ -233,10 +233,13 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
 | `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
+| `DS_DEFAULT_MAX_TOKENS` | `4096` | 요청에 출력 토큰 한도가 없을 때 적용 |
+| `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
 | `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
 | `DS_DRAFT_SVD_HEAD` | `0` | SVD-512 드래프터 LM-Head 활성 (`1`) |
 | `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) |
+| `DS_NEAR_SPARSE` | `1` | Near VRAM 직접 희소 디코딩 활성화 |
 | `DS_DECODE_SPARSE_TOPK` / `DS_DECODE_RAD_ALPHA` | `160` / `0.25` | 1M Far 오프로딩 디코드 Per-Head Fair Top-K 및 `K_rad` 가중치 |
 | `DS_PREFIX_CACHE` | `1` | 1-슬롯 VRAM Prefix Caching (`0` 비활성) |
 | `DS_RAM_KV_CACHE_MIB` | `16384` | 멀티-슬롯 Host RAM LRU KV 캐시 예산(MiB) |
@@ -244,7 +247,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_SELECTIVE_PREFILL` / `DS_SELECTIVE_BUDGET_TOKENS` | `0` / `16384` | 트랙 ② 완전 콜드 질문-우선 선별 프리필 활성 및 예산 토큰 수 |
 | `DS_REQUEST_TIMEOUT_SECS` | `180` | 요청 타임아웃(초, 1M 풀 프리필 시 `600`+ 권장) |
 | `DS_VISION_PATH` | 자동 감지 | 비전 가중치 경로 (미지정 시 모델 폴더의 `vision.safetensors` 자동 감지) |
-| `DS_VISION_MAX_TOKENS` | `1024` | 이미지 1장당 최대 비전 토큰 수 (최대 `4096`) |
+| `DS_VISION_MAX_TOKENS` | `1024` | 이미지 1장당 최대 비전 토큰 수 (최대 `4096`); 24GB 모드는 활성화 스크래치 수용 한도로 자동 제한 |
 | `DS_VISION_NORM` | `half` | 이미지 정규화 (`half` = mean/std `0.5/0.5`) |
 
 ### 이미지 입력 예시 (OpenAI 호환)

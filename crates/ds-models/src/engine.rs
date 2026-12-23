@@ -1059,6 +1059,14 @@ impl InferenceEngine {
             .vision_open(sp.slots)
             .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
         let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
+        if !sp.low_vram() {
+            let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, false);
+            eprintln!(
+                "[vision] 활성화 {} B → 수용 상한 {fit} 토큰, max_tokens {}→{}",
+                sp.act_bytes, max_tokens, max_tokens.min(fit.max(1))
+            );
+            max_tokens = max_tokens.min(fit.max(1));
+        }
         if sp.low_vram() {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
             let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
