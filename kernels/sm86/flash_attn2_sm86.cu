@@ -1341,28 +1341,34 @@ flash_attn2_prefill_i8_kernel(
 
                 const int32_t kr0 = h_off + (lane & 15);
                 const int32_t dc = (lane >> 4) * 8;
-#pragma unroll 2
-                for (int32_t dt = 0; dt < 8; ++dt) {
-                    uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
-                    uint32_t b0, b1, b2, b3;
-                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr0][dt * 16 + dc]);
-                    fa2_mma_m16n8k16_f16_f16(h00, h01, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
-                    fa2_mma_m16n8k16_f16_f16(h10, h11, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b2, b3);
-                    fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr0 + 16][dt * 16 + dc]);
-                    fa2_mma_m16n8k16_f16_f16(h00, h01, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b0, b1);
-                    fa2_mma_m16n8k16_f16_f16(h10, h11, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b2, b3);
-                    const __half2 r00 = *reinterpret_cast<const __half2*>(&h00);
-                    const __half2 r01 = *reinterpret_cast<const __half2*>(&h01);
-                    const __half2 r10 = *reinterpret_cast<const __half2*>(&h10);
-                    const __half2 r11 = *reinterpret_cast<const __half2*>(&h11);
-                    o[dt * 2 + 0][0] += __low2float(r00);
-                    o[dt * 2 + 0][1] += __high2float(r00);
-                    o[dt * 2 + 0][2] += __low2float(r01);
-                    o[dt * 2 + 0][3] += __high2float(r01);
-                    o[dt * 2 + 1][0] += __low2float(r10);
-                    o[dt * 2 + 1][1] += __high2float(r10);
-                    o[dt * 2 + 1][2] += __low2float(r11);
-                    o[dt * 2 + 1][3] += __high2float(r11);
+#pragma unroll
+                for (int32_t ks = 0; ks < 2; ++ks) {
+                    const uint32_t a0 = pa[ks][0];
+                    const uint32_t a1 = pa[ks][1];
+                    const uint32_t a2 = pa[ks][2];
+                    const uint32_t a3 = pa[ks][3];
+                    const int32_t kr = kr0 + ks * 16;
+#pragma unroll
+                    for (int32_t dt = 0; dt < 8; ++dt) {
+                        uint32_t b0, b1, b2, b3;
+                        fa2_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[kr][dt * 16 + dc]);
+                        uint32_t h0 = 0u, h1 = 0u;
+                        fa2_mma_m16n8k16_f16_f16(h0, h1, a0, a1, a2, a3, b0, b1);
+                        const __half2 r00 = *reinterpret_cast<const __half2*>(&h0);
+                        const __half2 r01 = *reinterpret_cast<const __half2*>(&h1);
+                        o[dt * 2 + 0][0] += __low2float(r00);
+                        o[dt * 2 + 0][1] += __high2float(r00);
+                        o[dt * 2 + 0][2] += __low2float(r01);
+                        o[dt * 2 + 0][3] += __high2float(r01);
+                        h0 = 0u; h1 = 0u;
+                        fa2_mma_m16n8k16_f16_f16(h0, h1, a0, a1, a2, a3, b2, b3);
+                        const __half2 r10 = *reinterpret_cast<const __half2*>(&h0);
+                        const __half2 r11 = *reinterpret_cast<const __half2*>(&h1);
+                        o[dt * 2 + 1][0] += __low2float(r10);
+                        o[dt * 2 + 1][1] += __high2float(r10);
+                        o[dt * 2 + 1][2] += __low2float(r11);
+                        o[dt * 2 + 1][3] += __high2float(r11);
+                    }
                 }
             }
         }
