@@ -1336,6 +1336,9 @@ mod tests {
         let ctx = driver.primary_ctx_retain(dev).unwrap();
         driver.ctx_set_current(ctx).unwrap();
 
+        // 컨텍스트 지연 초기화(최초 호스트 할당/스트림)가 VRAM을 잡으므로 먼저 워밍업한다.
+        drop(driver.mem_host_alloc(4096).unwrap());
+        drop(driver.stream_create(0).unwrap());
         let (free0, _) = driver.mem_get_info().unwrap();
         let t0 = std::time::Instant::now();
         let weights = VisionWeights::load(&driver, Path::new(&st_path)).unwrap();
