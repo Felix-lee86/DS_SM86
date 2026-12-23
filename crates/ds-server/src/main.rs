@@ -327,11 +327,11 @@ impl AppState {
     }
 
     /// 요청 프롬프트의 토큰 수를 엔진과 동일한 템플릿/토크나이저 규칙으로 계산해 상한을 검사한다.
-    fn prompt_token_count(
+    fn prompt_tokens_vec(
         &self,
         messages: &[ChatMessage],
         reasoning: ReasoningEffort,
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<u32>, String> {
         let template = chat_template_for(self.inner.model_kind, &self.inner.tokenizer);
         let mut prompt = template
             .format_with_reasoning(messages, reasoning)
@@ -339,12 +339,18 @@ impl AppState {
         if template == ChatTemplate::MuseGlimmer && reasoning == ReasoningEffort::None {
             prompt.push_str(" to=user<|message|>");
         }
-        let tokens = self
-            .inner
+        self.inner
             .tokenizer
             .encode(&prompt)
-            .map_err(|e| format!("프롬프트 토큰화 실패: {e}"))?;
-        Ok(tokens.len())
+            .map_err(|e| format!("프롬프트 토큰화 실패: {e}"))
+    }
+
+    fn prompt_token_count(
+        &self,
+        messages: &[ChatMessage],
+        reasoning: ReasoningEffort,
+    ) -> Result<usize, String> {
+        Ok(self.prompt_tokens_vec(messages, reasoning)?.len())
     }
 
     fn check_prompt_limit(
@@ -352,9 +358,16 @@ impl AppState {
         messages: &[ChatMessage],
         reasoning: ReasoningEffort,
     ) -> Result<usize, Response> {
-        let count = self
-            .prompt_token_count(messages, reasoning)
+        let tokens = self
+            .prompt_tokens_vec(messages, reasoning)
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e))?;
+        let sel_cfg = ds_models::selective_prefill::SelectivePrefillConfig::from_env();
+        let count = if sel_cfg.enabled {
+            let sel = ds_models::selective_prefill::select_prompt_tokens(&tokens, sel_cfg);
+            sel.selected_tokens
+        } else {
+            tokens.len()
+        };
         if count > self.guards.max_prompt_tokens {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,

@@ -37,6 +37,7 @@ use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, Muse
 use crate::models::{LoadedModel, ModelKind};
 use crate::online_collect::{OnlineCollector, VerifyCollectRecord};
 use crate::ram_kv_cache::{RamKvCache, RamKvCacheConfig, RamKvSlot};
+use crate::selective_prefill::{select_prompt_tokens, SelectivePrefillConfig};
 use crate::spec_decode::{
     build_ddtree, committed_spec_tokens, ddtree_enabled, effective_draft_tokens,
     greedy_tree_result, gpu_spec_verify_enabled, gpu_topkp_sampling_supported,
@@ -1002,9 +1003,17 @@ impl InferenceEngine {
             // On이면 `<|start|>assistant` 뒤에서 모델이 `to=self` → `to=user`를 생성한다.
             prompt.push_str(" to=user<|message|>");
         }
-        let prompt_tokens = self.tokenizer.encode(&prompt)?;
+        let mut prompt_tokens = self.tokenizer.encode(&prompt)?;
         if prompt_tokens.is_empty() {
             return Err(EngineError::InvalidConfig("빈 프롬프트".into()));
+        }
+        let sel = select_prompt_tokens(&prompt_tokens, SelectivePrefillConfig::from_env());
+        if sel.applied {
+            eprintln!(
+                "[selective-prefill] {} -> {} tokens",
+                sel.original_tokens, sel.selected_tokens
+            );
+            prompt_tokens = sel.tokens;
         }
         if prompt_tokens.len() > self.max_context() {
             return Err(EngineError::InvalidConfig(format!(
