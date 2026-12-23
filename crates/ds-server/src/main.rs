@@ -34,7 +34,6 @@ use tokio_stream::StreamExt;
 #[folder = "../../ui/"]
 struct Assets;
 
-const VRAM_TOTAL_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 const RAM_TOTAL_BYTES: u64 = 125 * 1024 * 1024 * 1024;
 const STAGE: &str = "phase-1-server-wire";
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
@@ -173,6 +172,10 @@ struct ServerInner {
     pack_info: Option<LoadedPackInfo>,
     weights_loaded: bool,
     vram_weights_bytes: u64,
+    /// GPU 초기화/가중치 적재 실패 원문.
+    gpu_error: Option<String>,
+    /// 실모델(.fitq) 경로가 지정됐는데 GPU 적재에 실패한 상태(가짜 정상 서버 방지).
+    degraded: bool,
     /// 비전 로드 시 이미지 리사이즈 최대 출력 토큰(미로드면 `None` → 이미지 요청 400).
     vision_max_tokens: Option<usize>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
@@ -233,6 +236,10 @@ impl AppState {
         let pack_info = engine.pack_info().cloned();
         let weights_loaded = engine.weights_loaded();
         let vram_weights_bytes = engine.vram_weights_bytes();
+        let gpu_error = engine.gpu_init_error().map(str::to_string);
+        let degraded = is_fitq_model_path(cfg.model_path.as_deref())
+            && !weights_loaded
+            && gpu_error.is_some();
         let vision_max_tokens = engine.vision_max_tokens();
         Self {
             inner: Arc::new(ServerInner {
@@ -247,6 +254,8 @@ impl AppState {
                 pack_info,
                 weights_loaded,
                 vram_weights_bytes,
+                gpu_error,
+                degraded,
                 vision_max_tokens,
                 ready: AtomicBool::new(false),
             }),
@@ -257,7 +266,7 @@ impl AppState {
     }
 
     fn is_ready(&self) -> bool {
-        self.inner.ready.load(Ordering::Acquire)
+        !self.inner.degraded && self.inner.ready.load(Ordering::Acquire)
     }
 
     fn mark_ready(&self) {
@@ -295,7 +304,7 @@ impl AppState {
         let (pack_format, pack_format_version, pack_tensors, pack_total_bytes) =
             self.pack_summary();
         let vram_weights_bytes = self.inner.vram_weights_bytes;
-        let vram_used_bytes = vram_weights_bytes.min(VRAM_TOTAL_BYTES);
+        let gpu = ds_cuda::query_gpu_telemetry();
         json!({
             "ready": self.is_ready(),
             "stage": STAGE,
@@ -311,9 +320,11 @@ impl AppState {
             "vram_weights_bytes": vram_weights_bytes,
             "lego_kv": if self.inner.lego_on { "on" } else { "off" },
             "timestamp_ms": now_ms,
-            "vram_total_bytes": VRAM_TOTAL_BYTES,
-            "vram_used_bytes": vram_used_bytes,
-            "vram_free_bytes": VRAM_TOTAL_BYTES - vram_used_bytes,
+            "gpu_name": gpu.as_ref().map(|g| g.name.clone()),
+            "gpu_error": self.inner.gpu_error,
+            "vram_total_bytes": gpu.as_ref().map(|g| g.total_bytes),
+            "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
+            "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
             "ram_total_bytes": RAM_TOTAL_BYTES,
             "ram_used_bytes": 0,
             "prefill_tps": prefill_tps,
@@ -654,6 +665,14 @@ fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
     (reasoning, content)
 }
 
+/// `--model-path`가 실모델(`.fitq`)을 가리키는지 여부.
+fn is_fitq_model_path(path: Option<&str>) -> bool {
+    path.map(Path::new)
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+}
+
 fn backend_label(backend: ExecutionBackend) -> &'static str {
     match backend {
         ExecutionBackend::CudaSm86 => "cuda_sm86",
@@ -741,8 +760,15 @@ async fn health(State(state): State<AppState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    let gpu = ds_cuda::query_gpu_telemetry();
     let body = json!({
-        "status": if ready { "ok" } else { "starting" },
+        "status": if ready {
+            "ok"
+        } else if state.inner.degraded {
+            "degraded"
+        } else {
+            "starting"
+        },
         "stage": STAGE,
         "ready": ready,
         "model": state.model_id(),
@@ -755,6 +781,11 @@ async fn health(State(state): State<AppState>) -> Response {
         "pack_total_bytes": pack_total_bytes,
         "weights_loaded": state.inner.weights_loaded,
         "vram_weights_bytes": state.inner.vram_weights_bytes,
+        "gpu_name": gpu.as_ref().map(|g| g.name.clone()),
+        "gpu_error": state.inner.gpu_error,
+        "vram_total_bytes": gpu.as_ref().map(|g| g.total_bytes),
+        "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
+        "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
     });
     (status, Json(body)).into_response()
@@ -794,9 +825,9 @@ async fn metrics(State(state): State<AppState>) -> Response {
         u64::from(t["ready"].as_bool().unwrap_or(false)),
         u64::from(t["weights_loaded"].as_bool().unwrap_or(false)),
         t["vram_weights_bytes"],
-        t["vram_total_bytes"],
-        t["vram_used_bytes"],
-        t["vram_free_bytes"],
+        t["vram_total_bytes"].as_u64().unwrap_or(0),
+        t["vram_used_bytes"].as_u64().unwrap_or(0),
+        t["vram_free_bytes"].as_u64().unwrap_or(0),
         t["ram_total_bytes"],
         t["ram_used_bytes"],
         t["prefill_tps"],
@@ -1410,6 +1441,7 @@ struct CliArgs {
     model_path: Option<String>,
     drafter_path: Option<String>,
     lego_kv: Option<String>,
+    require_gpu: bool,
     help: bool,
 }
 
@@ -1430,6 +1462,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
         };
         match flag.as_str() {
             "-h" | "--help" => out.help = true,
+            "--require-gpu" => out.require_gpu = true,
             "--config" => out.config = Some(take_value("--config")?),
             "--bind" => out.bind = Some(take_value("--bind")?),
             "--model-kind" => out.model_kind = Some(take_value("--model-kind")?),
@@ -1440,6 +1473,22 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
         }
     }
     Ok(out)
+}
+
+/// `DS_REQUIRE_GPU` 값 해석(`1`/`true`/`on`/`yes`, 대소문자 무시).
+fn parse_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+/// `--require-gpu` 또는 `DS_REQUIRE_GPU` 활성 여부.
+fn require_gpu_enabled(cli: &CliArgs) -> bool {
+    cli.require_gpu
+        || std::env::var("DS_REQUIRE_GPU")
+            .map(|v| parse_truthy(&v))
+            .unwrap_or(false)
 }
 
 fn parse_model_kind(raw: &str) -> Result<ModelKind, String> {
@@ -1523,6 +1572,7 @@ fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
     drafter_path: Option<&str>,
+    require_gpu: bool,
 ) -> Result<(InferenceEngine, Tokenizer), String> {
     let fitq_target_path = cfg
         .model_path
@@ -1550,6 +1600,14 @@ fn load_engine(
     let engine_tokenizer = tokenizer.clone();
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
+    if require_gpu && engine.backend() != ExecutionBackend::CudaSm86 {
+        return Err(format!(
+            "--require-gpu: CUDA sm_86 백엔드를 사용할 수 없음: {}",
+            engine
+                .gpu_init_error()
+                .unwrap_or("모델 종류가 CUDA 경로를 지원하지 않음")
+        ));
+    }
     if let Some(target_path) = fitq_target_path {
         if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
             let target = ds_core::FitqFile::open(target_path)
@@ -1599,10 +1657,14 @@ fn load_engine(
                     }
                 }
                 Err(err) => {
+                    if require_gpu {
+                        return Err(format!("--require-gpu: FITQ 가중치 적재 실패: {err}"));
+                    }
                     eprintln!(
                         "FITQ 가중치 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
                     );
                     engine = engine.with_backend(ExecutionBackend::CpuSim);
+                    engine.record_gpu_error(format!("FITQ 가중치 적재 실패: {err}"));
                 }
             }
         }
@@ -1610,7 +1672,8 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off]";
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
+  --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
 
 #[tokio::main]
 async fn main() {
@@ -1650,7 +1713,7 @@ async fn main() {
         .as_deref()
         .map(str::to_string)
         .or_else(|| std::env::var("DS_DRAFTER_PATH").ok());
-    let (engine, tokenizer) = match load_engine(&cfg, kind, drafter_override.as_deref()) {
+    let (engine, tokenizer) = match load_engine(&cfg, kind, drafter_override.as_deref(), require_gpu_enabled(&cli)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
@@ -1966,7 +2029,106 @@ mod tests {
         let t = state.telemetry();
         assert_eq!(t["weights_loaded"], json!(false));
         assert_eq!(t["vram_weights_bytes"], json!(0));
-        assert_eq!(t["vram_used_bytes"], json!(0));
+        // 장치 전체 사용량은 CUDA 실측(없으면 null) — 하드코드 24 GiB 금지.
+        assert!(t["vram_total_bytes"].is_null() || t["vram_total_bytes"].as_u64().unwrap() > 0);
+        assert!(t["vram_used_bytes"].is_null() || t["vram_used_bytes"].is_u64());
+        assert!(t.get("gpu_name").is_some() && t.get("gpu_error").is_some());
+        assert!(t["vram_total_bytes"] != json!(24u64 * 1024 * 1024 * 1024) || t["gpu_name"].is_string());
+    }
+
+    #[test]
+    fn ui_dom_ids_referenced_by_script_exist() {
+        let html = include_str!("../../../ui/index.html");
+        let (markup, script) = html.split_once("<script>").expect("script 블록");
+        let mut defined: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 정적 HTML id="..."
+        for part in markup.split("id=\"").skip(1) {
+            if let Some(end) = part.find('"') {
+                defined.insert(part[..end].to_string());
+            }
+        }
+        // 스크립트가 동적으로 만드는 샘플링 필드 id(`{ id: 'temperature', ...`).
+        for part in script.split("{ id: '").skip(1) {
+            if let Some(end) = part.find('\'') {
+                defined.insert(part[..end].to_string());
+            }
+        }
+        let mut referenced: Vec<String> = Vec::new();
+        for needle in ["$('", "getElementById('"] {
+            for part in script.split(needle).skip(1) {
+                if let Some(end) = part.find('\'') {
+                    referenced.push(part[..end].to_string());
+                }
+            }
+        }
+        assert!(referenced.len() > 30, "참조 ID 추출 실패: {}", referenced.len());
+        let missing: Vec<&String> = referenced.iter().filter(|id| !defined.contains(*id)).collect();
+        assert!(missing.is_empty(), "HTML에 없는 ID 참조: {missing:?}");
+        for must in ["mode-normal", "mode-wide", "mode-collapsed", "m-meta", "vram-title"] {
+            assert!(defined.contains(must), "{must} 없음");
+        }
+        assert!(!script.contains("24 * GiB"), "24 GiB 하드코드 금지");
+    }
+
+    #[test]
+    fn require_gpu_flag_and_env_parsing() {
+        let cli = parse_cli_args(["--require-gpu".to_string(), "--bind=0.0.0.0:1".to_string()])
+            .expect("파싱");
+        assert!(cli.require_gpu);
+        assert_eq!(cli.bind.as_deref(), Some("0.0.0.0:1"));
+        assert!(!parse_cli_args(Vec::<String>::new()).unwrap().require_gpu);
+        for on in ["1", "true", "ON", " True "] {
+            assert!(parse_truthy(on), "{on}");
+        }
+        for off in ["0", "false", "off", "", "no2"] {
+            assert!(!parse_truthy(off), "{off}");
+        }
+        assert!(USAGE.contains("--require-gpu") && USAGE.contains("DS_REQUIRE_GPU"));
+    }
+
+    #[test]
+    fn fitq_load_failure_reports_not_ready_with_gpu_error() {
+        let mut engine = test_engine(ModelKind::Muse);
+        engine.record_gpu_error("FITQ 가중치 적재 실패: VRAM 예산 초과");
+        let mut cfg = EngineConfig::default();
+        cfg.model_path = Some("/models/muse.fitq".to_string());
+        let state = AppState::with_tokenizer(
+            engine, test_tokenizer(), ModelKind::Muse, cfg, true, GuardConfig::default(),
+        );
+        state.mark_ready();
+        assert!(!state.is_ready(), "실모델 적재 실패 시 ready=false");
+        let t = state.telemetry();
+        assert_eq!(t["ready"], json!(false));
+        assert_eq!(t["weights_loaded"], json!(false));
+        assert!(t["gpu_error"].as_str().unwrap().contains("초과"));
+    }
+
+    #[tokio::test]
+    async fn health_degraded_when_fitq_load_failed_but_mock_stays_ready() {
+        let mut engine = test_engine(ModelKind::Muse);
+        engine.record_gpu_error("FITQ 가중치 적재 실패: VRAM 예산 초과");
+        let mut cfg = EngineConfig::default();
+        cfg.model_path = Some("/models/muse.fitq".to_string());
+        let state = AppState::with_tokenizer(
+            engine, test_tokenizer(), ModelKind::Muse, cfg, true, GuardConfig::default(),
+        );
+        state.mark_ready();
+        let addr = spawn_server_with_state(state).await;
+        let health = request(addr, &get_req("/health")).await;
+        assert!(health.starts_with("HTTP/1.1 503"), "{health}");
+        assert!(health.contains("\"ready\":false"));
+        assert!(health.contains("\"status\":\"degraded\""));
+        assert!(health.contains("\"weights_loaded\":false"));
+        assert!(health.contains("초과"));
+
+        // 모델 경로 없는 순수 mock/cpu_sim은 기존대로 ready=true.
+        let mut engine = test_engine(ModelKind::Muse);
+        engine.record_gpu_error("임의 GPU 오류");
+        let state = AppState::with_tokenizer(
+            engine, test_tokenizer(), ModelKind::Muse, EngineConfig::default(), true, GuardConfig::default(),
+        );
+        state.mark_ready();
+        assert!(state.is_ready());
     }
 
     #[tokio::test]

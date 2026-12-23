@@ -725,6 +725,8 @@ pub struct InferenceEngine {
     backend: ExecutionBackend,
     pack_info: Option<LoadedPackInfo>,
     muse_gpu: Option<Box<MuseGpuState>>,
+    /// GPU 초기화/가중치 적재 실패 원문(정상이면 `None`).
+    gpu_init_error: Option<String>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
     /// 현재 요청의 Muse Glimmer Reasoning 수준(요청 시작 전 서버가 설정).
@@ -802,13 +804,16 @@ impl InferenceEngine {
 
         // Muse는 CUDA 드라이버와 sm_86 cubin이 모두 준비되면 자동으로 GPU 경로를
         // 선택하고, 그 외 환경에서는 조용히 CPU 시뮬레이션으로 폴백한다.
-        let (backend, muse_gpu) = if kind == ModelKind::Muse {
+        let (backend, muse_gpu, gpu_init_error) = if kind == ModelKind::Muse {
             match MuseGpuState::open() {
-                Ok(state) => (ExecutionBackend::CudaSm86, Some(Box::new(state))),
-                Err(_) => (ExecutionBackend::CpuSim, None),
+                Ok(state) => (ExecutionBackend::CudaSm86, Some(Box::new(state)), None),
+                Err(err) => {
+                    eprintln!("[ds-models] GPU 초기화 실패(cpu_sim 폴백): {err}");
+                    (ExecutionBackend::CpuSim, None, Some(err.to_string()))
+                }
             }
         } else {
-            (ExecutionBackend::CpuSim, None)
+            (ExecutionBackend::CpuSim, None, None)
         };
 
         Ok(Self {
@@ -818,6 +823,7 @@ impl InferenceEngine {
             backend,
             pack_info: None,
             muse_gpu,
+            gpu_init_error,
             tokenizer,
             template,
             reasoning_effort: ReasoningEffort::None,
@@ -975,6 +981,16 @@ impl InferenceEngine {
     pub fn with_pack_info(mut self, info: LoadedPackInfo) -> Self {
         self.pack_info = Some(info);
         self
+    }
+
+    /// GPU 초기화 또는 가중치 적재 실패 원문(정상이면 `None`).
+    pub fn gpu_init_error(&self) -> Option<&str> {
+        self.gpu_init_error.as_deref()
+    }
+
+    /// 가중치 적재 등 GPU 단계 실패 원문을 기록한다(서버 `/health`의 `gpu_error`용).
+    pub fn record_gpu_error(&mut self, err: impl Into<String>) {
+        self.gpu_init_error = Some(err.into());
     }
 
     /// 현재 확정된 실행 백엔드.

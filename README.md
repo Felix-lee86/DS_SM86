@@ -25,7 +25,9 @@
 
 사람과 AI 에이전트 모두 대상 장비의 GPU VRAM(`nvidia-smi --query-gpu=memory.total --format=csv`)과 호스트 RAM(`free -g`)을 확인한 뒤 아래 표에서 행을 고르세요. **사용자가 명시한 환경변수가 항상 최우선**이며, 시스템 VRAM·RAM 여유에 맞춰 유동 조정할 수 있습니다.
 
-| GPU VRAM | 호스트 RAM | 모델 (`--tier`) | `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_RAM_KV_CACHE_MIB` |
+| GPU VRAM | 호스트 RAM | 모델 (`--tier`) | `DS_REQUIRE_GPU` / `--require-gpu` | `0` | `1`/`true`/`on`이면 GPU 초기화·가중치 적재 실패 시 `cpu_sim` 폴백 없이 즉시 종료 |
+| `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
+| `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_RAM_KV_CACHE_MIB` |
 |---|---|---|---|---|---|
 | 12GB | 16GB | `t3` | `131072`~`262144` (자동 기본 `262144`, 비전 동시 사용 시 `131072` 권장) | `16384` (자동) | `2048` |
 | 12GB | 32GB+ | `t3` | `262144`~`524288` (필요 시 `1048576` 확장 가능) | `16384` (자동) | 선택 |
@@ -155,6 +157,46 @@ bash scripts/build_sm86_cubins.sh
 cargo test --workspace --offline
 cargo build --release --offline -p ds-server
 ```
+
+### Windows 네이티브 빌드 (MSVC x64)
+
+**필수 환경**: Windows 10/11 x64 · Visual Studio Build Tools(MSVC x64, `x86_64-pc-windows-msvc`) · Rust stable · NVIDIA 드라이버(`nvcuda.dll`) · RTX 30 시리즈(`sm_86`).
+
+cubin 준비는 **둘 중 하나**:
+
+1. **NVCC 직접 빌드** — CUDA Toolkit 12.x 설치 후 `nvcc`가 PATH에 있으면 `cargo build`가 `kernels/sm86/*.cu`를 자동 컴파일합니다.
+2. **사전 컴파일 cubin(NVCC 없이)** — Linux 등에서 `bash scripts/build_sm86_cubins.sh`로 만든 `<stem>.cubin` 전체(`kernels/sm86/*.cu` 대응 9종)를 한 디렉터리에 두고 `DS_CUBIN_DIR`로 지정합니다. 하나라도 누락/빈 파일이면 **누락 목록을 출력하며 빌드가 실패**합니다. 통과한 cubin은 바이너리에 내장(`include_bytes!`)되어 실행 시 외부 경로가 필요 없습니다.
+
+> NVCC도 `DS_CUBIN_DIR`도 없으면 mock 빌드(`cargo check`/테스트 전용, GPU 실행 불가)로 통과하며 경고에 `DS_CUBIN_DIR` 사용법이 출력됩니다.
+
+```powershell
+# (A) NVCC 사용
+cargo build --release -p ds-server
+
+# (B) 사전 컴파일 cubin 사용
+$env:DS_CUBIN_DIR = "C:\ds\cubins"
+cargo build --release -p ds-server
+```
+
+**런타임 DLL**: `nvcuda.dll`(NVIDIA 드라이버) + cuBLAS 12 — `cublas64_12.dll`, `cublasLt64_12.dll`(CUDA 12.x `bin` 또는 실행 파일 옆)이 PATH/실행 디렉터리에서 로드 가능해야 합니다.
+
+**실행(GPU 필수)** — GPU 초기화/가중치 적재 실패 시 `cpu_sim`으로 조용히 폴백하지 않고 원인을 출력한 뒤 `exit 1` 합니다.
+
+```powershell
+.\target\release\ds-server.exe --require-gpu --model-path C:\models\muse.fitq --bind 127.0.0.1:8096
+# 또는 환경변수: $env:DS_REQUIRE_GPU = "1"   (1/true/on)
+```
+
+**빌드·기동 후 `/health` 확인 항목**
+
+| 필드 | 정상 값 | 의미 |
+|---|---|---|
+| `backend` | `cuda_sm86` | `cpu_sim`이면 GPU 미사용(폴백) |
+| `weights_loaded` | `true` | FITQ 가중치 VRAM 적재 여부 |
+| `ready` | `true` | 실모델 적재 실패 시 `false`(HTTP 503, `status:"degraded"`) |
+| `gpu_name` | 예: `NVIDIA GeForce RTX 3080 Ti` | CUDA 드라이버로 조회(실패 시 `null`) |
+| `gpu_error` | `null` | 초기화/적재 실패 원문 |
+| `vram_total_bytes` / `vram_used_bytes` | 실측 | 장치 전체 총량/사용량(엔진 가중치는 `vram_weights_bytes`) |
 
 ### 실행 예시 (목적별 3가지 프로필)
 

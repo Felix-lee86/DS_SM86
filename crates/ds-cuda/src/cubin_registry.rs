@@ -25,6 +25,17 @@ pub const ELFDATA2LSB: u8 = 1;
 /// `DS_SM86_CUBIN_MANIFEST` 빌드 매니페스트(로컬 mock 빌드에서는 빈 문자열).
 pub const BUILD_MANIFEST: &str = env!("DS_SM86_CUBIN_MANIFEST");
 
+// `build.rs`가 생성한 내장 cubin 테이블(`EMBEDDED_CUBINS`, mock 빌드는 빈 배열).
+include!(concat!(env!("OUT_DIR"), "/embedded_cubins.rs"));
+
+/// 빌드 시 바이너리에 내장된 cubin 바이트(stem 기준). 외부 경로 없이 로드 가능하다.
+pub fn embedded_cubin(stem: &str) -> Option<&'static [u8]> {
+    EMBEDDED_CUBINS
+        .iter()
+        .find(|(s, _)| *s == stem)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// 레지스트리에 등록되는 sm_86 커널 식별자.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -359,10 +370,20 @@ impl CubinRegistry {
         Ok(registry)
     }
 
-    /// 현재 빌드의 `DS_SM86_CUBIN_MANIFEST`로 레지스트리를 로드한다.
+    /// 현재 빌드의 cubin으로 레지스트리를 로드한다(내장 바이트 우선, 없으면 매니페스트 파일).
     pub fn load_build_manifest(
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::load_from_manifest(BUILD_MANIFEST)
+        let mut registry = Self::new();
+        let entries = parse_build_manifest(BUILD_MANIFEST);
+        for &id in &KernelId::ALL {
+            let stem = id.artifact_stem();
+            if let Some(bytes) = embedded_cubin(stem) {
+                registry.insert(id, bytes);
+            } else if let Some((_, path)) = entries.iter().find(|&&(s, _)| s == stem) {
+                registry.insert(id, std::fs::read(path)?);
+            }
+        }
+        Ok(registry)
     }
 }
 

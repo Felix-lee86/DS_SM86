@@ -15,6 +15,7 @@
 pub mod attn_ref;
 pub mod arena;
 pub mod cublas_bf16;
+pub mod cubin_dir;
 pub mod cubin_registry;
 pub mod dflash_weights;
 pub mod driver;
@@ -54,7 +55,7 @@ pub use driver::{
     CudaDriver, CudaError, CudaEvent, CudaFunc, CudaGraph, CudaGraphExec, CudaModule,
     CudaResult, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode, CU_MEMHOSTALLOC_DEVICEMAP,
     CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_NON_BLOCKING,
-    REQUIRED_SYMBOLS,
+    query_gpu_telemetry, GpuTelemetry, REQUIRED_SYMBOLS,
 };
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,

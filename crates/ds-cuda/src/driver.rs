@@ -145,10 +145,11 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 35] = [
+pub const REQUIRED_SYMBOLS: [&str; 36] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
+    "cuDeviceGetName",
     "cuDeviceTotalMem_v2",
     "cuDeviceGetAttribute",
     "cuDeviceGetUuid",
@@ -188,6 +189,7 @@ type FnCuDeviceGetCount = unsafe extern "C" fn(*mut c_int) -> CUresult;
 type FnCuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult;
 type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CUdevice) -> CUresult;
 type FnCuDeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult;
+type FnCuDeviceGetName = unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult;
 type FnCuDeviceGetUuid = unsafe extern "C" fn(*mut CuUuid, CUdevice) -> CUresult;
 type FnCuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(CUdevice) -> CUresult;
@@ -241,6 +243,7 @@ struct DriverSymbols {
     cu_init: FnCuInit,
     cu_device_get_count: FnCuDeviceGetCount,
     cu_device_get: FnCuDeviceGet,
+    cu_device_get_name: FnCuDeviceGetName,
     cu_device_get_uuid: FnCuDeviceGetUuid,
     cu_device_total_mem_v2: FnCuDeviceTotalMem,
     cu_device_get_attribute: FnCuDeviceGetAttribute,
@@ -296,6 +299,7 @@ impl DriverSymbols {
             cu_device_get: load_symbol!(library, "cuDeviceGet", FnCuDeviceGet),
             cu_device_total_mem_v2: load_symbol!(library, "cuDeviceTotalMem_v2", FnCuDeviceTotalMem),
             cu_device_get_attribute: load_symbol!(library, "cuDeviceGetAttribute", FnCuDeviceGetAttribute),
+            cu_device_get_name: load_symbol!(library, "cuDeviceGetName", FnCuDeviceGetName),
             cu_device_get_uuid: load_symbol!(
                 library,
                 "cuDeviceGetUuid",
@@ -430,6 +434,64 @@ impl DriverSymbols {
     }
 }
 
+/// 디바이스 0 GPU 텔레메트리(장치 전체 기준, 엔진 가중치와 무관).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuTelemetry {
+    pub name: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+}
+
+fn query_gpu_telemetry_uncached() -> Option<GpuTelemetry> {
+    // 호출 스레드 컨텍스트 상태를 오염시키지 않도록 전용 스레드에서 조회한다.
+    // Primary Context는 참조 카운트라 엔진이 쓰는 컨텍스트를 깨뜨리지 않는다.
+    std::thread::spawn(|| {
+        let driver = CudaDriver::load().ok()?;
+        driver.init().ok()?;
+        if driver.device_count().ok()? == 0 {
+            return None;
+        }
+        let dev = driver.device(0).ok()?;
+        let name = driver.device_name(dev).ok()?;
+        let ctx = driver.primary_ctx_retain(dev).ok()?;
+        let info = driver
+            .ctx_set_current(ctx)
+            .and_then(|_| driver.mem_get_info());
+        let _ = driver.ctx_set_current(ptr::null_mut());
+        let _ = driver.primary_ctx_release(dev);
+        let (free, total) = info.ok()?;
+        if total == 0 {
+            return None;
+        }
+        Some(GpuTelemetry {
+            name,
+            total_bytes: total,
+            free_bytes: free,
+            used_bytes: total.saturating_sub(free),
+        })
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// 이미 로드 가능한 CUDA 드라이버로 디바이스 0의 이름/전체/여유/사용 VRAM을 조회한다.
+/// 실패하면 `None`. 1초 캐시(대시보드 폴링 부하 방지).
+pub fn query_gpu_telemetry() -> Option<GpuTelemetry> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<GpuTelemetry>)>> =
+        std::sync::Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return value.clone();
+        }
+    }
+    let value = query_gpu_telemetry_uncached();
+    *guard = Some((std::time::Instant::now(), value.clone()));
+    value
+}
+
 /// CUDA Driver API 동적 로더 및 호출 래퍼.
 ///
 /// 라이브러리의 수명은 이 구조체가 소유하며, 모든 RAII 래퍼는 `&CudaDriver`를
@@ -499,6 +561,16 @@ impl CudaDriver {
             unsafe { (self.symbols.cu_device_get)(&mut device, ordinal) },
         )?;
         Ok(device)
+    }
+
+    /// `cuDeviceGetName` — 디바이스 이름(예: `NVIDIA GeForce RTX 3090`).
+    pub fn device_name(&self, device: CUdevice) -> CudaResult<String> {
+        let mut buf = [0 as c_char; 128];
+        check("cuDeviceGetName", unsafe {
+            (self.symbols.cu_device_get_name)(buf.as_mut_ptr(), buf.len() as c_int, device)
+        })?;
+        let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
     }
 
     /// `cuDeviceTotalMem_v2` — 디바이스 전체 메모리(MiB, 컨텍스트 없이 조회 가능).
@@ -1293,7 +1365,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 35);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 36);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

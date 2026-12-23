@@ -952,11 +952,19 @@ impl<'d> VisionExecutor<'d> {
     /// 슬롯 수 지정 공유 모드(`1`=저-VRAM 단일 슬롯: Pinned 스테이징도 1슬롯만).
     pub fn new_shared_slots(driver: &'d CudaDriver, slots: usize) -> VisionResult<Self> {
         let slots = slots.clamp(1, 2);
-        let path = std::env::var(KERNEL_FILE_ENV)
-            .ok()
-            .or_else(|| option_env!("DS_SM86_CUBIN_VISION_SM86").map(str::to_string))
-            .ok_or_else(|| VisionError::Format("vision_sm86 cubin 경로 없음(mock 빌드)".into()))?;
-        let image = std::fs::read(&path)?;
+        // 조회 순서: 환경변수 경로 → 내장(embedded) → 빌드 시 디스크 경로.
+        let image = match std::env::var(KERNEL_FILE_ENV).ok() {
+            Some(path) => std::fs::read(&path)?,
+            None => match crate::cubin_registry::embedded_cubin("vision_sm86") {
+                Some(bytes) => bytes.to_vec(),
+                None => {
+                    let path = option_env!("DS_SM86_CUBIN_VISION_SM86").ok_or_else(|| {
+                        VisionError::Format("vision_sm86 cubin 없음(mock 빌드, DS_CUBIN_DIR 참고)".into())
+                    })?;
+                    std::fs::read(path)?
+                }
+            },
+        };
         let module = driver.module_load_data(&image)?;
         let copy = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
         let staging = driver.mem_host_alloc(vision_weight_scratch_bytes_for(slots))?;

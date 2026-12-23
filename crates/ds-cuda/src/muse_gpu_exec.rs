@@ -2815,8 +2815,14 @@ impl<'a> MuseModules<'a> {
 }
 
 fn manifest_image(stems: &[&str]) -> Option<Vec<u8>> {
+    // 조회 순서: 내장(embedded) → 런타임 환경변수 매니페스트 → 빌드 매니페스트 디스크.
+    for stem in stems {
+        if let Some(bytes) = crate::cubin_registry::embedded_cubin(stem) {
+            return Some(bytes.to_vec());
+        }
+    }
     let runtime_manifest = std::env::var("DS_SM86_CUBIN_MANIFEST").ok();
-    let manifests = [Some(crate::BUILD_MANIFEST), runtime_manifest.as_deref()];
+    let manifests = [runtime_manifest.as_deref(), Some(crate::BUILD_MANIFEST)];
     for manifest in manifests.into_iter().flatten() {
         for (stem, path) in parse_build_manifest(manifest) {
             if stems.iter().any(|want| *want == stem) {

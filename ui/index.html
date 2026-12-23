@@ -194,7 +194,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     <div class="kpis">
       <div class="card kpi" id="kpi-decode"><div class="lbl">Decode</div><div class="v"><span id="k-decode">—</span><small>tok/s</small></div><div class="sub" id="k-decode-sub">최근 요청</div><svg id="sp-decode" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
       <div class="card kpi"><div class="lbl">Prefill</div><div class="v"><span id="k-prefill">—</span><small>tok/s</small></div><div class="sub" id="k-prefill-sub">마지막 프리필 — tok</div><svg id="sp-prefill" viewBox="0 0 100 42" preserveAspectRatio="none"></svg></div>
-      <div class="card kpi"><div class="lbl">VRAM</div><div class="v"><span id="k-vram">—</span><small>GiB</small></div><div class="sub" id="k-vram-sub">여유 — GiB / 24 GiB</div></div>
+      <div class="card kpi"><div class="lbl">VRAM</div><div class="v"><span id="k-vram">—</span><small>GiB</small></div><div class="sub" id="k-vram-sub">미확인</div></div>
       <div class="card kpi"><div class="lbl">요청 · 캐시</div><div class="v"><span id="k-req">0</span><small>req</small></div><div class="sub" id="k-cache">캐시 히트 —</div></div>
     </div>
 
@@ -205,7 +205,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
         <svg class="chart" id="hist-chart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
       </div>
       <div class="card">
-        <h3 class="lbl" style="margin:0">VRAM · 24 GiB GDDR6X</h3>
+        <h3 class="lbl" style="margin:0" id="vram-title">VRAM · 미확인</h3>
         <div class="vbar" id="vbar"></div>
         <div class="rows" id="vrows"></div>
       </div>
@@ -284,7 +284,6 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   'use strict';
   const $ = (id) => document.getElementById(id);
   const GiB = 1024 ** 3;
-  const VRAM_TOTAL = 24 * GiB;
   const state = { effort: 'medium', history: [], busy: false, ctrl: null, tele: null, health: null, metrics: {}, live: { decode: [], prefill: [] } };
   let chatHistory = [];
 
@@ -569,19 +568,15 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   $('new-chat').addEventListener('click', newChat);
   /* ---------- 채팅 사이드바: 접기·넓히기·드래그 리사이즈 ---------- */
   const cb = $('chatbar');
-  function fold() {
-    cb.classList.toggle('collapsed');
-    const c = cb.classList.contains('collapsed');
-    $('chat-toggle').textContent = c ? '채팅 펼치기' : '채팅 접기';
-    $('cb-fold').textContent = c ? '펼치기' : '접기';
-  }
-  $('chat-toggle').addEventListener('click', fold);
-  $('cb-fold').addEventListener('click', fold);
-  $('cb-wide').addEventListener('click', () => {
+  function setMode(mode) {
+    cb.classList.toggle('wide', mode === 'wide');
+    cb.classList.toggle('collapsed', mode === 'collapsed');
     cb.style.removeProperty('--cw');
-    cb.classList.toggle('wide');
-    $('cb-wide').textContent = cb.classList.contains('wide') ? '기본 폭' : '넓히기';
-  });
+    document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    $('chat-fab').hidden = mode !== 'collapsed';
+  }
+  document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+  $('chat-fab').addEventListener('click', () => setMode('normal'));
   $('resizer').addEventListener('pointerdown', (e) => {
     e.preventDefault();
     const r = $('resizer'); r.classList.add('drag'); r.setPointerCapture(e.pointerId);
@@ -654,17 +649,30 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     sparkline($('sp-decode'), state.live.decode, '#F2662B');
     sparkline($('sp-prefill'), state.live.prefill, '#6E9CC9');
 
-    const total = Number(get('vram_total_bytes')) || VRAM_TOTAL;
+    // VRAM: 장치 전체 사용량(vram_used_bytes) / 총량(vram_total_bytes)과 엔진 가중치(vram_weights_bytes)를 구분 표시.
+    const total = Number(get('vram_total_bytes')) || 0;
     const weights = Number(get('vram_weights_bytes')) || 0;
-    const used = Number(get('vram_used_bytes')) || weights;
-    const free = Math.max(0, total - used);
-    const other = Math.max(0, used - weights);
-    $('k-vram').textContent = gib(used);
-    $('k-vram-sub').textContent = '여유 ' + gib(free) + ' GiB / ' + fmt(total / GiB, 0) + ' GiB';
-    const parts = [['가중치', weights, '#F2662B'], ['KV·활성/기타', other, '#9A86E0'], ['여유', free, '#2A333C']];
-    $('vbar').innerHTML = parts.map((p) => '<div title="' + p[0] + '" style="width:' + (p[1] / total * 100).toFixed(2) + '%;background:' + p[2] + '"></div>').join('');
-    $('vrows').innerHTML = parts.map((p) => '<div class="r"><span><i class="sw" style="background:' + p[2] + '"></i>' + p[0] + '</span><span class="num">' + gib(p[1]) + ' GiB · ' + fmt(p[1] / total * 100) + '%</span></div>').join('') +
-      '<div class="r"><span>팩 총 크기</span><span class="num">' + gib(get('pack_total_bytes') || 0) + ' GiB</span></div>';
+    const gpuName = t.gpu_name || (state.health && state.health.gpu_name) || '';
+    if (!total) {
+      $('vram-title').textContent = 'VRAM · 미확인';
+      $('k-vram').textContent = '미확인';
+      $('k-vram-sub').textContent = 'GPU 총량 미확인 · 엔진 가중치 ' + gib(weights) + ' GiB';
+      $('vbar').innerHTML = '';
+      $('vrows').innerHTML = '<div class="r"><span>엔진 가중치</span><span class="num">' + gib(weights) + ' GiB</span></div>' +
+        '<div class="r"><span>팩 총 크기</span><span class="num">' + gib(get('pack_total_bytes') || 0) + ' GiB</span></div>';
+    } else {
+      const used = Number(get('vram_used_bytes')) || 0;
+      const free = Math.max(0, total - used);
+      const other = Math.max(0, used - weights);
+      $('vram-title').textContent = 'VRAM · ' + (gpuName || 'GPU') + ' · ' + fmt(total / GiB, 1) + ' GiB';
+      $('k-vram').textContent = gib(used);
+      $('k-vram-sub').textContent = (gpuName ? gpuName + ' · ' : '') + '장치 사용 ' + gib(used) + ' / ' + gib(total) + ' GiB · 엔진 가중치 ' + gib(weights) + ' GiB';
+      const parts = [['엔진 가중치', weights, '#F2662B'], ['기타 사용(KV·활성·타 프로세스)', other, '#9A86E0'], ['여유', free, '#2A333C']];
+      $('vbar').innerHTML = parts.map((p) => '<div title="' + p[0] + '" style="width:' + (p[1] / total * 100).toFixed(2) + '%;background:' + p[2] + '"></div>').join('');
+      $('vrows').innerHTML = '<div class="r"><span>장치 전체 사용 / 총량</span><span class="num">' + gib(used) + ' / ' + gib(total) + ' GiB</span></div>' +
+        parts.map((p) => '<div class="r"><span><i class="sw" style="background:' + p[2] + '"></i>' + p[0] + '</span><span class="num">' + gib(p[1]) + ' GiB · ' + fmt(p[1] / total * 100) + '%</span></div>').join('') +
+        '<div class="r"><span>팩 총 크기</span><span class="num">' + gib(get('pack_total_bytes') || 0) + ' GiB</span></div>';
+    }
 
     const reqs = Number(get('requests_total')) || 0;
     const prompt = Number(get('prompt_tokens_total')) || 0;
@@ -684,7 +692,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     ];
     $('pipe').innerHTML = stages.map((s) => '<div class="stage ' + (s[2] ? 'on' : 'off') + '"><span class="dot ' + (s[2] ? 'ok' : '') + '"></span><div class="n">' + esc(s[0]) + '</div><div class="s">' + esc(s[1]) + '</div></div>').join('');
 
-    const ctr = [['stage', t.stage], ['model_kind', t.model_kind], ['tokens_total', fmtInt(get('tokens_total'))], ['prompt_tokens_total', fmtInt(prompt)], ['cached_tokens_total', fmtInt(cached)], ['pack_tensors', fmtInt(get('pack_tensors'))], ['ram_total', gib(get('ram_total_bytes') || 0) + ' GiB'], ['model_path', t.model_path || (state.health && state.health.model_path)]];
+    const ctr = [['stage', t.stage], ['model_kind', t.model_kind], ['tokens_total', fmtInt(get('tokens_total'))], ['prompt_tokens_total', fmtInt(prompt)], ['cached_tokens_total', fmtInt(cached)], ['pack_tensors', fmtInt(get('pack_tensors'))], ['ram_total', gib(get('ram_total_bytes') || 0) + ' GiB'], ['model_path', t.model_path || (state.health && state.health.model_path)], ['gpu_name', gpuName || null], ['gpu_error', t.gpu_error || (state.health && state.health.gpu_error) || null]];
     $('counters').innerHTML = ctr.map((c) => '<dt>' + c[0] + '</dt><dd title="' + esc(c[1] == null ? '' : c[1]) + '">' + esc(c[1] == null ? '—' : c[1]) + '</dd>').join('');
   }
 
@@ -694,10 +702,14 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     $('st-dot').className = 'dot ' + (h.ready ? 'ok' : 'warn');
     $('m-id').textContent = h.model || '—';
     $('m-id').title = h.model || '';
-    $('m-fmt').textContent = h.pack_format ? h.pack_format + ' v' + h.pack_format_version : '—';
-    $('m-backend').textContent = h.backend || '—';
-    $('m-weights').textContent = h.weights_loaded ? gib(h.vram_weights_bytes) + ' GiB' : '미적재';
-    $('m-status').textContent = (h.status || '—') + ' · v' + (h.version || '?');
+    const meta = [
+      h.backend || '—',
+      h.pack_format ? h.pack_format + ' v' + h.pack_format_version : null,
+      h.weights_loaded ? '가중치 ' + gib(h.vram_weights_bytes) + ' GiB' : '미적재',
+      (h.status || '—') + ' · v' + (h.version || '?')
+    ].filter(Boolean).join(' · ');
+    $('m-meta').textContent = meta;
+    $('m-meta').title = h.gpu_error ? 'GPU 오류: ' + h.gpu_error : meta;
   }
   function parseProm(text) {
     const out = {};

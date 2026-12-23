@@ -1,23 +1,21 @@
-# HANDOFF (2026-12-23 · 벤치 리포트 3060 통합 — main)
+# HANDOFF (2026-12-23 · 이슈 #1/#2 해결 — main)
 
 ## 현재 상태
-- `docs/BENCHMARK_REPORT_2026-12-23.html`에 RTX 3060 12GB 실측을 시각 통합 완료.
-  - 히어로: 3090 KPI 행 + 3060 KPI 행(11.05 GB · 193.5 · 8/8 · +2 MiB).
-  - STEP 1: 8종 3막대(3090 T0/T0.7 + 3060 T0), AR 기준선 2개(46.7/26.4), 요약 배지.
-  - STEP 2: 3060 라인(4K/16K/32K) 추가, 32K 이후 미실측 표기·3-Needle PASS 각주, nsys 도넛은 3090 290W 명시.
-  - 핵심 3: 3단 VRAM 비교(3,840 / +0~8 / +2 MiB) + 3060 E2E 카드. 핵심 4: 비전 표 제거(중복 정리).
-- Edge headless 검증: 가로 스크롤·콘솔 오류·텍스트 겹침/잘림 0건, PNG 저장 정상.
-- 이전: `feat/12g-low-vram-t3` → main 병합(`1a6afc5`), 12G 자동 프로파일(예산 −512, 기본 256K).
+- 코드 완료·로컬 `cargo test --workspace --offline` 전량 PASS. 서버 실기 검증은 아래 "다음 할 일" 참조.
+- #1: `ui/index.html` 없는 ID 전수 수정(모드 버튼 `mode-*`, `m-meta`, `vram-title`), VRAM 카드 실측화(총량 0이면 "미확인").
+  `ds_cuda::query_gpu_telemetry()`(cuDeviceGetName+cuMemGetInfo, 전용 스레드·Primary ctx retain, 1초 캐시).
+  `/health`·`telemetry()`에 gpu_name/vram_total/used/free(null 가능)·vram_weights_bytes·gpu_error. 24GiB 하드코드 제거.
+- #2: `DS_CUBIN_DIR`(build.rs, `src/cubin_dir.rs` 공유), cubin `include_bytes!` 내장(`embedded_cubins.rs`), 조회 순서 내장→런타임 env→디스크.
+  `InferenceEngine::gpu_init_error()`/`record_gpu_error()`, `--require-gpu`/`DS_REQUIRE_GPU`, 실모델 적재 실패 시 ready=false(503, status=degraded).
+  README Windows 가이드 추가.
 
 ## 확정된 결정
-- 3090 계열=파랑(T0 #2563eb / T0.7 #93b4f8), 3060=틸(#0d9488) 전 차트 통일.
-- 3060은 32K까지만 실측 → 선 끊고 "미실측" 표기(추정 금지).
-- 3090 VRAM=1M 기동, 3060 VRAM=128K 기동 기준 명시.
+- 텔레메트리는 NVML 없이 CUDA 드라이버만 사용. 실패 시 null.
+- degraded = `.fitq` 경로 지정 && !weights_loaded && gpu_error 있음. 모델 경로 없는 mock은 ready 유지.
 
 ## 실패/한계
-- 3060 32K 초과 프리필·구성요소별 메모리 분해 미실측.
+- 없음(로컬 Windows는 nvcc/GPU 없음 → mock 빌드로만 검증).
 
 ## 다음 할 일
-1. 능동 드래프터 Phase 3.
-2. `DS_PREFIX_CACHE=1` 교차 스트레스 산문 미세 차이 조사.
-3. 3060 프리필 청크 하락 완화(`crates/ds-cuda/src/low_vram.rs`).
+1. 서버(`ssh -p 3060 felix@192.168.123.111`) `/projects/DS_SM86` pull → 테스트·release 빌드·`:18096` 실기동·Edge 대시보드 검증.
+2. 이전: 능동 드래프터 Phase 3, `DS_PREFIX_CACHE=1` 교차 스트레스 조사.

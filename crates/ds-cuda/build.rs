@@ -1,11 +1,20 @@
 //! sm_86 오프라인 cubin 빌드 파이프라인.
 //!
-//! `kernels/sm86/*.cu`를 찾아 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
-//! nvcc가 없으면 경고만 남기고 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
-//! (로컬 개발 PC에서 `cargo check`/`cargo test` 허용, Linux 서버 빌드 시 자동 활성).
+//! `kernels/sm86/*.cu`에 대응하는 cubin을 다음 순서로 준비한다.
+//! 1. `DS_CUBIN_DIR`가 설정되면 NVCC 없이 해당 디렉터리의 `<stem>.cubin`을 사용한다
+//!    (하나라도 누락/빈 파일이면 목록을 출력하며 빌드 실패).
+//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
+//! 3. 둘 다 불가하면 경고 후 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
+//!    (로컬 개발 PC `cargo check`/`cargo test` 허용).
+//!
+//! 준비된 cubin은 `OUT_DIR/embedded_cubins.rs`에 `include_bytes!`로 내장되어
+//! Windows MSVC 단일 바이너리·Docker에서도 외부 경로 없이 로드된다.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "src/cubin_dir.rs"]
+mod cubin_dir;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -14,6 +23,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
 
     let cu_files = collect_cu_files(&kernel_dir);
     if cu_files.is_empty() {
@@ -21,27 +31,105 @@ fn main() {
             "cargo:warning=sm_86 커널 소스가 없어 cubin 빌드를 건너뜁니다(mock 모드): {}",
             kernel_dir.display()
         );
-        println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=1");
-        println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST=");
+        finish_mock(&out_dir);
         return;
     }
+    let stems: Vec<String> = cu_files
+        .iter()
+        .map(|cu| cu.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
 
-    let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
-    if !nvcc_available(&nvcc) {
-        println!(
-            "cargo:warning=nvcc를 찾을 수 없어 sm_86 cubin 빌드를 건너뜁니다(mock 모드): {nvcc}"
-        );
-        println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=1");
-        println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST=");
-        return;
-    }
+    let cubin_dir = std::env::var("DS_CUBIN_DIR").ok().filter(|s| !s.trim().is_empty());
+    let built: Vec<(String, PathBuf)> = if let Some(dir) = cubin_dir {
+        prebuilt_from_dir(Path::new(&dir), &stems, &out_dir)
+    } else {
+        let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
+        if !nvcc_available(&nvcc) {
+            println!(
+                "cargo:warning=nvcc를 찾을 수 없어 sm_86 cubin 빌드를 건너뜁니다(mock 모드): {nvcc} \
+                 — GPU 실행이 필요하면 CUDA Toolkit(nvcc)을 설치하거나 사전 컴파일 cubin 디렉터리를 \
+                 DS_CUBIN_DIR=<dir>(kernels/sm86/*.cu 대응 <stem>.cubin 전체)로 지정하세요"
+            );
+            finish_mock(&out_dir);
+            return;
+        }
+        compile_with_nvcc(&nvcc, &kernel_dir, &cu_files, &out_dir)
+    };
 
     let mut manifest = String::new();
-    for cu in &cu_files {
+    let mut embedded = String::from("pub static EMBEDDED_CUBINS: &[(&str, &[u8])] = &[\n");
+    for (stem, cubin) in &built {
+        println!(
+            "cargo:rustc-env=DS_SM86_CUBIN_{}={}",
+            stem.to_uppercase(),
+            cubin.display()
+        );
+        if !manifest.is_empty() {
+            manifest.push(';');
+        }
+        manifest.push_str(&format!("{}={}", stem, cubin.display()));
+        embedded.push_str(&format!(
+            "    ({:?}, include_bytes!({:?})),\n",
+            stem,
+            cubin.to_string_lossy()
+        ));
+    }
+    embedded.push_str("];\n");
+    write_embedded(&out_dir, &embedded);
+    println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=0");
+    println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST={manifest}");
+}
+
+fn finish_mock(out_dir: &Path) {
+    write_embedded(
+        out_dir,
+        "pub static EMBEDDED_CUBINS: &[(&str, &[u8])] = &[];\n",
+    );
+    println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=1");
+    println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST=");
+}
+
+fn write_embedded(out_dir: &Path, body: &str) {
+    std::fs::write(out_dir.join("embedded_cubins.rs"), body)
+        .expect("embedded_cubins.rs 쓰기 실패");
+}
+
+/// `DS_CUBIN_DIR`의 사전 컴파일 cubin을 검증하고 `OUT_DIR`로 복사한다.
+fn prebuilt_from_dir(dir: &Path, stems: &[String], out_dir: &Path) -> Vec<(String, PathBuf)> {
+    let missing = cubin_dir::missing_cubins(dir, stems);
+    if !missing.is_empty() {
+        panic!(
+            "DS_CUBIN_DIR={} 에 필요한 cubin이 누락/비어 있습니다({}개): {}",
+            dir.display(),
+            missing.len(),
+            missing.join(", ")
+        );
+    }
+    stems
+        .iter()
+        .map(|stem| {
+            let src = dir.join(format!("{stem}.cubin"));
+            println!("cargo:rerun-if-changed={}", src.display());
+            let dst = out_dir.join(format!("{stem}.cubin"));
+            std::fs::copy(&src, &dst)
+                .unwrap_or_else(|e| panic!("cubin 복사 실패({}): {e}", src.display()));
+            (stem.clone(), dst)
+        })
+        .collect()
+}
+
+fn compile_with_nvcc(
+    nvcc: &str,
+    kernel_dir: &Path,
+    cu_files: &[PathBuf],
+    out_dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    let mut built = Vec::new();
+    for cu in cu_files {
         println!("cargo:rerun-if-changed={}", cu.display());
-        let stem = cu.file_stem().unwrap().to_string_lossy();
+        let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
         let cubin = out_dir.join(format!("{stem}.cubin"));
-        let status = Command::new(&nvcc)
+        let status = Command::new(nvcc)
             .args(["-O3", "-arch=sm_86", "-cubin"])
             .arg(format!("-I{}", kernel_dir.display()))
             .arg(cu)
@@ -49,23 +137,12 @@ fn main() {
             .arg(&cubin)
             .status();
         match status {
-            Ok(s) if s.success() => {
-                println!(
-                    "cargo:rustc-env=DS_SM86_CUBIN_{}={}",
-                    stem.to_uppercase(),
-                    cubin.display()
-                );
-                if !manifest.is_empty() {
-                    manifest.push(';');
-                }
-                manifest.push_str(&format!("{}={}", stem, cubin.display()));
-            }
+            Ok(s) if s.success() => built.push((stem, cubin)),
             Ok(s) => panic!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
             Err(e) => panic!("nvcc 실행 실패({}): {e}", cu.display()),
         }
     }
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=0");
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST={manifest}");
+    built
 }
 
 fn collect_cu_files(dir: &Path) -> Vec<PathBuf> {
