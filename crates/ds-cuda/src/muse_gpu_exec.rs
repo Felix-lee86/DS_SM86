@@ -38,8 +38,9 @@ use crate::dflash_weights::{
     DFLASH_SLIDING_WINDOW, DFLASH_TARGET_LAYERS,
 };
 use crate::driver::{
-    CudaDriver, CudaError, CudaGraphExec, CudaModule, CudaResult, CudaStream,
-    DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_STREAM_NON_BLOCKING,
+    CudaDriver, CudaError, CudaEvent, CudaGraphExec, CudaModule, CudaResult, CudaStream,
+    DeviceBuf, PinnedBuf, StreamCaptureMode, CUcontext, CU_EVENT_DISABLE_TIMING,
+    CU_STREAM_NON_BLOCKING,
 };
 use crate::embed_ref::{
     argmax_f32_batch_launch, sample_topkp_bitset_bytes,
@@ -217,6 +218,13 @@ pub fn fitq_group_enabled_from(value: Option<&str>) -> bool {
 fn fitq_cublas_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
+}
+
+/// `DS_FITQ_ASYNC_DECODE=0`이 아니면 대형 프리필 FITQ t4→i8 디코드를
+/// 보조 스트림 + Ping-Pong 버퍼로 비동기 오버랩한다(기본 활성, 1회 캐시).
+pub fn fitq_async_decode_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ_ASYNC_DECODE").ok().as_deref() != Some("0"))
 }
 
 /// `DS_FA2_SPARSE_TOPK`(기본 64, 0..=128) 1회 캐시.
@@ -2998,6 +3006,20 @@ pub struct MuseGpuSession<'a> {
     fitq_splitws_splits: u32,
     kv_tree_descs_dev: Option<DeviceBuf<'a>>,
     kv_tree_descs_cache: Vec<KvCommitLayerDesc>,
+    /// 대형 프리필 FITQ t4→i8 비동기 디코드용 보조 스트림.
+    decode_stream: CudaStream<'a>,
+    /// 보조 스트림의 슬롯별 디코드 완료 이벤트(메인 스트림 대기용).
+    ev_decode_ready: [CudaEvent<'a>; 2],
+    /// 메인 스트림의 슬롯별 GEMM 소비 완료 이벤트(보조 스트림 대기용).
+    ev_buf_free: [CudaEvent<'a>; 2],
+    /// Ping-Pong 슬롯 B INT8 가중치 버퍼(19968×6656=132,907,008 B, 실패 시 None 폴백).
+    fitq_weight_i8_b: Option<DeviceBuf<'a>>,
+    /// 현재 비동기 Ping-Pong 슬롯(0 또는 1).
+    async_slot: std::cell::Cell<usize>,
+    /// 다음 층 QGKV 디코드가 보조 스트림에 선예약되었는지.
+    async_qgkv_ready: std::cell::Cell<bool>,
+    /// 슬롯별 `ev_buf_free` 기록 여부.
+    async_buf_used: [std::cell::Cell<bool>; 2],
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -3009,6 +3031,15 @@ impl<'a> MuseGpuSession<'a> {
     pub fn new(executor: &'a MuseGpuExecutor) -> Result<Self, MuseExecError> {
         executor.ensure_context()?;
         let stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+        let decode_stream = executor.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+        let ev_decode_ready = [
+            executor.driver.event_create(CU_EVENT_DISABLE_TIMING)?,
+            executor.driver.event_create(CU_EVENT_DISABLE_TIMING)?,
+        ];
+        let ev_buf_free = [
+            executor.driver.event_create(CU_EVENT_DISABLE_TIMING)?,
+            executor.driver.event_create(CU_EVENT_DISABLE_TIMING)?,
+        ];
         let modules = MuseModules::load(&executor.driver, &executor.registry)?;
         let argmax_bytes = (MAX_STEP_ROWS * 4).max(SAMPLE_OUTPUT_BYTES as usize);
         let argmax_dev = executor.driver.mem_alloc(argmax_bytes)?;
@@ -3048,6 +3079,13 @@ impl<'a> MuseGpuSession<'a> {
             fitq_splitws_splits: 0,
             kv_tree_descs_dev: None,
             kv_tree_descs_cache: Vec::new(),
+            decode_stream,
+            ev_decode_ready,
+            ev_buf_free,
+            fitq_weight_i8_b: None,
+            async_slot: std::cell::Cell::new(0),
+            async_qgkv_ready: std::cell::Cell::new(false),
+            async_buf_used: [std::cell::Cell::new(false), std::cell::Cell::new(false)],
         })
     }
 
@@ -3095,6 +3133,13 @@ impl<'a> MuseGpuSession<'a> {
         self.fitq_splitws_counters = Some(counters);
         self.fitq_splitws_tiles = split_tiles;
         self.fitq_splitws_splits = split_splits;
+        // Phase A-2: Ping-Pong 슬롯 B(19968×6656 INT8) 1회 할당. 실패 시 동기 폴백.
+        const FITQ_ASYNC_WEIGHT_BYTES: usize = 19_968 * 6_656;
+        self.fitq_weight_i8_b = self.driver.mem_alloc(FITQ_ASYNC_WEIGHT_BYTES).ok();
+        self.async_slot.set(0);
+        self.async_qgkv_ready.set(false);
+        self.async_buf_used[0].set(false);
+        self.async_buf_used[1].set(false);
         self.fitq_mode = true;
         Ok(())
     }
@@ -3147,7 +3192,14 @@ impl<'a> MuseGpuSession<'a> {
     /// 스트림 동기화(`cuStreamSynchronize`): 메인·컨버트 스트림 모두 완료 대기.
     pub fn synchronize(&self) -> CudaResult<()> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
-        self.driver.stream_synchronize(&self.stream)
+        self.driver.stream_synchronize(&self.stream)?;
+        self.driver.stream_synchronize(&self.decode_stream)
+    }
+
+    /// 대형 프리필 비동기 QGKV 선예약 상태를 초기화한다(배치 진입 전 호출).
+    pub fn reset_fitq_async_prefill_state(&self) {
+        self.async_slot.set(0);
+        self.async_qgkv_ready.set(false);
     }
 
     /// 스트림 캡처로 커널 시퀀스를 그래프로 기록하고 실행 핸들을 인스턴스화한다.
@@ -4940,6 +4992,21 @@ impl<'a> MuseGpuSession<'a> {
         bindings: &MuseLayerBindings,
         cell_bytes: u32,
     ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
+        self.launch_prefill_layer_batch_with_next(
+            kind, start_pos, rows, bindings, cell_bytes, None,
+        )
+    }
+
+    /// 대형 프리필 1레이어 실행 + 다음 층 바인딩을 넘겨 Ping-Pong QGKV 선예약을 지원한다.
+    pub fn launch_prefill_layer_batch_with_next(
+        &self,
+        kind: MuseLayerKind,
+        start_pos: u32,
+        rows: u32,
+        bindings: &MuseLayerBindings,
+        cell_bytes: u32,
+        next_bindings: Option<&MuseLayerBindings>,
+    ) -> Result<MuseLayerDispatchTrace, MuseExecError> {
         let cfg = MuseExecConfig {
             near_cells: bindings.far_at,
             max_context: bindings.ctx,
@@ -4951,13 +5018,18 @@ impl<'a> MuseGpuSession<'a> {
             .ok_or_else(|| MuseExecError::InvalidConfig("순차 프리필 위치 오류".into()))?;
         if bindings.fitq_enabled && rows <= MUSE_PREFILL_BATCH_ROWS {
             let trace = build_trace_fitq_prefill(kind, rows, end - 1, &cfg)?;
-            self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+            if let Err(err) = self.run_trace(
+                &trace, start_pos, bindings, &cfg, false, next_bindings,
+            ) {
+                self.reset_fitq_async_prefill_state();
+                return Err(err);
+            }
             self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
             return Ok(trace);
         }
         if rows <= MUSE_LEGACY_PREFILL_ROWS {
             let trace = build_trace(kind, rows, end - 1, true, &cfg)?;
-            self.run_trace(&trace, start_pos, bindings, &cfg, false)?;
+            self.run_trace(&trace, start_pos, bindings, &cfg, false, None)?;
             self.commit_batch_kv_rows(kind, start_pos, rows, cell_bytes, bindings)?;
             return Ok(trace);
         }
@@ -4996,7 +5068,7 @@ impl<'a> MuseGpuSession<'a> {
             let positions: Vec<u32> = (0..sub_rows).map(|i| sub_start + i).collect();
             self.write_step_positions(&positions, &[], bindings)?;
             let trace = build_trace(kind, sub_rows, sub_start + sub_rows - 1, true, &cfg)?;
-            self.run_trace(&trace, sub_start, &sub_bindings, &cfg, false)?;
+            self.run_trace(&trace, sub_start, &sub_bindings, &cfg, false, None)?;
             self.commit_batch_kv_rows(kind, sub_start, sub_rows, cell_bytes, bindings)?;
             self.driver.memcpy_dtod_async_at(
                 residual_at,
@@ -5118,10 +5190,11 @@ impl<'a> MuseGpuSession<'a> {
                 "CUDA Graph 동적 위치 모드에서는 far stage 미지원".into(),
             ));
         }
-        self.run_trace(&trace, step_meta.pos[0], bindings, &cfg, dynamic_pos)?;
+        self.run_trace(&trace, step_meta.pos[0], bindings, &cfg, dynamic_pos, None)?;
         Ok(trace)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_trace(
         &self,
         trace: &MuseLayerDispatchTrace,
@@ -5129,6 +5202,7 @@ impl<'a> MuseGpuSession<'a> {
         bindings: &MuseLayerBindings,
         cfg: &MuseExecConfig,
         dynamic_pos: bool,
+        next_bindings: Option<&MuseLayerBindings>,
     ) -> Result<(), MuseExecError> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let fused = if trace.valid_rows == 1 {
@@ -5139,7 +5213,10 @@ impl<'a> MuseGpuSession<'a> {
         let bindings = fused.as_ref().unwrap_or(bindings);
         bindings.validate_for_layer(trace.layer_kind, trace)?;
         for step in trace.step_list() {
-            self.launch_step(step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some())?;
+            self.launch_step(
+                step, trace, start_pos, bindings, cfg, dynamic_pos, fused.is_some(),
+                next_bindings,
+            )?;
         }
         Ok(())
     }
@@ -6813,6 +6890,182 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// 슬롯별 INT8 가중치 버퍼 포인터(Ping-Pong).
+    fn fitq_async_buf_ptr(&self, slot: usize, bindings: &MuseLayerBindings) -> u64 {
+        if slot == 0 {
+            bindings.w8a8_weight_i8
+        } else {
+            self.fitq_weight_i8_b.as_ref().map_or(0, DeviceBuf::as_raw)
+        }
+    }
+
+    /// 대형 프리필 비동기 Ping-Pong 활성 조건(5개 융합 경로 모두 적격일 때만).
+    fn fitq_async_prefill_active(
+        &self,
+        rows: u32,
+        bindings: &MuseLayerBindings,
+        graph: bool,
+    ) -> bool {
+        !graph
+            && rows >= 48
+            && rows <= MUSE_PREFILL_BATCH_ROWS
+            && fitq_async_decode_enabled()
+            && self.fitq_weight_i8_b.is_some()
+            && bindings.fitq_enabled
+            && self.fitq_prefill_qgkv_fused_ok(rows, bindings, graph)
+            && self.fitq_prefill_postnorm_i32_ok(MuseProjection::O, rows, bindings, graph)
+            && self.fitq_prefill_swiglu_i32_ok(rows, bindings, graph)
+            && self.fitq_prefill_postnorm_i32_ok(MuseProjection::Down, rows, bindings, graph)
+    }
+
+    fn enqueue_fitq_decode_t4_slice(
+        &self,
+        stream: &CudaStream<'_>,
+        fb: &FitqProjBinding,
+        w_ptr: u64,
+    ) -> Result<(), MuseExecError> {
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, fb.streams);
+        set_ptr(&mut w, 1, w_ptr);
+        set_i32(&mut w, 2, fb.n as i32);
+        set_i32(&mut w, 3, fb.k as i32);
+        self.launch_symbol_on(
+            stream,
+            &self.modules.fitq,
+            "fitq_decode_t4_to_i8_kernel",
+            [fb.k.div_ceil(128), fb.n.div_ceil(16), 1],
+            [128, 1, 1],
+            0,
+            &mut w,
+            4,
+        )
+    }
+
+    /// 보조 스트림에 슬롯별 `decode_t4_to_i8` 묶음을 비동기 예약한다.
+    fn enqueue_decode_t4_async(
+        &self,
+        slot: usize,
+        bindings: &MuseLayerBindings,
+        slices: &[(&FitqProjBinding, u64)],
+    ) -> Result<(), MuseExecError> {
+        if self.async_buf_used[slot].get() {
+            self.decode_stream.wait_event(&self.ev_buf_free[slot])?;
+        }
+        let base = self.fitq_async_buf_ptr(slot, bindings);
+        for &(fb, off) in slices {
+            self.enqueue_fitq_decode_t4_slice(&self.decode_stream, fb, base + off)?;
+        }
+        self.ev_decode_ready[slot].record(&self.decode_stream)?;
+        Ok(())
+    }
+
+    /// 메인 스트림이 슬롯의 디코드 완료를 기다리고 가중치 포인터를 반환한다.
+    fn consume_fitq_async_slot(
+        &self,
+        slot: usize,
+        bindings: &MuseLayerBindings,
+    ) -> Result<u64, MuseExecError> {
+        self.stream.wait_event(&self.ev_decode_ready[slot])?;
+        Ok(self.fitq_async_buf_ptr(slot, bindings))
+    }
+
+    fn mark_fitq_async_buf_free(&self, slot: usize) -> Result<(), MuseExecError> {
+        self.ev_buf_free[slot].record(&self.stream)?;
+        self.async_buf_used[slot].set(true);
+        Ok(())
+    }
+
+    /// 투영 소비 직후 다음 투영/다음 층 QGKV를 반대 슬롯에 즉시 예약한다.
+    fn enqueue_next_fitq_proj_async(
+        &self,
+        tag: MuseStepTag,
+        slot: usize,
+        rows: u32,
+        bindings: &MuseLayerBindings,
+        next_bindings: Option<&MuseLayerBindings>,
+    ) -> Result<(), MuseExecError> {
+        let next_slot = slot ^ 1;
+        match tag {
+            MuseStepTag::QProj => {
+                let fb = &bindings.fitq_projs[MuseProjection::O as usize];
+                self.enqueue_decode_t4_async(next_slot, bindings, &[(fb, 0)])?;
+                self.async_slot.set(next_slot);
+            }
+            MuseStepTag::OProj => {
+                let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
+                self.enqueue_decode_t4_async(next_slot, bindings, &[(fb, 0)])?;
+                self.async_slot.set(next_slot);
+            }
+            MuseStepTag::GateProj => {
+                let fb = &bindings.fitq_projs[MuseProjection::Up as usize];
+                self.enqueue_decode_t4_async(next_slot, bindings, &[(fb, 0)])?;
+                self.async_slot.set(next_slot);
+            }
+            MuseStepTag::UpProj => {
+                let fb = &bindings.fitq_projs[MuseProjection::Down as usize];
+                self.enqueue_decode_t4_async(next_slot, bindings, &[(fb, 0)])?;
+                self.async_slot.set(next_slot);
+            }
+            MuseStepTag::DownProj => {
+                if let Some(nb) = next_bindings {
+                    if self.fitq_async_prefill_active(rows, nb, false) {
+                        let fq = &nb.fitq_projs[MuseProjection::Q as usize];
+                        let fg = &nb.fitq_projs[MuseProjection::AttnGate as usize];
+                        let fk = &nb.fitq_projs[MuseProjection::K as usize];
+                        let fv = &nb.fitq_projs[MuseProjection::V as usize];
+                        let k_stride = u64::from(fq.k);
+                        let slices = [
+                            (fq, 0u64),
+                            (fg, 4096 * k_stride),
+                            (fk, 8192 * k_stride),
+                            (fv, 8448 * k_stride),
+                        ];
+                        self.enqueue_decode_t4_async(next_slot, nb, &slices)?;
+                        self.async_slot.set(next_slot);
+                        self.async_qgkv_ready.set(true);
+                    } else {
+                        self.async_qgkv_ready.set(false);
+                        self.async_slot.set(0);
+                    }
+                } else {
+                    self.async_qgkv_ready.set(false);
+                    self.async_slot.set(0);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn fitq_prefill_cublas_gemm_i8_only(
+        &self,
+        a: u64,
+        rows: u32,
+        w_i8: u64,
+        c_i32: u64,
+        n: usize,
+        k: usize,
+    ) -> Result<(), MuseExecError> {
+        let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
+        })?;
+        let m_pad = ((rows as usize) + 3) & !3;
+        unsafe {
+            cublas
+                .gemm_i8_row_nt_i32(
+                    m_pad,
+                    n,
+                    k,
+                    a as *const i8,
+                    w_i8 as *const i8,
+                    c_i32 as *mut i32,
+                    self.stream.handle(),
+                )
+                .map_err(|err| MuseExecError::InvalidConfig(format!("FITQ cuBLAS i8 GEMM 실패: {err}")))?;
+        }
+        Ok(())
+    }
+
     /// 대형 배치(`rows >= 48`) FITQ-t4 프리필: `decode_t4_to_i8` + `cublasGemmEx(INT8)`만 실행(에필로그 생략).
     fn fitq_prefill_gemm_cublas_i8_raw(
         &self,
@@ -6822,42 +7075,10 @@ impl<'a> MuseGpuSession<'a> {
         w_i8: u64,
         c_i32: u64,
     ) -> Result<(), MuseExecError> {
-        let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
-            MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
-        })?;
-        {
-            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, fb.streams);
-            set_ptr(&mut w, 1, w_i8);
-            set_i32(&mut w, 2, fb.n as i32);
-            set_i32(&mut w, 3, fb.k as i32);
-            let gx = fb.k.div_ceil(128);
-            let gy = fb.n.div_ceil(16);
-            self.launch_symbol(
-                &self.modules.fitq,
-                "fitq_decode_t4_to_i8_kernel",
-                [gx, gy, 1],
-                [128, 1, 1],
-                0,
-                &mut w,
-                4,
-            )?;
-        }
-        let m_pad = ((rows as usize) + 3) & !3;
-        unsafe {
-            cublas
-                .gemm_i8_row_nt_i32(
-                    m_pad,
-                    fb.n as usize,
-                    fb.k as usize,
-                    a as *const i8,
-                    w_i8 as *const i8,
-                    c_i32 as *mut i32,
-                    self.stream.handle(),
-                )
-                .map_err(|err| MuseExecError::InvalidConfig(format!("FITQ cuBLAS i8 GEMM 실패: {err}")))?;
-        }
-        Ok(())
+        self.enqueue_fitq_decode_t4_slice(&self.stream, fb, w_i8)?;
+        self.fitq_prefill_cublas_gemm_i8_only(
+            a, rows, w_i8, c_i32, fb.n as usize, fb.k as usize,
+        )
     }
 
     /// 대형 프리필 `Q+AttnGate+K+V` 1방 융합 GEMM (`[8704 x 6656]`) 적격성.
@@ -6975,6 +7196,7 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
         kind: MuseLayerKind,
         graph: bool,
+        next_bindings: Option<&MuseLayerBindings>,
     ) -> Result<(), MuseExecError> {
         let proj = match tag {
             MuseStepTag::QProj => bindings.proj(MuseProjection::Q),
@@ -7029,7 +7251,6 @@ impl<'a> MuseGpuSession<'a> {
             let fg = &bindings.fitq_projs[MuseProjection::AttnGate as usize];
             let fk = &bindings.fitq_projs[MuseProjection::K as usize];
             let fv = &bindings.fitq_projs[MuseProjection::V as usize];
-            let w_base = bindings.w8a8_weight_i8;
             let k_stride = u64::from(fq.k);
             let offsets = [
                 (fq, 0u64),
@@ -7037,40 +7258,48 @@ impl<'a> MuseGpuSession<'a> {
                 (fk, 8192 * k_stride),
                 (fv, 8448 * k_stride),
             ];
-            for (f, off) in offsets {
-                let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-                set_ptr(&mut w, 0, f.streams);
-                set_ptr(&mut w, 1, w_base + off);
-                set_i32(&mut w, 2, f.n as i32);
-                set_i32(&mut w, 3, f.k as i32);
-                self.launch_symbol(
-                    &self.modules.fitq,
-                    "fitq_decode_t4_to_i8_kernel",
-                    [f.k.div_ceil(128), f.n.div_ceil(16), 1],
-                    [128, 1, 1],
-                    0,
-                    &mut w,
-                    4,
+            if self.fitq_async_prefill_active(rows, bindings, graph) {
+                let already = self.async_qgkv_ready.get();
+                let slot = if already {
+                    self.async_slot.get()
+                } else {
+                    self.async_slot.set(0);
+                    0
+                };
+                self.async_qgkv_ready.set(false);
+                if !already {
+                    self.enqueue_decode_t4_async(0, bindings, &offsets)?;
+                }
+                let w_base = self.consume_fitq_async_slot(slot, bindings)?;
+                self.fitq_prefill_cublas_gemm_i8_only(
+                    a,
+                    rows,
+                    w_base,
+                    bindings.w8a8_out_i32,
+                    8704,
+                    6656,
                 )?;
-            }
-            let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
-                MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
-            })?;
-            let m_pad = ((rows as usize) + 3) & !3;
-            unsafe {
-                cublas
-                    .gemm_i8_row_nt_i32(
-                        m_pad,
-                        8704,
-                        6656,
-                        a as *const i8,
-                        w_base as *const i8,
-                        bindings.w8a8_out_i32 as *mut i32,
-                        self.stream.handle(),
-                    )
-                    .map_err(|err| {
-                        MuseExecError::InvalidConfig(format!("FITQ QGKV 융합 cuBLAS i8 GEMM 실패: {err}"))
-                    })?;
+                self.mark_fitq_async_buf_free(slot)?;
+                self.enqueue_next_fitq_proj_async(
+                    MuseStepTag::QProj,
+                    slot,
+                    rows,
+                    bindings,
+                    next_bindings,
+                )?;
+            } else {
+                let w_base = bindings.w8a8_weight_i8;
+                for &(f, off) in offsets.iter() {
+                    self.enqueue_fitq_decode_t4_slice(&self.stream, f, w_base + off)?;
+                }
+                self.fitq_prefill_cublas_gemm_i8_only(
+                    a,
+                    rows,
+                    w_base,
+                    bindings.w8a8_out_i32,
+                    8704,
+                    6656,
+                )?;
             }
             if self.fitq_prefill_qgkv_prep_append_ok(rows, bindings, graph) {
                 let cell_bytes = cfg.kv_cell_bytes()? as i32;
@@ -7150,6 +7379,27 @@ impl<'a> MuseGpuSession<'a> {
                 MuseProjection::Down
             };
             if self.fitq_prefill_postnorm_i32_ok(pk, rows, bindings, graph) {
+                if self.fitq_async_prefill_active(rows, bindings, graph) {
+                    let slot = self.async_slot.get();
+                    let w_i8 = self.consume_fitq_async_slot(slot, bindings)?;
+                    self.fitq_prefill_cublas_gemm_i8_only(
+                        a,
+                        rows,
+                        w_i8,
+                        bindings.w8a8_out_i32,
+                        fb.n as usize,
+                        fb.k as usize,
+                    )?;
+                    self.mark_fitq_async_buf_free(slot)?;
+                    self.enqueue_next_fitq_proj_async(
+                        tag,
+                        slot,
+                        rows,
+                        bindings,
+                        next_bindings,
+                    )?;
+                    return Ok(());
+                }
                 return self.fitq_prefill_gemm_cublas_i8_raw(
                     fb,
                     a,
@@ -7168,6 +7418,27 @@ impl<'a> MuseGpuSession<'a> {
             } else {
                 bindings.w8a8_out2_i32
             };
+            if self.fitq_async_prefill_active(rows, bindings, graph) {
+                let slot = self.async_slot.get();
+                let w_i8 = self.consume_fitq_async_slot(slot, bindings)?;
+                self.fitq_prefill_cublas_gemm_i8_only(
+                    a,
+                    rows,
+                    w_i8,
+                    c_dst,
+                    fb.n as usize,
+                    fb.k as usize,
+                )?;
+                self.mark_fitq_async_buf_free(slot)?;
+                self.enqueue_next_fitq_proj_async(
+                    tag,
+                    slot,
+                    rows,
+                    bindings,
+                    next_bindings,
+                )?;
+                return Ok(());
+            }
             return self.fitq_prefill_gemm_cublas_i8_raw(
                 fb,
                 a,
@@ -7201,6 +7472,7 @@ impl<'a> MuseGpuSession<'a> {
         self.fitq_gemm(fb, a, amax, sum_a, proj.output, rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_step(
         &self,
         step: &MuseStepTrace,
@@ -7210,6 +7482,7 @@ impl<'a> MuseGpuSession<'a> {
         cfg: &MuseExecConfig,
         dynamic_pos: bool,
         _fused_qgkv: bool,
+        next_bindings: Option<&MuseLayerBindings>,
     ) -> Result<(), MuseExecError> {
         let mut grid = step.grid;
         let mut symbol_override: Option<&'static str> = None;
@@ -7345,6 +7618,7 @@ impl<'a> MuseGpuSession<'a> {
                         cfg,
                         kind,
                         dynamic_pos,
+                        next_bindings,
                     );
                 }
                 return Err(MuseExecError::InvalidConfig("FITQ 투영 경로가 아닙니다".into()));

@@ -3508,6 +3508,8 @@ fn run_muse_gpu_prefill_batch(
     }
     // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
+    // 배치 진입 시 비동기 Ping-Pong QGKV 선예약 상태를 초기화한다.
+    gpu.session.reset_fitq_async_prefill_state();
     // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
     // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
     let dflash_concat_buf = bindings0.w8a8_out2_i32 + 182 * 1024 * 1024;
@@ -3518,13 +3520,19 @@ fn run_muse_gpu_prefill_batch(
     for layer in 0..MUSE_NUM_LAYERS {
         let layer_plan = MuseLayerPlan::from_index(layer);
         let bindings = &layer_bindings[layer as usize];
+        let next_bindings = if (layer as usize + 1) < MUSE_NUM_LAYERS as usize {
+            Some(&layer_bindings[layer as usize + 1])
+        } else {
+            None
+        };
         gpu.session
-            .launch_prefill_layer_batch(
+            .launch_prefill_layer_batch_with_next(
                 layer_plan.kind,
                 start_pos,
                 rows_u32,
                 bindings,
                 cell_bytes,
+                next_bindings,
             )
             .map_err(|err| {
                 EngineError::Gpu(format!("Muse 배치 레이어 {layer} 실행 실패: {err}"))

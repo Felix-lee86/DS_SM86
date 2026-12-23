@@ -54,6 +54,9 @@ pub const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x04;
 /// `cuStreamCreate` 비동기/논블로킹 스트림 플래그.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 
+/// `cuEventCreate` 타이밍 비활성 플래그.
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
+
 /// `cuStreamBeginCapture_v2` 캡처 모드.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
