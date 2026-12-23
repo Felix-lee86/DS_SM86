@@ -783,12 +783,16 @@ const KERNEL_FILE_ENV: &str = "DS_VISION_CUBIN";
 pub struct VisionExecutor<'d> {
     driver: &'d CudaDriver,
     module: CudaModule<'d>,
-    cublas: CublasBf16,
-    compute: CudaStream<'d>,
+    /// 단독 실행용 자체 cuBLAS/스트림(공유 모드에서는 `None` → 세션 것을 재사용, 추가 VRAM 0).
+    own: Option<(CublasBf16, CudaStream<'d>)>,
     copy: CudaStream<'d>,
     /// Pinned 스테이징(호스트): 슬롯 2개 + misc.
     staging: PinnedBuf<'d>,
 }
+
+// SAFETY: 실행기는 엔진 뮤텍스 아래에서 단일 소유로만 쓰이며, 사용 전에 세션이
+// `vision_encode`에서 CUDA 컨텍스트를 현재 스레드에 바인딩한다.
+unsafe impl Send for VisionExecutor<'_> {}
 
 macro_rules! kargs {
     ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut c_void ),*] };
@@ -849,21 +853,27 @@ fn as_bytes_f32_mut(v: &mut [f32]) -> &mut [u8] {
 impl<'d> VisionExecutor<'d> {
     /// 현재 스레드에 CUDA 컨텍스트가 current여야 한다.
     pub fn new(driver: &'d CudaDriver) -> VisionResult<Self> {
+        let mut e = Self::new_shared(driver)?;
+        let cublas = CublasBf16::load()?;
+        let compute = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
+        e.own = Some((cublas, compute));
+        Ok(e)
+    }
+
+    /// 공유 모드: cuBLAS 핸들과 compute 스트림은 호출자(MuseGpuSession) 것을 쓴다.
+    pub fn new_shared(driver: &'d CudaDriver) -> VisionResult<Self> {
         let path = std::env::var(KERNEL_FILE_ENV)
             .ok()
             .or_else(|| option_env!("DS_SM86_CUBIN_VISION_SM86").map(str::to_string))
             .ok_or_else(|| VisionError::Format("vision_sm86 cubin 경로 없음(mock 빌드)".into()))?;
         let image = std::fs::read(&path)?;
         let module = driver.module_load_data(&image)?;
-        let cublas = CublasBf16::load()?;
-        let compute = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
         let copy = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
         let staging = driver.mem_host_alloc(2 * slot_bytes() + MISC_BYTES)?;
         Ok(Self {
             driver,
             module,
-            cublas,
-            compute,
+            own: None,
             copy,
             staging,
         })
@@ -895,6 +905,8 @@ impl<'d> VisionExecutor<'d> {
     #[allow(clippy::too_many_arguments)]
     unsafe fn gemm(
         &self,
+        cublas: &CublasBf16,
+        compute: &CudaStream<'_>,
         m: usize,
         n: usize,
         k: usize,
@@ -903,7 +915,7 @@ impl<'d> VisionExecutor<'d> {
         c: u64,
         out_f32: bool,
     ) -> VisionResult<()> {
-        self.cublas.gemm_bf16_row_nt(
+        cublas.gemm_bf16_row_nt(
             m,
             n,
             k,
@@ -911,13 +923,13 @@ impl<'d> VisionExecutor<'d> {
             w as *const u8,
             c as *mut u8,
             out_f32,
-            self.compute.handle(),
+            compute.handle(),
         )?;
         Ok(())
     }
 
-    fn enqueue_h2d(&self, dst: u64, src: &[u8]) -> VisionResult<()> {
-        self.driver.memcpy_h2d_async_at(dst, src, &self.compute)?;
+    fn enqueue_h2d(&self, compute: &CudaStream<'_>, dst: u64, src: &[u8]) -> VisionResult<()> {
+        self.driver.memcpy_h2d_async_at(dst, src, compute)?;
         Ok(())
     }
 
@@ -927,6 +939,27 @@ impl<'d> VisionExecutor<'d> {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_on_scratch(
         &self,
+        weights: &VisionWeights,
+        input: &VisionInput,
+        scratch_act: u64,
+        act_bytes: u64,
+        scratch_weights: u64,
+        weight_bytes: u64,
+        capture_taps: bool,
+    ) -> VisionResult<VisionOutput> {
+        let (cublas, compute) = self
+            .own
+            .as_ref()
+            .ok_or_else(|| VisionError::Format("공유 모드 실행기는 encode_shared 사용".into()))?;
+        self.encode_shared(cublas, compute, weights, input, scratch_act, act_bytes, scratch_weights, weight_bytes, capture_taps)
+    }
+
+    /// 호출자의 cuBLAS/스트림으로 인코딩한다(추가 VRAM 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_shared(
+        &self,
+        cublas: &CublasBf16,
+        compute: &CudaStream<'d>,
         weights: &VisionWeights,
         input: &VisionInput,
         scratch_act: u64,
@@ -980,18 +1013,18 @@ impl<'d> VisionExecutor<'d> {
         }
 
         // --- 입력 업로드 + 패치 임베딩 + 위치 임베딩 + sp 재배열 + ln_pre.
-        self.enqueue_h2d(lay.patches, as_bytes_u16(&input.patches))?;
-        self.enqueue_h2d(lay.sp_perm, as_bytes_i32(&input.sp_perm))?;
-        self.enqueue_h2d(lay.inv_perm, as_bytes_i32(&input.inv_perm))?;
-        self.enqueue_h2d(lay.ds_perm, as_bytes_i32(&input.ds_perm))?;
-        self.enqueue_h2d(lay.pos_w, as_bytes_i32(&input.pos_w))?;
-        self.enqueue_h2d(lay.pos_h, as_bytes_i32(&input.pos_h))?;
+        self.enqueue_h2d(compute, lay.patches, as_bytes_u16(&input.patches))?;
+        self.enqueue_h2d(compute, lay.sp_perm, as_bytes_i32(&input.sp_perm))?;
+        self.enqueue_h2d(compute, lay.inv_perm, as_bytes_i32(&input.inv_perm))?;
+        self.enqueue_h2d(compute, lay.ds_perm, as_bytes_i32(&input.ds_perm))?;
+        self.enqueue_h2d(compute, lay.pos_w, as_bytes_i32(&input.pos_w))?;
+        self.enqueue_h2d(compute, lay.pos_h, as_bytes_i32(&input.pos_h))?;
         let rr_win: Vec<i32> = input.row_range_win.iter().flatten().copied().collect();
         let rr_glob: Vec<i32> = (0..n).flat_map(|_| [0, n as i32]).collect();
-        self.enqueue_h2d(lay.rr_win, as_bytes_i32(&rr_win))?;
-        self.enqueue_h2d(lay.rr_glob, as_bytes_i32(&rr_glob))?;
-        self.enqueue_h2d(lay.x, as_bytes_f32(&input.pos_emb))?;
-        self.compute.wait_event(&ev_misc)?;
+        self.enqueue_h2d(compute, lay.rr_win, as_bytes_i32(&rr_win))?;
+        self.enqueue_h2d(compute, lay.rr_glob, as_bytes_i32(&rr_glob))?;
+        self.enqueue_h2d(compute, lay.x, as_bytes_f32(&input.pos_emb))?;
+        compute.wait_event(&ev_misc)?;
 
         let (rows_i, hid_i) = (n as i32, VISION_HIDDEN as i32);
         let eps = VISION_LN_EPS;
@@ -1001,22 +1034,22 @@ impl<'d> VisionExecutor<'d> {
             // 패치 임베딩: (hi+lo 픽셀) × (hi+lo 가중치) 3항(lo·lo 생략). x에는 pos_emb가 선적재됨.
             let (x, y, xtmp, cbuf) = (lay.x, lay.y, lay.xtmp, lay.qkv);
             let wlo = misc_ptr + MISC_PATCH_WLO as u64;
-            self.gemm(2 * n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, misc_ptr + MISC_PATCH_W as u64, cbuf, true)?;
-            self.gemm(n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, wlo, y, true)?;
+            self.gemm(cublas, compute, 2 * n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, misc_ptr + MISC_PATCH_W as u64, cbuf, true)?;
+            self.gemm(cublas, compute, n, VISION_HIDDEN, VISION_PATCH_K_PAD, lay.patches, wlo, y, true)?;
             let null_bias = 0u64;
             let (zero, one0) = (0i32, 1i32);
             launch(
                 &f_res,
                 grid_for(n * VISION_HIDDEN, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(x, cbuf, null_bias, rows_i, hid_i, one0),
             )?;
             launch(
                 &f_res,
                 grid_for(n * VISION_HIDDEN, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(x, y, null_bias, rows_i, hid_i, zero),
             )?;
             let sp = lay.sp_perm;
@@ -1024,7 +1057,7 @@ impl<'d> VisionExecutor<'d> {
                 &f_gather,
                 grid_for(n * VISION_HIDDEN, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(x, sp, xtmp, rows_i, hid_i),
             )?;
             let (lw, lb) = (
@@ -1035,7 +1068,7 @@ impl<'d> VisionExecutor<'d> {
                 &f_ln_f32,
                 n as u32,
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(xtmp, lw, lb, x, eps),
             )?;
         }
@@ -1050,7 +1083,7 @@ impl<'d> VisionExecutor<'d> {
         for il in 0..VISION_LAYERS {
             let s = il % 2;
             let w = slot_ptr[s];
-            self.compute.wait_event(&ev_copy[s])?;
+            compute.wait_event(&ev_copy[s])?;
             let is_global = il == VISION_LAYERS - 1 || (il + 1) % 4 == 0;
             let rr = if is_global { lay.rr_glob } else { lay.rr_win };
             unsafe {
@@ -1059,14 +1092,14 @@ impl<'d> VisionExecutor<'d> {
                 let (a_hi, a_lo) = (lay.attn, lay.attn + (n as u64) * hl_bytes);
                 // 어텐션 블록.
                 let (nw, nb) = (w + lp.n1_w as u64, w + lp.n1_b as u64);
-                launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(x, nw, nb, h_hi, h_lo, eps))?;
-                self.gemm(2 * n, 3 * VISION_HIDDEN, VISION_HIDDEN, lay.h, w + lp.qkv_w as u64, qkv, true)?;
+                launch(&f_ln_bf, n as u32, 256, compute, &mut kargs!(x, nw, nb, h_hi, h_lo, eps))?;
+                self.gemm(cublas, compute, 2 * n, 3 * VISION_HIDDEN, VISION_HIDDEN, lay.h, w + lp.qkv_w as u64, qkv, true)?;
                 let qb = w + lp.qkv_b as u64;
                 launch(
                     &f_bias,
                     grid_for(n * 3 * VISION_HIDDEN, 256),
                     256,
-                    &self.compute,
+                    compute,
                     &mut kargs!(qkv, qb, rows_i, qkv_cols),
                 )?;
                 let (pw, ph) = (lay.pos_w, lay.pos_h);
@@ -1074,23 +1107,23 @@ impl<'d> VisionExecutor<'d> {
                     &f_rope,
                     grid_for(n * VISION_HEADS * 48 * 2, 256),
                     256,
-                    &self.compute,
+                    compute,
                     &mut kargs!(qkv, pw, ph, n_i),
                 )?;
                 launch(
                     &f_attn,
                     (n * VISION_HEADS).div_ceil(4) as u32,
                     128,
-                    &self.compute,
+                    compute,
                     &mut kargs!(qkv, rr, a_hi, a_lo, n_i, scale_log2e),
                 )?;
-                self.gemm(2 * n, VISION_HIDDEN, VISION_HIDDEN, lay.attn, w + lp.proj_w as u64, y, true)?;
+                self.gemm(cublas, compute, 2 * n, VISION_HIDDEN, VISION_HIDDEN, lay.attn, w + lp.proj_w as u64, y, true)?;
                 let pb = w + lp.proj_b as u64;
                 launch(
                     &f_res,
                     grid_for(n * VISION_HIDDEN, 256),
                     256,
-                    &self.compute,
+                    compute,
                     &mut kargs!(x, y, pb, rows_i, hid_i, one),
                 )?;
                 // MLP 블록(행 청크).
@@ -1101,9 +1134,9 @@ impl<'d> VisionExecutor<'d> {
                     let xc = lay.x + r0 as u64 * hidden_bytes;
                     let (c_hi, c_lo) = (lay.h, lay.h + cr as u64 * hl_bytes);
                     let (nw, nb) = (w + lp.n2_w as u64, w + lp.n2_b as u64);
-                    launch(&f_ln_bf, cr as u32, 256, &self.compute, &mut kargs!(xc, nw, nb, c_hi, c_lo, eps))?;
+                    launch(&f_ln_bf, cr as u32, 256, compute, &mut kargs!(xc, nw, nb, c_hi, c_lo, eps))?;
                     let cbuf = lay.mlp_c;
-                    self.gemm(2 * cr, VISION_INTER, VISION_HIDDEN, lay.h, w + lp.fc1_w as u64, cbuf, true)?;
+                    self.gemm(cublas, compute, 2 * cr, VISION_INTER, VISION_HIDDEN, lay.h, w + lp.fc1_w as u64, cbuf, true)?;
                     let b1 = w + lp.fc1_b as u64;
                     let (g_hi, g_lo) = (
                         lay.mlp_a,
@@ -1113,16 +1146,16 @@ impl<'d> VisionExecutor<'d> {
                         &f_gelu,
                         grid_for(cr * VISION_INTER, 256),
                         256,
-                        &self.compute,
+                        compute,
                         &mut kargs!(cbuf, b1, g_hi, g_lo, cr_i, inter_i),
                     )?;
-                    self.gemm(2 * cr, VISION_HIDDEN, VISION_INTER, lay.mlp_a, w + lp.fc2_w as u64, y, true)?;
+                    self.gemm(cublas, compute, 2 * cr, VISION_HIDDEN, VISION_INTER, lay.mlp_a, w + lp.fc2_w as u64, y, true)?;
                     let b2 = w + lp.fc2_b as u64;
                     launch(
                         &f_res,
                         grid_for(cr * VISION_HIDDEN, 256),
                         256,
-                        &self.compute,
+                        compute,
                         &mut kargs!(xc, y, b2, cr_i, hid_i, one),
                     )?;
                     r0 += cr;
@@ -1131,15 +1164,15 @@ impl<'d> VisionExecutor<'d> {
             if capture_taps && (il == 0 || il == VISION_LAYERS - 1) {
                 let mut v = vec![0f32; n * VISION_HIDDEN];
                 self.driver
-                    .memcpy_d2h_async_at(as_bytes_f32_mut(&mut v), lay.x, &self.compute)?;
-                self.compute.synchronize()?;
+                    .memcpy_d2h_async_at(as_bytes_f32_mut(&mut v), lay.x, compute)?;
+                compute.synchronize()?;
                 if il == 0 {
                     after_layer0 = v;
                 } else {
                     after_layer49 = v;
                 }
             }
-            ev_comp[s].record(&self.compute)?;
+            ev_comp[s].record(compute)?;
             if il + 2 < VISION_LAYERS {
                 self.stage_and_copy(
                     stage_off[s],
@@ -1186,36 +1219,36 @@ impl<'d> VisionExecutor<'d> {
                 &f_gather,
                 grid_for(n * VISION_HIDDEN, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(x, inv, xtmp, rows_i, hid_i),
             )?;
             let (lw, lb) = (
                 misc_ptr + MISC_LNPOST_W as u64,
                 misc_ptr + MISC_LNPOST_B as u64,
             );
-            launch(&f_ln_bf, n as u32, 256, &self.compute, &mut kargs!(xtmp, lw, lb, h_hi, h_lo, eps))?;
+            launch(&f_ln_bf, n as u32, 256, compute, &mut kargs!(xtmp, lw, lb, h_hi, h_lo, eps))?;
             let ds = lay.ds_perm;
             for (src, dst) in [(h_hi, enc_hi), (h_lo, enc_lo)] {
                 launch(
                     &f_shuffle,
                     grid_for(n_out * 4 * VISION_HIDDEN, 256),
                     256,
-                    &self.compute,
+                    compute,
                     &mut kargs!(src, ds, dst, nout_i),
                 )?;
             }
             let null_bias = 0u64;
             // fc1: [n_out,6144] → [n_out,4096] + GELU.
-            self.compute.wait_event(&ev_copy[0])?;
-            self.gemm(2 * n_out, VISION_ADAPTER, VISION_SHUFFLED, enc_hi, slot_ptr[0], cbuf, true)?;
+            compute.wait_event(&ev_copy[0])?;
+            self.gemm(cublas, compute, 2 * n_out, VISION_ADAPTER, VISION_SHUFFLED, enc_hi, slot_ptr[0], cbuf, true)?;
             launch(
                 &f_gelu,
                 grid_for(n_out * VISION_ADAPTER, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(cbuf, null_bias, a1_hi, a1_lo, nout_i, adapter_i),
             )?;
-            ev_comp[0].record(&self.compute)?;
+            ev_comp[0].record(compute)?;
             self.stage_and_copy(
                 stage_off[0],
                 weights.proj(2),
@@ -1224,45 +1257,45 @@ impl<'d> VisionExecutor<'d> {
                 &ev_copy[0],
             )?;
             // fc2: 4096 → 4096 + GELU.
-            self.compute.wait_event(&ev_copy[1])?;
-            self.gemm(2 * n_out, VISION_ADAPTER, VISION_ADAPTER, a1_hi, slot_ptr[1], cbuf, true)?;
+            compute.wait_event(&ev_copy[1])?;
+            self.gemm(cublas, compute, 2 * n_out, VISION_ADAPTER, VISION_ADAPTER, a1_hi, slot_ptr[1], cbuf, true)?;
             launch(
                 &f_gelu,
                 grid_for(n_out * VISION_ADAPTER, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(cbuf, null_bias, a2_hi, a2_lo, nout_i, adapter_i),
             )?;
             // proj: 4096 → 6656(FP32), hi/lo 합산.
-            self.compute.wait_event(&ev_copy[0])?;
-            self.gemm(2 * n_out, VISION_OUT_DIM, VISION_ADAPTER, a2_hi, slot_ptr[0], cbuf, true)?;
+            compute.wait_event(&ev_copy[0])?;
+            self.gemm(cublas, compute, 2 * n_out, VISION_OUT_DIM, VISION_ADAPTER, a2_hi, slot_ptr[0], cbuf, true)?;
             launch(
                 &f_bias,
                 grid_for(n_out * VISION_OUT_DIM, 256),
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(cbuf, null_bias, nout_i, out_i),
             )?;
         }
-        self.compute.synchronize()?;
+        compute.synchronize()?;
         self.copy.synchronize()?;
 
         let mut projected = vec![0f32; n_out * VISION_OUT_DIM];
-        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected), lay.mlp_c, &self.compute)?;
-        self.compute.synchronize()?;
+        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected), lay.mlp_c, compute)?;
+        compute.synchronize()?;
         unsafe {
             let (p, eps_rms) = (lay.mlp_c, VISION_LN_EPS);
             launch(
                 &f_rms,
                 n_out as u32,
                 256,
-                &self.compute,
+                compute,
                 &mut kargs!(p, out_i, eps_rms),
             )?;
         }
         let mut projected_norm = vec![0f32; n_out * VISION_OUT_DIM];
-        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected_norm), lay.mlp_c, &self.compute)?;
-        self.compute.synchronize()?;
+        self.driver.memcpy_d2h_async_at(as_bytes_f32_mut(&mut projected_norm), lay.mlp_c, compute)?;
+        compute.synchronize()?;
         Ok(VisionOutput {
             n_out,
             projected,

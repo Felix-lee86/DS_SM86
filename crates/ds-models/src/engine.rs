@@ -8,8 +8,8 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
-    CacheRestoreMode, ChatMessage, ChatTemplate, EngineError, FitqFile, GenerationArena as _,
-    LegoKvCache, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
+    CacheRestoreMode, ChatImage, ChatMessage, ChatTemplate, EngineError, FitqFile, GenerationArena as _,
+    LegoKvCache, LegoPlan, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
     SpeculativeVerifier, Tokenizer,
 };
 use ds_cuda::{
@@ -164,7 +164,104 @@ struct MuseGpuState {
     drafter: DflashDrafter,
     /// 실제 `dflash.*` GPU 상주 5층 드래프터(팩에 없으면 `None` → 기존 폴백).
     dflash: Option<DflashGpuState<'static>>,
+    /// 비전 가중치(호스트 힙)·실행기. 세션 cuBLAS/스트림/프리필 스크래치를 재사용한다(상주 VRAM 0).
+    vision: Option<VisionState>,
+    /// 현재 요청의 이미지 임베딩 구간(프리필 임베딩 직후 덮어쓴다). 텍스트 요청은 항상 비어 있다.
+    image_spans: Vec<ImageEmbedSpan>,
     executor: Box<MuseGpuExecutor>,
+}
+
+/// 이미지 1장의 임베딩 구간: 프롬프트 위치 `[start_pos, start_pos + rows)`의 FP32 `[rows, hidden]`.
+struct ImageEmbedSpan {
+    start_pos: usize,
+    embeds: Vec<f32>,
+}
+
+struct VisionState {
+    weights: ds_cuda::vision::VisionWeights,
+    exec: ds_cuda::vision::VisionExecutor<'static>,
+    norm: ds_cuda::vision::VisionNorm,
+    max_tokens: usize,
+}
+
+/// `DS_VISION_MAX_TOKENS`(기본 1024, 1..=4096 클램프).
+pub fn vision_max_tokens_from(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1024)
+        .min(4096)
+}
+
+/// `DS_VISION_NORM`: `imagenet`이면 ImageNet, 그 외(기본)는 processor_config 공식 값 HALF.
+pub fn vision_norm_from(raw: Option<&str>) -> ds_cuda::vision::VisionNorm {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("imagenet") => ds_cuda::vision::VisionNorm::IMAGENET,
+        _ => ds_cuda::vision::VisionNorm::HALF,
+    }
+}
+
+/// 토큰열의 각 `<|patch|>`(200092) 1개를 해당 이미지의 `n_out`개로 확장한다.
+/// 반환: (확장된 토큰, 이미지별 `(start_pos, n_out)`).
+pub fn expand_image_tokens(
+    tokens: &[u32],
+    n_outs: &[usize],
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    let marks = tokens.iter().filter(|&&t| t == ds_core::IMAGE_TOKEN_ID).count();
+    if marks != n_outs.len() {
+        return Err(EngineError::InvalidConfig(format!(
+            "이미지 자리표시자 {marks}개 != 이미지 {}장",
+            n_outs.len()
+        )));
+    }
+    let extra: usize = n_outs.iter().map(|n| n.saturating_sub(1)).sum();
+    let mut out = Vec::with_capacity(tokens.len() + extra);
+    let mut spans = Vec::with_capacity(n_outs.len());
+    let mut img = 0usize;
+    for &t in tokens {
+        if t == ds_core::IMAGE_TOKEN_ID {
+            let n = n_outs[img];
+            img += 1;
+            spans.push((out.len(), n));
+            out.extend(std::iter::repeat(t).take(n));
+        } else {
+            out.push(t);
+        }
+    }
+    Ok((out, spans))
+}
+
+/// 현재 청크 `[start_pos, start_pos+rows)`와 겹치는 이미지 임베딩을 `dst`(FP32 `[rows, hidden]`)에 덮어쓴다.
+fn overlay_image_embeds(
+    gpu: &MuseGpuState,
+    start_pos: u32,
+    rows: usize,
+    dst: u64,
+    hidden: u32,
+) -> std::result::Result<(), ds_cuda::MuseExecError> {
+    if gpu.image_spans.is_empty() {
+        return Ok(());
+    }
+    let h = hidden as usize;
+    let (a, b) = (start_pos as usize, start_pos as usize + rows);
+    for sp in &gpu.image_spans {
+        let n = sp.embeds.len() / h;
+        let (lo, hi) = (a.max(sp.start_pos), b.min(sp.start_pos + n));
+        if lo >= hi {
+            continue;
+        }
+        let data = &sp.embeds[(lo - sp.start_pos) * h..(hi - sp.start_pos) * h];
+        gpu.session
+            .upload_f32_rows(dst + ((lo - a) * h * 4) as u64, data)?;
+    }
+    Ok(())
+}
+
+/// 이 위치(1행)가 이미지 구간이면 true(그래프 재생 경로 우회용).
+fn in_image_span(gpu: &MuseGpuState, pos: u32) -> bool {
+    let p = pos as usize;
+    gpu.image_spans
+        .iter()
+        .any(|sp| p >= sp.start_pos && p < sp.start_pos + sp.embeds.len() / ds_cuda::vision::VISION_OUT_DIM)
 }
 
 impl MuseGpuState {
@@ -206,6 +303,8 @@ impl MuseGpuState {
             tree_verify_graph_capture_failed: false,
             drafter: DflashDrafter::default(),
             dflash: None,
+            vision: None,
+            image_spans: Vec::new(),
             executor,
         })
     }
@@ -840,6 +939,107 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// 비전 가중치(`vision.safetensors`)를 호스트 힙에 적재하고 실행기를 연다(상주 VRAM 0).
+    pub fn load_vision(&mut self, path: &std::path::Path) -> Result<()> {
+        if self.kind != ModelKind::Muse || self.backend != ExecutionBackend::CudaSm86 {
+            return Err(EngineError::Gpu("비전은 Muse CudaSm86 백엔드 전용".into()));
+        }
+        let gpu = self
+            .muse_gpu
+            .as_deref_mut()
+            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+        let weights = ds_cuda::vision::VisionWeights::load(path)
+            .map_err(|e| EngineError::Gpu(format!("비전 가중치 적재 실패: {e}")))?;
+        let exec = gpu
+            .session
+            .vision_open()
+            .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
+        gpu.vision = Some(VisionState {
+            weights,
+            exec,
+            norm: vision_norm_from(std::env::var("DS_VISION_NORM").ok().as_deref()),
+            max_tokens: vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref()),
+        });
+        Ok(())
+    }
+
+    pub fn vision_enabled(&self) -> bool {
+        self.muse_gpu.as_ref().is_some_and(|g| g.vision.is_some())
+    }
+
+    /// 이미지 리사이즈 시 쓰는 최대 출력 토큰 수(비전 미로드면 `None`).
+    pub fn vision_max_tokens(&self) -> Option<usize> {
+        self.muse_gpu
+            .as_ref()
+            .and_then(|g| g.vision.as_ref())
+            .map(|v| v.max_tokens)
+    }
+
+    /// 요청 이미지들을 기존 프리필 스크래치에서 인코딩한다(각 `[n_out, 6656]` FP32 정규화 임베딩).
+    fn encode_request_images(&mut self, images: &[&ChatImage]) -> Result<Vec<Vec<f32>>> {
+        let Self {
+            muse_gpu, runtime, ..
+        } = self;
+        let ModelRuntime::Muse { plan, .. } = &*runtime;
+        let gpu = muse_gpu
+            .as_deref_mut()
+            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+        if gpu.vision.is_none() {
+            return Err(EngineError::InvalidConfig(
+                "비전 모델이 로드되지 않아 이미지를 처리할 수 없습니다".into(),
+            ));
+        }
+        let regions = gpu
+            .executor
+            .arena()
+            .regions()
+            .ok_or_else(|| EngineError::Gpu("Muse 아레나 미할당".into()))?;
+        let bases = MuseArenaBases {
+            kv: gpu.kv_pool.as_ref().map_or(0, DeviceBuf::as_raw),
+            scratch: gpu.scratch.as_ref().map_or(0, DeviceBuf::as_raw),
+            pinned: gpu.pinned_host.as_ref().map_or(0, |b| b.as_ptr() as u64),
+        };
+        let b0 = compose_muse_gpu_layer(gpu, plan, 0, &regions, bases)?;
+        // 활성화 = w8a8_out_i32 영역, 가중치 Ping-Pong = w8a8_out2_i32 영역(둘 다 프리필 스크래치).
+        let act = b0.w8a8_out_i32;
+        let wts = b0.w8a8_out2_i32;
+        let act_bytes = wts.saturating_sub(act);
+        let w_bytes = b0.w8a8_workspace.saturating_sub(wts);
+        let vision = gpu.vision.as_ref().expect("위에서 확인");
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            let (h, w) = (img.height, img.width);
+            if h == 0 || w == 0 || h % 28 != 0 || w % 28 != 0 || img.rgb.len() != h * w * 3 {
+                return Err(EngineError::InvalidConfig(format!(
+                    "이미지 크기 오류 {w}x{h} (28의 배수 RGB 필요)"
+                )));
+            }
+            let n_patches = (h / 14) * (w / 14);
+            if ds_cuda::vision::vision_act_scratch_bytes(n_patches) > act_bytes {
+                return Err(EngineError::InvalidConfig(format!(
+                    "이미지가 스크래치 한도를 초과({n_patches} 패치): DS_VISION_MAX_TOKENS를 낮추세요"
+                )));
+            }
+            let input = ds_cuda::vision::preprocess_rgb_patches(
+                &img.rgb,
+                h,
+                w,
+                vision.weights.pos_table(),
+                &vision.norm,
+            )
+            .map_err(|e| EngineError::InvalidConfig(format!("이미지 전처리 실패: {e}")))?;
+            let o = gpu
+                .session
+                .vision_encode(&vision.exec, &vision.weights, &input, act, act_bytes, wts, w_bytes)
+                .map_err(|e| EngineError::Gpu(format!("비전 인코딩 실패: {e}")))?;
+            if o.projected_norm.len() != input.n_out * ds_cuda::vision::VISION_OUT_DIM {
+                return Err(EngineError::Gpu("비전 출력 크기 불일치".into()));
+            }
+            out.push(o.projected_norm);
+        }
+        Ok(out)
+    }
+
     /// 첫 요청의 커널 지연 로딩·워밍업 비용을 서버 기동 시점에 흡수한다.
     /// 실제 디코드 경로와 같은 드래프터 초안 및 M=17 검증 커널을 한 번 실행하고
     /// 세션 상태만 초기화한다(출력·캐시에는 반영하지 않음).
@@ -1007,7 +1207,43 @@ impl InferenceEngine {
         if prompt_tokens.is_empty() {
             return Err(EngineError::InvalidConfig("빈 프롬프트".into()));
         }
-        let sel = select_prompt_tokens(&prompt_tokens, SelectivePrefillConfig::from_env());
+        // 이미지: 인코딩 → `<|patch|>` 확장 → 임베딩 구간 등록. 이미지가 있는 요청은
+        // 서로 다른 이미지 간 KV 오염을 막기 위해 모든 Prefix/Block/Lego 캐시를 우회한다.
+        let images: Vec<&ChatImage> = messages.iter().flat_map(|m| m.images.iter()).collect();
+        let has_images = !images.is_empty();
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            gpu.image_spans.clear();
+        }
+        if has_images {
+            let t0 = Instant::now();
+            let embeds = self.encode_request_images(&images)?;
+            let n_outs: Vec<usize> = embeds
+                .iter()
+                .map(|e| e.len() / ds_cuda::vision::VISION_OUT_DIM)
+                .collect();
+            let (expanded, spans) = expand_image_tokens(&prompt_tokens, &n_outs)?;
+            prompt_tokens = expanded;
+            if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+                gpu.image_spans = spans
+                    .iter()
+                    .zip(embeds)
+                    .map(|(&(start_pos, _), embeds)| ImageEmbedSpan { start_pos, embeds })
+                    .collect();
+            }
+            eprintln!(
+                "[vision] 이미지 {}장 인코딩 {:.0} ms, 확장 프롬프트 {} 토큰",
+                images.len(),
+                t0.elapsed().as_secs_f64() * 1e3,
+                prompt_tokens.len()
+            );
+        }
+        let sel = select_prompt_tokens(
+            &prompt_tokens,
+            SelectivePrefillConfig {
+                enabled: !has_images && SelectivePrefillConfig::from_env().enabled,
+                ..SelectivePrefillConfig::from_env()
+            },
+        );
         if sel.applied {
             eprintln!(
                 "[selective-prefill] {} -> {} tokens",
@@ -1039,7 +1275,15 @@ impl InferenceEngine {
         };
 
         // 2) 레고 KV 매칭: Exact/Approx 복원·재계산 계획 수립.
-        let plan = self.lego.match_prompt(&prompt_tokens, allow_approx_lego);
+        let plan = if has_images {
+            LegoPlan {
+                mode: CacheRestoreMode::Exact,
+                restored_chunks: Vec::new(),
+                recompute_ranges: vec![0..prompt_tokens.len()],
+            }
+        } else {
+            self.lego.match_prompt(&prompt_tokens, allow_approx_lego)
+        };
         let mut cached_toks = plan.restored_tokens();
 
         // 3) 프리필: 복원 세그먼트와 재계산 세그먼트를 위치 순으로 실행.
@@ -1067,19 +1311,19 @@ impl InferenceEngine {
         // - RAM에 더 긴 히트가 있으면 대상 슬롯을 먼저 꺼낸 뒤 현재 VRAM 세션을 RAM으로
         //   아카이브하고, 대상 슬롯을 PCIe H2D로 VRAM에 복원한다(중복 점유 0 B).
         // - 둘 다 미스면 현재 VRAM 세션을 RAM에 아카이브한 뒤 세션을 초기화한다.
-        let vram_lcp = if self.prefix_cache_enabled {
+        let vram_lcp = if self.prefix_cache_enabled && !has_images {
             self.prefix_reuse_len(&prompt_tokens)
         } else {
             0
         };
-        let ram_match = if self.prefix_cache_enabled && self.ram_kv.enabled() {
+        let ram_match = if self.prefix_cache_enabled && !has_images && self.ram_kv.enabled() {
             self.ram_kv_best_match(&prompt_tokens)
         } else {
             None
         };
         let ram_lcp = ram_match.map_or(0, |(_, lcp)| lcp);
         let mut block_assembly: Option<(usize, BlockAssemblyPlan)> = None;
-        if self.prefix_cache_enabled && self.block_kv.enabled() {
+        if self.prefix_cache_enabled && !has_images && self.block_kv.enabled() {
             let usable_end = prompt_tokens.len().saturating_sub(2048);
             if usable_end >= self.block_kv.block_tokens() {
                 let plan = self.block_kv.plan_assembly(&prompt_tokens[..usable_end]);
@@ -1314,12 +1558,14 @@ impl InferenceEngine {
 
         // 5) 프롬프트를 레고 KV 캐시에 저장한다.
         // Approx 복원 세션 결과는 Exact 풀을 오염시키지 않도록 Approx 풀에만 저장한다.
-        self.lego
-            .store_prompt(&prompt_tokens, store_mode_for_session);
+        if !has_images {
+            self.lego
+                .store_prompt(&prompt_tokens, store_mode_for_session);
+        }
 
         // 6) 정상 완료 + Prefix 캐시 활성일 때만 1-슬롯과 KV/DFlash2 상태를 보존하고
         // 정리 가드를 해제한다. 취소/오류/NaN/CircuitBreaker는 가드가 무조건 정리한다.
-        if !cancelled && !abnormal && self.prefix_cache_enabled {
+        if !cancelled && !abnormal && self.prefix_cache_enabled && !has_images {
             self.commit_prefix_cache_after_success(&committed_tokens, prompt_tokens.len())?;
             request_cleanup_guard.disarm();
         }
@@ -2642,6 +2888,7 @@ impl InferenceEngine {
             }
             // 스트림 완료 후 호스트 측 상태를 깨끗이 초기화한다.
             gpu.precomputed_token = None;
+            gpu.image_spans.clear();
             gpu.drafter.reset();
             if let Some(df) = gpu.dflash.as_mut() {
                 df.reset_session();
@@ -3498,6 +3745,8 @@ fn run_muse_gpu_prefill_batch(
             embed_tensor_scale,
         )
         .map_err(|err| EngineError::Gpu(format!("Muse 배치 임베딩 룩업 실패: {err}")))?;
+        overlay_image_embeds(gpu, start_pos, rows, bindings0.attn_norm_in, hidden_dim)
+            .map_err(|err| EngineError::Gpu(format!("Muse 이미지 임베딩 덮어쓰기 실패: {err}")))?;
     }
 
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
@@ -3707,6 +3956,7 @@ fn run_muse_gpu_token(
     let far_needed = meta.max_pos >= near_cells
         || !near_kv_window_in_bounds(position, near_cells, meta.valid_rows);
     let graph_eligible = !debug_trace
+        && !in_image_span(gpu, position)
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
         && !gpu.graph_capture_failed
@@ -3947,6 +4197,8 @@ fn run_muse_gpu_token(
             embed_tensor_scale,
         )
         .map_err(|err| EngineError::Gpu(format!("Muse GPU 임베딩 룩업 실패: {err}")))?;
+        overlay_image_embeds(gpu, position, 1, bindings0.attn_norm_in, hidden_dim)
+            .map_err(|err| EngineError::Gpu(format!("Muse 이미지 임베딩 덮어쓰기 실패: {err}")))?;
     }
     if debug_trace {
         let stats = gpu
@@ -5615,6 +5867,49 @@ mod tests {
         cleanup_engine.finish_request_cleanup();
         assert!(!cleanup_engine.prefix_cache.valid);
         assert_eq!(cleanup_engine.committed_kv_len(), 0);
+    }
+
+    #[test]
+    fn expand_image_tokens_replaces_each_placeholder_with_n_out_tokens() {
+        let t = ds_core::IMAGE_TOKEN_ID;
+        let (out, spans) = expand_image_tokens(&[1, t, 2, t, 3], &[3, 2]).unwrap();
+        assert_eq!(out, vec![1, t, t, t, 2, t, t, 3]);
+        assert_eq!(spans, vec![(1, 3), (5, 2)]);
+        // 텍스트 전용(자리표시자 0, 이미지 0)은 무변경.
+        let (same, none) = expand_image_tokens(&[1, 2, 3], &[]).unwrap();
+        assert_eq!(same, vec![1, 2, 3]);
+        assert!(none.is_empty());
+        // 개수 불일치는 오류.
+        assert!(expand_image_tokens(&[1, t], &[]).is_err());
+        assert!(expand_image_tokens(&[1], &[4]).is_err());
+    }
+
+    #[test]
+    fn vision_env_defaults_and_clamps() {
+        assert_eq!(vision_max_tokens_from(None), 1024);
+        assert_eq!(vision_max_tokens_from(Some("512")), 512);
+        assert_eq!(vision_max_tokens_from(Some("99999")), 4096);
+        assert_eq!(vision_max_tokens_from(Some("0")), 1024);
+        assert_eq!(vision_max_tokens_from(Some("abc")), 1024);
+        assert_eq!(vision_norm_from(None), ds_cuda::vision::VisionNorm::HALF);
+        assert_eq!(
+            vision_norm_from(Some(" ImageNet ")),
+            ds_cuda::vision::VisionNorm::IMAGENET
+        );
+    }
+
+    #[test]
+    fn image_request_bypasses_all_prefix_caches() {
+        // 이미지 포함 요청이 캐시 매칭/저장/레고 저장을 건너뛰는 배선이 유지되는지 소스 계약으로 고정한다.
+        let src = include_str!("engine.rs");
+        for needle in [
+            "self.prefix_cache_enabled && !has_images {",
+            "self.prefix_cache_enabled && !has_images && self.ram_kv.enabled()",
+            "self.prefix_cache_enabled && !has_images && self.block_kv.enabled()",
+            "self.prefix_cache_enabled && !has_images {\n            self.commit_prefix_cache_after_success",
+        ] {
+            assert!(src.contains(needle) || src.replace("\r\n", "\n").contains(needle), "{needle}");
+        }
     }
 
     #[test]

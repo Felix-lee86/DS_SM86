@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
+    ChatImage, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
     PackHeader, ReasoningEffort, Role, SamplerConfig, Tokenizer,
 };
 use ds_models::contract::RuntimeConfig;
@@ -173,6 +173,8 @@ struct ServerInner {
     pack_info: Option<LoadedPackInfo>,
     weights_loaded: bool,
     vram_weights_bytes: u64,
+    /// 비전 로드 시 이미지 리사이즈 최대 출력 토큰(미로드면 `None` → 이미지 요청 400).
+    vision_max_tokens: Option<usize>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -231,6 +233,7 @@ impl AppState {
         let pack_info = engine.pack_info().cloned();
         let weights_loaded = engine.weights_loaded();
         let vram_weights_bytes = engine.vram_weights_bytes();
+        let vision_max_tokens = engine.vision_max_tokens();
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -244,6 +247,7 @@ impl AppState {
                 pack_info,
                 weights_loaded,
                 vram_weights_bytes,
+                vision_max_tokens,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(1)),
@@ -751,6 +755,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "pack_total_bytes": pack_total_bytes,
         "weights_loaded": state.inner.weights_loaded,
         "vram_weights_bytes": state.inner.vram_weights_bytes,
+        "vision": state.inner.vision_max_tokens.is_some(),
     });
     (status, Json(body)).into_response()
 }
@@ -847,7 +852,53 @@ fn content_text(content: Option<&Value>) -> String {
     }
 }
 
-fn parse_messages(req: &Value) -> Result<Vec<ChatMessage>, Response> {
+/// `image_url` 파트(`{"image_url":{"url":..}}` 또는 문자열)에서 URL을 꺼낸다.
+fn image_part_url(part: &Value) -> Option<&str> {
+    let v = part
+        .get("image_url")
+        .or_else(|| part.get("image"))
+        .or_else(|| part.get("url"))?;
+    v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
+}
+
+/// `content`를 (본문, 이미지)로 해석한다. 배열이면 텍스트/이미지 순서를 보존하며,
+/// 이미지 자리에는 `<|patch|>` 1개를 넣는다. 비전 미로드(`None`)에서 이미지가 오면 400.
+fn parse_content(
+    content: Option<&Value>,
+    vision_max_tokens: Option<usize>,
+) -> Result<(String, Vec<ChatImage>), Response> {
+    let Some(Value::Array(parts)) = content else {
+        return Ok((content_text(content), Vec::new()));
+    };
+    let mut pieces: Vec<String> = Vec::new();
+    let mut images = Vec::new();
+    for part in parts {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "image_url" | "image" | "input_image") {
+            let Some(max_tokens) = vision_max_tokens else {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "이 서버는 비전 모델이 로드되지 않아 이미지 입력을 지원하지 않습니다(vision=false)",
+                ));
+            };
+            let url = image_part_url(part).ok_or_else(|| {
+                json_error(StatusCode::BAD_REQUEST, "image_url.url 누락")
+            })?;
+            let img = ds_models::vision_input::load_image_url(url, max_tokens)
+                .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
+            images.push(img);
+            pieces.push(ds_core::IMAGE_PLACEHOLDER.to_string());
+        } else if let Some(t) = part.get("text").and_then(Value::as_str) {
+            pieces.push(t.to_string());
+        }
+    }
+    Ok((pieces.join(" "), images))
+}
+
+fn parse_messages(
+    req: &Value,
+    vision_max_tokens: Option<usize>,
+) -> Result<Vec<ChatMessage>, Response> {
     let arr = req
         .get("messages")
         .and_then(Value::as_array)
@@ -872,8 +923,8 @@ fn parse_messages(req: &Value) -> Result<Vec<ChatMessage>, Response> {
                 ))
             }
         };
-        let text = content_text(msg.get("content"));
-        let mut parsed = ChatMessage::new(role, text);
+        let (text, images) = parse_content(msg.get("content"), vision_max_tokens)?;
+        let mut parsed = ChatMessage::new(role, text).with_images(images);
         if role == Role::Assistant {
             let reasoning = msg
                 .get("reasoning_content")
@@ -1066,7 +1117,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let messages = match parse_messages(&req) {
+    let messages = match parse_messages(&req, state.inner.vision_max_tokens) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1192,7 +1243,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let messages = match parse_messages(&req) {
+    let messages = match parse_messages(&req, state.inner.vision_max_tokens) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1512,6 +1563,28 @@ fn load_engine(
                     );
                     if let Err(err) = engine.warmup_gpu_decode() {
                         eprintln!("FITQ GPU 워밍업 경고(무시하고 계속): {err}");
+                    }
+                    // 비전: DS_VISION_PATH 또는 모델 디렉터리의 vision.safetensors 자동 탐색.
+                    // 없으면 비전 비활성화(텍스트 전용 100% 호환).
+                    let vision_path = std::env::var("DS_VISION_PATH")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            target_path
+                                .parent()
+                                .map(|d| d.join("vision.safetensors"))
+                                .filter(|p| p.is_file())
+                        });
+                    if let Some(vp) = vision_path {
+                        match engine.load_vision(&vp) {
+                            Ok(()) => eprintln!(
+                                "비전 활성화: {} (max_tokens={})",
+                                vp.display(),
+                                engine.vision_max_tokens().unwrap_or(0)
+                            ),
+                            Err(err) => eprintln!("비전 로드 실패(비활성화): {err}"),
+                        }
                     }
                 }
                 Err(err) => {
@@ -2407,6 +2480,43 @@ mod tests {
         assert!(prompt.ends_with("<|start|>assistant"));
     }
 
+    const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn parse_content_keeps_text_image_order_and_inserts_one_placeholder() {
+        let content = json!([
+            {"type": "text", "text": "앞"},
+            {"type": "image_url", "image_url": {"url": PNG_1X1}},
+            {"type": "input_text", "text": "뒤"},
+            {"type": "input_image", "image_url": PNG_1X1}
+        ]);
+        let (text, images) = parse_content(Some(&content), Some(1024)).unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(text, "앞 <|patch|> 뒤 <|patch|>");
+        for img in &images {
+            assert_eq!(img.width % 28, 0);
+            assert_eq!(img.rgb.len(), img.width * img.height * 3);
+        }
+        // 문자열 content는 기존 그대로.
+        let (t, i) = parse_content(Some(&json!("hi")), None).unwrap();
+        assert_eq!((t.as_str(), i.len()), ("hi", 0));
+    }
+
+    #[test]
+    fn parse_content_without_vision_rejects_image_with_400() {
+        let content = json!([{"type": "image_url", "image_url": {"url": PNG_1X1}}]);
+        let err = parse_content(Some(&content), None).unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        // 텍스트 전용 배열은 비전 없이도 통과.
+        let ok = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
+        assert_eq!(parse_content(Some(&ok), None).unwrap().0, "a b");
+        let bad = json!([{"type": "image_url", "image_url": {"url": "http://x/y.png"}}]);
+        assert_eq!(
+            parse_content(Some(&bad), Some(1024)).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     #[test]
     fn parse_messages_preserves_assistant_reasoning_content() {
         let messages = parse_messages(&json!({
@@ -2415,7 +2525,7 @@ mod tests {
                 {"role": "assistant", "content": "답변", "reasoning_content": "사고"},
                 {"role": "user", "content": "후속"}
             ]
-        }))
+        }), None)
         .unwrap();
         assert_eq!(messages[1].content, "답변");
         assert_eq!(messages[1].reasoning_content.as_deref(), Some("사고"));

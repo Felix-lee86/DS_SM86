@@ -3730,6 +3730,48 @@ impl<'a> MuseGpuSession<'a> {
         )
     }
 
+    /// 비전 실행기를 연다(세션의 컨텍스트에서 cubin만 로드, cuBLAS/스트림은 세션 것을 재사용).
+    pub fn vision_open(
+        &self,
+    ) -> Result<crate::vision::VisionExecutor<'a>, MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        crate::vision::VisionExecutor::new_shared(self.driver)
+            .map_err(|e| MuseExecError::InvalidConfig(e.to_string()))
+    }
+
+    /// 세션의 cuBLAS 핸들·스트림·컨텍스트로 이미지 1장을 인코딩한다(추가 상주 VRAM 0).
+    ///
+    /// 스크래치는 호출자가 넘기는 기존 프리필 스크래치 영역이다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_encode(
+        &self,
+        exec: &crate::vision::VisionExecutor<'a>,
+        weights: &crate::vision::VisionWeights,
+        input: &crate::vision::VisionInput,
+        scratch_act: u64,
+        act_bytes: u64,
+        scratch_weights: u64,
+        weight_bytes: u64,
+    ) -> Result<crate::vision::VisionOutput, MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("cuBLAS BF16 미가용: 비전 인코딩 불가".into())
+        })?;
+        self.stream.synchronize()?;
+        exec.encode_shared(
+            cublas,
+            &self.stream,
+            weights,
+            input,
+            scratch_act,
+            act_bytes,
+            scratch_weights,
+            weight_bytes,
+            false,
+        )
+        .map_err(|e| MuseExecError::InvalidConfig(e.to_string()))
+    }
+
     /// FITQ 호스트 임베딩 모드에서 FP32 잔차 행을 H2D 업로드한다(비그래프 경로 전용).
     pub fn upload_f32_rows(&self, dst: u64, data: &[f32]) -> Result<(), MuseExecError> {
         self.driver.ctx_set_current(self.context as CUcontext)?;
