@@ -23,6 +23,43 @@ pub const SECONDARY_GPU_BUDGET_BYTES: u64 = 0;
 
 /// 디코드/프리필 그래프 작업 공간(M=4096 FITQ cuBLAS INT8 프리필 + DFlash2 탭 수집, 중복 FFN 버퍼 alias 적용).
 pub const GRAPH_WORKSPACE_BYTES: u64 = 1360 * MIB;
+/// 프리필 스크래치 행 수에 맞춘 작업 공간 바이트.
+///
+/// 24GB 모드(행 4096)는 기존 `GRAPH_WORKSPACE_BYTES` 그대로다. 저-VRAM 모드(행 < 4096)는
+/// `engine.rs::compose_layer_bindings`가 `take()`하는 행 비례 버퍼 합 + 여유 4 MiB.
+pub fn workspace_bytes_for_rows(meta: &MuseMeta, rows: u64) -> u64 {
+    if rows >= u64::from(ds_cuda::MUSE_PREFILL_BATCH_ROWS) {
+        return GRAPH_WORKSPACE_BYTES;
+    }
+    let hidden = u64::from(meta.hidden_size);
+    let inter = u64::from(meta.intermediate_size);
+    let q_dim = u64::from(ds_cuda::MUSE_NUM_Q_HEADS) * u64::from(meta.head_dim);
+    let kv_dim = u64::from(meta.num_kv_heads) * u64::from(meta.head_dim);
+    let qgkv_rows = 2 * q_dim + 2 * kv_dim;
+    let max_n = inter.max(qgkv_rows).max(hidden);
+    let max_k = inter.max(hidden).max(q_dim);
+    let m_cap = (rows + 15) & !15;
+    let weight_i8 = (qgkv_rows * hidden)
+        .max(hidden * q_dim)
+        .max(inter * hidden)
+        .max(hidden * inter);
+    let (out2, _) = ds_cuda::out2_layout(m_cap, max_n, inter, hidden);
+    let sum = rows * 4 * 2                                   // positions, ancestor
+        + hidden * 4 * rows * 2                              // attn_norm_in, ffn_norm_in
+        + q_dim * 4 * rows * 4                               // q_rope_in/out, attn_gate_out, attn_out
+        + kv_dim * 4 * rows * 3                              // k_rope_in/out, v_in
+        + 64 * 8 * rows                                      // rope_table
+        + weight_i8
+        + max_n * 4 + inter * 4 * 2                          // weight scales
+        + m_cap * max_k + m_cap * 4                          // act_i8, act_scale
+        + m_cap * max_n * 4                                  // out_i32
+        + out2
+        + ds_cuda::MUSE_W8A8_WORKSPACE_BYTES
+        + ds_cuda::ATTN_SPLITKV_SCRATCH_BYTES;
+    // take()마다 256 B 정렬(최대 24회) + 여유 4 MiB
+    sum + 24 * 256 + 4 * MIB
+}
+
 /// CUDA 문맥/런타임 예약.
 pub const RUNTIME_RESERVE_BYTES: u64 = 512 * MIB;
 /// Pinned DMA 링 + 고정 StepMeta.
@@ -249,6 +286,11 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "WindowKvScratch 바이트",
     )?;
 
+    let workspace_bytes = workspace_bytes_for_rows(
+        meta,
+        u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows())),
+    );
+
     // Zero-Copy Pinned Far KV: GPU 커널이 DEVICEMAP Pinned RAM의 소수 선별 블록만
     // 직접 읽으므로 별도 VRAM 스테이징 버퍼(570~1,040 MiB)가 불필요하다(0 B).
     let far_stage_bytes = 0u64;
@@ -292,7 +334,7 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
                 global_bounds_bytes,
                 "Global 블록 바운드",
             )?,
-            GRAPH_WORKSPACE_BYTES,
+            workspace_bytes,
             "워크스페이스",
         )?,
         RUNTIME_RESERVE_BYTES,
@@ -328,7 +370,7 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         window_scratch_bytes,
         far_stage_bytes,
         global_bounds_bytes,
-        workspace_bytes: GRAPH_WORKSPACE_BYTES,
+        workspace_bytes,
         runtime_reserve_bytes: RUNTIME_RESERVE_BYTES,
         pinned_far_kv_bytes,
         pinned_ring_bytes: PINNED_RING_BYTES,
