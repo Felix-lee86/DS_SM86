@@ -1,8 +1,9 @@
 //! Muse-Glimmer 비전(ViT 50층 + 3층 프로젝터) 제로-VRAM 스트리밍 인코더.
 //!
-//! - 가중치는 호스트 Pinned 메모리에만 상주한다(`VisionWeights`, 상주 VRAM 0 B).
-//! - 실행기(`VisionExecutor`)는 호출자가 넘긴 **기존 프리필 스크래치** 안에서만
-//!   활성화와 레이어 가중치 Ping-Pong 슬롯 2개를 사용한다(별도 H2D 스트림으로 오버랩).
+//! - 가중치는 호스트 힙 메모리에만 상주한다(`VisionWeights`, 상주 VRAM 0 B, CUDA 불필요).
+//! - 실행기(`VisionExecutor`)는 Pinned 스테이징 2슬롯(호스트)을 거쳐 레이어 단위로
+//!   H2D 스트리밍하며, 호출자가 넘긴 **기존 프리필 스크래치** 안에서만 활성화와
+//!   레이어 가중치 Ping-Pong 슬롯 2개를 사용한다(별도 H2D 스트림으로 오버랩).
 //! - residual `x`는 FP32, GEMM은 cuBLAS BF16(FP32 누산), 요소 연산은 `vision_sm86.cu`.
 //!
 //! 수치 스펙은 `/tmp/vision_golden/README.md`(Stage 1 골든)를 따른다.
@@ -13,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::cublas_bf16::{CublasBf16, CublasBf16Error};
-use crate::driver::{CudaDriver, CudaError, CudaFunc, CudaModule, CudaStream, PinnedBuf};
+use crate::driver::{CudaDriver, CudaError, CudaEvent, CudaFunc, CudaModule, CudaStream, PinnedBuf};
 use crate::ops_ref::{bf16_to_f32, f32_to_bf16_rne};
 
 // ------------------------------------------------------------------ 상수
@@ -308,18 +309,17 @@ pub const fn vision_weight_scratch_bytes() -> usize {
     2 * slot_bytes() + MISC_BYTES
 }
 
-/// Pinned 호스트 가중치(상주 VRAM 0 B).
-pub struct VisionWeights<'d> {
-    pinned: PinnedBuf<'d>,
+/// 호스트 힙 가중치(상주 VRAM 0 B).
+pub struct VisionWeights {
+    data: Vec<u8>,
     pos_table: Vec<f32>,
     layers_off: usize,
     proj_off: [usize; 3],
 }
 
-impl<'d> VisionWeights<'d> {
-    /// `vision.safetensors`를 읽어 레이어 단위 연속 패키지로 Pinned 호스트 버퍼에 적재한다.
-    /// 호출 전 해당 스레드에 CUDA 컨텍스트가 current여야 한다(호스트 Pinned 할당 전용).
-    pub fn load(driver: &'d CudaDriver, path: &Path) -> VisionResult<Self> {
+impl VisionWeights {
+    /// `vision.safetensors`를 읽어 레이어 단위 연속 패키지로 호스트 힙 버퍼에 적재한다.
+    pub fn load(path: &Path) -> VisionResult<Self> {
         let mut st = SafeTensorsFile::open(path)?;
         let layers_off = MISC_BYTES;
         let proj_base = layers_off + VISION_LAYERS * slot_bytes();
@@ -329,9 +329,8 @@ impl<'d> VisionWeights<'d> {
             proj_off[i] = cur;
             cur = align256(cur + b);
         }
-        let mut pinned = driver.mem_host_alloc(cur)?;
-        let buf = pinned.as_mut_slice();
-        buf.fill(0);
+        let mut data = vec![0u8; cur];
+        let buf = &mut data[..];
         let p = "model.vision_tower.";
         let h = VISION_HIDDEN;
 
@@ -422,15 +421,15 @@ impl<'d> VisionWeights<'d> {
             st.read_bf16_into(nm, shape, &mut buf[proj_off[i]..proj_off[i] + PROJ_BYTES[i]])?;
         }
         Ok(Self {
-            pinned,
+            data,
             pos_table,
             layers_off,
             proj_off,
         })
     }
 
-    pub fn pinned_bytes(&self) -> usize {
-        self.pinned.len()
+    pub fn host_bytes(&self) -> usize {
+        self.data.len()
     }
 
     pub fn pos_table(&self) -> &[f32] {
@@ -438,17 +437,17 @@ impl<'d> VisionWeights<'d> {
     }
 
     fn misc(&self) -> &[u8] {
-        &self.pinned.as_slice()[..MISC_BYTES]
+        &self.data[..MISC_BYTES]
     }
 
     fn layer(&self, il: usize) -> &[u8] {
         let o = self.layers_off + il * slot_bytes();
-        &self.pinned.as_slice()[o..o + layer_pack().total]
+        &self.data[o..o + layer_pack().total]
     }
 
     fn proj(&self, i: usize) -> &[u8] {
         let o = self.proj_off[i];
-        &self.pinned.as_slice()[o..o + PROJ_BYTES[i]]
+        &self.data[o..o + PROJ_BYTES[i]]
     }
 }
 
@@ -766,6 +765,8 @@ pub struct VisionExecutor<'d> {
     cublas: CublasBf16,
     compute: CudaStream<'d>,
     copy: CudaStream<'d>,
+    /// Pinned 스테이징(호스트): 슬롯 2개 + misc.
+    staging: PinnedBuf<'d>,
 }
 
 macro_rules! kargs {
@@ -794,6 +795,23 @@ unsafe fn launch(
     Ok(())
 }
 
+/// 4분할 스레드 병렬 memcpy(호스트 대역폭 포화용).
+fn par_copy(dst: *mut u8, src: &[u8]) {
+    const PARTS: usize = 4;
+    let d = dst as usize;
+    let chunk = src.len().div_ceil(PARTS);
+    std::thread::scope(|sc| {
+        for i in 0..PARTS {
+            let a = (i * chunk).min(src.len());
+            let b = ((i + 1) * chunk).min(src.len());
+            let part = &src[a..b];
+            sc.spawn(move || unsafe {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), (d as *mut u8).add(a), part.len());
+            });
+        }
+    });
+}
+
 fn as_bytes_i32(v: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
@@ -819,13 +837,38 @@ impl<'d> VisionExecutor<'d> {
         let cublas = CublasBf16::load()?;
         let compute = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
         let copy = driver.stream_create(crate::driver::CU_STREAM_NON_BLOCKING)?;
+        let staging = driver.mem_host_alloc(2 * slot_bytes() + MISC_BYTES)?;
         Ok(Self {
             driver,
             module,
             cublas,
             compute,
             copy,
+            staging,
         })
+    }
+
+    /// 호스트 힙 → Pinned 스테이징(`region` 시작 오프셋, 병렬 memcpy) → 디바이스 H2D(복사 스트림).
+    /// 스테이징이 재사용되므로 직전 H2D(`ev_done`) 완료를 호스트에서 먼저 기다린다.
+    fn stage_and_copy(
+        &self,
+        region: usize,
+        src: &[u8],
+        dst_dev: u64,
+        wait_comp: Option<&CudaEvent<'_>>,
+        ev_done: &CudaEvent<'_>,
+    ) -> VisionResult<()> {
+        ev_done.synchronize()?;
+        let base = self.staging.as_mut_ptr() as *mut u8;
+        let dst = unsafe { base.add(region) };
+        par_copy(dst, src);
+        if let Some(e) = wait_comp {
+            self.copy.wait_event(e)?;
+        }
+        let staged = unsafe { std::slice::from_raw_parts(dst as *const u8, src.len()) };
+        self.driver.memcpy_h2d_async_at(dst_dev, staged, &self.copy)?;
+        ev_done.record(&self.copy)?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -863,7 +906,7 @@ impl<'d> VisionExecutor<'d> {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_on_scratch(
         &self,
-        weights: &VisionWeights<'_>,
+        weights: &VisionWeights,
         input: &VisionInput,
         scratch_act: u64,
         act_bytes: u64,
@@ -908,13 +951,11 @@ impl<'d> VisionExecutor<'d> {
         let ev_misc = self.driver.event_create(0)?;
 
         // --- 가중치 스트리밍 시작(보조 H2D 스트림).
-        self.driver
-            .memcpy_h2d_async_at(misc_ptr, weights.misc(), &self.copy)?;
-        ev_misc.record(&self.copy)?;
+        let stage_off = [0usize, slot_bytes()];
+        let misc_stage = 2 * slot_bytes();
+        self.stage_and_copy(misc_stage, weights.misc(), misc_ptr, None, &ev_misc)?;
         for il in 0..2 {
-            self.driver
-                .memcpy_h2d_async_at(slot_ptr[il], weights.layer(il), &self.copy)?;
-            ev_copy[il].record(&self.copy)?;
+            self.stage_and_copy(stage_off[il], weights.layer(il), slot_ptr[il], None, &ev_copy[il])?;
         }
 
         // --- 입력 업로드 + 패치 임베딩 + 위치 임베딩 + sp 재배열 + ln_pre.
@@ -1059,19 +1100,25 @@ impl<'d> VisionExecutor<'d> {
             }
             ev_comp[s].record(&self.compute)?;
             if il + 2 < VISION_LAYERS {
-                self.copy.wait_event(&ev_comp[s])?;
-                self.driver
-                    .memcpy_h2d_async_at(slot_ptr[s], weights.layer(il + 2), &self.copy)?;
-                ev_copy[s].record(&self.copy)?;
+                self.stage_and_copy(
+                    stage_off[s],
+                    weights.layer(il + 2),
+                    slot_ptr[s],
+                    Some(&ev_comp[s]),
+                    &ev_copy[s],
+                )?;
             }
         }
 
         // --- 프로젝터 가중치 스트리밍(fc1→슬롯0, fc2→슬롯1; proj→슬롯0은 fc1 GEMM 후).
         for i in 0..2 {
-            self.copy.wait_event(&ev_comp[i])?;
-            self.driver
-                .memcpy_h2d_async_at(slot_ptr[i], weights.proj(i), &self.copy)?;
-            ev_copy[i].record(&self.copy)?;
+            self.stage_and_copy(
+                stage_off[i],
+                weights.proj(i),
+                slot_ptr[i],
+                Some(&ev_comp[i]),
+                &ev_copy[i],
+            )?;
         }
 
         // --- ln_post 직전 inv_perm → ln_post → 2×2 Pixel-Shuffle → 프로젝터.
@@ -1114,10 +1161,13 @@ impl<'d> VisionExecutor<'d> {
                 &mut kargs!(a1, null_bias, nout_i, adapter_i),
             )?;
             ev_comp[0].record(&self.compute)?;
-            self.copy.wait_event(&ev_comp[0])?;
-            self.driver
-                .memcpy_h2d_async_at(slot_ptr[0], weights.proj(2), &self.copy)?;
-            ev_copy[0].record(&self.copy)?;
+            self.stage_and_copy(
+                stage_off[0],
+                weights.proj(2),
+                slot_ptr[0],
+                Some(&ev_comp[0]),
+                &ev_copy[0],
+            )?;
             // fc2: 4096 → 4096 + GELU.
             self.compute.wait_event(&ev_copy[1])?;
             self.gemm(n_out, VISION_ADAPTER, VISION_ADAPTER, a1, slot_ptr[1], a2, false)?;
@@ -1336,22 +1386,24 @@ mod tests {
         let ctx = driver.primary_ctx_retain(dev).unwrap();
         driver.ctx_set_current(ctx).unwrap();
 
-        // 컨텍스트 지연 초기화(최초 호스트 할당/스트림)가 VRAM을 잡으므로 먼저 워밍업한다.
-        drop(driver.mem_host_alloc(4096).unwrap());
-        drop(driver.stream_create(0).unwrap());
         let (free0, _) = driver.mem_get_info().unwrap();
         let t0 = std::time::Instant::now();
-        let weights = VisionWeights::load(&driver, Path::new(&st_path)).unwrap();
+        let weights = VisionWeights::load(Path::new(&st_path)).unwrap();
         let (free1, _) = driver.mem_get_info().unwrap();
         println!(
-            "[golden] load {:.2}s pinned={} MiB VRAM 증가={} MiB",
+            "[golden] load {:.2}s host={} MiB VRAM 증가={} B",
             t0.elapsed().as_secs_f64(),
-            weights.pinned_bytes() >> 20,
-            (free0 as i64 - free1 as i64) >> 20
+            weights.host_bytes() >> 20,
+            free0 as i64 - free1 as i64
         );
         assert_eq!(free0, free1, "VisionWeights::load는 VRAM을 쓰면 안 됨");
 
         let exec = VisionExecutor::new(&driver).unwrap();
+        let (free2, _) = driver.mem_get_info().unwrap();
+        println!(
+            "[golden] 실행기 생성(모듈·cuBLAS·스트림·Pinned 스테이징) VRAM 증가={} B",
+            free1 as i64 - free2 as i64
+        );
         // 프리필 스크래치 대역(테스트에서는 별도 할당으로 모사).
         let act = driver.mem_alloc(VISION_MIN_SCRATCH_BYTES as usize).unwrap();
         let wts = driver.mem_alloc(VISION_MIN_SCRATCH_BYTES as usize).unwrap();
