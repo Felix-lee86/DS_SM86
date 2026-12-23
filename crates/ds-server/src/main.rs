@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -731,7 +732,7 @@ fn chat_finish_event(id: &str, created: u64, model: &str, stats: &CompletionStat
         },
         "ds_sm86": stats_json(stats),
     });
-    Event::default().event("message").data(done.to_string())
+    Event::default().data(done.to_string())
 }
 
 fn sse_error_event(message: &str) -> Event {
@@ -787,6 +788,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
+        "default_reasoning_effort": default_reasoning_effort().as_str(),
     });
     (status, Json(body)).into_response()
 }
@@ -992,7 +994,7 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
         Some(Value::String(raw)) => ReasoningEffort::parse(raw).ok_or_else(|| {
             json_error(
                 StatusCode::BAD_REQUEST,
-                "reasoning_effort는 none|low|medium|high 중 하나여야 합니다",
+                "reasoning_effort는 none|minimal|low|medium|high|xhigh 중 하나여야 합니다",
             )
         })?,
         Some(_) => {
@@ -1019,6 +1021,13 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
     })
 }
 
+fn default_reasoning_effort() -> ReasoningEffort {
+    std::env::var("DS_DEFAULT_REASONING_EFFORT")
+        .ok()
+        .and_then(|value| ReasoningEffort::parse(&value))
+        .unwrap_or(ReasoningEffort::High)
+}
+
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": { "message": message } }))).into_response()
 }
@@ -1036,6 +1045,9 @@ fn parse_max_tokens(req: &Value) -> Result<Option<usize>, Response> {
         };
         if value.is_null() {
             continue;
+        }
+        if value.as_i64() == Some(-1) || value.as_i64() == Some(0) {
+            return Ok(None);
         }
         let raw = value.as_u64().ok_or_else(|| {
             json_error(
@@ -1167,6 +1179,13 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let reasoning = if req.get("reasoning_effort").is_none_or(Value::is_null)
+        && req.get("enable_thinking").is_none_or(Value::is_null)
+    {
+        default_reasoning_effort()
+    } else {
+        reasoning
+    };
     let max_tokens = match parse_max_tokens(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1207,7 +1226,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
                 "model": &delta_model,
                 "choices": [{ "index": 0, "delta": Value::Object(delta), "finish_reason": null }],
             });
-            vec![Event::default().event("message").data(payload.to_string())]
+            vec![Event::default().data(payload.to_string())]
         };
         let done_id = id;
         let done_model = model;
@@ -1414,6 +1433,19 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
     .into_response()
 }
 
+async fn cors(req: Request<axum::body::Body>, next: Next) -> Response {
+    let mut response = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
+    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "*".parse().unwrap());
+    response
+}
+
 fn app(state: AppState) -> Router {
     let max_body_mib = env_positive_usize("DS_MAX_BODY_MIB", DEFAULT_MAX_BODY_MIB);
     let max_body_bytes = max_body_mib.saturating_mul(1024 * 1024);
@@ -1426,6 +1458,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn(cors))
         .with_state(state)
 }
 
@@ -1600,6 +1633,7 @@ fn load_engine(
     let engine_tokenizer = tokenizer.clone();
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
+    engine.set_max_new_tokens(env_positive_usize("DS_DEFAULT_MAX_TOKENS", 4096));
     if require_gpu && engine.backend() != ExecutionBackend::CudaSm86 {
         return Err(format!(
             "--require-gpu: CUDA sm_86 백엔드를 사용할 수 없음: {}",
@@ -1906,6 +1940,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn 기본_토큰_요청값_처리() {
+        for value in [json!(-1), json!(0), Value::Null] {
+            assert_eq!(parse_max_tokens(&json!({"max_tokens": value})).unwrap(), None);
+        }
+        assert_eq!(parse_max_tokens(&json!({"max_completion_tokens": 10})).unwrap(), Some(10));
+        assert!(parse_max_tokens(&json!({"max_tokens": -2})).is_err());
+    }
+
+    #[tokio::test]
+    async fn cors_프리플라이트와_일반_응답() {
+        let addr = spawn_server().await;
+        let req = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let response = request(addr, req).await.to_ascii_lowercase();
+        assert!(response.starts_with("http/1.1 204"));
+        assert!(response.contains("access-control-allow-origin: *"));
+        assert!(response.contains("access-control-allow-methods: get, post, options"));
+        assert!(response.contains("access-control-allow-headers: *"));
+        let response = request(addr, &get_req("/health")).await.to_ascii_lowercase();
+        assert!(response.contains("access-control-allow-origin: *"));
+    }
+
     #[tokio::test]
     async fn health_ok() {
         let addr = spawn_server().await;
@@ -1962,6 +2018,7 @@ mod tests {
         let res = request(addr, &post_req("/v1/chat/completions", &stream_body)).await;
         assert!(res.starts_with("HTTP/1.1 200"));
         assert!(res.contains("text/event-stream"));
+        assert!(!res.contains("event:"), "OpenAI SSE에 event 필드가 없어야 합니다: {res}");
         assert!(res.contains("data: [DONE]"));
         assert!(res.contains("chat.completion.chunk"));
         assert_eq!(res.matches("\"content\":\"x\"").count(), 4);
