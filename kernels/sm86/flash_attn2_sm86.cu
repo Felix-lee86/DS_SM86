@@ -1341,7 +1341,7 @@ flash_attn2_prefill_i8_kernel(
 
                 const int32_t kr0 = h_off + (lane & 15);
                 const int32_t dc = (lane >> 4) * 8;
-#pragma unroll
+#pragma unroll 2
                 for (int32_t dt = 0; dt < 8; ++dt) {
                     uint32_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
                     uint32_t b0, b1, b2, b3;
@@ -1372,17 +1372,18 @@ flash_attn2_prefill_i8_kernel(
     if (active) {
         const float inv0 = (sML[warp][g][1] > 0.0f) ? (1.0f / sML[warp][g][1]) : 0.0f;
         const float inv1 = (sML[warp][g][3] > 0.0f) ? (1.0f / sML[warp][g][3]) : 0.0f;
+        const int32_t qh_ep = kv_head * group + static_cast<int32_t>(blockIdx.z) * FA2_I8_WARPS + warp;
         const int32_t qr0 = q_row_base + g;
         const int32_t qr1 = qr0 + 8;
         if (qr0 < rows) {
-            float* dst0 = out + (static_cast<int64_t>(qr0) * num_q_heads + q_head) * FA2_HEAD_DIM;
+            float* dst0 = out + (static_cast<int64_t>(qr0) * num_q_heads + qh_ep) * FA2_HEAD_DIM;
 #pragma unroll
             for (int32_t nt = 0; nt < 16; ++nt) {
                 *reinterpret_cast<float2*>(dst0 + nt * 8 + 2 * t) = make_float2(o[nt][0] * inv0, o[nt][1] * inv0);
             }
         }
         if (qr1 < rows) {
-            float* dst1 = out + (static_cast<int64_t>(qr1) * num_q_heads + q_head) * FA2_HEAD_DIM;
+            float* dst1 = out + (static_cast<int64_t>(qr1) * num_q_heads + qh_ep) * FA2_HEAD_DIM;
 #pragma unroll
             for (int32_t nt = 0; nt < 16; ++nt) {
                 *reinterpret_cast<float2*>(dst1 + nt * 8 + 2 * t) = make_float2(o[nt][2] * inv1, o[nt][3] * inv1);
