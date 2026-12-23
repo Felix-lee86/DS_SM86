@@ -69,6 +69,24 @@ pub fn out2_layout(m_cap: u64, max_n: u64, intermediate: u64, hidden: u64) -> (u
     (total, concat_off)
 }
 
+/// 저-VRAM 모드에서 거대 FFN 가중치(`N*K` 원소)를 INT8로 디코드해 둘 N-분할 수.
+/// 24GB 모드는 항상 1(기존 동작). 저-VRAM은 Gate/Up/Down(132.9M 원소)을 2분할해 버퍼를 절반으로 줄인다.
+pub fn weight_i8_n_split_for(low_vram: bool, n: u64, k: u64) -> u64 {
+    if low_vram && n * k > WEIGHT_SPLIT_THRESHOLD_ELEMS && n % 32 == 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// 이 원소 수를 넘는 가중치만 분할한다(QKV 융합 58.0M·O 27.3M는 분할하지 않음).
+pub const WEIGHT_SPLIT_THRESHOLD_ELEMS: u64 = 64 * 1024 * 1024;
+
+/// 현재 환경 기준 분할 수.
+pub fn weight_i8_n_split(n: u64, k: u64) -> u64 {
+    weight_i8_n_split_for(low_vram_budget_mib().is_some(), n, k)
+}
+
 /// 하드 가드: 디바이스 사용량(바이트)이 예산(MiB)을 넘으면 에러.
 pub fn check_vram_budget(used_bytes: u64, budget_mib: u32) -> Result<(), String> {
     let limit = u64::from(budget_mib) * MIB;
@@ -124,6 +142,16 @@ mod tests {
         let low = up + total;
         let normal = 2 * 4096 * 19968 * 4u64;
         assert!(normal - low >= 400 * MIB, "절감 {} MiB", (normal - low) / MIB);
+    }
+
+    #[test]
+    fn weight_split_only_for_big_ffn_in_low_vram() {
+        let (inter, hidden) = (19968u64, 6656u64);
+        assert_eq!(weight_i8_n_split_for(false, inter, hidden), 1);
+        assert_eq!(weight_i8_n_split_for(true, inter, hidden), 2);
+        assert_eq!(weight_i8_n_split_for(true, hidden, inter), 2);
+        assert_eq!(weight_i8_n_split_for(true, hidden, 4096), 1);
+        assert_eq!(weight_i8_n_split_for(true, 8704, hidden), 1);
     }
 
     #[test]

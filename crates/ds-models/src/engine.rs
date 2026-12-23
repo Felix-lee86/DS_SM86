@@ -3108,6 +3108,10 @@ fn compose_layer_bindings(
         let elems = elems.ok_or_else(|| {
             EngineError::InvalidConfig(format!("Muse W8A8 {label} 가중치 크기 오버플로"))
         })?;
+        // 저-VRAM은 거대 FFN 가중치를 N 2분할로 디코드하므로 버퍼도 절반이면 된다.
+        let (wn, wk) = if label == "Down" { (hidden, intermediate) } else { (intermediate, hidden) };
+        let split = ds_cuda::weight_i8_n_split(wn as u64, wk as u64) as usize;
+        let elems = if label == "O" { elems } else { elems / split };
         w8a8_weight_elems = w8a8_weight_elems.max(elems);
     }
     let w8a8_weight_i8_off = take(w8a8_weight_elems)?;

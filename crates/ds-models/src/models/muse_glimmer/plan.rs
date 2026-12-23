@@ -39,10 +39,11 @@ pub fn workspace_bytes_for_rows(meta: &MuseMeta, rows: u64) -> u64 {
     let max_n = inter.max(qgkv_rows).max(hidden);
     let max_k = inter.max(hidden).max(q_dim);
     let m_cap = (rows + 15) & !15;
+    let ffn_split = ds_cuda::weight_i8_n_split(inter, hidden);
     let weight_i8 = (qgkv_rows * hidden)
         .max(hidden * q_dim)
-        .max(inter * hidden)
-        .max(hidden * inter);
+        .max(inter * hidden / ffn_split)
+        .max(hidden * inter / ffn_split);
     let (out2, _) = ds_cuda::out2_layout(m_cap, max_n, inter, hidden);
     let sum = rows * 4 * 2                                   // positions, ancestor
         + hidden * 4 * rows * 2                              // attn_norm_in, ffn_norm_in

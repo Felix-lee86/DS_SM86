@@ -6918,14 +6918,22 @@ impl<'a> MuseGpuSession<'a> {
         let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ cuBLAS INT8 프리필 핸들 누락".into())
         })?;
-        {
+        // 저-VRAM: 거대 FFN 가중치는 N을 2분할해 INT8 디코드 버퍼를 절반만 쓴다(정수 GEMM이라 비트 동일).
+        let splits = crate::low_vram::weight_i8_n_split(u64::from(fb.n), u64::from(fb.k)) as u32;
+        let n_part = fb.n / splits;
+        let words_per_tile: u64 = if fb.mode == 3 { 24 } else { 32 };
+        let m_pad = ((rows as usize) + 3) & !3;
+        for part in 0..splits {
+            let n0 = part * n_part;
+            let streams = fb.streams
+                + (u64::from(n0) / 16) * (u64::from(fb.k) / 16) * words_per_tile * 4;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            set_ptr(&mut w, 0, fb.streams);
+            set_ptr(&mut w, 0, streams);
             set_ptr(&mut w, 1, w_i8);
-            set_i32(&mut w, 2, fb.n as i32);
+            set_i32(&mut w, 2, n_part as i32);
             set_i32(&mut w, 3, fb.k as i32);
             let gx = fb.k.div_ceil(128);
-            let gy = fb.n.div_ceil(16);
+            let gy = n_part.div_ceil(16);
             self.launch_symbol(
                 &self.modules.fitq,
                 fitq_decode_to_i8_symbol(fb.mode),
@@ -6935,20 +6943,22 @@ impl<'a> MuseGpuSession<'a> {
                 &mut w,
                 4,
             )?;
-        }
-        let m_pad = ((rows as usize) + 3) & !3;
-        unsafe {
-            cublas
-                .gemm_i8_row_nt_i32(
-                    m_pad,
-                    fb.n as usize,
-                    fb.k as usize,
-                    a as *const i8,
-                    w_i8 as *const i8,
-                    c_i32 as *mut i32,
-                    self.stream.handle(),
-                )
-                .map_err(|err| MuseExecError::InvalidConfig(format!("FITQ cuBLAS i8 GEMM 실패: {err}")))?;
+            unsafe {
+                cublas
+                    .gemm_i8_row_nt_i32_ldc(
+                        m_pad,
+                        n_part as usize,
+                        fb.k as usize,
+                        fb.n as usize,
+                        a as *const i8,
+                        w_i8 as *const i8,
+                        (c_i32 as *mut i32).add(n0 as usize),
+                        self.stream.handle(),
+                    )
+                    .map_err(|err| {
+                        MuseExecError::InvalidConfig(format!("FITQ cuBLAS i8 GEMM 실패: {err}"))
+                    })?;
+            }
         }
         Ok(())
     }

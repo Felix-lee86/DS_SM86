@@ -333,6 +333,27 @@ impl CublasBf16 {
         c_i32: *mut i32,
         stream: *mut c_void,
     ) -> Result<(), CublasBf16Error> {
+        self.gemm_i8_row_nt_i32_ldc(m_pad, n, k, n, a_i8, w_i8, c_i32, stream)
+    }
+
+    /// [`Self::gemm_i8_row_nt_i32`]와 같으나 출력 행 간격 `ldc`(>= n)를 지정한다.
+    /// N-분할 GEMM이 전체 `[M, N_total]` 출력의 열 구간(`c_i32 + n0`)만 채울 때 쓴다.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_i8_row_nt_i32_ldc(
+        &self,
+        m_pad: usize,
+        n: usize,
+        k: usize,
+        ldc: usize,
+        a_i8: *const i8,
+        w_i8: *const i8,
+        c_i32: *mut i32,
+        stream: *mut c_void,
+    ) -> Result<(), CublasBf16Error> {
+        if ldc < n {
+            return Err(CublasBf16Error::InvalidArgument("i8 gemm ldc < n"));
+        }
+        let ldc32 = i32::try_from(ldc).map_err(|_| CublasBf16Error::InvalidArgument("ldc"))?;
         if m_pad == 0 || n == 0 || k == 0 || (m_pad & 3) != 0 || (n & 3) != 0 || (k & 3) != 0 {
             return Err(CublasBf16Error::InvalidArgument("i8 gemm 차원(4배수 필수)"));
         }
@@ -374,7 +395,7 @@ impl CublasBf16 {
             &beta as *const i32 as *const c_void,
             c_i32 as *mut c_void,
             CUDA_R_32I,
-            m32,
+            ldc32,
             CUBLAS_COMPUTE_32I,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         );

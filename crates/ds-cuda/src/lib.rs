@@ -61,7 +61,7 @@ pub use arena::{
     HOST_ALIGN, WINDOW_ROWS,
 };
 pub use fitq_gpu_exec::{FITQ_LOGIT_SCALE, FITQ_LOGIT_SOFTCAP, fitq_drafter_scratch_offsets};
-pub use low_vram::{low_vram_budget_mib, muse_scratch_rows, out2_layout, check_vram_budget, ddtree_default_off};
+pub use low_vram::{low_vram_budget_mib, muse_scratch_rows, out2_layout, check_vram_budget, ddtree_default_off, weight_i8_n_split};
 pub use fitq_weights::{
     FitqDrafterLayer, FitqDrafterWeights, FitqProjBinding, FitqVramWeights,
     FITQ_MODE_PLAIN8, FITQ_MODE_T2, FITQ_MODE_T3, FITQ_MODE_T4,
