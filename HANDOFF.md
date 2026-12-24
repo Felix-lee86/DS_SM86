@@ -1,27 +1,50 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-3B: INT8 텐서코어 + 어텐션 PV 텐서코어)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-4: cuBLAS INT8 dense, GDN WY, HC 융합)
 
 ## 1. 현재 상태
-- **완료**: 32K **5,407 tok/s**(같은 날 기준선 4,405, +22.7%), 128K **4,992**(4,119), 256K **4,427**(3,638), 256K VRAM **22,826 MiB(≤23,000)**. Seppia(8,746/8,131/7,287)는 **미달**(32K 62%).
-- INT8 경로(`PF_I8=1` 기본): 토큰별 동적 s8(교차 배치)+sx+Σq, FITQ→s8 무손실(t2/t2p5/t3는 `q^0x80`), `mma.m16n8k32.s8`, 에필로그 융합. dense `pf_gemm_dense_i8_*`, MoE `pf_gemm_moe_i8`, HC 융합 `pf_hc_norm_rht_i8`, `pf_quant_i8`. `PF_I8_MASK`(1 MoE/2 dense/4 HC).
-- 어텐션 v2 `pf_attn_tc2`(`PF_ATTN_V2=1` 기본): QKᵀ(q_lo를 A 패딩행) + PV 텐서코어(p_lo 잔차행), 청크당 배리어 1회. attn 41.2→24.9 µs/tok.
-- 정확도: 32K/128K/256K 3바늘 NIAH(`--spec`) 3/3, 32K AR==Spec 48토큰, `qwen4_verify_check` PASS, cos 1K 0.9927/2.1K 0.9920/4K 0.9817(Top-1 전부 일치).
-- 게이트: `qwen4_*` 210함수 stack/spill 0, 로컬 cargo test PASS, 서버 ds-server build PASS. 상세 `reports/2026-12-25-qwen4-chunk-prefill-2b3b.md`.
-- 프로파일(32K µs/tok): hc 32.5 · gdn_rec 28.7 · attn_core 24.9 · moe_gu 20.5 · gdn_proj 18.2 · moe_dn 17.4 · qsa_idx 10.4 (GPU 합 182.5).
+- **완료**: 32K **5,686 tok/s**(2B-3B 5,407, 같은 날 폴백 5,390), 128K **5,210**(4,992), 256K **4,565**(4,427). 256K VRAM **22,826 MiB(≤23,000)**.
+- **목표 미달**: 9,000+ 및 Seppia(8,746/8,131/7,287)에 못 미친다. 32K가 Seppia의 65%다.
+- dense INT8(`PF_DCUBLAS=1` 기본)
+  - s8 언팩(활성과 같은 k 교차 배치) → `cublasGemmEx` INT8→s32 순서로 돈다.
+  - qkv/z는 `pf_rht_out_i8`, HC up은 `pf_hc_mix_out_i8`이 에필로그를 융합한다. 그 외는 `pf_epi_i8`.
+  - HC down은 split-K 8(`gemm_i8_nt_splitk` + `pf_epi_i8_sum`).
+  - HC norm은 xn f32를 쓰지 않고 `hc_inv` [M][4]만 남긴다(mix_out에서 비트 동일 재계산).
+- GDN WY(`PF_WY=1` 기본)
+  - `pf_gdn_wy`(헤드×64토큰 서브청크) + `pf_gdn_chunk`(헤드×v32조각 128블록, 서브청크 순차).
+  - 스크래치는 qkv/gated 버퍼를 빌려 쓴다(VRAM +0).
+  - `wychk` 단독 검증: o/S cos 1.0000000.
+- 정확도: NIAH(`--spec`) 32K/128K/256K 3/3, 32K AR==Spec 48토큰, `qwen4_verify_check` PASS. 로짓 cos 1K 0.99915 / 2.1K 0.99771 / 4K 0.99771, Top-1 전부 일치.
+- 게이트: `qwen4_*` 224함수 stack/spill 0, 로컬 cargo test PASS(경고 0), 서버 ds-server 빌드 PASS. 상세는 `reports/2026-12-25-qwen4-chunk-prefill-2b4.md`.
+- nsys(µs/tok):
+
+  | 커널 | µs/tok |
+  |---|---|
+  | moe_i8 | 36.1 |
+  | cuBLAS s8 | 23.2 |
+  | attn_tc2 | 18.3(8K) / 24.8(32K) |
+  | hc_norm_i8 | 14.3 |
+  | gdn_chunk + gdn_wy | 10.8 + 6.4 |
+  | mix_out_i8 | 7.9 |
 
 ## 2. 확정된 결정
-- INT8 활성은 토큰별 amax 스케일(회전된 입력이라 이상치 적음), 1K에서 f16과 동급 cos. 4K cos 하락은 QSA 선택 불연속 증폭 → Top-1/NIAH로 판정.
-- INT8 코어 파이프라인 NST=2(29 KB smem, SM당 3 CTA) 채택 — NST=3(43 KB)은 −2%.
-- BF16 exact(라우터·k/v·index·공유 전문가·a/b)는 f16 cuBLAS 유지.
+- cuBLAS INT8은 큰 형상에서 188 TOPS를 내지만 s32 출력 왕복이 크다. 에필로그는 반드시 소비 커널(rht_out/mix_out)에 융합하고, 별도 에필로그 패스는 피한다.
+- k 교차 배치 순열은 가중치 언팩에도 같이 적용한다(내적 불변). 활성 양자화 커널은 무변경.
+- 좁고 긴 형상(N≤512, K≥4096)은 split-K strided-batched로 처리한다.
+- "mix_out(k) + norm(k+1)" 융합은 불가능하다. 사이에 토큰믹서/MoE가 끼어 있기 때문이다.
 
 ## 3. 실패한 시도 / 함정 (재시도 금지)
-- **디코드 ALU 최적화 무의미**: 가짜 디코드 변형으로도 MoE/dense 시간 불변 → 병목은 디코드가 아님.
-- 가중치 타일 cp.async smem 파이프라인 자체는 이득 0(유지는 하되 기대 금지).
-- `pf_attn_tc2`에 `__launch_bounds__(128,3/4)`: 스필 148/352 B, 31.2/58.5 µs로 역효과.
-- 다행 합집합 어텐션: 인접 행 선택 중첩이 낮아(R2 ~740/1024, R8 ~1,650/4,096) 트래픽 2–2.5배 절감이 상한 → 비추천. 어텐션은 DRAM이 아니라 키당 연산 한계였음(2K dense와 키당 비용 동일).
-- 서버 ncu 성능 카운터 권한 없음(ERR_NVGPUCTRPERM). `DS_CUBIN_DIR`는 절대경로 필수.
+- 별도 `pf_epi_i8` 패스: 11.7 µs/tok로 cuBLAS 이득을 상쇄한다. HC down을 cuBLAS 단일 GEMM으로 돌리면 64×64 타일 45 TOPS다.
+- GDN WY f32 CUDA 코어 버전의 한계(이 이상 미세조정 무의미):
+  - 128블록이라 SM 활용도가 낮다.
+  - 4×4 타일이 LDS에 묶인다.
+  - f32 스크래치 왕복이 ~300 MB/층·청크다.
+  - 결과적으로 rec2 대비 −2.7 µs에 그친다. 다음 개선은 텐서코어(tf32×3 또는 f16 hi/lo)와 스크래치 축소다.
+- `wychk`에서 전 층에 WY를 켜고 비교하면 MoE 라우팅·INT8 반올림 섭동이 누적된다. 반드시 대상 층만 켠다(`set_wy(on, l)`).
+- dbg(M=8)의 qkv/zbuf cos≈0은 WY가 qkv 버퍼를 스크래치로 쓰기 때문이다(정상). 이전 실패: 디코드 ALU 최적화, 가중치 cp.async, attn_tc2 launch_bounds(128,3/4), 다행 합집합 어텐션, 서버 ncu 불가.
 
 ## 4. 다음 할 일
-1. GDN chunkwise WY(`pf_gdn_rec2` 19.9 µs, 스텝당 ~1,060 clk 지연 한계) — `kernels/sm86/qwen4_prefill_sm86.cu`, `qwen4_chunk_prefill.rs::gdn`.
-2. HC 원소별 패스 융합(정규화 15.5 + mix_out 8.3 µs): `xn`/`gate_rot` f32 왕복 제거.
-3. INT8 코어 점유율·부분 타일(워프당 2 rowtile 또는 MoE 128토큰 타일), attn_tc2 레지스터 감축(Q→smem).
-- 실행: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen} --chunk 2048 [--ids-file F] [--spec]`, NIAH `scripts/qwen4/niah.py make/check`.
+1. MoE `pf_gemm_moe_i8` 재설계(37.9 µs): 워프 32행·레지스터 ≤128·큰 전문가 128토큰 타일. 대상 파일은 `kernels/sm86/qwen4_prefill_sm86.cu`, `qwen4_chunk_prefill.rs::moe_gemm`.
+2. GDN WY 텐서코어화: `pf_gdn_chunk`, `pf_gdn_wy`.
+3. `pf_attn_tc2` Q→smem(레지스터 208→≤128), hc_norm의 res 재기록 축소.
+- 실행:
+  - 벤치: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen|wychk} --chunk 2048 [--ids-file F] [--spec]`
+  - NIAH: `scripts/qwen4/niah.py make/check`
