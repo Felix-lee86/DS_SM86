@@ -319,6 +319,13 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
                 let c = cp.read_buf(n, m)?;
                 let nm = r.len().min(c.len());
                 line += &format!(" {n} cos {:.6}", if nm == 0 { f64::NAN } else { cos(&c[..nm], &r[..nm]) });
+                if std::env::var("DBG_ROWS").is_ok() && nm > 0 && (n == "res" || n == "blk_moe") {
+                    let w = nm / m;
+                    let rows: Vec<String> = (0..m).map(|i| format!("{:.5}", cos(&c[i * w..(i + 1) * w], &r[i * w..(i + 1) * w]))).collect();
+                    let mx = c[..nm].iter().zip(&r[..nm]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    let amx = r[..nm].iter().fold(0f32, |a, b| a.max(b.abs()));
+                    line += &format!(" [행별 {} | maxdiff {mx:.4} / maxabs {amx:.2}]", rows.join(","));
+                }
             }
             println!("{line}");
         }
