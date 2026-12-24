@@ -239,7 +239,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
                    const float* __restrict__ pend_inj, const uint32_t* __restrict__ pend_osign,
                    const uint16_t* __restrict__ hc_norm, const uint32_t* __restrict__ sign_bits,
                    const uint8_t* __restrict__ wdown, const __half* __restrict__ sdown, float* __restrict__ xn_out,
-                   float* __restrict__ lo_rot, int abl, long long* dbg) {
+                   float* __restrict__ lo_rot) {
   __shared__ float sm[8192];
   __shared__ float sblk[2048];
   __shared__ float red[32];
@@ -247,8 +247,6 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8;
   const int e0 = t * 8;
   const bool lead = blockIdx.x == 0;
-  long long c0 = 0;
-  if (dbg != nullptr) c0 = clock64();
   // ── 1) 전역 로드 발행: 지연에 민감한 작은 입력(res·pend·hc_norm·부호)을 먼저, 2 MiB 가중치 스트림은 그 뒤에 발행해
   //      작은 로드가 가중치 대기열 뒤에 밀리지 않게 한다(가중치는 WHT 연산과 겹쳐 도착).
   const int row = blockIdx.x * 4 + (warp >> 3);
@@ -269,9 +267,8 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   const float srow = t < 4 ? __half2float(__ldg(sdown + blockIdx.x * 4 + t)) : 0.f;
   const uint4* wr = reinterpret_cast<const uint4*>(wdown + (size_t)row * 8192) + (warp & 7) * 64 + lane;
   const uint4 w0 = __ldcs(wr), w1 = __ldcs(wr + 32);
-  long long c1 = dbg != nullptr ? clock64() : 0;
   // ── 2) 지연 combine
-  if (has_pend && !(abl & 1)) {
+  if (has_pend) {
     if (warp < 16) {
       if (pend_osign != nullptr) pv = q4c_h128_out_w(pv, pw, pgi, lane);
       *reinterpret_cast<float4*>(&sblk[pgi]) = pv;
@@ -281,7 +278,6 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
 #pragma unroll
     for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
   }
-  long long c2 = dbg != nullptr ? clock64() : 0;
   // ── 3) 그룹 RMSNorm
   float ss = 0.f;
 #pragma unroll
@@ -300,16 +296,13 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     q4c_st8(res_out + e0, x);
     q4c_st8(xn_out + e0, xn);
   }
-  long long c3 = dbg != nullptr ? clock64() : 0;
   // ── 4) S_in·H_in(8192) 회전 (스케일 1/√8192는 dot 결과에 곱한다)
-  if (!(abl & 4)) {
-    q4c_sign_in8_w(xn, sgw, e0);
-    q4c_wht256(xn, lane);
-  }
+  q4c_sign_in8_w(xn, sgw, e0);
+  q4c_wht256(xn, lane);
   q4c_st8(sm + e0, xn);
   __syncthreads();
-  if (t < 256 && !(abl & 4)) {
-    float c[32];
+  float c[32];
+  if (t < 256) {
 #pragma unroll
     for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
 #pragma unroll
@@ -323,22 +316,22 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
         }
       }
     }
+  }
+  __syncthreads();  // 쓰기 위치가 다른 스레드의 읽기 열과 겹치므로(스위즐) 읽기·쓰기 단계를 분리
+  if (t < 256) {
 #pragma unroll
-    for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
+    for (int m = 0; m < 32; ++m) sm[q4c_swz16(m * 256 + t)] = c[m];
   }
   __syncthreads();
-  long long c4 = dbg != nullptr ? clock64() : 0;
   // ── 5) down GEMV: 워프 8개가 행 1개(워프당 1 KiB), 블록 = 행 4개
   float f[16];
   float a = 0.f;
-  const float* xs = sm + 16 * ((warp & 7) * 64 + lane);
-  if (!(abl & 8)) {
+  {
+    const int c0 = (warp & 7) * 64 + lane;
     q4c_unpack_u8x16(w0, f);
-    a = q4c_dot16(f, xs, a);
+    a = q4c_dot16_swz(f, sm + 16 * c0, c0, a);
     q4c_unpack_u8x16(w1, f);
-    a = q4c_dot16(f, xs + 16 * 32, a);
-  } else {
-    a = __uint_as_float(w0.x ^ w1.w);
+    a = q4c_dot16_swz(f, sm + 16 * (c0 + 32), c0 + 32, a);
   }
   a = q4c_warp_sum(a);
   if (lane == 0) red2[warp] = a;
@@ -348,10 +341,6 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
 #pragma unroll
     for (int w = 0; w < 8; ++w) r += red2[t * 8 + w];
     lo_rot[blockIdx.x * 4 + t] = r * (1.0f / sqrtf(8192.0f)) * srow;
-  }
-  if (dbg != nullptr && t == 0 && blockIdx.x == 0) {
-    const long long c5 = clock64();
-    dbg[0] = c1 - c0; dbg[1] = c2 - c1; dbg[2] = c3 - c2; dbg[3] = c4 - c3; dbg[4] = c5 - c4; dbg[5] = c5 - c0;
   }
 }
 
@@ -424,39 +413,18 @@ qwen4_hc_up_mid_f32(const float* __restrict__ lo_rot, const uint32_t* __restrict
     const float sc = 1.0f / sqrtf(256.0f);
 #pragma unroll
     for (int i = 0; i < 8; ++i) u[i] *= sc;
-    q4c_st8(x2 + lane * 8, u);
+    *reinterpret_cast<float4*>(x2 + q4c_swz16(lane * 8)) = make_float4(u[0], u[1], u[2], u[3]);
+    *reinterpret_cast<float4*>(x2 + q4c_swz16(lane * 8 + 4)) = make_float4(u[4], u[5], u[6], u[7]);
   }
   __syncthreads();
   float f[16];
   q4c_unpack_u8x16(w, f);
-  float a = q4c_dot16(f, x2 + 16 * (lane & 15), 0.f);
+  float a = q4c_dot16_swz(f, x2 + 16 * (lane & 15), lane & 15, 0.f);
   a += __shfl_xor_sync(0xffffffffu, a, 8);
   a += __shfl_xor_sync(0xffffffffu, a, 4);
   a += __shfl_xor_sync(0xffffffffu, a, 2);
   a += __shfl_xor_sync(0xffffffffu, a, 1);
   if ((lane & 15) == 0) gate_rot[row0] = a * srow;
-}
-
-// ───────────────────────────── L2 선행 로드(prefetch) ─────────────────────────────
-
-// 다음 HC가 쓸 가중치(hc_norm·inject·down·up·부호·스케일)를 보조 스트림에서 미리 L2로 끌어온다.
-// 실측: 작은 의존 커널은 첫 전역 로드의 TLB 미스+DRAM 지연(~2.4 µs)이 지배해서, 임계 경로 밖에서 번역·적재를 선행하면 이를 숨긴다.
-// tbl[r] = {ptr, bytes}. delay 사이클만큼 스핀한 뒤(소비 시점에 맞춰 L2 잔류 시간을 줄이기 위함) 라인(128 B)마다 prefetch.
-// grid = 16, block = 256.
-extern "C" __global__ void __launch_bounds__(256)
-qwen4_l2_prefetch_f32(const ulonglong2* __restrict__ tbl, int n, long long delay) {
-  if (delay > 0) {
-    const long long t0 = clock64();
-    while (clock64() - t0 < delay) {
-    }
-  }
-  for (int r = 0; r < n; ++r) {
-    const ulonglong2 e = tbl[r];
-    const char* p = reinterpret_cast<const char*>(e.x);
-    const size_t nb = (size_t)e.y;
-    for (size_t o = ((size_t)blockIdx.x * 256 + threadIdx.x) * 128; o < nb; o += (size_t)gridDim.x * 256 * 128)
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
-  }
 }
 
 // ───────────────────────────── 입력 회전(2048) ─────────────────────────────

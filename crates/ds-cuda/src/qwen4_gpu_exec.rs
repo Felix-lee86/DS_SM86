@@ -210,15 +210,6 @@ pub struct Qwen4Exec<'d> {
     side: CudaStream<'d>,
     ev_fork: CudaEvent<'d>,
     ev_join: CudaEvent<'d>,
-    /// L2 선행 로드 전용 스트림과 이벤트.
-    pf: CudaStream<'d>,
-    ev_pf_fork: CudaEvent<'d>,
-    ev_pf_join: CudaEvent<'d>,
-    /// HC 1세트당 선행 로드 범위 표(주소). `[layer*2 + (0=attn,1=mlp)]` → (표 시작 주소, 항목 수).
-    pf_tbl: Vec<(u64, i32)>,
-    pf_delay: Cell<i64>,
-    pf_on: bool,
-    pf_pending: Cell<bool>,
     fit: KMod<'d>,
     lay: KMod<'d>,
     names: RefCell<HashMap<String, &'static str>>,
@@ -269,9 +260,6 @@ impl<'d> Qwen4Exec<'d> {
         let side = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let ev_fork = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
         let ev_join = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
-        let pf = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
-        let ev_pf_fork = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
-        let ev_pf_join = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
         let fit = KMod::load(drv, QWEN4_CUBIN_STEM)?;
         let lay = KMod::load(drv, QWEN4_LAYERS_STEM)?;
         let ple = w.ple.as_ref().ok_or("PLE 가중치가 없다")?;
@@ -367,39 +355,6 @@ impl<'d> Qwen4Exec<'d> {
             vq: a(na * ctx * KV_TOK_BYTES * kvb)?,
             vs: a(na * ctx * 2 * 8 * 4)?,
         };
-        // L2 선행 로드 표: HC마다 (ptr, bytes) 쌍.
-        let mut pf_tbl: Vec<(u64, i32)> = Vec::new();
-        {
-            let mut raw: Vec<u8> = Vec::new();
-            for ly in w.layers.iter() {
-                for hc in [&ly.attn_hc, &ly.mlp_hc] {
-                    let ranges: [(u64, u64); 10] = [
-                        (hc.hc_norm.ptr, 16384),
-                        (hc.down.sign_in, 1024),
-                        (hc.down.s_row, 512),
-                        (hc.down.data, 256 * 8192),
-                        (hc.down.out_signs, 32),
-                        (hc.up.sign_in, 32),
-                        (hc.up.s_row, 16384),
-                        (hc.up.data, 8192 * 256),
-                        (hc.up.out_signs, 1024),
-                        (hc.block_inject.ptr, 65536),
-                    ];
-                    let start = raw.len() as u64;
-                    for (pp, nb) in ranges {
-                        raw.extend_from_slice(&pp.to_le_bytes());
-                        raw.extend_from_slice(&nb.to_le_bytes());
-                    }
-                    pf_tbl.push((start, ranges.len() as i32));
-                }
-            }
-            let base = dev_alloc(drv, &mut keep, raw.len())?;
-            drv.memcpy_h2d_async_at(base, &raw, &stream).map_err(|e| e.to_string())?;
-            stream.synchronize().map_err(|e| e.to_string())?;
-            for e in pf_tbl.iter_mut() {
-                e.0 += base;
-            }
-        }
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
         for _ in 0..PIN_RING {
@@ -414,13 +369,6 @@ impl<'d> Qwen4Exec<'d> {
             side,
             ev_fork,
             ev_join,
-            pf,
-            ev_pf_fork,
-            ev_pf_join,
-            pf_tbl,
-            pf_delay: Cell::new(std::env::var("Q4_PF_DELAY_US").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 1700),
-            pf_on: std::env::var("Q4_PF").map(|v| v != "0").unwrap_or(false),
-            pf_pending: Cell::new(false),
             fit,
             lay,
             names: RefCell::new(HashMap::new()),
@@ -609,30 +557,6 @@ impl<'d> Qwen4Exec<'d> {
             .map_err(|e| e.to_string())
     }
 
-    /// 보조 스트림에서 `idx`번째 HC(layer*2 + 0/1)의 가중치를 L2로 선행 로드한다(임계 경로 밖).
-    fn pf_issue(&self, idx: usize) -> Result<(), String> {
-        if !self.pf_on || idx >= self.pf_tbl.len() {
-            return Ok(());
-        }
-        self.ev_pf_fork.record(&self.stream).map_err(|e| e.to_string())?;
-        self.pf.wait_event(&self.ev_pf_fork).map_err(|e| e.to_string())?;
-        let (tbl, n) = self.pf_tbl[idx];
-        let delay = self.pf_delay.get();
-        let mut p = kargs![tbl, n, delay];
-        unsafe { self.lay.launch("qwen4_l2_prefetch_f32", [16, 1, 1], 256, 0, &self.pf, &mut p)? };
-        self.ev_pf_join.record(&self.pf).map_err(|e| e.to_string())?;
-        self.pf_pending.set(true);
-        Ok(())
-    }
-
-    /// 선행 로드 커널이 끝난 뒤에만 소비 커널을 시작한다(그래프 의존 간선).
-    fn pf_wait(&self) -> Result<(), String> {
-        if !self.pf_pending.replace(false) {
-            return Ok(());
-        }
-        self.stream.wait_event(&self.ev_pf_join).map_err(|e| e.to_string())
-    }
-
     // ───────────────────────────── 블록 단위 ─────────────────────────────
 
     /// HC 입력 믹스 3커널(지연 combine 포함): front(combine+RMSNorm+회전+down) → up_mid(mid+up, inject dot 병렬) → mix_out.
@@ -643,9 +567,7 @@ impl<'d> Qwen4Exec<'d> {
         let cur = self.resp();
         let nxt = if self.res_cur.get() == 0 { b.res_b } else { b.res };
         let (hcn, sg, wd, sd, xn, lo) = (hc.hc_norm.ptr, hc.down.sign_in, hc.down.data, hc.down.s_row, b.xn, b.lo);
-        let abl: i32 = std::env::var("Q4_ABL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let dbg: u64 = if std::env::var("Q4_DBG").is_ok() { b.dump + ((DUMP_SLOTS - 1) * WIDE * 4) as u64 } else { 0 };
-        let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo, abl, dbg];
+        let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo];
         unsafe { self.lay.launch("qwen4_hc_front_f32", [64, 1, 1], 1024, 0, &self.stream, &mut p)? };
         self.res_cur.set(1 - self.res_cur.get());
         let (osg, isg, wu, su, gr, injw) = (hc.down.out_signs, hc.up.sign_in, hc.up.data, hc.up.s_row, b.gate_rot, hc.block_inject.ptr);
@@ -793,7 +715,6 @@ impl<'d> Qwen4Exec<'d> {
         let b = &self.b;
         let emb = b.inbuf;
         self.res_cur.set(0);
-        self.pf_pending.set(false);
         let res = b.res;
         {
             let mut p = kargs![emb, res];
@@ -817,9 +738,7 @@ impl<'d> Qwen4Exec<'d> {
                 Qwen4Mixer::Gdn(g) => g.in_proj_qkv.sign_in,
                 Qwen4Mixer::Full(a) => a.q_proj.sign_in,
             };
-            self.pf_wait()?;
             self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign)?;
-            self.pf_issue(l * 2 + 1)?;
             if mode.stop == Some((l, 1)) {
                 return Ok(());
             }
@@ -837,9 +756,7 @@ impl<'d> Qwen4Exec<'d> {
                 self.combine(b.blk_attn, b.inj_a)?;
             }
             let gu_sign = ly.mlp.gate_up.sign_in[0];
-            self.pf_wait()?;
             self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign)?;
-            self.pf_issue(l * 2 + 2)?;
             if mode.stop == Some((l, 3)) {
                 return Ok(());
             }
@@ -939,12 +856,6 @@ impl<'d> Qwen4Exec<'d> {
         self.drv.memcpy_d2h_async_at(&mut raw, addr, &self.stream).map_err(|e| e.to_string())?;
         self.sync()?;
         Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-    }
-
-    /// 디버그: front 커널 clock64 구간(dump 마지막 슬롯의 앞 12 워드 = i64 6개).
-    pub fn read_dbg(&self) -> Result<Vec<i64>, String> {
-        let v = self.read_f32(self.b.dump + ((DUMP_SLOTS - 1) * WIDE * 4) as u64, 12)?;
-        Ok(v.chunks_exact(2).map(|c| (c[0].to_bits() as i64) | ((c[1].to_bits() as i64) << 32)).collect())
     }
 
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {

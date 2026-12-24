@@ -75,6 +75,24 @@ __device__ __forceinline__ float q4c_dot16(const float (&f)[16], const float* __
   return a;
 }
 
+
+// 16원소 청크(=float4 4개)의 스위즐: 슬롯 s ← (s + (chunk>>1)) & 3. 레인이 연속 청크를 float4로 읽을 때(레인 간격 64 B)
+// 8레인이 서로 다른 8개 뱅크 그룹에 떨어져 smem 충돌이 없다(스위즐 없이는 4-way 충돌).
+__device__ __forceinline__ int q4c_swz16(int e) {
+  const int c = e >> 4, s = (e >> 2) & 3;
+  return c * 16 + (((s + (c >> 1)) & 3) << 2) + (e & 3);
+}
+
+// 스위즐된 x(청크 `c`의 시작 `xc` = x + 16*c)와 plain8 청크 16원소의 dot (FMA 순서는 q4c_dot16과 같다).
+__device__ __forceinline__ float q4c_dot16_swz(const float (&f)[16], const float* __restrict__ xc, int c, float a) {
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float4 xv = *reinterpret_cast<const float4*>(xc + (((q + (c >> 1)) & 3) << 2));
+    a = fmaf(f[4 * q], xv.x, fmaf(f[4 * q + 1], xv.y, fmaf(f[4 * q + 2], xv.z, fmaf(f[4 * q + 3], xv.w, a))));
+  }
+  return a;
+}
+
 // 블록 동기화: id 0이면 __syncthreads, 아니면 이름 붙은 배리어(워프 부분집합용).
 template <int NW>
 __device__ __forceinline__ void q4c_bar(int id) {
