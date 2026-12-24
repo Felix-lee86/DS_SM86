@@ -97,6 +97,7 @@ fn main() -> Result<(), String> {
         None => None,
     };
     match cmd.as_str() {
+        "dbg" if cp.is_some() => dbg(&exec, cp.as_ref().unwrap(), &ids, &args),
         "acc" if cp.is_some() => cacc(&exec, cp.as_ref().unwrap(), dr.as_ref(), &ids, !args.iter().any(|a| a == "--no-ar")),
         "speed" if cp.is_some() => cspeed(&drv, cp.as_ref().unwrap(), dr.as_ref(), &ids),
         "acc" => acc(&exec, dr.as_ref(), &ids),
@@ -291,6 +292,35 @@ fn cspeed(drv: &CudaDriver, cp: &ChunkPrefill, dr: Option<&Qwen4Drafter>, ids: &
         println!("단계별(동기화 측정, 합 {tot:.3}s):");
         for (k, v) in prof {
             println!("  {k:12} {v:8.3}s {:5.1}%  {:7.1} µs/tok", 100.0 * v / tot, 1e6 * v / n as f64);
+        }
+    }
+    Ok(())
+}
+
+/// 층·단계별 중간 버퍼를 M≤8 검증창 경로(`verify_stop`)와 대조한다(청크 M=len≤8로 실행). `--layers 0,1,2,3`.
+fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Result<(), String> {
+    let m = ids.len().min(8);
+    let layers: Vec<usize> = arg(args, "--layers").unwrap_or("0,1,2,3".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+    let bufs: [(u32, &[&str]); 4] = [
+        (1, &["res", "xn", "inj_a", "lo", "lo2", "gate_rot", "blk_in", "xrot"]),
+        (2, &["qkv", "zbuf", "gated", "attn_out", "qbuf", "mixer_rot"]),
+        (3, &["res", "inj_m", "blk_in", "xrot"]),
+        (4, &["top_w", "y_sh", "y_gu", "xdn", "y_dn", "blk_moe"]),
+    ];
+    for &l in &layers {
+        for (stage, names) in bufs {
+            exec.reset()?;
+            exec.verify_stop(ids, 0, m, l, stage)?;
+            let refb: Vec<(String, Vec<f32>)> = names.iter().map(|n| (n.to_string(), exec.read_buf8(n, m).unwrap_or_default())).collect();
+            exec.reset()?;
+            cp.debug_stop(ids, 0, m, l, stage)?;
+            let mut line = format!("L{l} s{stage}:");
+            for (n, r) in &refb {
+                let c = cp.read_buf(n, m)?;
+                let nm = r.len().min(c.len());
+                line += &format!(" {n} cos {:.6}", if nm == 0 { f64::NAN } else { cos(&c[..nm], &r[..nm]) });
+            }
+            println!("{line}");
         }
     }
     Ok(())

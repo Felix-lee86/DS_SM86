@@ -112,6 +112,8 @@ pub struct ChunkPrefill<'e, 'd> {
     pub host_s: Cell<f64>,
     /// 탭을 기록 중인가(청크마다 설정).
     taps_on: Cell<bool>,
+    /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
+    stop: Cell<Option<(usize, u32)>>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -217,6 +219,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             prof_acc: RefCell::new(BTreeMap::new()),
             host_s: Cell::new(0.0),
             taps_on: Cell::new(false),
+            stop: Cell::new(None),
         })
     }
 
@@ -540,14 +543,26 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 0
             };
             self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign, tap, m)?;
+            if self.stop.get() == Some((l, 1)) {
+                return Ok(());
+            }
             let osign = match &ly.mixer {
                 Qwen4Mixer::Gdn(g) => self.gdn(l, g, m)?,
                 Qwen4Mixer::Full(a) => self.full_attn(l, a, pos0, m)?,
             };
+            if self.stop.get() == Some((l, 2)) {
+                return Ok(());
+            }
             pend = Some(Pend { blk: b.mixer_rot, inj: b.inj_a, osign });
             let gu_sign = ly.mlp.gate_up.sign_in[0];
             self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign, 0, m)?;
+            if self.stop.get() == Some((l, 3)) {
+                return Ok(());
+            }
             self.moe(ly, m)?;
+            if self.stop.get() == Some((l, 4)) {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -594,6 +609,49 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.pin_ev[ring].record(&self.ex.stream).map_err(s)?;
         self.pin_used[ring].set(true);
         Ok(())
+    }
+
+    // ───────────────────────────── 디버그 ─────────────────────────────
+
+    /// 디버그: 청크 하나를 `(layer, stage)` 직후까지만 실행한다(호출 전 `ex.reset()` 필요). 중간 버퍼는 `read_buf`로 읽는다.
+    pub fn debug_stop(&self, tokens: &[u32], pos0: usize, m: usize, layer: usize, stage: u32) -> Result<(), String> {
+        self.upload(tokens, pos0, m)?;
+        self.stop.set(Some((layer, stage)));
+        let r = self.enqueue_chunk(pos0, m);
+        self.stop.set(None);
+        r?;
+        self.ex.stream.synchronize().map_err(s)
+    }
+
+    /// 디버그: 중간 버퍼 `[rows][행 길이]`(이름은 `Qwen4Exec::read_buf8`와 같다).
+    pub fn read_buf(&self, name: &str, rows: usize) -> Result<Vec<f32>, String> {
+        let b = &self.b;
+        let (addr, n) = match name {
+            "res" => (b.res, WIDE),
+            "xn" => (b.xn, WIDE),
+            "blk_in" => (b.blk_in, D),
+            "xrot" => (b.xrot, D),
+            "inj_a" => (b.inj_a, 4),
+            "inj_m" => (b.inj_m, 4),
+            "qkv" => (b.qkv, WIDE),
+            "zbuf" => (b.zbuf, 4096),
+            "gated" => (b.gated, 4096),
+            "mixer_rot" => (b.mixer_rot, D),
+            "blk_moe" => (b.blk_moe, D),
+            "y_sh" => (b.y_sh, D),
+            "lo" => (b.lo, 256),
+            "lo2" => (b.lo2, 256),
+            "gate_rot" => (b.gate_rot, WIDE),
+            "xr" => (b.xr, WIDE),
+            "top_w" => (b.top_w, 8),
+            "y_gu" => (b.y_gu, 8192),
+            "xdn" => (b.xdn, 4096),
+            "y_dn" => (b.y_dn, 16384),
+            "attn_out" => (b.attn_out, 4096),
+            "qbuf" => (b.qbuf, 4096),
+            _ => return Err(format!("알 수 없는 버퍼 {name}")),
+        };
+        self.ex.read_f32(addr, n * rows)
     }
 
     // ───────────────────────────── 공개 API ─────────────────────────────
