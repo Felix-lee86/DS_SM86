@@ -115,7 +115,24 @@ fn acc(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32]) -> Result<(), S
         100.0 * bits as f64 / ar_logits.len() as f64
     );
     println!("  창 top5 {:?}\n  AR  top5 {:?}", &tw[..5], &ta[..5]);
+    // 2b) 같은 TC 커널 계열의 순차 기준(검증창 M=1을 토큰마다): 창 프리필과 비트 단위로 같아야 한다(커널 계열이 같으므로).
+    exec.reset()?;
+    let t2 = Instant::now();
+    for pos in 0..ids.len() {
+        exec.verify_graph(ids, pos, 1)?;
+        exec.commit_accepted(1)?;
+    }
+    let seq_logits = exec.read_verify_logits(1)?;
+    let bits_seq = pf.last_logits.iter().zip(&seq_logits).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+    println!(
+        "순차 M=1(TC 커널) {:.2}s: 창 프리필 vs 순차 M=1(TC) cos {:.10} 비트 일치 {:.4}% | 순차 M=1(TC) vs AR(스칼라) cos {:.10}",
+        t2.elapsed().as_secs_f64(),
+        cos(&pf.last_logits, &seq_logits),
+        100.0 * bits_seq as f64 / seq_logits.len() as f64,
+        cos(&seq_logits, &ar_logits)
+    );
     // 3) 창 프리필 이후 AR 디코드가 순차 AR과 같은 토큰을 내는가
+    let pf = exec.prefill_windows(ids, dr, false)?;
     let mut toks = ids.to_vec();
     let mut out = vec![pf.next];
     let mut next = pf.next;
