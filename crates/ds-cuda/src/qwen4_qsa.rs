@@ -37,6 +37,16 @@ pub(crate) struct QsaState<'d> {
 }
 
 impl<'d> QsaState<'d> {
+    pub(crate) fn idxk_ptr(&self) -> u64 {
+        self.idxk
+    }
+    pub(crate) fn blkk_ptr(&self) -> u64 {
+        self.blkk
+    }
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
     pub(crate) fn new(
         drv: &'d CudaDriver,
         keep: &mut Vec<DeviceBuf<'d>>,

@@ -4,11 +4,12 @@
 //!   acc    --len N [--ids-file F]   창 프리필 vs 순차 AR M=1 프리필 최종 로짓(cos·Top-1·비트 일치) + 이후 AR 디코드 16토큰 동일성
 //!   speed  --len N [--ids-file F] [--ar]   프리필 tok/s·TTFT·VRAM(--ar: 순차 AR 프리필 기준선)
 //!   gen    --ids-file F [--n-gen 32] [--spec]   프리필 후 탐욕 디코드(AR 또는 DFlash2 투기적) 토큰 출력(JSON 한 줄)
-//!   공통: [--ctx C](기본 len+n-gen+16)
+//!   공통: [--ctx C](기본 len+n-gen+16) [--chunk M](Phase 2B-2 청크 프리필, M=256~2048; acc는 창 프리필·AR과 대조, [--no-ar]로 AR 생략)
 
 use std::time::Instant;
 
 use ds_cuda::driver::CudaDriver;
+use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{spec_continue, Qwen4Drafter, SpecStats};
 use ds_cuda::qwen4_forward_ref::top_k;
 use ds_cuda::qwen4_gpu_exec::{ExecConfig, Qwen4Exec};
@@ -86,10 +87,21 @@ fn main() -> Result<(), String> {
         gib(&drv),
         v_base
     );
+    let chunk: Option<usize> = arg(&args, "--chunk").and_then(|s| s.parse().ok());
+    let cp = match chunk {
+        Some(m) => {
+            let c = ChunkPrefill::new(&exec, m, dr.is_some())?;
+            println!("청크 프리필 M={m}: 스크래치 {:.1} MiB, VRAM {:.3} GiB", c.scratch_bytes() as f64 / 1048576.0, gib(&drv));
+            Some(c)
+        }
+        None => None,
+    };
     match cmd.as_str() {
+        "acc" if cp.is_some() => cacc(&exec, cp.as_ref().unwrap(), dr.as_ref(), &ids, !args.iter().any(|a| a == "--no-ar")),
+        "speed" if cp.is_some() => cspeed(&drv, cp.as_ref().unwrap(), dr.as_ref(), &ids),
         "acc" => acc(&exec, dr.as_ref(), &ids),
         "speed" => speed(&drv, &exec, dr.as_ref(), &ids, args.iter().any(|a| a == "--ar")),
-        "gen" => gen(&exec, dr.as_ref(), &ids, n_gen, use_spec || args.iter().any(|a| a == "--spec")),
+        "gen" => gen(&exec, cp.as_ref(), dr.as_ref(), &ids, n_gen, use_spec || args.iter().any(|a| a == "--spec")),
         o => Err(format!("알 수 없는 명령 {o}")),
     }
 }
@@ -181,8 +193,11 @@ fn speed(drv: &CudaDriver, exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u
     Ok(())
 }
 
-fn gen(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32], n_gen: usize, spec: bool) -> Result<(), String> {
-    let pf = exec.prefill_windows(ids, if spec { dr } else { None }, false)?;
+fn gen(exec: &Qwen4Exec, cp: Option<&ChunkPrefill>, dr: Option<&Qwen4Drafter>, ids: &[u32], n_gen: usize, spec: bool) -> Result<(), String> {
+    let pf = match cp {
+        Some(c) => c.prefill(ids, if spec { dr } else { None }, false)?,
+        None => exec.prefill_windows(ids, if spec { dr } else { None }, false)?,
+    };
     println!("프리필 {} 토큰 {:.2}s ({:.1} tok/s)", ids.len(), pf.seconds, ids.len() as f64 / pf.seconds);
     let t1 = Instant::now();
     let tokens: Vec<u32> = if spec {
@@ -206,5 +221,77 @@ fn gen(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32], n_gen: usize, s
     };
     println!("디코드 {} 토큰 {:.2}s", tokens.len(), t1.elapsed().as_secs_f64());
     println!("TOKENS {}", serde_json::to_string(&tokens).unwrap());
+    Ok(())
+}
+
+fn decode16(exec: &Qwen4Exec, ids: &[u32], first: u32) -> Result<Vec<u32>, String> {
+    let mut toks = ids.to_vec();
+    let mut out = vec![first];
+    let mut next = first;
+    for _ in 0..15 {
+        toks.push(next);
+        let pos = toks.len() - 1;
+        exec.step_graph(&toks, pos)?;
+        next = exec.read_next_token()?;
+        out.push(next);
+    }
+    Ok(out)
+}
+
+/// 청크 프리필 정확도: 창 프리필(M=8 TC)·순차 AR(스칼라) 대비 최종 로짓 cos/Top-k + 이후 AR 16토큰 디코드 동일성.
+fn cacc(exec: &Qwen4Exec, cp: &ChunkPrefill, dr: Option<&Qwen4Drafter>, ids: &[u32], with_ar: bool) -> Result<(), String> {
+    let ch = cp.prefill(ids, dr, true)?;
+    let ch_tok = decode16(exec, ids, ch.next)?;
+    println!("청크 프리필: {:.3}s ({:.1} tok/s, {} 청크) next {} 호스트준비 {:.2}s", ch.seconds, ids.len() as f64 / ch.seconds, ch.windows, ch.next, cp.host_s.get());
+    let win = exec.prefill_windows(ids, dr, true)?;
+    let win_tok = decode16(exec, ids, win.next)?;
+    println!("창 프리필: {:.3}s ({:.1} tok/s) next {}", win.seconds, ids.len() as f64 / win.seconds, win.next);
+    let report = |name: &str, a: &[f32], b: &[f32]| {
+        let (ta, tb) = (top_k(a, 10), top_k(b, 10));
+        println!(
+            "  {name}: cos {:.8} Top-1 일치 {} Top-10 순서 일치 {} (청크 top5 {:?} | 기준 top5 {:?})",
+            cos(a, b),
+            ta[0].0 == tb[0].0,
+            ta.iter().map(|x| x.0).eq(tb.iter().map(|x| x.0)),
+            &ta[..5],
+            &tb[..5]
+        );
+    };
+    report("청크 vs 창(M=8 TC)", &ch.last_logits, &win.last_logits);
+    println!("  디코드 16토큰 청크 {:?}\n               창   {:?}\n  동일: {}", ch_tok, win_tok, ch_tok == win_tok);
+    let mut ok = cos(&ch.last_logits, &win.last_logits) >= 0.999 && ch.next == win.next;
+    if with_ar {
+        let o = exec.generate(ids, 16, true, false, true)?;
+        report("청크 vs 순차 AR(스칼라)", &ch.last_logits, &o.first_logits);
+        println!("  AR 디코드 16토큰 {:?}\n  청크 == AR: {}", o.tokens, ch_tok == o.tokens);
+        ok &= cos(&ch.last_logits, &o.first_logits) >= 0.999;
+    }
+    println!("정확도 게이트(cos ≥ 0.999 · Top-1 일치): {}", if ok { "PASS" } else { "FAIL" });
+    if ok { Ok(()) } else { Err("청크 프리필 정확도 게이트 실패".into()) }
+}
+
+fn cspeed(drv: &CudaDriver, cp: &ChunkPrefill, dr: Option<&Qwen4Drafter>, ids: &[u32]) -> Result<(), String> {
+    let n = ids.len();
+    let _ = cp.prefill(&ids[..ids.len().min(2048)], dr, false)?; // 워밍업
+    let pf = cp.prefill(ids, dr, false)?;
+    println!(
+        "청크 프리필: {} 토큰 {:.3}s = {:.1} tok/s, TTFT {:.3}s, VRAM {:.3} GiB ({:.0} MiB), 호스트 입력 준비 {:.3}s, 첫 토큰 {}",
+        n,
+        pf.seconds,
+        n as f64 / pf.seconds,
+        pf.seconds,
+        gib(drv),
+        gib(drv) * 1024.0,
+        cp.host_s.get(),
+        pf.next
+    );
+    let prof = cp.profile();
+    if !prof.is_empty() {
+        let tot: f64 = prof.iter().map(|x| x.1).sum();
+        println!("단계별(동기화 측정, 합 {tot:.3}s):");
+        for (k, v) in prof {
+            println!("  {k:12} {v:8.3}s {:5.1}%  {:7.1} µs/tok", 100.0 * v / tot, 1e6 * v / n as f64);
+        }
+    }
     Ok(())
 }

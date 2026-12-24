@@ -1,0 +1,537 @@
+// Qwen4 청크 프리필(Phase 2B-2) sm_86 커널. 기존 M≤8 검증창 커널과 분리된 별도 cubin(`qwen4_prefill_sm86`).
+//
+// 핵심: 가중치 FITQ 타일을 레지스터에서 즉시 디코드해 `mma.m16n8k16`(f16 입력, f32 누산)로 M = 수백~수천 토큰에 곱한다
+// (가중치는 청크당 1회만 읽는다). dense 투영과 MoE 전문가 그룹 GEMM이 같은 워프 커널(`pf_warp_gemm`)을 쓴다.
+//   y[tok][n] = unit·s_row[n]·( Σ_k (q−floor(c))[n][k]·x[tok][k] − frac·Σ_k x[tok][k] )     (기존 디코드 식과 동일)
+// 활성 x는 f16(hi 단일: 11비트 가수)로 변환해 두고(`pf_cvt_f16`), Σx는 f16 반올림 값의 합이다.
+
+#include <cuda_fp16.h>
+#include <stdint.h>
+#include "qwen4_common.cuh"
+#include "qwen4_pf_decode.cuh"
+
+#define PF_TB 64             // 한 패스가 처리하는 토큰 수(n8 타일 8개)
+#define PF_NT (PF_TB / 8)
+#define PF_EPS 1e-6f
+#define PF_KIND_P8 7
+#define PF_KIND_BF 8
+
+// ───────────────────────────── 워프 GEMM 코어 ─────────────────────────────
+
+// 워프 1개 = 16행 타일(rowtile) × cnt(≤PF_TB) 토큰. xrow_s[i] = i번째 토큰의 x 행 번호(f16 [Mx][K]).
+template <int KIND>
+__device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int rowtile, int K,
+                                             const uint16_t* __restrict__ xh, const int* xrow_s, int cnt,
+                                             float (&acc)[PF_NT][4]) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int nnt = (cnt + 7) >> 3;
+  int xo[PF_NT];
+#pragma unroll
+  for (int nt = 0; nt < PF_NT; ++nt) xo[nt] = xrow_s[min(nt * 8 + g, cnt - 1)] * K;
+  if constexpr (KIND < PF_KIND_P8) {
+    typedef PfTier<KIND> TR;
+    const int tc = K >> 4;
+    const PfStep sa = pf_make_step<KIND>(lane), sb = pf_make_step<KIND>(lane + 32);
+    const __half2 subh = __float2half2_rn((float)(1024 + TR::CFL));
+    const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(wptr) + (size_t)rowtile * tc * TR::W;
+#pragma unroll 2
+    for (int j = 0; j < tc; ++j) {
+      const uint32_t* tile = base + (size_t)j * TR::W;
+      const uint32_t ra = pf_decode_step<KIND>(tile, sa);
+      const uint32_t rb = pf_decode_step<KIND>(tile, sb);
+      const uint32_t a0 = pf_pair_f16(ra, 0x5140u, sub2);
+      const uint32_t a1 = pf_pair_f16(rb, 0x5140u, sub2);
+      const uint32_t a2 = pf_pair_f16(ra, 0x5342u, sub2);
+      const uint32_t a3 = pf_pair_f16(rb, 0x5342u, sub2);
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+          const uint2 b = __ldg(reinterpret_cast<const uint2*>(xh + xo[nt] + j * 16 + 4 * t));
+          pf_mma16(acc[nt], a0, a1, a2, a3, b.x, b.y);
+        }
+      }
+    }
+  } else if constexpr (KIND == PF_KIND_P8) {
+    const __half2 subh = __float2half2_rn(1152.0f);  // 1024 + 128
+    const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
+    const uint8_t* wA = reinterpret_cast<const uint8_t*>(wptr) + (size_t)(rowtile * 16 + g) * K + 16 * t;
+    const uint8_t* wB = wA + (size_t)8 * K;
+    for (int c = 0; c < K; c += 64) {
+      const uint4 va = __ldg(reinterpret_cast<const uint4*>(wA + c));
+      const uint4 vb = __ldg(reinterpret_cast<const uint4*>(wB + c));
+      const uint32_t wav[4] = {va.x, va.y, va.z, va.w};
+      const uint32_t wbv[4] = {vb.x, vb.y, vb.z, vb.w};
+      uint32_t a[4][4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        a[s][0] = pf_pair_f16(wav[s], 0x5140u, sub2);
+        a[s][1] = pf_pair_f16(wbv[s], 0x5140u, sub2);
+        a[s][2] = pf_pair_f16(wav[s], 0x5342u, sub2);
+        a[s][3] = pf_pair_f16(wbv[s], 0x5342u, sub2);
+      }
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+          const uint4* bp = reinterpret_cast<const uint4*>(xh + xo[nt] + c + 16 * t);
+          const uint4 b0 = __ldg(bp), b1 = __ldg(bp + 1);
+          pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
+          pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
+          pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
+          pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+        }
+      }
+    }
+  } else {  // BF16 exact [N][K] (행 우선)
+    const uint16_t* wA = reinterpret_cast<const uint16_t*>(wptr) + (size_t)(rowtile * 16 + g) * K + 16 * t;
+    const uint16_t* wB = wA + (size_t)8 * K;
+    for (int c = 0; c < K; c += 64) {
+      const uint4 va0 = __ldg(reinterpret_cast<const uint4*>(wA + c));
+      const uint4 va1 = __ldg(reinterpret_cast<const uint4*>(wA + c + 8));
+      const uint4 vb0 = __ldg(reinterpret_cast<const uint4*>(wB + c));
+      const uint4 vb1 = __ldg(reinterpret_cast<const uint4*>(wB + c + 8));
+      const uint32_t wav[8] = {va0.x, va0.y, va0.z, va0.w, va1.x, va1.y, va1.z, va1.w};
+      const uint32_t wbv[8] = {vb0.x, vb0.y, vb0.z, vb0.w, vb1.x, vb1.y, vb1.z, vb1.w};
+      uint32_t a[4][4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        a[s][0] = pf_bf16x2_f16x2(wav[2 * s]);
+        a[s][1] = pf_bf16x2_f16x2(wbv[2 * s]);
+        a[s][2] = pf_bf16x2_f16x2(wav[2 * s + 1]);
+        a[s][3] = pf_bf16x2_f16x2(wbv[2 * s + 1]);
+      }
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+          const uint4* bp = reinterpret_cast<const uint4*>(xh + xo[nt] + c + 16 * t);
+          const uint4 b0 = __ldg(bp), b1 = __ldg(bp + 1);
+          pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
+          pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
+          pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
+          pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+        }
+      }
+    }
+  }
+}
+
+// 결과 기록: y[out_s[i]·N + 행] = (acc − frac·Σx[xrow]) · unit·s_row[행]. C 레지스터 = (행 g | g+8) × (토큰 2t | 2t+1).
+template <int KIND>
+__device__ __forceinline__ void pf_store(const float (&acc)[PF_NT][4], int rowtile, int N, float* __restrict__ y,
+                                         const int* xrow_s, const int* out_s, int cnt, const float* __restrict__ sumx,
+                                         const __half* __restrict__ s_row, float unit) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int ra = rowtile * 16 + g, rb = ra + 8;
+  float frac = 0.f, sa = 1.f, sb = 1.f;
+  if constexpr (KIND < PF_KIND_P8) frac = PfTier<KIND>::FRAC;
+  if constexpr (KIND != PF_KIND_BF) {
+    sa = unit * __half2float(__ldg(s_row + ra));
+    sb = unit * __half2float(__ldg(s_row + rb));
+  }
+  const int nnt = (cnt + 7) >> 3;
+#pragma unroll
+  for (int nt = 0; nt < PF_NT; ++nt) {
+    if (nt < nnt) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int i = nt * 8 + 2 * t + c;
+        if (i < cnt) {
+          const float xs = (frac != 0.f) ? __ldg(sumx + xrow_s[i]) : 0.f;
+          const size_t o = (size_t)out_s[i] * N;
+          y[o + ra] = fmaf(-frac, xs, acc[nt][c]) * sa;
+          y[o + rb] = fmaf(-frac, xs, acc[nt][2 + c]) * sb;
+        }
+      }
+    }
+  }
+}
+
+// ───────────────────────────── dense GEMM ─────────────────────────────
+// grid = (ceil(N/64), ceil(M/PF_TB)), block = 128(워프 4개 = 16행 타일 4개). y[M][N].
+#define PF_DENSE(KIND, NAME)                                                                              \
+  extern "C" __global__ void __launch_bounds__(128) pf_gemm_dense_##NAME(                                 \
+      const uint16_t* __restrict__ xh, const float* __restrict__ sumx, const void* __restrict__ w,         \
+      const __half* __restrict__ sr, float unit, float* __restrict__ y, int N, int K, int M) {             \
+    __shared__ int xrow_s[PF_TB];                                                                          \
+    const int m0 = blockIdx.y * PF_TB;                                                                     \
+    const int cnt = min(PF_TB, M - m0);                                                                    \
+    for (int i = threadIdx.x; i < PF_TB; i += 128) xrow_s[i] = m0 + min(i, cnt - 1);                       \
+    __syncthreads();                                                                                       \
+    const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);                                               \
+    if (rowtile * 16 >= N) return;                                                                         \
+    float acc[PF_NT][4];                                                                                   \
+    _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0.f; } \
+    pf_warp_gemm<KIND>(w, rowtile, K, xh, xrow_s, cnt, acc);                                               \
+    pf_store<KIND>(acc, rowtile, N, y, xrow_s, xrow_s, cnt, sumx, sr, unit);                               \
+  }
+PF_DENSE(0, t2)
+PF_DENSE(1, t2p5)
+PF_DENSE(2, t3)
+PF_DENSE(3, t3p5)
+PF_DENSE(4, t4)
+PF_DENSE(5, t5)
+PF_DENSE(6, t6)
+PF_DENSE(7, p8)
+PF_DENSE(8, bf)
+
+// ───────────────────────────── MoE 그룹 GEMM ─────────────────────────────
+// 작업 목록 wl[w] = (전문가, 정렬 위치 시작, 토큰 수 ≤ PF_TB). sorted_slot[p] = 슬롯 번호 s(= 토큰·8 + k).
+// gu_mode=1: x 행 = 토큰(s>>3, 8전문가 공유 입력), 0: x 행 = 슬롯 s(down 입력). 출력 행 = 슬롯 s.
+// grid = (N/64, 최대 작업 수), block = 128.
+extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe(
+    const uint16_t* __restrict__ xh, const float* __restrict__ sumx, const uint64_t* __restrict__ tb_streams,
+    const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier, const float* __restrict__ tb_unit,
+    const int4* __restrict__ wl, const int* __restrict__ nwl, const int* __restrict__ sorted_slot,
+    float* __restrict__ y, int N, int K, int gu_mode) {
+  __shared__ int xrow_s[PF_TB];
+  __shared__ int out_s[PF_TB];
+  const int w = blockIdx.y;
+  if (w >= *nwl) return;
+  const int4 it = wl[w];
+  const int e = it.x, cnt = it.z;
+  for (int i = threadIdx.x; i < PF_TB; i += 128) {
+    const int slot = sorted_slot[it.y + min(i, cnt - 1)];
+    xrow_s[i] = gu_mode ? (slot >> 3) : slot;
+    out_s[i] = slot;
+  }
+  __syncthreads();
+  const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (rowtile * 16 >= N) return;
+  float acc[PF_NT][4];
+#pragma unroll
+  for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0.f; }
+  const void* wp = reinterpret_cast<const void*>(tb_streams[e]);
+  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
+  const float unit = tb_unit[e];
+#define PF_MOE_CASE(T)                                                       \
+  case T:                                                                    \
+    pf_warp_gemm<T>(wp, rowtile, K, xh, xrow_s, cnt, acc);                   \
+    pf_store<T>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit);     \
+    break;
+  switch (tb_tier[e]) {
+    PF_MOE_CASE(0) PF_MOE_CASE(1) PF_MOE_CASE(2) PF_MOE_CASE(3) PF_MOE_CASE(4) PF_MOE_CASE(5)
+    default: pf_warp_gemm<6>(wp, rowtile, K, xh, xrow_s, cnt, acc);
+             pf_store<6>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit); break;
+  }
+#undef PF_MOE_CASE
+}
+
+// ───────────────────────────── 활성 변환 / 보조 ─────────────────────────────
+
+// f32 [M][K] → f16 [M][K] + 행 합(f16 반올림 값 기준, 고정 순서). grid = M, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, float* __restrict__ sumx, int K) {
+  __shared__ float red[8];
+  const size_t row = blockIdx.x;
+  x += row * K;
+  xh += row * K;
+  float s = 0.f;
+  for (int i = threadIdx.x * 4; i < K; i += 1024) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(x + i));
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    s += (fa.x + fa.y) + (fb.x + fb.y);
+    uint2 o;
+    o.x = *reinterpret_cast<const uint32_t*>(&a);
+    o.y = *reinterpret_cast<const uint32_t*>(&b);
+    *reinterpret_cast<uint2*>(xh + i) = o;
+  }
+  s = q4c_block_sum<256>(s, red);
+  if (threadIdx.x == 0 && sumx != nullptr) sumx[row] = s;
+}
+
+// h[i] = f16(silu(g[i])·u[i]). 1차원.
+extern "C" __global__ void __launch_bounds__(256)
+pf_swiglu_f16(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h, int n) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n) {
+    const __half v = __float2half(q4c_silu(g[i]) * u[i]);
+    h[i] = *reinterpret_cast<const uint16_t*>(&v);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+pf_zero_i32(int* __restrict__ p, int n) {
+  for (int i = threadIdx.x; i < n; i += 256) p[i] = 0;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+pf_copy_f32(const float* __restrict__ src, float* __restrict__ dst, int n) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n) dst[i] = src[i];
+}
+
+// ───────────────────────────── 라우터 top-8 / 전문가 정렬 ─────────────────────────────
+
+// 토큰당 워프 1개: softmax + top-8(동점 낮은 인덱스) + 공유 게이트 sigmoid(wsg·x). 기존 `qwen4_moe_router_top8_m_f32`와 같은 수식.
+// grid = ceil(M/8), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_router_top8(const float* __restrict__ x, const uint16_t* __restrict__ wsg, const float* __restrict__ logits,
+               int* __restrict__ top_ids, float* __restrict__ top_w, float* __restrict__ sg_out, int M) {
+  __shared__ float sp[8][256];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int m = blockIdx.x * 8 + warp;
+  if (m >= M) return;
+  const float* lg = logits + (size_t)m * 256;
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = lg[lane * 8 + i];
+    sp[warp][lane * 8 + i] = v;
+    mx = fmaxf(mx, v);
+  }
+  mx = q4c_warp_max(mx);
+  float ex = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float ee = expf(sp[warp][lane * 8 + i] - mx);
+    sp[warp][lane * 8 + i] = ee;
+    ex += ee;
+  }
+  const float sum = q4c_warp_sum(ex);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sp[warp][lane * 8 + i] /= sum;
+  __syncwarp();
+  float sel_p = 0.f, tot = 0.f;
+  int sel_i = 0;
+  for (int r = 0; r < 8; ++r) {
+    float bv = sp[warp][lane * 8];
+    int bi = lane * 8;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      const float c = sp[warp][lane * 8 + i];
+      if (c > bv) { bv = c; bi = lane * 8 + i; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((bi >> 3) == lane) sp[warp][bi] = -1.0f;
+    __syncwarp();
+    if (lane == r) { sel_p = bv; sel_i = bi; }
+    tot += bv;
+  }
+  tot = fmaxf(tot, 6.1035156e-5f);
+  if (lane < 8) {
+    top_ids[m * 8 + lane] = sel_i;
+    top_w[m * 8 + lane] = sel_p / tot;
+  }
+  float a = 0.f;
+  const float* xm = x + (size_t)m * 2048;
+  for (int c = lane; c < 256; c += 32) {
+    float f[8];
+    q4c_ldbf8(wsg + c * 8, f);
+    const float4 xa = __ldg(reinterpret_cast<const float4*>(xm + c * 8)), xb = __ldg(reinterpret_cast<const float4*>(xm + c * 8 + 4));
+    a = fmaf(f[0], xa.x, fmaf(f[1], xa.y, fmaf(f[2], xa.z, fmaf(f[3], xa.w, a))));
+    a = fmaf(f[4], xb.x, fmaf(f[5], xb.y, fmaf(f[6], xb.z, fmaf(f[7], xb.w, a))));
+  }
+  a = q4c_warp_sum(a);
+  if (lane == 0) sg_out[m] = q4c_sigmoid(a);
+}
+
+// 전문가별 슬롯 수 히스토그램. grid = ceil(8M/256), block = 256. cnt[256]는 미리 0.
+extern "C" __global__ void __launch_bounds__(256)
+pf_moe_count(const int* __restrict__ top_ids, int* __restrict__ cnt, int nslots) {
+  const int s = blockIdx.x * 256 + threadIdx.x;
+  if (s < nslots) atomicAdd(cnt + top_ids[s], 1);
+}
+
+// 단일 블록 256스레드(= 전문가). off[e] = 정렬 위치 시작, 작업 목록(전문가당 ceil(cnt/PF_TB) 항목), *nwl = 총 항목 수, cursor = 0.
+extern "C" __global__ void __launch_bounds__(256)
+pf_moe_plan(const int* __restrict__ cnt, int* __restrict__ off, int* __restrict__ cursor, int4* __restrict__ wl,
+            int* __restrict__ nwl) {
+  __shared__ int s1[8], s2[8];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int c = cnt[t];
+  const int nt = (c + PF_TB - 1) / PF_TB;
+  int x = c, y = nt;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int a = __shfl_up_sync(0xffffffffu, x, o), b = __shfl_up_sync(0xffffffffu, y, o);
+    if (lane >= o) { x += a; y += b; }
+  }
+  if (lane == 31) { s1[warp] = x; s2[warp] = y; }
+  __syncthreads();
+  int b1 = 0, b2 = 0, t1 = 0, t2 = 0;
+  for (int w = 0; w < 8; ++w) {
+    if (w < warp) { b1 += s1[w]; b2 += s2[w]; }
+    t1 += s1[w];
+    t2 += s2[w];
+  }
+  const int o1 = x - c + b1, o2 = y - nt + b2;
+  off[t] = o1;
+  cursor[t] = 0;
+  for (int k = 0; k < nt; ++k) wl[o2 + k] = make_int4(t, o1 + k * PF_TB, min(PF_TB, c - k * PF_TB), 0);
+  if (t == 0) *nwl = t2;
+}
+
+// 슬롯을 전문가 순으로 흩뿌린다(전문가 내 순서는 비결정이지만 토큰별 결과는 열 독립이라 영향 없다). grid = ceil(8M/256), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_moe_scatter(const int* __restrict__ top_ids, const int* __restrict__ off, int* __restrict__ cursor,
+               int* __restrict__ sorted_slot, int nslots) {
+  const int s = blockIdx.x * 256 + threadIdx.x;
+  if (s < nslots) {
+    const int e = top_ids[s];
+    sorted_slot[off[e] + atomicAdd(cursor + e, 1)] = s;
+  }
+}
+
+// ───────────────────────────── GDN 청크 ─────────────────────────────
+
+// conv1d(k=4, 인과) + SiLU. 입력 qkv(역회전된 원 입력) [M][8192], 청크 앞 3토큰은 링(위치&15 슬롯)에서 읽는다.
+// grid = (ceil(M/64), 32), block = 256(스레드 = 채널, 64토큰 구간을 순차 처리).
+extern "C" __global__ void __launch_bounds__(256)
+pf_gdn_conv(const float* __restrict__ qkv, const float* __restrict__ ring, const uint16_t* __restrict__ conv_w,
+            const int* __restrict__ meta, float* __restrict__ out, int M) {
+  const int c = blockIdx.y * 256 + threadIdx.x;
+  const int m0 = blockIdx.x * 64, m1 = min(M, m0 + 64);
+  const int pos = meta[0];
+  float h[3];
+#pragma unroll
+  for (int r = 0; r < 3; ++r) {
+    const int idx = m0 - 3 + r;
+    h[r] = idx >= 0 ? qkv[(size_t)idx * 8192 + c] : ring[(size_t)((pos + idx) & 15) * 8192 + c];
+  }
+  const float w0 = q4c_bf16(conv_w, c * 4), w1 = q4c_bf16(conv_w, c * 4 + 1), w2 = q4c_bf16(conv_w, c * 4 + 2),
+              w3 = q4c_bf16(conv_w, c * 4 + 3);
+  for (int m = m0; m < m1; ++m) {
+    const float cur = qkv[(size_t)m * 8192 + c];
+    float a = 0.f;
+    a = fmaf(w0, h[0], a);
+    a = fmaf(w1, h[1], a);
+    a = fmaf(w2, h[2], a);
+    a = fmaf(w3, cur, a);
+    out[(size_t)m * 8192 + c] = q4c_silu(a);
+    h[0] = h[1];
+    h[1] = h[2];
+    h[2] = cur;
+  }
+}
+
+// 청크 마지막 ≤3토큰의 원 입력을 링에 기록한다(conv 커널이 모두 끝난 뒤). grid = (32, 3), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_gdn_ring_commit(const float* __restrict__ qkv, float* __restrict__ ring, const int* __restrict__ meta, int M) {
+  const int m = M - 1 - (int)blockIdx.y;
+  if (m < 0) return;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  ring[(size_t)((meta[0] + m) & 15) * 8192 + c] = qkv[(size_t)m * 8192 + c];
+}
+
+// q/k L2 정규화(+q 1/√128). conv 출력을 제자리 갱신. grid = (16 키헤드, M), block = 128. 기존 verify 커널과 같은 연산 순서.
+extern "C" __global__ void __launch_bounds__(128)
+pf_gdn_norm(float* __restrict__ cv) {
+  __shared__ float red[4];
+  const int kh = blockIdx.x, t = threadIdx.x;
+  float* qp = cv + (size_t)blockIdx.y * 8192 + kh * 128 + t;
+  float* kp = qp + 2048;
+  float q = *qp, k = *kp;
+  const float qs = q4c_block_sum<128>(q * q, red);
+  const float ks = q4c_block_sum<128>(k * k, red);
+  q = q * (1.0f / sqrtf(qs + PF_EPS));
+  q = q * (1.0f / sqrtf(128.0f));
+  k = k * (1.0f / sqrtf(ks + PF_EPS));
+  *qp = q;
+  *kp = k;
+}
+
+// 델타 규칙 점화식. V-헤드 h 블록 1개(256스레드)가 청크 전체 토큰을 16개씩 smem에 올려 순차 처리한다(상태 S는 레지스터).
+// 상태 S(전역)는 청크 끝 상태로 제자리 갱신한다. o 출력 [M][4096]. grid = 32, block = 256.
+#define PF_GT 16
+extern "C" __global__ void __launch_bounds__(256)
+pf_gdn_rec(const float* __restrict__ cv, const float* __restrict__ ab_a, const float* __restrict__ ab_b,
+           const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias, float* __restrict__ S,
+           float* __restrict__ o_out, int M) {
+  __shared__ __align__(16) float sq[PF_GT][128], sk[PF_GT][128], sv[PF_GT][128], so[PF_GT][128];
+  __shared__ float sdec[PF_GT], sbet[PF_GT];
+  const int h = blockIdx.x, kh = h >> 1;
+  const int t = threadIdx.x;
+  const int vi = t >> 1, half = t & 1;
+  float* Sh = S + (size_t)h * 16384;
+  float srow[64];
+#pragma unroll
+  for (int kc = 0; kc < 16; ++kc) {
+    const float4 s4 = *reinterpret_cast<const float4*>(Sh + (half * 16 + kc) * 512 + vi * 4);
+    srow[kc * 4 + 0] = s4.x; srow[kc * 4 + 1] = s4.y; srow[kc * 4 + 2] = s4.z; srow[kc * 4 + 3] = s4.w;
+  }
+  const float alog = q4c_bf16(a_log, h), dtb = q4c_bf16(dt_bias, h);
+  for (int m0 = 0; m0 < M; m0 += PF_GT) {
+    const int tn = min(PF_GT, M - m0);
+    __syncthreads();
+    for (int idx = t; idx < tn * 128; idx += 256) {
+      const int m = idx >> 7, d = idx & 127;
+      const float* row = cv + (size_t)(m0 + m) * 8192;
+      sq[m][d] = row[kh * 128 + d];
+      sk[m][d] = row[2048 + kh * 128 + d];
+      sv[m][d] = row[4096 + h * 128 + d];
+    }
+    if (t < tn) {
+      const float a_v = ab_a[(size_t)(m0 + t) * 32 + h], b_v = ab_b[(size_t)(m0 + t) * 32 + h];
+      const float sp_in = a_v + dtb;
+      const float softplus = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+      const float g = -expf(alog) * softplus;
+      sdec[t] = expf(g);
+      sbet[t] = q4c_sigmoid(b_v);
+    }
+    __syncthreads();
+    for (int m = 0; m < tn; ++m) {
+      const float decay = sdec[m], beta = sbet[m];
+#pragma unroll
+      for (int i = 0; i < 64; ++i) srow[i] *= decay;
+      float kv = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < 16; ++kc) {
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(half * 16 + kc) * 4]);
+        kv = fmaf(srow[kc * 4 + 0], k4.x, kv);
+        kv = fmaf(srow[kc * 4 + 1], k4.y, kv);
+        kv = fmaf(srow[kc * 4 + 2], k4.z, kv);
+        kv = fmaf(srow[kc * 4 + 3], k4.w, kv);
+      }
+      kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+      const float d = (sv[m][vi] - kv) * beta;
+      float o = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < 16; ++kc) {
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(half * 16 + kc) * 4]);
+        const float4 q4 = *reinterpret_cast<const float4*>(&sq[m][(half * 16 + kc) * 4]);
+        float4 n;
+        n.x = fmaf(d, k4.x, srow[kc * 4 + 0]);
+        n.y = fmaf(d, k4.y, srow[kc * 4 + 1]);
+        n.z = fmaf(d, k4.z, srow[kc * 4 + 2]);
+        n.w = fmaf(d, k4.w, srow[kc * 4 + 3]);
+        o = fmaf(n.x, q4.x, o);
+        o = fmaf(n.y, q4.y, o);
+        o = fmaf(n.z, q4.z, o);
+        o = fmaf(n.w, q4.w, o);
+        srow[kc * 4 + 0] = n.x; srow[kc * 4 + 1] = n.y; srow[kc * 4 + 2] = n.z; srow[kc * 4 + 3] = n.w;
+      }
+      o += __shfl_xor_sync(0xffffffffu, o, 1);
+      if (half == 0) so[m][vi] = o;
+    }
+    __syncthreads();
+    for (int idx = t; idx < tn * 128; idx += 256) {
+      const int m = idx >> 7, d = idx & 127;
+      o_out[(size_t)(m0 + m) * 4096 + h * 128 + d] = so[m][d];
+    }
+  }
+#pragma unroll
+  for (int kc = 0; kc < 16; ++kc) {
+    float4 n;
+    n.x = srow[kc * 4 + 0]; n.y = srow[kc * 4 + 1]; n.z = srow[kc * 4 + 2]; n.w = srow[kc * 4 + 3];
+    *reinterpret_cast<float4*>(Sh + (half * 16 + kc) * 512 + vi * 4) = n;
+  }
+}
+
+// 게이트 RMSNorm × sigmoid(z). grid = (32, M), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+pf_gdn_gate(const float* __restrict__ o_in, const float* __restrict__ z, const uint16_t* __restrict__ norm_w,
+            float* __restrict__ gated) {
+  __shared__ float red[4];
+  const int h = blockIdx.x, vi = threadIdx.x;
+  const size_t i = (size_t)blockIdx.y * 4096 + h * 128 + vi;
+  const float ov = o_in[i];
+  const float ss = q4c_block_sum<128>(ov * ov, red);
+  const float inv = 1.0f / sqrtf(ss / 128.0f + PF_EPS);
+  gated[i] = ov * inv * q4c_bf16(norm_w, vi) * q4c_sigmoid(z[i]);
+}

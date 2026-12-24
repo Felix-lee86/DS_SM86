@@ -29,6 +29,7 @@ pub mod gpu_worker;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
 pub mod ops_ref;
+pub mod qwen4_chunk_prefill;
 pub mod qwen4_dflash;
 pub mod qwen4_dflash_ref;
 pub mod qwen4_fitq_gpu;

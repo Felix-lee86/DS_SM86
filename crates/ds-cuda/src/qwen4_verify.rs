@@ -478,6 +478,16 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { self.lay.launch("qwen4_argmax_final_f32", [m as u32, 1, 1], 256, 0, &self.stream, &mut p) }
     }
 
+    /// 청크 프리필 마무리: 청크 마지막 행(잔차 `res_row`, 대기 중인 MoE 출력 `blk_row`, inject `inj_row`)을 검증창 행 0으로 복사하고
+    /// head(최종 믹서·lm_head·KO-Gate·argmax)를 M=1로 실행한다. 결과는 `read_verify_tokens(1)`/`read_verify_logits(1)`로 읽는다.
+    pub(crate) fn head_last_row(&self, res_row: u64, blk_row: u64, inj_row: u64) -> Result<(), String> {
+        let v = &self.v8.b;
+        self.drv.memcpy_dtod_async_at(v.res, res_row, WIDE * 4, &self.stream).map_err(s)?;
+        self.drv.memcpy_dtod_async_at(v.blk_moe, blk_row, D * 4, &self.stream).map_err(s)?;
+        self.drv.memcpy_dtod_async_at(v.inj_m, inj_row, 16, &self.stream).map_err(s)?;
+        self.head_m(Some(Pend { blk: v.blk_moe, inj: v.inj_m, osign: 0 }), 1)
+    }
+
     /// 검증창 한 번(토큰 M개)의 전 과정을 스트림에 쌓는다(이거·캡처 공통).
     fn enqueue_m(&self, m: usize, stop: Option<(usize, u32)>) -> Result<(), String> {
         let v = &self.v8.b;
