@@ -124,6 +124,7 @@ pub struct ChunkPrefill<'e, 'd> {
     hl: u32,
     cb: Option<CublasF16>,
     moe2: bool,
+    attn_tc: bool,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -257,6 +258,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             hl,
             cb,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
+            attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
     }
@@ -507,7 +509,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.tick("qsa_idx")?;
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
         let mut p = kargs![qi, gi_, kq, vq, meta, sel, out];
-        unsafe { self.qk.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+        if self.attn_tc {
+            unsafe { self.pf.launch("pf_attn_tc", [2, m as u32, 1], 128, 0, st, &mut p)? };
+        } else {
+            unsafe { self.qk.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+        }
         self.tick("attn_core")?;
         self.rot_in2048(b.attn_out, a.o_proj.sign_in, b.attn_rot, 4096, m)?;
         self.cvt(b.attn_rot, b.xh_big, b.xl_big, b.sumx_big, 4096, m, 2)?;
