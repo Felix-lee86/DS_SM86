@@ -1072,8 +1072,11 @@ __device__ __forceinline__ void q4_moe_gemv_m_body(const float* __restrict__ x, 
   }
 }
 
+#ifndef Q4_MOE_M_MINB
+#define Q4_MOE_M_MINB 4  // 레지스터 ≤ 128 → SM당 16워프 상주(메모리 지연 은닉에 필요한 비행 중 바이트 확보)
+#endif
 #define Q4_MOE_GEMV_M(NAME, SHARED, NW)                                                                      \
-  extern "C" __global__ void __launch_bounds__(NW * 32, 1) qwen4_moe_gemv_m_##NAME##_w##NW(                  \
+  extern "C" __global__ void __launch_bounds__(NW * 32, Q4_MOE_M_MINB) qwen4_moe_gemv_m_##NAME##_w##NW(                  \
       const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,                                 \
       const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier,                           \
       const float* __restrict__ tb_unit, const int* __restrict__ uids, const unsigned int* __restrict__ umask, \
