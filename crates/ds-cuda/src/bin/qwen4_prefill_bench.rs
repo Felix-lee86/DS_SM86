@@ -105,6 +105,8 @@ fn acc(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32]) -> Result<(), S
     // 2) 창 프리필
     let pf = exec.prefill_windows(ids, dr, true)?;
     println!("창 프리필: {:.2}s ({:.1} tok/s, {} 창) next {}", pf.seconds, ids.len() as f64 / pf.seconds, pf.windows, pf.next);
+    let hash = |v: &[f32]| v.iter().fold(0u64, |h, x| h.rotate_left(5) ^ x.to_bits() as u64);
+    println!("로짓 해시(런 간 결정성 확인) AR {:016x} 창 {:016x}", hash(&ar_logits), hash(&pf.last_logits));
     let c = cos(&pf.last_logits, &ar_logits);
     let (tw, ta) = (top_k(&pf.last_logits, 10), top_k(&ar_logits, 10));
     let top1 = tw[0].0 == ta[0].0;

@@ -124,22 +124,49 @@ __device__ __forceinline__ uint32_t q4q_okey(float f) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);  // 오름차순 단조 변환
 }
 
-// 쿼리 행마다 점수 상위 512블록의 인덱스를 sel[row][512]에 쓴다(동점은 낮은 인덱스 우선: 참조 정렬과 같은 집합).
+// 블록(1024스레드) 배타 prefix 합. `sm`은 32 int. 결과는 결정적이다(워프 shuffle 스캔 + 워프 합계 스캔).
+__device__ __forceinline__ int q4q_excl_scan(int v, int* sm) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  if (lane == 31) sm[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    const int w = sm[lane];
+    int z = w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int y = __shfl_up_sync(0xffffffffu, z, o);
+      if (lane >= o) z += y;
+    }
+    sm[lane] = z - w;
+  }
+  __syncthreads();
+  const int r = x - v + sm[warp];
+  __syncthreads();  // sm 재사용 보호
+  return r;
+}
+
+// 쿼리 행마다 점수 상위 512블록의 인덱스를 **오름차순**으로 sel[row][512]에 쓴다(동점은 낮은 인덱스 우선: 참조 정렬과 같은 집합).
 // 8비트 radix select 4패스로 K번째 키 T를 구하고, T 초과는 전부, T와 같은 것은 앞에서부터 r개를 취한다.
-// grid = M, block = 1024.
+// 출력 순서가 결정적(인덱스 오름차순)이라 어텐션 합산 순서가 실행·경로(AR/창)와 무관하다. grid = M, block = 1024.
 extern "C" __global__ void __launch_bounds__(1024)
 qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ meta, int* __restrict__ sel, int stride) {
   __shared__ int hist[256];
   __shared__ uint32_t s_want, s_mask;
-  __shared__ int s_krem, s_gt;
-  __shared__ int s_eq[1024];
+  __shared__ int s_krem;
+  __shared__ int s_scan[32];
   const int row = blockIdx.x, t = threadIdx.x;
   const int p = meta[0] + row;
   if (p + 1 <= Q4Q_DENSE_MAX) return;
   const int nvis = (p + 1) >> 2;
   const float* sc = scores + (size_t)row * stride;
   int* out = sel + (size_t)row * Q4Q_TOPK;
-  if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; s_gt = 0; }
+  if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
   __syncthreads();
   for (int shift = 24; shift >= 0; shift -= 8) {
     if (t < 256) hist[t] = 0;
@@ -164,29 +191,24 @@ qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ m
     __syncthreads();
   }
   const uint32_t T = s_want;
-  const int r = s_krem;            // T와 같은 키 중 취할 개수
-  const int gt_total = Q4Q_TOPK - r;
+  const int r = s_krem;  // T와 같은 키 중 취할 개수
   const int S = (nvis + 1023) / 1024;
   const int lo = t * S, hi = min(nvis, lo + S);
   int eqc = 0;
   for (int i = lo; i < hi; ++i) eqc += (q4q_okey(sc[i]) == T);
-  s_eq[t] = eqc;
-  __syncthreads();
-  if (t == 0) {
-    int acc = 0;
-    for (int j = 0; j < 1024; ++j) { const int c = s_eq[j]; s_eq[j] = acc; acc += c; }
-  }
-  __syncthreads();
-  int eqrank = s_eq[t];
+  const int eq_pre = q4q_excl_scan(eqc, s_scan);
+  int rank = eq_pre, selc = 0;
   for (int i = lo; i < hi; ++i) {
     const uint32_t k = q4q_okey(sc[i]);
-    if (k > T) {
-      const int s = atomicAdd(&s_gt, 1);
-      out[s] = i;
-    } else if (k == T) {
-      if (eqrank < r) out[gt_total + eqrank] = i;
-      ++eqrank;
-    }
+    if (k > T) ++selc;
+    else if (k == T) { if (rank < r) ++selc; ++rank; }
+  }
+  int w = q4q_excl_scan(selc, s_scan);
+  rank = eq_pre;
+  for (int i = lo; i < hi; ++i) {
+    const uint32_t k = q4q_okey(sc[i]);
+    if (k > T) out[w++] = i;
+    else if (k == T) { if (rank < r) out[w++] = i; ++rank; }
   }
 }
 
