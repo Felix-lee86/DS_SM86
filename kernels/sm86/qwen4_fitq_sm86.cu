@@ -364,7 +364,7 @@ __device__ __forceinline__ void q4_gemv_tier_rows(const float* __restrict__ x, c
 #pragma unroll
   for (int m = 0; m < 8; ++m) { accA[m] = 0.f; accB[m] = 0.f; xsum[m] = 0.f; }
   const uint32_t* base = streams + (size_t)blk * tc * TR::W;
-#pragma unroll 2
+#pragma unroll 4
   for (int j = warp; j < tc; j += NW) {
     const uint32_t* tile = base + (size_t)j * TR::W;
     const uint32_t ra = q4_decode_step<T>(tile, sa);
