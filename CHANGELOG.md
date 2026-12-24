@@ -8,6 +8,13 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [2.1.3] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
+
+### 수정 (Fixed)
+- **Docker 환경 `libcublas.so.12` 미로드 프리필 4.2배 저하 근본 해결**: `crates/ds-cuda/src/cublas_bf16.rs`가 상대 이름 `"libcublas.so.12"`만 `dlopen`하던 문제를 수정해 표준 CUDA 경로(`/usr/local/cuda/lib64`, `/usr/local/cuda/targets/x86_64-linux/lib`, `/usr/lib/x86_64-linux-gnu`, CUDA 12/13 경로)를 순서대로 자동 탐색합니다. `DS_CUBLAS_PATH` 최우선, `CUDA_HOME`/`CUDA_PATH` 환경변수 기반 경로(Windows `%CUDA_PATH%\bin\cublas64_12.dll`)도 함께 탐색합니다.
+- **cuBLAS 로드 가시성·진단 강화**: 로드 성공 시 최초 1회 `[cublas] 활성: <경로>`를 출력하고, 모든 후보 실패 시 `[cublas] 경고: libcublas.so.12 로드 실패 → 프리필 저속 폴백`(마지막 오류 + `DS_CUBLAS_PATH` 설정 가이드)을 출력합니다. `/health` JSON에 `"cublas": true/false` 필드를 추가했습니다.
+- **성능 회복**: `LD_LIBRARY_PATH` 미설정 Docker에서 cuBLAS INT8 프리필이 조용히 꺼져 `736 tok/s`로 저하되던 문제가 해소되어 `3,000+ tok/s` 고속 프리필을 회복합니다.
+
 ## [2.1.2] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
 
 ### 수정 (Fixed)

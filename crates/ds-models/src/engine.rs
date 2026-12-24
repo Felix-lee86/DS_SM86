@@ -1211,6 +1211,13 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 사용 가능 여부.
+    pub fn cublas_available(&self) -> bool {
+        self.muse_gpu
+            .as_ref()
+            .is_some_and(|state| state.session.cublas_available())
+    }
+
     /// VRAM 가중치가 실제로 적재되었는지 여부.
     pub fn weights_loaded(&self) -> bool {
         self.muse_gpu

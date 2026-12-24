@@ -3213,6 +3213,11 @@ impl<'a> MuseGpuSession<'a> {
                 .contains(&rows)
     }
 
+    /// cuBLAS BF16/INT8 프리필 래퍼가 로드되어 사용 가능한지 여부.
+    pub fn cublas_available(&self) -> bool {
+        self.cublas_bf16.is_some()
+    }
+
     /// 현재 세션의 프리필 청크 상한.
     ///
     /// FITQ 모드는 기본 1024행(`DS_FITQ_PREFILL_ROWS`로 32..=2048 조정 가능)으로

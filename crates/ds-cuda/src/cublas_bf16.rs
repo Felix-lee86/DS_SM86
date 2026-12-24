@@ -6,9 +6,101 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 
 pub const CUBLAS_BF16_LIB_LINUX: &str = "libcublas.so.12";
 pub const CUBLAS_BF16_LIB_WINDOWS: &str = "cublas64_12.dll";
+
+/// 실제로 로드에 성공한 라이브러리 경로(미로드 시 `None`).
+static LOADED_PATH: OnceLock<String> = OnceLock::new();
+/// 전체 후보 실패 경고를 프로세스당 1회만 출력한다.
+static FAILURE_WARNED: OnceLock<()> = OnceLock::new();
+
+/// Linux 표준 CUDA 경로(`.so.12` 우선, CUDA 13 환경은 `.so.13`/무버전 폴백).
+/// `DS_CUBLAS_PATH` 지정 시 최우선, `CUDA_HOME`/`CUDA_PATH` 기반 경로도 탐색한다.
+pub fn cublas_library_candidates() -> Vec<String> {
+    let ds_path = std::env::var("DS_CUBLAS_PATH").ok();
+    let cuda_home = std::env::var("CUDA_HOME").ok();
+    let cuda_path = std::env::var("CUDA_PATH").ok();
+    cublas_library_candidates_from(ds_path.as_deref(), cuda_home.as_deref(), cuda_path.as_deref())
+}
+
+/// 환경변수 값을 명시적으로 받는 후보 목록 생성기(단위 테스트용).
+pub fn cublas_library_candidates_from(
+    ds_cublas_path: Option<&str>,
+    cuda_home: Option<&str>,
+    cuda_path: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    fn push(out: &mut Vec<String>, path: String) {
+        if !path.is_empty() && !out.iter().any(|p| p == &path) {
+            out.push(path);
+        }
+    }
+    if let Some(path) = ds_cublas_path.map(str::trim).filter(|p| !p.is_empty()) {
+        push(&mut out, path.to_string());
+    }
+    let env_roots: Vec<&str> = [cuda_home, cuda_path]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    #[cfg(target_os = "windows")]
+    {
+        for root in &env_roots {
+            push(&mut out, format!("{root}\\bin\\{CUBLAS_BF16_LIB_WINDOWS}"));
+        }
+        push(&mut out, CUBLAS_BF16_LIB_WINDOWS.to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for root in &env_roots {
+            let root = root.trim_end_matches('/');
+            for rel in [
+                "lib64/libcublas.so.12",
+                "targets/x86_64-linux/lib/libcublas.so.12",
+                "lib64/libcublas.so.13",
+                "targets/x86_64-linux/lib/libcublas.so.13",
+            ] {
+                push(&mut out, format!("{root}/{rel}"));
+            }
+        }
+        for path in [
+            "libcublas.so.12",
+            "/usr/local/cuda/lib64/libcublas.so.12",
+            "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.12",
+            "/usr/local/cuda-12/lib64/libcublas.so.12",
+            "/usr/local/cuda-12.6/targets/x86_64-linux/lib/libcublas.so.12",
+            "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublas.so.12",
+            "/usr/lib/x86_64-linux-gnu/libcublas.so.12",
+        ] {
+            push(&mut out, path.to_string());
+        }
+        // CUDA 13 컨테이너(예: strata-opt:sm86)처럼 `.so.12`가 없는 환경 대비 폴백.
+        for path in [
+            "libcublas.so.13",
+            "/usr/local/cuda/lib64/libcublas.so.13",
+            "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13",
+            "/usr/local/cuda-13/lib64/libcublas.so.13",
+            "/usr/local/cuda-13.0/lib64/libcublas.so.13",
+            "/usr/local/cuda-13.0/targets/x86_64-linux/lib/libcublas.so.13",
+            "/usr/lib/x86_64-linux-gnu/libcublas.so.13",
+            "libcublas.so",
+            "/usr/local/cuda/lib64/libcublas.so",
+            "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so",
+            "/usr/lib/x86_64-linux-gnu/libcublas.so",
+        ] {
+            push(&mut out, path.to_string());
+        }
+    }
+    out
+}
+
+/// 프로세스에서 실제로 로드된 cuBLAS 경로(로드 전/실패 시 `None`).
+pub fn loaded_path() -> Option<&'static str> {
+    LOADED_PATH.get().map(String::as_str)
+}
 
 const CUDA_R_16BF: i32 = 14;
 const CUDA_R_32F: i32 = 0;
@@ -120,7 +212,29 @@ impl CublasBf16 {
     }
 
     pub fn load() -> Result<Self, CublasBf16Error> {
-        Self::load_from(Self::default_library_name())
+        let candidates = cublas_library_candidates();
+        let mut last_error: Option<CublasBf16Error> = None;
+        for candidate in &candidates {
+            match Self::load_from(candidate) {
+                Ok(library) => {
+                    LOADED_PATH.get_or_init(|| {
+                        eprintln!("[cublas] 활성: {candidate}");
+                        candidate.clone()
+                    });
+                    return Ok(library);
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        let last_error = last_error.unwrap_or_else(|| {
+            CublasBf16Error::LibraryUnavailable("cuBLAS 후보 경로 없음".to_string())
+        });
+        FAILURE_WARNED.get_or_init(|| {
+            eprintln!(
+                "[cublas] 경고: libcublas.so.12 로드 실패 → 프리필 저속 폴백 (마지막 오류: {last_error}). 해결: DS_CUBLAS_PATH=/실제경로/libcublas.so.12 설정 후 재기동"
+            );
+        });
+        Err(last_error)
     }
 
     pub fn load_from(library_name: &str) -> Result<Self, CublasBf16Error> {
@@ -431,5 +545,63 @@ mod tests {
             Err(other) => panic!("예상치 못한 에러: {other:?}"),
             Ok(_) => panic!("존재하지 않는 라이브러리가 로드되었습니다"),
         }
+    }
+
+    #[test]
+    fn cublas_candidates_keep_order_and_cuda_env_paths() {
+        let plain = cublas_library_candidates_from(None, None, None);
+        if cfg!(target_os = "windows") {
+            assert_eq!(plain.first().map(String::as_str), Some(CUBLAS_BF16_LIB_WINDOWS));
+        } else {
+            let expected = [
+                "libcublas.so.12",
+                "/usr/local/cuda/lib64/libcublas.so.12",
+                "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.12",
+                "/usr/local/cuda-12/lib64/libcublas.so.12",
+                "/usr/local/cuda-12.6/targets/x86_64-linux/lib/libcublas.so.12",
+                "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublas.so.12",
+                "/usr/lib/x86_64-linux-gnu/libcublas.so.12",
+            ];
+            assert_eq!(&plain[..expected.len()], &expected);
+            assert!(plain.contains(&"/usr/local/cuda/lib64/libcublas.so.13".to_string()));
+        }
+
+        let with_home = cublas_library_candidates_from(
+            Some("/opt/custom/libcublas.so.12"),
+            Some("/opt/cuda-home"),
+            None,
+        );
+        assert_eq!(with_home.first().map(String::as_str), Some("/opt/custom/libcublas.so.12"));
+        let with_path = cublas_library_candidates_from(None, None, Some("/opt/cuda-path"));
+        if cfg!(target_os = "windows") {
+            assert!(with_home.contains(&"/opt/cuda-home\\bin\\cublas64_12.dll".to_string()));
+            assert!(with_path.contains(&"/opt/cuda-path\\bin\\cublas64_12.dll".to_string()));
+        } else {
+            assert!(with_home.contains(&"/opt/cuda-home/lib64/libcublas.so.12".to_string()));
+            assert!(with_home.contains(
+                &"/opt/cuda-home/targets/x86_64-linux/lib/libcublas.so.12".to_string()
+            ));
+            assert!(with_path.contains(&"/opt/cuda-path/lib64/libcublas.so.12".to_string()));
+            assert!(with_path.contains(
+                &"/opt/cuda-path/targets/x86_64-linux/lib/libcublas.so.12".to_string()
+            ));
+        }
+    }
+
+    #[test]
+    fn ds_cublas_path_env_has_highest_priority() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("DS_CUBLAS_PATH");
+        std::env::set_var("DS_CUBLAS_PATH", "/tmp/ds-custom/libcublas.so.12");
+        let candidates = cublas_library_candidates();
+        match prev {
+            Some(value) => std::env::set_var("DS_CUBLAS_PATH", value),
+            None => std::env::remove_var("DS_CUBLAS_PATH"),
+        }
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("/tmp/ds-custom/libcublas.so.12")
+        );
     }
 }

@@ -3,7 +3,11 @@
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.1.2`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.2) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.1.3`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.3) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.3 패치 요약
+
+- **Docker 환경 cuBLAS 자동 탐색·프리필 저하 근본 해결**: `libcublas.so.12` 로드 시 표준 CUDA 경로(`/usr/local/cuda/lib64`, `targets/x86_64-linux/lib`, `/usr/lib/x86_64-linux-gnu`, CUDA 13 폴백)를 순서대로 탐색하고 `DS_CUBLAS_PATH`·`CUDA_HOME`/`CUDA_PATH`를 지원합니다. 로드 성공 경로(`[cublas] 활성`), 실패 경고 가이드, `/health` `"cublas": true/false` 노출을 추가해 `LD_LIBRARY_PATH` 미설정 Docker에서 `736 tok/s`로 저하되던 프리필을 `3,000+ tok/s`로 회복했습니다.
 
 ### v2.1.2 패치 요약
 
@@ -27,6 +31,24 @@
 | **1K 단문 6종 (P1/P2/P3 + Spark 3종)** | — | 비트 동일 | `round_ms` 회귀 0 |
 
 > 알려진 이슈: `DS_FA2_SPARSE_TOPK=64` 장문 스파스 프리필의 중간 바늘 누락은 `v2.1.1`에서 해결되었습니다.
+
+---
+
+## 빌드·기동 후 필수 확인 체크리스트 (사람 & AI 에이전트 공용)
+
+1. **반드시 `/health`에서 `"ready": true`와 함께 `"cublas": true`를 확인**합니다:
+   ```bash
+   curl -s http://127.0.0.1:8096/health
+   # 기대: {"ready":true,...,"cublas":true,...}
+   ```
+2. **`"cublas": false`면 프리필 속도가 약 4배 저하됩니다**(`~3,100 → ~736 tok/s`). 이 경우 시스템의 실제 `libcublas.so.12`(Windows: `cublas64_12.dll`) 경로를 찾아 **`DS_CUBLAS_PATH`** 또는 `LD_LIBRARY_PATH`를 지정한 뒤 재기동하고, `"cublas": true` 및 프리필 스모크(15K 콜드 기준 `prefill_tps >= 2,500 tok/s`)를 반드시 확인하세요.
+   ```bash
+   # Linux 예시
+   docker run -e DS_CUBLAS_PATH=/usr/local/cuda/lib64/libcublas.so.12 ... strata-opt:sm86
+   # 또는
+   docker run -e LD_LIBRARY_PATH=/usr/local/cuda/lib64 ... strata-opt:sm86
+   ```
+3. 기동 로그에서 `[cublas] 활성: <경로>`를 확인합니다. 실패 시 `[cublas] 경고: libcublas.so.12 로드 실패 → 프리필 저속 폴백`과 함께 `DS_CUBLAS_PATH` 설정 가이드가 출력됩니다.
 
 ---
 
@@ -255,6 +277,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 |---|---|---|
 | `DS_REQUIRE_GPU` / `--require-gpu` | `0` | `1`/`true`/`on`이면 GPU 초기화·가중치 적재 실패 시 `cpu_sim` 폴백 없이 즉시 종료 |
 | `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
+| `DS_CUBLAS_PATH` | 자동 탐색 | **런타임** cuBLAS 라이브러리 절대 경로 최우선 지정(예: `/usr/local/cuda/lib64/libcublas.so.12`); 미지정 시 표준 CUDA 경로·`CUDA_HOME`/`CUDA_PATH` 자동 탐색 |
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
 | `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |

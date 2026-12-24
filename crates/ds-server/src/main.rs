@@ -173,6 +173,8 @@ struct ServerInner {
     pack_info: Option<LoadedPackInfo>,
     weights_loaded: bool,
     vram_weights_bytes: u64,
+    /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 로드 여부.
+    cublas_available: bool,
     /// GPU 초기화/가중치 적재 실패 원문.
     gpu_error: Option<String>,
     /// 실모델(.fitq) 경로가 지정됐는데 GPU 적재에 실패한 상태(가짜 정상 서버 방지).
@@ -237,6 +239,7 @@ impl AppState {
         let pack_info = engine.pack_info().cloned();
         let weights_loaded = engine.weights_loaded();
         let vram_weights_bytes = engine.vram_weights_bytes();
+        let cublas_available = engine.cublas_available();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
         let degraded = is_fitq_model_path(cfg.model_path.as_deref())
             && !weights_loaded
@@ -255,6 +258,7 @@ impl AppState {
                 pack_info,
                 weights_loaded,
                 vram_weights_bytes,
+                cublas_available,
                 gpu_error,
                 degraded,
                 vision_max_tokens,
@@ -835,6 +839,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "pack_total_bytes": pack_total_bytes,
         "weights_loaded": state.inner.weights_loaded,
         "vram_weights_bytes": state.inner.vram_weights_bytes,
+        "cublas": state.inner.cublas_available,
         "gpu_name": gpu.as_ref().map(|g| g.name.clone()),
         "gpu_error": state.inner.gpu_error,
         "vram_total_bytes": gpu.as_ref().map(|g| g.total_bytes),
@@ -2097,6 +2102,7 @@ mod tests {
         assert!(res.contains("\"status\":\"ok\""));
         assert!(res.contains("\"ready\":true"));
         assert!(res.contains("muse-glimmer-1.5"));
+        assert!(res.contains("\"cublas\":false"));
     }
 
     #[tokio::test]
