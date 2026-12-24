@@ -1,22 +1,26 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-2: 청크 프리필)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-3A: 호스트 병렬화·HC f16 융합·실값 언팩)
 
 ## 1. 현재 상태
-- **완료**: 청크 프리필 엔진(`qwen4_chunk_prefill.rs` + `kernels/sm86/qwen4_prefill_sm86.cu`/`qwen4_pf_decode.cuh` + `qwen4_cublas.rs`). 실측(M=2048, DFlash2 적재): 32K 3,988 / 128K 3,842 / 256K 3,518 tok/s(Before 636/595/546, Seppia 8,746/8,131/7,287 → **미돌파 0.46~0.48×**), 피크 VRAM 256K 22,837 MiB(≤23,000), 3바늘 NIAH 3/3(32K/128K/256K), AR==Spec(32K), qwen4_* 188함수 stack/spill 0 B, 로컬 cargo test PASS·서버 ds-server 빌드 PASS.
-- 상세 리포트: `reports/2026-12-25-qwen4-chunk-prefill-2b2.md`. 실행: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen|dbg|dbg2} --ids-file F --chunk 2048 [--spec]`.
-- 환경변수: `PF_HL`(1=bf16 exact·라우터, 2=dense, 4=MoE hi/lo, 기본 0), `PF_CUBLAS/PF_MOE2/PF_ATTN_TC/PF_SCORE_TC/PF_REC2`(=0이면 구 커널), `PF_PROFILE=1`(단계별 시간).
+- **완료**: 32K M=2048(DFlash2) **4,394.5 tok/s**(기존 4,006.3, +9.7%), 256K 3,637.8 tok/s·VRAM **22,824 MiB(≤23,000)**. 호스트 입력 준비 8스레드 **9.2 µs/tok**(기존 58.6; PF_PROFILE tick 61.7→10.4, 1스레드 폴백 `PF_HOST_THREADS=1`).
+- HC 직접 f16 융합 `pf_hc_norm_rht_f16`(hc 45.3→33.9 µs/tok, 목표 ≤20은 미달) + dense 실값 f16 언팩 `pf_dequant_real_t2..t6`/`p8_real`로 `pf_epilogue` 제거(기본 `PF_FUSED_DEQUANT=1`, 폴백 `0`). `PF_HC_FUSE=0` 폴백.
+- `qwen4_cublas.rs::gemm_f16_nt_acc16`(`CUBLAS_COMPUTE_16F`) 추가(기존 `gemm_i8_nt` 유지). 실측 속도 -2.7%·4K cos 0.9982→0.9916 → **기본 off**(`PF_ACC16=1` opt-in).
+- 정확도: **32K NIAH 3/3 PASS**, 1K/2.1K/4K(자연 ids) cos 0.9953/0.9956/0.9982 Top-1 전부 일치(기존 0.9921/0.9979/0.9893). `PF_HC_FUSE=1`은 `0`과 비트 동일.
+- FITQ 전수 스캔: t4/t5/t6/t3p5/plain8/int8row는 ±127 이내, **t2/t2p5/t3는 -126..+129(+127 초과 2)** → INT8 전 재중심화 필요. `unit·s_row` 최소 3.52e-4(subnormal 행 0).
+- 게이트: cubins 14개/330함수 spill 0·`qwen4_*` 198함수 stack/spill 0, 로컬 cargo test PASS, 서버 ds-server build PASS.
+- 상세: `reports/2026-12-25-qwen4-chunk-prefill-2b3a.md`. 실행: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen|dbg} --chunk 2048 [--ids-file F] [--spec]`.
 
 ## 2. 확정된 결정
-- dense는 f16 언팩+cublasGemmEx(수제 GEMM 13~19 TFLOPS 폐기). MoE는 smem cp.async 3단 + 레지스터 디코드(37 TFLOPS @M=2048).
-- 텐서코어 fp32 누산은 절단 편향 → mma 8~16개마다 fp32 플러시 필수. 청크 크기와 무관하게 결과 비트 동일(결정적).
-- 청크 스크래치는 FP16 KV 미사용 ks/vs 영역에 얹고 y_gu/y_dn은 별칭(M=2048 256K 22,837 MiB).
-- 기본 모드(HL=0) 속도 우선: 4K QSA cos 0.989(Top-1·NIAH 정상). 정확도 모드 `PF_HL=7`: 0.9978, 속도 2,297 tok/s(32K).
+- 호스트 테이블은 `Mutex<File>` 제거 후 `read_at`/`seek_read` 포지셔널 읽기 + `std::thread::scope`(기본 min(avail,8))으로 병렬 조회(Cargo 의존성 0).
+- dense 실값 f16 언팩: `w = unit·s_row·(q − CENTRE)`, `pf_epilogue` 제거. f16 가수 반올림으로 2.1K cos 소폭(-0.002) 감소하지만 4K QSA cos 0.9893→0.9982·NIAH 3/3·Top-1 유지.
+- `CUBLAS_COMPUTE_16F`는 f16 출력→f32 변환 왕복(~96 MB/호출)로 작은 HC shape에서 손해 → 기본 미적용.
 
 ## 3. 실패한 시도 / 함정
-- 활성 hi 단일 f16만으로는 cos 0.99 수준: 원인은 활성 정밀도가 아니라 TC 누산 편향(플러시로 해결)이며 4K는 QSA top-512 선택 불연속이 증폭(재시도 불필요).
-- `pf_gdn_rec2` v 분할은 패딩 전엔 v1보다 느림(smem 4-way 충돌) → 패딩 후 1,289 µs(v1 1,771). 다음 타일 선읽기는 효과 없음.
-- ncu 사용 불가(ERR_NVGPUCTRPERM). 벤치 중 빌드 금지(CPU 경합).
+- `pf_hc_norm_rht_f16`을 처음 `self.ex.lay`(layers 모듈)에서 조회해 CUDA 500 오류 → `self.pf`(prefill 모듈)가 맞다.
+- 호스트 병렬화에서 부분 청크(m<self.m)가 `self.m` 크기 버퍼 전체를 chunking해 토큰 인덱스 초과 패닉 → `emb_all[..m*row_bytes]`로 슬라이스해 수정.
+- ACC16 경로는 `PF_ACC16=1`로만: HC/gdn_proj 모두 느려지고 4K cos 하락 → 기본 on 금지.
+- 256K에서 `host_s`가 20.6s(중첩, 벽시계 78.7µs/tok)로 측정됨 — GPU 72s 내 완전 중첩이라 속도 영향 없음(원인 미규명, 32K는 9.2µs/tok).
 
 ## 4. 다음 할 일
-1. INT8 `mma.m16n8k32.s8`(MoE `pf_gemm_moe2` 변형 + dense는 `qwen4_cublas.rs::gemm_i8_nt`): 먼저 FITQ 정수 범위(t5/t6 ±127 초과 여부) 전수 점검, 활성 per-token 스케일 양자화, NIAH로 판정.
-2. 에필로그·cvt·HC 융합, 호스트 입력 멀티스레드, `pf_attn_tc` PV 텐서코어화.
-- 파일: `crates/ds-cuda/src/qwen4_chunk_prefill.rs`, `kernels/sm86/qwen4_prefill_sm86.cu`, 벤치 `bin/qwen4_prefill_bench.rs`, NIAH `scripts/qwen4/niah.py`.
+1. Phase 2B-3B INT8: t4/t5/t6(±127 이내)부터 `mma.m16n8k32.s8` MoE/dense(`gemm_i8_nt`), t2/t2p5/t3는 재중심화 처리.
+2. Attention PV TC + GDN WY 최적화; hc dense 80회/청크의 fp16/INT8 경로(출력 소비자 융합으로 f32 변환 제거 시까지는 ACC16 금지).
+- 파일: `crates/ds-cuda/src/qwen4_chunk_prefill.rs`, `kernels/sm86/qwen4_prefill_sm86.cu`, `crates/ds-cuda/src/qwen4_cublas.rs`, 벤치 `crates/ds-cuda/src/bin/qwen4_prefill_bench.rs`, NIAH `scripts/qwen4/niah.py`.
