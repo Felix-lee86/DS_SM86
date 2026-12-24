@@ -479,7 +479,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let sumx = b.sumx_big;
             let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xh, xl_big, sumx, xr_dbg, inj_out];
-            unsafe { self.ex.lay.launch("pf_hc_norm_rht_f16", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            unsafe { self.pf.launch("pf_hc_norm_rht_f16", [1, m as u32, 1], 1024, 0, st, &mut p)? };
         } else {
             let xr = b.xr;
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
