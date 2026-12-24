@@ -1738,7 +1738,7 @@ fn load_engine(
     let engine_tokenizer = tokenizer.clone();
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
-    engine.set_max_new_tokens(env_positive_usize("DS_DEFAULT_MAX_TOKENS", 4096));
+    engine.set_max_new_tokens(env_positive_usize("DS_DEFAULT_MAX_TOKENS", 8192));
     if require_gpu && engine.backend() != ExecutionBackend::CudaSm86 {
         return Err(format!(
             "--require-gpu: CUDA sm_86 백엔드를 사용할 수 없음: {}",
@@ -2252,6 +2252,21 @@ mod tests {
             assert!(defined.contains(must), "{must} 없음");
         }
         assert!(!script.contains("24 * GiB"), "24 GiB 하드코드 금지");
+    }
+
+    #[test]
+    fn ui_defaults_and_interaction_listeners_v212() {
+        let html = include_str!("../../../ui/index.html");
+        assert!(html.contains("v: 8192"), "Max Tokens 기본 8192 누락");
+        assert!(html.contains("$('settings-toggle').addEventListener"), "설정 드로어 토글 리스너 누락");
+        assert!(html.contains("$('reset-settings').addEventListener"), "설정 초기화 리스너 누락");
+        assert!(html.contains("$('chips').addEventListener"), "추천 칩 리스너 누락");
+        assert!(html.contains("$('jump').addEventListener"), "스크롤 점프 리스너 누락");
+        assert!(html.contains("data-v=\"xhigh\""), "XHigh 버튼 누락");
+        assert!(html.contains("finishReason === 'length'"), "length 종료 처리 누락");
+        assert!(html.contains("길이 제한 도달 (max_tokens)"), "length 경고 배지 누락");
+        assert!(html.contains("추론 도중 max_tokens 한도에 도달해"), "length 중단 안내 누락");
+        assert!(html.contains("id=\"drawer\" hidden"), "설정 드로어 초기 닫힘 누락");
     }
 
     #[test]

@@ -3,7 +3,11 @@
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.1.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.1.2`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.2) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.2 패치 요약
+
+- **`max_tokens` 기본 `8192` 상향 + 내장 UI 수정**: `DS_DEFAULT_MAX_TOKENS` 기본값을 `4096 → 8192`, 내장 UI `Max Tokens` 기본값을 `2048 → 8192`로 올려 `high` 추론 중 `length` 절단을 해소했습니다. 내장 UI의 `⚙ 설정` 드로어 토글·초기화·추천 칩·스크롤 점프 리스너를 복구하고 `XHigh` 버튼과 `finish_reason: "length"` 경고 배지·안내를 추가했습니다.
 
 ### v2.1.1 패치 요약
 
@@ -254,7 +258,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
 | `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
-| `DS_DEFAULT_MAX_TOKENS` | `4096` | 요청에 출력 토큰 한도가 없을 때 적용 |
+| `DS_DEFAULT_MAX_TOKENS` | `8192` | 요청에 출력 토큰 한도가 없을 때 적용 |
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
 | `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |

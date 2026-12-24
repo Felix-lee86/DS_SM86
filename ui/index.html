@@ -62,6 +62,29 @@ main{flex:1;min-height:0;display:flex}
 .drawer>summary{cursor:pointer;padding:7px 12px;font-size:12px;color:var(--fg2);user-select:none}
 .drawer>.dbody{padding:10px 12px;border-top:1px solid var(--line-soft);max-height:46vh;overflow:auto}
 .btn.sm{padding:5px 10px;font-size:12px}
+.btn.icon-btn{white-space:nowrap;padding:5px 10px;font-size:12px}
+.tabs{display:flex;gap:2px;padding:3px;background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.tab{padding:4px 10px;border-radius:5px;font-size:12px;color:var(--fg2);transition:all .18s var(--ease)}
+.tab:hover{color:var(--fg)}
+.tab[aria-pressed="true"]{background:var(--b700);color:var(--ember-hot);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.chat-head{flex:none;padding:12px 14px;border-bottom:1px solid var(--line-soft);display:flex;flex-direction:column;gap:10px}
+.chat-head .row1{display:flex;align-items:center;gap:8px;min-width:0}
+.chat-head .row1 .mid{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-head .row2{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.chat-head .row2 .seg{flex:1;min-width:0}
+.drawer .inner{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.drawer .field.full,.drawer .full{grid-column:1/-1}
+.drawer .reset{width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--raised);font-size:12px;color:var(--fg2)}
+.drawer .reset:hover{border-color:var(--b500);color:var(--fg)}
+.chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:22px auto 0;max-width:640px;text-align:left}
+.chip{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--fg2);font-size:12px;text-align:left;transition:all .18s var(--ease)}
+.chip:hover{border-color:var(--accent-line);color:var(--fg);background:var(--raised)}
+.chip b{color:var(--fg);font-weight:500;font-size:12.5px}
+.jump{position:absolute;right:18px;bottom:96px;z-index:2;padding:6px 12px;border:1px solid var(--line);border-radius:999px;background:var(--raised);color:var(--fg2);font-size:12px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+.jump:hover{border-color:var(--accent-line);color:var(--ember-hot)}
+.chat-fab{position:fixed;right:18px;bottom:18px;z-index:10}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,12px);padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:var(--raised);color:var(--fg);font-size:12.5px;opacity:0;pointer-events:none;transition:all .2s var(--ease);z-index:20}
+.toast.show{opacity:1;transform:translate(-50%,0)}
 
 /* ---------- 채팅 뷰 ---------- */
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px}
@@ -69,7 +92,7 @@ main{flex:1;min-height:0;display:flex}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:12px}
 .kv dt{color:var(--fg3)}
 .kv dd{margin:0;text-align:right;font-family:var(--mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.seg{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;padding:3px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.seg{display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:3px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
 .seg button{padding:6px 0;border-radius:5px;font-size:12px;color:var(--fg2);transition:all .18s var(--ease)}
 .seg button:hover{color:var(--fg)}
 .seg button[aria-pressed="true"]{background:var(--b700);color:var(--ember-hot);box-shadow:inset 0 0 0 1px var(--accent-line)}
@@ -241,11 +264,12 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
           <button data-v="low" aria-pressed="false">Low</button>
           <button data-v="medium" aria-pressed="true">Medium</button>
           <button data-v="high" aria-pressed="false" title="깊게 추론 (느림)">High</button>
+          <button data-v="xhigh" aria-pressed="false" title="최고 추론 강도 (매우 느림)">XHigh</button>
         </div>
         <button class="btn icon-btn" id="settings-toggle" aria-expanded="false" aria-controls="drawer" title="샘플링 설정">⚙ 설정</button>
         <button class="btn primary icon-btn" id="new-chat" title="새 대화">+ 새 대화</button>
       </div>
-      <div class="drawer" id="drawer"><div><div class="inner" id="sampling">
+      <div class="drawer" id="drawer" hidden><div><div class="inner" id="sampling">
         <div class="field full"><label for="system">System Prompt</label><textarea class="sys" id="system" placeholder="시스템 프롬프트 (선택)" style="min-height:64px"></textarea></div>
         <button class="reset full" id="reset-settings">기본값으로 초기화</button>
       </div></div></div>
@@ -345,7 +369,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     { id: 'top-p', label: 'Top-P', v: 0.95, min: 0, max: 1, step: 0.01 },
     { id: 'top-k', label: 'Top-K', v: 40, min: 0, max: 200, step: 1, int: true },
     { id: 'min-p', label: 'Min-P', v: 0.05, min: 0, max: 1, step: 0.01 },
-    { id: 'max-tokens', label: 'Max Tokens', v: 2048, min: 16, max: 32768, step: 16, int: true }
+    { id: 'max-tokens', label: 'Max Tokens', v: 8192, min: 16, max: 32768, step: 16, int: true }
   ];
   SAMPLING.forEach((s) => {
     const f = document.createElement('div');
@@ -369,6 +393,18 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
     if (!b) return;
     state.effort = b.dataset.v;
     $('effort').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  });
+  $('settings-toggle').addEventListener('click', () => {
+    const open = $('drawer').hidden;
+    $('drawer').hidden = !open;
+    $('settings-toggle').setAttribute('aria-expanded', String(open));
+  });
+  $('reset-settings').addEventListener('click', () => {
+    SAMPLING.forEach((s) => {
+      $(s.id).value = s.v;
+      $(s.id + '-r').value = s.v;
+    });
+    $('system').value = '';
   });
 
   /* ---------- 메시지 렌더링 ---------- */
@@ -469,7 +505,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
       messages: buildMessages()
     };
     const t0 = performance.now();
-    let tFirst = null, tFirstContent = null, content = '', reasoning = '', stats = null, usage = null, aborted = false, err = null;
+    let tFirst = null, tFirstContent = null, content = '', reasoning = '', stats = null, usage = null, aborted = false, err = null, finishReason = null;
 
     try {
       const res = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctrl.signal });
@@ -486,6 +522,7 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
         try { ch = JSON.parse(data); } catch (_) { return; }
         if (ch.error) throw new Error(ch.error.message || '서버 오류');
         const c = ch.choices && ch.choices[0];
+        if (c && c.finish_reason) finishReason = c.finish_reason;
         const d = c && c.delta;
         if (d) {
           const r = typeof d.reasoning_content === 'string' ? d.reasoning_content : (typeof d.reasoning === 'string' ? d.reasoning : '');
@@ -530,9 +567,13 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
       cached: s.cached_toks != null ? s.cached_toks : (usage && usage.prompt_tokens_details ? usage.prompt_tokens_details.cached_tokens : 0)
     };
     let extra = '';
-    if (aborted) extra = '<span class="badge err">중단됨</span>';
-    if (err) extra = '<span class="badge err">' + esc(err.message || String(err)) + '</span>';
+    if (aborted) extra += '<span class="badge err">중단됨</span>';
+    if (err) extra += '<span class="badge err">' + esc(err.message || String(err)) + '</span>';
+    if (finishReason === 'length') extra += '<span class="badge err">길이 제한 도달 (max_tokens)</span>';
     setBadges(el, rec, extra);
+    if (finishReason === 'length' && !content && reasoning) {
+      el.querySelector('.body').innerHTML = '<p class="dim">※ 추론 도중 max_tokens 한도에 도달해 답변이 중단되었습니다. ⚙ 설정에서 Max Tokens를 늘리거나 추론 강도를 낮춰 주세요.</p>';
+    }
     if (content || reasoning) {
       const m = { role: 'assistant', content: content };
       if (reasoning) m.reasoning_content = reasoning;
@@ -567,6 +608,19 @@ table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
   $('send').addEventListener('click', sendMessage);
   $('stop').addEventListener('click', () => { if (state.ctrl) state.ctrl.abort(); });
   $('new-chat').addEventListener('click', newChat);
+  $('chips').addEventListener('click', (e) => {
+    const b = e.target.closest('.chip');
+    if (!b) return;
+    $('input').value = b.dataset.p || '';
+    autoGrow();
+    sendMessage();
+  });
+  const msgsEl = $('msgs');
+  msgsEl.addEventListener('scroll', () => {
+    const far = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight > 120;
+    $('jump').hidden = !far;
+  });
+  $('jump').addEventListener('click', () => { scrollBottom(); $('jump').hidden = true; });
   /* ---------- 채팅 사이드바: 접기·넓히기·드래그 리사이즈 ---------- */
   const cb = $('chatbar');
   function setMode(mode) {
