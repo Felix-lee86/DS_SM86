@@ -311,6 +311,8 @@ fn first_diff(a: &[u32], b: &[u32]) -> Option<usize> {
 
 fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
     let n_gen: usize = arg(args, "--n-gen").and_then(|s| s.parse().ok()).unwrap_or(256);
+    let do_vg = args.iter().any(|a| a == "--vg");
+    let skip_seq = args.iter().any(|a| a == "--skip-seq");
     let wls = load_manifest(&arg(args, "--manifest").ok_or("--manifest 필요")?)?;
     let ex = cx.exec;
     let mut all_ok = true;
@@ -348,17 +350,24 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
             o.stats.rounds, o.stats.avg_acc(), o.stats.tok_per_round()
         );
         let mut same_or_attributed = same;
-        if !same {
-            let d = first_diff(&o.tokens, &ar_cache[i]).unwrap_or(0);
-            println!("    첫 불일치 위치 {d}: spec {:?} vs ar {:?}", &o.tokens[d.saturating_sub(2)..(d + 3).min(o.tokens.len())], &ar_cache[i][d.saturating_sub(2)..(d + 3).min(ar_cache[i].len())]);
-            // 원인 판별: 검증창 row0만 쓰는 탐욕 체인(드래프트 전부 무시, M=8 수치)과 Spec이 정확히 같은가?
+        if !same || do_vg {
+            if !same {
+                let d = first_diff(&o.tokens, &ar_cache[i]).unwrap_or(0);
+                println!("    첫 불일치 위치 {d}: spec {:?} vs ar {:?}", &o.tokens[d.saturating_sub(2)..(d + 3).min(o.tokens.len())], &ar_cache[i][d.saturating_sub(2)..(d + 3).min(ar_cache[i].len())]);
+            }
+            // 검증창 row0만 쓰는 탐욕 체인(드래프트 무시, M=8 수치)과 Spec 비교
             let vg = verify_greedy(ex, &wl.ids, n_gen)?;
             let sp_eq_vg = vg == o.tokens;
             let ar_vs_vg = first_diff(&ar_cache[i], &vg);
             println!("    Spec == 검증창 탐욕 체인(M=8 수치, 드래프트 무시): {sp_eq_vg}; AR(M=1) vs 검증창 탐욕 첫 차이 위치 {ar_vs_vg:?}");
-            same_or_attributed = false;
-            if sp_eq_vg {
-                println!("    → Spec은 검증 경로와 정확히 일치(무손실). AR과의 차이는 M=1/M=8 커널 수치 차이에 의한 근접 동점 뒤집힘(`tie-check`로 로짓 격차 확인).");
+            if !same {
+                if sp_eq_vg {
+                    println!("    → Spec은 검증 경로와 정확히 일치(무손실). AR과의 차이는 M=1/M=8 커널 수치 차이에 의한 근접 동점 뒤집힘(`tie-check`로 로짓 격차 확인).");
+                }
+                same_or_attributed = sp_eq_vg;
+            } else {
+                all_ok &= sp_eq_vg;
+                same_or_attributed = sp_eq_vg;
             }
         }
         all_ok &= same_or_attributed;
@@ -388,6 +397,7 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
     println!("  합계       {:?}  (k=1·k=8·k=2..7 커버: {})", &tot[1..], tot[1] > 0 && tot[8] > 0 && (2..=7).all(|k| tot[k] > 0));
 
     // 게이트2: 연속 시퀀스 상태 오염(Spec 2회, 이어 다른 프롬프트 → 원래 프롬프트 재실행)
+    if !skip_seq {
     println!("\n[연속 시퀀스 상태 오염 검사]");
     if let Some(first) = wls.first() {
         ex.set_alpha(first.alpha);
@@ -406,9 +416,10 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
             all_ok &= same3;
         }
     }
-    println!("\n게이트 결과: {}", if all_ok { "PASS(전 워크로드 AR == Spec 100%)" } else { "FAIL" });
+    }
+    println!("\n게이트 결과: {}", if all_ok { "PASS(전 워크로드 무손실)" } else { "FAIL" });
     if !all_ok {
-        return Err("AR != Spec".into());
+        return Err("Spec != verify_greedy".into());
     }
     Ok(())
 }

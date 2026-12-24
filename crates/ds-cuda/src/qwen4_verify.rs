@@ -88,6 +88,8 @@ pub(crate) struct Bufs8 {
     inbuf: u64,
     taps: u64,
     gdn_cache: u64,
+    /// plain8 split-K(HC down [256,8192]) 부분합 [8][MM][256] f32.
+    p8_part: u64,
 }
 
 pub(crate) struct VerifyState<'d> {
@@ -163,6 +165,7 @@ impl<'d> VerifyState<'d> {
             inbuf: a(INBUF8_BYTES)?,
             taps: a(f(TAP_STRIDE))?,
             gdn_cache: a(n_gdn * MM * 32 * GDN_CACHE_ROW * 4)?,
+            p8_part: a(8 * MM * 256 * 4)?,
         };
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
@@ -233,19 +236,48 @@ impl<'d> Qwen4Exec<'d> {
                 unsafe { self.fit.launch(name, [(l.n / 16) as u32, 1, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
             }
             LinearKind::Plain8 => {
-                let wpr = rows_wpr(l.n);
-                let name = self.nm(format!("qwen4_fitq_gemv_plain8_w{wpr}_r4_m8"));
-                let (n, k, mi) = (l.n as i32, l.k as i32, m as i32);
+                let (n, k) = (l.n, l.k);
+                if n == 256 && k % 8192 == 0 && m <= MM {
+                    let part = self.v8.b.p8_part;
+                    let (ni, ki, mi) = (n as i32, k as i32, m as i32);
+                    let (data, s_row) = (l.data, l.s_row);
+                    let mut p = kargs![x, data, s_row, part, ni, ki, mi];
+                    unsafe {
+                        self.fit.launch("qwen4_fitq_gemv_plain8_tc_t2k4_s256_split_m8", [(n / 32) as u32, 8, 1], 256, 0, &self.stream, &mut p)?
+                    };
+                    let ks = 8i32;
+                    let mut p = kargs![part, s_row, y, ni, mi, ks];
+                    return unsafe {
+                        self.fit.launch("qwen4_fitq_plain8_splitk_reduce_m8", [m as u32, 1, 1], 256, 0, &self.stream, &mut p)
+                    };
+                }
+                let (name, grid, block) = if n <= 512 {
+                    ("qwen4_fitq_gemv_plain8_tc_t1k16_s64_m8", n / 16, 512u32)
+                } else if k <= 512 {
+                    ("qwen4_fitq_gemv_plain8_tc_t4k1_s256_m8", n.div_ceil(64), 128u32)
+                } else if n <= 2048 {
+                    ("qwen4_fitq_gemv_plain8_tc_t1k4_s256_m8", n / 16, 128u32)
+                } else {
+                    ("qwen4_fitq_gemv_plain8_tc_t4k1_s1024_m8", n.div_ceil(64), 128u32)
+                };
+                let (ni, ki, mi) = (n as i32, k as i32, m as i32);
                 let (data, s_row) = (l.data, l.s_row);
-                let rpb = (8 / wpr) * 4; // 워프 그룹당 연속 4행(x 청크 재사용)
-                let mut p = kargs![x, data, s_row, y, n, k, mi];
-                unsafe { self.fit.launch(name, [l.n.div_ceil(rpb) as u32, 1, 1], 256, 0, &self.stream, &mut p) }
+                let mut p = kargs![x, data, s_row, y, ni, ki, mi];
+                unsafe { self.fit.launch(name, [grid as u32, 1, 1], block, 0, &self.stream, &mut p) }
             }
         }
     }
 
     fn gemv_bf16_m(&self, st: &crate::driver::CudaStream<'d>, x: u64, w: &GpuExact, y: u64, m: usize) -> Result<(), String> {
         let (n, k) = (w.shape[0], w.shape[1]);
+        if n % 16 == 0 && k % 16 == 0 && n >= 16 {
+            let nw = if n <= 512 && k >= 2048 { 16usize } else { 4 };
+            let name = self.nm(format!("qwen4_gemv_bf16_tc_m8_w{nw}"));
+            let (ni, ki, mi) = (n as i32, k as i32, m as i32);
+            let wp = w.ptr;
+            let mut p = kargs![x, wp, y, ni, ki, mi];
+            return unsafe { self.fit.launch(name, [(n / 16) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p) };
+        }
         let wpr = rows_wpr(n);
         let name = self.nm(format!("qwen4_gemv_bf16_f32_w{wpr}_m8"));
         let (ni, ki, mi) = (n as i32, k as i32, m as i32);
@@ -342,8 +374,8 @@ impl<'d> Qwen4Exec<'d> {
         let (n, k) = (set.n as i32, set.k as i32);
         let mut p = kargs![x, ts, tr, tt, tu, uids, umask, nu, ids, y, n, k];
         let nm = self.nm(format!("{name_prefix}_w{nw}"));
-        // 슬롯 64 × 패스 2(활성 행 5개 이상인 전문가의 나머지)
-        unsafe { self.fit.launch(nm, [(set.n / 16) as u32, (MM * 8 * 2) as u32, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
+        // 2행 타일 × 64 고유 전문가 슬롯: 블록이 32행을 맡아 x를 2타일 공유한다(mma는 타일별 누산).
+        unsafe { self.fit.launch(nm, [(set.n / 32) as u32, (MM * 8) as u32, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
     }
 
     fn moe_m(&self, ly: &Qwen4Layer, m: usize) -> Result<(), String> {
@@ -356,27 +388,30 @@ impl<'d> Qwen4Exec<'d> {
         {
             let (x, wg, wu, sh) = (v.blk_in, mlp.shared_gate_proj.ptr, mlp.shared_up_proj.ptr, v.sh_h);
             let mut p = kargs![x, wg, wu, sh, mi];
-            unsafe { self.fit.launch("qwen4_shared_gu_swiglu_bf16_m", [64, 1, 1], 256, 0, &self.side, &mut p)? };
+            unsafe { self.fit.launch("qwen4_shared_gu_swiglu_tc_bf16_m", [32, 1, 1], 128, 0, &self.side, &mut p)? };
         }
         self.gemv_bf16_m(&self.side, v.sh_h, &mlp.shared_down_proj, v.y_sh, m)?;
         self.ev_join.record(&self.side).map_err(s)?;
-        // 라우터(M행) + 고유 전문가 계획
+        // 라우터(M행 BF16 TC 로짓) + top-8/합집합/공유 게이트
         {
-            let (x, wr, wsg, lg, cnt, ids, tw, sg) =
-                (v.blk_in, mlp.gate.ptr, mlp.shared_expert_gate.ptr, v.router_logits, v.counter, v.top_ids, v.top_w, v.sg);
+            let (x, wr, wsg, lg, ids, tw, sg) =
+                (v.blk_in, mlp.gate.ptr, mlp.shared_expert_gate.ptr, v.router_logits, v.top_ids, v.top_w, v.sg);
             let (uids, umask, nu) = (v.uids, v.umask, v.n_uniq);
-            let mut p = kargs![x, wr, wsg, lg, cnt, ids, tw, sg, uids, umask, nu, mi];
-            unsafe { self.fit.launch("qwen4_moe_router_m_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
+            let (ni, ki) = (256i32, 2048i32);
+            let mut p = kargs![x, wr, lg, ni, ki, mi];
+            unsafe { self.fit.launch("qwen4_gemv_bf16_tc_m8_w16", [16, 1, 1], 512, 0, &self.stream, &mut p)? };
+            let mut p = kargs![x, wsg, lg, ids, tw, sg, uids, umask, nu, mi];
+            unsafe { self.fit.launch("qwen4_moe_router_top8_m_f32", [1, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         let gu = &mlp.gate_up;
-        self.moe_gemv_m("qwen4_moe_gemv_m4_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
+        self.moe_gemv_m("qwen4_moe_gemv_tc_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
         let dn = &mlp.down;
         {
             let (ygu, ids, osg, dsin, xdn) = (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn);
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
             unsafe { self.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
-        self.moe_gemv_m("qwen4_moe_gemv_m4_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
+        self.moe_gemv_m("qwen4_moe_gemv_tc_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (v.y_dn, v.top_ids, v.top_w, dn.out_signs_table(), v.y_sh, v.sg, v.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
