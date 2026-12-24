@@ -247,6 +247,7 @@ pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, uint16_t* __r
   const size_t row = blockIdx.x;
   x += row * K;
   xh += row * K;
+  if (xl != nullptr) xl += row * K;
   float s = 0.f;
   for (int i = threadIdx.x * 4; i < K; i += 1024) {
     const float4 v = __ldg(reinterpret_cast<const float4*>(x + i));
