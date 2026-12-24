@@ -165,7 +165,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let use_cublas = cb.is_some();
         let hc_fuse = std::env::var("PF_HC_FUSE").map(|v| v != "0").unwrap_or(true);
         let fused_deq = std::env::var("PF_FUSED_DEQUANT").map(|v| v != "0").unwrap_or(true);
-        let acc16 = std::env::var("PF_ACC16").map(|v| v != "0").unwrap_or(true);
+        let acc16 = std::env::var("PF_ACC16").map(|v| v != "0").unwrap_or(false);
         let host_threads = std::env::var("PF_HOST_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -796,6 +796,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let half = self.m * row_bytes;
             let (emb_ple, meta_bytes) = buf.split_at_mut(2 * half);
             let (emb_all, ple_all) = emb_ple.split_at_mut(half);
+            let m_bytes = m * row_bytes;
+            let (emb_m, ple_m) = (&mut emb_all[..m_bytes], &mut ple_all[..m_bytes]);
             let nt = self.host_threads.min(m).max(1);
             let per = m.div_ceil(nt);
             let host = &self.ex.w.host;
@@ -804,7 +806,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             std::thread::scope(|sc| -> Result<(), String> {
                 let mut handles = Vec::new();
                 let mut base = 0usize;
-                for (ep, pp) in emb_all.chunks_mut(per * row_bytes).zip(ple_all.chunks_mut(per * row_bytes)) {
+                for (ep, pp) in emb_m.chunks_mut(per * row_bytes).zip(ple_m.chunks_mut(per * row_bytes)) {
                     let cnt = ep.len() / row_bytes;
                     let b0 = base;
                     base += cnt;
