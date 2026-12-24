@@ -144,7 +144,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let pf = KMod::load(drv, QWEN4_PREFILL_STEM)?;
         let qk = KMod::load(drv, QWEN4_QSA_STEM)?;
         let mut keep: Vec<DeviceBuf<'d>> = Vec::new();
-        let mut a = |bytes: usize| dev_alloc(drv, &mut keep, bytes);
+        // FP16 KV에서는 INT8 KV 스케일 배열(ks/vs, 층당 ctx·64 B)이 쓰이지 않으므로 청크 스크래치를 그 영역에 얹어 VRAM을 아낀다.
+        let na = ex.attn_index.iter().flatten().count();
+        let mut pool: Vec<(u64, usize)> = vec![(ex.b.ks, na * ex.cfg.max_ctx * 64), (ex.b.vs, na * ex.cfg.max_ctx * 64)];
+        let mut a = |bytes: usize| -> Result<u64, String> {
+            let need = (bytes.max(16) + 255) & !255usize;
+            for r in pool.iter_mut() {
+                if r.1 >= need {
+                    let p = r.0;
+                    r.0 += need as u64;
+                    r.1 -= need;
+                    return Ok(p);
+                }
+            }
+            dev_alloc(drv, &mut keep, bytes)
+        };
         let f = |n: usize| n * 4 * m;
         let stride = ex.cfg.max_ctx / 4 + 1;
         let meta_n = 2 + m / QSA_QB + 2 + m / PLE_SUB + 2;
