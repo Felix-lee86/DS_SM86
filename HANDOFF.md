@@ -1,21 +1,25 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-5B: 최종 가속 라운드)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2C-1: 서버 GPU 통합 완료)
 
 ## 1. 현재 상태
-- **완료**: 호스트 입력 생산 스레드 파이프라인(`qwen4_chunk_prefill.rs` `fill_inputs`/`SendBuf`/`prefill` 루프, 핀드 링 3슬롯, VRAM +0 B).
-- 최종 실측(M=2048, DFlash2, 3090 290W): 32K 6,220 / 128K 5,688 / 256K 4,989 tok/s (2B-5A: 6,178/5,658/4,973). **목표 7,500+ 미달**.
-- 게이트 전부 통과: NIAH 32K/128K/256K 3/3, 32K AR==Spec 48토큰, 로짓 cos 2B-5A와 동일(1K .98887/2.1K .99107/4K .99035), wychk cos 1.0, verify_check PASS, `qwen4*` 225함수 SASS 0 B, 로컬 cargo test·서버 ds-server 빌드 PASS. 상세 `reports/2026-12-25-qwen4-chunk-prefill-2b5b.md` §4.
-- 커널(`kernels/sm86/*.cu`)은 2B-5A와 **바이트 동일**(어텐션 변경 되돌림).
+- **완료**: `crates/ds-models/src/models/qwen4/gpu_runtime.rs` 신규(Qwen4 GPU 런타임: M=8 창/M=2048 청크 프리필, DFlash2 M=8 투기, T>0 AR 샘플링+페널티, 적응형 Spec, cancel-safe reset, KO-Gate alpha).
+- `engine.rs` Qwen4 GPU 전용 완료 경로(`render_qwen4_chat`·특수 토큰 보존), Muse 경로 무접촉.
+- `ds-server`: `--model`/자동 Qwen4 감지, `/health` Qwen4 상태, `/v1/completions` 추가, Muse/Qwen4 통합 `OutputParser`(reasoning/tool_calls SSE·비스트림), `chat_template_kwargs.enable_thinking`, 페널티 전달.
+- 실측(3090 290W, `:18096`): 피크 VRAM 22,853~22,875 MiB(≤23,000), NIAH 33,071토큰 정답·프리필 6,191.6 tok/s, Spec/AR 출력 md5 동일.
+- 적응형 Spec 256토큰 T=0: KO 106.6→**133.6 tok/s**, PY 374.1→376.2, JSON 298.9→249.8.
+- 게이트 전부 PASS: 로컬 cargo test, 로컬 경고 0, 서버 빌드 경고 0, cubin 14/함수 357/spill 0, `qwen4*` 225함수 0 B, 금지 파일 diff 0줄. 상세 `reports/2026-12-25-qwen4-server-2c1.md`.
+- 서버 정리 완료: `:18096` 종료, `/tmp/ds86-qwen4-2c1` 제거, GPU0 336 MiB(wgp만)·290W, GPU1 무접촉, `/projects/DS_SM86` 무수정.
 
 ## 2. 확정된 결정
-- `PF_PROFILE`의 `host_upload 10.4 µs/tok`은 단계 동기화 산물이다. 비프로파일 8스레드 기본에서는 이미 숨겨져 있어(≤1.5%) 파이프라인은 속도 불변, **호스트 스레드 1개일 때 +7.8%**(5,668→6,108). 서버 CPU 경합 대비 안전장치로 유지.
-- copy 스트림 + 디바이스 입력 이중 버퍼는 보류(H2D 직렬 0.85%, `CBufs.inbuf/meta` 주소가 전 커널에 구워져 변경 범위 큼).
+- Qwen4는 레거시 prefix/lego/RAM 캐시를 쓰지 않고 요청마다 `exec.reset()` 후 전체 프롬프트를 프리필한다(오염 0·KISS).
+- 출력 토큰은 `token_bytes(..., false)`로 특수 태그(`<think>`, `<tool_call>`)를 보존하고 서버 `Qwen4StreamParser`가 채널 분리.
+- 적응형 Spec: 6라운드 평균 수락 초안 `<0.9`→AR, 40토큰/코드·JSON 패턴 시 1~2라운드 프로브, 평균 `≥1.2` 복귀. AR 중 타깃 탭 row0을 드래프터 cstage에 배치 동기화.
+- T>0 또는 페널티 활성 시 호스트 로짓 AR M=1(정확·안전), Spec은 순수 탐욕 전용.
+- `/v1/completions`는 프롬프트를 user 메시지로 감싸 기존 chat 경로/파서를 재사용한다(별도 raw 엔진 경로 없음).
 
 ## 3. 실패한 시도 (재시도 금지)
-- **`pf_attn_tc2` Q 프래그먼트 SMEM 이전**: 128레지스터·스필 0·SM당 4 CTA까지 만들었지만 32K 6,238→6,094, 256K 4,965→4,738로 **역효과**. 어텐션은 점유율이 아니라 K/V gather의 L2 대역(≈1.6 TB/s)·청크 배리어에 묶여 있다. MINB=3/2(146레지스터)도 −1.5%.
-- 단순 `launch_bounds(128,4)`(Q 레지스터 상주)는 128레지스터+96 B 스필(재확인).
-- 이전 라운드: MoE f16 출력, 디코드 ALU 튜닝, 가중치 cp.async 단독, 서버 `ncu`(불가).
+- 없음(이번 라운드 신규 실패 시도 없음). 이전 라운드 실패는 2B-5B HANDOFF 참고.
 
 ## 4. 다음 할 일
-1. **Phase 2C `ds-server` 통합**으로 진행(이 라운드 마감).
-2. 성능 여지(각 ≤3~5 µs/tok): ① `pf_hc_norm_rht_i8` 512스레드·2블록/SM 재설계(현재 1024스레드 → SM당 1블록, 하한 8.5 vs 실측 15.6 µs/tok; `pf_hc_mix_out_i8`의 xn 재계산과 비트 동일 유지 필요), ② GDN K2 서브청크 직렬 사슬(`pf_gdn_chunk`) 소프트웨어 파이프라인, ③ conv/norm/gate 융합(이론 ≤2~3 µs/tok).
-- 벤치: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen|wychk} --chunk 2048 [--ids-file F] [--spec]`. NIAH: `scripts/qwen4/niah.py make/check`. 서버 A/B 빌드는 변형별 `DS_CUBIN_DIR` 분리.
+1. JSON/한국어 적응형 Spec 임계·프로브 간격 미세 조정 여지(현재도 목표 범위 내, JSON은 초기 40토큰 AR 1회 발생).
+2. `/v1/completions`를 진짜 raw 프롬프트(비채팅 템플릿) 완성으로 확장하려면 엔진에 raw 토큰 경로 추가 필요.
+3. 남은 성능 여지: `pf_hc_norm_rht_i8` 오점유율, GDN K2 파이프라인(2B-5B HANDOFF §4).
