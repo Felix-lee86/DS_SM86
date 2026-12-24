@@ -1,28 +1,23 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2A-3: M=8 검증창 Tensor Core 가속)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B: QSA(>2051) + 창 프리필 + 256K 바늘)
 
 ## 1. 현재 상태
-- **M=8 검증창 `20.392 ms → 10.976 ms` (`-46.2%`, 목표 ≤11.5 ms 달성).** `qwen4_verify_check` CUDA Graph `10.879 ms/라운드`, M=1..8 = `7.646/8.488/9.013/9.424/9.795/10.233/10.655/10.976 ms`.
-- **구현:** `qwen4_fitq_sm86.cu`에 `mma.m16n8k16`(f16×f16→f32) TC GEMV 추가 — packed tier `*_m8` 교체(hi/lo f16 + frac·Σx 보정), plain8 TC(그룹 4청크 선발행, HC down은 KS=8×TILES=2 split-K+결정적 reduce), BF16 TC(attention k/v·final mixer·router 로짓), 공유 gate/up+SwiGLU TC, MoE TC(TILES=2, 256 고유 전문가 단일 패스), router top8/union/공유게이트 분리 커널. `qwen4_verify.rs`는 TC 디스패치·`p8_part` 추가.
-- **SASS:** `scripts/build_sm86_cubins.sh` → qwen4_* **146함수 stack 0 B · spill 0 B**. 기존 Muse 파일·기존 .cu 9개·Cargo 0줄.
-- **정확도:** M=8 vs AR 8/8 행 `cos 1.0000000000`, Top-1 8/8, Top-10 순서 8/8; 롤백 k=1,3,5,7,8 모두 16/16; 탭 최저 cos `0.9999999999`; 이거==Graph 비트 일치.
-- **5종 게이트(n_gen=256, T=0):** 전 워크로드 **AR==Spec 100%**, **Spec==verify_greedy 5/5 true**.
-  After Spec tok/s(AR≈140): 산문 107.3(avg 0.45, 1.45/rnd) · 코드 389.4(4.47, 5.47) · JSON 290.3(3.11, 4.11) · 나비에 224.2(2.02, 3.02) · 다국어 α=1 159.6(1.18, 2.18).
-  Before Spec tok/s: 53.5 / 214.1 / 150.0 / 105.7 / 82.9 (verify_ms 23.7~26.7 → After 11.7~12.3).
-- **2048 확장:** 코드 `234.85→306.98 tok/s`(avg 4.97, 5.97/rnd, verify 23.73→17.75; AR 첫 불일치 2004, Spec==verify_greedy true) · 나비에 `240.03→361.38 tok/s`(avg 5.02, 6.02/rnd, verify 23.12→14.93, AR==Spec 100%).
-- **build:** 로컬 `cargo test --workspace --offline --quiet` PASS(경고 0); 서버 `cargo build --release --offline -p ds-server` PASS. VRAM(모델+KV+드래프터) 19.68 GiB(+외부 점유).
+- **QSA GPU 구현 완료**(`kernels/sm86/qwen4_qsa_sm86.cu` 5커널 + `qwen4_qsa.rs`): 인덱서(5×128 투영·q RMS+RoPE64·4토큰 블록키) → 점수(Σ_h relu/√128) → radix top-512(동점 낮은 인덱스, **오름차순 결정적 출력**) → 희소 어텐션. n_kv ≤ 2051은 dense와 비트 동일. AR M=1·M≤8 검증창이 같은 `qsa_attn` 공유. `max_ctx > 2051`일 때만 활성(KV FP16 필수).
+- **CPU 참조 대조(`qwen4_qsa_check`)**: 층3 `attn_out` cos dense 최저 0.99999997 / QSA(n_kv>2051) 최저 0.9999999885. 창 경로 vs AR(층3) 0.9999999998.
+- **창 프리필(`qwen4_prefill.rs`)**: 검증창 M=8 그래프 재사용, 중간 창은 lm_head 생략 그래프(`verify_graph_nohead`)+sync 없는 GDN 커밋(`commit_window_all`). 드래프터 컨텍스트는 마지막 2056 위치만 창마다 적재. `spec_continue()`를 `spec_generate`에서 분리.
+- **실측(창 프리필 M=8+QSA, DFlash2 포함 VRAM)**: 4K 673 tok/s(AR 122) · 32K 636 tok/s TTFT 51.5 s(AR 115.6, 283.6 s) · 128K 595 tok/s 220 s · 256K(262,000토큰) 546 tok/s 480 s, VRAM 21.57 GiB(nvidia-smi 22,095 MiB; Seppia 23,854 MiB). NIAH 3바늘(15/50/85%) 32K·128K·256K 전부 3/3, 32K에서 AR==Spec 토큰 일치. **Seppia(8,746/8,131/7,287 tok/s)는 ~13~15배 미달.**
+- **SASS**: qwen4_* 151함수 stack 0 B · spill 0 B. Cargo.toml/Cargo.lock·기존 .cu 9개 0줄.
 
 ## 2. 확정된 결정
-- TC 레이아웃은 기존 dflash2 `m16n8k16` 매핑 재사용: 레인(g=lane>>2,t=lane&3), A행 g/g+8·열4t..4t+3, B토큰 g, C토큰 2t/2t+1. packed는 자연 16×16 타일(q4_decode_step lane/lane+32 그대로), plain8은 64열 청크에서 16연속 바이트-4 mma.
-- packed 정밀도: 정수(q−floor c) f16 정확 + x hi/lo 분해 + frac·Σx 스칼라 보정(cos 1.0 달성). BF16은 f16 정확 변환.
-- MoE TC 단일 패스(활성 토큰 0..7 열), TILES=2가 TILES=1(11.31)·4(11.16)보다 빨라 채택. HC down은 N=256의 낮은 병렬도를 KS=8 TILES=2(32행) split-K로 해소.
-- packed w16의 t3/t2p5는 `__launch_bounds__(NW*32,1)`로 스필 제거(74 regs, 모델 미사용 tier).
+- 창 프리필은 창 M=8 고정(전 커널이 M≤8: 링 16슬롯, PLE hist 32, GDN 캐시 8행, 마스크 8비트). 청크 M=128~512는 **미구현**.
+- 창 프리필 == 순차 M=1(같은 TC 커널 계열) **로짓 비트 100% 일치**. 스칼라 AR(M=1 그래프)과는 커널 계열 차이로 cos 1K 0.999998 / 2.1K 0.9995 / 4K 0.9998(Top-1 일치, 16토큰 디코드 동일). 원인 = QSA top-k의 불연속(수치 노이즈 → 블록 선택 뒤집힘), 버그 아님(층3 직접 대조·창≡TC순차 비트일치).
+- QSA 선택 결과를 인덱스 오름차순으로 내 어텐션 합산 순서를 고정(원자 순서 비결정성 제거: 런 간 로짓 해시 동일).
 
-## 3. 실패한 시도 (재시도 금지)
-- MoE TILES=4: x 재사용 이득 < 병렬도/레지스터 손해(+0.1 ms vs TILES=2).
-- plain8 선발행 1청크: lm_head 1.02 ms → 4청크 그룹 선발행으로 0.725 ms.
-- `Q4_DEF_TIER` 상수 constexpr화만으로는 t3/t2p5 w16 spill 미해소(원인은 ptxas occupancy 64-reg 캡 → launch_bounds minBlocks=1).
+## 3. 실패한 시도 / 함정
+- 랜덤 토큰 합성 프롬프트는 로짓이 평탄해 AR↔창 cos가 0.999 수준으로 흔들림 → 정확도 판정은 자연어형(NIAH) 프롬프트로.
+- 벤치 중 CPU 빌드(nvcc)를 동시에 돌리면 호스트 입력 준비가 밀려 tok/s가 절반(303)으로 떨어짐 — 측정 중 빌드 금지.
+- 정원자 순서 select(첫 구현)는 런마다 로짓이 달라짐 → 오름차순 compaction으로 교체.
 
-## 4. 다음 할 일
-- 잔여(임계 경로): MoE TC gu/dn 3.56 ms, HC norm_rht 0.90 ms(8블록 저점유)·mix_out 0.46 ms, GDN verify 0.70 ms, lm_head 0.725 ms; 필요 시 HC split-K reduce+mid 융합·attention 장문 최적화.
-- 재현: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_spec_bench <MODEL> <DRAFTER> gates --manifest /tmp/q4_manifest.txt --n-gen 256 --ctx 262144 --vg`, `qwen4_verify_check ... --rounds 20`.
-- 주의: 검증 중 타 docker `wgp.py`(PID 3233857, GPU0 238 MiB, 우리 프로세스 아님)가 GPU0에 상주 — 임의 종료하지 않았음. GPU1 무접촉.
+## 4. 다음 할 일 (Seppia 7~8K tok/s 돌파에 필요한 것)
+- 창당 11.5~13 ms(MoE gu+dn 3.2 ms, attn_qsa 1.35 ms, 공유 전문가 1.06 ms, HC norm 0.9 ms, GDN 0.7 ms). 병목은 M=8 가중치 재읽기 → M=64~512 grouped GEMM(전문가 정렬·TC)·GDN 청크·FA2 HD256·QSA 점수 TC화 필요(전 커널 재작성급). 이번 구조로는 M=16~32 일반화해도 ~1.2~1.9K tok/s 천장.
+- 파일: `crates/ds-cuda/src/qwen4_prefill.rs`, `qwen4_qsa.rs`, `kernels/sm86/qwen4_qsa_sm86.cu`, 벤치 `bin/qwen4_prefill_bench.rs`·`qwen4_qsa_check.rs`, NIAH `scripts/qwen4/niah.py`.
+- 재현: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen} --ids-file F`.
