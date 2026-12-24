@@ -19,29 +19,44 @@ def analyze_language(text):
  lexical = LEXICAL_RE.findall(text)
  english_mix_rate = len(english_words) / len(lexical) if lexical else 0.0
  return {'chars': chars, 'hanja_chars': hanja, 'hanja_rate': hanja / chars if chars else 0.0, 'japanese_kana_chars': kana, 'japanese_kana_rate': kana / chars if chars else 0.0, 'replacement_chars': replacement, 'english_words': len(english_words), 'english_mix_rate': english_mix_rate}
+def _periodic_run(items, n, threshold):
+ if len(items) < n * threshold:
+  return 0, None
+ positions = {}
+ for i in range(len(items) - n + 1):
+  gram = items[i:i + n] if isinstance(items, str) else tuple(items[i:i + n])
+  positions.setdefault(gram, []).append(i)
+ best_count, best_gram = 0, None
+ for gram, pos in positions.items():
+  if len(pos) < threshold:
+   continue
+  run, gap = 1, None
+  for k in range(1, len(pos)):
+   g = pos[k] - pos[k - 1]
+   if g == gap:
+    run += 1
+   else:
+    gap, run = g, 2
+   if run < threshold:
+    continue
+   start = pos[k - run + 1]
+   if gap < n:
+    periodic = True
+   else:
+    a = items[start:start + gap]
+    b = items[start + gap:start + 2 * gap]
+    common = min(len(a), len(b))
+    periodic = common >= n and a[:common] == b[:common]
+   if periodic and run > best_count:
+    best_count, best_gram = run, gram
+ return best_count, best_gram
 def detect_ngram_repeat(text, n=8, threshold=3):
  compact = re.sub('\\s+', '', text or '')
- char_counts = {}
- best_char = 0
- best_ngram = ''
- for i in range(max(0, len(compact) - n + 1)):
-  gram = compact[i:i + n]
-  count = char_counts.get(gram, 0) + 1
-  char_counts[gram] = count
-  if count > best_char:
-   best_char = count
-   best_ngram = gram
+ best_char, char_gram = _periodic_run(compact, n, threshold)
  words = (text or '').split()
- word_counts = {}
- best_word = 0
- for i in range(max(0, len(words) - n + 1)):
-  gram = ' '.join(words[i:i + n])
-  count = word_counts.get(gram, 0) + 1
-  word_counts[gram] = count
-  if count > best_word:
-   best_word = count
+ best_word, word_gram = _periodic_run(words, n, threshold)
  repeated = best_char >= threshold or best_word >= threshold
- return {'repeated': repeated, 'max_char_8gram_count': best_char, 'max_char_8gram': best_ngram if best_char >= threshold else '', 'max_word_8gram_count': best_word}
+ return {'repeated': repeated, 'max_char_8gram_count': best_char, 'max_char_8gram': char_gram if best_char >= threshold else '', 'max_word_8gram_count': best_word}
 def _type_ok(value, expected):
  if expected is bool:
   return isinstance(value, bool)

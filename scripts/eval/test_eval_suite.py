@@ -6,7 +6,7 @@ if str(H) not in sys.path:sys.path.insert(0,str(H))
 from axis_health import run_health_axis
 from axis_integrity import compare_dumps,dump_tokens,run_integrity_axis
 from axis_niah import run_niah_axis
-from axis_quality import run_quality_axis
+from axis_quality import detect_ngram_repeat, run_quality_axis
 from axis_speedbench import ThinkingOffProxy
 from axis_tokenizer import run_tokenizer_axis
 from axis_tools import run_tools_axis
@@ -125,6 +125,11 @@ class T(unittest.TestCase):
    with self.subTest(f=f):
     self.st.faults={f};r=self._f(run_quality_axis(self.url,MODEL));self._c(r,n)
     if f!='hanja_inject':self.assertGreater(len(r['details'][key]),0)
+ def test_repeat_detector_periodic_only(self):
+  natural='소수 의견을 존중하는 것은 중요합니다. '+' '.join(f'문장 {i}입니다.' for i in range(10))+' 소수 의견을 존중하는 문화는 신뢰를 높입니다. '+' '.join(f'다른 글 {i}입니다.' for i in range(10))+' 소수 의견을 존중하는 것은 필수입니다.'
+  self.assertFalse(detect_ngram_repeat(natural)['repeated'])
+  for loop in ('가나다라마바사아'*4, '네.'*40, '이 문장은 길게 반복되는 루프 문장입니다. '*3, 'word '*30):
+   self.assertTrue(detect_ngram_repeat(loop)['repeated'],loop[:30])
  def test_niah_defects(self):
   self.st.faults={'needle_typo'};r=self._f(run_niah_axis(self.url,MODEL,[256]));row=r['details']['lengths'][0];self.assertEqual(row['fail_reason'],'needle_mismatch');self.assertIn('DPCF-66131',row['missing']);self.assertIn('DPC-66131',row['extra_codes'])
   self.st.faults={'niah_504'};self.assertEqual(self._f(run_niah_axis(self.url,MODEL,[256]))['details']['lengths'][0]['fail_reason'],'http_504')
