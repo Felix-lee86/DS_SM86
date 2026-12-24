@@ -567,7 +567,8 @@ impl<'d> Qwen4Exec<'d> {
         let cur = self.resp();
         let nxt = if self.res_cur.get() == 0 { b.res_b } else { b.res };
         let (hcn, sg, wd, sd, xn, lo) = (hc.hc_norm.ptr, hc.down.sign_in, hc.down.data, hc.down.s_row, b.xn, b.lo);
-        let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo];
+        let abl: i32 = std::env::var("Q4_ABL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo, abl];
         unsafe { self.lay.launch("qwen4_hc_front_f32", [64, 1, 1], 1024, 0, &self.stream, &mut p)? };
         self.res_cur.set(1 - self.res_cur.get());
         let (osg, isg, wu, su, gr, injw) = (hc.down.out_signs, hc.up.sign_in, hc.up.data, hc.up.s_row, b.gate_rot, hc.block_inject.ptr);

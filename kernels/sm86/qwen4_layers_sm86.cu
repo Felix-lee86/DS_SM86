@@ -239,7 +239,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
                    const float* __restrict__ pend_inj, const uint32_t* __restrict__ pend_osign,
                    const uint16_t* __restrict__ hc_norm, const uint32_t* __restrict__ sign_bits,
                    const uint8_t* __restrict__ wdown, const __half* __restrict__ sdown, float* __restrict__ xn_out,
-                   float* __restrict__ lo_rot) {
+                   float* __restrict__ lo_rot, int abl) {
   __shared__ float sm[8192];
   __shared__ float sblk[2048];
   __shared__ float red[32];
@@ -267,7 +267,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   }
   const float pinj = has_pend ? pend_inj[g] : 0.f;
   // ── 2) 지연 combine
-  if (has_pend) {
+  if (has_pend && !(abl & 1)) {
     if (warp < 16) {
       if (pend_osign != nullptr) pv = q4c_h128_out_w(pv, pw, pgi, lane);
       *reinterpret_cast<float4*>(&sblk[pgi]) = pv;
@@ -296,11 +296,13 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     q4c_st8(xn_out + e0, xn);
   }
   // ── 4) S_in·H_in(8192) 회전 (스케일 1/√8192는 dot 결과에 곱한다)
-  q4c_sign_in8_w(xn, sgw, e0);
-  q4c_wht256(xn, lane);
+  if (!(abl & 4)) {
+    q4c_sign_in8_w(xn, sgw, e0);
+    q4c_wht256(xn, lane);
+  }
   q4c_st8(sm + e0, xn);
   __syncthreads();
-  if (t < 256) {
+  if (t < 256 && !(abl & 4)) {
     float c[32];
 #pragma unroll
     for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
@@ -323,10 +325,14 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   float f[16];
   float a = 0.f;
   const float* xs = sm + 16 * ((warp & 7) * 64 + lane);
-  q4c_unpack_u8x16(w0, f);
-  a = q4c_dot16(f, xs, a);
-  q4c_unpack_u8x16(w1, f);
-  a = q4c_dot16(f, xs + 16 * 32, a);
+  if (!(abl & 8)) {
+    q4c_unpack_u8x16(w0, f);
+    a = q4c_dot16(f, xs, a);
+    q4c_unpack_u8x16(w1, f);
+    a = q4c_dot16(f, xs + 16 * 32, a);
+  } else {
+    a = __uint_as_float(w0.x ^ w1.w);
+  }
   a = q4c_warp_sum(a);
   if (lane == 0) red2[warp] = a;
   __syncthreads();
