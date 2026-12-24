@@ -289,6 +289,20 @@ fn fa2_sparse_topk() -> i32 {
     })
 }
 
+/// `DS_FA2_RAD_ALPHA`(기본 0.25, 0.0..=2.0)를 파싱한다. 잘못된 값은 기본값으로 되돌린다.
+fn parse_fa2_rad_alpha(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.25)
+        .clamp(0.0, 2.0)
+}
+
+/// 프리필 스파스 스크리닝의 `|q|·K_rad` 가중치 `DS_FA2_RAD_ALPHA` 1회 캐시.
+fn fa2_rad_alpha() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| parse_fa2_rad_alpha(std::env::var("DS_FA2_RAD_ALPHA").ok().as_deref()))
+}
+
 /// `DS_DECODE_SPARSE_TOPK`(기본 160, 0..=192) 1회 캐시.
 fn decode_sparse_topk() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -5961,6 +5975,7 @@ impl<'a> MuseGpuSession<'a> {
                 set_i32(&mut sw, 6, committed_i32);
                 set_i32(&mut sw, 7, committed_i32);
                 set_i32(&mut sw, 8, sparse_topk as i32);
+                set_f32(&mut sw, 9, fa2_rad_alpha());
                 self.launch_symbol(
                     &self.modules.flash_attn2,
                     "fa2_sparse_screen_blocks_kernel",
@@ -5968,7 +5983,7 @@ impl<'a> MuseGpuSession<'a> {
                     [256, 1, 1],
                     0,
                     &mut sw,
-                    9,
+                    10,
                 )?;
                 let mut gw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut gw, 0, bindings.q_rope_out);
@@ -9918,6 +9933,17 @@ mod tests {
     use crate::attn_ref::ATTN_SHARED_BYTES;
     use crate::kv_ref::KV_STAGE_BLOCK_THREADS;
     use crate::ops_ref::{RMSNORM_BLOCK_THREADS, RMSNORM_SHARED_BYTES};
+
+    #[test]
+    fn fa2_rad_alpha_parse_defaults_and_clamps() {
+        assert_eq!(parse_fa2_rad_alpha(None), 0.25);
+        assert_eq!(parse_fa2_rad_alpha(Some("0.5")), 0.5);
+        assert_eq!(parse_fa2_rad_alpha(Some(" 1.0 ")), 1.0);
+        assert_eq!(parse_fa2_rad_alpha(Some("-3")), 0.0);
+        assert_eq!(parse_fa2_rad_alpha(Some("9")), 2.0);
+        assert_eq!(parse_fa2_rad_alpha(Some("abc")), 0.25);
+        assert_eq!(parse_fa2_rad_alpha(Some("NaN")), 0.25);
+    }
 
     #[test]
     fn near_sparse_decode_works_with_dense_prefill() {
