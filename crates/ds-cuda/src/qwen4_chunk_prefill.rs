@@ -150,6 +150,8 @@ pub struct ChunkPrefill<'e, 'd> {
     moe2: bool,
     /// FITQ dense·MoE를 INT8 텐서코어(`mma.m16n8k32.s8`)로 실행(`PF_I8=0` 폴백: f16 경로).
     i8: bool,
+    /// INT8 적용 구간 비트(1 = MoE, 2 = dense 투영, 4 = HC). `PF_I8_MASK`, 기본 7.
+    i8_mask: u32,
     attn_tc: bool,
     rec2: bool,
     score_tc: bool,
@@ -306,6 +308,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
+            i8_mask: std::env::var("PF_I8_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
@@ -483,8 +486,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 
     /// FITQ 소비자용 활성 준비: INT8 경로면 s8+sx+Σq(반환 sx), 아니면 f16(+lo)+Σx(반환 0).
-    fn act(&self, x: u64, xh: u64, xl: u64, sumx: u64, sx: u64, k: usize, rows: usize, grp: u32) -> Result<u64, String> {
-        if self.i8 && k % 128 == 0 && k <= 8192 {
+    /// `cls`: INT8 구간 비트(1 = MoE, 2 = dense, 4 = HC).
+    fn act(&self, x: u64, xh: u64, xl: u64, sumx: u64, sx: u64, k: usize, rows: usize, grp: u32, cls: u32) -> Result<u64, String> {
+        if self.i8 && self.i8_mask & cls != 0 && k % 128 == 0 && k <= 8192 {
             let ki = k as i32;
             let mut p = kargs![x, xh, sx, sumx, ki];
             unsafe { self.pf.launch("pf_quant_i8", [rows as u32, 1, 1], 256, 0, &self.ex.stream, &mut p)? };
@@ -520,7 +524,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (res, hcn, injw, sg, xn) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn);
         let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
         let sx1;
-        if self.hc_fuse && self.i8 {
+        if self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 {
             let (xq, sx, sq) = (b.xh_big, b.sx_big, b.sumx_big);
             let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xq, sx, sq, xr_dbg, inj_out];
@@ -538,13 +542,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let xr = b.xr;
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
             unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
-            sx1 = self.act(b.xr, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, WIDE, m, 2)?;
+            sx1 = self.act(b.xr, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, WIDE, m, 2, 4)?;
         }
         self.gemm_lin(&hc.down, b.xh_big, xl_big, b.sumx_big, sx1, b.lo, m)?;
         let (lo, osg, isg, lo2) = (b.lo, hc.down.out_signs, hc.up.sign_in, b.lo2);
         let mut p = kargs![lo, osg, isg, lo2];
         unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, st, &mut p)? };
-        let sx2 = self.act(b.lo2, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 256, m, 2)?;
+        let sx2 = self.act(b.lo2, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 256, m, 2, 4)?;
         self.gemm_lin(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
@@ -560,7 +564,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
-        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?;
         self.gemm_lin(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
         self.gemm_lin(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
         self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
@@ -590,7 +594,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
         self.tick("gdn_rec")?;
         self.rot_in2048(b.gated, g.out_proj.sign_in, b.gated_rot, 4096, m)?;
-        let sx = self.act(b.gated_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2)?;
+        let sx = self.act(b.gated_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2, 2)?;
         self.gemm_lin(&g.out_proj, b.xh_big, b.xl_big, b.sumx_big, sx, b.mixer_rot, m)?;
         self.tick("gdn_out")?;
         Ok(g.out_proj.out_signs)
@@ -602,7 +606,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
         let ctx = ex.cfg.max_ctx;
-        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?;
         self.gemm_lin(&a.q_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qrot, m)?;
         self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
         self.gemm_bf(&a.k_proj, b.xh_blk, b.xl_blk, b.kraw, m)?;
@@ -660,7 +664,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         self.tick("attn_core")?;
         self.rot_in2048(b.attn_out, a.o_proj.sign_in, b.attn_rot, 4096, m)?;
-        let sx = self.act(b.attn_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2)?;
+        let sx = self.act(b.attn_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2, 2)?;
         self.gemm_lin(&a.o_proj, b.xh_big, b.xl_big, b.sumx_big, sx, b.mixer_rot, m)?;
         self.tick("attn_out")?;
         Ok(a.o_proj.out_signs)
@@ -727,7 +731,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.gemm_bf(&mlp.shared_down_proj, b.sh_h, b.xl_sh, b.y_sh, m)?;
         self.tick("shared")?;
         // 라우티드 전문가: gate_up → swiglu+rht → down → reduce
-        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4, 1)?;
         let gu = &mlp.gate_up;
         self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true)?;
         self.tick("moe_gu")?;
@@ -737,7 +741,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
             unsafe { self.ex.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, st, &mut p)? };
         }
-        let sx = self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4)?;
+        let sx = self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4, 1)?;
         self.tick("moe_act")?;
         self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false)?;
         self.tick("moe_dn")?;
@@ -757,7 +761,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             return Err("PLE key/value sign_in이 다르다".into());
         }
         self.rot_in2048(b.ple_in, p.key_proj.sign_in, b.xrot, PLE_DIM, m)?;
-        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2, 2)?;
         let (key_rot, val_rot, gs) = (b.gate_rot, b.mixer_rot, b.xr);
         self.gemm_lin(&p.key_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, key_rot, m)?;
         self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
