@@ -97,6 +97,7 @@ fn main() -> Result<(), String> {
         None => None,
     };
     match cmd.as_str() {
+        "dbg2" if cp.is_some() => dbg2(&exec, cp.as_ref().unwrap(), &ids, &args),
         "dbg" if cp.is_some() => dbg(&exec, cp.as_ref().unwrap(), &ids, &args),
         "acc" if cp.is_some() => cacc(&exec, cp.as_ref().unwrap(), dr.as_ref(), &ids, !args.iter().any(|a| a == "--no-ar")),
         "speed" if cp.is_some() => cspeed(&drv, cp.as_ref().unwrap(), dr.as_ref(), &ids),
@@ -359,6 +360,36 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
             }
             println!("{line}");
         }
+    }
+    Ok(())
+}
+
+/// 긴 프리픽스(--len = P+8) 뒤 8토큰 창을 같은 (층, 단계)까지 실행해 청크 경로 상태 승계(KV·QSA 키·GDN)를 창 경로와 대조한다.
+fn dbg2(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Result<(), String> {
+    let p = ids.len() - 8;
+    let layers: Vec<usize> = arg(args, "--layers").unwrap_or("3,7".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+    let stage: u32 = arg(args, "--stage").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let names: &[&str] = match stage {
+        1 => &["res", "blk_in", "xrot"],
+        2 => &["gated", "attn_out", "qbuf", "mixer_rot"],
+        3 => &["res", "blk_in"],
+        _ => &["y_sh", "blk_moe"],
+    };
+    for &l in &layers {
+        exec.prefill_windows(&ids[..p], None, false)?;
+        exec.verify_stop(ids, p, 8, l, stage)?;
+        let refb: Vec<Vec<f32>> = names.iter().map(|n| exec.read_buf8(n, 8).unwrap_or_default()).collect();
+        cp.prefill(&ids[..p], None, false)?;
+        cp.debug_stop(ids, p, 8, l, stage)?;
+        let mut line = format!("P={p} L{l} s{stage}:");
+        for (n, r) in names.iter().zip(&refb) {
+            let c = cp.read_buf(n, 8)?;
+            let nm = r.len().min(c.len());
+            let mx = c[..nm].iter().zip(&r[..nm]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let amx = r[..nm].iter().fold(0f32, |a, b| a.max(b.abs()));
+            line += &format!(" {n} cos {:.7} (maxdiff {mx:.5}/{amx:.3})", cos(&c[..nm], &r[..nm]));
+        }
+        println!("{line}");
     }
     Ok(())
 }
