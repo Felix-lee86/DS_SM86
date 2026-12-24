@@ -497,13 +497,13 @@ impl<'d> Qwen4Exec<'d> {
         if pos + m > self.cfg.max_ctx {
             return Err(format!("max_ctx {} 초과: {}", self.cfg.max_ctx, pos + m));
         }
-        let t0 = Instant::now();
         let vs = &self.v8;
         let ring = vs.pin_ring.get();
         vs.pin_ring.set((ring + 1) % PIN_RING);
         if vs.pin_used[ring].get() {
             vs.pin_events[ring].synchronize().map_err(s)?;
         }
+        let t0 = Instant::now(); // 핀드 링 대기(GPU 큐 백로그)는 호스트 준비 시간에서 제외
         {
             let mut ps = vs.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
