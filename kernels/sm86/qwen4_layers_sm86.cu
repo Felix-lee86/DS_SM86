@@ -437,6 +437,28 @@ qwen4_hc_up_mid_f32(const float* __restrict__ lo_rot, const uint32_t* __restrict
   if ((lane & 15) == 0) gate_rot[row0] = a * srow;
 }
 
+// ───────────────────────────── L2 선행 로드(prefetch) ─────────────────────────────
+
+// 다음 HC가 쓸 가중치(hc_norm·inject·down·up·부호·스케일)를 보조 스트림에서 미리 L2로 끌어온다.
+// 실측: 작은 의존 커널은 첫 전역 로드의 TLB 미스+DRAM 지연(~2.4 µs)이 지배해서, 임계 경로 밖에서 번역·적재를 선행하면 이를 숨긴다.
+// tbl[r] = {ptr, bytes}. delay 사이클만큼 스핀한 뒤(소비 시점에 맞춰 L2 잔류 시간을 줄이기 위함) 라인(128 B)마다 prefetch.
+// grid = 16, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_l2_prefetch_f32(const ulonglong2* __restrict__ tbl, int n, long long delay) {
+  if (delay > 0) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < delay) {
+    }
+  }
+  for (int r = 0; r < n; ++r) {
+    const ulonglong2 e = tbl[r];
+    const char* p = reinterpret_cast<const char*>(e.x);
+    const size_t nb = (size_t)e.y;
+    for (size_t o = ((size_t)blockIdx.x * 256 + threadIdx.x) * 128; o < nb; o += (size_t)gridDim.x * 256 * 128)
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+  }
+}
+
 // ───────────────────────────── 입력 회전(2048) ─────────────────────────────
 
 // y[b*2048 + i] = S_in·H_in(2048)·x / √2048 (블록 b가 K 방향 2048 구간 1개). grid = K/2048, block = 256.
