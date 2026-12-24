@@ -3,7 +3,11 @@
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.1.3`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.3) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.1.4`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.4) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.4 패치 요약
+
+- **이슈 [#3](https://github.com/Felix-lee86/DS_SM86/issues/3) `tokenizer.json` 사전 토큰화 정규식 버그픽스**: `Tokenizer::from_json_str`이 `pre_tokenizer`의 `Split` 정규식을 읽어 기존 `muse_pretokenize`에 적용하도록 수정했습니다(`Sequence`/단일 `Split` 지원, 정규식 없는 JSON은 기존 폴백 유지). 들여쓴 코드·연속 줄바꿈·기호·`snake_case`·한국어/영어 혼합 채팅·대형 소스 파일 6종에서 공식 HF `tokenizers`와 **토큰 수 및 토큰 ID 배열 100% 일치**를 실측했습니다. 상세: [`CHANGELOG.md`](CHANGELOG.md)
 
 ### v2.1.3 패치 요약
 

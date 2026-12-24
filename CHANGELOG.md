@@ -8,6 +8,27 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [2.1.4] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
+
+### 수정 (Fixed)
+- **이슈 [#3](https://github.com/Felix-lee86/DS_SM86/issues/3): `tokenizer.json` 경로 사전 토큰화 정규식 누락 수정** (`crates/ds-core/src/tokenizer.rs`)
+  - 원인: `Tokenizer::from_json_str`이 `pre_tokenizer`의 `Split` 정규식을 읽지 않고 `muse_pattern: None`으로 하드코딩해, GPT-2 방식 `pretokenize`가 사용되고 `muse_pattern` 전용 '완전 일치 토큰 우선(`ignore_merges`)' 처리도 빠졌습니다.
+  - 수정: `extract_split_regex(pre_tokenizer)` 헬퍼로 `Sequence`의 `pretokenizers` 배열에서 첫 `Split`의 `pattern.Regex`(또는 단일 `Split`)를 추출하고, 마지막 공백 전방 탐색 `\s+(?!\S)|\s+`는 분리형 팩 경로와 동일하게 `muse_pretokenize`가 처리하도록 컴파일해 `muse_pattern`에 설정합니다. 정규식이 없는 일반 `tokenizer.json`은 기존 폴백을 유지합니다.
+  - 부수 효과: `muse_pattern`이 켜지면서 `vocab` 완전 일치 토큰 우선(`ignore_merges`)도 함께 복원됩니다.
+- **단위 테스트 추가**: `Sequence([Split(Regex), ByteLevel])` 로드·들여쓰기/연속 줄바꿈/기호/`snake_case` 사전 토큰화, 단일 `Split`, 정규식 없는 폴백 검증.
+
+### 실측 — Before(`v2.1.3` `ef32e20`) vs After(`v2.1.4`) vs 공식 HF `tokenizers` 0.22.2
+서버 CPU 전용(`CUDA_VISIBLE_DEVICES=""`), `Muse-Glimmer-1.5-30B-FITQ-t4/tokenizer.json`, `add_special_tokens=False`.
+
+| 케이스 | 공식 HF | Before v2.1.3 | After v2.1.4 | After ID 100% 일치 |
+|---|---:|---:|---:|---|
+| 들여쓴 파이썬 코드 | 200 | 230 | **200** | **100% (200/200)** |
+| 연속 줄바꿈 | 120 | 160 | **120** | **100% (120/120)** |
+| 기호가 많은 코드 | 180 | 210 | **180** | **100% (180/180)** |
+| `snake_case` 이름 | 71 | 121 | **71** | **100% (71/71)** |
+| 한국어+영어+탭 혼합 다중 턴 채팅 | 630 | 690 | **630** | **100% (630/630)** |
+| 실제 대형 소스 `tokenizer.rs` 전체 | 17,349 | 21,423 | **17,349** | **100% (17,349/17,349)** |
+
 ## [2.1.3] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
 
 ### 수정 (Fixed)

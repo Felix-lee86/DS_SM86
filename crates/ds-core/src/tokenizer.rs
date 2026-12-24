@@ -150,6 +150,20 @@ impl Tokenizer {
             (Vec::new(), HashMap::new())
         };
 
+        // tokenizer.json의 Split 정규식을 읽어 사전 토큰화에 사용한다.
+        // 마지막 공백 전방 탐색(\s+(?!\S)|\s+)은 Rust regex가 지원하지 않으므로
+        // muse_pretokenize의 꼬리 공백 분리 로직으로 동등하게 처리한다.
+        let muse_pattern = extract_split_regex(root.get("pre_tokenizer"))
+            .filter(|pattern| pattern.contains(r"\s+(?!\S)|\s+"))
+            .map(|pattern| {
+                regex::Regex::new(&format!(
+                    "^(?:{})",
+                    pattern.replace(r"\s+(?!\S)|\s+", r"\s+")
+                ))
+                .map_err(|e| tok_err(format!("Muse 사전 토큰화 패턴 오류: {e}")))
+            })
+            .transpose()?;
+
         let unk_token = model
             .get("unk_token")
             .and_then(Value::as_str)
@@ -170,7 +184,7 @@ impl Tokenizer {
             char_to_id,
             added_all_angle,
             byte_level,
-            muse_pattern: None,
+            muse_pattern,
             byte_encoder,
             byte_decoder,
             unk_token,
@@ -670,6 +684,22 @@ fn build_fast_bpe_tables(
         }
     }
     (pair_merges, char_to_id)
+}
+
+/// `pre_tokenizer`에서 첫 `Split`의 정규식 패턴을 추출한다.
+/// `Sequence`면 `pretokenizers` 배열을 순회하고, 단일 `Split`이면 그대로 읽는다.
+fn extract_split_regex(pre_tokenizer: Option<&Value>) -> Option<&str> {
+    let pre = pre_tokenizer?;
+    let split = match pre.get("type").and_then(Value::as_str) {
+        Some("Sequence") => pre
+            .get("pretokenizers")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|p| p.get("type").and_then(Value::as_str) == Some("Split"))?,
+        Some("Split") => pre,
+        _ => return None,
+    };
+    split.get("pattern")?.get("Regex")?.as_str()
 }
 
 /// JSON 트리 어디에든 `"type": target` 객체가 있는지 검사한다.
@@ -1624,6 +1654,73 @@ mod tests {
         assert_eq!(ChatTemplate::MuseGlimmer.stop_token_ids(&tok).unwrap(), [7, 8]);
         let pattern = regex::Regex::new(r"^(?: ?\p{L}+|\p{N}{1,3}|\s+)").unwrap();
         assert_eq!(muse_pretokenize("  서울1234", &pattern).unwrap(), [" ", " 서울", "123", "4"]);
+    }
+
+    const MUSE_SPLIT_PATTERN: &str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#;
+
+    fn tokenizer_with_pre_tokenizer(pre: Value) -> Tokenizer {
+        let mut root: Value = serde_json::from_str(&build_tokenizer_json(&[])).unwrap();
+        root["pre_tokenizer"] = pre;
+        Tokenizer::from_json_str(&root.to_string()).unwrap()
+    }
+
+    #[test]
+    fn tokenizer_json_sequence_split_loads_muse_pattern_and_pretokenizes() {
+        let tok = tokenizer_with_pre_tokenizer(json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": MUSE_SPLIT_PATTERN}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+            ]
+        }));
+        let pattern = tok.muse_pattern.as_ref().expect("Split 정규식이 로드되어야 한다");
+        assert_eq!(
+            muse_pretokenize("def f():\n    if x:\n        return 1\n", pattern).unwrap(),
+            ["def", " f", "():\n", "   ", " if", " x", ":\n", "       ", " return", " ", "1", "\n"]
+        );
+        assert_eq!(
+            muse_pretokenize("a\n\nb\n\n\nc\n", pattern).unwrap(),
+            ["a", "\n\n", "b", "\n\n\n", "c", "\n"]
+        );
+        assert_eq!(
+            muse_pretokenize("a_b(c, d=[1,2]) -> {x: y}; # !!\n", pattern).unwrap(),
+            ["a", "_b", "(c", ",", " d", "=[", "1", ",", "2", "])", " ->", " {", "x", ":", " y", "};", " #", " !!\n"]
+        );
+        assert_eq!(
+            muse_pretokenize("max_position_embeddings self_attn_layer ", pattern).unwrap(),
+            ["max", "_position", "_embeddings", " self", "_attn", "_layer", " "]
+        );
+
+        // 단일 Split도 동일하게 로드된다.
+        let single = tokenizer_with_pre_tokenizer(json!({
+            "type": "Split",
+            "pattern": {"Regex": MUSE_SPLIT_PATTERN},
+            "behavior": "Isolated",
+            "invert": false
+        }));
+        assert!(single.muse_pattern.is_some());
+    }
+
+    #[test]
+    fn tokenizer_json_without_split_regex_keeps_fallback_pretokenizer() {
+        let tok = tokenizer_with_pre_tokenizer(json!({
+            "type": "Sequence",
+            "pretokenizers": [{"type": "ByteLevel"}]
+        }));
+        assert!(tok.muse_pattern.is_none());
+        let text = "def f_e(): return 1\n  서울1234";
+        let ids = tok.encode(text).unwrap();
+        assert_eq!(tok.decode(&ids, false).unwrap(), text);
+
+        // 전방 탐색 패턴이 아닌 일반 Split 정규식도 기존 폴백을 유지한다.
+        let generic = tokenizer_with_pre_tokenizer(json!({
+            "type": "Split",
+            "pattern": {"Regex": "[a-z]+|[^a-z]+"},
+            "behavior": "Isolated",
+            "invert": false
+        }));
+        assert!(generic.muse_pattern.is_none());
+        assert_eq!(generic.decode(&generic.encode(text).unwrap(), false).unwrap(), text);
     }
 
     #[test]
