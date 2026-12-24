@@ -668,3 +668,37 @@ impl<'d> Qwen4Exec<'d> {
         self.v8.graphs.borrow().len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4_gpu_exec::PLE_HIST_SLOTS;
+
+    #[test]
+    fn tap_layers_match_dflash2_target_layer_ids() {
+        // RadixArk Qwen4-35B-A3B-Dflash2 config.json dflash_config.target_layer_ids
+        assert_eq!(TAP_LAYERS, [19, 23, 27, 31, 35]);
+        assert_eq!(TAP_STRIDE, 5 * 2048);
+    }
+
+    #[test]
+    fn verify_input_layout_matches_kernel_meta_offsets() {
+        // [emb 8×2048 f32][ple 8×2048 f32][meta: pos, M, k, pad]
+        assert_eq!(OFF8_PLE, 65_536);
+        assert_eq!(OFF8_META, 131_072);
+        assert_eq!(INBUF8_BYTES, 131_072 + 16);
+    }
+
+    #[test]
+    fn rollback_free_rings_cover_window_and_history() {
+        // GDN conv 링: 창 M 슬롯 + 과거 3슬롯이 서로 겹치지 않아야 롤백이 무료다. PLE 히스토리: 창 M + 과거 9토큰.
+        assert!(GDN_RING_SLOTS >= MM + 3);
+        assert!(PLE_HIST_SLOTS >= MM + 9);
+        assert!(GDN_RING_SLOTS.is_power_of_two() && PLE_HIST_SLOTS.is_power_of_two());
+    }
+
+    #[test]
+    fn gdn_cache_row_holds_k_v_decay_beta() {
+        assert_eq!(GDN_CACHE_ROW, 128 + 128 + 2);
+    }
+}
