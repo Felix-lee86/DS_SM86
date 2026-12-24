@@ -264,6 +264,7 @@ fn cacc(exec: &Qwen4Exec, cp: &ChunkPrefill, dr: Option<&Qwen4Drafter>, ids: &[u
     if with_ar {
         let o = exec.generate(ids, 16, true, false, true)?;
         report("청크 vs 순차 AR(스칼라)", &ch.last_logits, &o.first_logits);
+        println!("  (참고) 창(M=8 TC) vs 순차 AR(스칼라) cos {:.8} ← 기존 노이즈 바닥", cos(&win.last_logits, &o.first_logits));
         println!("  AR 디코드 16토큰 {:?}\n  청크 == AR: {}", o.tokens, ch_tok == o.tokens);
         ok &= cos(&ch.last_logits, &o.first_logits) >= 0.999;
     }
