@@ -3,7 +3,11 @@
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.1.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.1.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.1 패치 요약
+
+- **FA2 스파스 프리필 바늘 누락 버그픽스**: `DS_FA2_SPARSE_TOPK=64` 장문 프리필 스크리닝의 4대 결함(`rad_alpha` 분리 누산, 워프별 Top-16 단일 패스 혼합 합집합, 패딩 행 `-inf` 가드, 꼬리 정렬 샘플링)을 수정했습니다. 고난도 3바늘 36문항(`sp3`) **`13/36 (36.1%) → 25/36 (69.4%)`** (Dense `27/36`의 92.6%), `s2-100k-sp3` **`0/3 → 3/3`**, SMEM `-15 KiB`, `spill 0 B` 유지. 상세: [`docs/FA2_SPARSE_SCREEN_FIX_2026-12-24.md`](docs/FA2_SPARSE_SCREEN_FIX_2026-12-24.md)
 
 ### v2.1.0 주요 업데이트
 
@@ -18,7 +22,7 @@
 | **57,176토큰 3종 바늘 (45% 위치)** | `31.966 ms` | `29.713 ms` | `3/3` 정확 일치 + `tree_verify_sparse_graph` 캡처·재생 |
 | **1K 단문 6종 (P1/P2/P3 + Spark 3종)** | — | 비트 동일 | `round_ms` 회귀 0 |
 
-> 알려진 이슈: `DS_FA2_SPARSE_TOPK=64` 장문 스파스 프리필의 중간 바늘 누락은 `v2.1.1`에서 수정 예정이며, 현재는 `DS_FA2_SPARSE_TOPK=0` + `DS_NEAR_SPARSE=1` 조합을 권장합니다.
+> 알려진 이슈: `DS_FA2_SPARSE_TOPK=64` 장문 스파스 프리필의 중간 바늘 누락은 `v2.1.1`에서 해결되었습니다.
 
 ---
 
