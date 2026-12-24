@@ -224,6 +224,202 @@ qwen4_hc_mix_out_f32(const float* __restrict__ gate_rot, const uint32_t* __restr
   }
 }
 
+// ───────────────────── HC 융합 체인(M=1): front → up_mid → mix_out ─────────────────────
+// 기존 5커널(norm_rht → down → mid → up → mix_out, 합 29.7 µs/HC)을 3커널로 줄인다.
+//  - front : 지연 combine + 그룹 RMSNorm + S_in·H_in(8192) 회전 + down(plain8 [256,8192]) GEMV.
+//            64 블록이 각자 회전까지 중복 계산(공유 입력 32 KiB는 L2 히트)하고 자기 행 4개만 dot → 회전 결과의 전역 왕복·커널 경계 제거.
+//            블록 0만 res_out(combine 결과)·xn을 기록한다(res_in/res_out 핑퐁: 다른 블록이 읽는 res_in을 덮어쓰지 않음).
+//            모든 전역 로드(가중치·부호·hc_norm·res·pend)는 커널 시작에 한꺼번에 발행해 DRAM 지연을 1회로 겹친다.
+//  - up_mid: hc_mid(H128 역회전+SiLU+S_in·H_in(256))를 블록마다 선행 계산(256 float, L2)하고 up(plain8 [8192,256]) GEMV.
+//            추가 블록 1개가 inject dot(4×8192)을 병렬 계산한다(다음 combine에서만 쓰이므로 임계 경로 밖).
+//  - mix_out: 기존 커널 그대로.
+
+extern "C" __global__ void __launch_bounds__(1024)
+qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out, const float* __restrict__ pend_blk,
+                   const float* __restrict__ pend_inj, const uint32_t* __restrict__ pend_osign,
+                   const uint16_t* __restrict__ hc_norm, const uint32_t* __restrict__ sign_bits,
+                   const uint8_t* __restrict__ wdown, const __half* __restrict__ sdown, float* __restrict__ xn_out,
+                   float* __restrict__ lo_rot) {
+  __shared__ float sm[8192];
+  __shared__ float sblk[2048];
+  __shared__ float red[32];
+  __shared__ float red2[32];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8;
+  const int e0 = t * 8;
+  const bool lead = blockIdx.x == 0;
+  // ── 1) 전역 로드 일괄 발행
+  const int row = blockIdx.x * 4 + (warp >> 3);
+  const uint4* wr = reinterpret_cast<const uint4*>(wdown + (size_t)row * 8192) + (warp & 7) * 64 + lane;
+  const uint4 w0 = __ldg(wr), w1 = __ldg(wr + 32);
+  const float srow = t < 4 ? __half2float(__ldg(sdown + blockIdx.x * 4 + t)) : 0.f;
+  float gm[8];
+  q4c_ldbf8(hc_norm + e0, gm);
+  const uint32_t sgw = __ldg(sign_bits + (e0 >> 5));
+  float x[8];
+  q4c_ld8(res_in + e0, x);
+  const bool has_pend = pend_blk != nullptr;
+  float4 pv = make_float4(0.f, 0.f, 0.f, 0.f);
+  uint32_t pw = 0;
+  const int pgi = warp * 128 + 4 * lane;
+  if (has_pend && warp < 16) {
+    pv = q4c_ld4(pend_blk + pgi);
+    if (pend_osign != nullptr) pw = __ldg(pend_osign + (pgi >> 5));
+  }
+  const float pinj = has_pend ? pend_inj[g] : 0.f;
+  // ── 2) 지연 combine
+  if (has_pend) {
+    if (warp < 16) {
+      if (pend_osign != nullptr) pv = q4c_h128_out_w(pv, pw, pgi, lane);
+      *reinterpret_cast<float4*>(&sblk[pgi]) = pv;
+    }
+    __syncthreads();
+    const float w = 2.0f * q4c_sigmoid(pinj / 4.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
+  }
+  // ── 3) 그룹 RMSNorm
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ss += x[i] * x[i];
+  ss = q4c_warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float gs = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) gs += red[g * 8 + w];
+  const float inv = 1.0f / sqrtf(gs / 2048.0f + Q4L_EPS);
+  float xn[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) xn[i] = x[i] * inv * (1.0f + gm[i]);
+  if (lead) {
+    q4c_st8(res_out + e0, x);
+    q4c_st8(xn_out + e0, xn);
+  }
+  // ── 4) S_in·H_in(8192) 회전 (스케일 1/√8192는 dot 결과에 곱한다)
+  q4c_sign_in8_w(xn, sgw, e0);
+  q4c_wht256(xn, lane);
+  q4c_st8(sm + e0, xn);
+  __syncthreads();
+  if (t < 256) {
+    float c[32];
+#pragma unroll
+    for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        if (!(i & h)) {
+          const float a = c[i], b = c[i + h];
+          c[i] = a + b;
+          c[i + h] = a - b;
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
+  }
+  __syncthreads();
+  // ── 5) down GEMV: 워프 8개가 행 1개(워프당 1 KiB), 블록 = 행 4개
+  float f[16];
+  float a = 0.f;
+  const float* xs = sm + 16 * ((warp & 7) * 64 + lane);
+  q4c_unpack_u8x16(w0, f);
+  a = q4c_dot16(f, xs, a);
+  q4c_unpack_u8x16(w1, f);
+  a = q4c_dot16(f, xs + 16 * 32, a);
+  a = q4c_warp_sum(a);
+  if (lane == 0) red2[warp] = a;
+  __syncthreads();
+  if (t < 4) {
+    float r = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) r += red2[t * 8 + w];
+    lo_rot[blockIdx.x * 4 + t] = r * (1.0f / sqrtf(8192.0f)) * srow;
+  }
+}
+
+// grid = 512 + 1, block = 256. 블록 b<512: up 행 16개(워프당 2행, 반워프당 1행·청크 1개). 블록 512: inject dot.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_hc_up_mid_f32(const float* __restrict__ lo_rot, const uint32_t* __restrict__ dosign,
+                    const uint32_t* __restrict__ usign, const uint8_t* __restrict__ wup,
+                    const __half* __restrict__ sup, float* __restrict__ gate_rot, const float* __restrict__ xn,
+                    const uint16_t* __restrict__ inj_w, float* __restrict__ inj_out) {
+  __shared__ float s[256];
+  __shared__ float x2[256];
+  __shared__ float red[32];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  if (blockIdx.x == 512) {
+    float p[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int e0 = (t + 256 * q) * 8;
+      float xv[8];
+      q4c_ld8(xn + e0, xv);
+#pragma unroll
+      for (int sidx = 0; sidx < 4; ++sidx) {
+        float wv[8];
+        q4c_ldbf8(inj_w + (size_t)sidx * 8192 + e0, wv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[sidx] = fmaf(wv[i], xv[i], p[sidx]);
+      }
+    }
+#pragma unroll
+    for (int sidx = 0; sidx < 4; ++sidx) {
+      const float r = q4c_warp_sum(p[sidx]);
+      if (lane == 0) red[sidx * 8 + warp] = r;
+    }
+    __syncthreads();
+    if (t < 4) {
+      float a = 0.f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) a += red[t * 8 + w];
+      inj_out[t] = a;
+    }
+    return;
+  }
+  // 전역 로드 일괄 발행
+  const int row0 = blockIdx.x * 16 + warp * 2 + (lane >> 4);
+  const uint4 w = __ldg(reinterpret_cast<const uint4*>(wup + (size_t)row0 * 256) + (lane & 15));
+  const float srow = __half2float(__ldg(sup + row0));
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  uint32_t sw = 0, isw = 0;
+  const int gi = warp * 128 + 4 * lane;
+  if (warp < 2) {
+    v = q4c_ld4(lo_rot + gi);
+    sw = __ldg(dosign + (gi >> 5));
+  }
+  if (warp == 0) isw = __ldg(usign + (lane >> 2));
+  // hc_mid: H128 역회전 + SiLU(/4)
+  if (warp < 2) {
+    v = q4c_h128_out_w(v, sw, gi, lane);
+    s[gi + 0] = q4c_silu(v.x / 4.0f);
+    s[gi + 1] = q4c_silu(v.y / 4.0f);
+    s[gi + 2] = q4c_silu(v.z / 4.0f);
+    s[gi + 3] = q4c_silu(v.w / 4.0f);
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float u[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] = s[lane * 8 + i];
+    q4c_sign_in8_w(u, isw, lane * 8);
+    q4c_wht256(u, lane);
+    const float sc = 1.0f / sqrtf(256.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] *= sc;
+    q4c_st8(x2 + lane * 8, u);
+  }
+  __syncthreads();
+  float f[16];
+  q4c_unpack_u8x16(w, f);
+  float a = q4c_dot16(f, x2 + 16 * (lane & 15), 0.f);
+  a += __shfl_xor_sync(0xffffffffu, a, 8);
+  a += __shfl_xor_sync(0xffffffffu, a, 4);
+  a += __shfl_xor_sync(0xffffffffu, a, 2);
+  a += __shfl_xor_sync(0xffffffffu, a, 1);
+  if ((lane & 15) == 0) gate_rot[row0] = a * srow;
+}
+
 // ───────────────────────────── 입력 회전(2048) ─────────────────────────────
 
 // y[b*2048 + i] = S_in·H_in(2048)·x / √2048 (블록 b가 K 방향 2048 구간 1개). grid = K/2048, block = 256.

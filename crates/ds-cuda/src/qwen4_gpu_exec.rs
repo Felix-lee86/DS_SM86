@@ -108,6 +108,8 @@ fn intern(cache: &RefCell<HashMap<String, &'static str>>, s: String) -> &'static
 /// 디바이스 버퍼 묶음(주소는 `u64`).
 struct Bufs {
     res: u64,
+    /// HC front 커널 핑퐁용 두 번째 잔차 버퍼(블록 0만 쓰고 나머지 블록은 res_in을 읽으므로 인플레이스 불가).
+    res_b: u64,
     xn: u64,
     xr: u64,
     inj_a: u64,
@@ -220,6 +222,8 @@ pub struct Qwen4Exec<'d> {
     pin_used: Vec<Cell<bool>>,
     pinned_out: RefCell<PinnedBuf<'d>>,
     cfg: ExecConfig,
+    /// 현재 잔차가 들어 있는 버퍼(0 = res, 1 = res_b).
+    res_cur: Cell<usize>,
     alpha: Cell<f32>,
     graph: RefCell<Option<CudaGraphExec<'d>>>,
     ple_hash: PleHash,
@@ -298,6 +302,7 @@ impl<'d> Qwen4Exec<'d> {
         let kvb = if cfg.kv_fp16 { 2 } else { 1 };
         let b = Bufs {
             res: a(f(WIDE))?,
+            res_b: a(f(WIDE))?,
             xn: a(f(WIDE))?,
             xr: a(f(WIDE))?,
             inj_a: a(16)?,
@@ -376,6 +381,7 @@ impl<'d> Qwen4Exec<'d> {
             pinned_out: RefCell::new(pinned_out),
             alpha: Cell::new(cfg.alpha),
             cfg,
+            res_cur: Cell::new(0),
             graph: RefCell::new(None),
             ple_hash,
             ple_rows_per_shard: rows,
@@ -461,6 +467,11 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 커널 런치 헬퍼 ─────────────────────────────
 
+    /// 현재 잔차 버퍼 주소.
+    fn resp(&self) -> u64 {
+        if self.res_cur.get() == 0 { self.b.res } else { self.b.res_b }
+    }
+
     fn nm(&self, s: String) -> &'static str {
         intern(&self.names, s)
     }
@@ -525,7 +536,7 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     fn combine(&self, blk: u64, inj: u64) -> Result<(), String> {
-        let res = self.b.res;
+        let res = self.resp();
         let mut p = kargs![res, blk, inj];
         unsafe { self.lay.launch("qwen4_hc_combine_f32", [32, 1, 1], 256, 0, &self.stream, &mut p) }
     }
@@ -542,24 +553,26 @@ impl<'d> Qwen4Exec<'d> {
 
     fn dump_res(&self, slot: usize) -> Result<(), String> {
         self.drv
-            .memcpy_dtod_async_at(self.b.dump + (slot * WIDE * 4) as u64, self.b.res, WIDE * 4, &self.stream)
+            .memcpy_dtod_async_at(self.b.dump + (slot * WIDE * 4) as u64, self.resp(), WIDE * 4, &self.stream)
             .map_err(|e| e.to_string())
     }
 
     // ───────────────────────────── 블록 단위 ─────────────────────────────
 
-    /// HC 입력 믹스 5커널(지연 combine 포함). 결과: `blk_in`(토큰믹서/FFN 입력), `xrot`(회전 입력), `inj_out`.
+    /// HC 입력 믹스 3커널(지연 combine 포함): front(combine+RMSNorm+회전+down) → up_mid(mid+up, inject dot 병렬) → mix_out.
+    /// 결과: `blk_in`(토큰믹서/FFN 입력), `xrot`(회전 입력), `inj_out`. 잔차는 res/res_b 핑퐁.
     fn hc_mix(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64) -> Result<(), String> {
         let b = &self.b;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
-        let (res, hcn, injw, sg, xn, xr) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn, b.xr);
-        let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
-        unsafe { self.lay.launch("qwen4_hc_norm_rht_f32", [1, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        self.gemv_plain8(b.xr, &hc.down, b.lo)?;
-        let (lo, osg, isg, lo2) = (b.lo, hc.down.out_signs, hc.up.sign_in, b.lo2);
-        let mut p = kargs![lo, osg, isg, lo2];
-        unsafe { self.lay.launch("qwen4_hc_mid_f32", [1, 1, 1], 64, 0, &self.stream, &mut p)? };
-        self.gemv_plain8(b.lo2, &hc.up, b.gate_rot)?;
+        let cur = self.resp();
+        let nxt = if self.res_cur.get() == 0 { b.res_b } else { b.res };
+        let (hcn, sg, wd, sd, xn, lo) = (hc.hc_norm.ptr, hc.down.sign_in, hc.down.data, hc.down.s_row, b.xn, b.lo);
+        let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo];
+        unsafe { self.lay.launch("qwen4_hc_front_f32", [64, 1, 1], 1024, 0, &self.stream, &mut p)? };
+        self.res_cur.set(1 - self.res_cur.get());
+        let (osg, isg, wu, su, gr, injw) = (hc.down.out_signs, hc.up.sign_in, hc.up.data, hc.up.s_row, b.gate_rot, hc.block_inject.ptr);
+        let mut p = kargs![lo, osg, isg, wu, su, gr, xn, injw, inj_out];
+        unsafe { self.lay.launch("qwen4_hc_up_mid_f32", [513, 1, 1], 256, 0, &self.stream, &mut p)? };
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, 1, 1], 1024, 0, &self.stream, &mut p) }
@@ -656,7 +669,7 @@ impl<'d> Qwen4Exec<'d> {
         self.rot_in2048(b.inbuf + OFF_PLE, p.key_proj.sign_in, b.emb_rot, PLE_DIM)?;
         self.gemv_plain8(b.emb_rot, &p.key_proj, b.key_rot)?;
         self.gemv_plain8(b.emb_rot, &p.value_proj, b.val_rot)?;
-        let (res, kr, vr, ko, vo) = (b.res, b.key_rot, b.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
+        let (res, kr, vr, ko, vo) = (self.resp(), b.key_rot, b.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist, meta) =
             (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, b.ple_hist, b.inbuf + OFF_META);
         let mut a = kargs![res, kr, vr, ko, vo, nk, nq, nc, cw, hist, meta];
@@ -668,7 +681,7 @@ impl<'d> Qwen4Exec<'d> {
         let fm = &self.w.final_mixer;
         let lm = &self.w.lm_head;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
-        let (res, hcn, zero, xn, xr, inj) = (b.res, fm.hc_norm.ptr, 0u64, b.xn, b.xr, b.inj_a);
+        let (res, hcn, zero, xn, xr, inj) = (self.resp(), fm.hc_norm.ptr, 0u64, b.xn, b.xr, b.inj_a);
         let mut p = kargs![res, pb, pi, po, hcn, zero, zero, xn, xr, inj];
         unsafe { self.lay.launch("qwen4_hc_norm_rht_f32", [1, 1, 1], 1024, 0, &self.stream, &mut p)? };
         self.gemv_bf16(b.xn, &fm.down, b.lo)?;
@@ -701,6 +714,7 @@ impl<'d> Qwen4Exec<'d> {
     fn enqueue(&self, mode: Mode) -> Result<(), String> {
         let b = &self.b;
         let emb = b.inbuf;
+        self.res_cur.set(0);
         let res = b.res;
         {
             let mut p = kargs![emb, res];
@@ -783,7 +797,7 @@ impl<'d> Qwen4Exec<'d> {
     pub fn read_buf(&self, name: &str) -> Result<Vec<f32>, String> {
         let b = &self.b;
         let (addr, n) = match name {
-            "res" => (b.res, WIDE),
+            "res" => (self.resp(), WIDE),
             "xn" => (b.xn, WIDE),
             "xr" => (b.xr, WIDE),
             "inj_a" => (b.inj_a, 4),

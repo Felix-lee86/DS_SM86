@@ -46,6 +46,35 @@ __device__ __forceinline__ void q4c_unpack_bf8(const uint4 w, float (&f)[8]) {
   f[4] = q4c_bf_lo(w.z); f[5] = q4c_bf_hi(w.z); f[6] = q4c_bf_lo(w.w); f[7] = q4c_bf_hi(w.w);
 }
 
+
+// 바이트 k(0..3)를 정확한 fp32 값 u(0..255)로 변환(매직 넘버 2^23 | u 에서 2^23 을 뺀다).
+template <int K>
+__device__ __forceinline__ float q4c_byte_f32(uint32_t w) {
+  return __int_as_float(__byte_perm(w, 0x4B000000u, 0x7440 | K)) - 8388608.0f;
+}
+
+// plain8(u8, 중심 128) 16개 → fp32 중심화 값.
+__device__ __forceinline__ void q4c_unpack_u8x16(const uint4 w, float (&f)[16]) {
+  f[0] = q4c_byte_f32<0>(w.x) - 128.0f;  f[1] = q4c_byte_f32<1>(w.x) - 128.0f;
+  f[2] = q4c_byte_f32<2>(w.x) - 128.0f;  f[3] = q4c_byte_f32<3>(w.x) - 128.0f;
+  f[4] = q4c_byte_f32<0>(w.y) - 128.0f;  f[5] = q4c_byte_f32<1>(w.y) - 128.0f;
+  f[6] = q4c_byte_f32<2>(w.y) - 128.0f;  f[7] = q4c_byte_f32<3>(w.y) - 128.0f;
+  f[8] = q4c_byte_f32<0>(w.z) - 128.0f;  f[9] = q4c_byte_f32<1>(w.z) - 128.0f;
+  f[10] = q4c_byte_f32<2>(w.z) - 128.0f; f[11] = q4c_byte_f32<3>(w.z) - 128.0f;
+  f[12] = q4c_byte_f32<0>(w.w) - 128.0f; f[13] = q4c_byte_f32<1>(w.w) - 128.0f;
+  f[14] = q4c_byte_f32<2>(w.w) - 128.0f; f[15] = q4c_byte_f32<3>(w.w) - 128.0f;
+}
+
+// 16원소 dot(plain8 청크 1개) — plain8 GEMV 커널과 같은 FMA 순서.
+__device__ __forceinline__ float q4c_dot16(const float (&f)[16], const float* __restrict__ x, float a) {
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float4 xv = *reinterpret_cast<const float4*>(x + 4 * q);
+    a = fmaf(f[4 * q], xv.x, fmaf(f[4 * q + 1], xv.y, fmaf(f[4 * q + 2], xv.z, fmaf(f[4 * q + 3], xv.w, a))));
+  }
+  return a;
+}
+
 // 블록 동기화: id 0이면 __syncthreads, 아니면 이름 붙은 배리어(워프 부분집합용).
 template <int NW>
 __device__ __forceinline__ void q4c_bar(int id) {
@@ -104,10 +133,9 @@ __device__ __forceinline__ void q4c_wht_block(float (&v)[8], int warp, int lane,
   }
 }
 
-// 128점 블록 1개 = 워프 1개(레인당 4원소). 출력 = S_out · H_128(x) / sqrt(128). `gi0` = 블록의 전역 행 시작.
-// sg == nullptr 이면 부호/역회전을 하지 않고 입력을 그대로 돌려준다.
-__device__ __forceinline__ float4 q4c_h128_out(float4 in, const uint32_t* __restrict__ sg, int gi0, int lane) {
-  if (sg == nullptr) return in;
+// 128점 블록 1개 = 워프 1개(레인당 4원소). 출력 = S_out · H_128(x) / sqrt(128). `gi` = 이 레인 4원소의 전역 행 시작,
+// `sword` = 부호 비트 워드 sg[gi >> 5](미리 로드해 두어 지연을 숨긴다).
+__device__ __forceinline__ float4 q4c_h128_out_w(float4 in, uint32_t sword, int gi, int lane) {
   float v0 = in.x, v1 = in.y, v2 = in.z, v3 = in.w, a, b;
   a = v0; b = v1; v0 = a + b; v1 = a - b;
   a = v2; b = v3; v2 = a + b; v3 = a - b;
@@ -126,8 +154,7 @@ __device__ __forceinline__ float4 q4c_h128_out(float4 in, const uint32_t* __rest
     v3 = upper ? (o3 - v3) : (v3 + o3);
   }
   const float scale = 1.0f / sqrtf(128.0f);
-  const int gi = gi0 + 4 * lane;
-  const uint32_t nib = (__ldg(sg + (gi >> 5)) >> (gi & 31)) & 0xFu;
+  const uint32_t nib = (sword >> (gi & 31)) & 0xFu;
   float4 o;
   o.x = (nib & 1u ? -v0 : v0) * scale;
   o.y = (nib & 2u ? -v1 : v1) * scale;
@@ -136,11 +163,23 @@ __device__ __forceinline__ float4 q4c_h128_out(float4 in, const uint32_t* __rest
   return o;
 }
 
-// 입력 부호(전역 원소 e0..e0+7, e0는 8의 배수)를 v에 곱한다.
-__device__ __forceinline__ void q4c_sign_in8(float (&v)[8], const uint32_t* __restrict__ sg, int e0) {
-  const uint32_t byte = (__ldg(sg + (e0 >> 5)) >> (e0 & 31)) & 0xFFu;
+// `gi0` = 블록의 전역 행 시작. sg == nullptr 이면 부호/역회전을 하지 않고 입력을 그대로 돌려준다.
+__device__ __forceinline__ float4 q4c_h128_out(float4 in, const uint32_t* __restrict__ sg, int gi0, int lane) {
+  if (sg == nullptr) return in;
+  const int gi = gi0 + 4 * lane;
+  return q4c_h128_out_w(in, __ldg(sg + (gi >> 5)), gi, lane);
+}
+
+// 입력 부호(전역 원소 e0..e0+7, e0는 8의 배수). `sword` = sg[e0 >> 5] 미리 로드한 워드.
+__device__ __forceinline__ void q4c_sign_in8_w(float (&v)[8], uint32_t sword, int e0) {
+  const uint32_t byte = (sword >> (e0 & 31)) & 0xFFu;
 #pragma unroll
   for (int i = 0; i < 8; ++i) v[i] = ((byte >> i) & 1u) ? -v[i] : v[i];
+}
+
+// 입력 부호(전역 원소 e0..e0+7, e0는 8의 배수)를 v에 곱한다.
+__device__ __forceinline__ void q4c_sign_in8(float (&v)[8], const uint32_t* __restrict__ sg, int e0) {
+  q4c_sign_in8_w(v, __ldg(sg + (e0 >> 5)), e0);
 }
 
 // 블록 전체 합(고정 순서, 결정적). `sm`은 NT/32 float 이상. 반환값은 모든 스레드가 같다.
