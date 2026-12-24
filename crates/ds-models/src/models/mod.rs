@@ -4,6 +4,7 @@
 //! 신규 모델 등록은 아래 `registry!` 호출에 1줄만 추가한다.
 
 pub mod muse_glimmer;
+pub mod qwen4;
 
 #[macro_export]
 macro_rules! registry {
@@ -75,4 +76,5 @@ macro_rules! registry {
 
 crate::registry! {
     Muse => muse_glimmer,
+    Qwen4 => qwen4,
 }

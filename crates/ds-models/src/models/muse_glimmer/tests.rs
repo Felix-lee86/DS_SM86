@@ -200,7 +200,7 @@ fn registry_static_dispatch_monomorphization() {
     assert_eq!(ModelKind::from_arch_id("Muse"), Some(ModelKind::Muse));
     assert_eq!(ModelKind::from_arch_id("Unknown"), None);
     assert_eq!(ModelKind::Muse.arch_id(), "Muse");
-    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer"]);
+    assert_eq!(ModelKind::PLUGIN_MODULES, &["muse_glimmer", "qwen4"]);
     assert_eq!(MuseGlimmer::ARCH_ID, "Muse");
 
     let pack = pack_header("Muse");
@@ -214,6 +214,7 @@ fn registry_static_dispatch_monomorphization() {
         LoadedModel::Muse(weights) => {
             assert_eq!(weights.far_access_policy, FarAccessPolicy::MuseStageH2D);
         }
+        LoadedModel::Qwen4(_) => panic!("Muse 로드가 Qwen4를 반환"),
     }
 
     let wrong_pack = pack_header("Mistral5");
