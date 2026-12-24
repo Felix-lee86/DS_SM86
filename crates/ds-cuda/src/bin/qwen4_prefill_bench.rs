@@ -302,7 +302,7 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
     let m = ids.len().min(8);
     let layers: Vec<usize> = arg(args, "--layers").unwrap_or("0,1,2,3".into()).split(',').filter_map(|x| x.parse().ok()).collect();
     let bufs: [(u32, &[&str]); 4] = [
-        (1, &["res", "xn", "inj_a", "lo", "lo2", "gate_rot", "blk_in", "xrot"]),
+        (1, &["res", "xn", "xr", "inj_a", "lo", "lo2", "gate_rot", "blk_in", "xrot"]),
         (2, &["qkv", "zbuf", "gated", "attn_out", "qbuf", "mixer_rot"]),
         (3, &["res", "inj_m", "blk_in", "xrot"]),
         (4, &["top_w", "y_sh", "y_gu", "xdn", "y_dn", "blk_moe"]),
@@ -324,13 +324,15 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
                     let c2 = cp.read_buf(n, m)?;
                     let mx = c1[i].iter().zip(&c2).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                     s += &format!(" {n} {mx:.1e}");
+                    let _ = i;
                 }
                 exec.reset()?;
                 exec.verify_stop(ids, 0, m, l, stage)?;
                 s += " | [창]";
                 for (i, n) in names.iter().enumerate() {
                     let r2 = exec.read_buf8(n, m).unwrap_or_default();
-                    s += &format!(" {n} {:.6}", cos(&refb[i].1, &r2));
+                    let mx = refb[i].1.iter().zip(&r2).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    s += &format!(" {n} {mx:.1e}");
                 }
                 println!("{s}");
                 exec.reset()?;
