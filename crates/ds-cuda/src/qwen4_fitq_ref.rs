@@ -800,6 +800,115 @@ impl FitqFileRef {
         Ok(bytes)
     }
 
+    /// 파트 내부 `[rel_off, rel_off+len)` 구간만 읽는다(파트 전체를 읽지 않는 시크 읽기).
+    pub fn read_part_at(
+        &self,
+        name: &str,
+        part: &str,
+        rel_off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, String> {
+        let rec = self.tensor(name)?;
+        let arr = rec
+            .get("parts")
+            .and_then(|v| v.get(part))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("{name}.{part} 파트가 없다"))?;
+        let off = arr.first().and_then(|v| v.as_u64()).ok_or_else(|| format!("{name}.{part}: offset 오류"))?;
+        let plen = arr.get(1).and_then(|v| v.as_u64()).ok_or_else(|| format!("{name}.{part}: nbytes 오류"))?;
+        if rel_off.checked_add(len as u64).map_or(true, |e| e > plen) {
+            return Err(format!("{name}.{part}: 구간 [{rel_off}+{len}]이 파트 길이 {plen}를 넘는다"));
+        }
+        let abs = self.payload_base + off + rel_off;
+        let mut f = File::open(&self.path).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(abs)).map_err(|e| e.to_string())?;
+        let mut bytes = vec![0u8; len];
+        f.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// `int8row` 테이블의 행들을 시크 읽기로만 복원한다(원본 기저, 수 GiB 파트 전체를 읽지 않음).
+    ///
+    /// 반환: `(d, rows.len() × d 값)` — 행 순서는 요청 순서.
+    pub fn decode_int8row_rows_seek(
+        &self,
+        name: &str,
+        rows: &[usize],
+    ) -> Result<(usize, Vec<f32>), String> {
+        let rec = self.tensor(name)?;
+        let kind = rec_str(rec, "kind")?;
+        if kind != "int8row" {
+            return Err(format!("{name}: kind {kind:?} != \"int8row\""));
+        }
+        let shape = rec_shape(rec)?;
+        if shape.len() != 2 {
+            return Err(format!("{name}: int8row shape는 2차원이어야 한다"));
+        }
+        let (r, d) = (shape[0], shape[1]);
+        let mut out = vec![0f32; rows.len() * d];
+        for (i, &row) in rows.iter().enumerate() {
+            if row >= r {
+                return Err(format!("{name}: 행 인덱스 {row} >= R {r}"));
+            }
+            let sb = self.read_part_at(name, "scale", (row * 2) as u64, 2)?;
+            let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+            let q = self.read_part_at(name, "u8", (row * d) as u64, d)?;
+            decode_int8row_row(&q, scale, &mut out[i * d..(i + 1) * d]);
+        }
+        Ok((d, out))
+    }
+
+    /// `plain8` 행 구간 `[lo, hi)`를 원본 기저 fp32로 복원한다(`rot_out <= 1`인 텐서 한정, 예: `lm_head`).
+    pub fn decode_plain8_rows(&self, name: &str, lo: usize, hi: usize) -> Result<Vec<f32>, String> {
+        let rec = self.tensor(name)?;
+        let kind = rec_str(rec, "kind")?;
+        if kind != "plain8" {
+            return Err(format!("{name}: kind {kind:?} != \"plain8\""));
+        }
+        let shape = rec_shape(rec)?;
+        let (n, k) = (shape[0], shape[1]);
+        if lo > hi || hi > n {
+            return Err(format!("{name}: 행 구간 [{lo},{hi}) 이 N={n} 범위를 넘는다"));
+        }
+        let rot_in = rec_usize(rec, "rot_in")?;
+        let rot_out = rec_usize(rec, "rot_out")?;
+        if rot_out > 1 {
+            return Err(format!("{name}: rot_out {rot_out} > 1 은 행 구간 복원을 지원하지 않는다"));
+        }
+        let rows = hi - lo;
+        let sb = self.read_part_at(name, "s_row", (lo * 2) as u64, rows * 2)?;
+        let u8b = self.read_part_at(name, "u8", (lo * k) as u64, rows * k)?;
+        let mut w = vec![0f32; rows * k];
+        for r in 0..rows {
+            let s = crate::ops_ref::f16_to_f32(u16::from_le_bytes([sb[2 * r], sb[2 * r + 1]]));
+            decode_plain8_row(&u8b[r * k..(r + 1) * k], s, &mut w[r * k..(r + 1) * k]);
+        }
+        let sign_in = if rot_in > 1 {
+            Some(self.read_u32_part(rec_str(rec, "sign_in")?, "bits")?)
+        } else {
+            None
+        };
+        unrotate_matrix(&mut w, rows, k, rot_in, sign_in.as_deref(), 1, None)?;
+        Ok(w)
+    }
+
+    /// 정수형(`I64`) `exact` 텐서를 정확한 값으로 읽는다(해시 상수용; fp32 변환 손실 없음).
+    pub fn read_exact_i64(&self, name: &str) -> Result<Vec<i64>, String> {
+        let rec = self.tensor(name)?;
+        let dtype = rec_str(rec, "dtype")?;
+        if dtype != "I64" {
+            return Err(format!("{name}: dtype {dtype:?} != \"I64\""));
+        }
+        let data = self.part_bytes(name, "data")?;
+        if data.len() % 8 != 0 {
+            return Err(format!("{name}: I64 데이터 길이 {}가 8의 배수가 아니다", data.len()));
+        }
+        Ok(data
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect())
+    }
+
     /// `int8row` 테이블에서 지정한 행들만 복원한다(원본 기저, 회전 없음).
     ///
     /// 반환: `(d, rows.len() × d 값)` — 행 순서는 요청 순서.

@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B MoE (FITQ 3.20bpw) 플러그인 메타데이터
 # 설계 명세: 40층 = 30 GDN(linear_attention) + 10 FullAttn(full_attention_interval=4)
-#   QSA 예산 2048블록(압축비 4), MoE 256전문가(top-8) + 공유전문가, PLE L2, DFlash2 5층.
+#   QSA 예산 2048블록(압축비 4), MoE 256전문가(top-8) + 공유전문가, PLE ple_layer_ids=[2](1-기반, 층 인덱스 1), DFlash2 5층.
 arch = "Qwen4"
 model_id = "qwen4-35b-a3b"
 chat_template = "chatml"

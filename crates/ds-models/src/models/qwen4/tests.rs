@@ -1,6 +1,6 @@
 //! Qwen4-35B-A3B 플러그인 단위 테스트.
 //!
-//! ① 메타 파싱/불변식 + 40층 스케줄(GDN 30 / FullAttn 10 / PLE L2),
+//! ① 메타 파싱/불변식 + 40층 스케줄(GDN 30 / FullAttn 10 / PLE 층 인덱스 1),
 //! ② 3090 24GiB 예산 통과·12GiB 거부, ③ `KoGateRank1` 바이너리/로짓/환경변수,
 //! ④ `registry!` 정적 enum 단형화 경로.
 
@@ -110,9 +110,10 @@ fn parse_qwen4_meta_contract() {
     assert_eq!(meta.layer_kind(38), LayerKind::Gdn);
     assert_eq!(meta.layer_kind(39), LayerKind::FullAttn);
 
-    // PLE는 L2(인덱스 2)만 true.
-    assert!(meta.has_ple(2));
-    assert!(!meta.has_ple(1));
+    // PLE는 HF ple_layer_ids=[2](1-기반) = 0-기반 인덱스 1(`layers.1.ple.*`)만 true.
+    assert!(meta.has_ple(1));
+    assert!(!meta.has_ple(0));
+    assert!(!meta.has_ple(2));
     assert!(!meta.has_ple(3));
 }
 
@@ -131,7 +132,7 @@ fn reject_invalid_qwen4_meta_contract() {
         Err(EngineError::InvalidConfig(_))
     ));
 
-    let bad_ple = base.replace("ple_layer_id = 2", "ple_layer_id = 40");
+    let bad_ple = base.replace("ple_layer_id = 2", "ple_layer_id = 41");
     assert!(matches!(
         Qwen4Meta::parse(&bad_ple),
         Err(EngineError::InvalidConfig(_))

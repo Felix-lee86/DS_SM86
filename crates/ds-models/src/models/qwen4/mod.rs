@@ -2,7 +2,7 @@
 //!
 //! 1폴더 5파일 계약: `meta.toml`, `loader.rs`, `plan.rs`, `mod.rs`, `tests.rs`.
 //! 40층 = 30 GDN(linear_attention) + 10 FullAttn(full_attention_interval=4),
-//! hidden=2048, vocab=248320, MoE 256전문가(top-8) + 공유전문가, PLE L2, DFlash2 5층.
+//! hidden=2048, vocab=248320, MoE 256전문가(top-8) + 공유전문가, PLE ple_layer_ids=[2](1-기반, 층 인덱스 1), DFlash2 5층.
 
 pub mod loader;
 pub mod plan;
@@ -282,7 +282,7 @@ impl Qwen4Meta {
         if self.hc_count == 0 || self.hc_lowrank == 0 {
             return err("HC 설정은 1 이상".into());
         }
-        if self.ple_layer_id >= self.num_layers || self.ple_ngram == 0 || self.ple_heads == 0 {
+        if self.ple_layer_id == 0 || self.ple_layer_id > self.num_layers || self.ple_ngram == 0 || self.ple_heads == 0 {
             return err("PLE 설정 오류".into());
         }
         if self.ple_conv_kernel == 0 || self.drafter_layers == 0 {
@@ -322,9 +322,12 @@ impl Qwen4Meta {
         self.num_layers.saturating_sub(self.full_layers())
     }
 
-    /// 해당 레이어에 PLE n-gram 임베딩이 있는지.
+    /// 해당 레이어(0-기반 인덱스)에 PLE n-gram 임베딩이 있는지.
+    ///
+    /// `ple_layer_id`는 HF `ple_layer_ids`와 같은 **1-기반** 번호(=2)이며, 실제 텐서는 `layers.1.ple.*`
+    /// (0-기반 인덱스 1)이고 해당 층의 HC(attn) 이전에 적용된다(서버 HF/llama.cpp/TensorFold 1차 판독).
     pub fn has_ple(&self, idx: usize) -> bool {
-        idx as u32 == self.ple_layer_id
+        idx as u32 + 1 == self.ple_layer_id
     }
 
     /// INT8 FullAttn KV 셀 바이트(K+V + 32B 스케일/메타).
