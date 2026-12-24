@@ -262,6 +262,9 @@ fn main() -> Result<(), String> {
         let o = exec.generate(&ids, n, !eager, true, true)?;
         println!("FIRST_TOP5 {:?}", top_k(&o.first_logits, 5));
         println!("TOKENS {}", serde_json::to_string(&o.tokens).unwrap());
+        if std::env::var("Q4_DBG").is_ok() {
+            println!("DBG front(cyc) load {:?}", exec.read_dbg()?);
+        }
         println!("prefill {:.3}s decode {:.3}s ({} tok)", o.prefill_s, o.decode_s, o.tokens.len());
     }
     if args.iter().any(|a| a == "--bench") {

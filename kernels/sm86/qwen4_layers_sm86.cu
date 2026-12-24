@@ -239,7 +239,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
                    const float* __restrict__ pend_inj, const uint32_t* __restrict__ pend_osign,
                    const uint16_t* __restrict__ hc_norm, const uint32_t* __restrict__ sign_bits,
                    const uint8_t* __restrict__ wdown, const __half* __restrict__ sdown, float* __restrict__ xn_out,
-                   float* __restrict__ lo_rot, int abl) {
+                   float* __restrict__ lo_rot, int abl, long long* dbg) {
   __shared__ float sm[8192];
   __shared__ float sblk[2048];
   __shared__ float red[32];
@@ -247,6 +247,8 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8;
   const int e0 = t * 8;
   const bool lead = blockIdx.x == 0;
+  long long c0 = 0;
+  if (dbg != nullptr) c0 = clock64();
   // ── 1) 전역 로드 일괄 발행
   const int row = blockIdx.x * 4 + (warp >> 3);
   const uint4* wr = reinterpret_cast<const uint4*>(wdown + (size_t)row * 8192) + (warp & 7) * 64 + lane;
@@ -266,6 +268,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     if (pend_osign != nullptr) pw = __ldg(pend_osign + (pgi >> 5));
   }
   const float pinj = has_pend ? pend_inj[g] : 0.f;
+  long long c1 = dbg != nullptr ? clock64() : 0;
   // ── 2) 지연 combine
   if (has_pend && !(abl & 1)) {
     if (warp < 16) {
@@ -277,6 +280,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
 #pragma unroll
     for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
   }
+  long long c2 = dbg != nullptr ? clock64() : 0;
   // ── 3) 그룹 RMSNorm
   float ss = 0.f;
 #pragma unroll
@@ -295,6 +299,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     q4c_st8(res_out + e0, x);
     q4c_st8(xn_out + e0, xn);
   }
+  long long c3 = dbg != nullptr ? clock64() : 0;
   // ── 4) S_in·H_in(8192) 회전 (스케일 1/√8192는 dot 결과에 곱한다)
   if (!(abl & 4)) {
     q4c_sign_in8_w(xn, sgw, e0);
@@ -321,6 +326,7 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
   }
   __syncthreads();
+  long long c4 = dbg != nullptr ? clock64() : 0;
   // ── 5) down GEMV: 워프 8개가 행 1개(워프당 1 KiB), 블록 = 행 4개
   float f[16];
   float a = 0.f;
@@ -341,6 +347,10 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
 #pragma unroll
     for (int w = 0; w < 8; ++w) r += red2[t * 8 + w];
     lo_rot[blockIdx.x * 4 + t] = r * (1.0f / sqrtf(8192.0f)) * srow;
+  }
+  if (dbg != nullptr && t == 0 && blockIdx.x == 0) {
+    const long long c5 = clock64();
+    dbg[0] = c1 - c0; dbg[1] = c2 - c1; dbg[2] = c3 - c2; dbg[3] = c4 - c3; dbg[4] = c5 - c4; dbg[5] = c5 - c0;
   }
 }
 
