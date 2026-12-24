@@ -1,23 +1,22 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B: QSA(>2051) + 창 프리필 + 256K 바늘)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2B-2: 청크 프리필)
 
 ## 1. 현재 상태
-- **QSA GPU 구현 완료**(`kernels/sm86/qwen4_qsa_sm86.cu` 5커널 + `qwen4_qsa.rs`): 인덱서(5×128 투영·q RMS+RoPE64·4토큰 블록키) → 점수(Σ_h relu/√128) → radix top-512(동점 낮은 인덱스, **오름차순 결정적 출력**) → 희소 어텐션. n_kv ≤ 2051은 dense와 비트 동일. AR M=1·M≤8 검증창이 같은 `qsa_attn` 공유. `max_ctx > 2051`일 때만 활성(KV FP16 필수).
-- **CPU 참조 대조(`qwen4_qsa_check`)**: 층3 `attn_out` cos dense 최저 0.99999997 / QSA(n_kv>2051) 최저 0.9999999885. 창 경로 vs AR(층3) 0.9999999998.
-- **창 프리필(`qwen4_prefill.rs`)**: 검증창 M=8 그래프 재사용, 중간 창은 lm_head 생략 그래프(`verify_graph_nohead`)+sync 없는 GDN 커밋(`commit_window_all`). 드래프터 컨텍스트는 마지막 2056 위치만 창마다 적재. `spec_continue()`를 `spec_generate`에서 분리.
-- **실측(창 프리필 M=8+QSA, DFlash2 포함 VRAM)**: 4K 673 tok/s(AR 122) · 32K 636 tok/s TTFT 51.5 s(AR 115.6, 283.6 s) · 128K 595 tok/s 220 s · 256K(262,000토큰) 546 tok/s 480 s, VRAM 21.57 GiB(nvidia-smi 22,095 MiB; Seppia 23,854 MiB). NIAH 3바늘(15/50/85%) 32K·128K·256K 전부 3/3, 32K에서 AR==Spec 토큰 일치. **Seppia(8,746/8,131/7,287 tok/s)는 ~13~15배 미달.**
-- **SASS**: qwen4_* 151함수 stack 0 B · spill 0 B. Cargo.toml/Cargo.lock·기존 .cu 9개 0줄.
+- **완료**: 청크 프리필 엔진(`qwen4_chunk_prefill.rs` + `kernels/sm86/qwen4_prefill_sm86.cu`/`qwen4_pf_decode.cuh` + `qwen4_cublas.rs`). 실측(M=2048, DFlash2 적재): 32K 3,988 / 128K 3,842 / 256K 3,518 tok/s(Before 636/595/546, Seppia 8,746/8,131/7,287 → **미돌파 0.46~0.48×**), 피크 VRAM 256K 22,837 MiB(≤23,000), 3바늘 NIAH 3/3(32K/128K/256K), AR==Spec(32K), qwen4_* 188함수 stack/spill 0 B, 로컬 cargo test PASS·서버 ds-server 빌드 PASS.
+- 상세 리포트: `reports/2026-12-25-qwen4-chunk-prefill-2b2.md`. 실행: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen|dbg|dbg2} --ids-file F --chunk 2048 [--spec]`.
+- 환경변수: `PF_HL`(1=bf16 exact·라우터, 2=dense, 4=MoE hi/lo, 기본 0), `PF_CUBLAS/PF_MOE2/PF_ATTN_TC/PF_SCORE_TC/PF_REC2`(=0이면 구 커널), `PF_PROFILE=1`(단계별 시간).
 
 ## 2. 확정된 결정
-- 창 프리필은 창 M=8 고정(전 커널이 M≤8: 링 16슬롯, PLE hist 32, GDN 캐시 8행, 마스크 8비트). 청크 M=128~512는 **미구현**.
-- 창 프리필 == 순차 M=1(같은 TC 커널 계열) **로짓 비트 100% 일치**. 스칼라 AR(M=1 그래프)과는 커널 계열 차이로 cos 1K 0.999998 / 2.1K 0.9995 / 4K 0.9998(Top-1 일치, 16토큰 디코드 동일). 원인 = QSA top-k의 불연속(수치 노이즈 → 블록 선택 뒤집힘), 버그 아님(층3 직접 대조·창≡TC순차 비트일치).
-- QSA 선택 결과를 인덱스 오름차순으로 출력해 어텐션 합산 순서를 고정(원자 순서 비결정성 제거: 런 간 로짓 해시 동일).
+- dense는 f16 언팩+cublasGemmEx(수제 GEMM 13~19 TFLOPS 폐기). MoE는 smem cp.async 3단 + 레지스터 디코드(37 TFLOPS @M=2048).
+- 텐서코어 fp32 누산은 절단 편향 → mma 8~16개마다 fp32 플러시 필수. 청크 크기와 무관하게 결과 비트 동일(결정적).
+- 청크 스크래치는 FP16 KV 미사용 ks/vs 영역에 얹고 y_gu/y_dn은 별칭(M=2048 256K 22,837 MiB).
+- 기본 모드(HL=0) 속도 우선: 4K QSA cos 0.989(Top-1·NIAH 정상). 정확도 모드 `PF_HL=7`: 0.9978, 속도 2,297 tok/s(32K).
 
 ## 3. 실패한 시도 / 함정
-- 랜덤 토큰 합성 프롬프트는 로짓이 평탄해 AR↔창 cos가 0.999 수준으로 흔들림 → 정확도 판정은 자연어형(NIAH) 프롬프트로.
-- 벤치 중 CPU 빌드(nvcc)를 동시에 돌리면 호스트 입력 준비가 밀려 tok/s가 절반(303)으로 떨어짐 — 측정 중 빌드 금지.
-- 정원자 순서 select(첫 구현)는 런마다 로짓이 달라짐 → 오름차순 compaction으로 교체.
+- 활성 hi 단일 f16만으로는 cos 0.99 수준: 원인은 활성 정밀도가 아니라 TC 누산 편향(플러시로 해결)이며 4K는 QSA top-512 선택 불연속이 증폭(재시도 불필요).
+- `pf_gdn_rec2` v 분할은 패딩 전엔 v1보다 느림(smem 4-way 충돌) → 패딩 후 1,289 µs(v1 1,771). 다음 타일 선읽기는 효과 없음.
+- ncu 사용 불가(ERR_NVGPUCTRPERM). 벤치 중 빌드 금지(CPU 경합).
 
-## 4. 다음 할 일 (Seppia 7~8K tok/s 돌파에 필요한 것)
-- 창당 11.5~13 ms(MoE gu+dn 3.2 ms, attn_qsa 1.35 ms, 공유 전문가 1.06 ms, HC norm 0.9 ms, GDN 0.7 ms). 병목은 M=8 가중치 재읽기 → M=64~512 grouped GEMM(전문가 정렬·TC)·GDN 청크·FA2 HD256·QSA 점수 TC화 필요(전 커널 재작성급). 이번 구조로는 M=16~32 일반화해도 ~1.2~1.9K tok/s 천장.
-- 파일: `crates/ds-cuda/src/qwen4_prefill.rs`, `qwen4_qsa.rs`, `kernels/sm86/qwen4_qsa_sm86.cu`, 벤치 `bin/qwen4_prefill_bench.rs`·`qwen4_qsa_check.rs`, NIAH `scripts/qwen4/niah.py`.
-- 재현: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_prefill_bench MODEL DRAFTER|- {acc|speed|gen} --ids-file F`.
+## 4. 다음 할 일
+1. INT8 `mma.m16n8k32.s8`(MoE `pf_gemm_moe2` 변형 + dense는 `qwen4_cublas.rs::gemm_i8_nt`): 먼저 FITQ 정수 범위(t5/t6 ±127 초과 여부) 전수 점검, 활성 per-token 스케일 양자화, NIAH로 판정.
+2. 에필로그·cvt·HC 융합, 호스트 입력 멀티스레드, `pf_attn_tc` PV 텐서코어화.
+- 파일: `crates/ds-cuda/src/qwen4_chunk_prefill.rs`, `kernels/sm86/qwen4_prefill_sm86.cu`, 벤치 `bin/qwen4_prefill_bench.rs`, NIAH `scripts/qwen4/niah.py`.

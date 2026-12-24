@@ -28,6 +28,15 @@ const PLE_SUB: usize = 16;
 const TAP_ROW: usize = 5 * D;
 const NEXP: usize = 256;
 
+/// 코덱별 중심의 소수부(`qwen4_pf_decode.cuh`의 `PfTier::FRAC`과 같아야 한다).
+fn tier_frac(code: &str) -> f32 {
+    match code {
+        "t2" | "t2p5" | "t3" => 32347.0f32 / 256.0 - 126.0,
+        "t3p5" => 0.0,
+        _ => 0.5,
+    }
+}
+
 fn s(e: impl ToString) -> String {
     e.to_string()
 }
@@ -312,12 +321,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 let (data, ki) = (l.data, k as i32);
                 let mut p = kargs![data, w16, ki];
                 unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 16).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
-                let frac = match t.code() {
-                    "t2" | "t2p5" | "t3" => 32347.0f32 / 256.0 - 126.0,
-                    "t3p5" => 0.0,
-                    _ => 0.5,
-                };
-                (frac, l.unit)
+                (tier_frac(t.code()), l.unit)
             }
             LinearKind::Plain8 => {
                 let (data, ni) = (l.data, (n * k) as i32);
@@ -845,5 +849,31 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let next = *ex.read_verify_tokens(1)?.last().ok_or("빈 검증 토큰")?;
         let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
         Ok(PrefillOut { next, last_logits, seconds: t0.elapsed().as_secs_f64(), windows: nch })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_frac_matches_kernel_centres() {
+        // 커널: t2/t2p5/t3 = 32347/256 → floor 126, t3p5 = 21.0, t4 = 28.5, t5 = 114.5, t6 = 112.5
+        assert!((tier_frac("t2") - 0.35546875).abs() < 1e-7);
+        assert_eq!(tier_frac("t3p5"), 0.0);
+        for c in ["t4", "t5", "t6"] {
+            assert_eq!(tier_frac(c), 0.5);
+        }
+    }
+
+    #[test]
+    fn work_list_capacity_bounds_tile_count() {
+        // 전문가당 ceil(cnt/64) 항목의 합 ≤ ceil(슬롯/64) + 256.
+        let m = 2048usize;
+        let slots = 8 * m;
+        let cap = slots.div_ceil(PF_TB) + NEXP;
+        let worst: usize = (0..NEXP).map(|e| (slots / NEXP + usize::from(e < slots % NEXP)).div_ceil(PF_TB)).sum();
+        assert!(worst <= cap);
+        assert_eq!(PF_TB % 8, 0);
     }
 }
