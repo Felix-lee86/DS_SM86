@@ -1367,80 +1367,104 @@ pf_quant_i8(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restr
 }
 
 #define PF_KC8 128    // 청크당 k 바이트(= k32 스텝 4개)
-#define PF_SROW8 160  // smem 행 간격(B): LDS.64 반워프 뱅크 충돌 없음
+#define PF_RA8 (PF_TB * PF_KC8)  // 활성 스테이지 바이트(64행 × 128 B, 16 B 조각 XOR 스위즐)
+template <int KIND> struct PfI8Cfg {
+  static constexpr int NST = (KIND == PF_KIND_P8) ? 2 : 3;      // 파이프라인 단수
+  static constexpr int RW = (KIND == PF_KIND_P8) ? 2048 : 1536;  // 워프당 가중치 스테이지 바이트(P8 16행×128 B, FITQ 8타일×W워드)
+};
+__device__ __forceinline__ void pf_cpa16(void* sdst, const void* gsrc) {
+  const uint32_t sa = (uint32_t)__cvta_generic_to_shared(sdst);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gsrc));
+}
+__device__ __forceinline__ void pf_cpa4(void* sdst, const void* gsrc) {
+  const uint32_t sa = (uint32_t)__cvta_generic_to_shared(sdst);
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(sa), "l"(gsrc));
+}
 
-// 워프 1개 = 16행 타일 × nnt·8 토큰. 토큰 행 x 타일(s8)을 cp.async 3단으로 smem에 올리고 가중치는 레지스터에서 s8로 디코드.
+// 워프 1개 = 16행 타일 × nnt·8 토큰. 토큰 행 x 타일(s8)과 워프 가중치(FITQ 타일 원본 / P8 행)를 함께 cp.async NST단으로 smem에 올리고
+// 가중치는 smem에서 s8로 디코드한다(전역 지연이 청크 2개 앞서 숨겨짐). sA/sW는 호출 커널이 NST단 크기로 잡는다.
 template <int KIND>
 __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, int rowtile, int K,
-                                                const int8_t* __restrict__ xq, const int* xrow_s, uint8_t* sB,
-                                                int (&acc)[PF_NT][4], int nnt) {
-  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
+                                                const int8_t* __restrict__ xq, const int* xrow_s, uint8_t* sA,
+                                                uint8_t* sW, int (&acc)[PF_NT][4], int nnt) {
+  constexpr int NST = PfI8Cfg<KIND>::NST, RW = PfI8Cfg<KIND>::RW;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int nchunk = K / PF_KC8;
+  uint8_t* sWw = sW + warp * RW;
+  const uint8_t* wbytes;
+  int wstride = 0;  // FITQ: 청크당 바이트, P8: 행 길이
+  if constexpr (KIND < PF_KIND_P8) {
+    wstride = 8 * PfTier<KIND>::W * 4;
+    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile * (K >> 4) * PfTier<KIND>::W * 4;
+  } else {
+    wstride = K;
+    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile * 16 * K;
+  }
+  const bool al16 = ((reinterpret_cast<uintptr_t>(wbytes) | (uintptr_t)wstride) & 15) == 0;
   auto issue = [&](int c, int stage) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int idx = tid + 128 * i, r = idx >> 3, sg = idx & 7;
-      const uint32_t sa = (uint32_t)__cvta_generic_to_shared(sB + (size_t)stage * (PF_TB * PF_SROW8) + r * PF_SROW8 + sg * 16);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(xq + (size_t)xrow_s[r] * K + c * PF_KC8 + sg * 16));
+      const int idx = tid + 128 * i, r = idx >> 3, p = idx & 7;
+      pf_cpa16(sA + stage * PF_RA8 + r * PF_KC8 + ((p ^ (2 * (r & 3))) << 4), xq + (size_t)xrow_s[r] * K + c * PF_KC8 + p * 16);
     }
-  };
-  issue(0, 0);
-  asm volatile("cp.async.commit_group;\n");
-  if (nchunk > 1) issue(1, 1);
-  asm volatile("cp.async.commit_group;\n");
-  if constexpr (KIND < PF_KIND_P8) {
-    typedef PfTier<KIND> TR;
-    const int tc = K >> 4;
-    const PfStep sa = pf_make_step<KIND>(lane), sb = pf_make_step<KIND>(lane + 32);
-    const uint32_t* base = reinterpret_cast<const uint32_t*>(wptr) + (size_t)rowtile * tc * TR::W;
-    for (int c = 0; c < nchunk; ++c) {
-      asm volatile("cp.async.wait_group 1;\n");
-      __syncthreads();
-      if (c + 2 < nchunk) issue(c + 2, (c + 2) % 3);
-      asm volatile("cp.async.commit_group;\n");
-      const uint8_t* sb_ = sB + (size_t)(c % 3) * (PF_TB * PF_SROW8);
+    uint8_t* dst = sWw + stage * (4 * RW);
+    if constexpr (KIND < PF_KIND_P8) {
+      const uint8_t* src = wbytes + (size_t)c * wstride;
+      if (al16) {
+        for (int i = lane; i < wstride / 16; i += 32) pf_cpa16(dst + i * 16, src + i * 16);
+      } else {
+        for (int i = lane; i < wstride / 4; i += 32) pf_cpa4(dst + i * 4, src + i * 4);
+      }
+    } else {
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        const uint32_t* tile = base + (size_t)(c * 8 + 2 * s) * TR::W;
-#ifdef PF_I8_FAKE
-        const uint32_t a0 = __ldg(tile + (lane & 15)), a1 = a0 ^ 1u, a2 = a0 ^ 2u, a3 = a0 ^ 3u;
-#else
-        const uint32_t a0 = pf_s8<KIND>(pf_decode_step<KIND>(tile, sa));
-        const uint32_t a1 = pf_s8<KIND>(pf_decode_step<KIND>(tile, sb));
-        const uint32_t a2 = pf_s8<KIND>(pf_decode_step<KIND>(tile + TR::W, sa));
-        const uint32_t a3 = pf_s8<KIND>(pf_decode_step<KIND>(tile + TR::W, sb));
-#endif
-#pragma unroll
-        for (int nt = 0; nt < PF_NT; ++nt) {
-          if (nt < nnt) {
-            const uint2 b = *reinterpret_cast<const uint2*>(sb_ + (nt * 8 + g) * PF_SROW8 + s * 32 + 8 * t);
-            pf_mma_s8(acc[nt], a0, a1, a2, a3, b.x, b.y);
-          }
-        }
+      for (int i = 0; i < 4; ++i) {
+        const int idx = lane + 32 * i, r = idx >> 3, p = idx & 7;
+        const uint8_t* src = wbytes + (size_t)r * K + c * PF_KC8 + p * 16;
+        uint8_t* d = dst + r * PF_KC8 + ((p ^ (r & 7)) << 4);
+        if (al16) pf_cpa16(d, src);
+        else { pf_cpa4(d, src); pf_cpa4(d + 4, src + 4); pf_cpa4(d + 8, src + 8); pf_cpa4(d + 12, src + 12); }
       }
     }
-  } else {  // plain8 u8 [N][K] 행 우선: s8 = u8 ^ 0x80
-    const uint8_t* wA = reinterpret_cast<const uint8_t*>(wptr) + (size_t)(rowtile * 16 + g) * K + 4 * t;
-    const uint8_t* wB = wA + (size_t)8 * K;
-    for (int c = 0; c < nchunk; ++c) {
-      asm volatile("cp.async.wait_group 1;\n");
-      __syncthreads();
-      if (c + 2 < nchunk) issue(c + 2, (c + 2) % 3);
-      asm volatile("cp.async.commit_group;\n");
-      const uint8_t* sb_ = sB + (size_t)(c % 3) * (PF_TB * PF_SROW8);
+  };
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        const int k = c * PF_KC8 + s * 32;
-        const uint32_t a0 = __ldg(reinterpret_cast<const uint32_t*>(wA + k)) ^ 0x80808080u;
-        const uint32_t a1 = __ldg(reinterpret_cast<const uint32_t*>(wB + k)) ^ 0x80808080u;
-        const uint32_t a2 = __ldg(reinterpret_cast<const uint32_t*>(wA + k + 16)) ^ 0x80808080u;
-        const uint32_t a3 = __ldg(reinterpret_cast<const uint32_t*>(wB + k + 16)) ^ 0x80808080u;
+  for (int st = 0; st < NST - 1; ++st) {
+    if (st < nchunk) issue(st, st);
+    asm volatile("cp.async.commit_group;\n");
+  }
+  PfStep sa, sb;
+  if constexpr (KIND < PF_KIND_P8) { sa = pf_make_step<KIND>(lane); sb = pf_make_step<KIND>(lane + 32); }
+  for (int c = 0; c < nchunk; ++c) {
+    if constexpr (NST == 3) asm volatile("cp.async.wait_group 1;\n");
+    else asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+    if (c + NST - 1 < nchunk) issue(c + NST - 1, (c + NST - 1) % NST);
+    asm volatile("cp.async.commit_group;\n");
+    const int stg = c % NST;
+    const uint8_t* sb_ = sA + stg * PF_RA8;
+    const uint8_t* sw_ = sWw + stg * (4 * RW);
 #pragma unroll
-        for (int nt = 0; nt < PF_NT; ++nt) {
-          if (nt < nnt) {
-            const uint2 b = *reinterpret_cast<const uint2*>(sb_ + (nt * 8 + g) * PF_SROW8 + s * 32 + 8 * t);
-            pf_mma_s8(acc[nt], a0, a1, a2, a3, b.x, b.y);
-          }
+    for (int s = 0; s < 4; ++s) {
+      uint32_t a0, a1, a2, a3;
+      if constexpr (KIND < PF_KIND_P8) {
+        typedef PfTier<KIND> TR;
+        const uint32_t* tile = reinterpret_cast<const uint32_t*>(sw_) + (2 * s) * TR::W;
+        a0 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sa));
+        a1 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sb));
+        a2 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sa));
+        a3 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sb));
+      } else {
+        const int pa = (2 * s) ^ g, pb = (2 * s + 1) ^ g;  // 행 g, g+8 모두 (r & 7) = g
+        a0 = *reinterpret_cast<const uint32_t*>(sw_ + g * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
+        a1 = *reinterpret_cast<const uint32_t*>(sw_ + (g + 8) * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
+        a2 = *reinterpret_cast<const uint32_t*>(sw_ + g * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
+        a3 = *reinterpret_cast<const uint32_t*>(sw_ + (g + 8) * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
+      }
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+          const int r = nt * 8 + g, p = (2 * s + (t >> 1)) ^ (2 * (r & 3));
+          const uint2 b = *reinterpret_cast<const uint2*>(sb_ + r * PF_KC8 + (p << 4) + 8 * (t & 1));
+          pf_mma_s8(acc[nt], a0, a1, a2, a3, b.x, b.y);
         }
       }
     }
@@ -1484,7 +1508,8 @@ __device__ __forceinline__ void pf_store_i8(const int (&acc)[PF_NT][4], int rowt
       const void* __restrict__ w, const __half* __restrict__ sr, float unit, float* __restrict__ y, int N,      \
       int K, int M) {                                                                                           \
     __shared__ int xrow_s[PF_TB];                                                                               \
-    __shared__ __align__(16) uint8_t sB[3 * PF_TB * PF_SROW8];                                                  \
+    __shared__ __align__(16) uint8_t sA[PfI8Cfg<KIND>::NST * PF_RA8];                                           \
+    __shared__ __align__(16) uint8_t sW[PfI8Cfg<KIND>::NST * 4 * PfI8Cfg<KIND>::RW];                            \
     const int m0 = blockIdx.y * PF_TB;                                                                          \
     const int cnt = min(PF_TB, M - m0);                                                                         \
     for (int i = threadIdx.x; i < PF_TB; i += 128) xrow_s[i] = m0 + min(i, cnt - 1);                            \
@@ -1492,7 +1517,7 @@ __device__ __forceinline__ void pf_store_i8(const int (&acc)[PF_NT][4], int rowt
     const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);                                                    \
     int acc[PF_NT][4];                                                                                          \
     _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0; }   \
-    pf_warp_gemm_i8<KIND>(w, rowtile, K, xq, xrow_s, sB, acc, (cnt + 7) >> 3);                                  \
+    pf_warp_gemm_i8<KIND>(w, rowtile, K, xq, xrow_s, sA, sW, acc, (cnt + 7) >> 3);                              \
     pf_store_i8<KIND>(acc, rowtile, N, y, xrow_s, xrow_s, cnt, sx, sq, sr, unit);                               \
   }
 PF_DENSE_I8(0, t2)
@@ -1512,7 +1537,8 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
     const int* __restrict__ sorted_slot, float* __restrict__ y, int N, int K, int gu_mode) {
   __shared__ int xrow_s[PF_TB];
   __shared__ int out_s[PF_TB];
-  __shared__ __align__(16) uint8_t sB[3 * PF_TB * PF_SROW8];
+  __shared__ __align__(16) uint8_t sA[3 * PF_RA8];
+  __shared__ __align__(16) uint8_t sW[3 * 4 * 1536];
   const int w = blockIdx.y;
   if (w >= *nwl) return;
   const int4 it = wl[w];
@@ -1533,12 +1559,12 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
   const float unit = tb_unit[e];
 #define PF_MOEI8_CASE(T)                                                          \
   case T:                                                                         \
-    pf_warp_gemm_i8<T>(wp, rowtile, K, xq, xrow_s, sB, acc, nnt);                 \
+    pf_warp_gemm_i8<T>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);                 \
     pf_store_i8<T>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);     \
     break;
   switch (tb_tier[e]) {
     PF_MOEI8_CASE(0) PF_MOEI8_CASE(1) PF_MOEI8_CASE(2) PF_MOEI8_CASE(3) PF_MOEI8_CASE(4) PF_MOEI8_CASE(5)
-    default: pf_warp_gemm_i8<6>(wp, rowtile, K, xq, xrow_s, sB, acc, nnt);
+    default: pf_warp_gemm_i8<6>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);
              pf_store_i8<6>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit); break;
   }
 #undef PF_MOEI8_CASE

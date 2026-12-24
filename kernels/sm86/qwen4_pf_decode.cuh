@@ -142,3 +142,26 @@ __device__ __forceinline__ uint32_t pf_decode_step(const uint32_t* __restrict__ 
   if (TR::FB == 3) f |= (__ldg(tile + TR::WC + s.fw1) >> s.fs1) & s.fm1;
   return (uint32_t)TR::SC * c + (uint32_t)TR::DEL * f;
 }
+
+// smem 타일 버전(cp.async로 올린 타일에서 디코드). 수식은 pf_decode_step과 동일.
+template <int T>
+__device__ __forceinline__ uint32_t pf_decode_step_s(const uint32_t* tile, const PfStep& s) {
+  typedef PfTier<T> TR;
+  const uint32_t a = tile[s.w0];
+  const uint32_t b = tile[s.w1];
+  uint32_t x = __funnelshift_l(b, a, s.sh);
+  if (!TR::SPLIT) {
+    const uint32_t r1 = x * s.k0;
+    return ((r1 & 0x87878787u) * 0x11u) + r1;
+  }
+  if (TR::L == 24) x >>= 8;
+  const uint32_t a2 = x * s.k0;
+  uint32_t c = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu);
+  if (T != 3) {
+    const uint32_t b2 = x * s.k1;
+    c += b2 & 0x0F0F0F0Fu;
+  }
+  uint32_t f = (tile[TR::WC + s.fw0] >> s.fs0) & s.fm0;
+  if (TR::FB == 3) f |= (tile[TR::WC + s.fw1] >> s.fs1) & s.fm1;
+  return (uint32_t)TR::SC * c + (uint32_t)TR::DEL * f;
+}
