@@ -364,7 +364,7 @@ __device__ __forceinline__ void q4_gemv_tier_rows(const float* __restrict__ x, c
 #pragma unroll
   for (int m = 0; m < 8; ++m) { accA[m] = 0.f; accB[m] = 0.f; xsum[m] = 0.f; }
   const uint32_t* base = streams + (size_t)blk * tc * TR::W;
-#pragma unroll 2
+#pragma unroll(T >= 3 ? 2 : 1)
   for (int j = warp; j < tc; j += NW) {
     const uint32_t* tile = base + (size_t)j * TR::W;
     const uint32_t ra = q4_decode_step<T>(tile, sa);
@@ -1111,66 +1111,8 @@ qwen4_moe_router_m_f32(const float* __restrict__ x, const uint16_t* __restrict__
   }
 }
 
-// 중복 제거된 전문가당 packed GEMV(Weight-Stationary): grid = (N/16, 64 슬롯), block = NW*32. 슬롯 u ≥ n_uniq 는 즉시 종료.
-// SHARED_X: gate_up(토큰당 입력 1벡터 x[m][K]) / !SHARED_X: down(입력 [(m·8+slot)][K], 슬롯 = 토큰 m의 top-8 안 전문가 위치).
-// 출력 y[(m·8+slot)·N + n] — M=1 그룹 커널과 같은 [토큰][슬롯][N] 레이아웃이라 swiglu/down_reduce가 그대로 읽는다.
-template <bool SHARED_X, int NW>
-__device__ __forceinline__ void q4_moe_gemv_m_body(const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,
-                                                   const uint64_t* __restrict__ tb_srow,
-                                                   const uint32_t* __restrict__ tb_tier,
-                                                   const float* __restrict__ tb_unit, const int* __restrict__ uids,
-                                                   const unsigned int* __restrict__ umask,
-                                                   const int* __restrict__ n_uniq, const int* __restrict__ top_ids,
-                                                   float* __restrict__ y, int N, int K) {
-  __shared__ int xo[8], yo[8];
-  __shared__ float red[NW * 16 * 8];
-  const int u = blockIdx.y;
-  if (u >= *n_uniq) return;
-  const int e = uids[u];
-  const unsigned int mask = umask[u];
-  if (threadIdx.x < 8) {
-    const int m = threadIdx.x;
-    int slot = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      if (top_ids[m * 8 + k] == e) slot = k;
-    }
-    xo[m] = SHARED_X ? m * K : (m * 8 + slot) * K;
-    yo[m] = (m * 8 + slot) * N;
-  }
-  __syncthreads();
-  const uint32_t* st = reinterpret_cast<const uint32_t*>(tb_streams[e]);
-  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
-  const float unit = tb_unit[e];
-  switch (tb_tier[e]) {
-    case 0: q4_gemv_tier_rows<0, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    case 1: q4_gemv_tier_rows<1, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    case 2: q4_gemv_tier_rows<2, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    case 3: q4_gemv_tier_rows<3, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    case 4: q4_gemv_tier_rows<4, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    case 5: q4_gemv_tier_rows<5, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-    default: q4_gemv_tier_rows<6, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
-  }
-}
-
-#ifndef Q4_MOE_M_MINB
-#define Q4_MOE_M_MINB 4  // 레지스터 ≤ 128 → SM당 16워프 상주(메모리 지연 은닉에 필요한 비행 중 바이트 확보)
-#endif
-#define Q4_MOE_GEMV_M(NAME, SHARED, NW)                                                                      \
-  extern "C" __global__ void __launch_bounds__(NW * 32, Q4_MOE_M_MINB) qwen4_moe_gemv_m_##NAME##_w##NW(                  \
-      const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,                                 \
-      const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier,                           \
-      const float* __restrict__ tb_unit, const int* __restrict__ uids, const unsigned int* __restrict__ umask, \
-      const int* __restrict__ n_uniq, const int* __restrict__ top_ids, float* __restrict__ y, int N,        \
-      int K) {                                                                                              \
-    q4_moe_gemv_m_body<SHARED, NW>(x, tb_streams, tb_srow, tb_tier, tb_unit, uids, umask, n_uniq, top_ids, y, N, K); \
-  }
-Q4_MOE_GEMV_M(gu, true, 4)
-Q4_MOE_GEMV_M(gu, true, 8)
-Q4_MOE_GEMV_M(dn, false, 2)
-Q4_MOE_GEMV_M(dn, false, 4)
-Q4_MOE_GEMV_M(dn, false, 8)
-
+// 중복 제거된 전문가당 packed GEMV(Weight-Stationary). SHARED_X: gate_up(토큰당 입력 1벡터 x[m][K]) / !SHARED_X: down(입력 [(m·8+slot)][K],
+// slot = 토큰 m의 top-8 안 전문가 위치). 출력 y[(m·8+slot)·N + n] — M=1 그룹 커널과 같은 [토큰][슬롯][N] 레이아웃이라 swiglu/down_reduce가 그대로 읽는다.
 // 행 4개 변형: 활성 행이 4개 이하인 전문가가 대부분이라 누산 레지스터(accA/accB/xsum 12개)를 줄여 타일 로드를 4개씩 앞서 발행한다
 // (unroll 4 → 워프당 비행 중 바이트 ↑, 메모리 지연 은닉). 활성 행이 5개 이상이면 둘째 패스(blockIdx.y 하위 비트 1)가 나머지를 맡는다.
 template <int T, int NW>
