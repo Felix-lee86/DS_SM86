@@ -1582,7 +1582,7 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
 //  4) PV: 워프 w = 차원 64개(n8 타일 8개, 열 n = g ↔ 차원 w·64 + 8g + nt) — V는 키별 LDG.128 한 번 + __byte_perm.
 // 워프마다 소유 차원이 달라 워프 간 결합이 필요 없다. 슬롯 → 토큰 규약은 pf_attn_tc와 동일. grid = (2, M), block = 128.
 #ifndef PF_ATTN2_MINB
-#define PF_ATTN2_MINB 3
+#define PF_ATTN2_MINB 1  // 3 이상은 스필·역효과(실측)
 #endif
 extern "C" __global__ void __launch_bounds__(128, PF_ATTN2_MINB)
 pf_attn_tc2(const float* __restrict__ q_in, const float* __restrict__ g_in, const __half* __restrict__ kq,

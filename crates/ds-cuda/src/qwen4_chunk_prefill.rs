@@ -657,25 +657,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 }
             }
         }
-        if std::env::var("PF_SEL_STATS").is_ok() && pos0 + m > QSA_DENSE_MAX && pos0 >= 16384 && pos0 < 16384 + self.m {
-            ex.stream.synchronize().map_err(s)?;
-            let raw = ex.read_f32(b.sel, m * 512)?;
-            let v: Vec<u32> = raw.iter().map(|x| x.to_bits()).collect();
-            let mut line = format!("SEL_STATS 층 {l} pos0 {pos0}:");
-            for r in [1usize, 2, 4, 8, 16, 32, 64] {
-                let mut tot = 0usize;
-                let mut ng = 0usize;
-                for g0 in (0..m).step_by(r) {
-                    let mut u: Vec<u32> = v[g0 * 512..(g0 + r).min(m) * 512].to_vec();
-                    u.sort_unstable();
-                    u.dedup();
-                    tot += u.len();
-                    ng += 1;
-                }
-                line += &format!(" R{r}={:.0}", tot as f64 / ng as f64);
-            }
-            println!("{line}");
-        }
         self.tick("qsa_idx")?;
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
         let mut p = kargs![qi, gi_, kq, vq, meta, sel, out];
