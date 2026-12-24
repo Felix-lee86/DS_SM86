@@ -54,12 +54,18 @@ fn main() -> Result<(), String> {
     }
     // 합성 토큰(결정적 LCG).
     let mut s = 0x9E3779B97F4A7C15u64;
-    let ids: Vec<u32> = (0..n)
+    let mut ids: Vec<u32> = (0..n)
         .map(|_| {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             1000 + ((s >> 33) % 150_000) as u32
         })
         .collect();
+    if let Some(f) = arg(&args, "--ids-file") {
+        let t = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+        let v: Vec<u32> = t.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect();
+        ids = v[..n.min(v.len())].to_vec();
+    }
+    let n = ids.len();
 
     let t0 = Instant::now();
     exec.reset()?;
