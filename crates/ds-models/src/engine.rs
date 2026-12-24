@@ -34,6 +34,7 @@ use crate::guards::{
 };
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
+use crate::models::qwen4::{Qwen4ExecutionPlan, Qwen4Moe, Qwen4SessionState};
 use crate::models::{LoadedModel, ModelKind};
 use crate::online_collect::{OnlineCollector, VerifyCollectRecord};
 use crate::ram_kv_cache::{RamKvCache, RamKvCacheConfig, RamKvSlot};
@@ -565,6 +566,88 @@ enum ModelRuntime {
         plan: MuseExecutionPlan,
         state: MuseSessionState,
     },
+    Qwen4 {
+        plan: Qwen4ExecutionPlan,
+        state: Qwen4SessionState,
+    },
+}
+
+/// 모델 공통 KV 레이아웃 요약(플러그인별 상이한 필드를 1회 매핑).
+#[derive(Debug, Clone, Copy)]
+struct RuntimeKvLayout {
+    max_context: u32,
+    near_cells: u32,
+    far_cells: u32,
+    cell_bytes: u64,
+    near_kv_bytes: u64,
+    swa_ring_bytes: u64,
+    drafter_ring_bytes: u64,
+    far_stage_bytes: u64,
+    num_kv_heads: u32,
+}
+
+impl ModelRuntime {
+    fn max_context(&self) -> u32 {
+        match self {
+            ModelRuntime::Muse { plan, .. } => plan.memory.max_context,
+            ModelRuntime::Qwen4 { plan, .. } => plan.memory.max_context,
+        }
+    }
+
+    fn committed_kv_len(&self) -> u32 {
+        match self {
+            ModelRuntime::Muse { state, .. } => state.committed_kv_len,
+            ModelRuntime::Qwen4 { state, .. } => state.committed_kv_len,
+        }
+    }
+
+    fn set_committed_kv_len(&mut self, len: u32) {
+        match self {
+            ModelRuntime::Muse { state, .. } => state.committed_kv_len = len,
+            ModelRuntime::Qwen4 { state, .. } => state.committed_kv_len = len,
+        }
+    }
+
+    fn near_cells(&self) -> u32 {
+        match self {
+            ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
+            ModelRuntime::Qwen4 { plan, .. } => plan.memory.near_cells,
+        }
+    }
+
+    fn window_tokens(&self) -> u32 {
+        match self {
+            ModelRuntime::Muse { plan, .. } => plan.meta.swa_window,
+            ModelRuntime::Qwen4 { plan, .. } => plan.meta.qsa_budget,
+        }
+    }
+
+    fn kv_layout(&self) -> RuntimeKvLayout {
+        match self {
+            ModelRuntime::Muse { plan, .. } => RuntimeKvLayout {
+                max_context: plan.memory.max_context,
+                near_cells: plan.memory.near_cells,
+                far_cells: plan.memory.far_cells,
+                cell_bytes: plan.memory.kv_cell_bytes,
+                near_kv_bytes: plan.memory.near_kv_bytes,
+                swa_ring_bytes: plan.memory.swa_ring_bytes,
+                drafter_ring_bytes: plan.memory.drafter_ring_bytes,
+                far_stage_bytes: plan.memory.far_stage_bytes,
+                num_kv_heads: plan.meta.num_kv_heads,
+            },
+            ModelRuntime::Qwen4 { plan, .. } => RuntimeKvLayout {
+                max_context: plan.memory.max_context,
+                near_cells: plan.memory.near_cells,
+                far_cells: plan.memory.far_cells,
+                cell_bytes: plan.memory.kv_cell_bytes,
+                near_kv_bytes: plan.memory.near_kv_bytes,
+                swa_ring_bytes: 0,
+                drafter_ring_bytes: 0,
+                far_stage_bytes: 0,
+                num_kv_heads: plan.meta.num_kv_heads,
+            },
+        }
+    }
 }
 
 /// 프롬프트 실행 세그먼트(복원 또는 계산).
@@ -786,6 +869,7 @@ impl InferenceEngine {
         let template = match kind {
             ModelKind::Muse if tokenizer.token_id("<|message|>").is_some() => ChatTemplate::MuseGlimmer,
             ModelKind::Muse => ChatTemplate::Muse,
+            ModelKind::Qwen4 => ChatTemplate::ChatML,
         };
         Self::load_with_template(kind, pack, cfg, tokenizer, template)
     }
@@ -804,6 +888,13 @@ impl InferenceEngine {
                 (
                     LoadedModel::Muse(weights),
                     ModelRuntime::Muse { plan, state },
+                )
+            }
+            ModelKind::Qwen4 => {
+                let (weights, plan, state) = <Qwen4Moe as ModelArch>::load(pack, &cfg)?;
+                (
+                    LoadedModel::Qwen4(weights),
+                    ModelRuntime::Qwen4 { plan, state },
                 )
             }
         };
@@ -1023,8 +1114,14 @@ impl InferenceEngine {
                 "CudaSm86 백엔드가 비활성이어서 FITQ 가중치를 적재할 수 없습니다".into(),
             ));
         }
-        let ModelRuntime::Muse { plan, .. } = &self.runtime;
-        let (memory, meta) = (plan.memory, plan.meta.clone());
+        let (memory, meta) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
+            ModelRuntime::Qwen4 { .. } => {
+                return Err(EngineError::InvalidConfig(
+                    "Muse FITQ 적재는 Muse 모델 전용입니다".into(),
+                ))
+            }
+        };
         let gpu = self
             .muse_gpu
             .as_mut()
@@ -1052,7 +1149,12 @@ impl InferenceEngine {
         let weights = ds_cuda::vision::VisionWeights::load(path)
             .map_err(|e| EngineError::Gpu(format!("비전 가중치 적재 실패: {e}")))?;
         // 스크래치 분할(24GB=2슬롯 Ping-Pong / 저-VRAM=1슬롯 스트리밍)을 먼저 결정한다.
-        let ModelRuntime::Muse { plan, .. } = &self.runtime;
+        let plan = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => plan,
+            ModelRuntime::Qwen4 { .. } => {
+                return Err(EngineError::Gpu("비전은 Muse CudaSm86 백엔드 전용".into()))
+            }
+        };
         let sp = vision_scratch_plan(gpu, plan)?;
         let exec = gpu
             .session
@@ -1102,7 +1204,9 @@ impl InferenceEngine {
         let Self {
             muse_gpu, runtime, ..
         } = self;
-        let ModelRuntime::Muse { plan, .. } = &*runtime;
+        let ModelRuntime::Muse { plan, .. } = &*runtime else {
+            return Err(EngineError::Gpu("이미지 인코딩은 Muse 전용".into()));
+        };
         let gpu = muse_gpu
             .as_deref_mut()
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
@@ -1178,7 +1282,9 @@ impl InferenceEngine {
             if !gpu.weights_loaded() {
                 return Ok(());
             }
-            let ModelRuntime::Muse { plan, state: _ } = runtime;
+            let ModelRuntime::Muse { plan, state: _ } = runtime else {
+                return Ok(());
+            };
             let root = 0u32;
             let fallback_drafts = [0u32; 15];
             // 드래프터 순전파 → M=17 타깃 검증/LM-head/커밋 경로를 한 번 실행.
@@ -1758,16 +1864,13 @@ impl InferenceEngine {
     }
 
     fn max_context(&self) -> usize {
-        match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => plan.memory.max_context as usize,
-        }
+        self.runtime.max_context() as usize
     }
 
     fn remaining_context(&self) -> usize {
-        let (committed, max_context) = match &self.runtime {
-            ModelRuntime::Muse { plan, state } => (state.committed_kv_len, plan.memory.max_context),
-        };
-        max_context.saturating_sub(committed) as usize
+        self.runtime
+            .max_context()
+            .saturating_sub(self.runtime.committed_kv_len()) as usize
     }
 
     fn forward_prefill(&mut self, tokens: &[u32], start_pos: u32) -> Result<()> {
@@ -1804,19 +1907,30 @@ impl InferenceEngine {
                 _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
             };
         }
-        let ModelRuntime::Muse { plan, state } = &mut self.runtime;
-        <MuseGlimmer as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
+        match &mut self.runtime {
+            ModelRuntime::Muse { plan, state } => {
+                <MuseGlimmer as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
+            }
+            ModelRuntime::Qwen4 { plan, state } => {
+                <Qwen4Moe as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
+            }
+        }
     }
 
     fn restore_cache_tokens(&mut self, tokens: &[u32], mode: CacheRestoreMode) -> Result<usize> {
-        let ModelRuntime::Muse { state, .. } = &mut self.runtime;
-        <MuseGlimmer as ModelArch>::try_restore_cache(tokens, mode, state)
+        match &mut self.runtime {
+            ModelRuntime::Muse { state, .. } => {
+                <MuseGlimmer as ModelArch>::try_restore_cache(tokens, mode, state)
+            }
+            ModelRuntime::Qwen4 { state, .. } => {
+                <Qwen4Moe as ModelArch>::try_restore_cache(tokens, mode, state)
+            }
+        }
     }
 
     fn step_decode_window(&mut self) -> Result<ds_core::CommittedWindow> {
         if self.kind == ModelKind::Muse && self.backend == ExecutionBackend::CudaSm86 {
-            let ModelRuntime::Muse { state, .. } = &self.runtime;
-            let position = state.committed_kv_len;
+            let position = self.runtime.committed_kv_len();
             let loaded = self
                 .muse_gpu
                 .as_ref()
@@ -1844,7 +1958,9 @@ impl InferenceEngine {
                 let gpu = muse_gpu
                     .as_deref_mut()
                     .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-                let ModelRuntime::Muse { plan, state } = runtime;
+                let ModelRuntime::Muse { plan, state } = runtime else {
+                    return Err(EngineError::Gpu("Qwen4는 GPU 디코드 경로 미지원".into()));
+                };
                 let sample_len = (MUSE_LOGICAL_VOCAB_SIZE as usize).min(gpu.logits_host.len());
                 if sample_len == 0 {
                     return Err(EngineError::Gpu(
@@ -2063,8 +2179,14 @@ impl InferenceEngine {
             }
             validate_muse_gpu_layers(position)?;
         }
-        let ModelRuntime::Muse { plan, state } = &mut self.runtime;
-        <MuseGlimmer as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
+        match &mut self.runtime {
+            ModelRuntime::Muse { plan, state } => {
+                <MuseGlimmer as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
+            }
+            ModelRuntime::Qwen4 { plan, state } => {
+                <Qwen4Moe as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
+            }
+        }
     }
 
     fn forward_muse_gpu_prefill(
@@ -2170,17 +2292,13 @@ impl InferenceEngine {
 
     /// 현재 런타임의 KV 확정 길이.
     fn committed_kv_len(&self) -> u32 {
-        match &self.runtime {
-            ModelRuntime::Muse { state, .. } => state.committed_kv_len,
-        }
+        self.runtime.committed_kv_len()
     }
 
     /// 1-슬롯 Prefix 캐시와 새 프롬프트의 LCP 재사용 길이를 계산한다.
     fn prefix_reuse_len(&self, prompt_tokens: &[u32]) -> usize {
         // Near VRAM + Zero-Copy Pinned Far KV 모두 세션 내내 유지되므로 max_context까지 재사용한다.
-        let reuse_cap = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => plan.memory.max_context,
-        };
+        let reuse_cap = self.runtime.max_context();
         // 투기 디코드가 꺼져 있으면 DFlash2 링은 디코드 중 갱신되지 않고 쓰이지도
         // 않으므로 링 범위로 재사용을 거절하지 않는다(M=1·투기 모드의 프리필 구성을
         // 같게 유지해 T=0 출력 비트 동일성을 보장).
@@ -2206,9 +2324,8 @@ impl InferenceEngine {
 
     /// Host RAM KV 캐시에서 새 프롬프트와 가장 긴 안전 LCP를 갖는 슬롯을 탐색한다.
     fn ram_kv_best_match(&self, prompt_tokens: &[u32]) -> Option<(usize, usize)> {
-        let (near_cells, swa_window) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (plan.memory.near_cells, plan.meta.swa_window),
-        };
+        let near_cells = self.runtime.near_cells();
+        let swa_window = self.runtime.window_tokens();
         let dflash_info = self
             .muse_gpu
             .as_deref()
@@ -2239,14 +2356,13 @@ impl InferenceEngine {
         if (committed_len as usize) < self.ram_kv.config().min_tokens {
             return;
         }
-        let (near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (
-                plan.memory.near_cells,
-                plan.memory.kv_cell_bytes,
-                plan.memory.near_kv_bytes,
-                plan.memory.swa_ring_bytes,
-            ),
-        };
+        let layout = self.runtime.kv_layout();
+        let (near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes) = (
+            layout.near_cells,
+            layout.cell_bytes,
+            layout.near_kv_bytes,
+            layout.swa_ring_bytes,
+        );
         if committed_len == 0 || committed_len > near_cells || cell_bytes == 0 {
             return;
         }
@@ -2345,18 +2461,17 @@ impl InferenceEngine {
     ) -> Result<()> {
         let lcp_u32 = u32::try_from(lcp)
             .map_err(|_| EngineError::InvalidConfig("RAM KV 복원 위치 오버플로".into()))?;
-        let (max_context, near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (
-                plan.memory.max_context,
-                plan.memory.near_cells,
-                plan.memory.kv_cell_bytes,
-                plan.memory.near_kv_bytes,
-                plan.memory.swa_ring_bytes,
-                plan.memory.drafter_ring_bytes,
-                plan.memory.far_stage_bytes,
-                plan.meta.num_kv_heads,
-            ),
-        };
+        let layout = self.runtime.kv_layout();
+        let (max_context, near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) = (
+            layout.max_context,
+            layout.near_cells,
+            layout.cell_bytes,
+            layout.near_kv_bytes,
+            layout.swa_ring_bytes,
+            layout.drafter_ring_bytes,
+            layout.far_stage_bytes,
+            layout.num_kv_heads,
+        );
         let num_global = (MUSE_NUM_LAYERS / 4) as usize;
         let copy_bytes = usize::try_from(u64::from(lcp_u32) * cell_bytes)
             .map_err(|_| EngineError::InvalidConfig("RAM KV 복사 바이트 오버플로".into()))?;
@@ -2437,9 +2552,7 @@ impl InferenceEngine {
             gpu.drafter.reset();
             gpu.drafter.record_committed(prefix_tokens);
         }
-        match &mut self.runtime {
-            ModelRuntime::Muse { state, .. } => state.committed_kv_len = lcp_u32,
-        }
+        self.runtime.set_committed_kv_len(lcp_u32);
         Ok(())
     }
 
@@ -2463,9 +2576,7 @@ impl InferenceEngine {
             gpu.drafter.reset();
             gpu.drafter.record_committed(prefix_tokens);
         }
-        match &mut self.runtime {
-            ModelRuntime::Muse { state, .. } => state.committed_kv_len = position_u32,
-        }
+        self.runtime.set_committed_kv_len(position_u32);
         Ok(())
     }
 
@@ -2476,20 +2587,28 @@ impl InferenceEngine {
         prefill_end_len: usize,
     ) -> Result<()> {
         let committed_len = self.committed_kv_len();
-        let (max_context, near_cells, far_cells, cell_bytes, near_kv_bytes, swa_ring_bytes, drafter_ring_bytes, far_stage_bytes, num_kv_heads) =
-            match &self.runtime {
-                ModelRuntime::Muse { plan, .. } => (
-                    plan.memory.max_context,
-                    plan.memory.near_cells,
-                    plan.memory.far_cells,
-                    plan.memory.kv_cell_bytes,
-                    plan.memory.near_kv_bytes,
-                    plan.memory.swa_ring_bytes,
-                    plan.memory.drafter_ring_bytes,
-                    plan.memory.far_stage_bytes,
-                    plan.meta.num_kv_heads,
-                ),
-            };
+        let layout = self.runtime.kv_layout();
+        let (
+            max_context,
+            near_cells,
+            far_cells,
+            cell_bytes,
+            near_kv_bytes,
+            swa_ring_bytes,
+            drafter_ring_bytes,
+            far_stage_bytes,
+            num_kv_heads,
+        ) = (
+            layout.max_context,
+            layout.near_cells,
+            layout.far_cells,
+            layout.cell_bytes,
+            layout.near_kv_bytes,
+            layout.swa_ring_bytes,
+            layout.drafter_ring_bytes,
+            layout.far_stage_bytes,
+            layout.num_kv_heads,
+        );
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             // 디코드 중 64토큰 블록 경계를 넘겨 새로 완성된 Global 블록(Near+Far)의 바운드도 갱신한다.
             let max_blocks = max_context / 64;
@@ -2559,11 +2678,8 @@ impl InferenceEngine {
 
     /// 블록 조립 재생 시 SWA 링을 0으로 초기화해 미기록 슬롯의 NaN/쓰레기 값을 차단한다.
     fn clear_swa_ring_for_block_assembly(&mut self) -> Result<()> {
-        let (near_kv_bytes, swa_ring_bytes) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => {
-                (plan.memory.near_kv_bytes, plan.memory.swa_ring_bytes)
-            }
-        };
+        let layout = self.runtime.kv_layout();
+        let (near_kv_bytes, swa_ring_bytes) = (layout.near_kv_bytes, layout.swa_ring_bytes);
         if swa_ring_bytes == 0 {
             return Ok(());
         }
@@ -2638,7 +2754,11 @@ impl InferenceEngine {
             .get_entry(token_hash)
             .ok_or_else(|| EngineError::InvalidConfig("Block KV 블록 누락".into()))?;
         let len = entry.tokens.len();
-        let ModelRuntime::Muse { plan, state } = runtime;
+        let ModelRuntime::Muse { plan, state } = runtime else {
+            return Err(EngineError::InvalidConfig(
+                "Block KV 복사는 Muse 전용입니다".into(),
+            ));
+        };
         let near_cells = plan.memory.near_cells as usize;
         let far_cells = plan.memory.far_cells;
         let cell_bytes = plan.memory.kv_cell_bytes as usize;
@@ -2775,6 +2895,7 @@ impl InferenceEngine {
         if available < block_tokens {
             return Ok(());
         }
+        let layout = self.runtime.kv_layout();
         let (
             near_cells,
             far_cells,
@@ -2784,18 +2905,16 @@ impl InferenceEngine {
             drafter_ring_bytes,
             far_stage_bytes,
             max_context,
-        ) = match &self.runtime {
-            ModelRuntime::Muse { plan, .. } => (
-                plan.memory.near_cells,
-                plan.memory.far_cells,
-                plan.memory.kv_cell_bytes,
-                plan.memory.near_kv_bytes,
-                plan.memory.swa_ring_bytes,
-                plan.memory.drafter_ring_bytes,
-                plan.memory.far_stage_bytes,
-                plan.memory.max_context,
-            ),
-        };
+        ) = (
+            layout.near_cells,
+            layout.far_cells,
+            layout.cell_bytes,
+            layout.near_kv_bytes,
+            layout.swa_ring_bytes,
+            layout.drafter_ring_bytes,
+            layout.far_stage_bytes,
+            layout.max_context,
+        );
         if cell_bytes == 0 || far_stage_bytes != 0 {
             return Ok(());
         }
@@ -2997,8 +3116,14 @@ impl InferenceEngine {
                 df.reset_session();
             }
         }
-        let ModelRuntime::Muse { state, .. } = &mut self.runtime;
-        <MuseGlimmer as ModelArch>::reset_session(state)
+        match &mut self.runtime {
+            ModelRuntime::Muse { state, .. } => {
+                <MuseGlimmer as ModelArch>::reset_session(state)
+            }
+            ModelRuntime::Qwen4 { state, .. } => {
+                <Qwen4Moe as ModelArch>::reset_session(state)
+            }
+        }
     }
 
     /// 요청/세션 종료 시 스트림을 완전히 드레인한 뒤 KV 확정 길이와
@@ -3022,6 +3147,11 @@ impl InferenceEngine {
             ModelRuntime::Muse { state, .. } => {
                 if let Err(err) = <MuseGlimmer as ModelArch>::reset_session(state) {
                     eprintln!("[cancel-safe] Muse KV 세션 초기화 실패: {err}");
+                }
+            }
+            ModelRuntime::Qwen4 { state, .. } => {
+                if let Err(err) = <Qwen4Moe as ModelArch>::reset_session(state) {
+                    eprintln!("[cancel-safe] Qwen4 KV 세션 초기화 실패: {err}");
                 }
             }
         }
@@ -5941,6 +6071,32 @@ mod tests {
         Tokenizer::from_json_str(json_text).expect("테스트 토크나이저 파싱")
     }
 
+    /// ChatML 프롬프트의 ASCII 문자를 모두 포함한 테스트 토크나이저.
+    fn test_tokenizer_chatml() -> Tokenizer {
+        let json_text = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "x": 0, "h": 10, "i": 11, " ": 12, "\n": 13,
+                    "u": 14, "s": 15, "e": 16, "r": 17, "a": 18, "t": 19, "n": 20
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true},
+                {"id": 3, "content": "[INST]", "special": true},
+                {"id": 4, "content": "[/INST]", "special": true},
+                {"id": 5, "content": "[SYSTEM_PROMPT]", "special": true},
+                {"id": 6, "content": "[/SYSTEM_PROMPT]", "special": true},
+                {"id": 7, "content": "<|im_start|>", "special": true},
+                {"id": 8, "content": "<|im_end|>", "special": true},
+                {"id": 9, "content": "<|endoftext|>", "special": true}
+            ]
+        }"#;
+        Tokenizer::from_json_str(json_text).expect("ChatML 테스트 토크나이저 파싱")
+    }
+
     #[test]
     fn muse_e2e_exact_cache_hit_on_second_run() {
         let pack = pack_header("Muse");
@@ -5986,6 +6142,26 @@ mod tests {
         // 샘플러/검증기 헬퍼 연동 확인.
         let mut logits = vec![0.1, 0.9, 0.2];
         assert_eq!(engine.sample_logits(&mut logits), 1);
+    }
+
+    #[test]
+    fn qwen4_cpu_sim_load_and_completion_without_panic() {
+        let pack = pack_header("Qwen4");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Qwen4, &pack, cfg_small(), test_tokenizer_chatml())
+                .expect("Qwen4 엔진 로드")
+                .with_max_new_tokens(4);
+        assert!(matches!(engine.weights(), LoadedModel::Qwen4(_)));
+        assert_eq!(engine.kind(), ModelKind::Qwen4);
+        assert_eq!(engine.backend(), ExecutionBackend::CpuSim);
+
+        let messages = vec![ChatMessage::user("hi")];
+        let stats = engine
+            .run_completion(&messages, SamplerConfig::greedy(), false)
+            .expect("Qwen4 CPU 시뮬레이션 완료");
+        assert!(stats.prefill_toks > 0);
+        assert_eq!(stats.decode_toks, 4);
+        assert_eq!(stats.output, "xxxx");
     }
 
     #[test]

@@ -701,6 +701,7 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
             ds_core::ChatTemplate::MuseGlimmer
         }
         ModelKind::Muse => ds_core::ChatTemplate::Muse,
+        ModelKind::Qwen4 => ds_core::ChatTemplate::ChatML,
     }
 }
 
@@ -747,6 +748,7 @@ fn escape_prom_label(value: &str) -> String {
 fn model_id_for(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Muse => "muse-glimmer-1.5",
+        ModelKind::Qwen4 => "qwen4-35b-a3b",
     }
 }
 
@@ -1637,7 +1639,10 @@ fn require_gpu_enabled(cli: &CliArgs) -> bool {
 fn parse_model_kind(raw: &str) -> Result<ModelKind, String> {
     match raw.to_ascii_lowercase().as_str() {
         "muse" | "muse-glimmer" => Ok(ModelKind::Muse),
-        other => Err(format!("지원하지 않는 --model-kind: {other} (muse)")),
+        "qwen4" | "qwen4-moe" | "qwen4-35b-a3b" => Ok(ModelKind::Qwen4),
+        other => Err(format!(
+            "지원하지 않는 --model-kind: {other} (muse|qwen4)"
+        )),
     }
 }
 
@@ -1816,7 +1821,7 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
 
 #[tokio::main]
@@ -2376,6 +2381,15 @@ mod tests {
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:9999"));
         assert_eq!(cli.model_path.as_deref(), Some("models/muse.basalt"));
         assert_eq!(parse_model_kind("muse").unwrap(), ModelKind::Muse);
+        assert_eq!(parse_model_kind("qwen4").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("qwen4-moe").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("qwen4-35b-a3b").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("QWEN4").unwrap(), ModelKind::Qwen4);
+        assert_eq!(model_id_for(ModelKind::Qwen4), "qwen4-35b-a3b");
+        assert_eq!(
+            chat_template_for(ModelKind::Qwen4, &test_tokenizer()),
+            ds_core::ChatTemplate::ChatML
+        );
         assert!(parse_model_kind("other").is_err());
         assert!(!parse_lego_flag("off").unwrap());
         assert!(parse_lego_flag("maybe").is_err());
