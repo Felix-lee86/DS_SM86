@@ -3,7 +3,7 @@
 //! `qwen4_qsa_check MODEL_DIR [--len N] [--layer L] [--ctx C] [--bench]`
 //!   합성 토큰 N개를 GPU로 흘려(검증 대상 Full-Attn 층 L까지만) 위치마다 HC 믹스 입력 `blk_in`과 어텐션 출력 `attn_out`을 모으고,
 //!   같은 입력을 CPU 참조 `qwen4_full_attn_core`(QSA 포함)에 먹여 위치별 cosine을 대조한다.
-//!   n_kv ≤ 2051(dense)과 > 2051(QSA) 구간을 따로 집계한다.
+//!   n_kv ≤ 2051(dense)과 > 2051(QSA) 구간을 따로 집계한다. `--window`: M=8 검증창 경로의 같은 층 출력도 AR과 직접 대조한다.
 
 use std::time::Instant;
 
@@ -71,6 +71,39 @@ fn main() -> Result<(), String> {
         outs.push(exec.read_buf("attn_out")?);
     }
     println!("GPU 층 {layer}까지 {n}토큰 {:.1}s", t0.elapsed().as_secs_f64());
+
+    // 창 모드(M=8 검증창): 같은 층의 어텐션 출력을 AR 결과와 직접 대조한다(QSA 창 경로 일관성).
+    let mut win_outs: Vec<Vec<f32>> = Vec::new();
+    if args.iter().any(|a| a == "--window") {
+        exec.reset()?;
+        let t = Instant::now();
+        let mut pos = 0;
+        while pos < n {
+            let m = (n - pos).min(8);
+            exec.verify_stop(&ids, pos, m, layer, 2)?;
+            let rows = exec.read_buf8("attn_out", m)?;
+            for r in 0..m {
+                win_outs.push(rows[r * 4096..(r + 1) * 4096].to_vec());
+            }
+            exec.commit_window_all()?;
+            pos += m;
+        }
+        println!("GPU 창 모드 {n}토큰 {:.1}s", t.elapsed().as_secs_f64());
+        let (mut worst, mut at, mut worst_d, mut atd) = (1.0f64, 0usize, 1.0f64, 0usize);
+        for pos in 0..n {
+            let c = cos(&win_outs[pos], &outs[pos]);
+            if pos + 1 > 2051 {
+                if c < worst {
+                    worst = c;
+                    at = pos;
+                }
+            } else if c < worst_d {
+                worst_d = c;
+                atd = pos;
+            }
+        }
+        println!("창 vs AR attn_out: dense 최저 cos {worst_d:.10} (pos {atd}), QSA 최저 cos {worst:.10} (pos {at})");
+    }
 
     let t1 = Instant::now();
     let dims = AttnDims::QWEN4;
