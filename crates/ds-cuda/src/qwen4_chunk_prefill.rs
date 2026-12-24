@@ -124,6 +124,8 @@ struct CBufs {
     sx_big: u64,
     sx_rot: u64,
     sx_dn: u64,
+    /// HC 정규화 그룹별 1/rms [M][4](xn 재계산용).
+    hc_inv: u64,
 }
 
 pub struct ChunkPrefill<'e, 'd> {
@@ -292,6 +294,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             sx_big: a(f(1))?,
             sx_rot: a(f(1))?,
             sx_dn: a(f(8))?,
+            hc_inv: a(f(4))?,
         };
         let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
@@ -619,10 +622,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (res, hcn, injw, sg, xn) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn);
         let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
         let sx1;
+        // up GEMM 에필로그를 mix_out에 융합하는 경로면 xn f32를 쓰지 않는다(mix_out이 res·inv로 재계산; 디버그 중단 시에만 기록).
+        let fuse_up = self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 && self.dcublas_ok(&hc.up, m) && Self::splitk(&hc.up) == 1;
         if self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 {
-            let (xq, sx, sq) = (b.xh_big, b.sx_big, b.sumx_big);
+            let (xq, sx, sq, inv) = (b.xh_big, b.sx_big, b.sumx_big, b.hc_inv);
             let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
-            let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xq, sx, sq, xr_dbg, inj_out];
+            let xn = if fuse_up && self.stop.get().is_none() { 0 } else { xn };
+            let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xq, sx, sq, xr_dbg, inj_out, inv];
             unsafe { self.pf.launch("pf_hc_norm_rht_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
             sx1 = sx;
         } else if self.hc_fuse {
@@ -647,8 +653,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let du = self.gemm_lin_defer(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         if let Some((unit, corr)) = du {
-            let (sq, sr) = (b.sumx_big, hc.up.s_row);
-            let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, xn2, rot_sign, bi, xo, tap];
+            if !fuse_up {
+                return Err("HC up 에필로그 융합 조건 불일치".into());
+            }
+            let (sq, sr, inv) = (b.sumx_big, hc.up.s_row, b.hc_inv);
+            let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi, xo, tap];
             unsafe { self.pf.launch("pf_hc_mix_out_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
         } else {
             let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];

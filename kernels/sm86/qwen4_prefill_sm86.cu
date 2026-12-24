@@ -735,7 +735,7 @@ __device__ __forceinline__ void pf_hc_norm_rht_body(float* __restrict__ res, con
                    const uint16_t* __restrict__ inj_w, const uint32_t* __restrict__ sign_bits,
                    float* __restrict__ xn_out, uint16_t* __restrict__ xh_out, uint16_t* __restrict__ xl_out,
                    float* __restrict__ sumx_out, float* __restrict__ xr_out, float* __restrict__ inj_out,
-                   float* __restrict__ sx_out) {
+                   float* __restrict__ sx_out, float* __restrict__ inv_out) {
   __shared__ float sm[8192];
   __shared__ float sblk[2048];
   __shared__ float red[32 * 4];
@@ -743,7 +743,7 @@ __device__ __forceinline__ void pf_hc_norm_rht_body(float* __restrict__ res, con
   const int e0 = t * 8;
   const size_t r = blockIdx.y;
   res += r * 8192;
-  xn_out += r * 8192;
+  if (xn_out != nullptr) xn_out += r * 8192;
   int8_t* xq_out = reinterpret_cast<int8_t*>(xh_out) + r * 8192;
   xh_out += r * 8192;
   if (xl_out != nullptr) xl_out += r * 8192;
@@ -779,7 +779,8 @@ __device__ __forceinline__ void pf_hc_norm_rht_body(float* __restrict__ res, con
   float xn[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) xn[i] = x[i] * inv * (1.0f + gm[i]);
-  q4c_st8(xn_out + e0, xn);
+  if (xn_out != nullptr) q4c_st8(xn_out + e0, xn);
+  if (inv_out != nullptr && (t & 255) == 0) inv_out[r * 4 + g] = inv;
   if (inj_w != nullptr) {
     float p[4];
 #pragma unroll
@@ -883,7 +884,7 @@ pf_hc_norm_rht_f16(float* __restrict__ res, const float* __restrict__ pend_blk, 
                    float* __restrict__ xn_out, uint16_t* __restrict__ xh_out, uint16_t* __restrict__ xl_out,
                    float* __restrict__ sumx_out, float* __restrict__ xr_out, float* __restrict__ inj_out) {
   pf_hc_norm_rht_body<false>(res, pend_blk, pend_inj, pend_osign, hc_norm, inj_w, sign_bits, xn_out, xh_out, xl_out,
-                             sumx_out, xr_out, inj_out, nullptr);
+                             sumx_out, xr_out, inj_out, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(1024)
@@ -891,9 +892,11 @@ pf_hc_norm_rht_i8(float* __restrict__ res, const float* __restrict__ pend_blk, c
                   const uint32_t* __restrict__ pend_osign, const uint16_t* __restrict__ hc_norm,
                   const uint16_t* __restrict__ inj_w, const uint32_t* __restrict__ sign_bits,
                   float* __restrict__ xn_out, int8_t* __restrict__ xq_out, float* __restrict__ sx_out,
-                  float* __restrict__ sq_out, float* __restrict__ xr_out, float* __restrict__ inj_out) {
+                  float* __restrict__ sq_out, float* __restrict__ xr_out, float* __restrict__ inj_out,
+                  float* __restrict__ inv_out) {
+  // xn_out = null이면 xn을 쓰지 않고 그룹별 1/rms(inv_out [M][4])만 남긴다(pf_hc_mix_out_i8이 res에서 재계산).
   pf_hc_norm_rht_body<true>(res, pend_blk, pend_inj, pend_osign, hc_norm, inj_w, sign_bits, xn_out,
-                            reinterpret_cast<uint16_t*>(xq_out), nullptr, sq_out, xr_out, inj_out, sx_out);
+                            reinterpret_cast<uint16_t*>(xq_out), nullptr, sq_out, xr_out, inj_out, sx_out, inv_out);
 }
 
 // ───────────────────────────── MoE 그룹 GEMM v2: B 타일 smem cp.async 3단 파이프라인 ─────────────────────────────
@@ -1816,13 +1819,15 @@ pf_rht_out_i8(float* __restrict__ y, const uint32_t* __restrict__ sign_bits, con
 extern "C" __global__ void __launch_bounds__(1024)
 pf_hc_mix_out_i8(const int* __restrict__ gate_acc, const uint32_t* __restrict__ osign, const float* __restrict__ sx,
                  const float* __restrict__ sq, const __half* __restrict__ sr, float unit, float corr,
-                 const float* __restrict__ xn, const uint32_t* __restrict__ rot_sign, float* __restrict__ blk_in,
+                 const float* __restrict__ res, const float* __restrict__ inv, const uint16_t* __restrict__ hc_norm,
+                 const uint32_t* __restrict__ rot_sign, float* __restrict__ blk_in,
                  float* __restrict__ xrot, float* __restrict__ tap) {
+  // xn = res·inv[그룹]·(1 + hc_norm) 를 pf_hc_norm_rht_body와 같은 연산 순서로 재계산(비트 동일, xn f32 왕복 제거).
   __shared__ float sm[8192];
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const size_t r = blockIdx.y;
   gate_acc += r * 8192;
-  xn += r * 8192;
+  res += r * 8192;
   blk_in += r * 2048;
   if (xrot != nullptr) xrot += r * 2048;
   if (tap != nullptr) tap += r * 10240;
@@ -1831,7 +1836,14 @@ pf_hc_mix_out_i8(const int* __restrict__ gate_acc, const uint32_t* __restrict__ 
     const int c = warp + i * 32;
     float4 v = pf_epi4(*reinterpret_cast<const int4*>(gate_acc + c * 128 + lane * 4), sx, sq, sr, unit, corr, r, c * 128 + lane * 4);
     v = q4c_h128_out(v, osign, c * 128, lane);
-    const float4 n = q4c_ld4(xn + c * 128 + lane * 4);
+    const int e = c * 128 + lane * 4;
+    const float4 x = q4c_ld4(res + e);
+    const float iv = __ldg(inv + r * 4 + (c >> 4));
+    float4 n;
+    n.x = x.x * iv * (1.0f + q4c_bf16(hc_norm, e));
+    n.y = x.y * iv * (1.0f + q4c_bf16(hc_norm, e + 1));
+    n.z = x.z * iv * (1.0f + q4c_bf16(hc_norm, e + 2));
+    n.w = x.w * iv * (1.0f + q4c_bf16(hc_norm, e + 3));
     float4 o;
     o.x = q4c_sigmoid(v.x) * n.x;
     o.y = q4c_sigmoid(v.y) * n.y;
