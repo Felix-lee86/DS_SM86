@@ -158,6 +158,8 @@ pub struct ChunkPrefill<'e, 'd> {
     /// 호스트 입력 준비 스레드 수(`PF_HOST_THREADS`, 기본 min(available, 8)).
     host_threads: usize,
     moe2: bool,
+    /// INT8 MoE 워프당 16행 타일 수(1|2, `PF_MOE_RT`, 기본 2). 2면 B 프래그먼트·활성 타일 L2 재읽기가 절반이다.
+    moe_rt: usize,
     /// FITQ dense·MoE를 INT8 텐서코어(`mma.m16n8k32.s8`)로 실행(`PF_I8=0` 폴백: f16 경로).
     i8: bool,
     /// INT8 적용 구간 비트(1 = MoE, 2 = dense 투영, 4 = HC). `PF_I8_MASK`, 기본 7.
@@ -326,6 +328,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             acc16,
             host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
+            moe_rt: std::env::var("PF_MOE_RT").ok().and_then(|v| v.parse().ok()).filter(|v| *v == 1 || *v == 2).unwrap_or(2),
             i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
             i8_mask: std::env::var("PF_I8_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
@@ -810,7 +813,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let (n, k, gm) = (set.n as i32, set.k as i32, gu as i32);
             let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
             let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
-            return unsafe { self.pf.launch("pf_gemm_moe_i8", [(set.n / 64) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
+            let rt = if set.n % 128 == 0 { self.moe_rt } else { 1 };
+            let name = if rt == 2 { "pf_gemm_moe_i8r2" } else { "pf_gemm_moe_i8" };
+            return unsafe { self.pf.launch(name, [(set.n / (64 * rt)) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
         }
         let xl = self.lo(4, xl);
         let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());

@@ -1387,48 +1387,56 @@ __device__ __forceinline__ void pf_cpa4(void* sdst, const void* gsrc) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(sa), "l"(gsrc));
 }
 
-// 워프 1개 = 16행 타일 × nnt·8 토큰. 토큰 행 x 타일(s8)과 워프 가중치(FITQ 타일 원본 / P8 행)를 함께 cp.async NST단으로 smem에 올리고
-// 가중치는 smem에서 s8로 디코드한다(전역 지연이 청크 2개 앞서 숨겨짐). sA/sW는 호출 커널이 NST단 크기로 잡는다.
-template <int KIND>
-__device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, int rowtile, int K,
+// 워프 1개 = 16행 타일 RT개(32행이면 RT=2) × nnt·8 토큰. 토큰 행 x 타일(s8)과 워프 가중치(FITQ 타일 원본 / P8 행)를 함께 cp.async NST단으로
+// smem에 올리고 가중치는 smem에서 s8로 디코드한다(전역 지연이 청크 2개 앞서 숨겨짐). B(활성) 프래그먼트 LDS 한 번을 RT개 mma가 공유한다.
+// rowtile0 = 워프의 첫 16행 타일(연속 RT개). sA/sW는 호출 커널이 NST단 크기(sW는 4워프×RT×RW)로 잡는다.
+template <int KIND, int RT>
+__device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, int rowtile0, int K,
                                                 const int8_t* __restrict__ xq, const int* xrow_s, uint8_t* sA,
-                                                uint8_t* sW, int (&acc)[PF_NT][4], int nnt) {
+                                                uint8_t* sW, int (&acc)[RT][PF_NT][4], int nnt) {
   constexpr int NST = PfI8Cfg<KIND>::NST, RW = PfI8Cfg<KIND>::RW;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int nchunk = K / PF_KC8;
-  uint8_t* sWw = sW + warp * RW;
+  uint8_t* sWw = sW + warp * (RW * RT);
   const uint8_t* wbytes;
   int wstride = 0;  // FITQ: 청크당 바이트, P8: 행 길이
+  size_t rtstep;    // 다음 16행 타일까지 바이트
   if constexpr (KIND < PF_KIND_P8) {
     wstride = 8 * PfTier<KIND>::W * 4;
-    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile * (K >> 4) * PfTier<KIND>::W * 4;
+    rtstep = (size_t)(K >> 4) * PfTier<KIND>::W * 4;
+    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile0 * rtstep;
   } else {
     wstride = K;
-    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile * 16 * K;
+    rtstep = (size_t)16 * K;
+    wbytes = reinterpret_cast<const uint8_t*>(wptr) + (size_t)rowtile0 * rtstep;
   }
-  const bool al16 = ((reinterpret_cast<uintptr_t>(wbytes) | (uintptr_t)wstride) & 15) == 0;
+  const bool al16 = ((reinterpret_cast<uintptr_t>(wbytes) | (uintptr_t)wstride | (uintptr_t)rtstep) & 15) == 0;
   auto issue = [&](int c, int stage) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int idx = tid + 128 * i, r = idx >> 3, p = idx & 7;
       pf_cpa16(sA + stage * PF_RA8 + r * PF_KC8 + ((p ^ (2 * (r & 3))) << 4), xq + (size_t)xrow_s[r] * K + c * PF_KC8 + p * 16);
     }
-    uint8_t* dst = sWw + stage * (4 * RW);
-    if constexpr (KIND < PF_KIND_P8) {
-      const uint8_t* src = wbytes + (size_t)c * wstride;
-      if (al16) {
-        for (int i = lane; i < wstride / 16; i += 32) pf_cpa16(dst + i * 16, src + i * 16);
-      } else {
-        for (int i = lane; i < wstride / 4; i += 32) pf_cpa4(dst + i * 4, src + i * 4);
-      }
-    } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int idx = lane + 32 * i, r = idx >> 3, p = idx & 7;
-        const uint8_t* src = wbytes + (size_t)r * K + c * PF_KC8 + p * 16;
-        uint8_t* d = dst + r * PF_KC8 + ((p ^ (r & 7)) << 4);
-        if (al16) pf_cpa16(d, src);
-        else { pf_cpa4(d, src); pf_cpa4(d + 4, src + 4); pf_cpa4(d + 8, src + 8); pf_cpa4(d + 12, src + 12); }
+    for (int rr = 0; rr < RT; ++rr) {
+      uint8_t* dst = sWw + stage * (4 * RW * RT) + rr * RW;
+      const uint8_t* wb = wbytes + (size_t)rr * rtstep;
+      if constexpr (KIND < PF_KIND_P8) {
+        const uint8_t* src = wb + (size_t)c * wstride;
+        if (al16) {
+          for (int i = lane; i < wstride / 16; i += 32) pf_cpa16(dst + i * 16, src + i * 16);
+        } else {
+          for (int i = lane; i < wstride / 4; i += 32) pf_cpa4(dst + i * 4, src + i * 4);
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int idx = lane + 32 * i, r = idx >> 3, p = idx & 7;
+          const uint8_t* src = wb + (size_t)r * K + c * PF_KC8 + p * 16;
+          uint8_t* d = dst + r * PF_KC8 + ((p ^ (r & 7)) << 4);
+          if (al16) pf_cpa16(d, src);
+          else { pf_cpa4(d, src); pf_cpa4(d + 4, src + 4); pf_cpa4(d + 8, src + 8); pf_cpa4(d + 12, src + 12); }
+        }
       }
     }
   };
@@ -1447,30 +1455,35 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
     asm volatile("cp.async.commit_group;\n");
     const int stg = c % NST;
     const uint8_t* sb_ = sA + stg * PF_RA8;
-    const uint8_t* sw_ = sWw + stg * (4 * RW);
+    const uint8_t* sw_ = sWw + stg * (4 * RW * RT);
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-      uint32_t a0, a1, a2, a3;
-      if constexpr (KIND < PF_KIND_P8) {
-        typedef PfTier<KIND> TR;
-        const uint32_t* tile = reinterpret_cast<const uint32_t*>(sw_) + (2 * s) * TR::W;
-        a0 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sa));
-        a1 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sb));
-        a2 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sa));
-        a3 = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sb));
-      } else {
-        const int pa = (2 * s) ^ g, pb = (2 * s + 1) ^ g;  // 행 g, g+8 모두 (r & 7) = g
-        a0 = *reinterpret_cast<const uint32_t*>(sw_ + g * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
-        a1 = *reinterpret_cast<const uint32_t*>(sw_ + (g + 8) * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
-        a2 = *reinterpret_cast<const uint32_t*>(sw_ + g * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
-        a3 = *reinterpret_cast<const uint32_t*>(sw_ + (g + 8) * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
+      uint32_t a0[RT], a1[RT], a2[RT], a3[RT];
+#pragma unroll
+      for (int rr = 0; rr < RT; ++rr) {
+        const uint8_t* swr = sw_ + rr * RW;
+        if constexpr (KIND < PF_KIND_P8) {
+          typedef PfTier<KIND> TR;
+          const uint32_t* tile = reinterpret_cast<const uint32_t*>(swr) + (2 * s) * TR::W;
+          a0[rr] = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sa));
+          a1[rr] = pf_s8<KIND>(pf_decode_step_s<KIND>(tile, sb));
+          a2[rr] = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sa));
+          a3[rr] = pf_s8<KIND>(pf_decode_step_s<KIND>(tile + TR::W, sb));
+        } else {
+          const int pa = (2 * s) ^ g, pb = (2 * s + 1) ^ g;  // 행 g, g+8 모두 (r & 7) = g
+          a0[rr] = *reinterpret_cast<const uint32_t*>(swr + g * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
+          a1[rr] = *reinterpret_cast<const uint32_t*>(swr + (g + 8) * PF_KC8 + (pa << 4) + 4 * t) ^ 0x80808080u;
+          a2[rr] = *reinterpret_cast<const uint32_t*>(swr + g * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
+          a3[rr] = *reinterpret_cast<const uint32_t*>(swr + (g + 8) * PF_KC8 + (pb << 4) + 4 * t) ^ 0x80808080u;
+        }
       }
 #pragma unroll
       for (int nt = 0; nt < PF_NT; ++nt) {
         if (nt < nnt) {
           const int r = nt * 8 + g, p = (2 * s + (t >> 1)) ^ (2 * (r & 3));
           const uint2 b = *reinterpret_cast<const uint2*>(sb_ + r * PF_KC8 + (p << 4) + 8 * (t & 1));
-          pf_mma_s8(acc[nt], a0, a1, a2, a3, b.x, b.y);
+#pragma unroll
+          for (int rr = 0; rr < RT; ++rr) pf_mma_s8(acc[rr][nt], a0[rr], a1[rr], a2[rr], a3[rr], b.x, b.y);
         }
       }
     }
@@ -1479,28 +1492,31 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
 }
 
 // y[out_s[i]·N + 행] = sx[xrow]·unit·s_row[행]·(acc + corr·sq[xrow]).
-template <int KIND>
-__device__ __forceinline__ void pf_store_i8(const int (&acc)[PF_NT][4], int rowtile, int N, float* __restrict__ y,
+template <int KIND, int RT>
+__device__ __forceinline__ void pf_store_i8(const int (&acc)[RT][PF_NT][4], int rowtile0, int N, float* __restrict__ y,
                                             const int* xrow_s, const int* out_s, int cnt, const float* __restrict__ sx,
                                             const float* __restrict__ sq, const __half* __restrict__ s_row, float unit) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const int ra = rowtile * 16 + g, rb = ra + 8;
   const float corr = pf_i8_corr<KIND>();
-  const float sa = unit * __half2float(__ldg(s_row + ra)), sb = unit * __half2float(__ldg(s_row + rb));
   const int nnt = (cnt + 7) >> 3;
 #pragma unroll
-  for (int nt = 0; nt < PF_NT; ++nt) {
-    if (nt < nnt) {
+  for (int rr = 0; rr < RT; ++rr) {
+    const int ra = (rowtile0 + rr) * 16 + g, rb = ra + 8;
+    const float sa = unit * __half2float(__ldg(s_row + ra)), sb = unit * __half2float(__ldg(s_row + rb));
 #pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        const int i = nt * 8 + 2 * t + c;
-        if (i < cnt) {
-          const int xr = xrow_s[i];
-          const float xs = __ldg(sx + xr);
-          const float cq = (corr != 0.f) ? corr * __ldg(sq + xr) : 0.f;
-          const size_t o = (size_t)out_s[i] * N;
-          y[o + ra] = ((float)acc[nt][c] + cq) * (xs * sa);
-          y[o + rb] = ((float)acc[nt][2 + c] + cq) * (xs * sb);
+    for (int nt = 0; nt < PF_NT; ++nt) {
+      if (nt < nnt) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int i = nt * 8 + 2 * t + c;
+          if (i < cnt) {
+            const int xr = xrow_s[i];
+            const float xs = __ldg(sx + xr);
+            const float cq = (corr != 0.f) ? corr * __ldg(sq + xr) : 0.f;
+            const size_t o = (size_t)out_s[i] * N;
+            y[o + ra] = ((float)acc[rr][nt][c] + cq) * (xs * sa);
+            y[o + rb] = ((float)acc[rr][nt][2 + c] + cq) * (xs * sb);
+          }
         }
       }
     }
@@ -1521,10 +1537,10 @@ __device__ __forceinline__ void pf_store_i8(const int (&acc)[PF_NT][4], int rowt
     for (int i = threadIdx.x; i < PF_TB; i += 128) xrow_s[i] = m0 + min(i, cnt - 1);                            \
     __syncthreads();                                                                                            \
     const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);                                                    \
-    int acc[PF_NT][4];                                                                                          \
-    _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0; }   \
-    pf_warp_gemm_i8<KIND>(w, rowtile, K, xq, xrow_s, sA, sW, acc, (cnt + 7) >> 3);                              \
-    pf_store_i8<KIND>(acc, rowtile, N, y, xrow_s, xrow_s, cnt, sx, sq, sr, unit);                               \
+    int acc[1][PF_NT][4];                                                                                       \
+    _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[0][a][0] = acc[0][a][1] = acc[0][a][2] = acc[0][a][3] = 0; } \
+    pf_warp_gemm_i8<KIND, 1>(w, rowtile, K, xq, xrow_s, sA, sW, acc, (cnt + 7) >> 3);                           \
+    pf_store_i8<KIND, 1>(acc, rowtile, N, y, xrow_s, xrow_s, cnt, sx, sq, sr, unit);                            \
   }
 PF_DENSE_I8(0, t2)
 PF_DENSE_I8(1, t2p5)
@@ -1535,46 +1551,54 @@ PF_DENSE_I8(5, t5)
 PF_DENSE_I8(6, t6)
 PF_DENSE_I8(7, p8)
 
-// MoE 그룹 INT8 GEMM(pf_gemm_moe2와 같은 작업 목록·행 규약). grid = (N/64, 최대 작업 수), block = 128.
-extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
-    const int8_t* __restrict__ xq, const float* __restrict__ sx, const float* __restrict__ sq,
-    const uint64_t* __restrict__ tb_streams, const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier,
-    const float* __restrict__ tb_unit, const int4* __restrict__ wl, const int* __restrict__ nwl,
-    const int* __restrict__ sorted_slot, float* __restrict__ y, int N, int K, int gu_mode) {
-  __shared__ int xrow_s[PF_TB];
-  __shared__ int out_s[PF_TB];
-  __shared__ __align__(16) uint8_t sA[PF_I8_NST * PF_RA8];
-  __shared__ __align__(16) uint8_t sW[PF_I8_NST * 4 * 1536];
-  const int w = blockIdx.y;
-  if (w >= *nwl) return;
-  const int4 it = wl[w];
-  const int e = it.x, cnt = it.z;
-  for (int i = threadIdx.x; i < PF_TB; i += 128) {
-    const int slot = sorted_slot[it.y + min(i, cnt - 1)];
-    xrow_s[i] = gu_mode ? (slot >> 3) : slot;
-    out_s[i] = slot;
+// MoE 그룹 INT8 GEMM(pf_gemm_moe2와 같은 작업 목록·행 규약). 워프당 16행 타일 RT개 → CTA = 64·RT행.
+// grid = (N/(64·RT), 최대 작업 수), block = 128. RT=2는 B 프래그먼트·활성 타일 L2 재읽기를 절반으로 줄인다.
+#define PF_MOE_I8(NAME, RT, MINB)                                                                                    \
+  extern "C" __global__ void __launch_bounds__(128, MINB) NAME(                                                      \
+      const int8_t* __restrict__ xq, const float* __restrict__ sx, const float* __restrict__ sq,                     \
+      const uint64_t* __restrict__ tb_streams, const uint64_t* __restrict__ tb_srow,                                 \
+      const uint32_t* __restrict__ tb_tier, const float* __restrict__ tb_unit, const int4* __restrict__ wl,          \
+      const int* __restrict__ nwl, const int* __restrict__ sorted_slot, float* __restrict__ y, int N, int K,         \
+      int gu_mode) {                                                                                                 \
+    __shared__ int xrow_s[PF_TB];                                                                                    \
+    __shared__ int out_s[PF_TB];                                                                                     \
+    __shared__ __align__(16) uint8_t sA[PF_I8_NST * PF_RA8];                                                         \
+    __shared__ __align__(16) uint8_t sW[PF_I8_NST * 4 * RT * 1536];                                                  \
+    const int w = blockIdx.y;                                                                                        \
+    if (w >= *nwl) return;                                                                                           \
+    const int4 it = wl[w];                                                                                           \
+    const int e = it.x, cnt = it.z;                                                                                  \
+    for (int i = threadIdx.x; i < PF_TB; i += 128) {                                                                 \
+      const int slot = sorted_slot[it.y + min(i, cnt - 1)];                                                          \
+      xrow_s[i] = gu_mode ? (slot >> 3) : slot;                                                                      \
+      out_s[i] = slot;                                                                                               \
+    }                                                                                                                \
+    __syncthreads();                                                                                                 \
+    const int rowtile = (blockIdx.x * 4 + (threadIdx.x >> 5)) * RT;                                                  \
+    const int nnt = (cnt + 7) >> 3;                                                                                  \
+    int acc[RT][PF_NT][4];                                                                                           \
+    _Pragma("unroll") for (int r = 0; r < RT; ++r)                                                                   \
+    _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[r][a][0] = acc[r][a][1] = acc[r][a][2] = acc[r][a][3] = 0; } \
+    const void* wp = reinterpret_cast<const void*>(tb_streams[e]);                                                   \
+    const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);                                                  \
+    const float unit = tb_unit[e];                                                                                   \
+    switch (tb_tier[e]) {                                                                                            \
+      PF_MOEI8_CASE(0, RT) PF_MOEI8_CASE(1, RT) PF_MOEI8_CASE(2, RT) PF_MOEI8_CASE(3, RT) PF_MOEI8_CASE(4, RT)       \
+      PF_MOEI8_CASE(5, RT)                                                                                           \
+      default:                                                                                                       \
+        pf_warp_gemm_i8<6, RT>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);                                        \
+        pf_store_i8<6, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);                                \
+        break;                                                                                                       \
+    }                                                                                                                \
   }
-  __syncthreads();
-  const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);
-  const int nnt = (cnt + 7) >> 3;
-  int acc[PF_NT][4];
-#pragma unroll
-  for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0; }
-  const void* wp = reinterpret_cast<const void*>(tb_streams[e]);
-  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
-  const float unit = tb_unit[e];
-#define PF_MOEI8_CASE(T)                                                          \
-  case T:                                                                         \
-    pf_warp_gemm_i8<T>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);                 \
-    pf_store_i8<T>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);     \
+#define PF_MOEI8_CASE(T, RT)                                                       \
+  case T:                                                                          \
+    pf_warp_gemm_i8<T, RT>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);          \
+    pf_store_i8<T, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);  \
     break;
-  switch (tb_tier[e]) {
-    PF_MOEI8_CASE(0) PF_MOEI8_CASE(1) PF_MOEI8_CASE(2) PF_MOEI8_CASE(3) PF_MOEI8_CASE(4) PF_MOEI8_CASE(5)
-    default: pf_warp_gemm_i8<6>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);
-             pf_store_i8<6>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit); break;
-  }
+PF_MOE_I8(pf_gemm_moe_i8, 1, 1)
+PF_MOE_I8(pf_gemm_moe_i8r2, 2, 1)
 #undef PF_MOEI8_CASE
-}
 
 // ───────────────────────────── 어텐션 v2: QKᵀ·PV 모두 텐서코어(GQA 8헤드, 청크당 배리어 1회) ─────────────────────────────
 // 블록 = (KV 헤드 kh, 쿼리 행), 워프 4개. 키 64개 청크마다:
@@ -1965,8 +1989,8 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
       const int r = ti + 16 * i, cl = si + 16 * j;
       // A[t=r][s=cl] (s<t)
       sAT[cl][r] = (cl < r) ? sb[r] * expf(sg[r] - sg[cl]) * kk[i][j] : 0.f;
-      // Aqkᵀ[s=r][t=cl] (s≤t)
-      aq[r * PF_WC + cl] = (r <= cl) ? expf(sg[cl] - sg[r]) * kq[i][j] : 0.f;
+      // Aqk[t=cl][s=r] (s≤t)
+      aq[cl * PF_WC + r] = (r <= cl) ? expf(sg[cl] - sg[r]) * kq[i][j] : 0.f;  // [t=cl][s=r]
     }
   }
   __syncthreads();
@@ -2003,27 +2027,69 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
   if (tid < tn) gl[(size_t)h * MS + m0 + tid] = sg[tid];
 }
 
-// K2. 블록 = (헤드 h, v 32열 조각 vs) → 상태 Sᵀ[128 k][32 v]를 smem에 두고 서브청크를 순차 처리. grid = 128, block = 256.
-// 스레드 타일: rg = tid>>3 (행 4개), vg = tid&7 (v 4개). 서브청크당 스테이지 7개(0-3: [W;Q] k조각, 4: Aqkᵀ, 5-6: K 32행)를
-// smem에 올리는데, 다음 스테이지의 전역 로드를 현재 스테이지 계산 전에 레지스터로 발행해 지연을 숨긴다.
+// K2(TF32 텐서코어). 블록 = (헤드 h, v 32열 조각 vs), 워프 8개. 서브청크마다 상태 S[v][k](32×128)를 워프별 f32 누산 레지스터에 두고
+//   AB : [W;Q·e^g](128행) · Sᵀ  → 워프 w = 행 타일 w(16행) × v 타일 4개 × k 16스텝(m16n8k8 tf32). w<4: U = Ũ − (W Sᵀ) → sUT[v][t], w≥4: O 누산 시작.
+//   C  : O += Aqk(t,s) · U (워프 4-7, s ≤ 타일 끝까지 인과 스텝만)
+//   D  : S = e^{g_C} S + Uᵀ · (K·e^{g_C−g_t})  (전 워프, 워프 w = k 열 16개 × v 타일 2개 × t 8스텝)
+// 피연산자는 smem에 쓰는 시점에 cvt.rna.tf32로 반올림(mma는 하위 13비트 무시). S 원본은 f32 레지스터라 반올림 오차가 누적되지 않는다.
+// smem 배치(전부 k-연속 + 행 stride ≡ 4/8 mod 32 → 프래그먼트 LDS 무충돌): sS[v][132], sX[128][36] | Aqk[64][68] | K[32][136], sUT[v][68].
+__device__ __forceinline__ uint32_t pf_tf32(float x) {
+  uint32_t r;
+  asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(x));
+  return r;
+}
+__device__ __forceinline__ void pf_mma_tf32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float4 pf_tf32x4(float4 v, float sc) {
+  float4 r;
+  r.x = __uint_as_float(pf_tf32(v.x * sc));
+  r.y = __uint_as_float(pf_tf32(v.y * sc));
+  r.z = __uint_as_float(pf_tf32(v.z * sc));
+  r.w = __uint_as_float(pf_tf32(v.w * sc));
+  return r;
+}
 extern "C" __global__ void __launch_bounds__(256)
 pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const float* __restrict__ wt,
              const float* __restrict__ aqk, const float* __restrict__ gl, float* __restrict__ S,
              float* __restrict__ o_out, int M, int MS) {
-  __shared__ __align__(16) float sST[128][36];
-  __shared__ __align__(16) float sX[32 * 132];
-  __shared__ __align__(16) float sU[PF_WC][36];
+  __shared__ __align__(16) float sS[32 * 132];
+  __shared__ __align__(16) float sX[128 * 36];
+  __shared__ __align__(16) float sUT[32 * 68];
   __shared__ float sg[PF_WC];
   const int h = blockIdx.x >> 2, vs = blockIdx.x & 3, kh = h >> 1, tid = threadIdx.x;
-  const int vg = tid & 7, rg = tid >> 3;
+  const int lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   float* Sh = S + (size_t)h * 16384;
-  for (int i = tid; i < 4096; i += 256) {
-    const int k = i >> 5, v = i & 31;
-    sST[k][v] = Sh[(k >> 2) * 512 + (vs * 32 + v) * 4 + (k & 3)];
-  }
+  // 상태 레지스터: S[mt][nt2][4] = (v = mt·16 + g(+8), k = 16·warp + nt2·8 + 2t(+1))
+  float sr[2][2][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int n2 = 0; n2 < 2; ++n2) {
+      const int k = 16 * warp + n2 * 8 + 2 * t;
+      const int va = vs * 32 + mt * 16 + g, vb = va + 8;
+      const float2 x0 = *reinterpret_cast<const float2*>(Sh + (k >> 2) * 512 + va * 4 + (k & 3));
+      const float2 x1 = *reinterpret_cast<const float2*>(Sh + (k >> 2) * 512 + vb * 4 + (k & 3));
+      sr[mt][n2][0] = x0.x; sr[mt][n2][1] = x0.y; sr[mt][n2][2] = x1.x; sr[mt][n2][3] = x1.y;
+    }
+  auto write_sS = [&]() {
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+      for (int n2 = 0; n2 < 2; ++n2) {
+        const int k = 16 * warp + n2 * 8 + 2 * t, va = mt * 16 + g;
+        *reinterpret_cast<float2*>(&sS[va * 132 + k]) = make_float2(__uint_as_float(pf_tf32(sr[mt][n2][0])), __uint_as_float(pf_tf32(sr[mt][n2][1])));
+        *reinterpret_cast<float2*>(&sS[(va + 8) * 132 + k]) = make_float2(__uint_as_float(pf_tf32(sr[mt][n2][2])), __uint_as_float(pf_tf32(sr[mt][n2][3])));
+      }
+  };
+  write_sS();
   const int nch = (M + PF_WC - 1) / PF_WC;
   const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
-  float4 pre[4], uu[4];
+  float4 pre[4];
+  float2 uu[2][4];
   float gpre = 0.f;
   auto fetch = [&](int c, int j) {
     const int m0 = c * PF_WC, tn = min(PF_WC, M - m0);
@@ -2037,144 +2103,144 @@ pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const f
       } else if (j == 4) {
         pre[i] = reinterpret_cast<const float4*>(aqk + ((size_t)h * nch + c) * (PF_WC * PF_WC))[idx];
       } else {
-        const int r = idx >> 5, k4 = idx & 31, t = (j - 5) * 32 + r;
-        pre[i] = t < tn ? *reinterpret_cast<const float4*>(cv + (size_t)(m0 + t) * 8192 + 2048 + kh * 128 + k4 * 4) : z4;
+        const int r = idx >> 5, k4 = idx & 31, tt = (j - 5) * 32 + r;
+        pre[i] = tt < tn ? *reinterpret_cast<const float4*>(cv + (size_t)(m0 + tt) * 8192 + 2048 + kh * 128 + k4 * 4) : z4;
       }
     }
     if (j == 0) {
+      if (warp < 4) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int t = rg * 4 + i;
-        uu[i] = (rg < 16 && t < tn) ? *reinterpret_cast<const float4*>(ut + ((size_t)h * MS + m0 + t) * 128 + vs * 32 + vg * 4) : z4;
+        for (int rr = 0; rr < 2; ++rr)
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            const int tr = 16 * warp + g + 8 * rr;
+            uu[rr][nt] = tr < tn ? *reinterpret_cast<const float2*>(ut + ((size_t)h * MS + m0 + tr) * 128 + vs * 32 + nt * 8 + 2 * t) : make_float2(0.f, 0.f);
+          }
       }
       gpre = tid < tn ? gl[(size_t)h * MS + m0 + tid] : 0.f;
     }
   };
-  auto stash = [&](int j) {
+  auto stash = [&](int j, int tn) {
+    const float gC = sg[tn - 1];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int idx = tid + 256 * i;
       if (j < 4) {
         const int r = idx >> 3, k4 = idx & 7;
-        sX[(k4 * 4 + 0) * 132 + r] = pre[i].x;
-        sX[(k4 * 4 + 1) * 132 + r] = pre[i].y;
-        sX[(k4 * 4 + 2) * 132 + r] = pre[i].z;
-        sX[(k4 * 4 + 3) * 132 + r] = pre[i].w;
+        const float sc = r >= PF_WC ? expf(sg[r - PF_WC]) : 1.f;
+        *reinterpret_cast<float4*>(&sX[r * 36 + k4 * 4]) = pf_tf32x4(pre[i], sc);
       } else if (j == 4) {
-        reinterpret_cast<float4*>(sX)[idx] = pre[i];
+        *reinterpret_cast<float4*>(&sX[(idx >> 4) * 68 + (idx & 15) * 4]) = pf_tf32x4(pre[i], 1.f);
       } else {
-        const int r = idx >> 5, k4 = idx & 31;
-        *reinterpret_cast<float4*>(&sX[r * 132 + k4 * 4]) = pre[i];
+        const int r = idx >> 5, k4 = idx & 31, tt = (j - 5) * 32 + r;
+        const float sc = tt < tn ? expf(gC - sg[tt]) : 0.f;
+        *reinterpret_cast<float4*>(&sX[r * 136 + k4 * 4]) = pf_tf32x4(pre[i], sc);
       }
     }
   };
   fetch(0, 0);
   for (int c = 0; c < nch; ++c) {
     const int m0 = c * PF_WC, tn = min(PF_WC, M - m0);
-    // ── A/B: [W; Q] (128행) · Sᵀ → 행 0..63 = W S₀ᵀ, 64..127 = Q S₀ᵀ
+    __syncthreads();
+    if (tid < PF_WC) sg[tid] = gpre;
+    __syncthreads();
+    // ── AB
     float acc[4][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-      for (int jj = 0; jj < 4; ++jj) acc[i][jj] = 0.f;
-    float4 uc[4];
+    for (int nt = 0; nt < 4; ++nt) { acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f; }
     for (int ks = 0; ks < 4; ++ks) {
-      __syncthreads();
-      stash(ks);
-      if (ks == 0) {
-        if (tid < PF_WC) sg[tid] = gpre;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) uc[i] = uu[i];
-      }
+      if (ks > 0) __syncthreads();
+      stash(ks, tn);
       __syncthreads();
       fetch(c, ks + 1);
-#pragma unroll 8
-      for (int kk = 0; kk < 32; ++kk) {
-        const float4 a = *reinterpret_cast<const float4*>(&sX[kk * 132 + rg * 4]);
-        const float4 s = *reinterpret_cast<const float4*>(&sST[ks * 32 + kk][vg * 4]);
-        const float av[4] = {a.x, a.y, a.z, a.w}, sv[4] = {s.x, s.y, s.z, s.w};
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+      for (int k8 = 0; k8 < 4; ++k8) {
+        const int kk = k8 * 8;
+        const uint32_t a0 = __float_as_uint(sX[(16 * warp + g) * 36 + kk + t]), a1 = __float_as_uint(sX[(16 * warp + g + 8) * 36 + kk + t]);
+        const uint32_t a2 = __float_as_uint(sX[(16 * warp + g) * 36 + kk + t + 4]), a3 = __float_as_uint(sX[(16 * warp + g + 8) * 36 + kk + t + 4]);
 #pragma unroll
-          for (int jj = 0; jj < 4; ++jj) acc[i][jj] = fmaf(av[i], sv[jj], acc[i][jj]);
+        for (int nt = 0; nt < 4; ++nt) {
+          const float* bp = &sS[(nt * 8 + g) * 132 + ks * 32 + kk + t];
+          pf_mma_tf32(acc[nt], a0, a1, a2, a3, __float_as_uint(bp[0]), __float_as_uint(bp[4]));
+        }
       }
     }
-    if (rg < 16) {
+    if (warp < 4) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i)
-        *reinterpret_cast<float4*>(&sU[rg * 4 + i][vg * 4]) =
-            make_float4(uc[i].x - acc[i][0], uc[i].y - acc[i][1], uc[i].z - acc[i][2], uc[i].w - acc[i][3]);
-    } else {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float gm = expf(sg[(rg - 16) * 4 + i]);
-#pragma unroll
-        for (int jj = 0; jj < 4; ++jj) acc[i][jj] *= gm;
+      for (int nt = 0; nt < 4; ++nt) {
+        const int v = nt * 8 + 2 * t, tr = 16 * warp + g;
+        sUT[v * 68 + tr] = __uint_as_float(pf_tf32(uu[0][nt].x - acc[nt][0]));
+        sUT[(v + 1) * 68 + tr] = __uint_as_float(pf_tf32(uu[0][nt].y - acc[nt][1]));
+        sUT[v * 68 + tr + 8] = __uint_as_float(pf_tf32(uu[1][nt].x - acc[nt][2]));
+        sUT[(v + 1) * 68 + tr + 8] = __uint_as_float(pf_tf32(uu[1][nt].y - acc[nt][3]));
       }
     }
     __syncthreads();
-    // ── C: O += Aqk·U (Aqkᵀ [64 s][64 t]를 sX에)
-    stash(4);
+    // ── C: O += Aqk·U (warp 4..7: 행 타일 mt = warp−4)
+    stash(4, tn);
     __syncthreads();
     fetch(c, 5);
-    if (rg >= 16) {
-      const int t0 = (rg - 16) * 4;
-      const int smax = min(t0 + 4, tn);
-      for (int s = 0; s < smax; ++s) {
-        const float4 a = *reinterpret_cast<const float4*>(&sX[s * PF_WC + t0]);
-        const float4 u = *reinterpret_cast<const float4*>(&sU[s][vg * 4]);
-        const float av[4] = {a.x, a.y, a.z, a.w}, uv[4] = {u.x, u.y, u.z, u.w};
+    if (warp >= 4) {
+      const int mt = warp - 4;
+      for (int s8 = 0; s8 < 2 * mt + 2; ++s8) {
+        const int s0 = s8 * 8;
+        const uint32_t a0 = __float_as_uint(sX[(16 * mt + g) * 68 + s0 + t]), a1 = __float_as_uint(sX[(16 * mt + g + 8) * 68 + s0 + t]);
+        const uint32_t a2 = __float_as_uint(sX[(16 * mt + g) * 68 + s0 + t + 4]), a3 = __float_as_uint(sX[(16 * mt + g + 8) * 68 + s0 + t + 4]);
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-#pragma unroll
-          for (int jj = 0; jj < 4; ++jj) acc[i][jj] = fmaf(av[i], uv[jj], acc[i][jj]);
+        for (int nt = 0; nt < 4; ++nt) {
+          const float* bp = &sUT[(nt * 8 + g) * 68 + s0 + t];
+          pf_mma_tf32(acc[nt], a0, a1, a2, a3, __float_as_uint(bp[0]), __float_as_uint(bp[4]));
+        }
       }
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int t = t0 + i;
-        if (t < tn)
-          *reinterpret_cast<float4*>(o_out + (size_t)(m0 + t) * 4096 + h * 128 + vs * 32 + vg * 4) =
-              make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+      for (int nt = 0; nt < 4; ++nt) {
+        const int tr = 16 * mt + g, v = nt * 8 + 2 * t;
+        if (tr < tn) *reinterpret_cast<float2*>(o_out + (size_t)(m0 + tr) * 4096 + h * 128 + vs * 32 + v) = make_float2(acc[nt][0], acc[nt][1]);
+        if (tr + 8 < tn) *reinterpret_cast<float2*>(o_out + (size_t)(m0 + tr + 8) * 4096 + h * 128 + vs * 32 + v) = make_float2(acc[nt][2], acc[nt][3]);
       }
     }
     __syncthreads();
-    // ── D: S_C = γ_C S₀ + Uᵀ diag(e^{g_C−g_t}) K
-    const float gC = sg[tn - 1];
-    for (int i = tid; i < PF_WC * 32; i += 256) {
-      const int t = i >> 5, v = i & 31;
-      sU[t][v] *= (t < tn) ? expf(gC - sg[t]) : 0.f;
-    }
-    float d[4][4];
+    // ── D: S = e^{g_C} S + Uᵀ (K e^{g_C−g_t})
+    const float eg = expf(sg[tn - 1]);
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-      for (int jj = 0; jj < 4; ++jj) d[i][jj] = 0.f;
+      for (int n2 = 0; n2 < 2; ++n2)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) sr[mt][n2][e] *= eg;
     for (int ts = 0; ts < 2; ++ts) {
-      __syncthreads();
-      stash(5 + ts);
+      if (ts > 0) __syncthreads();
+      stash(5 + ts, tn);
       __syncthreads();
       if (ts == 0) fetch(c, 6);
       else if (c + 1 < nch) fetch(c + 1, 0);
-#pragma unroll 8
-      for (int r = 0; r < 32; ++r) {
-        const float4 kv = *reinterpret_cast<const float4*>(&sX[r * 132 + rg * 4]);
-        const float4 u = *reinterpret_cast<const float4*>(&sU[ts * 32 + r][vg * 4]);
-        const float kvv[4] = {kv.x, kv.y, kv.z, kv.w}, uv[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+      for (int k8 = 0; k8 < 4; ++k8) {
+        const int t0 = ts * 32 + k8 * 8;
+        uint32_t b0[2], b1[2];
 #pragma unroll
-          for (int jj = 0; jj < 4; ++jj) d[i][jj] = fmaf(kvv[i], uv[jj], d[i][jj]);
+        for (int n2 = 0; n2 < 2; ++n2) {
+          b0[n2] = __float_as_uint(sX[(k8 * 8 + t) * 136 + 16 * warp + n2 * 8 + g]);
+          b1[n2] = __float_as_uint(sX[(k8 * 8 + t + 4) * 136 + 16 * warp + n2 * 8 + g]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          const uint32_t a0 = __float_as_uint(sUT[(mt * 16 + g) * 68 + t0 + t]), a1 = __float_as_uint(sUT[(mt * 16 + g + 8) * 68 + t0 + t]);
+          const uint32_t a2 = __float_as_uint(sUT[(mt * 16 + g) * 68 + t0 + t + 4]), a3 = __float_as_uint(sUT[(mt * 16 + g + 8) * 68 + t0 + t + 4]);
+#pragma unroll
+          for (int n2 = 0; n2 < 2; ++n2) pf_mma_tf32(sr[mt][n2], a0, a1, a2, a3, b0[n2], b1[n2]);
+        }
       }
     }
-    const float eg = expf(gC);
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-      for (int jj = 0; jj < 4; ++jj) sST[rg * 4 + i][vg * 4 + jj] = fmaf(eg, sST[rg * 4 + i][vg * 4 + jj], d[i][jj]);
+    write_sS();
   }
-  __syncthreads();
-  for (int i = tid; i < 4096; i += 256) {
-    const int k = i >> 5, v = i & 31;
-    Sh[(k >> 2) * 512 + (vs * 32 + v) * 4 + (k & 3)] = sST[k][v];
-  }
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int n2 = 0; n2 < 2; ++n2) {
+      const int k = 16 * warp + n2 * 8 + 2 * t;
+      const int va = vs * 32 + mt * 16 + g, vb = va + 8;
+      *reinterpret_cast<float2*>(Sh + (k >> 2) * 512 + va * 4 + (k & 3)) = make_float2(sr[mt][n2][0], sr[mt][n2][1]);
+      *reinterpret_cast<float2*>(Sh + (k >> 2) * 512 + vb * 4 + (k & 3)) = make_float2(sr[mt][n2][2], sr[mt][n2][3]);
+    }
 }
