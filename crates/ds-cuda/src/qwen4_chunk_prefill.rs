@@ -125,6 +125,7 @@ pub struct ChunkPrefill<'e, 'd> {
     cb: Option<CublasF16>,
     moe2: bool,
     attn_tc: bool,
+    score_tc: bool,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -259,6 +260,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             cb,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
+            score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
     }
@@ -498,8 +500,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     let qsb = b.qidx + (r0 * 512 * 4) as u64;
                     let msb = b.meta + (4 * (1 + sb)) as u64;
                     let sc = b.scores;
-                    let mut p = kargs![qsb, bk, msb, sc, stride];
-                    unsafe { self.qk.launch("qwen4_qsa_score_f32", [gx, rows as u32, 1], 256, 0, st, &mut p)? };
+                    if self.score_tc {
+                        let rws = rows as i32;
+                        let mut p = kargs![qsb, bk, msb, sc, stride, rws];
+                        unsafe { self.pf.launch("pf_qsa_score_tc", [gx, rows.div_ceil(16) as u32, 1], 128, 0, st, &mut p)? };
+                    } else {
+                        let mut p = kargs![qsb, bk, msb, sc, stride];
+                        unsafe { self.qk.launch("qwen4_qsa_score_f32", [gx, rows as u32, 1], 256, 0, st, &mut p)? };
+                    }
                     let ssb = b.sel + (r0 * 512 * 4) as u64;
                     let mut p = kargs![sc, msb, ssb, stride];
                     unsafe { self.qk.launch("qwen4_qsa_select_f32", [rows as u32, 1, 1], 1024, 0, st, &mut p)? };

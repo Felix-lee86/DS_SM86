@@ -864,3 +864,93 @@ pf_attn_tc(const float* __restrict__ q_in, const float* __restrict__ g_in, const
     out[h * 256 + d + 1] = acc[h][1] * inv * q4c_sigmoid(g_in[h * 256 + d + 1]);
   }
 }
+
+// ───────────────────────────── QSA 블록 점수(쿼리 16개 타일 · 텐서코어) ─────────────────────────────
+// score[q][b] = Σ_h relu(q_idx[q][h]·blk_k[b]) / √128 (h = 0..3). 기존 커널은 쿼리마다 블록 키 전체(256K에서 32 MiB)를 다시 읽었다.
+// CTA = 쿼리 16개 × 블록 64개. A = (쿼리 4개 × 헤드 4 = 16행) 4타일, B = 블록 키 8개/타일. hi/lo f16 3회 mma(hh, hl, lh)로 ~22비트 정밀.
+// 헤드 합산은 레인 xor 4, 8. 가시 블록(b < (p+1)>>2)만 기록. grid = (ceil(max_blocks/64), ceil(rows/16)), block = 128.
+#define PF_QS 144  // smem 행 길이(halves)
+extern "C" __global__ void __launch_bounds__(128)
+pf_qsa_score_tc(const float* __restrict__ qidx, const float* __restrict__ blkk, const int* __restrict__ meta,
+                float* __restrict__ scores, int stride, int rows) {
+  __shared__ __align__(16) uint16_t sQh[64 * PF_QS];
+  __shared__ __align__(16) uint16_t sQl[64 * PF_QS];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int q0 = blockIdx.y * 16, base = blockIdx.x * 64;
+  const int pbase = meta[0] + q0;
+  const int plast = pbase + min(15, rows - 1 - q0);
+  if (plast + 1 <= 2051) return;
+  const int nvis_max = (plast + 1) >> 2;
+  if (base >= nvis_max) return;
+  for (int i = 0; i < 16; ++i) {
+    const int idx = tid + 128 * i, r = idx >> 5, c4 = idx & 31;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (q0 + (r >> 2) < rows) v = __ldg(reinterpret_cast<const float4*>(qidx + (size_t)q0 * 512 + (size_t)r * 128 + c4 * 4));
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    const __half2 la = __floats2half2_rn(v.x - fa.x, v.y - fa.y), lb = __floats2half2_rn(v.z - fb.x, v.w - fb.y);
+    *reinterpret_cast<uint2*>(&sQh[r * PF_QS + c4 * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+    *reinterpret_cast<uint2*>(&sQl[r * PF_QS + c4 * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&la), *reinterpret_cast<const uint32_t*>(&lb));
+  }
+  uint32_t bh[2][8][2], bl[2][8][2];
+#pragma unroll
+  for (int n = 0; n < 2; ++n) {
+    const int b = base + warp * 16 + n * 8 + g;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (b < nvis_max) v = __ldg(reinterpret_cast<const float4*>(blkk + (size_t)b * 128 + k * 16 + 4 * t));
+      const __half2 a = __floats2half2_rn(v.x, v.y), c = __floats2half2_rn(v.z, v.w);
+      const float2 fa = __half22float2(a), fc = __half22float2(c);
+      const __half2 la = __floats2half2_rn(v.x - fa.x, v.y - fa.y), lc = __floats2half2_rn(v.z - fc.x, v.w - fc.y);
+      bh[n][k][0] = *reinterpret_cast<const uint32_t*>(&a);
+      bh[n][k][1] = *reinterpret_cast<const uint32_t*>(&c);
+      bl[n][k][0] = *reinterpret_cast<const uint32_t*>(&la);
+      bl[n][k][1] = *reinterpret_cast<const uint32_t*>(&lc);
+    }
+  }
+  __syncthreads();
+  const float scale = 1.0f / sqrtf(128.0f);
+#pragma unroll
+  for (int mt = 0; mt < 4; ++mt) {
+    float C[2][4];
+#pragma unroll
+    for (int n = 0; n < 2; ++n) { C[n][0] = C[n][1] = C[n][2] = C[n][3] = 0.f; }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint2 h0 = *reinterpret_cast<const uint2*>(&sQh[(16 * mt + g) * PF_QS + k * 16 + 4 * t]);
+      const uint2 h8 = *reinterpret_cast<const uint2*>(&sQh[(16 * mt + g + 8) * PF_QS + k * 16 + 4 * t]);
+      const uint2 l0 = *reinterpret_cast<const uint2*>(&sQl[(16 * mt + g) * PF_QS + k * 16 + 4 * t]);
+      const uint2 l8 = *reinterpret_cast<const uint2*>(&sQl[(16 * mt + g + 8) * PF_QS + k * 16 + 4 * t]);
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        pf_mma16(C[n], h0.x, h8.x, h0.y, h8.y, bh[n][k][0], bh[n][k][1]);
+        pf_mma16(C[n], h0.x, h8.x, h0.y, h8.y, bl[n][k][0], bl[n][k][1]);
+        pf_mma16(C[n], l0.x, l8.x, l0.y, l8.y, bh[n][k][0], bh[n][k][1]);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      float v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        v[i] = fmaxf(C[n][i], 0.f);
+        v[i] += __shfl_xor_sync(0xffffffffu, v[i], 4);
+        v[i] += __shfl_xor_sync(0xffffffffu, v[i], 8);
+      }
+      if ((g & 3) == 0) {
+        const int col = base + warp * 16 + n * 8 + 2 * t;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const int qi = 4 * mt + (g >> 2) + 2 * half;
+          if (q0 + qi < rows) {
+            const int nvis = (meta[0] + q0 + qi + 1) >> 2;
+            float* sp = scores + (size_t)(q0 + qi) * stride;
+            if (col < nvis) sp[col] = v[2 * half] * scale;
+            if (col + 1 < nvis) sp[col + 1] = v[2 * half + 1] * scale;
+          }
+        }
+      }
+    }
+  }
+}
