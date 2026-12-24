@@ -160,8 +160,6 @@ pub struct ChunkPrefill<'e, 'd> {
     moe2: bool,
     /// INT8 MoE 워프당 16행 타일 수(1|2, `PF_MOE_RT`, 기본 2). 2면 B 프래그먼트·활성 타일 L2 재읽기가 절반이다.
     moe_rt: usize,
-    /// MoE gate_up/down 출력을 f16으로 기록(`PF_MOE_H16=0` 폴백: f32). INT8 MoE·RT=2에서만 유효.
-    moe_h16: bool,
     /// FITQ dense·MoE를 INT8 텐서코어(`mma.m16n8k32.s8`)로 실행(`PF_I8=0` 폴백: f16 경로).
     i8: bool,
     /// INT8 적용 구간 비트(1 = MoE, 2 = dense 투영, 4 = HC). `PF_I8_MASK`, 기본 7.
@@ -331,7 +329,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             moe_rt: std::env::var("PF_MOE_RT").ok().and_then(|v| v.parse().ok()).filter(|v| *v == 1 || *v == 2).unwrap_or(2),
-            moe_h16: std::env::var("PF_MOE_H16").map(|v| v != "0").unwrap_or(true),
             i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
             i8_mask: std::env::var("PF_I8_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
@@ -805,12 +802,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         Ok(a.o_proj.out_signs)
     }
 
-    /// MoE 출력을 f16으로 기록하는가(INT8 MoE·RT=2·N%128==0). gu/down과 소비 커널이 같은 판정을 쓴다.
-    fn moe_h16(&self, sx: u64, n: usize) -> bool {
-        sx != 0 && self.moe_h16 && self.moe_rt == 2 && n % 128 == 0
-    }
-
-    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool, h16: bool) -> Result<(), String> {
+    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool) -> Result<(), String> {
         let b = &self.b;
         if sx != 0 {
             if set.n % 64 != 0 || set.k % 128 != 0 {
@@ -820,8 +812,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let (wl, nwl, sorted) = (b.wl, b.nwl, b.sorted);
             let (n, k, gm) = (set.n as i32, set.k as i32, gu as i32);
             let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
-            let hh = h16 as i32;
-            let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm, hh];
+            let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
             let rt = if set.n % 128 == 0 { self.moe_rt } else { 1 };
             let name = if rt == 2 { "pf_gemm_moe_i8r2" } else { "pf_gemm_moe_i8" };
             return unsafe { self.pf.launch(name, [(set.n / (64 * rt)) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
@@ -876,31 +867,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         // 라우티드 전문가: gate_up → swiglu+rht → down → reduce
         let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4, 1)?;
         let gu = &mlp.gate_up;
-        let h16_gu = self.moe_h16(sx, gu.n);
-        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true, h16_gu)?;
+        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true)?;
         self.tick("moe_gu")?;
         let dn = &mlp.down;
         {
             let (ygu, ids, osg, dsin, xdn) = (b.y_gu, b.top_ids, gu.out_signs_table(), dn.sign_in_table(), b.xdn);
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
-            if h16_gu {
-                unsafe { self.pf.launch("pf_moe_swiglu_rht_h16", [8, m as u32, 1], 256, 0, st, &mut p)? };
-            } else {
-                unsafe { self.ex.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, st, &mut p)? };
-            }
+            unsafe { self.ex.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, st, &mut p)? };
         }
         let sx = self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4, 1)?;
         self.tick("moe_act")?;
-        let h16_dn = self.moe_h16(sx, dn.n);
-        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false, h16_dn)?;
+        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false)?;
         self.tick("moe_dn")?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (b.y_dn, b.top_ids, b.top_w, dn.out_signs_table(), b.y_sh, b.sg, b.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
-        if h16_dn {
-            unsafe { self.pf.launch("pf_moe_down_reduce_h16", [16, m as u32, 1], 256, 0, st, &mut p)? };
-        } else {
-            unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
-        }
+        unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
         self.tick("moe_red")
     }
 
