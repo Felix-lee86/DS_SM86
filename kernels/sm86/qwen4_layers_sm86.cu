@@ -249,11 +249,9 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
   const bool lead = blockIdx.x == 0;
   long long c0 = 0;
   if (dbg != nullptr) c0 = clock64();
-  // ── 1) 전역 로드 일괄 발행
+  // ── 1) 전역 로드 발행: 지연에 민감한 작은 입력(res·pend·hc_norm·부호)을 먼저, 2 MiB 가중치 스트림은 그 뒤에 발행해
+  //      작은 로드가 가중치 대기열 뒤에 밀리지 않게 한다(가중치는 WHT 연산과 겹쳐 도착).
   const int row = blockIdx.x * 4 + (warp >> 3);
-  const uint4* wr = reinterpret_cast<const uint4*>(wdown + (size_t)row * 8192) + (warp & 7) * 64 + lane;
-  const uint4 w0 = __ldg(wr), w1 = __ldg(wr + 32);
-  const float srow = t < 4 ? __half2float(__ldg(sdown + blockIdx.x * 4 + t)) : 0.f;
   float gm[8];
   q4c_ldbf8(hc_norm + e0, gm);
   const uint32_t sgw = __ldg(sign_bits + (e0 >> 5));
@@ -268,6 +266,9 @@ qwen4_hc_front_f32(const float* __restrict__ res_in, float* __restrict__ res_out
     if (pend_osign != nullptr) pw = __ldg(pend_osign + (pgi >> 5));
   }
   const float pinj = has_pend ? pend_inj[g] : 0.f;
+  const float srow = t < 4 ? __half2float(__ldg(sdown + blockIdx.x * 4 + t)) : 0.f;
+  const uint4* wr = reinterpret_cast<const uint4*>(wdown + (size_t)row * 8192) + (warp & 7) * 64 + lane;
+  const uint4 w0 = __ldcs(wr), w1 = __ldcs(wr + 32);
   long long c1 = dbg != nullptr ? clock64() : 0;
   // ── 2) 지연 combine
   if (has_pend && !(abl & 1)) {
