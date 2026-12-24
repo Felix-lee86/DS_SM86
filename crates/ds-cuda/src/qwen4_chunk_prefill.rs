@@ -471,11 +471,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.gemm_bf(&mlp.shared_gate_proj, b.xh_blk, b.xl_blk, b.sh_g, m)?;
         self.gemm_bf(&mlp.shared_up_proj, b.xh_blk, b.xl_blk, b.sh_u, m)?;
         {
-            let (g, u, h, n) = (b.sh_g, b.sh_u, b.sh_h, (m * 512) as i32);
-            let mut p = kargs![g, u, h, n];
+            let (g, u, h, hl, n) = (b.sh_g, b.sh_u, b.sh_h, self.lo(1, b.xl_sh), (m * 512) as i32);
+            let mut p = kargs![g, u, h, hl, n];
             unsafe { self.pf.launch("pf_swiglu_f16", [(m * 512).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
         }
-        self.gemm_bf(&mlp.shared_down_proj, b.sh_h, 0, b.y_sh, m)?;
+        self.gemm_bf(&mlp.shared_down_proj, b.sh_h, b.xl_sh, b.y_sh, m)?;
         self.tick("shared")?;
         // 라우티드 전문가: gate_up → swiglu+rht → down → reduce
         self.cvt(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, D, m, 4)?;

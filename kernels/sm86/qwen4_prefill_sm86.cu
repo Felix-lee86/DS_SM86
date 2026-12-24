@@ -274,11 +274,17 @@ pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, uint16_t* __r
 
 // h[i] = f16(silu(g[i])·u[i]). 1차원.
 extern "C" __global__ void __launch_bounds__(256)
-pf_swiglu_f16(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h, int n) {
+pf_swiglu_f16(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h,
+              uint16_t* __restrict__ hl, int n) {
   const int i = blockIdx.x * 256 + threadIdx.x;
   if (i < n) {
-    const __half v = __float2half(q4c_silu(g[i]) * u[i]);
+    const float f = q4c_silu(g[i]) * u[i];
+    const __half v = __float2half(f);
     h[i] = *reinterpret_cast<const uint16_t*>(&v);
+    if (hl != nullptr) {
+      const __half l = __float2half(f - __half2float(v));
+      hl[i] = *reinterpret_cast<const uint16_t*>(&l);
+    }
   }
 }
 
