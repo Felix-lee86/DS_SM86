@@ -69,13 +69,22 @@ fn main() -> Result<(), String> {
         (total - free) as f64 / 1073741824.0
     };
     let w = Qwen4Weights::load(&drv, &dir)?;
-    let exec = Qwen4Exec::new(&drv, &w, ExecConfig { max_ctx: ctx, alpha: 0.0, kv_fp16: true, gu_nw: 4, dn_nw: 2 })?;
+    let exec = Qwen4Exec::new(&drv, &w, ExecConfig {
+        max_ctx: ctx,
+        alpha: 0.0,
+        kv_fp16: true,
+        gu_nw: arg(&args, "--gu-nw").and_then(|s| s.parse().ok()).unwrap_or(4),
+        dn_nw: arg(&args, "--dn-nw").and_then(|s| s.parse().ok()).unwrap_or(2),
+    })?;
     println!(
         "ctx {ctx}: 상태/스크래치/KV/검증 캐시 {:.3} GiB, 총 VRAM {:.3} GiB",
         exec.state_bytes() as f64 / 1073741824.0,
         vram(&drv)
     );
     let mut all_ok = true;
+    if args.iter().any(|a| a == "--perf-only") {
+        return perf_only(&exec, &prompt, rounds);
+    }
     if let Some(spec) = arg(&args, "--dbg") {
         return dbg_compare(&exec, &prompt, &spec);
     }
@@ -276,5 +285,27 @@ fn dbg_compare(exec: &Qwen4Exec, p: &[u32], spec: &str) -> Result<(), String> {
         let (ai, _) = exec.read_router()?;
         println!("AR 라우터 ids {:?}", ai);
     }
+    Ok(())
+}
+
+/// 성능만 빠르게: 프롬프트 소비 후 검증창 이거/그래프 라운드 시간.
+fn perf_only(exec: &Qwen4Exec, prompt: &[u32], rounds: usize) -> Result<(), String> {
+    let l = prompt.len();
+    let mut vt: Vec<u32> = prompt[..l - 1].to_vec();
+    vt.push(prompt[l - 1]);
+    while vt.len() < l - 1 + MM {
+        vt.push(1000 + vt.len() as u32);
+    }
+    prefill(exec, prompt)?;
+    for _ in 0..3 {
+        exec.verify_graph(&vt, l - 1, MM)?;
+    }
+    exec.synchronize()?;
+    let t0 = Instant::now();
+    for _ in 0..rounds {
+        exec.verify_graph(&vt, l - 1, MM)?;
+    }
+    exec.synchronize()?;
+    println!("verify_m8_graph {:.3} ms/라운드", t0.elapsed().as_secs_f64() * 1e3 / rounds as f64);
     Ok(())
 }
