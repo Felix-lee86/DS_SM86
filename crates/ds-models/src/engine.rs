@@ -35,6 +35,7 @@ use crate::guards::{
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::qwen4::{Qwen4ExecutionPlan, Qwen4Moe, Qwen4SessionState};
+use crate::models::qwen4::gpu_runtime::{Qwen4GpuRuntime, Qwen4Penalties, Qwen4RuntimeInfo};
 use crate::models::{LoadedModel, ModelKind};
 use crate::online_collect::{OnlineCollector, VerifyCollectRecord};
 use crate::ram_kv_cache::{RamKvCache, RamKvCacheConfig, RamKvSlot};
@@ -817,6 +818,10 @@ pub struct InferenceEngine {
     backend: ExecutionBackend,
     pack_info: Option<LoadedPackInfo>,
     muse_gpu: Option<Box<MuseGpuState>>,
+    /// Qwen4 전용 GPU 서빙 런타임(Phase 2C-1, Muse 경로와 완전 분리).
+    qwen4_gpu: Option<Box<Qwen4GpuRuntime>>,
+    /// Qwen4 요청 샘플링 페널티(서버가 요청 단위로 설정).
+    qwen4_penalties: Qwen4Penalties,
     /// GPU 초기화/가중치 적재 실패 원문(정상이면 `None`).
     gpu_init_error: Option<String>,
     tokenizer: Tokenizer,
@@ -923,6 +928,8 @@ impl InferenceEngine {
             backend,
             pack_info: None,
             muse_gpu,
+            qwen4_gpu: None,
+            qwen4_penalties: Qwen4Penalties::default(),
             gpu_init_error,
             tokenizer,
             template,
@@ -1096,6 +1103,46 @@ impl InferenceEngine {
     /// 현재 확정된 실행 백엔드.
     pub fn backend(&self) -> ExecutionBackend {
         self.backend
+    }
+
+    /// Qwen4 모델 디렉토리(`model.fitq`)와 선택 DFlash2 드래프터를 GPU에 적재한다.
+    pub fn load_qwen4_weights(
+        &mut self,
+        model_path: &std::path::Path,
+        drafter_path: Option<&std::path::Path>,
+    ) -> Result<()> {
+        if self.kind != ModelKind::Qwen4 {
+            return Err(EngineError::InvalidConfig(
+                "Qwen4 GPU 적재는 Qwen4 모델 전용입니다".into(),
+            ));
+        }
+        let ctx_req = match &self.runtime {
+            ModelRuntime::Qwen4 { plan, .. } => plan.memory.max_context as usize,
+            _ => return Err(EngineError::InvalidConfig("Qwen4 런타임 누락".into())),
+        };
+        let gpu = Qwen4GpuRuntime::open(model_path, drafter_path, ctx_req)
+            .map_err(EngineError::Gpu)?;
+        let ctx = gpu.ctx();
+        if let ModelRuntime::Qwen4 { plan, state } = &mut self.runtime {
+            plan.memory.max_context = u32::try_from(ctx).unwrap_or(u32::MAX);
+            state.max_context = plan.memory.max_context;
+        }
+        self.backend = ExecutionBackend::CudaSm86;
+        self.gpu_init_error = None;
+        self.prefix_cache = PrefixCacheSlot::default();
+        self.ram_kv.clear();
+        self.qwen4_gpu = Some(Box::new(gpu));
+        Ok(())
+    }
+
+    /// Qwen4 요청 샘플링 페널티 설정(다음 요청부터 적용).
+    pub fn set_qwen4_penalties(&mut self, repeat_penalty: f32, presence_penalty: f32) {
+        self.qwen4_penalties = Qwen4Penalties { repeat_penalty, presence_penalty };
+    }
+
+    /// Qwen4 GPU 런타임 정적 정보(`/health`용, 미적재면 `None`).
+    pub fn qwen4_runtime_info(&self) -> Option<Qwen4RuntimeInfo> {
+        self.qwen4_gpu.as_deref().map(Qwen4GpuRuntime::info)
     }
 
     /// Muse FITQ(`.fitq`) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
@@ -1322,6 +1369,10 @@ impl InferenceEngine {
         self.muse_gpu
             .as_ref()
             .is_some_and(|state| state.session.cublas_available())
+            || self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|rt| rt.cublas_available())
     }
 
     /// VRAM 가중치가 실제로 적재되었는지 여부.
@@ -1329,13 +1380,19 @@ impl InferenceEngine {
         self.muse_gpu
             .as_ref()
             .is_some_and(|state| state.weights_loaded())
+            || self.qwen4_gpu.is_some()
     }
 
-    /// 실제 업로드된 Muse 가중치 VRAM 바이트 수(미적재 시 0).
+    /// 실제 업로드된 Muse/Qwen4 가중치 VRAM 바이트 수(미적재 시 0).
     pub fn vram_weights_bytes(&self) -> u64 {
         self.muse_gpu
             .as_ref()
             .map_or(0, |state| state.vram_weights_bytes())
+            .max(
+                self.qwen4_gpu
+                    .as_deref()
+                    .map_or(0, |rt| rt.weights_bytes()),
+            )
     }
 
     /// 선할당된 아레나 영역 배치(미할당 시 `None`).
@@ -1416,6 +1473,14 @@ impl InferenceEngine {
     where
         F: FnMut(&str) -> bool,
     {
+        if self.kind == ModelKind::Qwen4 && self.qwen4_gpu.is_some() {
+            return self.run_qwen4_gpu_completion(
+                messages,
+                sampler_cfg,
+                allow_approx_lego,
+                on_text,
+            );
+        }
         self.debug_logits_logged = false;
         let graph_before = self.cuda_graph_counters();
         // 1) 채팅 템플릿 포맷 → 토큰화.
@@ -1827,6 +1892,199 @@ impl InferenceEngine {
             decode_tps,
             cuda_graph_hits: graph_after.0.saturating_sub(graph_before.0),
             cuda_graph_captures: graph_after.1.saturating_sub(graph_before.1),
+            decode_rounds,
+            spec_rounds,
+            engine_round_ms: per_round_ms(engine_decode_secs),
+            http_round_ms: per_round_ms(decode_secs),
+            output,
+        })
+    }
+
+    /// Qwen4 GPU 전용 완료 요청 경로(Muse 파이프라인과 완전 분리).
+    fn run_qwen4_gpu_completion<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        sampler_cfg: SamplerConfig,
+        _allow_approx_lego: bool,
+        mut on_text: F,
+    ) -> Result<CompletionStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
+        let prompt = ds_core::render_qwen4_chat(
+            messages,
+            tools,
+            &ds_core::Qwen4ChatOptions {
+                reasoning_effort: Some(self.reasoning_effort),
+                add_generation_prompt: true,
+                preserve_thinking: true,
+            },
+        )?;
+        let prompt_tokens = self.tokenizer.encode(&prompt)?;
+        if prompt_tokens.is_empty() {
+            return Err(EngineError::InvalidConfig("빈 프롬프트".into()));
+        }
+        let max_ctx = self.max_context();
+        if prompt_tokens.len() > max_ctx {
+            return Err(EngineError::InvalidConfig(format!(
+                "프롬프트 토큰 {} > max_context {}",
+                prompt_tokens.len(),
+                max_ctx
+            )));
+        }
+        let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
+        // Qwen4 GPU 상태(KV/GDN/PLE/QSA/드래프터)를 초기화한다.
+        let engine_ptr: *mut Self = self;
+        let _cleanup_guard = ScopeDropGuard::new(move || {
+            // SAFETY: 가드는 이 함수 스코프 안에서만 살며 종료 시점에만 self를 복원한다.
+            unsafe { (&mut *engine_ptr).finish_request_cleanup() };
+        });
+        self.sampler = CoreSampler::new(sampler_cfg);
+        self.verifier = SpeculativeVerifier::new(sampler_cfg);
+        self.model_sampler = ContractSampler {
+            temperature_milli: temperature_milli(&sampler_cfg),
+        };
+        let penalties = self.qwen4_penalties;
+        let prefill_started = Instant::now();
+        let prefill_s = {
+            let Self {
+                qwen4_gpu, sampler, ..
+            } = self;
+            let gpu = qwen4_gpu
+                .as_deref_mut()
+                .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
+            gpu.begin_request(&prompt_tokens, &sampler_cfg, penalties, sampler)
+                .map_err(EngineError::Gpu)?
+        };
+        let prefill_secs = prefill_started.elapsed().as_secs_f64().max(prefill_s);
+
+        let mut output_filter = DecodeOutputFilter::new(
+            stop_ids,
+            self.stop_sequences.clone(),
+            max_repeat_token_limit(),
+        );
+        let mut output = String::new();
+        let mut decode_toks = 0usize;
+        let decode_started = Instant::now();
+        let mut cancelled = false;
+        let mut abnormal = false;
+        let mut stopped = false;
+        let mut decode_rounds = 0usize;
+        let mut spec_rounds = 0usize;
+        let mut engine_decode_secs = 0.0f64;
+        let mut committed_now = prompt_tokens.len();
+
+        while decode_toks < self.max_new_tokens && committed_now < max_ctx {
+            let round_started = Instant::now();
+            let window = {
+                let Self {
+                    qwen4_gpu, sampler, ..
+                } = self;
+                let gpu = qwen4_gpu
+                    .as_deref_mut()
+                    .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
+                gpu.step_decode(sampler).map_err(EngineError::Gpu)?
+            };
+            engine_decode_secs += round_started.elapsed().as_secs_f64();
+            decode_rounds += 1;
+            if window.proposed_draft_tokens > 0 {
+                spec_rounds += 1;
+            }
+            if window.tokens.is_empty() {
+                abnormal = true;
+                break;
+            }
+            committed_now = committed_now.saturating_add(window.tokens.len());
+            let mut stop_all = false;
+            for token in window.tokens {
+                let token_bytes = if output_filter.is_stop_token(token) {
+                    None
+                } else {
+                    // Qwen4는 <think>/<tool_call> 등 특수 태그 토큰을 텍스트로 보존해
+                    // 서버가 reasoning/content/tool_calls 채널을 분리할 수 있게 한다.
+                    self.tokenizer.token_bytes(token, false)?
+                };
+                match output_filter.push_token(token, token_bytes.as_deref()) {
+                    TokenFlow::Continue(piece) => {
+                        decode_toks += 1;
+                        if !piece.is_empty() {
+                            output.push_str(&piece);
+                            if !on_text(&piece) {
+                                cancelled = true;
+                                break;
+                            }
+                            if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
+                                gpu.note_output_text(&piece);
+                            }
+                        }
+                    }
+                    TokenFlow::Stop { emitted, reason } => {
+                        if !emitted.is_empty() {
+                            output.push_str(&emitted);
+                            if !on_text(&emitted) {
+                                cancelled = true;
+                            }
+                            if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
+                                gpu.note_output_text(&emitted);
+                            }
+                        }
+                        if reason != StopReason::StopToken {
+                            decode_toks += 1;
+                        }
+                        if reason == StopReason::CircuitBreaker {
+                            abnormal = true;
+                        }
+                        stopped = true;
+                        stop_all = true;
+                        break;
+                    }
+                }
+                if decode_toks >= self.max_new_tokens {
+                    break;
+                }
+            }
+            if cancelled || stop_all {
+                break;
+            }
+        }
+        if !cancelled {
+            let tail = output_filter.finish();
+            if !tail.is_empty() {
+                output.push_str(&tail);
+                if !on_text(&tail) {
+                    abnormal = true;
+                }
+            }
+        }
+        let decode_secs = decode_started.elapsed().as_secs_f64();
+        let prefill_toks = prompt_tokens.len();
+        let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
+        let decode_tps = if decode_toks > 0 {
+            decode_toks as f64 / decode_secs.max(1e-9)
+        } else {
+            0.0
+        };
+        let per_round_ms = |secs: f64| {
+            if decode_rounds > 0 {
+                secs * 1000.0 / decode_rounds as f64
+            } else {
+                0.0
+            }
+        };
+        Ok(CompletionStats {
+            prefill_toks,
+            decode_toks,
+            reached_length: !stopped
+                && !cancelled
+                && !abnormal
+                && (decode_toks >= self.max_new_tokens || committed_now >= max_ctx),
+            cached_toks: 0,
+            prefill_tps,
+            decode_tps,
+            cuda_graph_hits: 0,
+            cuda_graph_captures: 0,
             decode_rounds,
             spec_rounds,
             engine_round_ms: per_round_ms(engine_decode_secs),
@@ -3111,6 +3369,9 @@ impl InferenceEngine {
     }
 
     fn reset_model_session(&mut self) -> Result<()> {
+        if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
+            gpu.end_request();
+        }
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Some(df) = gpu.dflash.as_mut() {
                 df.reset_session();
@@ -3131,6 +3392,9 @@ impl InferenceEngine {
     fn finish_request_cleanup(&mut self) {
         // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
         self.invalidate_prefix_cache();
+        if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
+            gpu.end_request();
+        }
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Err(err) = gpu.session.synchronize() {
                 eprintln!("[cancel-safe] cuStreamSynchronize 실패: {err}");

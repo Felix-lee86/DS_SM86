@@ -42,6 +42,11 @@ pub use sampler::{
 pub use chat_template::{
     ChannelDelta, MuseGlimmerOutputParser, OutputChannel, ReasoningEffort,
 };
+pub use qwen4_chat::{
+    parse_qwen4_tool_calls, qwen4_effort_str, render_qwen4_chat, Qwen4ChatOptions, Qwen4StreamParser,
+    Qwen4ToolCall, QWEN4_THINK_CLOSE_ID, QWEN4_THINK_OPEN_ID, QWEN4_TOOL_CALL_CLOSE_ID,
+    QWEN4_TOOL_CALL_OPEN_ID,
+};
 pub use tokenizer::{
     ChatImage, ChatMessage, IMAGE_MARKER, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
 };

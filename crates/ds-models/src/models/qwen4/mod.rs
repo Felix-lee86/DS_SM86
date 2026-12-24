@@ -4,6 +4,7 @@
 //! 40층 = 30 GDN(linear_attention) + 10 FullAttn(full_attention_interval=4),
 //! hidden=2048, vocab=248320, MoE 256전문가(top-8) + 공유전문가, PLE ple_layer_ids=[2](1-기반, 층 인덱스 1), DFlash2 5층.
 
+pub mod gpu_runtime;
 pub mod loader;
 pub mod plan;
 #[cfg(test)]

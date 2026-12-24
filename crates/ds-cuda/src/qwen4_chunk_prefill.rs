@@ -352,6 +352,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.prof_acc.borrow().iter().map(|(k, v)| (*k, *v)).collect()
     }
 
+    /// cuBLAS f16 경로 사용 가능 여부(/health 표시용).
+    pub fn has_cublas(&self) -> bool {
+        self.cb.is_some()
+    }
+
     fn tick(&self, name: &'static str) -> Result<(), String> {
         if self.prof {
             self.ex.stream.synchronize().map_err(s)?;
