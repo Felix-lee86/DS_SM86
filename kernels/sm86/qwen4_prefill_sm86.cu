@@ -590,3 +590,60 @@ pf_gdn_gate(const float* __restrict__ o_in, const float* __restrict__ z, const u
   const float inv = 1.0f / sqrtf(ss / 128.0f + PF_EPS);
   gated[i] = ov * inv * q4c_bf16(norm_w, vi) * q4c_sigmoid(z[i]);
 }
+
+// ───────────────────────────── cuBLAS 경로용 가중치 언팩 / 에필로그 ─────────────────────────────
+
+// packed 타일 → f16 [N][K] 행 우선(정수 q−floor(c)는 f16에서 정확). grid = (N/16, ceil(K/16/8)), block = 256(워프 = k16 타일 1개).
+template <int T>
+__device__ __forceinline__ void pf_dequant_body(const uint32_t* __restrict__ streams, __half* __restrict__ out, int K) {
+  typedef PfTier<T> TR;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int j = blockIdx.y * 8 + warp, tc = K >> 4;
+  if (j >= tc) return;
+  const PfStep sa = pf_make_step<T>(lane), sb = pf_make_step<T>(lane + 32);
+  const uint32_t* tile = streams + ((size_t)blockIdx.x * tc + j) * TR::W;
+  const uint32_t ra = pf_decode_step<T>(tile, sa), rb = pf_decode_step<T>(tile, sb);
+  __half* oa = out + (size_t)(blockIdx.x * 16 + g) * K + j * 16 + 4 * t;
+  __half* ob = oa + (size_t)8 * K;
+  __half2 a01 = __halves2half2(__int2half_rn((int)(ra & 255u) - TR::CFL), __int2half_rn((int)((ra >> 8) & 255u) - TR::CFL));
+  __half2 a23 = __halves2half2(__int2half_rn((int)((ra >> 16) & 255u) - TR::CFL), __int2half_rn((int)(ra >> 24) - TR::CFL));
+  __half2 b01 = __halves2half2(__int2half_rn((int)(rb & 255u) - TR::CFL), __int2half_rn((int)((rb >> 8) & 255u) - TR::CFL));
+  __half2 b23 = __halves2half2(__int2half_rn((int)((rb >> 16) & 255u) - TR::CFL), __int2half_rn((int)(rb >> 24) - TR::CFL));
+  *reinterpret_cast<uint2*>(oa) = make_uint2(*reinterpret_cast<uint32_t*>(&a01), *reinterpret_cast<uint32_t*>(&a23));
+  *reinterpret_cast<uint2*>(ob) = make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
+}
+#define PF_DEQ(T, NAME)                                                                              \
+  extern "C" __global__ void __launch_bounds__(256) pf_dequant_##NAME(                                \
+      const uint32_t* __restrict__ st, __half* __restrict__ out, int K) {                             \
+    pf_dequant_body<T>(st, out, K);                                                                   \
+  }
+PF_DEQ(0, t2) PF_DEQ(1, t2p5) PF_DEQ(2, t3) PF_DEQ(3, t3p5) PF_DEQ(4, t4) PF_DEQ(5, t5) PF_DEQ(6, t6)
+
+// plain8(u8, 중심 128) → f16, 1차원. n은 4의 배수.
+extern "C" __global__ void __launch_bounds__(256)
+pf_dequant_p8(const uint8_t* __restrict__ w, __half* __restrict__ out, int n) {
+  const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (i >= n) return;
+  const uint32_t v = *reinterpret_cast<const uint32_t*>(w + i);
+  const __half2 a = __halves2half2(__int2half_rn((int)(v & 255u) - 128), __int2half_rn((int)((v >> 8) & 255u) - 128));
+  const __half2 b = __halves2half2(__int2half_rn((int)((v >> 16) & 255u) - 128), __int2half_rn((int)(v >> 24) - 128));
+  *reinterpret_cast<uint2*>(out + i) = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+}
+
+// BF16 → f16, 1차원. n은 2의 배수.
+extern "C" __global__ void __launch_bounds__(256)
+pf_dequant_bf(const uint32_t* __restrict__ w, uint32_t* __restrict__ out, int n2) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n2) out[i] = pf_bf16x2_f16x2(w[i]);
+}
+
+// y[m][n] = (y − frac·Σx[m]) · unit·s_row[n]. grid = (ceil(N/256), M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_epilogue(float* __restrict__ y, const float* __restrict__ sumx, const __half* __restrict__ sr, float unit, float frac,
+            int N) {
+  const int n = blockIdx.x * 256 + threadIdx.x;
+  if (n >= N) return;
+  const size_t i = (size_t)blockIdx.y * N + n;
+  const float xs = frac != 0.f ? __ldg(sumx + blockIdx.y) : 0.f;
+  y[i] = fmaf(-frac, xs, y[i]) * (unit * __half2float(__ldg(sr + n)));
+}

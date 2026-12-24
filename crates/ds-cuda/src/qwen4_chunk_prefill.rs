@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
+use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
     dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB, WIDE,
@@ -97,6 +98,8 @@ struct CBufs {
     nwl: u64,
     sorted: u64,
     taps: u64,
+    /// cuBLAS 경로 f16 가중치 언팩 스크래치(최대 N·K = 8192·2048).
+    wbuf: u64,
 }
 
 pub struct ChunkPrefill<'e, 'd> {
@@ -119,6 +122,7 @@ pub struct ChunkPrefill<'e, 'd> {
     taps_on: Cell<bool>,
     /// 활성 hi/lo 분할 비트마스크(1 = BF16 exact·라우터, 2 = dense FITQ, 4 = MoE). 환경변수 `PF_HL`.
     hl: u32,
+    cb: Option<CublasF16>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -133,6 +137,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             return Err("청크 프리필은 FP16 KV만 지원한다".into());
         }
         let hl: u32 = std::env::var("PF_HL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cb = if std::env::var("PF_CUBLAS").map(|v| v != "0").unwrap_or(true) { CublasF16::load().ok() } else { None };
+        let use_cublas = cb.is_some();
         let drv = ex.drv;
         let pf = KMod::load(drv, QWEN4_PREFILL_STEM)?;
         let qk = KMod::load(drv, QWEN4_QSA_STEM)?;
@@ -208,6 +214,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             nwl: a(16)?,
             sorted: a(f(8))?,
             taps: if with_taps { a(f(TAP_ROW))? } else { 0 },
+            wbuf: a(if use_cublas { 2 * 8192 * 2048 } else { 16 })?,
         };
         let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
@@ -233,6 +240,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             host_s: Cell::new(0.0),
             taps_on: Cell::new(false),
             hl,
+            cb,
             stop: Cell::new(None),
         })
     }
@@ -267,7 +275,64 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
     }
 
+    /// FP16 언팩 + cublasGemmEx 경로(dense 큰 투영). `l`이 packed/plain8이면 언팩 후 에필로그(frac·Σx, s_row, unit)를 적용한다.
+    fn gemm_lin_cublas(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, y: u64, m: usize) -> Result<(), String> {
+        let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
+        let st = &self.ex.stream;
+        let (n, k) = (l.n, l.k);
+        let w16 = self.b.wbuf;
+        let (frac, unit): (f32, f32) = match l.kind {
+            LinearKind::Packed(t) => {
+                let name = self.ex.nm(format!("pf_dequant_{}", t.code()));
+                let (data, ki) = (l.data, k as i32);
+                let mut p = kargs![data, w16, ki];
+                unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 16).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                let frac = match t.code() {
+                    "t2" | "t2p5" | "t3" => 32347.0f32 / 256.0 - 126.0,
+                    "t3p5" => 0.0,
+                    _ => 0.5,
+                };
+                (frac, l.unit)
+            }
+            LinearKind::Plain8 => {
+                let (data, ni) = (l.data, (n * k) as i32);
+                let mut p = kargs![data, w16, ni];
+                unsafe { self.pf.launch("pf_dequant_p8", [(n * k).div_ceil(1024) as u32, 1, 1], 256, 0, st, &mut p)? };
+                (0.0, 1.0)
+            }
+        };
+        unsafe {
+            cb.gemm_f16_nt(m, n, k, xh, w16, y, 0.0, st.handle())?;
+            if self.lo(2, xl) != 0 {
+                cb.gemm_f16_nt(m, n, k, xl, w16, y, 1.0, st.handle())?;
+            }
+        }
+        let (sr, ni) = (l.s_row, n as i32);
+        let mut p = kargs![y, sumx, sr, unit, frac, ni];
+        unsafe { self.pf.launch("pf_epilogue", [n.div_ceil(256) as u32, m as u32, 1], 256, 0, st, &mut p) }
+    }
+
+    /// BF16 exact 가중치 [N][K]를 f16으로 언팩해 cublasGemmEx로 곱한다.
+    fn gemm_bf_cublas(&self, w: &GpuExact, xh: u64, xl: u64, y: u64, m: usize) -> Result<(), String> {
+        let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
+        let st = &self.ex.stream;
+        let (n, k) = (w.shape[0], w.shape[1]);
+        let (w16, wp, n2) = (self.b.wbuf, w.ptr, (n * k / 2) as i32);
+        let mut p = kargs![wp, w16, n2];
+        unsafe { self.pf.launch("pf_dequant_bf", [((n * k / 2) as usize).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+        unsafe {
+            cb.gemm_f16_nt(m, n, k, xh, w16, y, 0.0, st.handle())?;
+            if self.lo(1, xl) != 0 {
+                cb.gemm_f16_nt(m, n, k, xl, w16, y, 1.0, st.handle())?;
+            }
+        }
+        Ok(())
+    }
+
     fn gemm_lin(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, y: u64, m: usize) -> Result<(), String> {
+        if self.cb.is_some() && l.n >= 256 && m >= 128 {
+            return self.gemm_lin_cublas(l, xh, xl, sumx, y, m);
+        }
         let xl = self.lo(2, xl);
         let (name, unit): (&'static str, f32) = match l.kind {
             LinearKind::Packed(t) => (self.ex.nm(format!("pf_gemm_dense_{}", t.code())), l.unit),
@@ -281,6 +346,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 
     fn gemm_bf(&self, w: &GpuExact, xh: u64, xl: u64, y: u64, m: usize) -> Result<(), String> {
+        if self.cb.is_some() && w.shape[0] >= 256 && m >= 128 {
+            return self.gemm_bf_cublas(w, xh, xl, y, m);
+        }
         let xl = self.lo(1, xl);
         let (n, k) = (w.shape[0], w.shape[1]);
         let (wp, zero, unit, ni, ki, mi) = (w.ptr, 0u64, 1.0f32, n as i32, k as i32, m as i32);
