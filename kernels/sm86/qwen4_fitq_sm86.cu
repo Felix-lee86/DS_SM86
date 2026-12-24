@@ -397,8 +397,7 @@ __device__ __forceinline__ void q4_gemv_tier_rows(const float* __restrict__ x, c
     }
   }
   __syncthreads();
-  const int t = threadIdx.x;
-  if (t < 16 * 8) {
+  for (int t = threadIdx.x; t < 16 * 8; t += NW * 32) {  // NW=2(64스레드)에서도 128개 (행,토큰) 출력을 모두 처리
     const int row = t >> 3;
     const int m = t & 7;
     if ((mask >> m) & 1u) {
