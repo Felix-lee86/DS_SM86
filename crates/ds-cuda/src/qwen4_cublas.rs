@@ -14,6 +14,7 @@ const CUDA_R_8I: i32 = 3;
 const CUDA_R_32I: i32 = 10;
 const OP_N: i32 = 0;
 const OP_T: i32 = 1;
+const COMPUTE_16F: i32 = 64;
 const COMPUTE_32F: i32 = 68;
 const COMPUTE_32I: i32 = 72;
 const GEMM_DEFAULT: i32 = -1;
@@ -88,6 +89,31 @@ impl CublasF16 {
         );
         if st != 0 {
             return Err(format!("cublasGemmEx(f16) 실패 {st}"));
+        }
+        Ok(())
+    }
+
+    /// `C[m,n] (f16) = beta·C + X[m,k] (f16) · W[n,k]ᵀ (f16)` with FP16 accumulate (`CUBLAS_COMPUTE_16F`, SM86 142 TFLOPS).
+    /// `beta_one`이 참이면 기존 C에 누산한다(lo 잔차 합산용).
+    pub unsafe fn gemm_f16_nt_acc16(&self, m: usize, n: usize, k: usize, x: u64, w: u64, c: u64, beta_one: bool, stream: *mut c_void) -> Result<(), String> {
+        let ss = (self.set_stream)(self.handle, stream);
+        if ss != 0 {
+            return Err(format!("cublasSetStream 실패 {ss}"));
+        }
+        let alpha: u16 = 0x3C00; // f16 1.0
+        let beta: u16 = if beta_one { 0x3C00 } else { 0 };
+        let (n32, m32, k32) = (n as i32, m as i32, k as i32);
+        let st = (self.gemm_ex)(
+            self.handle, OP_T, OP_N, n32, m32, k32,
+            &alpha as *const u16 as *const c_void,
+            w as *const c_void, CUDA_R_16F, k32,
+            x as *const c_void, CUDA_R_16F, k32,
+            &beta as *const u16 as *const c_void,
+            c as *mut c_void, CUDA_R_16F, n32,
+            COMPUTE_16F, GEMM_DEFAULT,
+        );
+        if st != 0 {
+            return Err(format!("cublasGemmEx(f16-acc16) 실패 {st}"));
         }
         Ok(())
     }

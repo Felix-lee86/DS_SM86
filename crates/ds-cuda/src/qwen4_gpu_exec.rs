@@ -263,6 +263,29 @@ pub(crate) fn zero_fill(drv: &CudaDriver, st: &CudaStream<'_>, ptr: u64, bytes: 
     Ok(())
 }
 
+/// 위치 `pos`의 토큰 임베딩·PLE n-gram 임베딩을 조회한다(공유 참조 전용 → 스레드 병렬 호출 안전).
+pub(crate) fn token_inputs_at(
+    host: &crate::qwen4_weights::Qwen4HostTables,
+    ple_hash: &PleHash,
+    ple_rows_per_shard: usize,
+    tokens: &[u32],
+    pos: usize,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let emb = host.embed_row(tokens[pos] as usize)?;
+    let rows = qwen4_ple_rows(ple_hash, tokens, pos);
+    let mut ple = Vec::with_capacity(PLE_DIM);
+    for r in rows {
+        let (shard, lo) = (r / ple_rows_per_shard, r % ple_rows_per_shard);
+        let name = format!("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight");
+        let (_, v) = host.int8row_rows(&name, &[lo])?;
+        ple.extend_from_slice(&v);
+    }
+    if emb.len() != D || ple.len() != PLE_DIM {
+        return Err(format!("입력 길이 오류 emb {} ple {}", emb.len(), ple.len()));
+    }
+    Ok((emb, ple))
+}
+
 impl<'d> Qwen4Exec<'d> {
     pub fn new(drv: &'d CudaDriver, w: &'d Qwen4Weights<'d>, cfg: ExecConfig) -> Result<Self, String> {
         let stream = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
@@ -444,19 +467,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// 위치 `pos`(= `tokens.len()-1` 또는 임의 위치)의 임베딩 행·PLE n-gram 임베딩을 만든다.
     pub(crate) fn token_inputs(&self, tokens: &[u32], pos: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
-        let emb = self.w.host.embed_row(tokens[pos] as usize)?;
-        let rows = qwen4_ple_rows(&self.ple_hash, tokens, pos);
-        let mut ple = Vec::with_capacity(PLE_DIM);
-        for r in rows {
-            let (shard, lo) = (r / self.ple_rows_per_shard, r % self.ple_rows_per_shard);
-            let name = format!("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight");
-            let (_, v) = self.w.host.int8row_rows(&name, &[lo])?;
-            ple.extend_from_slice(&v);
-        }
-        if emb.len() != D || ple.len() != PLE_DIM {
-            return Err(format!("입력 길이 오류 emb {} ple {}", emb.len(), ple.len()));
-        }
-        Ok((emb, ple))
+        token_inputs_at(&self.w.host, &self.ple_hash, self.ple_rows_per_shard, tokens, pos)
     }
 
     /// 토큰 1개의 입력을 핀드 버퍼(링)에 쓰고 디바이스 `inbuf`로 비동기 복사한다.

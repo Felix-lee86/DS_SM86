@@ -619,6 +619,39 @@ __device__ __forceinline__ void pf_dequant_body(const uint32_t* __restrict__ str
   }
 PF_DEQ(0, t2) PF_DEQ(1, t2p5) PF_DEQ(2, t3) PF_DEQ(3, t3p5) PF_DEQ(4, t4) PF_DEQ(5, t5) PF_DEQ(6, t6)
 
+// 실값 f16 언팩: w[n][k] = unit · s_row[n] · (q − CENTRE). frac·Σx 항을 가중치에 흡수해 에필로그를 제거한다.
+template <int T>
+__device__ __forceinline__ void pf_dequant_real_body(const uint32_t* __restrict__ streams, __half* __restrict__ out,
+                                                     const __half* __restrict__ sr, float unit, int K) {
+  typedef PfTier<T> TR;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int j = blockIdx.y * 8 + warp, tc = K >> 4;
+  if (j >= tc) return;
+  const PfStep sa = pf_make_step<T>(lane), sb = pf_make_step<T>(lane + 32);
+  const uint32_t* tile = streams + ((size_t)blockIdx.x * tc + j) * TR::W;
+  const uint32_t ra = pf_decode_step<T>(tile, sa), rb = pf_decode_step<T>(tile, sb);
+  const int row_a = blockIdx.x * 16 + g, row_b = row_a + 8;
+  const float sca = unit * __half2float(__ldg(sr + row_a));
+  const float scb = unit * __half2float(__ldg(sr + row_b));
+  __half* oa = out + (size_t)row_a * K + j * 16 + 4 * t;
+  __half* ob = oa + (size_t)8 * K;
+  const float c = TR::CENTRE;
+  __half2 a01 = __floats2half2_rn(sca * ((float)(int)(ra & 255u) - c), sca * ((float)(int)((ra >> 8) & 255u) - c));
+  __half2 a23 = __floats2half2_rn(sca * ((float)(int)((ra >> 16) & 255u) - c), sca * ((float)(int)(ra >> 24) - c));
+  __half2 b01 = __floats2half2_rn(scb * ((float)(int)(rb & 255u) - c), scb * ((float)(int)((rb >> 8) & 255u) - c));
+  __half2 b23 = __floats2half2_rn(scb * ((float)(int)((rb >> 16) & 255u) - c), scb * ((float)(int)(rb >> 24) - c));
+  *reinterpret_cast<uint2*>(oa) = make_uint2(*reinterpret_cast<uint32_t*>(&a01), *reinterpret_cast<uint32_t*>(&a23));
+  *reinterpret_cast<uint2*>(ob) = make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
+}
+#define PF_DEQ_REAL(T, NAME)                                                                                    \
+  extern "C" __global__ void __launch_bounds__(256) pf_dequant_real_##NAME(                                     \
+      const uint32_t* __restrict__ st, __half* __restrict__ out, const __half* __restrict__ sr, float unit,     \
+      int K) {                                                                                                  \
+    pf_dequant_real_body<T>(st, out, sr, unit, K);                                                              \
+  }
+PF_DEQ_REAL(0, t2) PF_DEQ_REAL(1, t2p5) PF_DEQ_REAL(2, t3) PF_DEQ_REAL(3, t3p5) PF_DEQ_REAL(4, t4)
+PF_DEQ_REAL(5, t5) PF_DEQ_REAL(6, t6)
+
 // plain8(u8, 중심 128) → f16, 1차원. n은 4의 배수.
 extern "C" __global__ void __launch_bounds__(256)
 pf_dequant_p8(const uint8_t* __restrict__ w, __half* __restrict__ out, int n) {
@@ -628,6 +661,34 @@ pf_dequant_p8(const uint8_t* __restrict__ w, __half* __restrict__ out, int n) {
   const __half2 a = __halves2half2(__int2half_rn((int)(v & 255u) - 128), __int2half_rn((int)((v >> 8) & 255u) - 128));
   const __half2 b = __halves2half2(__int2half_rn((int)((v >> 16) & 255u) - 128), __int2half_rn((int)(v >> 24) - 128));
   *reinterpret_cast<uint2*>(out + i) = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+}
+
+// plain8 실값 f16 언팩: w = s_row[n] · (u8 − 128). K는 행 길이(나눗셈으로 행 인덱스 계산).
+extern "C" __global__ void __launch_bounds__(256)
+pf_dequant_p8_real(const uint8_t* __restrict__ w, __half* __restrict__ out, const __half* __restrict__ sr, int K,
+                   int n) {
+  const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (i >= n) return;
+  const float sc = __half2float(__ldg(sr + i / K));
+  const uint32_t v = *reinterpret_cast<const uint32_t*>(w + i);
+  const __half2 a =
+      __floats2half2_rn(sc * ((float)(int)(v & 255u) - 128.0f), sc * ((float)(int)((v >> 8) & 255u) - 128.0f));
+  const __half2 b =
+      __floats2half2_rn(sc * ((float)(int)((v >> 16) & 255u) - 128.0f), sc * ((float)(int)(v >> 24) - 128.0f));
+  *reinterpret_cast<uint2*>(out + i) =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+}
+
+// f16 → f32, 1차원. n은 4의 배수.
+extern "C" __global__ void __launch_bounds__(256)
+pf_f16_to_f32(const uint16_t* __restrict__ s, float* __restrict__ d, int n) {
+  const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (i >= n) return;
+  const uint2 v = __ldg(reinterpret_cast<const uint2*>(s + i));
+  const __half2 a = *reinterpret_cast<const __half2*>(&v.x);
+  const __half2 b = *reinterpret_cast<const __half2*>(&v.y);
+  const float2 fa = __half22float2(a), fb = __half22float2(b);
+  *reinterpret_cast<float4*>(d + i) = make_float4(fa.x, fa.y, fb.x, fb.y);
 }
 
 // BF16 → f16, 1차원. n은 2의 배수.
@@ -646,6 +707,130 @@ pf_epilogue(float* __restrict__ y, const float* __restrict__ sumx, const __half*
   const size_t i = (size_t)blockIdx.y * N + n;
   const float xs = frac != 0.f ? __ldg(sumx + blockIdx.y) : 0.f;
   y[i] = fmaf(-frac, xs, y[i]) * (unit * __half2float(__ldg(sr + n)));
+}
+
+// ───────────────────────────── HC 정규화+RHT 직접 f16 출력 융합 ─────────────────────────────
+// `qwen4_hc_norm_rht_f32`와 같은 계산이지만 회전 결과 xr을 f32 버퍼에 쓰고 다시 pf_cvt_f16으로 읽는 왕복을 없애고
+// xh(±lo)·sumx를 여기서 직접 기록한다. xr_out != null 이면 디버그용 f32 출력도 함께 쓴다.
+extern "C" __global__ void __launch_bounds__(1024)
+pf_hc_norm_rht_f16(float* __restrict__ res, const float* __restrict__ pend_blk, const float* __restrict__ pend_inj,
+                   const uint32_t* __restrict__ pend_osign, const uint16_t* __restrict__ hc_norm,
+                   const uint16_t* __restrict__ inj_w, const uint32_t* __restrict__ sign_bits,
+                   float* __restrict__ xn_out, uint16_t* __restrict__ xh_out, uint16_t* __restrict__ xl_out,
+                   float* __restrict__ sumx_out, float* __restrict__ xr_out, float* __restrict__ inj_out) {
+  __shared__ float sm[8192];
+  __shared__ float sblk[2048];
+  __shared__ float red[32 * 4];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8;
+  const int e0 = t * 8;
+  const size_t r = blockIdx.y;
+  res += r * 8192;
+  xn_out += r * 8192;
+  xh_out += r * 8192;
+  if (xl_out != nullptr) xl_out += r * 8192;
+  if (xr_out != nullptr) xr_out += r * 8192;
+  if (pend_blk != nullptr) { pend_blk += r * 2048; pend_inj += r * 4; }
+  if (inj_out != nullptr) inj_out += r * 4;
+  if (pend_blk != nullptr && warp < 16) {
+    float4 v = q4c_ld4(pend_blk + warp * 128 + lane * 4);
+    v = q4c_h128_out(v, pend_osign, warp * 128, lane);
+    *reinterpret_cast<float4*>(&sblk[warp * 128 + lane * 4]) = v;
+  }
+  float x[8];
+  q4c_ld8(res + e0, x);
+  if (pend_blk != nullptr) {
+    __syncthreads();
+    const float w = 2.0f * q4c_sigmoid(pend_inj[g] / 4.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
+    q4c_st8(res + e0, x);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ss += x[i] * x[i];
+  ss = q4c_warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float gs = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) gs += red[g * 8 + w];
+  const float inv = 1.0f / sqrtf(gs / 2048.0f + PF_EPS);
+  float gm[8];
+  q4c_ldbf8(hc_norm + e0, gm);
+  float xn[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) xn[i] = x[i] * inv * (1.0f + gm[i]);
+  q4c_st8(xn_out + e0, xn);
+  if (inj_w != nullptr) {
+    float p[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float wv[8];
+      q4c_ldbf8(inj_w + (size_t)s * 8192 + e0, wv);
+      float a = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) a = fmaf(wv[i], xn[i], a);
+      p[s] = q4c_warp_sum(a);
+    }
+    __syncthreads();
+    if (lane == 0) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) red[s * 32 + warp] = p[s];
+    }
+    __syncthreads();
+    if (t < 4) {
+      float a = 0.f;
+      for (int w = 0; w < 32; ++w) a += red[t * 32 + w];
+      inj_out[t] = a;
+    }
+  }
+  if (sign_bits != nullptr) {
+    q4c_sign_in8(xn, sign_bits, e0);
+    q4c_wht256(xn, lane);
+    q4c_st8(sm + e0, xn);
+    __syncthreads();
+    if (t < 256) {
+      float c[32];
+#pragma unroll
+      for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
+#pragma unroll
+      for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+          if (!(i & h)) {
+            const float a = c[i], b = c[i + h];
+            c[i] = a + b;
+            c[i + h] = a - b;
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
+    }
+    __syncthreads();
+    const float sc = 1.0f / sqrtf(8192.0f);
+    float o[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = sm[e0 + i] * sc;
+    if (xr_out != nullptr) q4c_st8(xr_out + e0, o);
+    float s = 0.f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float xa = o[2 * p], xb = o[2 * p + 1];
+      const __half2 a = __floats2half2_rn(xa, xb);
+      const float2 fa = __half22float2(a);
+      s += fa.x + fa.y;
+      *reinterpret_cast<uint32_t*>(xh_out + e0 + 2 * p) = *reinterpret_cast<const uint32_t*>(&a);
+      if (xl_out != nullptr) {
+        const __half2 la = __floats2half2_rn(xa - fa.x, xb - fa.y);
+        const float2 fla = __half22float2(la);
+        s += fla.x + fla.y;
+        *reinterpret_cast<uint32_t*>(xl_out + e0 + 2 * p) = *reinterpret_cast<const uint32_t*>(&la);
+      }
+    }
+    const float total = q4c_block_sum<1024>(s, red);
+    if (t == 0) sumx_out[r] = total;
+  }
 }
 
 // ───────────────────────────── MoE 그룹 GEMM v2: B 타일 smem cp.async 3단 파이프라인 ─────────────────────────────

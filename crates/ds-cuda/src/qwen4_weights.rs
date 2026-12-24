@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -307,8 +306,43 @@ pub struct HostTable {
 
 /// `embed_tokens` + PLE `ngram_embedding.shard_*` 호스트 상주 조회기.
 pub struct Qwen4HostTables {
-    file: Mutex<File>,
+    file: File,
     pub tables: HashMap<String, HostTable>,
+}
+
+/// 파일의 지정 오프셋에서 정확히 버퍼 크기만큼 읽는다(포지셔널 I/O, 파일 커서·잠금 불필요 → 병렬 조회 안전).
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.read_at(buf, off)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read_at EOF"));
+            }
+            off += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, off)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "seek_read EOF"));
+            }
+            off += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, off);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "포지셔널 읽기 미지원"))
+    }
 }
 
 impl Qwen4HostTables {
@@ -325,17 +359,15 @@ impl Qwen4HostTables {
             .ok_or_else(|| format!("호스트 테이블 {name:?} 없음"))?;
         let mut out = vec![0f32; rows.len() * t.d];
         let mut q = vec![0u8; t.d];
-        let mut f = self.file.lock().map_err(|_| "호스트 테이블 파일 잠금 실패".to_string())?;
+        let f = &self.file;
         for (i, &r) in rows.iter().enumerate() {
             if r >= t.rows {
                 return Err(format!("{name}: 행 {r} >= {}", t.rows));
             }
             let mut sb = [0u8; 2];
-            f.seek(SeekFrom::Start(t.scale_abs + 2 * r as u64)).map_err(|e| e.to_string())?;
-            f.read_exact(&mut sb).map_err(|e| e.to_string())?;
+            read_exact_at(f, &mut sb, t.scale_abs + 2 * r as u64).map_err(|e| e.to_string())?;
             let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes(sb));
-            f.seek(SeekFrom::Start(t.u8_abs + (r * t.d) as u64)).map_err(|e| e.to_string())?;
-            f.read_exact(&mut q).map_err(|e| e.to_string())?;
+            read_exact_at(f, &mut q, t.u8_abs + (r * t.d) as u64).map_err(|e| e.to_string())?;
             decode_int8row_row(&q, scale, &mut out[i * t.d..(i + 1) * t.d]);
         }
         Ok((t.d, out))
@@ -840,7 +872,7 @@ impl<'d> Qwen4Weights<'d> {
         unclaimed.sort();
         stats.unclaimed = unclaimed;
 
-        let host = Qwen4HostTables { file: Mutex::new(file), tables: host_tables };
+        let host = Qwen4HostTables { file, tables: host_tables };
         stats.host_table_bytes = host.total_bytes();
         stats.seconds = t0.elapsed().as_secs_f64();
         Ok(Self {

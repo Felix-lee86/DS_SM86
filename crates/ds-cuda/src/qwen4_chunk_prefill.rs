@@ -13,7 +13,8 @@ use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB, WIDE,
+    dev_alloc, kargs, token_inputs_at, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB,
+    WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
 use crate::qwen4_qsa::{QSA_DENSE_MAX, QWEN4_QSA_STEM};
@@ -109,6 +110,8 @@ struct CBufs {
     taps: u64,
     /// cuBLAS 경로 f16 가중치 언팩 스크래치(최대 N·K = 8192·2048).
     wbuf: u64,
+    /// FP16 누산 GEMM 출력 f16 스크래치([M][8192]).
+    f16_out: u64,
 }
 
 pub struct ChunkPrefill<'e, 'd> {
@@ -132,6 +135,14 @@ pub struct ChunkPrefill<'e, 'd> {
     /// 활성 hi/lo 분할 비트마스크(1 = BF16 exact·라우터, 2 = dense FITQ, 4 = MoE). 환경변수 `PF_HL`.
     hl: u32,
     cb: Option<CublasF16>,
+    /// HC 정규화+RHT를 직접 f16 출력으로 융합(`PF_HC_FUSE=0` 폴백).
+    hc_fuse: bool,
+    /// dense 가중치를 실값 f16으로 직접 언팩해 에필로그 제거(`PF_FUSED_DEQUANT=0` 폴백).
+    fused_deq: bool,
+    /// dense GEMM을 `CUBLAS_COMPUTE_16F`(f16 누산)로 실행(`PF_ACC16=0` 폴백).
+    acc16: bool,
+    /// 호스트 입력 준비 스레드 수(`PF_HOST_THREADS`, 기본 min(available, 8)).
+    host_threads: usize,
     moe2: bool,
     attn_tc: bool,
     rec2: bool,
@@ -152,6 +163,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let hl: u32 = std::env::var("PF_HL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let cb = if std::env::var("PF_CUBLAS").map(|v| v != "0").unwrap_or(true) { CublasF16::load().ok() } else { None };
         let use_cublas = cb.is_some();
+        let hc_fuse = std::env::var("PF_HC_FUSE").map(|v| v != "0").unwrap_or(true);
+        let fused_deq = std::env::var("PF_FUSED_DEQUANT").map(|v| v != "0").unwrap_or(true);
+        let acc16 = std::env::var("PF_ACC16").map(|v| v != "0").unwrap_or(true);
+        let host_threads = std::env::var("PF_HOST_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8))
+            .max(1);
         let drv = ex.drv;
         let pf = KMod::load(drv, QWEN4_PREFILL_STEM)?;
         let qk = KMod::load(drv, QWEN4_QSA_STEM)?;
@@ -245,6 +264,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             sorted: a(f(8))?,
             taps: if with_taps { a(f(TAP_ROW))? } else { 0 },
             wbuf: a(if use_cublas { 2 * 8192 * 2048 } else { 16 })?,
+            f16_out: a(if use_cublas && acc16 { 2 * m * WIDE } else { 16 })?,
         };
         let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
@@ -271,6 +291,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             taps_on: Cell::new(false),
             hl,
             cb,
+            hc_fuse,
+            fused_deq,
+            acc16,
+            host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
@@ -309,32 +333,66 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
     }
 
-    /// FP16 언팩 + cublasGemmEx 경로(dense 큰 투영). `l`이 packed/plain8이면 언팩 후 에필로그(frac·Σx, s_row, unit)를 적용한다.
+    /// FP16 언팩 + cublasGemmEx 경로(dense 큰 투영).
+    /// 기본(`fused_deq`)은 w = unit·s_row·(q − CENTRE) 실값 f16으로 직접 언팩해 에필로그를 생략한다.
+    /// `acc16`이면 `CUBLAS_COMPUTE_16F`로 누산해 f16 출력 후 f32로 변환한다.
     fn gemm_lin_cublas(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, y: u64, m: usize) -> Result<(), String> {
         let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
         let st = &self.ex.stream;
         let (n, k) = (l.n, l.k);
         let w16 = self.b.wbuf;
-        let (frac, unit): (f32, f32) = match l.kind {
+        let mut frac = 0.0f32;
+        let mut unit = 1.0f32;
+        match l.kind {
             LinearKind::Packed(t) => {
-                let name = self.ex.nm(format!("pf_dequant_{}", t.code()));
-                let (data, ki) = (l.data, k as i32);
-                let mut p = kargs![data, w16, ki];
-                unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 16).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
-                (tier_frac(t.code()), l.unit)
+                unit = l.unit;
+                frac = tier_frac(t.code());
+                let ki = k as i32;
+                if self.fused_deq {
+                    let name = self.ex.nm(format!("pf_dequant_real_{}", t.code()));
+                    let (data, sr) = (l.data, l.s_row);
+                    let mut p = kargs![data, w16, sr, unit, ki];
+                    unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 16).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                } else {
+                    let name = self.ex.nm(format!("pf_dequant_{}", t.code()));
+                    let data = l.data;
+                    let mut p = kargs![data, w16, ki];
+                    unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 16).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                }
             }
             LinearKind::Plain8 => {
-                let (data, ni) = (l.data, (n * k) as i32);
-                let mut p = kargs![data, w16, ni];
-                unsafe { self.pf.launch("pf_dequant_p8", [(n * k).div_ceil(1024) as u32, 1, 1], 256, 0, st, &mut p)? };
-                (0.0, 1.0)
+                if self.fused_deq {
+                    let (data, sr, ki, ni) = (l.data, l.s_row, k as i32, (n * k) as i32);
+                    let mut p = kargs![data, w16, sr, ki, ni];
+                    unsafe { self.pf.launch("pf_dequant_p8_real", [(n * k).div_ceil(1024) as u32, 1, 1], 256, 0, st, &mut p)? };
+                } else {
+                    let (data, ni) = (l.data, (n * k) as i32);
+                    let mut p = kargs![data, w16, ni];
+                    unsafe { self.pf.launch("pf_dequant_p8", [(n * k).div_ceil(1024) as u32, 1, 1], 256, 0, st, &mut p)? };
+                }
             }
         };
-        unsafe {
-            cb.gemm_f16_nt(m, n, k, xh, w16, y, 0.0, st.handle())?;
-            if self.lo(2, xl) != 0 {
-                cb.gemm_f16_nt(m, n, k, xl, w16, y, 1.0, st.handle())?;
+        if self.acc16 {
+            let y16 = self.b.f16_out;
+            unsafe {
+                cb.gemm_f16_nt_acc16(m, n, k, xh, w16, y16, false, st.handle())?;
+                if self.lo(2, xl) != 0 {
+                    cb.gemm_f16_nt_acc16(m, n, k, xl, w16, y16, true, st.handle())?;
+                }
             }
+            let cnt = (m * n) as i32;
+            let mut p = kargs![y16, y, cnt];
+            unsafe { self.pf.launch("pf_f16_to_f32", [((m * n) as u32).div_ceil(1024), 1, 1], 256, 0, st, &mut p)? };
+        } else {
+            unsafe {
+                cb.gemm_f16_nt(m, n, k, xh, w16, y, 0.0, st.handle())?;
+                if self.lo(2, xl) != 0 {
+                    cb.gemm_f16_nt(m, n, k, xl, w16, y, 1.0, st.handle())?;
+                }
+            }
+        }
+        if self.fused_deq {
+            return Ok(());
         }
         let (sr, ni) = (l.s_row, n as i32);
         let mut p = kargs![y, sumx, sr, unit, frac, ni];
@@ -413,16 +471,27 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let b = &self.b;
         let st = &self.ex.stream;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
-        let (res, hcn, injw, sg, xn, xr) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn, b.xr);
-        let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
-        unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
-        self.cvt(b.xr, b.xh_big, b.xl_big, b.sumx_big, WIDE, m, 2)?;
-        self.gemm_lin(&hc.down, b.xh_big, b.xl_big, b.sumx_big, b.lo, m)?;
+        let (res, hcn, injw, sg, xn) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn);
+        let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
+        if self.hc_fuse {
+            // xr f32 왕복 제거: 회전 결과를 xh/xl/sumx로 직접 기록한다(디버그 중단 시에만 xr도 기록).
+            let xh = b.xh_big;
+            let sumx = b.sumx_big;
+            let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
+            let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xh, xl_big, sumx, xr_dbg, inj_out];
+            unsafe { self.ex.lay.launch("pf_hc_norm_rht_f16", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+        } else {
+            let xr = b.xr;
+            let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
+            unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            self.cvt(b.xr, b.xh_big, b.xl_big, b.sumx_big, WIDE, m, 2)?;
+        }
+        self.gemm_lin(&hc.down, b.xh_big, xl_big, b.sumx_big, b.lo, m)?;
         let (lo, osg, isg, lo2) = (b.lo, hc.down.out_signs, hc.up.sign_in, b.lo2);
         let mut p = kargs![lo, osg, isg, lo2];
         unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, st, &mut p)? };
         self.cvt(b.lo2, b.xh_big, b.xl_big, b.sumx_big, 256, m, 2)?;
-        self.gemm_lin(&hc.up, b.xh_big, b.xl_big, b.sumx_big, b.gate_rot, m)?;
+        self.gemm_lin(&hc.up, b.xh_big, xl_big, b.sumx_big, b.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
         unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
@@ -723,19 +792,53 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         {
             let mut ps = self.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
-            for i in 0..m {
-                let (emb, ple) = self.ex.token_inputs(tokens, pos0 + i)?;
-                let eo = i * D * 4;
-                for (j, x) in emb.iter().enumerate() {
-                    buf[eo + j * 4..eo + j * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            let row_bytes = D * 4;
+            let half = self.m * row_bytes;
+            let (emb_ple, meta_bytes) = buf.split_at_mut(2 * half);
+            let (emb_all, ple_all) = emb_ple.split_at_mut(half);
+            let nt = self.host_threads.min(m).max(1);
+            let per = m.div_ceil(nt);
+            let host = &self.ex.w.host;
+            let ph = &self.ex.ple_hash;
+            let shards = self.ex.ple_rows_per_shard;
+            std::thread::scope(|sc| -> Result<(), String> {
+                let mut handles = Vec::new();
+                let mut base = 0usize;
+                for (ep, pp) in emb_all.chunks_mut(per * row_bytes).zip(ple_all.chunks_mut(per * row_bytes)) {
+                    let cnt = ep.len() / row_bytes;
+                    let b0 = base;
+                    base += cnt;
+                    handles.push(sc.spawn(move || -> Result<(), String> {
+                        for j in 0..cnt {
+                            let i = b0 + j;
+                            let (emb, ple) = token_inputs_at(host, ph, shards, tokens, pos0 + i)?;
+                            let eo = j * row_bytes;
+                            for (dst, x) in ep[eo..eo + row_bytes].chunks_exact_mut(4).zip(emb.iter()) {
+                                dst.copy_from_slice(&x.to_le_bytes());
+                            }
+                            let po = j * row_bytes;
+                            for (dst, x) in pp[po..po + row_bytes].chunks_exact_mut(4).zip(ple.iter()) {
+                                dst.copy_from_slice(&x.to_le_bytes());
+                            }
+                        }
+                        Ok(())
+                    }));
                 }
-                let po = (self.m + i) * D * 4;
-                for (j, x) in ple.iter().enumerate() {
-                    buf[po + j * 4..po + j * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                let mut err: Option<String> = None;
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if err.is_none() => err = Some(e),
+                        Err(_) if err.is_none() => err = Some("호스트 입력 스레드 패닉".into()),
+                        _ => {}
+                    }
                 }
-            }
-            let mo = 2 * self.m * D * 4;
-            let mut put = |i: usize, v: usize| buf[mo + 4 * i..mo + 4 * i + 4].copy_from_slice(&(v as i32).to_le_bytes());
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })?;
+            let mut put = |i: usize, v: usize| meta_bytes[4 * i..4 * i + 4].copy_from_slice(&(v as i32).to_le_bytes());
             put(0, pos0);
             for sb in 0..m.div_ceil(QSA_QB) {
                 put(1 + sb, pos0 + sb * QSA_QB);
