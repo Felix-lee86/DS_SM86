@@ -11,6 +11,7 @@ pub mod glimmer_tools;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
+pub mod qwen4_chat;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;
