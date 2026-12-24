@@ -1402,10 +1402,14 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const uint32_t* tile = base + (size_t)(c * 8 + 2 * s) * TR::W;
+#ifdef PF_I8_FAKE
+        const uint32_t a0 = __ldg(tile + (lane & 15)), a1 = a0 ^ 1u, a2 = a0 ^ 2u, a3 = a0 ^ 3u;
+#else
         const uint32_t a0 = pf_s8<KIND>(pf_decode_step<KIND>(tile, sa));
         const uint32_t a1 = pf_s8<KIND>(pf_decode_step<KIND>(tile, sb));
         const uint32_t a2 = pf_s8<KIND>(pf_decode_step<KIND>(tile + TR::W, sa));
         const uint32_t a3 = pf_s8<KIND>(pf_decode_step<KIND>(tile + TR::W, sb));
+#endif
 #pragma unroll
         for (int nt = 0; nt < PF_NT; ++nt) {
           if (nt < nnt) {
