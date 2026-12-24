@@ -32,7 +32,7 @@ impl<'d> Qwen4Exec<'d> {
     pub fn prefill_windows(
         &self,
         tokens: &[u32],
-        dr: Option<&Qwen4Drafter<'_, 'd>>,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
     ) -> Result<PrefillOut, String> {
         let p = tokens.len();
