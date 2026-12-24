@@ -322,7 +322,8 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
                 let mut s = format!("  [자기일관 청크]");
                 for (i, n) in names.iter().enumerate() {
                     let c2 = cp.read_buf(n, m)?;
-                    s += &format!(" {n} {:.6}", cos(&c1[i], &c2));
+                    let mx = c1[i].iter().zip(&c2).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    s += &format!(" {n} {mx:.1e}");
                 }
                 exec.reset()?;
                 exec.verify_stop(ids, 0, m, l, stage)?;
