@@ -314,6 +314,27 @@ fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Res
             let refb: Vec<(String, Vec<f32>)> = names.iter().map(|n| (n.to_string(), exec.read_buf8(n, m).unwrap_or_default())).collect();
             exec.reset()?;
             cp.debug_stop(ids, 0, m, l, stage)?;
+            if std::env::var("DBG_SELF").is_ok() {
+                // 결정성 점검: 같은 (층, 단계)를 한 번 더 실행해 청크↔청크, 창↔창을 비교한다.
+                let c1: Vec<Vec<f32>> = names.iter().map(|n| cp.read_buf(n, m).unwrap_or_default()).collect();
+                exec.reset()?;
+                cp.debug_stop(ids, 0, m, l, stage)?;
+                let mut s = format!("  [자기일관 청크]");
+                for (i, n) in names.iter().enumerate() {
+                    let c2 = cp.read_buf(n, m)?;
+                    s += &format!(" {n} {:.6}", cos(&c1[i], &c2));
+                }
+                exec.reset()?;
+                exec.verify_stop(ids, 0, m, l, stage)?;
+                s += " | [창]";
+                for (i, n) in names.iter().enumerate() {
+                    let r2 = exec.read_buf8(n, m).unwrap_or_default();
+                    s += &format!(" {n} {:.6}", cos(&refb[i].1, &r2));
+                }
+                println!("{s}");
+                exec.reset()?;
+                cp.debug_stop(ids, 0, m, l, stage)?;
+            }
             let mut line = format!("L{l} s{stage}:");
             for (n, r) in &refb {
                 let c = cp.read_buf(n, m)?;
