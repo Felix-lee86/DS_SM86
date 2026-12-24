@@ -339,6 +339,99 @@ Q4_TIER_KERNELS(4, t4)
 Q4_TIER_KERNELS(5, t5)
 Q4_TIER_KERNELS(6, t6)
 
+// ───────────────────────────── M≤8 행 Weight-Stationary packed GEMV ─────────────────────────────
+// 가중치 타일을 한 번만 디코드해 활성 행(mask 비트) 최대 8개에 동시에 곱한다(M=1을 8번 돌려 가중치를 8번 읽지 않는다).
+// 행별 입력/출력 위치는 smem 배열 xo[m]/yo[m](float 오프셋)로 받는다: 일반 GEMV는 xo=m·K, yo=m·N,
+// MoE 중복 전문가는 (토큰, 슬롯)마다 임의 위치. 행별 누산 순서는 q4_gemv_tier_at<T,1,NW>와 같아(같은 NW) 비트 단위로 일치한다.
+template <int T, int NW>
+__device__ __forceinline__ void q4_gemv_tier_rows(const float* __restrict__ x, const uint32_t* __restrict__ streams,
+                                                  const __half* __restrict__ s_row, float* __restrict__ y, int N,
+                                                  int K, float unit, unsigned mask, const int* xo, const int* yo,
+                                                  float* red /* smem [NW][16][8] */) {
+  typedef Q4Tier<T> TR;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int blk = blockIdx.x;
+  const int tc = K >> 4;
+  const Q4Step sa = q4_make_step<T>(lane);
+  const Q4Step sb = q4_make_step<T>(lane + 32);
+  const float cen = TR::centre();
+  const float cfl = floorf(cen);
+  const float frac = cen - cfl;
+  const float cmag = 8388608.0f + cfl;
+  const int c0 = (lane & 3) * 4;
+  float accA[8], accB[8], xsum[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) { accA[m] = 0.f; accB[m] = 0.f; xsum[m] = 0.f; }
+  const uint32_t* base = streams + (size_t)blk * tc * TR::W;
+#pragma unroll 2
+  for (int j = warp; j < tc; j += NW) {
+    const uint32_t* tile = base + (size_t)j * TR::W;
+    const uint32_t ra = q4_decode_step<T>(tile, sa);
+    const uint32_t rb = q4_decode_step<T>(tile, sb);
+    const float wa0 = q4_byte_raw<0>(ra) - cmag, wa1 = q4_byte_raw<1>(ra) - cmag;
+    const float wa2 = q4_byte_raw<2>(ra) - cmag, wa3 = q4_byte_raw<3>(ra) - cmag;
+    const float wb0 = q4_byte_raw<0>(rb) - cmag, wb1 = q4_byte_raw<1>(rb) - cmag;
+    const float wb2 = q4_byte_raw<2>(rb) - cmag, wb3 = q4_byte_raw<3>(rb) - cmag;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if ((mask >> m) & 1u) {
+        const float4 xv = q4_ldx4(x + xo[m] + (size_t)j * 16 + c0);
+        accA[m] = fmaf(wa0, xv.x, fmaf(wa1, xv.y, fmaf(wa2, xv.z, fmaf(wa3, xv.w, accA[m]))));
+        accB[m] = fmaf(wb0, xv.x, fmaf(wb1, xv.y, fmaf(wb2, xv.z, fmaf(wb3, xv.w, accB[m]))));
+        xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    accA[m] = fmaf(-frac, xsum[m], accA[m]);
+    accB[m] = fmaf(-frac, xsum[m], accB[m]);
+    accA[m] += __shfl_xor_sync(0xffffffffu, accA[m], 1);
+    accA[m] += __shfl_xor_sync(0xffffffffu, accA[m], 2);
+    accB[m] += __shfl_xor_sync(0xffffffffu, accB[m], 1);
+    accB[m] += __shfl_xor_sync(0xffffffffu, accB[m], 2);
+    if ((lane & 3) == 0) {
+      red[(warp * 16 + (lane >> 2)) * 8 + m] = accA[m];
+      red[(warp * 16 + (lane >> 2) + 8) * 8 + m] = accB[m];
+    }
+  }
+  __syncthreads();
+  const int t = threadIdx.x;
+  if (t < 16 * 8) {
+    const int row = t >> 3;
+    const int m = t & 7;
+    if ((mask >> m) & 1u) {
+      float sum = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW; ++w) sum += red[(w * 16 + row) * 8 + m];
+      const int n = blk * 16 + row;
+      y[yo[m] + n] = sum * unit * __half2float(__ldg(s_row + n));
+    }
+  }
+}
+
+#define Q4_TIER_KERNEL_M8(T, NAME, NW)                                                             \
+  extern "C" __global__ void __launch_bounds__(NW * 32)                                            \
+      qwen4_fitq_gemv_##NAME##_w##NW##_m8(const float* __restrict__ x,                             \
+                                          const uint32_t* __restrict__ st,                         \
+                                          const __half* __restrict__ sr, float* __restrict__ y,    \
+                                          int N, int K, int M, float unit) {                       \
+    __shared__ int xo[8], yo[8];                                                                   \
+    __shared__ float red[NW * 16 * 8];                                                             \
+    if (threadIdx.x < 8) { xo[threadIdx.x] = threadIdx.x * K; yo[threadIdx.x] = threadIdx.x * N; } \
+    __syncthreads();                                                                               \
+    q4_gemv_tier_rows<T, NW>(x, st, sr, y, N, K, unit, (1u << M) - 1u, xo, yo, red);               \
+  }
+#define Q4_TIER_KERNELS_M8(T, NAME) Q4_TIER_KERNEL_M8(T, NAME, 8) Q4_TIER_KERNEL_M8(T, NAME, 16)
+Q4_TIER_KERNELS_M8(0, t2)
+Q4_TIER_KERNELS_M8(1, t2p5)
+Q4_TIER_KERNELS_M8(2, t3)
+Q4_TIER_KERNELS_M8(3, t3p5)
+Q4_TIER_KERNELS_M8(4, t4)
+Q4_TIER_KERNELS_M8(5, t5)
+Q4_TIER_KERNELS_M8(6, t6)
+
 // ───────────────────────────── plain8 / BF16 GEMV (행당 WPR 워프) ─────────────────────────────
 
 // WPR: 행당 워프 수(1,2,4,8). 블록 = 8 워프 = 8/WPR 행. K%16==0 (plain8), K%8==0 (bf16).
@@ -484,6 +577,16 @@ __device__ __forceinline__ void q4_gemv_bf16(const float* __restrict__ x, const 
       const float* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int N,    \
       int K, int M) {                                                                               \
     q4_gemv_bf16<WPR, 4>(x, w, y, N, K, M);                                                         \
+  }                                                                                                 \
+  extern "C" __global__ void __launch_bounds__(256) qwen4_fitq_gemv_plain8_w##WPR##_m8(             \
+      const float* __restrict__ x, const uint8_t* __restrict__ u8, const __half* __restrict__ sr,   \
+      float* __restrict__ y, int N, int K, int M) {                                                 \
+    q4_gemv_plain8<WPR, 8>(x, u8, sr, y, N, K, M);                                                  \
+  }                                                                                                 \
+  extern "C" __global__ void __launch_bounds__(256) qwen4_gemv_bf16_f32_w##WPR##_m8(                \
+      const float* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int N,    \
+      int K, int M) {                                                                               \
+    q4_gemv_bf16<WPR, 8>(x, w, y, N, K, M);                                                         \
   }
 Q4_ROW_KERNELS(1)
 Q4_ROW_KERNELS(2)
@@ -680,6 +783,9 @@ qwen4_moe_swiglu_rht_f32(const float* __restrict__ y_gu, const int* __restrict__
   const int slot = blockIdx.x;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
+  ids += blockIdx.y * 8;  // 토큰(행) 오프셋
+  y_gu += (size_t)blockIdx.y * 8 * 1024;
+  xdn += (size_t)blockIdx.y * 8 * 512;
   const int e = ids[slot];
   const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_gu_osign[e]);
   {
@@ -713,6 +819,12 @@ qwen4_moe_down_reduce_f32(const float* __restrict__ y_dn, const int* __restrict_
   const int blk = blockIdx.x;
   const int lane = threadIdx.x & 31;
   const int slot = threadIdx.x >> 5;
+  ids += blockIdx.y * 8;  // 토큰(행) 오프셋
+  w8 += blockIdx.y * 8;
+  y_dn += (size_t)blockIdx.y * 8 * 2048;
+  y_sh += (size_t)blockIdx.y * 2048;
+  sg += blockIdx.y;
+  blk_out += (size_t)blockIdx.y * 2048;
   const int e = ids[slot];
   const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_dn_osign[e]);
   const float4 v = q4c_ld4(y_dn + (size_t)slot * 2048 + blk * 128 + lane * 4);
@@ -753,4 +865,266 @@ qwen4_shared_gu_swiglu_bf16(const float* __restrict__ x, const uint16_t* __restr
   ag = q4c_warp_sum(ag);
   au = q4c_warp_sum(au);
   if (lane == 0) h[i] = q4c_silu(ag) * au;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 검증창(M≤8 토큰) MoE: 라우터(M행) + 중복 전문가 제거 계획 + 전문가당 가중치 1회 로드(Weight-Stationary)
+// ═════════════════════════════════════════════════════════════════════════════
+
+// 라우터 M행: 워프가 전문가 행 하나(BF16 2048)를 한 번 읽어 M개 토큰 dot을 동시에 낸다. 마지막 도착 블록이 토큰마다 워프 1개로
+// softmax+top-8(M=1 커널과 같은 코드)을 끝내고, 이어서 토큰들의 전문가 합집합을 압축한다:
+//   uids[u] = 고유 전문가 번호, umask[u] = 그 전문가를 고른 토큰 비트마스크, n_uniq[0] = 고유 개수.
+// grid = 32, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_moe_router_m_f32(const float* __restrict__ x, const uint16_t* __restrict__ wr, const uint16_t* __restrict__ wsg,
+                       float* logits, unsigned int* counter, int* top_ids, float* top_w, float* sg_out,
+                       int* uids, unsigned int* umask, int* n_uniq, int M) {
+  __shared__ int is_last;
+  __shared__ float sp[8][256];
+  __shared__ int sel[8][8];
+  __shared__ int wcnt_s[8];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int e = blockIdx.x * 8 + warp;
+  {
+    float acc[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.f;
+    const uint4* row = reinterpret_cast<const uint4*>(wr + (size_t)e * 2048);
+    for (int c = lane; c < 256; c += 32) {
+      const uint4 w = __ldg(row + c);
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (m < M) {
+          const float4 xa = q4c_ld4(x + (size_t)m * 2048 + c * 8), xb = q4c_ld4(x + (size_t)m * 2048 + c * 8 + 4);
+          float a = acc[m];
+          a = fmaf(q4c_bf_lo(w.x), xa.x, a); a = fmaf(q4c_bf_hi(w.x), xa.y, a);
+          a = fmaf(q4c_bf_lo(w.y), xa.z, a); a = fmaf(q4c_bf_hi(w.y), xa.w, a);
+          a = fmaf(q4c_bf_lo(w.z), xb.x, a); a = fmaf(q4c_bf_hi(w.z), xb.y, a);
+          a = fmaf(q4c_bf_lo(w.w), xb.z, a); a = fmaf(q4c_bf_hi(w.w), xb.w, a);
+          acc[m] = a;
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        const float r = q4c_warp_sum(acc[m]);
+        if (lane == 0) logits[(size_t)m * 256 + e] = r;
+      }
+    }
+  }
+  if (blockIdx.x == 0 && warp == 0) {
+    float acc[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.f;
+    const uint4* row = reinterpret_cast<const uint4*>(wsg);
+    for (int c = lane; c < 256; c += 32) {
+      const uint4 w = __ldg(row + c);
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (m < M) {
+          const float4 xa = q4c_ld4(x + (size_t)m * 2048 + c * 8), xb = q4c_ld4(x + (size_t)m * 2048 + c * 8 + 4);
+          float a = acc[m];
+          a = fmaf(q4c_bf_lo(w.x), xa.x, a); a = fmaf(q4c_bf_hi(w.x), xa.y, a);
+          a = fmaf(q4c_bf_lo(w.y), xa.z, a); a = fmaf(q4c_bf_hi(w.y), xa.w, a);
+          a = fmaf(q4c_bf_lo(w.z), xb.x, a); a = fmaf(q4c_bf_hi(w.z), xb.y, a);
+          a = fmaf(q4c_bf_lo(w.w), xb.z, a); a = fmaf(q4c_bf_hi(w.w), xb.w, a);
+          acc[m] = a;
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        const float r = q4c_warp_sum(acc[m]);
+        if (lane == 0) sg_out[m] = q4c_sigmoid(r);
+      }
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int prev = atomicAdd(counter, 1u);
+    is_last = (prev == gridDim.x - 1) ? 1 : 0;
+  }
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+  if (warp < M) {  // 토큰 warp의 softmax + top-8 (M=1 라우터와 같은 연산)
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float v = __ldcg(logits + (size_t)warp * 256 + lane * 8 + i);
+      sp[warp][lane * 8 + i] = v;
+      mx = fmaxf(mx, v);
+    }
+    mx = q4c_warp_max(mx);
+    float ex = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float ee = expf(sp[warp][lane * 8 + i] - mx);
+      sp[warp][lane * 8 + i] = ee;
+      ex += ee;
+    }
+    const float sum = q4c_warp_sum(ex);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sp[warp][lane * 8 + i] = sp[warp][lane * 8 + i] / sum;
+    __syncwarp();
+    float sel_p = 0.f, tot = 0.f;
+    int sel_i = 0;
+    for (int r = 0; r < 8; ++r) {
+      float bv = sp[warp][lane * 8];
+      int bi = lane * 8;
+#pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        const float c = sp[warp][lane * 8 + i];
+        if (c > bv) { bv = c; bi = lane * 8 + i; }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if ((bi >> 3) == lane) sp[warp][bi] = -1.0f;
+      __syncwarp();
+      if (lane == r) { sel_p = bv; sel_i = bi; }
+      tot += bv;
+    }
+    tot = fmaxf(tot, 6.1035156e-5f);
+    if (lane < 8) {
+      top_ids[warp * 8 + lane] = sel_i;
+      top_w[warp * 8 + lane] = sel_p / tot;
+      sel[warp][lane] = sel_i;
+    }
+  }
+  __syncthreads();
+  {  // 전문가 합집합 압축(스레드 = 전문가 번호)
+    const int t = threadIdx.x;
+    unsigned int mk = 0;
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        if (sel[m][k] == t) mk |= 1u << m;
+      }
+    }
+    const bool has = mk != 0;
+    const unsigned int bal = __ballot_sync(0xffffffffu, has);
+    const int wpos = __popc(bal & ((1u << lane) - 1u));
+    if (lane == 0) wcnt_s[warp] = __popc(bal);
+    __syncthreads();
+    int base = 0, total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (w < warp) base += wcnt_s[w];
+      total += wcnt_s[w];
+    }
+    if (has) {
+      uids[base + wpos] = t;
+      umask[base + wpos] = mk;
+    }
+    if (t == 0) {
+      *n_uniq = total;
+      *counter = 0u;
+    }
+  }
+}
+
+// 중복 제거된 전문가당 packed GEMV(Weight-Stationary): grid = (N/16, 64 슬롯), block = NW*32. 슬롯 u ≥ n_uniq 는 즉시 종료.
+// SHARED_X: gate_up(토큰당 입력 1벡터 x[m][K]) / !SHARED_X: down(입력 [(m·8+slot)][K], 슬롯 = 토큰 m의 top-8 안 전문가 위치).
+// 출력 y[(m·8+slot)·N + n] — M=1 그룹 커널과 같은 [토큰][슬롯][N] 레이아웃이라 swiglu/down_reduce가 그대로 읽는다.
+template <bool SHARED_X, int NW>
+__device__ __forceinline__ void q4_moe_gemv_m_body(const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,
+                                                   const uint64_t* __restrict__ tb_srow,
+                                                   const uint32_t* __restrict__ tb_tier,
+                                                   const float* __restrict__ tb_unit, const int* __restrict__ uids,
+                                                   const unsigned int* __restrict__ umask,
+                                                   const int* __restrict__ n_uniq, const int* __restrict__ top_ids,
+                                                   float* __restrict__ y, int N, int K) {
+  __shared__ int xo[8], yo[8];
+  __shared__ float red[NW * 16 * 8];
+  const int u = blockIdx.y;
+  if (u >= *n_uniq) return;
+  const int e = uids[u];
+  const unsigned int mask = umask[u];
+  if (threadIdx.x < 8) {
+    const int m = threadIdx.x;
+    int slot = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      if (top_ids[m * 8 + k] == e) slot = k;
+    }
+    xo[m] = SHARED_X ? m * K : (m * 8 + slot) * K;
+    yo[m] = (m * 8 + slot) * N;
+  }
+  __syncthreads();
+  const uint32_t* st = reinterpret_cast<const uint32_t*>(tb_streams[e]);
+  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
+  const float unit = tb_unit[e];
+  switch (tb_tier[e]) {
+    case 0: q4_gemv_tier_rows<0, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    case 1: q4_gemv_tier_rows<1, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    case 2: q4_gemv_tier_rows<2, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    case 3: q4_gemv_tier_rows<3, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    case 4: q4_gemv_tier_rows<4, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    case 5: q4_gemv_tier_rows<5, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+    default: q4_gemv_tier_rows<6, NW>(x, st, sr, y, N, K, unit, mask, xo, yo, red); break;
+  }
+}
+
+#define Q4_MOE_GEMV_M(NAME, SHARED, NW)                                                                      \
+  extern "C" __global__ void __launch_bounds__(NW * 32, 1) qwen4_moe_gemv_m_##NAME##_w##NW(                  \
+      const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,                                 \
+      const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier,                           \
+      const float* __restrict__ tb_unit, const int* __restrict__ uids, const unsigned int* __restrict__ umask, \
+      const int* __restrict__ n_uniq, const int* __restrict__ top_ids, float* __restrict__ y, int N,        \
+      int K) {                                                                                              \
+    q4_moe_gemv_m_body<SHARED, NW>(x, tb_streams, tb_srow, tb_tier, tb_unit, uids, umask, n_uniq, top_ids, y, N, K); \
+  }
+Q4_MOE_GEMV_M(gu, true, 4)
+Q4_MOE_GEMV_M(gu, true, 8)
+Q4_MOE_GEMV_M(gu, true, 16)
+Q4_MOE_GEMV_M(dn, false, 2)
+Q4_MOE_GEMV_M(dn, false, 4)
+Q4_MOE_GEMV_M(dn, false, 8)
+
+// 공유 전문가 gate/up(BF16 [512,2048] 2개) + SwiGLU, M행: 워프당 행 1개, 가중치 1회 로드로 M개 토큰 dot. grid = 64, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_shared_gu_swiglu_bf16_m(const float* __restrict__ x, const uint16_t* __restrict__ wg,
+                              const uint16_t* __restrict__ wu, float* __restrict__ h, int M) {
+  const int lane = threadIdx.x & 31;
+  const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+  float ag[8], au[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) { ag[m] = 0.f; au[m] = 0.f; }
+  const uint4* rg = reinterpret_cast<const uint4*>(wg + (size_t)i * 2048);
+  const uint4* ru = reinterpret_cast<const uint4*>(wu + (size_t)i * 2048);
+  for (int c = lane; c < 256; c += 32) {
+    const uint4 a = __ldg(rg + c), b = __ldg(ru + c);
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        const float4 xa = q4c_ld4(x + (size_t)m * 2048 + c * 8), xb = q4c_ld4(x + (size_t)m * 2048 + c * 8 + 4);
+        float g = ag[m], u = au[m];
+        g = fmaf(q4c_bf_lo(a.x), xa.x, g); g = fmaf(q4c_bf_hi(a.x), xa.y, g);
+        g = fmaf(q4c_bf_lo(a.y), xa.z, g); g = fmaf(q4c_bf_hi(a.y), xa.w, g);
+        g = fmaf(q4c_bf_lo(a.z), xb.x, g); g = fmaf(q4c_bf_hi(a.z), xb.y, g);
+        g = fmaf(q4c_bf_lo(a.w), xb.z, g); g = fmaf(q4c_bf_hi(a.w), xb.w, g);
+        u = fmaf(q4c_bf_lo(b.x), xa.x, u); u = fmaf(q4c_bf_hi(b.x), xa.y, u);
+        u = fmaf(q4c_bf_lo(b.y), xa.z, u); u = fmaf(q4c_bf_hi(b.y), xa.w, u);
+        u = fmaf(q4c_bf_lo(b.z), xb.x, u); u = fmaf(q4c_bf_hi(b.z), xb.y, u);
+        u = fmaf(q4c_bf_lo(b.w), xb.z, u); u = fmaf(q4c_bf_hi(b.w), xb.w, u);
+        ag[m] = g; au[m] = u;
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    if (m < M) {
+      const float g = q4c_warp_sum(ag[m]);
+      const float u = q4c_warp_sum(au[m]);
+      if (lane == 0) h[(size_t)m * 512 + i] = q4c_silu(g) * u;
+    }
+  }
 }
