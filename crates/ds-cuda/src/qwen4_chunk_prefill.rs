@@ -983,6 +983,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
 
     // ───────────────────────────── 호스트 입력 ─────────────────────────────
 
+    /// 동기 업로드(디버그·단발 경로): 링 슬롯을 채우고 H2D까지 직접 수행한다.
     fn upload(&self, tokens: &[u32], pos0: usize, m: usize) -> Result<(), String> {
         let ring = self.pin_ring.get();
         self.pin_ring.set((ring + 1) % 3);
@@ -990,70 +991,18 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.pin_ev[ring].synchronize().map_err(s)?;
         }
         let t0 = Instant::now();
-        let meta_n = 2 + self.m / QSA_QB + 2 + self.m / PLE_SUB + 2;
-        let bytes = 2 * self.m * D * 4 + meta_n * 4;
         {
             let mut ps = self.pinned.borrow_mut();
-            let buf = ps[ring].as_mut_slice();
-            let row_bytes = D * 4;
-            let half = self.m * row_bytes;
-            let (emb_ple, meta_bytes) = buf.split_at_mut(2 * half);
-            let (emb_all, ple_all) = emb_ple.split_at_mut(half);
-            let m_bytes = m * row_bytes;
-            let (emb_m, ple_m) = (&mut emb_all[..m_bytes], &mut ple_all[..m_bytes]);
-            let nt = self.host_threads.min(m).max(1);
-            let per = m.div_ceil(nt);
-            let host = &self.ex.w.host;
-            let ph = &self.ex.ple_hash;
-            let shards = self.ex.ple_rows_per_shard;
-            std::thread::scope(|sc| -> Result<(), String> {
-                let mut handles = Vec::new();
-                let mut base = 0usize;
-                for (ep, pp) in emb_m.chunks_mut(per * row_bytes).zip(ple_m.chunks_mut(per * row_bytes)) {
-                    let cnt = ep.len() / row_bytes;
-                    let b0 = base;
-                    base += cnt;
-                    handles.push(sc.spawn(move || -> Result<(), String> {
-                        for j in 0..cnt {
-                            let i = b0 + j;
-                            let (emb, ple) = token_inputs_at(host, ph, shards, tokens, pos0 + i)?;
-                            let eo = j * row_bytes;
-                            for (dst, x) in ep[eo..eo + row_bytes].chunks_exact_mut(4).zip(emb.iter()) {
-                                dst.copy_from_slice(&x.to_le_bytes());
-                            }
-                            let po = j * row_bytes;
-                            for (dst, x) in pp[po..po + row_bytes].chunks_exact_mut(4).zip(ple.iter()) {
-                                dst.copy_from_slice(&x.to_le_bytes());
-                            }
-                        }
-                        Ok(())
-                    }));
-                }
-                let mut err: Option<String> = None;
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) if err.is_none() => err = Some(e),
-                        Err(_) if err.is_none() => err = Some("호스트 입력 스레드 패닉".into()),
-                        _ => {}
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(()),
-                }
-            })?;
-            let mut put = |i: usize, v: usize| meta_bytes[4 * i..4 * i + 4].copy_from_slice(&(v as i32).to_le_bytes());
-            put(0, pos0);
-            for sb in 0..m.div_ceil(QSA_QB) {
-                put(1 + sb, pos0 + sb * QSA_QB);
-            }
-            let ple_base = 2 + self.m / QSA_QB + 1;
-            for sb in 0..m.div_ceil(PLE_SUB) {
-                put(ple_base + sb, pos0 + sb * PLE_SUB);
-            }
+            fill_inputs(ps[ring].as_mut_slice(), self.m, self.host_threads, &self.ex.w.host, &self.ex.ple_hash, self.ex.ple_rows_per_shard, tokens, pos0, m)?;
         }
         self.host_s.set(self.host_s.get() + t0.elapsed().as_secs_f64());
+        self.h2d_ring(ring)
+    }
+
+    /// 링 슬롯 `ring`의 채워진 입력을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
+    fn h2d_ring(&self, ring: usize) -> Result<(), String> {
+        let meta_n = 2 + self.m / QSA_QB + 2 + self.m / PLE_SUB + 2;
+        let bytes = 2 * self.m * D * 4 + meta_n * 4;
         let ps = self.pinned.borrow();
         self.ex.drv.memcpy_h2d_async_at(self.b.inbuf, &ps[ring].as_slice()[..bytes], &self.ex.stream).map_err(s)?;
         self.pin_ev[ring].record(&self.ex.stream).map_err(s)?;
@@ -1133,31 +1082,81 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.prof_last.set(t0);
         let drafter_from = p.saturating_sub(2048 + 8);
         let nch = p.div_ceil(self.m);
-        let mut m_last = 0usize;
-        for c in 0..nch {
-            let pos0 = c * self.m;
-            let m = (p - pos0).min(self.m);
-            m_last = m;
-            self.upload(tokens, pos0, m)?;
-            self.tick("host_upload")?;
-            let need_taps = dr.is_some() && pos0 + m > drafter_from;
-            self.taps_on.set(need_taps && self.b.taps != 0);
-            self.enqueue_chunk(pos0, m)?;
-            if let (Some(dr), true) = (dr, self.taps_on.get()) {
-                // 청크 탭을 8행 창 단위로 드래프터 컨텍스트에 적재(드래프터 윈도 구간만).
-                let mut r = 0usize;
-                while r < m {
-                    let rows = (m - r).min(8);
-                    if pos0 + r + rows > drafter_from {
-                        let src = self.b.taps + (r * TAP_ROW * 4) as u64;
-                        ex.drv.memcpy_dtod_async_at(ex.taps_ptr(), src, rows * TAP_ROW * 4, &ex.stream).map_err(s)?;
-                        dr.stage_taps_from_exec()?;
-                        dr.ctx_prefill(pos0 + r, rows, true)?;
+        // 호스트 입력(임베딩+PLE)은 생산 스레드가 핀드 링 3슬롯에 미리 채운다(최대 2청크 앞서). 메인은 완성 신호를 받아 H2D만 한다.
+        // 슬롯 재사용 허가: 메인이 청크 c의 H2D를 쌓은 뒤 청크 c−1 H2D 이벤트가 끝났음을 확인하고 허가 1개를 보낸다(→ 청크 c+2 생산).
+        let bufs: Vec<SendBuf> = {
+            let mut ps = self.pinned.borrow_mut();
+            ps.iter_mut()
+                .map(|b| {
+                    let sl = b.as_mut_slice();
+                    SendBuf(sl.as_mut_ptr(), sl.len())
+                })
+                .collect()
+        };
+        let (host, ph, shards, cap_m, threads) = (&ex.w.host, &ex.ple_hash, ex.ple_rows_per_shard, self.m, self.host_threads);
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (tx_free, rx_free) = std::sync::mpsc::channel::<()>();
+        let (m_last, host_secs) = std::thread::scope(|sc| -> Result<(usize, f64), String> {
+            let bufs = &bufs;
+            let producer = sc.spawn(move || -> f64 {
+                let mut total = 0.0f64;
+                for c in 0..nch {
+                    if c >= 3 && rx_free.recv().is_err() {
+                        break;
                     }
-                    r += rows;
+                    let (pos0, m) = (c * cap_m, (p - c * cap_m).min(cap_m));
+                    let t = Instant::now();
+                    // SAFETY: 슬롯 c%3은 허가 규약상 지금 이 스레드만 접근한다.
+                    let r = fill_inputs(unsafe { bufs[c % 3].slice() }, cap_m, threads, host, ph, shards, tokens, pos0, m);
+                    total += t.elapsed().as_secs_f64();
+                    let failed = r.is_err();
+                    if tx_ready.send(r).is_err() || failed {
+                        break;
+                    }
                 }
-            }
-        }
+                total
+            });
+            let run = (|| -> Result<usize, String> {
+                let mut m_last = 0usize;
+                for c in 0..nch {
+                    let pos0 = c * self.m;
+                    let m = (p - pos0).min(self.m);
+                    m_last = m;
+                    rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
+                    let ring = c % 3;
+                    // 슬롯 c%3의 이전 사용(청크 c−3) H2D는 허가 규약상 이미 완료 확인됨.
+                    self.h2d_ring(ring)?;
+                    if c >= 1 {
+                        self.pin_ev[(c - 1) % 3].synchronize().map_err(s)?;
+                        let _ = tx_free.send(());
+                    }
+                    self.tick("host_upload")?;
+                    let need_taps = dr.is_some() && pos0 + m > drafter_from;
+                    self.taps_on.set(need_taps && self.b.taps != 0);
+                    self.enqueue_chunk(pos0, m)?;
+                    if let (Some(dr), true) = (dr, self.taps_on.get()) {
+                        // 청크 탭을 8행 창 단위로 드래프터 컨텍스트에 적재(드래프터 윈도 구간만).
+                        let mut r = 0usize;
+                        while r < m {
+                            let rows = (m - r).min(8);
+                            if pos0 + r + rows > drafter_from {
+                                let src = self.b.taps + (r * TAP_ROW * 4) as u64;
+                                ex.drv.memcpy_dtod_async_at(ex.taps_ptr(), src, rows * TAP_ROW * 4, &ex.stream).map_err(s)?;
+                                dr.stage_taps_from_exec()?;
+                                dr.ctx_prefill(pos0 + r, rows, true)?;
+                            }
+                            r += rows;
+                        }
+                    }
+                }
+                Ok(m_last)
+            })();
+            drop(tx_free);
+            drop(rx_ready);
+            let total = producer.join().map_err(|_| "호스트 입력 생산 스레드 패닉".to_string())?;
+            run.map(|ml| (ml, total))
+        })?;
+        self.host_s.set(host_secs);
         // 마지막 토큰: 마지막 청크의 잔차·대기 블록 행을 검증창 head 경로로 넘긴다.
         let b = &self.b;
         let last = m_last - 1;
@@ -1170,6 +1169,88 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
         Ok(PrefillOut { next, last_logits, seconds: t0.elapsed().as_secs_f64(), windows: nch })
     }
+}
+
+/// 핀드 버퍼 포인터(호스트 입력 생산 스레드로 넘기는 용도). 소비(H2D)와 생산은 링 슬롯 수명 규약으로 겹치지 않는다.
+struct SendBuf(*mut u8, usize);
+// SAFETY: 슬롯은 한 시점에 생산 스레드 또는 H2D 소비 중 하나만 접근한다(prefill의 허가 채널 + 이벤트 동기화).
+unsafe impl Send for SendBuf {}
+unsafe impl Sync for SendBuf {}
+impl SendBuf {
+    /// SAFETY: 호출자가 슬롯 배타 접근을 보장해야 한다.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice(&self) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.0, self.1)
+    }
+}
+
+/// 호스트 입력 한 청크(토큰별 임베딩·PLE f32 + 메타 i32)를 핀드 버퍼 `buf`에 채운다. `cap_m`은 버퍼 용량 청크 크기.
+#[allow(clippy::too_many_arguments)]
+fn fill_inputs(
+    buf: &mut [u8],
+    cap_m: usize,
+    threads: usize,
+    host: &crate::qwen4_weights::Qwen4HostTables,
+    ph: &crate::qwen4_forward_ref::PleHash,
+    shards: usize,
+    tokens: &[u32],
+    pos0: usize,
+    m: usize,
+) -> Result<(), String> {
+    let row_bytes = D * 4;
+    let half = cap_m * row_bytes;
+    let (emb_ple, meta_bytes) = buf.split_at_mut(2 * half);
+    let (emb_all, ple_all) = emb_ple.split_at_mut(half);
+    let m_bytes = m * row_bytes;
+    let (emb_m, ple_m) = (&mut emb_all[..m_bytes], &mut ple_all[..m_bytes]);
+    let nt = threads.min(m).max(1);
+    let per = m.div_ceil(nt);
+    std::thread::scope(|sc| -> Result<(), String> {
+        let mut handles = Vec::new();
+        let mut base = 0usize;
+        for (ep, pp) in emb_m.chunks_mut(per * row_bytes).zip(ple_m.chunks_mut(per * row_bytes)) {
+            let cnt = ep.len() / row_bytes;
+            let b0 = base;
+            base += cnt;
+            handles.push(sc.spawn(move || -> Result<(), String> {
+                for j in 0..cnt {
+                    let i = b0 + j;
+                    let (emb, ple) = token_inputs_at(host, ph, shards, tokens, pos0 + i)?;
+                    let eo = j * row_bytes;
+                    for (dst, x) in ep[eo..eo + row_bytes].chunks_exact_mut(4).zip(emb.iter()) {
+                        dst.copy_from_slice(&x.to_le_bytes());
+                    }
+                    for (dst, x) in pp[eo..eo + row_bytes].chunks_exact_mut(4).zip(ple.iter()) {
+                        dst.copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+                Ok(())
+            }));
+        }
+        let mut err: Option<String> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if err.is_none() => err = Some(e),
+                Err(_) if err.is_none() => err = Some("호스트 입력 스레드 패닉".into()),
+                _ => {}
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })?;
+    let mut put = |i: usize, v: usize| meta_bytes[4 * i..4 * i + 4].copy_from_slice(&(v as i32).to_le_bytes());
+    put(0, pos0);
+    for sb in 0..m.div_ceil(QSA_QB) {
+        put(1 + sb, pos0 + sb * QSA_QB);
+    }
+    let ple_base = 2 + cap_m / QSA_QB + 1;
+    for sb in 0..m.div_ceil(PLE_SUB) {
+        put(ple_base + sb, pos0 + sb * PLE_SUB);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
