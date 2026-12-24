@@ -199,6 +199,11 @@ impl<'d> VerifyState<'d> {
         self.b.ple_gated
     }
 
+    /// 캡처된 검증창 그래프를 모두 폐기한다(KO-Gate α 변경 시).
+    pub(crate) fn clear_graphs(&self) {
+        self.graphs.borrow_mut().clear();
+    }
+
     pub(crate) fn set_taps(&self, on: bool) {
         self.taps_on.set(on);
         self.graphs.borrow_mut().clear();
@@ -644,6 +649,11 @@ impl<'d> Qwen4Exec<'d> {
     /// 검증창 로짓 `[m][VOCAB]`.
     pub fn read_verify_logits(&self, m: usize) -> Result<Vec<f32>, String> {
         self.read_f32(self.v8.b.logits, m * VOCAB)
+    }
+
+    /// DFlash2 탭 버퍼 `[M][5·2048]` f32의 디바이스 주소(M=1 AR은 행 0만 기록). 드래프터가 D2H/H2D 없이 직접 소비한다(Phase 2A-2).
+    pub fn taps_ptr(&self) -> u64 {
+        self.v8.b.taps
     }
 
     /// DFlash2 탭 `[m][5·2048]` (`set_taps(true)` 이후 실행분).

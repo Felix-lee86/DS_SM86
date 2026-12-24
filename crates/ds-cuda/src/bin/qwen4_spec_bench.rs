@@ -1,0 +1,504 @@
+//! Qwen4 Phase 2A-2 DFlash2 투기적 디코드 검수·실측 도구(RTX 3090, `flock /tmp/gpu3090.lock` 아래에서만 실행).
+//!
+//! 사용: `qwen4_spec_bench MODEL_DIR DRAFTER_DIR <cmd> [옵션]`
+//!   ref-check  --ids a,b,c [--ctx N]            GPU 드래프터 vs CPU 참조(층별 은닉 cos, 로짓, 후보, 드래프트 7/7)
+//!   ref-long   --len N [--ctx N]                합성 컨텍스트(N 위치, 윈도 2048 경계·링 랩 포함) GPU vs CPU
+//!   gates      --manifest FILE [--n-gen 256]    AR M=1 vs Spec 무손실 + 성능표(워크로드: `이름|alpha|ids_csv` 줄)
+//!   tie-check  --ids a,b --alpha A --at N       생성 N번째 토큰을 만든 스텝의 AR(M=1) vs 검증창 row0 로짓 비교(근접 동점 판별)
+//!   time-draft [--iters N]                      드래프터 그래프 GPU 시간(ctx/draft 단독 반복)
+
+use std::time::Instant;
+
+use ds_cuda::driver::CudaDriver;
+use ds_cuda::qwen4_dflash::{spec_generate, Qwen4Drafter, SpecOut};
+use ds_cuda::qwen4_dflash_ref::{DrafterRef, DF_BLOCK, DF_MASK_ID, DF_TAPS};
+use ds_cuda::qwen4_fitq_ref::FitqFileRef;
+use ds_cuda::qwen4_gpu_exec::{ExecConfig, Qwen4Exec};
+use ds_cuda::qwen4_weights::Qwen4Weights;
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (*x as f64, *y as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ab / (aa.sqrt() * bb.sqrt()).max(1e-300)
+}
+
+fn ids_of(csv: &str) -> Vec<u32> {
+    csv.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).collect()
+}
+
+fn gib(b: u64) -> f64 {
+    b as f64 / 1073741824.0
+}
+
+/// 결정적 의사 난수(정규 근사) — 합성 탭용.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((self.0 >> 40) as f32) / ((1u64 << 24) as f32);
+        u * 2.0 - 1.0
+    }
+}
+
+struct Ctx<'a, 'd: 'a> {
+    w: &'a Qwen4Weights<'d>,
+    exec: &'a Qwen4Exec<'d>,
+    dr: &'a Qwen4Drafter<'a, 'd>,
+    model_dir: String,
+    drafter_dir: String,
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 4 {
+        return Err("사용: qwen4_spec_bench MODEL_DIR DRAFTER_DIR <ref-check|ref-long|gates|time-draft> [옵션]".into());
+    }
+    let (model_dir, drafter_dir, cmd) = (args[1].clone(), args[2].clone(), args[3].clone());
+    let ctx_len: usize = arg(&args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(4096);
+    let drv = CudaDriver::load().map_err(|e| e.to_string())?;
+    drv.init().map_err(|e| e.to_string())?;
+    let dev = drv.device(0).map_err(|e| e.to_string())?;
+    println!("GPU: {}", drv.device_name(dev).map_err(|e| e.to_string())?);
+    let cx = drv.primary_ctx_retain(dev).map_err(|e| e.to_string())?;
+    drv.ctx_set_current(cx).map_err(|e| e.to_string())?;
+    let vram = |d: &CudaDriver| {
+        let (free, total) = d.mem_get_info().unwrap_or((0, 0));
+        (total - free) as f64 / 1073741824.0
+    };
+    let w = Qwen4Weights::load(&drv, &model_dir)?;
+    let exec = Qwen4Exec::new(
+        &drv,
+        &w,
+        ExecConfig { max_ctx: ctx_len, alpha: 0.0, kv_fp16: true, gu_nw: 4, dn_nw: 2 },
+    )?;
+    let v0 = vram(&drv);
+    let dr = Qwen4Drafter::load(&exec, &drafter_dir)?;
+    println!(
+        "ctx {ctx_len}: 타깃+KV 총 VRAM {v0:.3} GiB → +드래프터 {:.3} GiB(가중치 {:.3} + 상태 {:.3}) = 총 {:.3} GiB",
+        vram(&drv) - v0,
+        gib(dr.weight_bytes),
+        gib(dr.state_bytes() as u64),
+        vram(&drv)
+    );
+    let cx = Ctx { w: &w, exec: &exec, dr: &dr, model_dir, drafter_dir };
+    match cmd.as_str() {
+        "ref-check" => {
+            let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
+            ref_check(&cx, &ids)
+        }
+        "ref-long" => {
+            let n: usize = arg(&args, "--len").and_then(|s| s.parse().ok()).ok_or("--len 필요")?;
+            ref_long(&cx, n)
+        }
+        "gates" => gates(&cx, &args),
+        "time-draft" => time_draft(&cx, &args),
+        "tie-check" => {
+            let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
+            let alpha: f32 = arg(&args, "--alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let at: usize = arg(&args, "--at").and_then(|s| s.parse().ok()).ok_or("--at 필요")?;
+            tie_check(&cx, &ids, alpha, at)
+        }
+        o => Err(format!("알 수 없는 명령 {o}")),
+    }
+}
+
+// ───────────────────────────── 1) 참조 대조 ─────────────────────────────
+
+fn report_vs_cpu(
+    cx: &Ctx,
+    cpu: &mut DrafterRef,
+    taps_host: &[f32],
+    ctx_rows: usize,
+    ctx_lo: usize,
+    s_pos: usize,
+    root: u32,
+) -> Result<bool, String> {
+    let mut ok = true;
+    let me = cx.w.host.embed_row(DF_MASK_ID as usize)?;
+    let ae = cx.w.host.embed_row(root as usize)?;
+    // GPU 결과
+    let hn_gpu = cx.dr.read_hidden()?;
+    let lg_gpu = cx.dr.read_logits7()?;
+    let cands_gpu = cx.dr.read_cands()?;
+    let drafts = cx.dr.read_drafts()?;
+    // CPU
+    let t0 = Instant::now();
+    cpu.reset();
+    cpu.ctx_update(&taps_host[ctx_lo * DF_TAPS..(ctx_lo + ctx_rows) * DF_TAPS], ctx_rows, ctx_lo);
+    let mut dump = Vec::new();
+    let hn_cpu = cpu.block_hidden(s_pos, &ae, &me, Some(&mut dump));
+    println!("CPU 참조 블록 계산 {:.1}s", t0.elapsed().as_secs_f64());
+    for l in 0..5 {
+        let g = cx.dr.read_layer_h(l)?;
+        let c = cos(&g, &dump[l]);
+        println!("  층 {l} 잔차 h cos(GPU, CPU) = {c:.10}");
+        ok &= c >= 0.9999;
+    }
+    let mut row_ok = true;
+    for r in 0..DF_BLOCK {
+        let c = cos(&hn_gpu[r * 2048..(r + 1) * 2048], &hn_cpu[r * 2048..(r + 1) * 2048]);
+        row_ok &= c >= 0.9999;
+        print!("{c:.8} ");
+    }
+    println!("\n  최종 norm 은닉 8행 cos {}", if row_ok { "PASS" } else { "FAIL" });
+    ok &= row_ok;
+    for l in [0usize, 4] {
+        for pos in [ctx_lo, s_pos - 1] {
+            let kc = cx.dr.read_ring_k(l, pos)?;
+            let vc = cx.dr.read_ring_v(l, pos)?;
+            // CPU 링은 비공개 → 컨텍스트 K/V 대조는 은닉 대조로 간접 검증(여기서는 유한성만)
+            ok &= kc.iter().chain(&vc).all(|x| x.is_finite());
+        }
+    }
+    // 로짓: CPU는 회전 없는 원본 기저 lm_head(독립 경로)
+    let model_fq = FitqFileRef::open(std::path::Path::new(&cx.model_dir).join("model.fitq"))?;
+    let t1 = Instant::now();
+    let lg_cpu = DrafterRef::logits_ref(&model_fq, &hn_cpu, cpu.vocab)?;
+    println!("CPU 로짓(원본 기저 lm_head 복원) {:.1}s", t1.elapsed().as_secs_f64());
+    let v = cpu.vocab;
+    let mut lg_ok = true;
+    for r in 0..7 {
+        let c = cos(&lg_gpu[r * v..(r + 1) * v], &lg_cpu[r * v..(r + 1) * v]);
+        let am = |x: &[f32]| x.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &y)| if y > b.1 { (i, y) } else { b }).0;
+        let (a, b) = (am(&lg_gpu[r * v..(r + 1) * v]), am(&lg_cpu[r * v..(r + 1) * v]));
+        println!("  행 {} 로짓 cos {c:.9} top1 GPU {a} CPU {b} {}", r + 1, if a == b { "일치" } else { "불일치" });
+        lg_ok &= c >= 0.9999 && a == b;
+    }
+    ok &= lg_ok;
+    let (path_cpu, cands_cpu) = cpu.select_path(&hn_cpu, &lg_cpu, root);
+    let (path_cpu_on_gpu, _) = cpu.select_path(&hn_cpu, &lg_gpu, root);
+    let mut cand_same = 0;
+    for p in 0..7 {
+        let mut a: Vec<u32> = cands_gpu[p].iter().map(|c| c.0).collect();
+        let mut b: Vec<u32> = cands_cpu[p].iter().map(|c| c.0).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        if a == b {
+            cand_same += 1;
+        }
+    }
+    println!("  top-16 후보 집합 일치 행: {cand_same}/7");
+    ok &= cand_same == 7;
+    let n_match = (0..7).filter(|&i| drafts.0[i] == path_cpu[i]).count();
+    let n_match2 = (0..7).filter(|&i| drafts.0[i] == path_cpu_on_gpu[i]).count();
+    println!("  GPU 드래프트  {:?}", drafts.0);
+    println!("  CPU 참조(CPU 로짓) {path_cpu:?}  → 일치 {n_match}/7");
+    println!("  CPU 선택기(GPU 로짓) {path_cpu_on_gpu:?} → 일치 {n_match2}/7");
+    ok &= n_match == 7 && n_match2 == 7;
+    println!("참조 대조 총평: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(ok)
+}
+
+fn ref_check(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
+    let p = prompt.len();
+    let exec = cx.exec;
+    let dr = cx.dr;
+    exec.set_taps(true);
+    exec.reset()?;
+    let toks = prompt.to_vec();
+    let mut taps_host: Vec<f32> = Vec::with_capacity(p * DF_TAPS);
+    let mut chunk0 = 0usize;
+    for pos in 0..p {
+        exec.step_graph(&toks, pos)?;
+        taps_host.extend(exec.read_taps(1)?);
+        dr.stage_tap_row0(pos - chunk0)?;
+        if pos + 1 - chunk0 == 8 || pos + 1 == p {
+            dr.ctx_prefill(chunk0, pos + 1 - chunk0, true)?;
+            chunk0 = pos + 1;
+        }
+    }
+    let root = exec.read_next_token()?;
+    println!("프롬프트 {p}토큰, root(AR 다음 토큰) = {root}");
+    dr.set_debug_dump(true);
+    dr.upload_round(root, p, 0, 0)?;
+    dr.draft_run(true)?;
+    let mut cpu = DrafterRef::open(std::path::Path::new(&cx.drafter_dir).join("drafter.fitq"))?;
+    let ok = report_vs_cpu(cx, &mut cpu, &taps_host, p, 0, p, root)?;
+    // Eager == Graph 비트 일치
+    let hn_g = dr.read_hidden()?;
+    let d_g = dr.read_drafts()?;
+    dr.draft_run(false)?;
+    let hn_e = dr.read_hidden()?;
+    let d_e = dr.read_drafts()?;
+    let bits = hn_g.iter().zip(&hn_e).all(|(a, b)| a.to_bits() == b.to_bits()) && d_g == d_e;
+    println!("드래프터 Eager == Graph(은닉 비트 + 드래프트): {bits}");
+    if !ok || !bits {
+        return Err("참조 대조 실패".into());
+    }
+    Ok(())
+}
+
+fn ref_long(cx: &Ctx, n: usize) -> Result<(), String> {
+    // 합성 컨텍스트 n 위치(윈도 2048 경계, n > 4096이면 링 랩): GPU는 전 위치를 기록, CPU는 가시 위치만 기록한다.
+    let dr = cx.dr;
+    let mut rng = Lcg(0x5eed_1234_abcd_0001);
+    let mut taps: Vec<f32> = Vec::with_capacity(n * DF_TAPS);
+    for _ in 0..n * DF_TAPS {
+        taps.push(rng.next() * 0.8);
+    }
+    let mut p = 0;
+    while p < n {
+        let rows = 8.min(n - p);
+        dr.stage_taps_host(&taps[p * DF_TAPS..(p + rows) * DF_TAPS], rows)?;
+        dr.ctx_prefill(p, rows, true)?;
+        p += rows;
+    }
+    let root = 1000u32;
+    dr.set_debug_dump(true);
+    dr.upload_round(root, n, 0, 0)?;
+    dr.draft_run(true)?;
+    let mut cpu = DrafterRef::open(std::path::Path::new(&cx.drafter_dir).join("drafter.fitq"))?;
+    let lo = n.saturating_sub(2047);
+    println!("합성 컨텍스트 {n} 위치(앵커 s={n}); 윈도 하한 {lo}; CPU는 [{lo}, {n}) 만 기록");
+    let ok = report_vs_cpu(cx, &mut cpu, &taps, n - lo, lo, n, root)?;
+    if !ok {
+        return Err("장문 참조 대조 실패".into());
+    }
+    Ok(())
+}
+
+// ───────────────────────────── 2) 게이트: AR vs Spec + 성능 ─────────────────────────────
+
+struct Workload {
+    name: String,
+    alpha: f32,
+    ids: Vec<u32>,
+}
+
+fn load_manifest(path: &str) -> Result<Vec<Workload>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let f: Vec<&str> = line.splitn(3, '|').collect();
+        if f.len() != 3 {
+            return Err(format!("매니페스트 줄 형식 오류: {line:.60}"));
+        }
+        out.push(Workload { name: f[0].trim().to_string(), alpha: f[1].trim().parse().map_err(|_| "alpha 파싱")?, ids: ids_of(f[2]) });
+    }
+    Ok(out)
+}
+
+struct ArRun {
+    tokens: Vec<u32>,
+    tok_s: f64,
+    ms_per_tok: f64,
+}
+
+fn run_ar(ex: &Qwen4Exec, wl: &Workload, n_gen: usize) -> Result<ArRun, String> {
+    ex.set_alpha(wl.alpha);
+    let o = ex.generate(&wl.ids, n_gen, true, false, false)?;
+    let per = o.decode_s / (n_gen.saturating_sub(1)).max(1) as f64;
+    Ok(ArRun { tokens: o.tokens, tok_s: 1.0 / per, ms_per_tok: per * 1000.0 })
+}
+
+fn first_diff(a: &[u32], b: &[u32]) -> Option<usize> {
+    (0..a.len().min(b.len())).find(|&i| a[i] != b[i]).or(if a.len() != b.len() { Some(a.len().min(b.len())) } else { None })
+}
+
+fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
+    let n_gen: usize = arg(args, "--n-gen").and_then(|s| s.parse().ok()).unwrap_or(256);
+    let wls = load_manifest(&arg(args, "--manifest").ok_or("--manifest 필요")?)?;
+    let ex = cx.exec;
+    let mut all_ok = true;
+    struct Row {
+        name: String,
+        alpha: f32,
+        ar_tok_s: f64,
+        sp_tok_s: f64,
+        stats: ds_cuda::qwen4_dflash::SpecStats,
+        same: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut ar_cache: Vec<Vec<u32>> = Vec::new();
+    // 워크로드별 AR(탭 끔) → Spec(탭 켬). 그래프 재캡처를 줄이려면 AR 전부 → Spec 전부 순서가 낫다.
+    ex.set_taps(false);
+    let mut ar_runs: Vec<ArRun> = Vec::new();
+    for wl in &wls {
+        // 워밍업 후 측정(첫 호출은 그래프 캡처 포함)
+        let _ = run_ar(ex, wl, 8)?;
+        let r = run_ar(ex, wl, n_gen)?;
+        println!("[AR ] {:<10} α={} {:.2} tok/s ({:.3} ms/tok) 첫 8토큰 {:?}", wl.name, wl.alpha, r.tok_s, r.ms_per_tok, &r.tokens[..8.min(r.tokens.len())]);
+        ar_cache.push(r.tokens.clone());
+        ar_runs.push(r);
+    }
+    ex.set_taps(true);
+    for (i, wl) in wls.iter().enumerate() {
+        ex.set_alpha(wl.alpha);
+        let _ = spec_generate(ex, cx.dr, &wl.ids, 24, true)?; // 워밍업(그래프 캡처)
+        let o: SpecOut = spec_generate(ex, cx.dr, &wl.ids, n_gen, true)?;
+        let same = o.tokens == ar_cache[i];
+        let sp_tok_s = (n_gen as f64 - 1.0) / o.stats.decode_s.max(1e-9);
+        println!(
+            "[SPEC] {:<10} α={} {} tok/s  AR==Spec {}  (라운드 {}, avg_acc {:.2}, tok/rnd {:.2})",
+            wl.name, wl.alpha, format!("{sp_tok_s:.2}"), if same { "100% 일치" } else { "불일치!" },
+            o.stats.rounds, o.stats.avg_acc(), o.stats.tok_per_round()
+        );
+        if !same {
+            let d = first_diff(&o.tokens, &ar_cache[i]).unwrap_or(0);
+            println!("    첫 불일치 위치 {d}: spec {:?} vs ar {:?}", &o.tokens[d.saturating_sub(2)..(d + 3).min(o.tokens.len())], &ar_cache[i][d.saturating_sub(2)..(d + 3).min(ar_cache[i].len())]);
+        }
+        all_ok &= same;
+        rows.push(Row { name: wl.name.clone(), alpha: wl.alpha, ar_tok_s: ar_runs[i].tok_s, sp_tok_s, stats: o.stats, same });
+    }
+    println!("\n┌ 게이트3 성능표 (n_gen={n_gen}, 256K FP16 KV 할당, 3090 290W) ┐");
+    println!("| 워크로드 | α | AR M=1 tok/s | Spec tok/s | 배율 | avg_acc | tok/rnd | draft_ms | verify_ms | commit_ms | round_ms | 일치 |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for r in &rows {
+        let n = r.stats.rounds.max(1) as f64;
+        let (d, v, c) = (r.stats.draft_s * 1000.0 / n, r.stats.verify_s * 1000.0 / n, r.stats.commit_s * 1000.0 / n);
+        let round = r.stats.decode_s * 1000.0 / n;
+        println!(
+            "| {} | {} | {:.2} | {:.2} | {:.2}× | {:.2} | {:.2} | {:.3} | {:.3} | {:.3} | {:.3} | {} |",
+            r.name, r.alpha, r.ar_tok_s, r.sp_tok_s, r.sp_tok_s / r.ar_tok_s, r.stats.avg_acc(), r.stats.tok_per_round(), d, v, c, round,
+            if r.same { "✔" } else { "✘" }
+        );
+    }
+    println!("\n수락 길이 k 히스토그램(k=1..8):");
+    let mut tot = [0usize; 9];
+    for r in &rows {
+        println!("  {:<10} {:?}", r.name, &r.stats.k_hist[1..]);
+        for k in 1..=8 {
+            tot[k] += r.stats.k_hist[k];
+        }
+    }
+    println!("  합계       {:?}  (k=1·k=8·k=2..7 커버: {})", &tot[1..], tot[1] > 0 && tot[8] > 0 && (2..=7).all(|k| tot[k] > 0));
+
+    // 게이트2: 연속 시퀀스 상태 오염(Spec 2회, 이어 다른 프롬프트 → 원래 프롬프트 재실행)
+    println!("\n[연속 시퀀스 상태 오염 검사]");
+    if let Some(first) = wls.first() {
+        ex.set_alpha(first.alpha);
+        let a = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
+        let b = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
+        let same2 = a == b && a == ar_cache[0];
+        println!("  {} 2회 연속 Spec == AR: {same2}", first.name);
+        all_ok &= same2;
+        if let Some(other) = wls.get(1) {
+            ex.set_alpha(other.alpha);
+            let _ = spec_generate(ex, cx.dr, &other.ids, 64, true)?;
+            ex.set_alpha(first.alpha);
+            let c = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
+            let same3 = c == ar_cache[0];
+            println!("  다른 프롬프트 개입 후 {} 재실행 == AR: {same3}", first.name);
+            all_ok &= same3;
+        }
+    }
+    println!("\n게이트 결과: {}", if all_ok { "PASS(전 워크로드 AR == Spec 100%)" } else { "FAIL" });
+    if !all_ok {
+        return Err("AR != Spec".into());
+    }
+    Ok(())
+}
+
+// ───────────────────────────── 3) 드래프터 단독 시간 ─────────────────────────────
+
+fn time_draft(cx: &Ctx, args: &[String]) -> Result<(), String> {
+    let iters: usize = arg(args, "--iters").and_then(|s| s.parse().ok()).unwrap_or(200);
+    let dr = cx.dr;
+    let mut rng = Lcg(77);
+    let taps: Vec<f32> = (0..8 * DF_TAPS).map(|_| rng.next() * 0.8).collect();
+    dr.stage_taps_host(&taps, 8)?;
+    // 컨텍스트 ~512 위치를 채운 뒤(윈도 부분 채움) 측정
+    let ctx_n: usize = arg(args, "--s").and_then(|s| s.parse().ok()).unwrap_or(512);
+    for p in (0..ctx_n).step_by(8) {
+        dr.ctx_prefill(p, 8, true)?;
+    }
+    dr.upload_round(1000, ctx_n, ctx_n, 8)?;
+    for _ in 0..5 {
+        dr.ctx_run(true)?;
+        dr.draft_run(true)?;
+    }
+    let _ = dr.read_drafts()?;
+    let t = Instant::now();
+    for _ in 0..iters {
+        dr.draft_run(true)?;
+    }
+    let _ = dr.read_drafts()?;
+    let draft_ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    let t = Instant::now();
+    for _ in 0..iters {
+        dr.ctx_run(true)?;
+    }
+    let _ = dr.read_drafts()?;
+    let ctx_ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!("드래프터 그래프 GPU 시간(컨텍스트 {ctx_n}, 반복 {iters}회 평균): draft {draft_ms:.3} ms, ctx {ctx_ms:.3} ms, 합 {:.3} ms", draft_ms + ctx_ms);
+    Ok(())
+}
+
+// ───────────────────────────── 4) 불일치 원인 판별: AR vs 검증창 row0 로짓 ─────────────────────────────
+
+fn top2(l: &[f32]) -> ((usize, f32), (usize, f32)) {
+    let mut a = (0usize, f32::NEG_INFINITY);
+    let mut b = (0usize, f32::NEG_INFINITY);
+    for (i, &v) in l.iter().enumerate() {
+        if v > a.1 {
+            b = a;
+            a = (i, v);
+        } else if v > b.1 {
+            b = (i, v);
+        }
+    }
+    (a, b)
+}
+
+fn tie_check(cx: &Ctx, prompt: &[u32], alpha: f32, at: usize) -> Result<(), String> {
+    let ex = cx.exec;
+    let p = prompt.len();
+    ex.set_taps(false);
+    ex.set_alpha(alpha);
+    let out = ex.generate(prompt, at + 9, true, false, false)?.tokens;
+    let mut toks: Vec<u32> = prompt.to_vec();
+    toks.extend_from_slice(&out[..at + 8]); // out[at-1] 이 위치 P+at-1 에서 처리되어 out[at] 를 만든다
+    let pos = p + at - 1;
+    // AR M=1: 위치 pos 직전까지 소비 후 한 스텝
+    ex.reset()?;
+    for q in 0..pos {
+        ex.step_graph(&toks, q)?;
+    }
+    ex.step_graph(&toks, pos)?;
+    let ar_tok = ex.read_next_token()?;
+    let ar = ex.read_logits()?;
+    // 검증창: 같은 상태에서 [pos, pos+8) 8행
+    ex.reset()?;
+    for q in 0..pos {
+        ex.step_graph(&toks, q)?;
+    }
+    ex.verify_graph(&toks, pos, 8)?;
+    ex.synchronize()?;
+    let vt = ex.read_verify_tokens(8)?;
+    let vl = ex.read_verify_logits(8)?;
+    let v0 = &vl[..ar.len()];
+    let (a1, a2) = top2(&ar);
+    let (b1, b2) = top2(v0);
+    let maxd = ar.iter().zip(v0).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let bits = ar.iter().zip(v0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    println!("α={alpha} 위치 {pos}: 생성 토큰 out[{at}] = {} (AR 스텝 argmax {ar_tok}, 검증 row0 argmax {})", out[at], vt[0]);
+    println!("  AR  top1 {:?} top2 {:?} gap {:.6}", a1, a2, a1.1 - a2.1);
+    println!("  VER top1 {:?} top2 {:?} gap {:.6}", b1, b2, b1.1 - b2.1);
+    println!("  row0 로짓 max|Δ| {maxd:.3e}, 비트 다른 원소 {bits}/{}, cos {:.12}", ar.len(), cos(&ar, v0));
+    // 8행이 AR 스텝 8회와 같은 argmax인가(teacher forcing)
+    let mut agree = 0;
+    for r in 0..8 {
+        ex.reset()?;
+        for q in 0..pos + r {
+            ex.step_graph(&toks, q)?;
+        }
+        ex.step_graph(&toks, pos + r)?;
+        let t = ex.read_next_token()?;
+        if t == vt[r] {
+            agree += 1;
+        } else {
+            println!("  행 {r}: AR 스텝 argmax {t} != 검증 {}", vt[r]);
+        }
+    }
+    println!("  검증창 8행 argmax == AR 8스텝 argmax: {agree}/8");
+    Ok(())
+}

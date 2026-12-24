@@ -67,7 +67,7 @@ pub(crate) struct KMod<'d> {
 }
 
 impl<'d> KMod<'d> {
-    fn load(driver: &'d CudaDriver, stem: &str) -> Result<Self, String> {
+    pub(crate) fn load(driver: &'d CudaDriver, stem: &str) -> Result<Self, String> {
         let image = embedded_cubin(stem)
             .ok_or_else(|| format!("내장 cubin `{stem}`이 없다(mock 빌드: nvcc 필요 또는 DS_CUBIN_DIR 지정)"))?;
         let module = driver.module_load_data(image).map_err(|e| format!("cubin {stem} 로드 실패: {e}"))?;
@@ -424,6 +424,7 @@ impl<'d> Qwen4Exec<'d> {
         if self.alpha.get() != alpha {
             self.alpha.set(alpha);
             *self.graph.borrow_mut() = None;
+            self.v8.clear_graphs(); // 검증창 그래프도 α를 커널 인자로 굽는다(미무효화 시 AR과 KO-Gate 적용이 달라진다)
         }
     }
 
