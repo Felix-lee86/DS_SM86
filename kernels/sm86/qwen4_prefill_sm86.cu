@@ -954,3 +954,96 @@ pf_qsa_score_tc(const float* __restrict__ qidx, const float* __restrict__ blkk, 
     }
   }
 }
+
+// ───────────────────────────── GDN 점화식 v2: v 차원 4분할(블록 128개) ─────────────────────────────
+// 상태 열(v)은 서로 독립이므로 헤드당 블록 4개가 v 32열씩 맡는다(레인 8개 = k 128행을 16행씩 → shfl xor 1,2,4 리덕션).
+// 레지스터 205 → ~60, SM 활용 32/82 → 128 블록. 상태 저장 레이아웃은 v1과 동일(S[k>>2][v][k&3]).
+// grid = 128 (= 헤드 32 × v분할 4), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_gdn_rec2(const float* __restrict__ cv, const float* __restrict__ ab_a, const float* __restrict__ ab_b,
+            const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias, float* __restrict__ S,
+            float* __restrict__ o_out, int M) {
+  __shared__ __align__(16) float sq[PF_GT][128], sk[PF_GT][128], sv[PF_GT][32], so[PF_GT][32];
+  __shared__ float sdec[PF_GT], sbet[PF_GT];
+  const int h = blockIdx.x >> 2, vs = blockIdx.x & 3, kh = h >> 1;
+  const int t = threadIdx.x, vl = t >> 3, part = t & 7, vi = vs * 32 + vl;
+  float* Sh = S + (size_t)h * 16384;
+  float srow[16];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 s4 = *reinterpret_cast<const float4*>(Sh + (4 * part + c) * 512 + vi * 4);
+    srow[c * 4 + 0] = s4.x; srow[c * 4 + 1] = s4.y; srow[c * 4 + 2] = s4.z; srow[c * 4 + 3] = s4.w;
+  }
+  const float alog = q4c_bf16(a_log, h), dtb = q4c_bf16(dt_bias, h);
+  for (int m0 = 0; m0 < M; m0 += PF_GT) {
+    const int tn = min(PF_GT, M - m0);
+    __syncthreads();
+    for (int idx = t; idx < tn * 128; idx += 256) {
+      const int m = idx >> 7, d = idx & 127;
+      const float* row = cv + (size_t)(m0 + m) * 8192;
+      sq[m][d] = row[kh * 128 + d];
+      sk[m][d] = row[2048 + kh * 128 + d];
+    }
+    for (int idx = t; idx < tn * 32; idx += 256) {
+      const int m = idx >> 5, d = idx & 31;
+      sv[m][d] = cv[(size_t)(m0 + m) * 8192 + 4096 + h * 128 + vs * 32 + d];
+    }
+    if (t < tn) {
+      const float a_v = ab_a[(size_t)(m0 + t) * 32 + h], b_v = ab_b[(size_t)(m0 + t) * 32 + h];
+      const float sp_in = a_v + dtb;
+      const float softplus = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+      sdec[t] = expf(-expf(alog) * softplus);
+      sbet[t] = q4c_sigmoid(b_v);
+    }
+    __syncthreads();
+    for (int m = 0; m < tn; ++m) {
+      const float decay = sdec[m], beta = sbet[m];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) srow[i] *= decay;
+      float kv = 0.f;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4]);
+        kv = fmaf(srow[c * 4 + 0], k4.x, kv);
+        kv = fmaf(srow[c * 4 + 1], k4.y, kv);
+        kv = fmaf(srow[c * 4 + 2], k4.z, kv);
+        kv = fmaf(srow[c * 4 + 3], k4.w, kv);
+      }
+      kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+      kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+      kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+      const float d = (sv[m][vl] - kv) * beta;
+      float o = 0.f;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4]);
+        const float4 q4 = *reinterpret_cast<const float4*>(&sq[m][(4 * part + c) * 4]);
+        float4 n;
+        n.x = fmaf(d, k4.x, srow[c * 4 + 0]);
+        n.y = fmaf(d, k4.y, srow[c * 4 + 1]);
+        n.z = fmaf(d, k4.z, srow[c * 4 + 2]);
+        n.w = fmaf(d, k4.w, srow[c * 4 + 3]);
+        o = fmaf(n.x, q4.x, o);
+        o = fmaf(n.y, q4.y, o);
+        o = fmaf(n.z, q4.z, o);
+        o = fmaf(n.w, q4.w, o);
+        srow[c * 4 + 0] = n.x; srow[c * 4 + 1] = n.y; srow[c * 4 + 2] = n.z; srow[c * 4 + 3] = n.w;
+      }
+      o += __shfl_xor_sync(0xffffffffu, o, 1);
+      o += __shfl_xor_sync(0xffffffffu, o, 2);
+      o += __shfl_xor_sync(0xffffffffu, o, 4);
+      if (part == 0) so[m][vl] = o;
+    }
+    __syncthreads();
+    for (int idx = t; idx < tn * 32; idx += 256) {
+      const int m = idx >> 5, d = idx & 31;
+      o_out[(size_t)(m0 + m) * 4096 + h * 128 + vs * 32 + d] = so[m][d];
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    float4 n;
+    n.x = srow[c * 4 + 0]; n.y = srow[c * 4 + 1]; n.z = srow[c * 4 + 2]; n.w = srow[c * 4 + 3];
+    *reinterpret_cast<float4*>(Sh + (4 * part + c) * 512 + vi * 4) = n;
+  }
+}
