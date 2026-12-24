@@ -1,25 +1,25 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2C-1: 서버 GPU 통합 완료)
+# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2C-2A: Qwen4 6대 축·SpeedBench 실기 + Muse 회귀 0)
 
 ## 1. 현재 상태
-- **완료**: `crates/ds-models/src/models/qwen4/gpu_runtime.rs` 신규(Qwen4 GPU 런타임: M=8 창/M=2048 청크 프리필, DFlash2 M=8 투기, T>0 AR 샘플링+페널티, 적응형 Spec, cancel-safe reset, KO-Gate alpha).
-- `engine.rs` Qwen4 GPU 전용 완료 경로(`render_qwen4_chat`·특수 토큰 보존), Muse 경로 무접촉.
-- `ds-server`: `--model`/자동 Qwen4 감지, `/health` Qwen4 상태, `/v1/completions` 추가, Muse/Qwen4 통합 `OutputParser`(reasoning/tool_calls SSE·비스트림), `chat_template_kwargs.enable_thinking`, 페널티 전달.
-- 실측(3090 290W, `:18096`): 피크 VRAM 22,853~22,875 MiB(≤23,000), NIAH 33,071토큰 정답·프리필 6,191.6 tok/s, Spec/AR 출력 md5 동일.
-- 적응형 Spec 256토큰 T=0: KO 106.6→**133.6 tok/s**, PY 374.1→376.2, JSON 298.9→249.8.
-- 게이트 전부 PASS: 로컬 cargo test, 로컬 경고 0, 서버 빌드 경고 0, cubin 14/함수 357/spill 0, `qwen4*` 225함수 0 B, 금지 파일 diff 0줄. 상세 `reports/2026-12-25-qwen4-server-2c1.md`.
-- 서버 정리 완료: `:18096` 종료, `/tmp/ds86-qwen4-2c1` 제거, GPU0 336 MiB(wgp만)·290W, GPU1 무접촉, `/projects/DS_SM86` 무수정.
+- **브랜치:** `feat/qwen4-phase2` (`origin/main` v2.1.5 병합 커밋 `f414219` + 2C-2A 리포트).
+- **Muse 회귀 0 (After 6/6 PASS):** 브랜치가 v2.1.3 분기라 누락됐던 v2.1.4/v2.1.5(`5250de7`·`63432c0`·`956077f`·`df4ce5e`)를 `origin/main` 병합으로 복구.
+  - Muse: health/integrity/tokenizer/tools/quality/niah **전부 PASS**, SpeedBench **PASS** (8분야 개별: prose 550.50/code 566.85/json 525.44/random 536.61/literature 506.61/pattern 554.32/math 462.27/reasoning 512.27 tok/s), Hard decode 122.15/prefill 38,331.77 tok/s/TTFT 6,440 ms, 고정12 12/12, AR==Spec 3/3 100% 일치, 피크 VRAM 22,875 MiB.
+- **Qwen4 (After):** health/integrity/tokenizer/tools/niah **PASS**, SpeedBench **PASS** (8분야 개별: prose 107.91/code 155.65/json 136.83/random 88.62/literature 114.23/pattern 153.08/math 100.52/reasoning 165.36 tok/s), Hard decode 79.14/prefill 5,264.17 tok/s/TTFT 26,690 ms, 고정12 12/12, AR==Spec 3/3 100% 일치, 피크 VRAM 22,951 MiB.
+  - 잔여 `quality FAIL`은 엔진 결함이 아닌 모델 문체·스위트 엄격 기준: ko5 `訓民正音` 한자 4자, ko10 512토큰 상한, ko10 마크다운 표 구분선 `--------` 8-gram 반복 오탐.
+- **빌드/테스트:** 로컬 `cargo test --workspace --offline --quiet` PASS(경고 0), 서버 cubin 14/함수 357/spill 0, 서버 release 빌드 경고 0.
+- **금지 파일 diff:** 기존 `.cu` 9개·`cublas_bf16.rs`·`Cargo.toml`·`Cargo.lock` `origin/main` 대비 0줄.
+- 상세: `reports/2026-12-25-qwen4-eval-muse-regression-2c2a.md`.
 
 ## 2. 확정된 결정
-- Qwen4는 레거시 prefix/lego/RAM 캐시를 쓰지 않고 요청마다 `exec.reset()` 후 전체 프롬프트를 프리필한다(오염 0·KISS).
-- 출력 토큰은 `token_bytes(..., false)`로 특수 태그(`<think>`, `<tool_call>`)를 보존하고 서버 `Qwen4StreamParser`가 채널 분리.
-- 적응형 Spec: 6라운드 평균 수락 초안 `<0.9`→AR, 40토큰/코드·JSON 패턴 시 1~2라운드 프로브, 평균 `≥1.2` 복귀. AR 중 타깃 탭 row0을 드래프터 cstage에 배치 동기화.
-- T>0 또는 페널티 활성 시 호스트 로짓 AR M=1(정확·안전), Spec은 순수 탐욕 전용.
-- `/v1/completions`는 프롬프트를 user 메시지로 감싸 기존 chat 경로/파서를 재사용한다(별도 raw 엔진 경로 없음).
+- Muse 회귀 복구는 `origin/main` v2.1.5 병합으로 처리(개별 cherry-pick 대신).
+- `tokenizer.rs`: Muse `muse_pattern`과 Qwen4 `qwen4_pattern` 공존, Qwen4 검출 시 `muse_pattern=None`.
+- `/health draft_svd`: Muse는 SVD LM-Head 적재, Qwen4는 DFlash2 드래프터 활성(`spec_decode`) 기준.
+- `engine.rs` Qwen4 GPU 완료 경로는 Muse EOM 재시도 루프보다 먼저 분기.
 
 ## 3. 실패한 시도 (재시도 금지)
-- 없음(이번 라운드 신규 실패 시도 없음). 이전 라운드 실패는 2B-5B HANDOFF 참고.
+- 없음(이번 라운드 신규 실패 없음). 이전 라운드 실패는 2B-5B HANDOFF 참고.
 
 ## 4. 다음 할 일
-1. JSON/한국어 적응형 Spec 임계·프로브 간격 미세 조정 여지(현재도 목표 범위 내, JSON은 초기 40토큰 AR 1회 발생).
-2. `/v1/completions`를 진짜 raw 프롬프트(비채팅 템플릿) 완성으로 확장하려면 엔진에 raw 토큰 경로 추가 필요.
-3. 남은 성능 여지: `pf_hc_norm_rht_i8` 오점유율, GDN K2 파이프라인(2B-5B HANDOFF §4).
+1. 평가 스위트(`feat/dolsoe-eval-suite`) 품질 반복 판정에서 마크다운 표 구분선 오탐 제거 검토.
+2. Qwen4 품질 항목(한자 병기 4자·장문 512토큰 종료)은 모델 특성으로 기록 — 릴리스 판단 시 참고.
+3. v2.2.0 릴리스 준비(버전 범프/CHANGELOG/전체 회귀).
