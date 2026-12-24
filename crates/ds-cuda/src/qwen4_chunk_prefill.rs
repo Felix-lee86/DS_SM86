@@ -167,6 +167,8 @@ pub struct ChunkPrefill<'e, 'd> {
     score_tc: bool,
     /// INT8 dense 투영을 s8 언팩 + cuBLAS INT8 GEMM + 에필로그로 실행(`PF_DCUBLAS=0` 폴백: 수제 `pf_gemm_dense_i8_*`).
     dcublas: bool,
+    /// GDN 점화식을 64토큰 서브청크 WY(`pf_gdn_wy` + `pf_gdn_chunk`)로 실행(`PF_WY=0` 폴백: `pf_gdn_rec2`).
+    wy: Cell<bool>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -325,6 +327,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             attn_v2: std::env::var("PF_ATTN_V2").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
+            wy: Cell::new(std::env::var("PF_WY").map(|v| v != "0").unwrap_or(true)),
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
@@ -626,10 +629,22 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let mut p = kargs![cvb];
         unsafe { self.pf.launch("pf_gdn_norm", [16, m as u32, 1], 128, 0, st, &mut p)? };
         let (aa, ab, al, dtb, o) = (b.ab_a, b.ab_b, g.a_log.ptr, g.dt_bias.ptr, b.attn_out);
-        let mut p = kargs![cvb, aa, ab, al, dtb, sst, o, mi];
-        if self.rec2 {
+        let nch = m.div_ceil(64);
+        let ms = self.m;
+        let aq_bytes = 32 * nch * 64 * 64 * 4;
+        if self.wy.get() && ms >= 64 && aq_bytes + 32 * ms * 4 <= 4096 * 4 * ms {
+            // Ũ/W → qkv 버퍼(conv·링 커밋 후 죽음, [32][ms][128] × 2), Aqkᵀ·g → gated 버퍼(게이트 전까지 비어 있음).
+            let (ut, wt) = (b.qkv, b.qkv + (32 * ms * 128 * 4) as u64);
+            let (aq, gl, msi) = (b.gated, b.gated + aq_bytes as u64, ms as i32);
+            let mut p = kargs![cvb, aa, ab, al, dtb, ut, wt, aq, gl, mi, msi];
+            unsafe { self.pf.launch("pf_gdn_wy", [32, nch as u32, 1], 256, 0, st, &mut p)? };
+            let mut p = kargs![cvb, ut, wt, aq, gl, sst, o, mi, msi];
+            unsafe { self.pf.launch("pf_gdn_chunk", [128, 1, 1], 256, 0, st, &mut p)? };
+        } else if self.rec2 {
+            let mut p = kargs![cvb, aa, ab, al, dtb, sst, o, mi];
             unsafe { self.pf.launch("pf_gdn_rec2", [128, 1, 1], 256, 0, st, &mut p)? };
         } else {
+            let mut p = kargs![cvb, aa, ab, al, dtb, sst, o, mi];
             unsafe { self.pf.launch("pf_gdn_rec", [32, 1, 1], 256, 0, st, &mut p)? };
         }
         let (z, nw, gt) = (b.zbuf, g.norm.ptr, b.gated);
@@ -981,6 +996,17 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.stop.set(None);
         r?;
         self.ex.stream.synchronize().map_err(s)
+    }
+
+    /// 디버그: GDN WY 경로 on/off(검증용).
+    pub fn set_wy(&self, on: bool) {
+        self.wy.set(on);
+    }
+
+    /// 디버그: 층 `l`(GDN)의 상태 S [32][16384].
+    pub fn read_gdn_state(&self, l: usize) -> Result<Vec<f32>, String> {
+        let gi = self.ex.gdn_index[l].ok_or("GDN 층 아님")?;
+        self.ex.read_f32(self.ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64, 32 * 16384)
     }
 
     /// 디버그: 중간 버퍼 `[rows][행 길이]`(이름은 `Qwen4Exec::read_buf8`와 같다).

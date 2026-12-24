@@ -99,6 +99,7 @@ fn main() -> Result<(), String> {
     match cmd.as_str() {
         "dbg2" if cp.is_some() => dbg2(&exec, cp.as_ref().unwrap(), &ids, &args),
         "dbg" if cp.is_some() => dbg(&exec, cp.as_ref().unwrap(), &ids, &args),
+        "wychk" if cp.is_some() => wychk(&exec, cp.as_ref().unwrap(), &ids, &args),
         "acc" if cp.is_some() => cacc(&exec, cp.as_ref().unwrap(), dr.as_ref(), &ids, !args.iter().any(|a| a == "--no-ar")),
         "speed" if cp.is_some() => cspeed(&drv, cp.as_ref().unwrap(), dr.as_ref(), &ids),
         "acc" => acc(&exec, dr.as_ref(), &ids),
@@ -300,6 +301,30 @@ fn cspeed(drv: &CudaDriver, cp: &ChunkPrefill, dr: Option<&Qwen4Drafter>, ids: &
 }
 
 /// 층·단계별 중간 버퍼를 M≤8 검증창 경로(`verify_stop`)와 대조한다(청크 M=len≤8로 실행). `--layers 0,1,2,3`.
+/// GDN WY(서브청크) vs 순차 점화(rec2): 같은 청크를 (층, 토큰믹서) 직후까지 실행해 o·S를 비교한다.
+fn wychk(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Result<(), String> {
+    let m = ids.len();
+    let layers: Vec<usize> = arg(args, "--layers").unwrap_or("0,1,2".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+    for &l in &layers {
+        let mut outs = Vec::new();
+        for on in [false, true] {
+            cp.set_wy(on);
+            exec.reset()?;
+            let t = std::time::Instant::now();
+            cp.debug_stop(ids, 0, m, l, 2)?;
+            let dt = t.elapsed().as_secs_f64();
+            outs.push((cp.read_buf("attn_out", m)?, cp.read_gdn_state(l)?, dt));
+        }
+        cp.set_wy(true);
+        let mx = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!(
+            "L{l} m={m}: o cos {:.7} maxdiff {:.2e} | S cos {:.7} maxdiff {:.2e} | 경과 rec2 {:.3}s wy {:.3}s",
+            cos(&outs[1].0, &outs[0].0), mx(&outs[1].0, &outs[0].0), cos(&outs[1].1, &outs[0].1), mx(&outs[1].1, &outs[0].1), outs[0].2, outs[1].2
+        );
+    }
+    Ok(())
+}
+
 fn dbg(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> Result<(), String> {
     let m = ids.len().min(8);
     let layers: Vec<usize> = arg(args, "--layers").unwrap_or("0,1,2,3".into()).split(',').filter_map(|x| x.parse().ok()).collect();
