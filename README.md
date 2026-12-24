@@ -41,7 +41,7 @@
    curl -s http://127.0.0.1:8096/health
    # 기대: {"ready":true,...,"cublas":true,...}
    ```
-2. **`"cublas": false`면 프리필 속도가 약 4배 저하됩니다**(`~3,100 → ~736 tok/s`). 이 경우 시스템의 실제 `libcublas.so.12`(Windows: `cublas64_12.dll`) 경로를 찾아 **`DS_CUBLAS_PATH`** 또는 `LD_LIBRARY_PATH`를 지정한 뒤 재기동하고, `"cublas": true` 및 프리필 스모크(15K 콜드 기준 `prefill_tps >= 2,500 tok/s`)를 반드시 확인하세요.
+2. **`"cublas": false`면 프리필 속도가 약 4배 저하됩니다**(`~3,100 → ~736 tok/s`). 이 경우 시스템의 실제 `libcublas.so.12`(Windows: `cublas64_12.dll`, CUDA 13은 `libcublas.so.13`도 자동 탐색) 경로를 찾아 **`DS_CUBLAS_PATH`** 또는 `LD_LIBRARY_PATH`를 지정한 뒤 재기동하고, `"cublas": true` 및 프리필 스모크(15K 콜드 기준 `prefill_tps >= 2,500 tok/s`)를 반드시 확인하세요.
    ```bash
    # Linux 예시
    docker run -e DS_CUBLAS_PATH=/usr/local/cuda/lib64/libcublas.so.12 ... strata-opt:sm86

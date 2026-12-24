@@ -78,10 +78,11 @@ pub fn cublas_library_candidates_from(
             push(&mut out, path.to_string());
         }
         // CUDA 13 컨테이너(예: strata-opt:sm86)처럼 `.so.12`가 없는 환경 대비 폴백.
+        // 절대 표준 경로를 상대 SONAME보다 먼저 시도해 실제 로드 경로를 로그에 남긴다.
         for path in [
-            "libcublas.so.13",
             "/usr/local/cuda/lib64/libcublas.so.13",
             "/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13",
+            "libcublas.so.13",
             "/usr/local/cuda-13/lib64/libcublas.so.13",
             "/usr/local/cuda-13.0/lib64/libcublas.so.13",
             "/usr/local/cuda-13.0/targets/x86_64-linux/lib/libcublas.so.13",
