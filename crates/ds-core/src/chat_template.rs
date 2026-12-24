@@ -359,6 +359,28 @@ fn push_delta(out: &mut Vec<ChannelDelta>, channel: OutputChannel, text: String)
     out.push(ChannelDelta { channel, text });
 }
 
+/// 생성 원문(구조 토큰 포함)에서 가장 마지막 메시지의 수신자(`to=...`)를 돌려준다.
+///
+/// 생성 프롬프트(`<|start|>assistant`) 뒤부터의 원문을 받으며, 아직 `<|message|>`가 없으면 `None`이다.
+pub fn last_message_recipient(raw: &str) -> Option<String> {
+    let msg = raw.rfind(MESSAGE)?;
+    let head_start = raw[..msg].rfind(START).map_or(0, |i| i + START.len());
+    Some(parse_header_recipient(&raw[head_start..msg]))
+}
+
+/// `<|eot|>`(턴 종료)로 끝낼 수 없는 상태인지 판정한다.
+///
+/// 공식 템플릿은 `to=self`(사고)·`to=commentary`(중간 안내) 메시지를 항상 `<|eom|>`으로 닫고
+/// (`end_turn=false`) 그 뒤에 다음 메시지(도구 호출·`to=user`)를 잇는다. 이 두 수신자의 메시지 직후
+/// `<|eot|>`는 학습 형식에 없는 종료이므로, 샘플링 꼬리에서 뽑히면 "확인하겠습니다"만 말하고 턴이 끝난다.
+/// `after_forced_eom`은 이미 강제 `<|eom|>`로 이어 붙인 뒤라 새 메시지 헤더가 아직 없는 경우다.
+pub fn eot_is_invalid_turn_end(raw: &str, after_forced_eom: bool) -> bool {
+    match last_message_recipient(raw) {
+        Some(r) => matches!(r.as_str(), "self" | "commentary"),
+        None => after_forced_eom,
+    }
+}
+
 fn parse_header_recipient(head: &str) -> String {
     let mut h = head.trim();
     if let Some(rest) = h.strip_prefix("assistant") {
@@ -581,5 +603,27 @@ mod tests {
             all.push_str(&d.text);
         }
         assert_eq!(all, "끝나지 않은 사고");
+    }
+
+    #[test]
+    fn eot_after_self_or_commentary_is_invalid_turn_end() {
+        // 사고 직후 / 안내문 직후 `<|eot|>`는 형식 위반.
+        assert!(eot_is_invalid_turn_end(" to=self<|message|>생각 중", false));
+        assert!(eot_is_invalid_turn_end(
+            " to=self<|message|>생각<|eom|><|start|>assistant to=commentary<|message|>확인하겠습니다.",
+            false
+        ));
+        // 이미 `<|eom|>`으로 닫힌 직후 `<|eot|>`도 다음 메시지가 없으므로 위반이다.
+        assert!(eot_is_invalid_turn_end(" to=self<|message|>생각<|eom|>", false));
+        // 도구 호출·최종 답변은 `<|eot|>`로 끝나는 것이 정상.
+        assert!(!eot_is_invalid_turn_end(
+            " to=self<|message|>생각<|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>\n</atem:function_calls>",
+            false
+        ));
+        assert!(!eot_is_invalid_turn_end(" to=self<|message|>x<|eom|><|start|>assistant to=user<|message|>답", false));
+        // 헤더 전: 평소엔 정상, 강제 `<|eom|>` 직후면 위반.
+        assert!(!eot_is_invalid_turn_end("바로 답변", false));
+        assert!(eot_is_invalid_turn_end("", true));
+        assert_eq!(last_message_recipient("<|start|>assistant to=commentary<|message|>a"), Some("commentary".into()));
     }
 }

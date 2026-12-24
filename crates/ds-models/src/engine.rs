@@ -348,6 +348,11 @@ impl MuseGpuState {
         self.fitq.is_some()
     }
 
+    /// 드래프터용 Hybrid SVD LM-Head(`lmhead_svd512.bin`/`384.bin`)가 VRAM에 적재되었는지 여부.
+    fn draft_svd_loaded(&self) -> bool {
+        self.fitq.as_ref().is_some_and(|f| f.lm_svd.is_some())
+    }
+
     fn vram_weights_bytes(&self) -> u64 {
         self.fitq.as_ref().map_or(0, |f| f.vram_bytes) + self.fitq_drafter_vram
     }
@@ -1375,6 +1380,18 @@ impl InferenceEngine {
                 .is_some_and(|rt| rt.cublas_available())
     }
 
+    /// 드래프터 준비 여부(`/health` `draft_svd`).
+    /// Muse는 SVD LM-Head 적재 여부, Qwen4는 DFlash2 드래프터 활성 여부를 나타낸다.
+    pub fn draft_svd_loaded(&self) -> bool {
+        self.muse_gpu
+            .as_ref()
+            .is_some_and(|state| state.draft_svd_loaded())
+            || self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|runtime| runtime.info().spec_decode)
+    }
+
     /// VRAM 가중치가 실제로 적재되었는지 여부.
     pub fn weights_loaded(&self) -> bool {
         self.muse_gpu
@@ -1481,6 +1498,74 @@ impl InferenceEngine {
                 on_text,
             );
         }
+        // Glimmer 형식 가드: `to=self`/`to=commentary` 메시지 직후 `<|eot|>`는 학습 형식에 없는 턴 종료다.
+        // 샘플링 꼬리(T>0)에서 뽑히면 "확인하겠습니다"만 말하고 도구 호출 없이 끝나므로, 그 `<|eot|>`를
+        // `<|eom|>`으로 대체해 같은 요청 안에서 이어 생성한다(KV는 Prefix 캐시 LCP로 재사용).
+        let guard_on = self.template == ChatTemplate::MuseGlimmer && eom_guard_enabled();
+        let budget = self.max_new_tokens;
+        let mut resume: Vec<u32> = Vec::new();
+        let mut total: Option<CompletionStats> = None;
+        let mut resumes = 0usize;
+        let mut cfg = sampler_cfg;
+        loop {
+            let used = total.as_ref().map_or(0, |t| t.decode_toks);
+            self.max_new_tokens = budget.saturating_sub(used);
+            let can_resume = guard_on && resumes < MAX_FORCED_EOM_RESUMES && self.max_new_tokens > 0;
+            let pass = self.run_completion_pass(
+                messages,
+                cfg,
+                allow_approx_lego,
+                &mut on_text,
+                &resume,
+                can_resume,
+            );
+            self.max_new_tokens = budget;
+            let (stats, forced) = pass?;
+            let merged = match total.take() {
+                Some(prev) => merge_completion_stats(prev, stats),
+                None => stats,
+            };
+            total = Some(merged);
+            let Some(forced) = forced else { break };
+            resumes += 1;
+            resume.extend_from_slice(&forced.ids);
+            let mut keep_going = true;
+            if forced.append_eom {
+                if let Some(eom) = self.tokenizer.token_id("<|eom|>") {
+                    resume.push(eom);
+                }
+                // 서버 파서가 정상 `<|eom|>`과 같은 상태 전이를 하도록 같은 원문을 흘려 보낸다.
+                keep_going = on_text("<|eom|>");
+                if let Some(t) = total.as_mut() {
+                    t.output.push_str("<|eom|>");
+                }
+            }
+            if !keep_going {
+                break;
+            }
+            // 다음 패스의 난수열이 직전과 겹치지 않도록 시드를 바꾼다.
+            cfg.seed = sampler_cfg
+                .seed
+                .wrapping_add((resumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        total.ok_or_else(|| EngineError::InvalidConfig("완료 결과 없음".into()))
+    }
+
+    /// 완료 요청 1회분(프리필 + 디코드 루프). `resume`은 앞 패스가 생성한 토큰(+강제 `<|eom|>`)으로,
+    /// 프롬프트 뒤에 이어 붙여 같은 턴을 이어 간다. `can_resume`이면 형식 위반 `<|eot|>`에서 멈추고
+    /// 이어 쓸 토큰을 돌려준다.
+    fn run_completion_pass<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        sampler_cfg: SamplerConfig,
+        allow_approx_lego: bool,
+        mut on_text: F,
+        resume: &[u32],
+        can_resume: bool,
+    ) -> Result<(CompletionStats, Option<ForcedResume>)>
+    where
+        F: FnMut(&str) -> bool,
+    {
         self.debug_logits_logged = false;
         let graph_before = self.cuda_graph_counters();
         // 1) 채팅 템플릿 포맷 → 토큰화.
@@ -1543,6 +1628,7 @@ impl InferenceEngine {
             );
             prompt_tokens = sel.tokens;
         }
+        prompt_tokens.extend_from_slice(resume);
         if prompt_tokens.len() > self.max_context() {
             return Err(EngineError::InvalidConfig(format!(
                 "프롬프트 토큰 {} > max_context {}",
@@ -1766,6 +1852,12 @@ impl InferenceEngine {
         let mut abnormal = false;
         let mut stopped = false;
         let mut committed_tokens = prompt_tokens.clone();
+        let eot_id = self.tokenizer.token_id("<|eot|>");
+        let eom_id = self.tokenizer.token_id("<|eom|>");
+        let mut gen_ids: Vec<u32> = Vec::new();
+        let mut forced: Option<ForcedResume> = None;
+        let debug_raw_tokens = std::env::var("DS_DEBUG_RAW_TOKENS").ok().as_deref() == Some("1");
+        let mut raw_ids: Vec<u32> = Vec::new();
         let mut decode_rounds = 0usize;
         let mut spec_rounds = 0usize;
         let mut engine_decode_secs = 0.0f64;
@@ -1787,9 +1879,25 @@ impl InferenceEngine {
                 break;
             }
             committed_tokens.extend_from_slice(&window.tokens);
+            if debug_raw_tokens {
+                raw_ids.extend_from_slice(&window.tokens);
+            }
 
             let mut stop_all = false;
             for token in window.tokens {
+                if can_resume
+                    && Some(token) == eot_id
+                    && ds_core::eot_is_invalid_turn_end(&output, !resume.is_empty())
+                {
+                    // 형식 위반 `<|eot|>`: 확정하지 않고 멈춘다. 이미 `<|eom|>`으로 닫힌 직후면 다시 붙이지 않는다.
+                    let last = gen_ids.last().copied().or_else(|| resume.last().copied());
+                    forced = Some(ForcedResume {
+                        append_eom: last != eom_id,
+                        ids: std::mem::take(&mut gen_ids),
+                    });
+                    stop_all = true;
+                    break;
+                }
                 let token_bytes = if output_filter.is_stop_token(token) {
                     None
                 } else {
@@ -1803,6 +1911,7 @@ impl InferenceEngine {
                 match output_filter.push_token(token, token_bytes.as_deref()) {
                     TokenFlow::Continue(piece) => {
                         decode_toks += 1;
+                        gen_ids.push(token);
                         if !piece.is_empty() {
                             output.push_str(&piece);
                             if !on_text(&piece) {
@@ -1849,6 +1958,13 @@ impl InferenceEngine {
             }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
+        if debug_raw_tokens {
+            // 진단: 확정 토큰 ID 전량과 원시(구조 토큰 포함) 출력 원문을 한 줄 JSON으로 남긴다.
+            eprintln!(
+                "[raw-out] ids={raw_ids:?} stopped={stopped} forced_eom={} text={output:?}",
+                forced.is_some()
+            );
+        }
 
         // 5) 프롬프트를 레고 KV 캐시에 저장한다.
         // Approx 복원 세션 결과는 Exact 풀을 오염시키지 않도록 Approx 풀에만 저장한다.
@@ -1883,7 +1999,7 @@ impl InferenceEngine {
             }
         };
 
-        Ok(CompletionStats {
+        let stats = CompletionStats {
             prefill_toks,
             decode_toks,
             reached_length: !stopped && !cancelled && (decode_toks >= self.max_new_tokens || self.remaining_context() == 0),
@@ -1897,7 +2013,8 @@ impl InferenceEngine {
             engine_round_ms: per_round_ms(engine_decode_secs),
             http_round_ms: per_round_ms(decode_secs),
             output,
-        })
+        };
+        Ok((stats, forced))
     }
 
     /// Qwen4 GPU 전용 완료 요청 경로(Muse 파이프라인과 완전 분리).
@@ -2254,6 +2371,16 @@ impl InferenceEngine {
                     gpu.precomputed_token = None;
                     sampler.sample(&mut gpu.logits_host[..sample_len])
                 };
+                if sample_mode == GpuSampleMode::Host
+                    && std::env::var("DS_DEBUG_STRUCT_PROBS").ok().as_deref() == Some("1")
+                {
+                    debug_struct_probs(
+                        tokenizer,
+                        &gpu.logits_host[..sample_len],
+                        sampler.config.temperature,
+                        next_token,
+                    );
+                }
                 if let Some(snapshot) = debug_snapshot {
                     let decoded = tokenizer
                         .token_bytes(next_token, false)
@@ -6230,6 +6357,79 @@ enum GpuSampleMode {
     Host,
     Argmax,
     Topkp,
+}
+
+/// 형식 위반 `<|eot|>`로 멈춘 패스가 돌려주는 "이어 쓰기" 정보.
+struct ForcedResume {
+    /// 이 패스에서 확정한 생성 토큰(위반 `<|eot|>` 제외).
+    ids: Vec<u32>,
+    /// 직전 토큰이 `<|eom|>`이 아니면 강제로 `<|eom|>`을 붙여야 한다.
+    append_eom: bool,
+}
+
+/// 한 요청에서 형식 위반 `<|eot|>`를 `<|eom|>`으로 바꿔 이어 쓰는 최대 횟수(무한 반복 방지).
+const MAX_FORCED_EOM_RESUMES: usize = 8;
+
+/// `DS_EOM_GUARD=0`이면 Glimmer 형식 가드(위반 `<|eot|>` → `<|eom|>` 이어 쓰기)를 끈다(A/B 측정용).
+fn eom_guard_enabled() -> bool {
+    std::env::var("DS_EOM_GUARD").ok().as_deref() != Some("0")
+}
+
+/// 이어 쓰기 패스들의 통계를 합산한다(프리필/캐시는 첫 패스 기준, 디코드·라운드는 합산).
+fn merge_completion_stats(first: CompletionStats, next: CompletionStats) -> CompletionStats {
+    let secs = |toks: usize, tps: f64| if tps > 0.0 { toks as f64 / tps } else { 0.0 };
+    let decode_toks = first.decode_toks + next.decode_toks;
+    let decode_secs = secs(first.decode_toks, first.decode_tps) + secs(next.decode_toks, next.decode_tps);
+    let rounds = first.decode_rounds + next.decode_rounds;
+    let weighted = |a: f64, b: f64| {
+        if rounds > 0 {
+            (a * first.decode_rounds as f64 + b * next.decode_rounds as f64) / rounds as f64
+        } else {
+            0.0
+        }
+    };
+    CompletionStats {
+        prefill_toks: first.prefill_toks + next.prefill_toks,
+        decode_toks,
+        reached_length: next.reached_length,
+        cached_toks: first.cached_toks,
+        prefill_tps: first.prefill_tps,
+        decode_tps: if decode_secs > 0.0 { decode_toks as f64 / decode_secs } else { 0.0 },
+        cuda_graph_hits: first.cuda_graph_hits + next.cuda_graph_hits,
+        cuda_graph_captures: first.cuda_graph_captures + next.cuda_graph_captures,
+        decode_rounds: rounds,
+        spec_rounds: first.spec_rounds + next.spec_rounds,
+        engine_round_ms: weighted(first.engine_round_ms, next.engine_round_ms),
+        http_round_ms: weighted(first.http_round_ms, next.http_round_ms),
+        output: first.output + &next.output,
+    }
+}
+
+/// 진단(`DS_DEBUG_STRUCT_PROBS=1`, 호스트 샘플링 경로 전용): 전체 어휘 softmax에서
+/// `<|eom|>`/`<|eot|>`/`<|start|>` 확률과 상위 3개 토큰을 한 줄로 남긴다.
+/// 구조 토큰 확률 합이 1% 이상이거나 선택 토큰이 구조 토큰인 스텝만 출력한다.
+fn debug_struct_probs(tokenizer: &Tokenizer, logits: &[f32], temperature: f32, chosen: u32) {
+    let t = if temperature > 0.0 { temperature } else { 1.0 };
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let total: f64 = logits.iter().map(|&l| (((l - max) / t) as f64).exp()).sum();
+    let prob = |id: u32| -> f64 {
+        logits
+            .get(id as usize)
+            .map_or(0.0, |&l| (((l - max) / t) as f64).exp() / total)
+    };
+    let id_of = |name: &str| tokenizer.token_id(name).unwrap_or(u32::MAX);
+    let (eom, eot, start) = (id_of("<|eom|>"), id_of("<|eot|>"), id_of("<|start|>"));
+    let (p_eom, p_eot, p_start) = (prob(eom), prob(eot), prob(start));
+    let structural = [eom, eot, start].contains(&chosen);
+    if p_eom + p_eot + p_start < 0.01 && !structural {
+        return;
+    }
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let top: Vec<(u32, f64)> = idx.iter().take(3).map(|&i| (i as u32, prob(i as u32))).collect();
+    eprintln!(
+        "[struct-probs] chosen={chosen} p_eom={p_eom:.4} p_eot={p_eot:.4} p_start={p_start:.4} top3={top:?}"
+    );
 }
 
 /// 샘플러 설정과 `DS_DEBUG_LOGITS`로 GPU 샘플링 모드를 결정한다.
