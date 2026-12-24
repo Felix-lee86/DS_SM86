@@ -169,6 +169,8 @@ pub struct ChunkPrefill<'e, 'd> {
     dcublas: bool,
     /// GDN 점화식을 64토큰 서브청크 WY(`pf_gdn_wy` + `pf_gdn_chunk`)로 실행(`PF_WY=0` 폴백: `pf_gdn_rec2`).
     wy: Cell<bool>,
+    /// 디버그: WY를 이 층 이상에서만 적용(검증 시 입력을 같게 둔다).
+    wy_from: Cell<usize>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -327,6 +329,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             attn_v2: std::env::var("PF_ATTN_V2").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
+            wy_from: Cell::new(0),
             wy: Cell::new(std::env::var("PF_WY").map(|v| v != "0").unwrap_or(true)),
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
@@ -632,7 +635,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let nch = m.div_ceil(64);
         let ms = self.m;
         let aq_bytes = 32 * nch * 64 * 64 * 4;
-        if self.wy.get() && ms >= 64 && aq_bytes + 32 * ms * 4 <= 4096 * 4 * ms {
+        if self.wy.get() && l >= self.wy_from.get() && ms >= 64 && aq_bytes + 32 * ms * 4 <= 4096 * 4 * ms {
             // Ũ/W → qkv 버퍼(conv·링 커밋 후 죽음, [32][ms][128] × 2), Aqkᵀ·g → gated 버퍼(게이트 전까지 비어 있음).
             let (ut, wt) = (b.qkv, b.qkv + (32 * ms * 128 * 4) as u64);
             let (aq, gl, msi) = (b.gated, b.gated + aq_bytes as u64, ms as i32);
@@ -999,8 +1002,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 
     /// 디버그: GDN WY 경로 on/off(검증용).
-    pub fn set_wy(&self, on: bool) {
+    pub fn set_wy(&self, on: bool, from_layer: usize) {
         self.wy.set(on);
+        self.wy_from.set(from_layer);
     }
 
     /// 디버그: 층 `l`(GDN)의 상태 S [32][16384].

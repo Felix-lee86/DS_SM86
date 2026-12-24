@@ -308,14 +308,14 @@ fn wychk(exec: &Qwen4Exec, cp: &ChunkPrefill, ids: &[u32], args: &[String]) -> R
     for &l in &layers {
         let mut outs = Vec::new();
         for on in [false, true] {
-            cp.set_wy(on);
+            cp.set_wy(on, l);
             exec.reset()?;
             let t = std::time::Instant::now();
             cp.debug_stop(ids, 0, m, l, 2)?;
             let dt = t.elapsed().as_secs_f64();
             outs.push((cp.read_buf("attn_out", m)?, cp.read_gdn_state(l)?, dt));
         }
-        cp.set_wy(true);
+        cp.set_wy(true, 0);
         let mx = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         println!(
             "L{l} m={m}: o cos {:.7} maxdiff {:.2e} | S cos {:.7} maxdiff {:.2e} | 경과 rec2 {:.3}s wy {:.3}s",
