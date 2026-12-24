@@ -1412,11 +1412,14 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
   }
   const bool al16 = ((reinterpret_cast<uintptr_t>(wbytes) | (uintptr_t)wstride | (uintptr_t)rtstep) & 15) == 0;
   auto issue = [&](int c, int stage) {
+#ifndef PF_DBG_NOLOADA
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int idx = tid + 128 * i, r = idx >> 3, p = idx & 7;
       pf_cpa16(sA + stage * PF_RA8 + r * PF_KC8 + ((p ^ (2 * (r & 3))) << 4), xq + (size_t)xrow_s[r] * K + c * PF_KC8 + p * 16);
     }
+#endif
+#ifndef PF_DBG_NOLOADW
 #pragma unroll
     for (int rr = 0; rr < RT; ++rr) {
       uint8_t* dst = sWw + stage * (4 * RW * RT) + rr * RW;
@@ -1439,6 +1442,7 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
         }
       }
     }
+#endif
   };
 #pragma unroll
   for (int st = 0; st < NST - 1; ++st) {
@@ -1483,7 +1487,11 @@ __device__ __forceinline__ void pf_warp_gemm_i8(const void* __restrict__ wptr, i
           const int r = nt * 8 + g, p = (2 * s + (t >> 1)) ^ (2 * (r & 3));
           const uint2 b = *reinterpret_cast<const uint2*>(sb_ + r * PF_KC8 + (p << 4) + 8 * (t & 1));
 #pragma unroll
+#ifndef PF_DBG_NOMMA
           for (int rr = 0; rr < RT; ++rr) pf_mma_s8(acc[rr][nt], a0[rr], a1[rr], a2[rr], a3[rr], b.x, b.y);
+#else
+          for (int rr = 0; rr < RT; ++rr) acc[rr][nt][0] += (int)(a0[rr] ^ a1[rr] ^ a2[rr] ^ a3[rr] ^ b.x ^ b.y);
+#endif
         }
       }
     }
@@ -1499,6 +1507,16 @@ __device__ __forceinline__ void pf_store_i8(const int (&acc)[RT][PF_NT][4], int 
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const float corr = pf_i8_corr<KIND>();
   const int nnt = (cnt + 7) >> 3;
+#ifdef PF_DBG_NOSTORE
+  {
+    int xx = 0;
+#pragma unroll
+    for (int rr = 0; rr < RT; ++rr)
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) xx ^= acc[rr][nt][0] ^ acc[rr][nt][1] ^ acc[rr][nt][2] ^ acc[rr][nt][3];
+    if (xx != 0x7ffffff1) return;
+  }
+#endif
 #pragma unroll
   for (int rr = 0; rr < RT; ++rr) {
     const int ra = (rowtile0 + rr) * 16 + g, rb = ra + 8;
@@ -1509,16 +1527,66 @@ __device__ __forceinline__ void pf_store_i8(const int (&acc)[RT][PF_NT][4], int 
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
           const int i = nt * 8 + 2 * t + c;
+#ifdef PF_DBG_HALFSTORE
+          if (c == 1) continue;
+#endif
           if (i < cnt) {
             const int xr = xrow_s[i];
             const float xs = __ldg(sx + xr);
             const float cq = (corr != 0.f) ? corr * __ldg(sq + xr) : 0.f;
+#ifdef PF_DBG_HOTSTORE
+            const size_t o = (size_t)(out_s[i] & 15) * N;
+#else
             const size_t o = (size_t)out_s[i] * N;
+#endif
             y[o + ra] = ((float)acc[rr][nt][c] + cq) * (xs * sa);
             y[o + rb] = ((float)acc[rr][nt][2 + c] + cq) * (xs * sb);
           }
         }
       }
+    }
+  }
+}
+
+// MoE 에필로그. RT=2(CTA 128행)는 결과 타일을 smem(sOut[토큰][행+4])에 옮겨 토큰 행당 512 B를 float4로 병합 기록한다
+// (행 g가 8개씩만 연속인 4 B 분산 기록은 STG 수가 16배이고 DRAM 기록 효율도 낮다). sOut은 사용을 마친 sA/sW 영역을 재사용한다.
+// tsx[i] = 토큰 스케일, tcq[i] = Σq(여기서 corr 곱). RT=1은 기존 직접 기록.
+template <int KIND, int RT>
+__device__ __forceinline__ void pf_moe_epi(const int (&acc)[RT][PF_NT][4], int rowtile0, int N, float* __restrict__ y,
+                                           const int* xrow_s, const int* out_s, int cnt, const float* __restrict__ sx,
+                                           const float* __restrict__ sq, const __half* __restrict__ s_row, float unit,
+                                           float* sOut, const float* tsx, const float* tcq) {
+  if constexpr (RT != 2) {
+    pf_store_i8<KIND, RT>(acc, rowtile0, N, y, xrow_s, out_s, cnt, sx, sq, s_row, unit);
+  } else {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    constexpr int RS = 132;
+    const float corr = pf_i8_corr<KIND>();
+    __syncthreads();  // 모든 워프의 mma(sA/sW 읽기)가 끝난 뒤 sOut을 덮어쓴다
+    const int nnt = (cnt + 7) >> 3;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+      const int rl = warp * 32 + rr * 16 + g;  // CTA 안 행
+      const float sa = unit * __half2float(__ldg(s_row + (rowtile0 + rr) * 16 + g));
+      const float sb = unit * __half2float(__ldg(s_row + (rowtile0 + rr) * 16 + g + 8));
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+#pragma unroll
+          for (int c = 0; c < 2; ++c) {
+            const int i = nt * 8 + 2 * t + c;
+            const float xs = tsx[i], cq = corr * tcq[i];
+            sOut[i * RS + rl] = ((float)acc[rr][nt][c] + cq) * (xs * sa);
+            sOut[i * RS + rl + 8] = ((float)acc[rr][nt][2 + c] + cq) * (xs * sb);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    const int row0 = (rowtile0 - warp * 2) * 16;  // CTA 첫 행
+    for (int i = warp; i < cnt; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(&sOut[i * RS + lane * 4]);
+      *reinterpret_cast<float4*>(y + (size_t)out_s[i] * N + row0 + lane * 4) = v;
     }
   }
 }
@@ -1562,16 +1630,21 @@ PF_DENSE_I8(7, p8)
       int gu_mode) {                                                                                                 \
     __shared__ int xrow_s[PF_TB];                                                                                    \
     __shared__ int out_s[PF_TB];                                                                                     \
-    __shared__ __align__(16) uint8_t sA[PF_I8_NST * PF_RA8];                                                         \
-    __shared__ __align__(16) uint8_t sW[PF_I8_NST * 4 * RT * 1536];                                                  \
+    __shared__ float tsx[PF_TB], tcq[PF_TB];                                                                         \
+    __shared__ __align__(16) uint8_t smem[PF_I8_NST * PF_RA8 + PF_I8_NST * 4 * RT * 1536];                           \
+    uint8_t* sA = smem;                                                                                              \
+    uint8_t* sW = smem + PF_I8_NST * PF_RA8;                                                                         \
     const int w = blockIdx.y;                                                                                        \
     if (w >= *nwl) return;                                                                                           \
     const int4 it = wl[w];                                                                                           \
     const int e = it.x, cnt = it.z;                                                                                  \
     for (int i = threadIdx.x; i < PF_TB; i += 128) {                                                                 \
       const int slot = sorted_slot[it.y + min(i, cnt - 1)];                                                          \
-      xrow_s[i] = gu_mode ? (slot >> 3) : slot;                                                                      \
+      const int xr = gu_mode ? (slot >> 3) : slot;                                                                   \
+      xrow_s[i] = xr;                                                                                                \
       out_s[i] = slot;                                                                                               \
+      tsx[i] = __ldg(sx + xr);                                                                                       \
+      tcq[i] = __ldg(sq + xr);                                                                                       \
     }                                                                                                                \
     __syncthreads();                                                                                                 \
     const int rowtile = (blockIdx.x * 4 + (threadIdx.x >> 5)) * RT;                                                  \
@@ -1587,14 +1660,14 @@ PF_DENSE_I8(7, p8)
       PF_MOEI8_CASE(5, RT)                                                                                           \
       default:                                                                                                       \
         pf_warp_gemm_i8<6, RT>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);                                        \
-        pf_store_i8<6, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);                                \
+        pf_moe_epi<6, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit, reinterpret_cast<float*>(smem), tsx, tcq); \
         break;                                                                                                       \
     }                                                                                                                \
   }
 #define PF_MOEI8_CASE(T, RT)                                                       \
   case T:                                                                          \
     pf_warp_gemm_i8<T, RT>(wp, rowtile, K, xq, xrow_s, sA, sW, acc, nnt);          \
-    pf_store_i8<T, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit);  \
+    pf_moe_epi<T, RT>(acc, rowtile, N, y, xrow_s, out_s, cnt, sx, sq, sr, unit, reinterpret_cast<float*>(smem), tsx, tcq); \
     break;
 PF_MOE_I8(pf_gemm_moe_i8, 1, 1)
 PF_MOE_I8(pf_gemm_moe_i8r2, 2, 1)
