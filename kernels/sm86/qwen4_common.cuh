@@ -1,0 +1,158 @@
+// Qwen4 sm_86 커널 공통 헬퍼(헤더 전용, 자체 cubin 없음). `qwen4_fitq_sm86.cu`, `qwen4_layers_sm86.cu`가 include 한다.
+// Muse-Glimmer 커널과 이름이 겹치지 않도록 전부 `q4c_` 접두사를 쓴다.
+#pragma once
+#include <cuda_fp16.h>
+#include <stdint.h>
+
+// ───────────── 스칼라 ─────────────
+
+__device__ __forceinline__ float q4c_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float q4c_silu(float x) { return x * q4c_sigmoid(x); }
+__device__ __forceinline__ float q4c_bf_lo(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float q4c_bf_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
+__device__ __forceinline__ float q4c_bf16(const uint16_t* p, int i) { return __uint_as_float(((uint32_t)__ldg(p + i)) << 16); }
+
+__device__ __forceinline__ float q4c_warp_sum(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
+__device__ __forceinline__ float q4c_warp_max(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+__device__ __forceinline__ float4 q4c_ld4(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
+__device__ __forceinline__ void q4c_ld8(const float* p, float (&v)[8]) {
+  const float4 a = __ldg(reinterpret_cast<const float4*>(p));
+  const float4 b = __ldg(reinterpret_cast<const float4*>(p + 4));
+  v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+__device__ __forceinline__ void q4c_st8(float* p, const float (&v)[8]) {
+  *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
+  *reinterpret_cast<float4*>(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
+}
+// bf16 8개(16 B) -> fp32
+__device__ __forceinline__ void q4c_ldbf8(const uint16_t* p, float (&f)[8]) {
+  const uint4 w = __ldg(reinterpret_cast<const uint4*>(p));
+  f[0] = q4c_bf_lo(w.x); f[1] = q4c_bf_hi(w.x); f[2] = q4c_bf_lo(w.y); f[3] = q4c_bf_hi(w.y);
+  f[4] = q4c_bf_lo(w.z); f[5] = q4c_bf_hi(w.z); f[6] = q4c_bf_lo(w.w); f[7] = q4c_bf_hi(w.w);
+}
+
+__device__ __forceinline__ void q4c_unpack_bf8(const uint4 w, float (&f)[8]) {
+  f[0] = q4c_bf_lo(w.x); f[1] = q4c_bf_hi(w.x); f[2] = q4c_bf_lo(w.y); f[3] = q4c_bf_hi(w.y);
+  f[4] = q4c_bf_lo(w.z); f[5] = q4c_bf_hi(w.z); f[6] = q4c_bf_lo(w.w); f[7] = q4c_bf_hi(w.w);
+}
+
+// 블록 동기화: id 0이면 __syncthreads, 아니면 이름 붙은 배리어(워프 부분집합용).
+template <int NW>
+__device__ __forceinline__ void q4c_bar(int id) {
+  if (id == 0) __syncthreads();
+  else asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(NW * 32) : "memory");
+}
+
+// ───────────── Walsh-Hadamard ─────────────
+
+// 워프 1개 = 256점 WHT(비정규). 레인 l은 연속 원소 8*l..8*l+7을 가진다(레지스터 3단 + shfl 5단).
+__device__ __forceinline__ void q4c_wht256(float (&v)[8], int lane) {
+#pragma unroll
+  for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (!(i & h)) {
+        const float a = v[i], b = v[i + h];
+        v[i] = a + b;
+        v[i + h] = a - b;
+      }
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    const bool upper = (lane >> s) & 1;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[i], 1 << s);
+      v[i] = upper ? (o - v[i]) : (v[i] + o);
+    }
+  }
+}
+
+// NW개 워프(블록 일부 또는 전체)가 256*NW점 WHT(비정규)를 수행한다.
+// 원소 인덱스 = warp*256 + lane*8 + i. 워프 간 단계는 smem(`sm`, 256*NW float)로 교환한다.
+// 호출하는 NW개 워프 전원이 호출해야 한다(`barid` 0 = 전체 블록 NW*32 스레드, 그 외 = 이름 붙은 배리어).
+template <int NW>
+__device__ __forceinline__ void q4c_wht_block(float (&v)[8], int warp, int lane, float* __restrict__ sm, int barid) {
+  q4c_wht256(v, lane);
+  if (NW > 1) {
+    float* mine = sm + (warp * 32 + lane) * 8;
+#pragma unroll
+    for (int st = 1; st < NW; st <<= 1) {
+      *reinterpret_cast<float4*>(mine) = make_float4(v[0], v[1], v[2], v[3]);
+      *reinterpret_cast<float4*>(mine + 4) = make_float4(v[4], v[5], v[6], v[7]);
+      q4c_bar<NW>(barid);
+      const float* other = sm + ((warp ^ st) * 32 + lane) * 8;
+      const float4 a = *reinterpret_cast<const float4*>(other);
+      const float4 b = *reinterpret_cast<const float4*>(other + 4);
+      const float o[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+      const bool upper = (warp & st) != 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = upper ? (o[i] - v[i]) : (v[i] + o[i]);
+      q4c_bar<NW>(barid);
+    }
+  }
+}
+
+// 128점 블록 1개 = 워프 1개(레인당 4원소). 출력 = S_out · H_128(x) / sqrt(128). `gi0` = 블록의 전역 행 시작.
+// sg == nullptr 이면 부호/역회전을 하지 않고 입력을 그대로 돌려준다.
+__device__ __forceinline__ float4 q4c_h128_out(float4 in, const uint32_t* __restrict__ sg, int gi0, int lane) {
+  if (sg == nullptr) return in;
+  float v0 = in.x, v1 = in.y, v2 = in.z, v3 = in.w, a, b;
+  a = v0; b = v1; v0 = a + b; v1 = a - b;
+  a = v2; b = v3; v2 = a + b; v3 = a - b;
+  a = v0; b = v2; v0 = a + b; v2 = a - b;
+  a = v1; b = v3; v1 = a + b; v3 = a - b;
+#pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    const bool upper = (lane >> s) & 1;
+    const float o0 = __shfl_xor_sync(0xffffffffu, v0, 1 << s);
+    const float o1 = __shfl_xor_sync(0xffffffffu, v1, 1 << s);
+    const float o2 = __shfl_xor_sync(0xffffffffu, v2, 1 << s);
+    const float o3 = __shfl_xor_sync(0xffffffffu, v3, 1 << s);
+    v0 = upper ? (o0 - v0) : (v0 + o0);
+    v1 = upper ? (o1 - v1) : (v1 + o1);
+    v2 = upper ? (o2 - v2) : (v2 + o2);
+    v3 = upper ? (o3 - v3) : (v3 + o3);
+  }
+  const float scale = 1.0f / sqrtf(128.0f);
+  const int gi = gi0 + 4 * lane;
+  const uint32_t nib = (__ldg(sg + (gi >> 5)) >> (gi & 31)) & 0xFu;
+  float4 o;
+  o.x = (nib & 1u ? -v0 : v0) * scale;
+  o.y = (nib & 2u ? -v1 : v1) * scale;
+  o.z = (nib & 4u ? -v2 : v2) * scale;
+  o.w = (nib & 8u ? -v3 : v3) * scale;
+  return o;
+}
+
+// 입력 부호(전역 원소 e0..e0+7, e0는 8의 배수)를 v에 곱한다.
+__device__ __forceinline__ void q4c_sign_in8(float (&v)[8], const uint32_t* __restrict__ sg, int e0) {
+  const uint32_t byte = (__ldg(sg + (e0 >> 5)) >> (e0 & 31)) & 0xFFu;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = ((byte >> i) & 1u) ? -v[i] : v[i];
+}
+
+// 블록 전체 합(고정 순서, 결정적). `sm`은 NT/32 float 이상. 반환값은 모든 스레드가 같다.
+template <int NT>
+__device__ __forceinline__ float q4c_block_sum(float v, float* sm) {
+  v = q4c_warp_sum(v);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (lane == 0) sm[warp] = v;
+  __syncthreads();
+  float r = 0.f;
+#pragma unroll
+  for (int w = 0; w < NT / 32; ++w) r += sm[w];
+  __syncthreads();
+  return r;
+}

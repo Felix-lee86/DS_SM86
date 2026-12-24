@@ -18,6 +18,7 @@
 
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include "qwen4_common.cuh"
 
 // ───────────────────────────── 공통 헬퍼 ─────────────────────────────
 
@@ -241,17 +242,17 @@ __device__ __forceinline__ uint32_t q4_decode_step(const uint32_t* __restrict__ 
 // 레인 l: 스텝 t=l(행 l/4, 열 4*(l%4)..+3)과 t=l+32(행 l/4+8) -> 레인 간 의존 없이 타일을 소비.
 // 역양자화: w = (q - floor(c)) 를 정확한 fp32로 만들고(매직 2^23), 소수부 frac = c - floor(c)는
 // 타일 x 합 Σx에 한 번만 곱해 뺀다: Σ(q-c)x = Σ(q-floor(c))x - frac·Σx  (항상 중심화된 값끼리 연산 -> 상쇄 오차 없음).
+// m0: 이 블록이 맡는 첫 행(일반 GEMV는 blockIdx.y*MT, 그룹 MoE는 0).
 template <int T, int MT, int NW>
-__device__ __forceinline__ void q4_gemv_tier(const float* __restrict__ x,
-                                             const uint32_t* __restrict__ streams,
-                                             const __half* __restrict__ s_row, float* __restrict__ y,
-                                             int N, int K, int M, float unit) {
+__device__ __forceinline__ void q4_gemv_tier_at(const float* __restrict__ x,
+                                                const uint32_t* __restrict__ streams,
+                                                const __half* __restrict__ s_row, float* __restrict__ y,
+                                                int N, int K, int M, float unit, int m0) {
   typedef Q4Tier<T> TR;
   __shared__ float red[NW][16][MT];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int blk = blockIdx.x;
-  const int m0 = blockIdx.y * MT;
   const int tc = K >> 4;
   const Q4Step sa = q4_make_step<T>(lane);
   const Q4Step sb = q4_make_step<T>(lane + 32);
@@ -309,6 +310,13 @@ __device__ __forceinline__ void q4_gemv_tier(const float* __restrict__ x,
       y[(size_t)(m0 + m) * N + n] = s * unit * __half2float(__ldg(s_row + n));
     }
   }
+}
+
+template <int T, int MT, int NW>
+__device__ __forceinline__ void q4_gemv_tier(const float* __restrict__ x, const uint32_t* __restrict__ streams,
+                                             const __half* __restrict__ s_row, float* __restrict__ y, int N,
+                                             int K, int M, float unit) {
+  q4_gemv_tier_at<T, MT, NW>(x, streams, s_row, y, N, K, M, unit, blockIdx.y * MT);
 }
 
 #define Q4_TIER_KERNEL(T, NAME, NW, MT)                                                            \
@@ -512,4 +520,237 @@ qwen4_apply_ko_gate_f32(const float* __restrict__ h, const float* __restrict__ V
     if (i < vocab) add = fmaf(alpha * d, __ldg(U + (size_t)r * vocab + i), add);
   }
   if (i < vocab) logits[(size_t)m * vocab + i] += add;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 1B-2b: D2H 0회 Grouped MoE (top-8 라우팅 → 전문가 8개 동시 GEMV → SwiGLU+회전 → down → 가중 합)
+// 모든 커널은 CUDA Graph 캡처 가능(호스트 동기·가변 인자 없음). 전문가 번호는 GPU 버퍼 `top_ids`에서 읽는다.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// 라우터: mlp.gate [256,2048] BF16 GEMV → softmax → top-8 → 합 1 재정규화를 한 커널에서 끝낸다.
+// 블록 b(0..31)의 워프 w가 전문가 8b+w 행을 처리하고, 마지막으로 도착한 블록이 top-8을 확정한다(결정적).
+// block 0 워프 0은 공유 전문가 게이트 `sigmoid(shared_expert_gate · x)`도 `sg_out[0]`에 쓴다.
+// 카운터는 마지막 블록이 0으로 되돌린다(재실행·그래프 반복 안전). grid = 32, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_moe_router_top8_f32(const float* __restrict__ x, const uint16_t* __restrict__ wr,
+                          const uint16_t* __restrict__ wsg, float* logits, unsigned int* counter,
+                          int* top_ids, float* top_w, float* sg_out) {
+  __shared__ int is_last;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int e = blockIdx.x * 8 + warp;
+  {
+    float acc = 0.f;
+    const uint4* row = reinterpret_cast<const uint4*>(wr + (size_t)e * 2048);
+    for (int c = lane; c < 256; c += 32) {
+      const uint4 w = __ldg(row + c);
+      const float4 xa = q4c_ld4(x + c * 8), xb = q4c_ld4(x + c * 8 + 4);
+      acc = fmaf(q4c_bf_lo(w.x), xa.x, acc); acc = fmaf(q4c_bf_hi(w.x), xa.y, acc);
+      acc = fmaf(q4c_bf_lo(w.y), xa.z, acc); acc = fmaf(q4c_bf_hi(w.y), xa.w, acc);
+      acc = fmaf(q4c_bf_lo(w.z), xb.x, acc); acc = fmaf(q4c_bf_hi(w.z), xb.y, acc);
+      acc = fmaf(q4c_bf_lo(w.w), xb.z, acc); acc = fmaf(q4c_bf_hi(w.w), xb.w, acc);
+    }
+    acc = q4c_warp_sum(acc);
+    if (lane == 0) logits[e] = acc;
+  }
+  if (blockIdx.x == 0 && warp == 0) {
+    float acc = 0.f;
+    const uint4* row = reinterpret_cast<const uint4*>(wsg);
+    for (int c = lane; c < 256; c += 32) {
+      const uint4 w = __ldg(row + c);
+      const float4 xa = q4c_ld4(x + c * 8), xb = q4c_ld4(x + c * 8 + 4);
+      acc = fmaf(q4c_bf_lo(w.x), xa.x, acc); acc = fmaf(q4c_bf_hi(w.x), xa.y, acc);
+      acc = fmaf(q4c_bf_lo(w.y), xa.z, acc); acc = fmaf(q4c_bf_hi(w.y), xa.w, acc);
+      acc = fmaf(q4c_bf_lo(w.z), xb.x, acc); acc = fmaf(q4c_bf_hi(w.z), xb.y, acc);
+      acc = fmaf(q4c_bf_lo(w.w), xb.z, acc); acc = fmaf(q4c_bf_hi(w.w), xb.w, acc);
+    }
+    acc = q4c_warp_sum(acc);
+    if (lane == 0) sg_out[0] = q4c_sigmoid(acc);
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int prev = atomicAdd(counter, 1u);
+    is_last = (prev == gridDim.x - 1) ? 1 : 0;
+  }
+  __syncthreads();
+  if (!is_last || warp != 0) return;
+  __threadfence();
+  // 워프 0 하나가 softmax + top-8을 끝낸다(블록 배리어 없음). 레인 l은 전문가 8l..8l+7을 담당하고
+  // 확률은 smem(sp)에 두어 선택된 항목을 -1로 지운다(동적 인덱스 → 스택 프레임 0 유지).
+  __shared__ float sp[256];
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = __ldcg(logits + lane * 8 + i);
+    sp[lane * 8 + i] = v;
+    mx = fmaxf(mx, v);
+  }
+  mx = q4c_warp_max(mx);
+  float ex = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float e = expf(sp[lane * 8 + i] - mx);
+    sp[lane * 8 + i] = e;
+    ex += e;
+  }
+  const float sum = q4c_warp_sum(ex);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sp[lane * 8 + i] = sp[lane * 8 + i] / sum;
+  __syncwarp();
+  float sel_p = 0.f, tot = 0.f;
+  int sel_i = 0;
+  for (int r = 0; r < 8; ++r) {
+    float bv = sp[lane * 8];
+    int bi = lane * 8;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      const float c = sp[lane * 8 + i];
+      if (c > bv) { bv = c; bi = lane * 8 + i; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((bi >> 3) == lane) sp[bi] = -1.0f;
+    __syncwarp();
+    if (lane == r) { sel_p = bv; sel_i = bi; }
+    tot += bv;  // 모든 레인이 같은 순서(r=0..7)로 누적
+  }
+  tot = fmaxf(tot, 6.1035156e-5f);
+  if (lane < 8) {
+    top_ids[lane] = sel_i;
+    top_w[lane] = sel_p / tot;
+  }
+  if (lane == 0) *counter = 0u;
+}
+
+// 전문가 8개 동시 packed GEMV. grid = (N/16, 8 슬롯), block = NW*32. 슬롯 s의 전문가 = ids[s].
+// 포인터 테이블 SoA(streams/s_row/tier/unit)에서 슬롯별 mixed-tier(t2..t6)를 분기 디스패치한다.
+// SHARED_X: gate_up(8전문가 공유 입력 1벡터) / !SHARED_X: down(슬롯별 입력 [8, K]).
+template <bool SHARED_X, int NW>
+__device__ __forceinline__ void q4_moe_gemv_body(const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,
+                                                 const uint64_t* __restrict__ tb_srow,
+                                                 const uint32_t* __restrict__ tb_tier,
+                                                 const float* __restrict__ tb_unit, const int* __restrict__ ids,
+                                                 float* __restrict__ y, int N, int K) {
+  const int slot = blockIdx.y;
+  const int e = ids[slot];
+  const uint32_t* st = reinterpret_cast<const uint32_t*>(tb_streams[e]);
+  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
+  const float unit = tb_unit[e];
+  const float* xs = SHARED_X ? x : x + (size_t)slot * K;
+  float* ys = y + (size_t)slot * N;
+  switch (tb_tier[e]) {
+    case 0: q4_gemv_tier_at<0, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    case 1: q4_gemv_tier_at<1, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    case 2: q4_gemv_tier_at<2, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    case 3: q4_gemv_tier_at<3, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    case 4: q4_gemv_tier_at<4, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    case 5: q4_gemv_tier_at<5, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+    default: q4_gemv_tier_at<6, 1, NW>(xs, st, sr, ys, N, K, 1, unit, 0); break;
+  }
+}
+
+#define Q4_MOE_GEMV(NAME, SHARED, NW)                                                                  \
+  extern "C" __global__ void __launch_bounds__(NW * 32, 1) qwen4_moe_gemv_##NAME##_w##NW(              \
+      const float* __restrict__ x, const uint64_t* __restrict__ tb_streams,                            \
+      const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier,                      \
+      const float* __restrict__ tb_unit, const int* __restrict__ ids, float* __restrict__ y, int N,    \
+      int K) {                                                                                         \
+    q4_moe_gemv_body<SHARED, NW>(x, tb_streams, tb_srow, tb_tier, tb_unit, ids, y, N, K);              \
+  }
+Q4_MOE_GEMV(gu, true, 4)
+Q4_MOE_GEMV(gu, true, 8)
+Q4_MOE_GEMV(gu, true, 16)
+Q4_MOE_GEMV(dn, false, 2)
+Q4_MOE_GEMV(dn, false, 4)
+Q4_MOE_GEMV(dn, false, 8)
+Q4_MOE_GEMV(dn, false, 16)
+
+// gate_up 출력(회전 기저)의 H_out(128)·S_out 역회전 + SwiGLU + down 입력 회전(S_in·H_in(256))을 슬롯별로 한 번에.
+// y_gu[8][1024] → xdn[8][512]. grid = 8 슬롯, block = 256(워프 8개).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_moe_swiglu_rht_f32(const float* __restrict__ y_gu, const int* __restrict__ ids,
+                         const uint64_t* __restrict__ tb_gu_osign, const uint64_t* __restrict__ tb_dn_sin,
+                         float* __restrict__ xdn) {
+  __shared__ float yv[1024];
+  const int slot = blockIdx.x;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int e = ids[slot];
+  const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_gu_osign[e]);
+  {
+    const float4 v = q4c_ld4(y_gu + (size_t)slot * 1024 + warp * 128 + lane * 4);
+    const float4 o = q4c_h128_out(v, osg, warp * 128, lane);
+    *reinterpret_cast<float4*>(&yv[warp * 128 + lane * 4]) = o;
+  }
+  __syncthreads();
+  if (warp < 2) {
+    const uint32_t* sin_ = reinterpret_cast<const uint32_t*>(tb_dn_sin[e]);
+    float v[8];
+    const int base = warp * 256 + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = q4c_silu(yv[base + i]) * yv[512 + base + i];
+    q4c_sign_in8(v, sin_, base);
+    q4c_wht256(v, lane);
+    const float sc = 1.0f / sqrtf(256.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= sc;
+    q4c_st8(xdn + (size_t)slot * 512 + base, v);
+  }
+}
+
+// down 출력 8슬롯의 H_out(128)·S_out 역회전 + 라우팅 가중 합(슬롯 순서 고정) + 게이트된 공유 전문가 합산.
+// y_dn[8][2048], y_sh[2048], sg(스칼라) → blk_out[2048]. grid = 16(128열 블록), block = 256(워프 = 슬롯).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_moe_down_reduce_f32(const float* __restrict__ y_dn, const int* __restrict__ ids,
+                          const float* __restrict__ w8, const uint64_t* __restrict__ tb_dn_osign,
+                          const float* __restrict__ y_sh, const float* __restrict__ sg, float* __restrict__ blk_out) {
+  __shared__ float part[8][128];
+  const int blk = blockIdx.x;
+  const int lane = threadIdx.x & 31;
+  const int slot = threadIdx.x >> 5;
+  const int e = ids[slot];
+  const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_dn_osign[e]);
+  const float4 v = q4c_ld4(y_dn + (size_t)slot * 2048 + blk * 128 + lane * 4);
+  const float4 o = q4c_h128_out(v, osg, blk * 128, lane);
+  *reinterpret_cast<float4*>(&part[slot][lane * 4]) = o;
+  __syncthreads();
+  if (threadIdx.x < 128) {
+    const int j = threadIdx.x;
+    float acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) acc += w8[s] * part[s][j];
+    acc += sg[0] * __ldg(y_sh + blk * 128 + j);
+    blk_out[blk * 128 + j] = acc;
+  }
+}
+
+// 공유 전문가 gate/up(BF16 [512,2048] 2개) + SwiGLU: h[i] = silu(g_i)·u_i. 워프당 행 1개, grid = 64, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_shared_gu_swiglu_bf16(const float* __restrict__ x, const uint16_t* __restrict__ wg,
+                            const uint16_t* __restrict__ wu, float* __restrict__ h) {
+  const int lane = threadIdx.x & 31;
+  const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+  float ag = 0.f, au = 0.f;
+  const uint4* rg = reinterpret_cast<const uint4*>(wg + (size_t)i * 2048);
+  const uint4* ru = reinterpret_cast<const uint4*>(wu + (size_t)i * 2048);
+  for (int c = lane; c < 256; c += 32) {
+    const uint4 a = __ldg(rg + c), b = __ldg(ru + c);
+    const float4 xa = q4c_ld4(x + c * 8), xb = q4c_ld4(x + c * 8 + 4);
+    ag = fmaf(q4c_bf_lo(a.x), xa.x, ag); ag = fmaf(q4c_bf_hi(a.x), xa.y, ag);
+    ag = fmaf(q4c_bf_lo(a.y), xa.z, ag); ag = fmaf(q4c_bf_hi(a.y), xa.w, ag);
+    ag = fmaf(q4c_bf_lo(a.z), xb.x, ag); ag = fmaf(q4c_bf_hi(a.z), xb.y, ag);
+    ag = fmaf(q4c_bf_lo(a.w), xb.z, ag); ag = fmaf(q4c_bf_hi(a.w), xb.w, ag);
+    au = fmaf(q4c_bf_lo(b.x), xa.x, au); au = fmaf(q4c_bf_hi(b.x), xa.y, au);
+    au = fmaf(q4c_bf_lo(b.y), xa.z, au); au = fmaf(q4c_bf_hi(b.y), xa.w, au);
+    au = fmaf(q4c_bf_lo(b.z), xb.x, au); au = fmaf(q4c_bf_hi(b.z), xb.y, au);
+    au = fmaf(q4c_bf_lo(b.w), xb.z, au); au = fmaf(q4c_bf_hi(b.w), xb.w, au);
+  }
+  ag = q4c_warp_sum(ag);
+  au = q4c_warp_sum(au);
+  if (lane == 0) h[i] = q4c_silu(ag) * au;
 }

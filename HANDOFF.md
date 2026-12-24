@@ -1,23 +1,24 @@
-# HANDOFF — 2026-12-24 (`feat/qwen4-phase1` Phase 1B-2a 완료: Qwen4 GPU 커널 + VRAM 로더)
+# HANDOFF — 2026-12-24 (`feat/qwen4-phase1` Phase 1B-2b 완료: Qwen4 40층 GPU `AR M=1` + CUDA Graph)
 
 ## 1. 현재 상태
-- 브랜치 `feat/qwen4-phase1` = 1B-1(CPU 참조 순전파) + **1B-2a**. `main` 미병합. Muse-Glimmer 파일/기존 커널 9개/Cargo.toml·lock **0줄 변경**.
-- 신규: `kernels/sm86/qwen4_fitq_sm86.cu`(54개 커널, 최대 78 reg, **stack/spill 0**), `ds-cuda/src/qwen4_fitq_gpu.rs`(런치 래퍼), `qwen4_weights.rs`(VRAM 로더), `bin/qwen4_gpu_check.rs`(적재·정확도·벤치 도구). `lib.rs`에 `pub mod` 2줄.
-- RTX 3090 실측: 상주 13.459 GiB(슬랩 3개, 포인터 테이블 1.7 MiB) · 로딩 3.1~10.9 s(캐시 열/냉) · RSS 233 MB · GPU vs CPU 참조 170행 FAIL 0(최악 rel_l2 6.6e-7).
-- 검증 재현: 서버 임시 worktree에서 `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 target/release/qwen4_gpu_check <MODEL_DIR> [--load|--check|--bench]`.
+- 브랜치 `feat/qwen4-phase1` = 1B-1(CPU 참조) + 1B-2a(커널·로더) + **1B-2b(GPU 40층 종단)**. `main` 미병합. Muse 파일·기존 `.cu` 9개·`Cargo.toml/lock` **0줄 변경**.
+- 신규: `kernels/sm86/qwen4_layers_sm86.cu`(12커널, **spill/stack 0**, 최대 149 reg), `qwen4_common.cuh`(WHT·H128 헬퍼), `qwen4_fitq_sm86.cu`에 Grouped MoE 추가(router/gu/dn/swiglu_rht/down_reduce/shared, spill/stack 0), `ds-cuda/src/qwen4_gpu_exec.rs`(실행기·이거/그래프), `bin/qwen4_e2e_check.rs`(정확도·생성·벤치·`--stage0` 진단).
+- 실측(RTX 3090 290 W, 3.20bpw, 서버 `flock /tmp/gpu3090.lock`): CPU 참조 대비 logits cos **0.9999999998**(FP16 KV)·Top-10 순서 일치, 40층 최저 cos 0.99999999; 한국어 채팅 32토큰 CPU와 **32/32** 일치; 이거==그래프==층별combine **비트 일치**.
+- 속도: `AR M=1` 그래프 **135 tok/s (7.40 ms/tok)**, 이거 128 tok/s (7.83 ms/tok). VRAM 가중치 13.72 GiB + 상태 0.15 GiB, 256K KV = FP16 5.38 GiB(총 19.1 GiB) / INT8 2.88 GiB(총 16.6 GiB).
+- 재현: `flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 qwen4_e2e_check <MODEL_DIR> --acc --ids 178031,148928,154735,159951,16072 --ref <ref_dump_dir>` / `--gen --n 32 [--alpha A] [--kv-int8] [--eager]` / `--bench --n 128 [--ctx 262144]`. 참조 덤프: `qwen4_ref_dump MODEL OUT --ids … --gen 32 --alphas 0,0.5,1 --cache-gib 40`.
 
 ## 2. 확정된 결정
-- 항등식 `y = S_out·H_out·(W_rot·(H_in·(S_in·x)))`: 입력 1회 회전 → 회전 기저 GEMV → 출력 1회 역회전. 가중치 역회전 0회.
-- 적재 = 파일 순서 보존 슬랩(상주 파트를 4 KiB 이하 간격으로 병합 → 실모델 3슬랩), 텐서 주소 = 슬랩 기준 + 파일 오프셋 차. 핀드 2중 버퍼 128 MiB 청크.
-- 전문가 `gate_up` sign_in = **층 내 256개 공유**(40층 전수), `down` sign_in = **전문가별**. 포인터 테이블(SoA: streams/s_row/out_signs/sign_in u64, tier u32, unit f32 ×256)을 층×{gate_up,down} 80세트로 VRAM 상주.
-- packed GEMV: 레인=스텝 2개(t, t+32), 블록당 워프 NW가 K 타일 열을 분할(N≤1024·K≥2048→32, N≤2048→16, 그 외 8). 역양자화는 `Σ(q−c)x = Σ(q−⌊c⌋)x − frac·Σx`.
-- 호스트 상주: `embed_tokens`, `ngram_embedding.shard_0..127`(int8row 19.8 GiB)은 파일 오프셋 인덱스만(시크 읽기), 비전 제외.
+- 모든 블록 출력은 `pend`로 미뤄 **다음 HC 커널 시작부에서 combine**(+out_proj 직후 H128 역회전 흡수) → 런치·왕복 제거. 층별 검증은 `debug_layers`(combine 즉시, 잔차 덤프).
+- 호스트 입력(임베딩·PLE n-gram·pos)만 비동기 H2D, 그래프 1회 재생. 라우터는 마지막 도착 블록이 top-8을 GPU에 기록(D2H 0). 공유 전문가는 보조 스트림 분기(그래프 병렬 노드).
+- GDN: V-헤드당 1블록(256스레드, 값차원당 2스레드), 상태 `[h][kc][vi][4]` 코얼레싱, conv 링버퍼 4슬롯(형제 블록 무경합). Full-Attn: prep(norm+RoPE+KV 기록)·decode(online softmax+sigmoid gate) 2커널.
+- KV 기본 **FP16**(CPU 참조와 토큰 정합, 3090에서 256K 적재 가능). INT8은 토큰·헤드·**32차원 그룹** absmax(헤드 1스케일은 RoPE outlier로 cos 0.99991·Top-1 뒤집힘 → 그룹 스케일로 cos 0.99999965·Top-10 일치; 채팅 16/32 후 근접 동률에서 분기).
+- MoE GEMV 워프 수 실측: gate_up NW4, down NW2(NW16 대비 8.65→7.59 ms).
 
 ## 3. 실패한 시도 (재시도 금지)
-- `NW=32 × M청크4` 변형: 1024스레드라 reg 64 상한 → t5에서 spill 296 B → 제거(다중 행 NW32는 NW16 대체).
-- 비교 기준 주의: 기존 cubin 4개(dflash2/kv_stage/rmsnorm_rope/sdsa_gdp)는 spill 0이지만 `stack_frame_bytes`≠0(기존 상태, 수정 금지).
-- 마이크로벤치 µs에는 CUDA 그래프 노드 간 하한(~1 µs)이 포함됨(외부 이벤트 타이머 API 미보유 → 벽시계+동기).
+- INT8 헤드 단일 스케일: 정확도 게이트 Top-1 FAIL(0.99991). → 그룹 스케일.
+- `hc_norm` 가중치 선로딩(레지스터 압박): 오히려 +0.8 µs/호출 → 되돌림. 라우터 top-8의 `float v[8]` 레지스터 배열은 스택 32 B 유발 → smem 배열로 해결.
+- QSA 인덱서(n_kv > 2051)는 미구현(밀집 어텐션 = 참조와 동일, 2051 이하). 256K 실사용 전 필요.
 
 ## 4. 다음 할 일
-- Phase 1B-2b: GDN/Full-Attn/MoE 층 GPU 포팅(`qwen4_forward_ref`·`qwen4_ref_dump` 덤프가 정답), 전문가 포인터 테이블을 grouped GEMM이 직접 참조.
-- 작은 형상 GEMV(≤1 MB)는 지연 한계(3~6 µs) → MoE는 전문가 동시 처리/IMMA로 대역폭 확보. 파일: `kernels/sm86/qwen4_fitq_sm86.cu`, `crates/ds-cuda/src/qwen4_weights.rs`.
+- Phase 2 타깃(구간 합, 토큰당 ms): HC 2.43(norm 0.93·up 0.48·down 0.45·mix_out 0.45·mid 0.17) / MoE 2.39(gu 0.67·router 0.57·dn 0.41·shared 0.5, 일부 겹침) / 믹서 GEMV 1.88 / lm_head 0.58 / GDN 0.27 / Attn 0.08. HC 5커널→3커널 융합(down+mid, up+mix_out), 라우터 지연 축소가 최대 이득.
+- 파일: `kernels/sm86/qwen4_layers_sm86.cu`, `crates/ds-cuda/src/qwen4_gpu_exec.rs`. 장문(256K)용 split-KV 디코드·QSA 필요.
