@@ -1719,3 +1719,61 @@ pf_attn_tc2(const float* __restrict__ q_in, const float* __restrict__ g_in, cons
     *reinterpret_cast<float4*>(out + g * 256 + d0 + i) = r;
   }
 }
+
+// ───────────────────────────── Phase 2B-4: cuBLAS INT8 dense 경로 ─────────────────────────────
+// 가중치를 s8 [N][K]로 언팩하고 cublasGemmEx(INT8→INT32)로 곱한 뒤 에필로그로 스케일을 적용한다.
+// k 순서는 활성(pf_quant_i8/pf_hc_norm_rht_i8)과 같은 32-그룹 교차 배치로 둔다 — 두 피연산자의 k 순열이 같으면 내적은 불변.
+// FITQ: 워프 = 32-k 그룹 1개(k16 타일 2개) × 16행. grid = (N/16, ceil(K/32/8)), block = 256.
+template <int T>
+__device__ __forceinline__ void pf_unpack_s8_body(const uint32_t* __restrict__ streams, int8_t* __restrict__ out, int K) {
+  typedef PfTier<T> TR;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int jj = blockIdx.y * 8 + warp, tc = K >> 4;
+  if (jj >= (K >> 5)) return;
+  const PfStep sa = pf_make_step<T>(lane), sb = pf_make_step<T>(lane + 32);
+  const uint32_t* tile = streams + ((size_t)blockIdx.x * tc + 2 * jj) * TR::W;
+  const uint32_t a0 = pf_s8<T>(pf_decode_step<T>(tile, sa)), b0 = pf_s8<T>(pf_decode_step<T>(tile, sb));
+  const uint32_t a1 = pf_s8<T>(pf_decode_step<T>(tile + TR::W, sa)), b1 = pf_s8<T>(pf_decode_step<T>(tile + TR::W, sb));
+  int8_t* oa = out + (size_t)(blockIdx.x * 16 + g) * K + jj * 32 + 8 * t;
+  *reinterpret_cast<uint2*>(oa) = make_uint2(a0, a1);
+  *reinterpret_cast<uint2*>(oa + (size_t)8 * K) = make_uint2(b0, b1);
+}
+#define PF_UNPACK_S8(T, NAME)                                                                          \
+  extern "C" __global__ void __launch_bounds__(256) pf_unpack_s8_##NAME(                                \
+      const uint32_t* __restrict__ st, int8_t* __restrict__ out, int K) {                               \
+    pf_unpack_s8_body<T>(st, out, K);                                                                   \
+  }
+PF_UNPACK_S8(0, t2) PF_UNPACK_S8(1, t2p5) PF_UNPACK_S8(2, t3) PF_UNPACK_S8(3, t3p5) PF_UNPACK_S8(4, t4)
+PF_UNPACK_S8(5, t5) PF_UNPACK_S8(6, t6)
+
+// plain8(u8, 중심 128) → s8 교차 배치. 스레드 = 32바이트 그룹 1개. ng = N·K/32.
+extern "C" __global__ void __launch_bounds__(256)
+pf_unpack_s8_p8(const uint4* __restrict__ w, uint4* __restrict__ out, int ng) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= ng) return;
+  const uint4 lo = __ldg(w + 2 * i), hi = __ldg(w + 2 * i + 1);
+  const uint32_t x = 0x80808080u;
+  out[2 * i] = make_uint4(lo.x ^ x, hi.x ^ x, lo.y ^ x, hi.y ^ x);
+  out[2 * i + 1] = make_uint4(lo.z ^ x, hi.z ^ x, lo.w ^ x, hi.w ^ x);
+}
+
+// 제자리 s32 → f32: y[m][n] = (acc + corr·sq[m])·sx[m]·unit·s_row[n]. grid = (ceil(N/1024), M), block = 256. N은 4의 배수.
+extern "C" __global__ void __launch_bounds__(256)
+pf_epi_i8(float* __restrict__ y, const float* __restrict__ sx, const float* __restrict__ sq, const __half* __restrict__ sr,
+          float unit, float corr, int N) {
+  const int n = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (n >= N) return;
+  const size_t m = blockIdx.y;
+  float* p = y + m * N + n;
+  const int4 a = *reinterpret_cast<const int4*>(p);
+  const float cq = corr * __ldg(sq + m), xs = __ldg(sx + m);
+  const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(sr + n));
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s2.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s2.y));
+  float4 o;
+  o.x = ((float)a.x + cq) * (xs * (unit * f0.x));
+  o.y = ((float)a.y + cq) * (xs * (unit * f0.y));
+  o.z = ((float)a.z + cq) * (xs * (unit * f1.x));
+  o.w = ((float)a.w + cq) * (xs * (unit * f1.y));
+  *reinterpret_cast<float4*>(p) = o;
+}

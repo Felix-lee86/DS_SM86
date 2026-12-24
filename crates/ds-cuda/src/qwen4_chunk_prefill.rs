@@ -38,6 +38,14 @@ fn tier_frac(code: &str) -> f32 {
     }
 }
 
+/// INT8 경로 무손실 s8 변환 오프셋(OFF = C8 − floor(c), `qwen4_prefill_sm86.cu`의 `PfI8::C8`과 같아야 한다).
+fn tier_off(code: &str) -> f32 {
+    match code {
+        "t2" | "t2p5" | "t3" => 2.0,
+        _ => 0.0,
+    }
+}
+
 fn s(e: impl ToString) -> String {
     e.to_string()
 }
@@ -157,6 +165,8 @@ pub struct ChunkPrefill<'e, 'd> {
     attn_v2: bool,
     rec2: bool,
     score_tc: bool,
+    /// INT8 dense 투영을 s8 언팩 + cuBLAS INT8 GEMM + 에필로그로 실행(`PF_DCUBLAS=0` 폴백: 수제 `pf_gemm_dense_i8_*`).
+    dcublas: bool,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -315,6 +325,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             attn_v2: std::env::var("PF_ATTN_V2").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
+            dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
     }
@@ -438,6 +449,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             if !self.lin_i8(l) {
                 return Err(format!("INT8 경로 불가 형상 N={} K={}", l.n, l.k));
             }
+            if self.dcublas && m >= 128 && l.n * l.k <= 2 * 8192 * 2048 {
+                return self.gemm_lin_i8_cublas(l, xh, sumx, sx, y, m);
+            }
             let name: &'static str = match l.kind {
                 LinearKind::Packed(t) => self.ex.nm(format!("pf_gemm_dense_i8_{}", t.code())),
                 LinearKind::Plain8 => "pf_gemm_dense_i8_p8",
@@ -465,6 +479,32 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         unsafe {
             self.pf.launch(name, [l.n.div_ceil(64) as u32, m.div_ceil(PF_TB) as u32, 1], 128, 0, &self.ex.stream, &mut p)
         }
+    }
+
+    /// INT8 dense: FITQ/plain8 → s8(교차 배치) 언팩 → cublasGemmEx(INT8, INT32 출력 = y 자리) → 제자리 f32 에필로그.
+    fn gemm_lin_i8_cublas(&self, l: &GpuLinear, xq: u64, sq: u64, sx: u64, y: u64, m: usize) -> Result<(), String> {
+        let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
+        let st = &self.ex.stream;
+        let (n, k, w8) = (l.n, l.k, self.b.wbuf);
+        let (unit, corr) = match l.kind {
+            LinearKind::Packed(t) => {
+                let name = self.ex.nm(format!("pf_unpack_s8_{}", t.code()));
+                let (data, ki) = (l.data, k as i32);
+                let mut p = kargs![data, w8, ki];
+                unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 32).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                (l.unit, tier_off(t.code()) - tier_frac(t.code()))
+            }
+            LinearKind::Plain8 => {
+                let (data, ng) = (l.data, (n * k / 32) as i32);
+                let mut p = kargs![data, w8, ng];
+                unsafe { self.pf.launch("pf_unpack_s8_p8", [(n * k / 32).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+                (1.0f32, 0.0f32)
+            }
+        };
+        unsafe { cb.gemm_i8_nt(m, n, k, xq, w8, y, st.handle())? };
+        let (sr, ni) = (l.s_row, n as i32);
+        let mut p = kargs![y, sx, sq, sr, unit, corr, ni];
+        unsafe { self.pf.launch("pf_epi_i8", [n.div_ceil(1024) as u32, m as u32, 1], 256, 0, st, &mut p) }
     }
 
     fn gemm_bf(&self, w: &GpuExact, xh: u64, xl: u64, y: u64, m: usize) -> Result<(), String> {
