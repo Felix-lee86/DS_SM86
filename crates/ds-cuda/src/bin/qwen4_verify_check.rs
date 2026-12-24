@@ -250,7 +250,7 @@ fn dbg_compare(exec: &Qwen4Exec, p: &[u32], spec: &str) -> Result<(), String> {
         1 => &["xn", "inj_a", "blk_in", "xrot"],
         2 => &["qkv", "zbuf", "gated", "mixer_rot", "attn_out"],
         3 => &["inj_m", "blk_in", "xrot"],
-        _ => &["blk_moe", "y_sh", "sh_h", "top_w"],
+        _ => &["y_gu", "xdn", "y_dn", "blk_moe", "y_sh", "sh_h", "top_w"],
     };
     let mut ar: Vec<(String, Vec<f32>)> = Vec::new();
     for n in names {
