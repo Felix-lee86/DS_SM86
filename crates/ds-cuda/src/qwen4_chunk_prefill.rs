@@ -112,6 +112,10 @@ struct CBufs {
     wbuf: u64,
     /// FP16 누산 GEMM 출력 f16 스크래치([M][8192]).
     f16_out: u64,
+    /// INT8 경로 토큰 스케일(sx) [M] / [M] / [8M]. s8 데이터는 xh_* 버퍼, Σq는 sumx_* 버퍼에 얹는다.
+    sx_big: u64,
+    sx_rot: u64,
+    sx_dn: u64,
 }
 
 pub struct ChunkPrefill<'e, 'd> {
@@ -144,6 +148,8 @@ pub struct ChunkPrefill<'e, 'd> {
     /// 호스트 입력 준비 스레드 수(`PF_HOST_THREADS`, 기본 min(available, 8)).
     host_threads: usize,
     moe2: bool,
+    /// FITQ dense·MoE를 INT8 텐서코어(`mma.m16n8k32.s8`)로 실행(`PF_I8=0` 폴백: f16 경로).
+    i8: bool,
     attn_tc: bool,
     rec2: bool,
     score_tc: bool,
@@ -265,6 +271,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             taps: if with_taps { a(f(TAP_ROW))? } else { 0 },
             wbuf: a(if use_cublas { 2 * 8192 * 2048 } else { 16 })?,
             f16_out: a(if use_cublas && acc16 { 2 * m * WIDE } else { 16 })?,
+            sx_big: a(f(1))?,
+            sx_rot: a(f(1))?,
+            sx_dn: a(f(8))?,
         };
         let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
@@ -296,6 +305,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             acc16,
             host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
+            i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
@@ -416,7 +426,26 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         Ok(())
     }
 
-    fn gemm_lin(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, y: u64, m: usize) -> Result<(), String> {
+    /// `sx != 0`이면 INT8 경로(xh = s8 교차 배치, sumx = Σq, sx = 토큰 스케일).
+    fn gemm_lin(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize) -> Result<(), String> {
+        if sx != 0 {
+            if !self.lin_i8(l) {
+                return Err(format!("INT8 경로 불가 형상 N={} K={}", l.n, l.k));
+            }
+            let name: &'static str = match l.kind {
+                LinearKind::Packed(t) => self.ex.nm(format!("pf_gemm_dense_i8_{}", t.code())),
+                LinearKind::Plain8 => "pf_gemm_dense_i8_p8",
+            };
+            let unit = match l.kind {
+                LinearKind::Packed(_) => l.unit,
+                LinearKind::Plain8 => 1.0f32,
+            };
+            let (w, sr, n, k, mi) = (l.data, l.s_row, l.n as i32, l.k as i32, m as i32);
+            let mut p = kargs![xh, sx, sumx, w, sr, unit, y, n, k, mi];
+            return unsafe {
+                self.pf.launch(name, [(l.n / 64) as u32, m.div_ceil(PF_TB) as u32, 1], 128, 0, &self.ex.stream, &mut p)
+            };
+        }
         if self.cb.is_some() && l.n >= 256 && m >= 128 {
             return self.gemm_lin_cublas(l, xh, xl, sumx, y, m);
         }
@@ -453,6 +482,23 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         unsafe { self.pf.launch("pf_cvt_f16", [rows as u32, 1, 1], 256, 0, &self.ex.stream, &mut p) }
     }
 
+    /// FITQ 소비자용 활성 준비: INT8 경로면 s8+sx+Σq(반환 sx), 아니면 f16(+lo)+Σx(반환 0).
+    fn act(&self, x: u64, xh: u64, xl: u64, sumx: u64, sx: u64, k: usize, rows: usize, grp: u32) -> Result<u64, String> {
+        if self.i8 && k % 128 == 0 && k <= 8192 {
+            let ki = k as i32;
+            let mut p = kargs![x, xh, sx, sumx, ki];
+            unsafe { self.pf.launch("pf_quant_i8", [rows as u32, 1, 1], 256, 0, &self.ex.stream, &mut p)? };
+            return Ok(sx);
+        }
+        self.cvt(x, xh, xl, sumx, k, rows, grp)?;
+        Ok(0)
+    }
+
+    /// INT8 dense 경로를 쓸 수 있는 형상인가.
+    fn lin_i8(&self, l: &GpuLinear) -> bool {
+        self.i8 && l.n % 64 == 0 && l.k % 128 == 0
+    }
+
     fn rot_in2048(&self, x: u64, sign: u64, y: u64, k: usize, m: usize) -> Result<(), String> {
         let mut p = kargs![x, sign, y];
         unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [(k / 2048) as u32, m as u32, 1], 256, 0, &self.ex.stream, &mut p) }
@@ -473,25 +519,33 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, injw, sg, xn) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn);
         let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
-        if self.hc_fuse {
+        let sx1;
+        if self.hc_fuse && self.i8 {
+            let (xq, sx, sq) = (b.xh_big, b.sx_big, b.sumx_big);
+            let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
+            let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xq, sx, sq, xr_dbg, inj_out];
+            unsafe { self.pf.launch("pf_hc_norm_rht_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            sx1 = sx;
+        } else if self.hc_fuse {
             // xr f32 왕복 제거: 회전 결과를 xh/xl/sumx로 직접 기록한다(디버그 중단 시에만 xr도 기록).
             let xh = b.xh_big;
             let sumx = b.sumx_big;
             let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xh, xl_big, sumx, xr_dbg, inj_out];
             unsafe { self.pf.launch("pf_hc_norm_rht_f16", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            sx1 = 0;
         } else {
             let xr = b.xr;
             let mut p = kargs![res, pb, pi, po, hcn, injw, sg, xn, xr, inj_out];
             unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
-            self.cvt(b.xr, b.xh_big, b.xl_big, b.sumx_big, WIDE, m, 2)?;
+            sx1 = self.act(b.xr, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, WIDE, m, 2)?;
         }
-        self.gemm_lin(&hc.down, b.xh_big, xl_big, b.sumx_big, b.lo, m)?;
+        self.gemm_lin(&hc.down, b.xh_big, xl_big, b.sumx_big, sx1, b.lo, m)?;
         let (lo, osg, isg, lo2) = (b.lo, hc.down.out_signs, hc.up.sign_in, b.lo2);
         let mut p = kargs![lo, osg, isg, lo2];
         unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, st, &mut p)? };
-        self.cvt(b.lo2, b.xh_big, b.xl_big, b.sumx_big, 256, m, 2)?;
-        self.gemm_lin(&hc.up, b.xh_big, xl_big, b.sumx_big, b.gate_rot, m)?;
+        let sx2 = self.act(b.lo2, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 256, m, 2)?;
+        self.gemm_lin(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
         unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
@@ -506,9 +560,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
-        self.cvt(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, D, m, 2)?;
-        self.gemm_lin(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, b.qkv, m)?;
-        self.gemm_lin(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, b.zbuf, m)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2)?;
+        self.gemm_lin(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
+        self.gemm_lin(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
         self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
         self.gemm_bf(&g.in_proj_a, b.xh_blk, b.xl_blk, b.ab_a, m)?;
         self.gemm_bf(&g.in_proj_b, b.xh_blk, b.xl_blk, b.ab_b, m)?;
@@ -536,8 +590,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
         self.tick("gdn_rec")?;
         self.rot_in2048(b.gated, g.out_proj.sign_in, b.gated_rot, 4096, m)?;
-        self.cvt(b.gated_rot, b.xh_big, b.xl_big, b.sumx_big, 4096, m, 2)?;
-        self.gemm_lin(&g.out_proj, b.xh_big, b.xl_big, b.sumx_big, b.mixer_rot, m)?;
+        let sx = self.act(b.gated_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2)?;
+        self.gemm_lin(&g.out_proj, b.xh_big, b.xl_big, b.sumx_big, sx, b.mixer_rot, m)?;
         self.tick("gdn_out")?;
         Ok(g.out_proj.out_signs)
     }
@@ -548,8 +602,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
         let ctx = ex.cfg.max_ctx;
-        self.cvt(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, D, m, 2)?;
-        self.gemm_lin(&a.q_proj, b.xh_rot, b.xl_rot, b.sumx_rot, b.qrot, m)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2)?;
+        self.gemm_lin(&a.q_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qrot, m)?;
         self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
         self.gemm_bf(&a.k_proj, b.xh_blk, b.xl_blk, b.kraw, m)?;
         self.gemm_bf(&a.v_proj, b.xh_blk, b.xl_blk, b.vraw, m)?;
@@ -606,14 +660,25 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         self.tick("attn_core")?;
         self.rot_in2048(b.attn_out, a.o_proj.sign_in, b.attn_rot, 4096, m)?;
-        self.cvt(b.attn_rot, b.xh_big, b.xl_big, b.sumx_big, 4096, m, 2)?;
-        self.gemm_lin(&a.o_proj, b.xh_big, b.xl_big, b.sumx_big, b.mixer_rot, m)?;
+        let sx = self.act(b.attn_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2)?;
+        self.gemm_lin(&a.o_proj, b.xh_big, b.xl_big, b.sumx_big, sx, b.mixer_rot, m)?;
         self.tick("attn_out")?;
         Ok(a.o_proj.out_signs)
     }
 
-    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, y: u64, m: usize, gu: bool) -> Result<(), String> {
+    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool) -> Result<(), String> {
         let b = &self.b;
+        if sx != 0 {
+            if set.n % 64 != 0 || set.k % 128 != 0 {
+                return Err(format!("MoE INT8 경로 불가 형상 N={} K={}", set.n, set.k));
+            }
+            let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());
+            let (wl, nwl, sorted) = (b.wl, b.nwl, b.sorted);
+            let (n, k, gm) = (set.n as i32, set.k as i32, gu as i32);
+            let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
+            let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
+            return unsafe { self.pf.launch("pf_gemm_moe_i8", [(set.n / 64) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
+        }
         let xl = self.lo(4, xl);
         let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());
         let (wl, nwl, sorted) = (b.wl, b.nwl, b.sorted);
@@ -662,9 +727,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.gemm_bf(&mlp.shared_down_proj, b.sh_h, b.xl_sh, b.y_sh, m)?;
         self.tick("shared")?;
         // 라우티드 전문가: gate_up → swiglu+rht → down → reduce
-        self.cvt(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, D, m, 4)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4)?;
         let gu = &mlp.gate_up;
-        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, b.y_gu, m, true)?;
+        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true)?;
         self.tick("moe_gu")?;
         let dn = &mlp.down;
         {
@@ -672,9 +737,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
             unsafe { self.ex.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, st, &mut p)? };
         }
-        self.cvt(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, 512, 8 * m, 4)?;
+        let sx = self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4)?;
         self.tick("moe_act")?;
-        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, b.y_dn, m, false)?;
+        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false)?;
         self.tick("moe_dn")?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (b.y_dn, b.top_ids, b.top_w, dn.out_signs_table(), b.y_sh, b.sg, b.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
@@ -692,10 +757,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             return Err("PLE key/value sign_in이 다르다".into());
         }
         self.rot_in2048(b.ple_in, p.key_proj.sign_in, b.xrot, PLE_DIM, m)?;
-        self.cvt(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, PLE_DIM, m, 2)?;
+        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2)?;
         let (key_rot, val_rot, gs) = (b.gate_rot, b.mixer_rot, b.xr);
-        self.gemm_lin(&p.key_proj, b.xh_rot, b.xl_rot, b.sumx_rot, key_rot, m)?;
-        self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, val_rot, m)?;
+        self.gemm_lin(&p.key_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, key_rot, m)?;
+        self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
         let (ko, vo) = (p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.b.ple_hist);
         let nsb = m.div_ceil(PLE_SUB);
