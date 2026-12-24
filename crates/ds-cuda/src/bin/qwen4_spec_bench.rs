@@ -5,6 +5,7 @@
 //!   ref-long   --len N [--ctx N]                합성 컨텍스트(N 위치, 윈도 2048 경계·링 랩 포함) GPU vs CPU
 //!   gates      --manifest FILE [--n-gen 256]    AR M=1 vs Spec 무손실 + 성능표(워크로드: `이름|alpha|ids_csv` 줄)
 //!   tie-check  --ids a,b --alpha A --at N       생성 N번째 토큰을 만든 스텝의 AR(M=1) vs 검증창 row0 로짓 비교(근접 동점 판별)
+//!   verify-cost --ids a,b                       검증창 M=1..8 라운드 시간(호스트 준비 포함, 그래프)
 //!   time-draft [--iters N]                      드래프터 그래프 GPU 시간(ctx/draft 단독 반복)
 
 use std::time::Instant;
@@ -101,6 +102,10 @@ fn main() -> Result<(), String> {
         }
         "gates" => gates(&cx, &args),
         "time-draft" => time_draft(&cx, &args),
+        "verify-cost" => {
+            let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
+            verify_cost(&cx, &ids)
+        }
         "tie-check" => {
             let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
             let alpha: f32 = arg(&args, "--alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -333,8 +338,8 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
     ex.set_taps(true);
     for (i, wl) in wls.iter().enumerate() {
         ex.set_alpha(wl.alpha);
-        let _ = spec_generate(ex, cx.dr, &wl.ids, 24, true)?; // 워밍업(그래프 캡처)
-        let o: SpecOut = spec_generate(ex, cx.dr, &wl.ids, n_gen, true)?;
+        let _ = spec_generate(ex, cx.dr, &wl.ids, 24, true, false)?; // 워밍업(그래프 캡처)
+        let o: SpecOut = spec_generate(ex, cx.dr, &wl.ids, n_gen, true, false)?;
         let same = o.tokens == ar_cache[i];
         let sp_tok_s = (n_gen as f64 - 1.0) / o.stats.decode_s.max(1e-9);
         println!(
@@ -342,11 +347,21 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
             wl.name, wl.alpha, format!("{sp_tok_s:.2}"), if same { "100% 일치" } else { "불일치!" },
             o.stats.rounds, o.stats.avg_acc(), o.stats.tok_per_round()
         );
+        let mut same_or_attributed = same;
         if !same {
             let d = first_diff(&o.tokens, &ar_cache[i]).unwrap_or(0);
             println!("    첫 불일치 위치 {d}: spec {:?} vs ar {:?}", &o.tokens[d.saturating_sub(2)..(d + 3).min(o.tokens.len())], &ar_cache[i][d.saturating_sub(2)..(d + 3).min(ar_cache[i].len())]);
+            // 원인 판별: 검증창 row0만 쓰는 탐욕 체인(드래프트 전부 무시, M=8 수치)과 Spec이 정확히 같은가?
+            let vg = verify_greedy(ex, &wl.ids, n_gen)?;
+            let sp_eq_vg = vg == o.tokens;
+            let ar_vs_vg = first_diff(&ar_cache[i], &vg);
+            println!("    Spec == 검증창 탐욕 체인(M=8 수치, 드래프트 무시): {sp_eq_vg}; AR(M=1) vs 검증창 탐욕 첫 차이 위치 {ar_vs_vg:?}");
+            same_or_attributed = false;
+            if sp_eq_vg {
+                println!("    → Spec은 검증 경로와 정확히 일치(무손실). AR과의 차이는 M=1/M=8 커널 수치 차이에 의한 근접 동점 뒤집힘(`tie-check`로 로짓 격차 확인).");
+            }
         }
-        all_ok &= same;
+        all_ok &= same_or_attributed;
         rows.push(Row { name: wl.name.clone(), alpha: wl.alpha, ar_tok_s: ar_runs[i].tok_s, sp_tok_s, stats: o.stats, same });
     }
     println!("\n┌ 게이트3 성능표 (n_gen={n_gen}, 256K FP16 KV 할당, 3090 290W) ┐");
@@ -376,16 +391,16 @@ fn gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
     println!("\n[연속 시퀀스 상태 오염 검사]");
     if let Some(first) = wls.first() {
         ex.set_alpha(first.alpha);
-        let a = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
-        let b = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
+        let a = spec_generate(ex, cx.dr, &first.ids, n_gen, true, false)?.tokens;
+        let b = spec_generate(ex, cx.dr, &first.ids, n_gen, true, false)?.tokens;
         let same2 = a == b && a == ar_cache[0];
         println!("  {} 2회 연속 Spec == AR: {same2}", first.name);
         all_ok &= same2;
         if let Some(other) = wls.get(1) {
             ex.set_alpha(other.alpha);
-            let _ = spec_generate(ex, cx.dr, &other.ids, 64, true)?;
+            let _ = spec_generate(ex, cx.dr, &other.ids, 64, true, false)?;
             ex.set_alpha(first.alpha);
-            let c = spec_generate(ex, cx.dr, &first.ids, n_gen, true)?.tokens;
+            let c = spec_generate(ex, cx.dr, &first.ids, n_gen, true, false)?.tokens;
             let same3 = c == ar_cache[0];
             println!("  다른 프롬프트 개입 후 {} 재실행 == AR: {same3}", first.name);
             all_ok &= same3;
@@ -501,4 +516,54 @@ fn tie_check(cx: &Ctx, prompt: &[u32], alpha: f32, at: usize) -> Result<(), Stri
     }
     println!("  검증창 8행 argmax == AR 8스텝 argmax: {agree}/8");
     Ok(())
+}
+
+fn verify_cost(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
+    let ex = cx.exec;
+    let p = prompt.len();
+    ex.set_taps(true);
+    ex.reset()?;
+    for pos in 0..p - 1 {
+        ex.step_graph(prompt, pos)?;
+    }
+    let mut toks = prompt.to_vec();
+    toks.extend((0..8).map(|i| 100 + i as u32));
+    println!("검증창 라운드 시간(ms, 호스트 입력 준비 + H2D + 그래프 + D2H, 50회 평균):");
+    for m in 1..=8usize {
+        ex.verify_graph(&toks, p - 1, m)?;
+        let _ = ex.read_verify_tokens(m)?;
+        let t = Instant::now();
+        for _ in 0..50 {
+            ex.verify_graph(&toks, p - 1, m)?;
+            let _ = ex.read_verify_tokens(m)?;
+        }
+        println!("  M={m}: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    }
+    Ok(())
+}
+
+/// 검증창 row0만 사용하는 탐욕 체인(드래프트는 항상 틀린 토큰 0으로 채워 k=1만 수락). M=8 커널 수치에서의 "정답" 열이다.
+fn verify_greedy(ex: &Qwen4Exec, prompt: &[u32], n_gen: usize) -> Result<Vec<u32>, String> {
+    ex.reset()?;
+    let p = prompt.len();
+    let mut toks = prompt.to_vec();
+    for pos in 0..p {
+        ex.step_graph(&toks, pos)?;
+    }
+    let mut root = ex.read_next_token()?;
+    let mut out = vec![root];
+    let mut pos = p;
+    while out.len() < n_gen {
+        toks.truncate(pos);
+        toks.push(root);
+        toks.extend_from_slice(&[0u32; DF_BLOCK - 1]);
+        ex.verify_graph(&toks, pos, DF_BLOCK)?;
+        let g = ex.read_verify_tokens(DF_BLOCK)?;
+        ex.commit_accepted(1)?;
+        toks.truncate(pos + 1);
+        pos += 1;
+        root = g[0];
+        out.push(root);
+    }
+    Ok(out)
 }

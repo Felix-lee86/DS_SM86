@@ -684,13 +684,15 @@ pub struct SpecOut {
 }
 
 /// 투기적 탐욕 디코드. 호출 전 `ex.set_taps(true)`가 켜져 있어야 한다(꺼져 있으면 탭이 0이라 드래프트가 무의미하다).
-/// 결과 토큰 열은 `Qwen4Exec::generate`(AR M=1)와 같아야 한다(무손실).
+/// 결과 토큰 열은 `Qwen4Exec::generate`(AR M=1)와 같아야 한다(무손실). `stop_on_eos`면 종료 토큰(248046/248044)까지(포함)만 돌려준다.
+/// 한계: 검증창이 `max_ctx`를 넘는 위치(`pos + 8 > max_ctx`)에서는 오류를 낸다(AR은 `max_ctx`까지 갈 수 있다).
 pub fn spec_generate(
     ex: &Qwen4Exec<'_>,
     dr: &Qwen4Drafter<'_, '_>,
     prompt: &[u32],
     n_gen: usize,
     use_graph: bool,
+    stop_on_eos: bool,
 ) -> Result<SpecOut, String> {
     let mut st = SpecStats::default();
     ex.reset()?;
@@ -726,7 +728,16 @@ pub fn spec_generate(
     dr.draft_run(use_graph)?;
     let mut drafts = dr.read_drafts()?;
     st.draft_s += td.elapsed().as_secs_f64();
+    let is_eos = |t: u32| t == 248046 || t == 248044;
+    let mut scanned = 0usize; // out[..scanned]에는 EOS가 없다
     while out.len() < n_gen {
+        if stop_on_eos {
+            if let Some(i) = out[scanned..].iter().position(|&t| is_eos(t)) {
+                out.truncate(scanned + i + 1);
+                break;
+            }
+            scanned = out.len();
+        }
         let mut window = [0u32; DF_BLOCK];
         window[0] = root;
         window[1..].copy_from_slice(&drafts.0);
@@ -764,6 +775,11 @@ pub fn spec_generate(
     }
     st.decode_s = t1.elapsed().as_secs_f64();
     st.produced = out.len();
+    if stop_on_eos {
+        if let Some(i) = out.iter().position(|&t| is_eos(t)) {
+            out.truncate(i + 1);
+        }
+    }
     out.truncate(n_gen);
     Ok(SpecOut { tokens: out, stats: st })
 }
