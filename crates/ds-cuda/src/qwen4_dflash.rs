@@ -700,7 +700,7 @@ pub fn spec_generate(
     if p == 0 {
         return Err("빈 프롬프트".into());
     }
-    let mut toks: Vec<u32> = prompt.to_vec();
+    let toks: Vec<u32> = prompt.to_vec();
     let t0 = Instant::now();
     // 프리필: M=1 AR 그래프(탭 행 0 → 스테이징) + 8행 청크마다 컨텍스트 기록
     let mut chunk0 = 0usize;
@@ -716,9 +716,26 @@ pub fn spec_generate(
             chunk0 = pos + 1;
         }
     }
-    let mut root = ex.read_next_token()?;
+    let root = ex.read_next_token()?;
     st.prefill_s = t0.elapsed().as_secs_f64();
+    spec_continue(ex, dr, toks, root, n_gen, use_graph, stop_on_eos, st)
+}
 
+/// 프리필이 끝난 상태(`toks` = 프롬프트 전체가 처리됨, `root` = 프리필이 낸 첫 토큰, 드래프터 컨텍스트 적재 완료)에서
+/// 투기적 디코드 루프를 이어간다. 청크 프리필(`Qwen4Exec::prefill_windows`) 직후에도 쓴다.
+pub fn spec_continue(
+    ex: &Qwen4Exec<'_>,
+    dr: &Qwen4Drafter<'_, '_>,
+    prompt: Vec<u32>,
+    root: u32,
+    n_gen: usize,
+    use_graph: bool,
+    stop_on_eos: bool,
+    mut st: SpecStats,
+) -> Result<SpecOut, String> {
+    let mut toks = prompt;
+    let p = toks.len();
+    let mut root = root;
     let t1 = Instant::now();
     let mut out: Vec<u32> = vec![root];
     let mut pos = p;

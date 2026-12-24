@@ -1,0 +1,191 @@
+//! Qwen4 Phase 2B 프리필 검증·실측 도구(RTX 3090, `flock /tmp/gpu3090.lock` 아래에서만 실행).
+//!
+//! 사용: `qwen4_prefill_bench MODEL_DIR DRAFTER_DIR|- <cmd> [옵션]`
+//!   acc    --len N [--ids-file F]   창 프리필 vs 순차 AR M=1 프리필 최종 로짓(cos·Top-1·비트 일치) + 이후 AR 디코드 16토큰 동일성
+//!   speed  --len N [--ids-file F] [--ar]   프리필 tok/s·TTFT·VRAM(--ar: 순차 AR 프리필 기준선)
+//!   gen    --ids-file F [--n-gen 32] [--spec]   프리필 후 탐욕 디코드(AR 또는 DFlash2 투기적) 토큰 출력(JSON 한 줄)
+//!   공통: [--ctx C](기본 len+n-gen+16)
+
+use std::time::Instant;
+
+use ds_cuda::driver::CudaDriver;
+use ds_cuda::qwen4_dflash::{spec_continue, Qwen4Drafter, SpecStats};
+use ds_cuda::qwen4_forward_ref::top_k;
+use ds_cuda::qwen4_gpu_exec::{ExecConfig, Qwen4Exec};
+use ds_cuda::qwen4_weights::Qwen4Weights;
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (*x as f64, *y as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ab / (aa.sqrt() * bb.sqrt()).max(1e-300)
+}
+
+fn synth(n: usize) -> Vec<u32> {
+    let mut s = 0x9E3779B97F4A7C15u64;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            1000 + ((s >> 33) % 150_000) as u32
+        })
+        .collect()
+}
+
+fn load_ids(args: &[String]) -> Result<Vec<u32>, String> {
+    if let Some(f) = arg(args, "--ids-file") {
+        let t = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+        let v: Vec<u32> = t.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect();
+        let n = arg(args, "--len").and_then(|s| s.parse::<usize>().ok()).unwrap_or(v.len()).min(v.len());
+        return Ok(v[..n].to_vec());
+    }
+    let n: usize = arg(args, "--len").and_then(|s| s.parse().ok()).ok_or("--len 또는 --ids-file 필요")?;
+    Ok(synth(n))
+}
+
+fn gib(d: &CudaDriver) -> f64 {
+    let (free, total) = d.mem_get_info().unwrap_or((0, 0));
+    (total - free) as f64 / 1073741824.0
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 4 {
+        return Err("사용: qwen4_prefill_bench MODEL_DIR DRAFTER_DIR|- <acc|speed|gen> [옵션]".into());
+    }
+    let (model_dir, drafter_dir, cmd) = (args[1].clone(), args[2].clone(), args[3].clone());
+    let ids = load_ids(&args)?;
+    let n_gen: usize = arg(&args, "--n-gen").and_then(|s| s.parse().ok()).unwrap_or(32);
+    let ctx: usize = arg(&args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(ids.len() + n_gen + 16);
+    let drv = CudaDriver::load().map_err(|e| e.to_string())?;
+    drv.init().map_err(|e| e.to_string())?;
+    let dev = drv.device(0).map_err(|e| e.to_string())?;
+    println!("GPU: {}", drv.device_name(dev).map_err(|e| e.to_string())?);
+    let cx = drv.primary_ctx_retain(dev).map_err(|e| e.to_string())?;
+    drv.ctx_set_current(cx).map_err(|e| e.to_string())?;
+    let v_base = gib(&drv);
+    let w = Qwen4Weights::load(&drv, &model_dir)?;
+    let exec = Qwen4Exec::new(&drv, &w, ExecConfig { max_ctx: ctx, alpha: 0.0, kv_fp16: true, gu_nw: 4, dn_nw: 2 })?;
+    let use_spec = args.iter().any(|a| a == "--spec") || drafter_dir != "-" && cmd == "speed";
+    let dr = if drafter_dir != "-" { Some(Qwen4Drafter::load(&exec, &drafter_dir)?) } else { None };
+    if dr.is_some() {
+        exec.set_taps(true);
+    }
+    println!(
+        "len {} ctx {ctx} QSA {} VRAM(가중치+상태{}) {:.3} GiB (기준 {:.3})",
+        ids.len(),
+        exec.qsa_enabled(),
+        if dr.is_some() { "+드래프터" } else { "" },
+        gib(&drv),
+        v_base
+    );
+    match cmd.as_str() {
+        "acc" => acc(&exec, dr.as_ref(), &ids),
+        "speed" => speed(&drv, &exec, dr.as_ref(), &ids, args.iter().any(|a| a == "--ar")),
+        "gen" => gen(&exec, dr.as_ref(), &ids, n_gen, use_spec || args.iter().any(|a| a == "--spec")),
+        o => Err(format!("알 수 없는 명령 {o}")),
+    }
+}
+
+fn acc(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32]) -> Result<(), String> {
+    // 1) 순차 AR M=1 프리필(기준)
+    let t0 = Instant::now();
+    let o = exec.generate(ids, 16, true, false, true)?;
+    println!("AR 순차: 프리필 {:.2}s ({:.1} tok/s), 디코드 16토큰 {:?}", o.prefill_s, ids.len() as f64 / o.prefill_s, o.tokens);
+    let ar_logits = o.first_logits.clone();
+    let ar_tokens = o.tokens.clone();
+    let _ = t0;
+    // 2) 창 프리필
+    let pf = exec.prefill_windows(ids, dr, true)?;
+    println!("창 프리필: {:.2}s ({:.1} tok/s, {} 창) next {}", pf.seconds, ids.len() as f64 / pf.seconds, pf.windows, pf.next);
+    let c = cos(&pf.last_logits, &ar_logits);
+    let (tw, ta) = (top_k(&pf.last_logits, 10), top_k(&ar_logits, 10));
+    let top1 = tw[0].0 == ta[0].0;
+    let top10 = tw.iter().map(|x| x.0).eq(ta.iter().map(|x| x.0));
+    let bits = pf.last_logits.iter().zip(&ar_logits).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+    println!(
+        "최종 로짓 cos {c:.10} Top-1 일치 {top1} Top-10 순서 일치 {top10} 비트 일치 {:.4}%",
+        100.0 * bits as f64 / ar_logits.len() as f64
+    );
+    println!("  창 top5 {:?}\n  AR  top5 {:?}", &tw[..5], &ta[..5]);
+    // 3) 창 프리필 이후 AR 디코드가 순차 AR과 같은 토큰을 내는가
+    let mut toks = ids.to_vec();
+    let mut out = vec![pf.next];
+    let mut next = pf.next;
+    for _ in 0..15 {
+        toks.push(next);
+        let pos = toks.len() - 1;
+        exec.step_graph(&toks, pos)?;
+        next = exec.read_next_token()?;
+        out.push(next);
+    }
+    let same = out == ar_tokens;
+    println!("창 프리필 후 AR 디코드 16토큰 {:?}\n  == 순차 AR 16토큰: {same}", out);
+    let ok = c >= 0.9999 && top1;
+    println!("정확도 게이트(cos ≥ 0.9999 · Top-1 일치): {}", if ok { "PASS" } else { "FAIL" });
+    if ok { Ok(()) } else { Err("프리필 정확도 게이트 실패".into()) }
+}
+
+fn speed(drv: &CudaDriver, exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32], ar: bool) -> Result<(), String> {
+    let n = ids.len();
+    if ar {
+        let o = exec.generate(ids, 1, true, false, false)?;
+        println!(
+            "AR 순차 프리필: {} 토큰 {:.3}s = {:.1} tok/s, TTFT {:.3}s, VRAM {:.3} GiB",
+            n,
+            o.prefill_s,
+            n as f64 / o.prefill_s,
+            o.prefill_s,
+            gib(drv)
+        );
+        return Ok(());
+    }
+    let _ = exec.prefill_windows(&ids[..ids.len().min(64)], dr, false)?; // 워밍업(그래프 캡처)
+    let pf = exec.prefill_windows(ids, dr, false)?;
+    println!(
+        "창 프리필: {} 토큰 {:.3}s = {:.1} tok/s, TTFT {:.3}s, VRAM {:.3} GiB ({:.0} MiB), 첫 토큰 {}",
+        n,
+        pf.seconds,
+        n as f64 / pf.seconds,
+        pf.seconds,
+        gib(drv),
+        gib(drv) * 1024.0,
+        pf.next
+    );
+    Ok(())
+}
+
+fn gen(exec: &Qwen4Exec, dr: Option<&Qwen4Drafter>, ids: &[u32], n_gen: usize, spec: bool) -> Result<(), String> {
+    let pf = exec.prefill_windows(ids, if spec { dr } else { None }, false)?;
+    println!("프리필 {} 토큰 {:.2}s ({:.1} tok/s)", ids.len(), pf.seconds, ids.len() as f64 / pf.seconds);
+    let t1 = Instant::now();
+    let tokens: Vec<u32> = if spec {
+        let dr = dr.ok_or("--spec에는 DRAFTER_DIR 필요")?;
+        let st = SpecStats { prefill_s: pf.seconds, ..Default::default() };
+        let o = spec_continue(exec, dr, ids.to_vec(), pf.next, n_gen, true, true, st)?;
+        println!("Spec 라운드 {} avg_acc {:.2} tok/round {:.2}", o.stats.rounds, o.stats.avg_acc(), o.stats.tok_per_round());
+        o.tokens
+    } else {
+        let mut toks = ids.to_vec();
+        let mut out = vec![pf.next];
+        let mut next = pf.next;
+        while out.len() < n_gen && next != 248046 && next != 248044 {
+            toks.push(next);
+            let pos = toks.len() - 1;
+            exec.step_graph(&toks, pos)?;
+            next = exec.read_next_token()?;
+            out.push(next);
+        }
+        out
+    };
+    println!("디코드 {} 토큰 {:.2}s", tokens.len(), t1.elapsed().as_secs_f64());
+    println!("TOKENS {}", serde_json::to_string(&tokens).unwrap());
+    Ok(())
+}

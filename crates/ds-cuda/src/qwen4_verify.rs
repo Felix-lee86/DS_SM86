@@ -103,6 +103,8 @@ pub(crate) struct VerifyState<'d> {
     pinned_out: RefCell<PinnedBuf<'d>>,
     /// 탭(DFlash2 은닉) 기록 여부. 꺼두면 `tap` 인자가 null이라 mix_out가 쓰지 않는다.
     taps_on: Cell<bool>,
+    /// true면 `enqueue_m`이 lm_head·argmax(`head_m`)를 생략한다(프리필 중간 창: 로짓 불필요).
+    skip_head: Cell<bool>,
     n_gdn: usize,
 }
 
@@ -183,6 +185,7 @@ impl<'d> VerifyState<'d> {
             pinned_k: RefCell::new(drv.mem_host_alloc(16).map_err(|e| e.to_string())?),
             pinned_out: RefCell::new(drv.mem_host_alloc(4 * MM).map_err(|e| e.to_string())?),
             taps_on: Cell::new(false),
+            skip_head: Cell::new(false),
             n_gdn,
         })
     }
@@ -528,6 +531,9 @@ impl<'d> Qwen4Exec<'d> {
             pend = Some(Pend { blk: v.blk_moe, inj: v.inj_m, osign: 0 });
         }
         // 마지막 층(39)의 탭(= 최종 믹서 입력)은 TAP_LAYERS에 없으므로(최대 35) 별도 처리 불필요.
+        if self.v8.skip_head.get() {
+            return Ok(()); // 마지막 층 출력은 head만 소비한다(KV·링·GDN 캐시는 층 안에서 이미 기록됨)
+        }
         self.head_m(pend, m)
     }
 
@@ -651,6 +657,34 @@ impl<'d> Qwen4Exec<'d> {
         }
         let gr = self.v8.graphs.borrow();
         gr[&m].launch(&self.stream).map_err(s)
+    }
+
+    /// 프리필 중간 창: lm_head·argmax 없이 검증창 그래프를 재생한다(M별 별도 캐시 키 `m + 64`).
+    pub fn verify_graph_nohead(&self, tokens: &[u32], pos: usize, m: usize) -> Result<(), String> {
+        self.upload_inputs_m(tokens, pos, m)?;
+        let key = m + 64;
+        if !self.v8.graphs.borrow().contains_key(&key) {
+            self.synchronize()?;
+            self.v8.skip_head.set(true);
+            self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
+            let r = self.enqueue_m(m, None);
+            let g = self.stream.end_capture().map_err(s);
+            self.v8.skip_head.set(false);
+            let g = g?;
+            r?;
+            let exec = g.instantiate(0).map_err(s)?;
+            self.v8.graphs.borrow_mut().insert(key, exec);
+        }
+        let gr = self.v8.graphs.borrow();
+        gr[&key].launch(&self.stream).map_err(s)
+    }
+
+    /// 방금 실행한 창의 **전체 m행**을 수락한 것으로 GDN 상태를 전진시킨다(메타 수락 길이 = m 기본값 사용, H2D·동기화 없음).
+    pub fn commit_window_all(&self) -> Result<(), String> {
+        let vs = &self.v8;
+        let (sa, cache, meta, ng) = (self.b.gdn_s, vs.b.gdn_cache, vs.b.inbuf + OFF8_META, vs.n_gdn as u32);
+        let mut p = kargs![sa, cache, meta];
+        unsafe { self.lay.launch("qwen4_gdn_replay_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
     }
 
     /// 수락 길이 `k`(1..=M)로 GDN 상태를 정확히 `pos + k` 시점으로 전진시킨다(캐시 재생). 이후 `pos + k`부터 AR/검증을 이어갈 수 있다.

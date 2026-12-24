@@ -35,6 +35,7 @@ pub mod qwen4_fitq_gpu;
 pub mod qwen4_fitq_ref;
 pub mod qwen4_forward_ref;
 pub mod qwen4_gpu_exec;
+pub mod qwen4_prefill;
 pub mod qwen4_qsa;
 pub mod qwen4_verify;
 pub mod qwen4_weights;
