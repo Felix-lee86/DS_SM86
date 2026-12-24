@@ -1084,7 +1084,6 @@ __device__ __forceinline__ void q4_moe_gemv_m_body(const float* __restrict__ x, 
   }
 Q4_MOE_GEMV_M(gu, true, 4)
 Q4_MOE_GEMV_M(gu, true, 8)
-Q4_MOE_GEMV_M(gu, true, 16)
 Q4_MOE_GEMV_M(dn, false, 2)
 Q4_MOE_GEMV_M(dn, false, 4)
 Q4_MOE_GEMV_M(dn, false, 8)

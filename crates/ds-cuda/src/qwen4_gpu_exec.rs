@@ -27,17 +27,18 @@ use crate::qwen4_weights::{
 /// 레이어 커널 cubin 이름(`kernels/sm86/qwen4_layers_sm86.cu`).
 pub const QWEN4_LAYERS_STEM: &str = "qwen4_layers_sm86";
 
-const D: usize = 2048;
-const WIDE: usize = 8192;
-const N_LAYERS: usize = 40;
-const VOCAB: usize = 248_320;
-const PLE_DIM: usize = 2048;
+pub(crate) const D: usize = 2048;
+pub(crate) const WIDE: usize = 8192;
+pub(crate) const N_LAYERS: usize = 40;
+pub(crate) const VOCAB: usize = 248_320;
+pub(crate) const PLE_DIM: usize = 2048;
 /// Full-Attn 층의 KV 헤드 수 × 헤드 차원(INT8 KV 한 토큰 바이트 = 2×256).
-const KV_TOK_BYTES: usize = 2 * 256;
+pub(crate) const KV_TOK_BYTES: usize = 2 * 256;
 
 macro_rules! kargs {
-    ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut c_void ),*] };
+    ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut ::std::ffi::c_void ),*] };
 }
+pub(crate) use kargs;
 
 /// 실행기 설정.
 #[derive(Clone, Debug)]
@@ -60,7 +61,7 @@ impl Default for ExecConfig {
 }
 
 /// 함수 캐시를 가진 cubin 모듈(모듈은 프로세스 수명 동안 유지하도록 누수시킨다).
-struct KMod<'d> {
+pub(crate) struct KMod<'d> {
     module: &'d CudaModule<'d>,
     funcs: RefCell<HashMap<&'static str, CudaFunc<'d, 'd>>>,
 }
@@ -74,7 +75,7 @@ impl<'d> KMod<'d> {
         Ok(Self { module, funcs: RefCell::new(HashMap::new()) })
     }
 
-    unsafe fn launch(
+    pub(crate) unsafe fn launch(
         &self,
         name: &'static str,
         grid: [u32; 3],
@@ -95,7 +96,7 @@ impl<'d> KMod<'d> {
 }
 
 /// 이름 문자열을 한 번만 누수시켜 `&'static str`로 돌려준다.
-fn intern(cache: &RefCell<HashMap<String, &'static str>>, s: String) -> &'static str {
+pub(crate) fn intern(cache: &RefCell<HashMap<String, &'static str>>, s: String) -> &'static str {
     let mut c = cache.borrow_mut();
     if let Some(v) = c.get(&s) {
         return v;
@@ -106,71 +107,75 @@ fn intern(cache: &RefCell<HashMap<String, &'static str>>, s: String) -> &'static
 }
 
 /// 디바이스 버퍼 묶음(주소는 `u64`).
-struct Bufs {
-    res: u64,
+pub(crate) struct Bufs {
+    pub(crate) res: u64,
     /// HC front 커널 핑퐁용 두 번째 잔차 버퍼(블록 0만 쓰고 나머지 블록은 res_in을 읽으므로 인플레이스 불가).
-    res_b: u64,
-    xn: u64,
-    xr: u64,
-    inj_a: u64,
-    inj_m: u64,
-    lo: u64,
-    lo2: u64,
-    gate_rot: u64,
-    blk_in: u64,
-    xrot: u64,
-    qkv: u64,
-    zbuf: u64,
-    gated: u64,
-    gated_rot: u64,
-    mixer_rot: u64,
-    blk_attn: u64,
-    kraw: u64,
-    vraw: u64,
-    qrot: u64,
-    qbuf: u64,
-    gbuf: u64,
-    attn_out: u64,
-    attn_rot: u64,
-    router_logits: u64,
-    counter: u64,
-    top_ids: u64,
-    top_w: u64,
-    sg: u64,
-    y_gu: u64,
-    xdn: u64,
-    y_dn: u64,
-    sh_h: u64,
-    y_sh: u64,
-    blk_moe: u64,
-    emb_rot: u64,
-    key_rot: u64,
-    val_rot: u64,
-    ple_hist: u64,
-    hfin: u64,
-    hrot: u64,
-    logits: u64,
-    part_val: u64,
-    part_idx: u64,
-    next_tok: u64,
+    pub(crate) res_b: u64,
+    pub(crate) xn: u64,
+    pub(crate) xr: u64,
+    pub(crate) inj_a: u64,
+    pub(crate) inj_m: u64,
+    pub(crate) lo: u64,
+    pub(crate) lo2: u64,
+    pub(crate) gate_rot: u64,
+    pub(crate) blk_in: u64,
+    pub(crate) xrot: u64,
+    pub(crate) qkv: u64,
+    pub(crate) zbuf: u64,
+    pub(crate) gated: u64,
+    pub(crate) gated_rot: u64,
+    pub(crate) mixer_rot: u64,
+    pub(crate) blk_attn: u64,
+    pub(crate) kraw: u64,
+    pub(crate) vraw: u64,
+    pub(crate) qrot: u64,
+    pub(crate) qbuf: u64,
+    pub(crate) gbuf: u64,
+    pub(crate) attn_out: u64,
+    pub(crate) attn_rot: u64,
+    pub(crate) router_logits: u64,
+    pub(crate) counter: u64,
+    pub(crate) top_ids: u64,
+    pub(crate) top_w: u64,
+    pub(crate) sg: u64,
+    pub(crate) y_gu: u64,
+    pub(crate) xdn: u64,
+    pub(crate) y_dn: u64,
+    pub(crate) sh_h: u64,
+    pub(crate) y_sh: u64,
+    pub(crate) blk_moe: u64,
+    pub(crate) emb_rot: u64,
+    pub(crate) key_rot: u64,
+    pub(crate) val_rot: u64,
+    pub(crate) ple_hist: u64,
+    pub(crate) hfin: u64,
+    pub(crate) hrot: u64,
+    pub(crate) logits: u64,
+    pub(crate) part_val: u64,
+    pub(crate) part_idx: u64,
+    pub(crate) next_tok: u64,
     /// `[emb 2048 f32][ple 2048 f32][meta 4 i32]`
-    inbuf: u64,
-    dump: u64,
-    gdn_s: u64,
-    gdn_ring: u64,
-    kq: u64,
-    ks: u64,
-    vq: u64,
-    vs: u64,
+    pub(crate) inbuf: u64,
+    pub(crate) dump: u64,
+    pub(crate) gdn_s: u64,
+    pub(crate) gdn_ring: u64,
+    pub(crate) kq: u64,
+    pub(crate) ks: u64,
+    pub(crate) vq: u64,
+    pub(crate) vs: u64,
 }
 
-const INBUF_BYTES: usize = (D + PLE_DIM) * 4 + 16;
-const OFF_PLE: u64 = (D * 4) as u64;
-const OFF_META: u64 = ((D + PLE_DIM) * 4) as u64;
-const DUMP_SLOTS: usize = N_LAYERS + 2;
-const PIN_RING: usize = 8;
+pub(crate) const INBUF_BYTES: usize = (D + PLE_DIM) * 4 + 16;
+pub(crate) const OFF_PLE: u64 = (D * 4) as u64;
+pub(crate) const OFF_META: u64 = ((D + PLE_DIM) * 4) as u64;
+/// GDN conv 링 슬롯 수(위치 & 15): M≤8 검증창 + 롤백용 과거 3슬롯.
+pub(crate) const GDN_RING_SLOTS: usize = 16;
+/// PLE conv 히스토리 슬롯 수(위치 & 31): 과거 9토큰 + M≤8 검증창.
+pub(crate) const PLE_HIST_SLOTS: usize = 32;
+pub(crate) const DUMP_SLOTS: usize = N_LAYERS + 2;
+pub(crate) const PIN_RING: usize = 8;
 /// `CU_EVENT_DISABLE_TIMING`
-const CU_EVENT_DISABLE_TIMING: u32 = 2;
+pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;
 
 /// 실행 모드(캡처·이거 공통).
 #[derive(Clone, Copy, Debug)]
@@ -183,10 +188,10 @@ struct Mode {
 
 /// 지연 combine 대기 항목: 블록 출력(`osign != 0`이면 회전 기저 출력)과 inject 4개.
 #[derive(Clone, Copy, Debug)]
-struct Pend {
-    blk: u64,
-    inj: u64,
-    osign: u64,
+pub(crate) struct Pend {
+    pub(crate) blk: u64,
+    pub(crate) inj: u64,
+    pub(crate) osign: u64,
 }
 
 /// 한 번 생성 실행의 결과.
@@ -203,45 +208,47 @@ pub struct GenOut {
 }
 
 pub struct Qwen4Exec<'d> {
-    drv: &'d CudaDriver,
-    w: &'d Qwen4Weights<'d>,
-    stream: CudaStream<'d>,
+    pub(crate) drv: &'d CudaDriver,
+    pub(crate) w: &'d Qwen4Weights<'d>,
+    pub(crate) stream: CudaStream<'d>,
     /// 공유 전문가를 라우티드 경로와 병렬로 돌리는 보조 스트림(캡처 시 그래프 분기).
-    side: CudaStream<'d>,
-    ev_fork: CudaEvent<'d>,
-    ev_join: CudaEvent<'d>,
-    fit: KMod<'d>,
-    lay: KMod<'d>,
-    names: RefCell<HashMap<String, &'static str>>,
-    keep: Vec<DeviceBuf<'d>>,
-    b: Bufs,
+    pub(crate) side: CudaStream<'d>,
+    pub(crate) ev_fork: CudaEvent<'d>,
+    pub(crate) ev_join: CudaEvent<'d>,
+    pub(crate) fit: KMod<'d>,
+    pub(crate) lay: KMod<'d>,
+    pub(crate) names: RefCell<HashMap<String, &'static str>>,
+    pub(crate) keep: Vec<DeviceBuf<'d>>,
+    pub(crate) b: Bufs,
     /// 입력 핀드 버퍼 링(이전 비동기 복사가 끝나기 전에 덮어쓰지 않도록 이벤트로 보호).
-    pinned: RefCell<Vec<PinnedBuf<'d>>>,
-    pin_events: Vec<CudaEvent<'d>>,
-    pin_ring: Cell<usize>,
-    pin_used: Vec<Cell<bool>>,
-    pinned_out: RefCell<PinnedBuf<'d>>,
-    cfg: ExecConfig,
+    pub(crate) pinned: RefCell<Vec<PinnedBuf<'d>>>,
+    pub(crate) pin_events: Vec<CudaEvent<'d>>,
+    pub(crate) pin_ring: Cell<usize>,
+    pub(crate) pin_used: Vec<Cell<bool>>,
+    pub(crate) pinned_out: RefCell<PinnedBuf<'d>>,
+    pub(crate) cfg: ExecConfig,
     /// 현재 잔차가 들어 있는 버퍼(0 = res, 1 = res_b).
-    res_cur: Cell<usize>,
-    alpha: Cell<f32>,
-    graph: RefCell<Option<CudaGraphExec<'d>>>,
-    ple_hash: PleHash,
-    ple_rows_per_shard: usize,
-    gdn_index: Vec<Option<usize>>,
-    attn_index: Vec<Option<usize>>,
+    pub(crate) res_cur: Cell<usize>,
+    pub(crate) alpha: Cell<f32>,
+    pub(crate) graph: RefCell<Option<CudaGraphExec<'d>>>,
+    pub(crate) ple_hash: PleHash,
+    pub(crate) ple_rows_per_shard: usize,
+    pub(crate) gdn_index: Vec<Option<usize>>,
+    pub(crate) attn_index: Vec<Option<usize>>,
+    /// 검증창(M=1..8) 전용 상태(스크래치·GDN 롤백 캐시·그래프).
+    pub(crate) v8: crate::qwen4_verify::VerifyState<'d>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).
     pub host_prep_s: Cell<f64>,
 }
 
-fn dev_alloc<'d>(drv: &'d CudaDriver, keep: &mut Vec<DeviceBuf<'d>>, bytes: usize) -> Result<u64, String> {
+pub(crate) fn dev_alloc<'d>(drv: &'d CudaDriver, keep: &mut Vec<DeviceBuf<'d>>, bytes: usize) -> Result<u64, String> {
     let b = drv.mem_alloc(bytes.max(16)).map_err(|e| format!("VRAM {bytes} B 할당 실패: {e}"))?;
     let p = b.as_raw();
     keep.push(b);
     Ok(p)
 }
 
-fn zero_fill(drv: &CudaDriver, st: &CudaStream<'_>, ptr: u64, bytes: usize) -> Result<(), String> {
+pub(crate) fn zero_fill(drv: &CudaDriver, st: &CudaStream<'_>, ptr: u64, bytes: usize) -> Result<(), String> {
     const CH: usize = 16 << 20;
     let zeros = vec![0u8; CH.min(bytes.max(1))];
     let mut off = 0usize;
@@ -339,7 +346,7 @@ impl<'d> Qwen4Exec<'d> {
             emb_rot: a(f(PLE_DIM))?,
             key_rot: a(f(WIDE))?,
             val_rot: a(f(D))?,
-            ple_hist: a(f(10 * WIDE))?,
+            ple_hist: a(f(PLE_HIST_SLOTS * WIDE))?,
             hfin: a(f(D))?,
             hrot: a(f(D))?,
             logits: a(f(VOCAB))?,
@@ -349,12 +356,13 @@ impl<'d> Qwen4Exec<'d> {
             inbuf: a(INBUF_BYTES)?,
             dump: a(f(DUMP_SLOTS * WIDE))?,
             gdn_s: a(ng * 32 * 16384 * 4)?,
-            gdn_ring: a(ng * 4 * WIDE * 4)?,
+            gdn_ring: a(ng * GDN_RING_SLOTS * WIDE * 4)?,
             kq: a(na * ctx * KV_TOK_BYTES * kvb)?,
             ks: a(na * ctx * 2 * 8 * 4)?,
             vq: a(na * ctx * KV_TOK_BYTES * kvb)?,
             vs: a(na * ctx * 2 * 8 * 4)?,
         };
+        let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
         for _ in 0..PIN_RING {
@@ -387,6 +395,7 @@ impl<'d> Qwen4Exec<'d> {
             ple_rows_per_shard: rows,
             gdn_index,
             attn_index,
+            v8,
             host_prep_s: Cell::new(0.0),
         };
         ex.reset()?;
@@ -403,9 +412,10 @@ impl<'d> Qwen4Exec<'d> {
         let b = &self.b;
         let ng = self.gdn_index.iter().flatten().count();
         zero_fill(self.drv, &self.stream, b.gdn_s, ng * 32 * 16384 * 4)?;
-        zero_fill(self.drv, &self.stream, b.gdn_ring, ng * 4 * WIDE * 4)?;
-        zero_fill(self.drv, &self.stream, b.ple_hist, 10 * WIDE * 4)?;
+        zero_fill(self.drv, &self.stream, b.gdn_ring, ng * GDN_RING_SLOTS * WIDE * 4)?;
+        zero_fill(self.drv, &self.stream, b.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
         zero_fill(self.drv, &self.stream, b.counter, 16)?;
+        self.reset_verify()?;
         Ok(())
     }
 
@@ -420,7 +430,7 @@ impl<'d> Qwen4Exec<'d> {
     // ───────────────────────────── 호스트 입력 ─────────────────────────────
 
     /// 위치 `pos`(= `tokens.len()-1` 또는 임의 위치)의 임베딩 행·PLE n-gram 임베딩을 만든다.
-    fn token_inputs(&self, tokens: &[u32], pos: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
+    pub(crate) fn token_inputs(&self, tokens: &[u32], pos: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
         let emb = self.w.host.embed_row(tokens[pos] as usize)?;
         let rows = qwen4_ple_rows(&self.ple_hash, tokens, pos);
         let mut ple = Vec::with_capacity(PLE_DIM);
@@ -472,7 +482,7 @@ impl<'d> Qwen4Exec<'d> {
         if self.res_cur.get() == 0 { self.b.res } else { self.b.res_b }
     }
 
-    fn nm(&self, s: String) -> &'static str {
+    pub(crate) fn nm(&self, s: String) -> &'static str {
         intern(&self.names, s)
     }
 
@@ -561,7 +571,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// HC 입력 믹스 3커널(지연 combine 포함): front(combine+RMSNorm+회전+down) → up_mid(mid+up, inject dot 병렬) → mix_out.
     /// 결과: `blk_in`(토큰믹서/FFN 입력), `xrot`(회전 입력), `inj_out`. 잔차는 res/res_b 핑퐁.
-    fn hc_mix(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64) -> Result<(), String> {
+    fn hc_mix(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64) -> Result<(), String> {
         let b = &self.b;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let cur = self.resp();
@@ -569,15 +579,12 @@ impl<'d> Qwen4Exec<'d> {
         let (hcn, sg, wd, sd, xn, lo) = (hc.hc_norm.ptr, hc.down.sign_in, hc.down.data, hc.down.s_row, b.xn, b.lo);
         let mut p = kargs![cur, nxt, pb, pi, po, hcn, sg, wd, sd, xn, lo];
         unsafe { self.lay.launch("qwen4_hc_front_f32", [64, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        if std::env::var("Q4_DUP").is_ok() {
-            unsafe { self.lay.launch("qwen4_hc_front_f32", [64, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        }
         self.res_cur.set(1 - self.res_cur.get());
         let (osg, isg, wu, su, gr, injw) = (hc.down.out_signs, hc.up.sign_in, hc.up.data, hc.up.s_row, b.gate_rot, hc.block_inject.ptr);
         let mut p = kargs![lo, osg, isg, wu, su, gr, xn, injw, inj_out];
         unsafe { self.lay.launch("qwen4_hc_up_mid_f32", [513, 1, 1], 256, 0, &self.stream, &mut p)? };
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
-        let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo];
+        let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, 1, 1], 1024, 0, &self.stream, &mut p) }
     }
 
@@ -592,7 +599,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin(b.xrot, &g.in_proj_z, b.zbuf)?;
         let (qkv, z, x, qo, zo) = (b.qkv, b.zbuf, b.blk_in, g.in_proj_qkv.out_signs, g.in_proj_z.out_signs);
         let (wa, wb, cw, al, dt, nw) = (g.in_proj_a.ptr, g.in_proj_b.ptr, g.conv1d.ptr, g.a_log.ptr, g.dt_bias.ptr, g.norm.ptr);
-        let ring = b.gdn_ring + (gi * 4 * WIDE * 4) as u64;
+        let ring = b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
         let s = b.gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (meta, out) = (b.inbuf + OFF_META, b.gated);
         let mut p = kargs![qkv, z, x, qo, zo, wa, wb, cw, al, dt, nw, ring, s, meta, out];
@@ -675,7 +682,8 @@ impl<'d> Qwen4Exec<'d> {
         let (res, kr, vr, ko, vo) = (self.resp(), b.key_rot, b.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist, meta) =
             (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, b.ple_hist, b.inbuf + OFF_META);
-        let mut a = kargs![res, kr, vr, ko, vo, nk, nq, nc, cw, hist, meta];
+        let (gs, mode) = (self.v8.ple_gated_ptr(), 0i32);
+        let mut a = kargs![res, kr, vr, ko, vo, nk, nq, nc, cw, hist, meta, gs, mode];
         unsafe { self.lay.launch("qwen4_ple_fused_f32", [1, 1, 1], 1024, 0, &self.stream, &mut a) }
     }
 
@@ -693,7 +701,7 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { self.lay.launch("qwen4_hc_mid_f32", [1, 1, 1], 64, 0, &self.stream, &mut p)? };
         self.gemv_bf16(b.lo2, &fm.up, b.gate_rot)?;
         let (gr, xn2, hf, hr, lsg) = (b.gate_rot, b.xn, b.hfin, b.hrot, lm.sign_in);
-        let mut p = kargs![gr, zero, xn2, lsg, hf, hr];
+        let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, 1, 1], 1024, 0, &self.stream, &mut p)? };
         self.gemv_plain8(b.hrot, lm, b.logits)?;
         let alpha = self.alpha.get();
@@ -741,7 +749,7 @@ impl<'d> Qwen4Exec<'d> {
                 Qwen4Mixer::Gdn(g) => g.in_proj_qkv.sign_in,
                 Qwen4Mixer::Full(a) => a.q_proj.sign_in,
             };
-            self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign)?;
+            self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign, self.v8.tap_ptr(l))?;
             if mode.stop == Some((l, 1)) {
                 return Ok(());
             }
@@ -759,7 +767,7 @@ impl<'d> Qwen4Exec<'d> {
                 self.combine(b.blk_attn, b.inj_a)?;
             }
             let gu_sign = ly.mlp.gate_up.sign_in[0];
-            self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign)?;
+            self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign, 0)?;
             if mode.stop == Some((l, 3)) {
                 return Ok(());
             }
@@ -853,7 +861,7 @@ impl<'d> Qwen4Exec<'d> {
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u32)
     }
 
-    fn read_f32(&self, addr: u64, n: usize) -> Result<Vec<f32>, String> {
+    pub(crate) fn read_f32(&self, addr: u64, n: usize) -> Result<Vec<f32>, String> {
         self.sync()?;
         let mut raw = vec![0u8; n * 4];
         self.drv.memcpy_d2h_async_at(&mut raw, addr, &self.stream).map_err(|e| e.to_string())?;
