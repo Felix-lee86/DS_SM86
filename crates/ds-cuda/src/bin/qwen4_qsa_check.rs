@@ -103,6 +103,8 @@ fn main() -> Result<(), String> {
             }
         }
         println!("창 vs AR attn_out: dense 최저 cos {worst_d:.10} (pos {atd}), QSA 최저 cos {worst:.10} (pos {at})");
+        let low: Vec<usize> = (2051..n).filter(|&p| cos(&win_outs[p], &outs[p]) < 0.99999).collect();
+        println!("  QSA 구간 중 창≠AR(cos<0.99999) 위치 {}개 / {}: {:?}", low.len(), n.saturating_sub(2051), &low[..low.len().min(12)]);
     }
 
     let t1 = Instant::now();
