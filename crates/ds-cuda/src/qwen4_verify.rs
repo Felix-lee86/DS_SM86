@@ -268,7 +268,7 @@ impl<'d> Qwen4Exec<'d> {
         }
     }
 
-    fn gemv_bf16_m(&self, st: &crate::driver::CudaStream<'d>, x: u64, w: &GpuExact, y: u64, m: usize) -> Result<(), String> {
+    pub(crate) fn gemv_bf16_m(&self, st: &crate::driver::CudaStream<'d>, x: u64, w: &GpuExact, y: u64, m: usize) -> Result<(), String> {
         let (n, k) = (w.shape[0], w.shape[1]);
         if n % 16 == 0 && k % 16 == 0 && n >= 16 {
             let nw = if n <= 512 && k >= 2048 { 16usize } else { 4 };
@@ -360,8 +360,12 @@ impl<'d> Qwen4Exec<'d> {
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
         unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
-        let mut p = kargs![qi, gi_, kq, vq, meta, out, mi];
-        unsafe { self.lay.launch("qwen4_attn_decode_gate_m_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
+        if self.qsa.is_some() {
+            self.qsa_attn(ai, a, v.blk_in, meta, qi, gi_, out, m)?;
+        } else {
+            let mut p = kargs![qi, gi_, kq, vq, meta, out, mi];
+            unsafe { self.lay.launch("qwen4_attn_decode_gate_m_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
+        }
         self.rot_in2048_m(v.attn_out, a.o_proj.sign_in, v.attn_rot, 4096, m)?;
         self.gemv_lin_m(v.attn_rot, &a.o_proj, v.mixer_rot, m)?;
         Ok(a.o_proj.out_signs)

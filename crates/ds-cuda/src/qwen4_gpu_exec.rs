@@ -237,6 +237,8 @@ pub struct Qwen4Exec<'d> {
     pub(crate) attn_index: Vec<Option<usize>>,
     /// 검증창(M=1..8) 전용 상태(스크래치·GDN 롤백 캐시·그래프).
     pub(crate) v8: crate::qwen4_verify::VerifyState<'d>,
+    /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
+    pub(crate) qsa: Option<crate::qwen4_qsa::QsaState<'d>>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).
     pub host_prep_s: Cell<f64>,
 }
@@ -363,6 +365,15 @@ impl<'d> Qwen4Exec<'d> {
             vs: a(na * ctx * 2 * 8 * 4)?,
         };
         let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
+        let qsa = if cfg.max_ctx > crate::qwen4_qsa::QSA_DENSE_MAX {
+            if !cfg.kv_fp16 {
+                return Err("QSA(max_ctx > 2051)는 FP16 KV만 지원한다".into());
+            }
+            let k = KMod::load(drv, crate::qwen4_qsa::QWEN4_QSA_STEM)?;
+            Some(crate::qwen4_qsa::QsaState::new(drv, &mut keep, k, na, cfg.max_ctx)?)
+        } else {
+            None
+        };
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
         for _ in 0..PIN_RING {
@@ -396,6 +407,7 @@ impl<'d> Qwen4Exec<'d> {
             gdn_index,
             attn_index,
             v8,
+            qsa,
             host_prep_s: Cell::new(0.0),
         };
         ex.reset()?;
@@ -627,8 +639,12 @@ impl<'d> Qwen4Exec<'d> {
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
         unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
-        let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, out, kvm];
-        unsafe { self.lay.launch("qwen4_attn_decode_gate_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
+        if self.qsa.is_some() {
+            self.qsa_attn(ai, a, b.blk_in, meta, qi, gi_, out, 1)?;
+        } else {
+            let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, out, kvm];
+            unsafe { self.lay.launch("qwen4_attn_decode_gate_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
+        }
         self.rot_in2048(b.attn_out, a.o_proj.sign_in, b.attn_rot, 4096)?;
         self.gemv_lin(b.attn_rot, &a.o_proj, b.mixer_rot)?;
         Ok(a.o_proj.out_signs)

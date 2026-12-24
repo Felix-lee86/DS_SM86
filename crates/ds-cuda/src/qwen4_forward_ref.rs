@@ -568,6 +568,18 @@ pub fn qwen4_full_attn_step(
     pos: usize,
     kv: &mut KvLayer,
 ) -> Vec<f32> {
+    let attn = qwen4_full_attn_core(dims, x, w, pos, kv);
+    matvec(&w.o, dims.d, dims.heads * dims.hd, &attn)
+}
+
+/// FullAttn 1토큰 스텝에서 `o_proj` 직전 값(`softmax(qk)v · sigmoid(gate)`, `[heads·hd]`)을 돌려준다(GPU 대조용).
+pub fn qwen4_full_attn_core(
+    dims: &AttnDims,
+    x: &[f32],
+    w: &AttnWeights,
+    pos: usize,
+    kv: &mut KvLayer,
+) -> Vec<f32> {
     let (heads, kvh, hd) = (dims.heads, dims.kv_heads, dims.hd);
     let qfull = matvec(&w.q, heads * hd * 2, dims.d, x);
     let mut kcur = matvec(&w.k, kvh * hd, dims.d, x);
@@ -657,7 +669,7 @@ pub fn qwen4_full_attn_step(
     for i in 0..heads * hd {
         attn[i] *= sigmoid(gate[i]);
     }
-    matvec(&w.o, dims.d, heads * hd, &attn)
+    attn
 }
 
 // ───────────────────────────── MoE ─────────────────────────────
@@ -972,7 +984,7 @@ impl Qwen4Ref {
         })
     }
 
-    fn attn_weights(&self, l: usize) -> Result<AttnWeights, String> {
+    pub fn attn_weights(&self, l: usize) -> Result<AttnWeights, String> {
         let p = format!("{}self_attn.", Self::lp(l));
         Ok(AttnWeights {
             q: self.w(&format!("{p}q_proj.weight"))?,
