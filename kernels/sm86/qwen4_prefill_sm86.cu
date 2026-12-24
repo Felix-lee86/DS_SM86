@@ -647,3 +647,106 @@ pf_epilogue(float* __restrict__ y, const float* __restrict__ sumx, const __half*
   const float xs = frac != 0.f ? __ldg(sumx + blockIdx.y) : 0.f;
   y[i] = fmaf(-frac, xs, y[i]) * (unit * __half2float(__ldg(sr + n)));
 }
+
+// ───────────────────────────── MoE 그룹 GEMM v2: B 타일 smem cp.async 3단 파이프라인 ─────────────────────────────
+// 토큰 행(≤64)의 x 타일 [64][KC=64 halves]를 cp.async로 smem에 3단 버퍼링하고(행 간격 160 B: LDS.64 뱅크 충돌 없음) 워프는 가중치 타일을
+// 레지스터에서 디코드해 mma한다. 청크(4 스텝) 안의 타일 로드는 완전 언롤되어 한꺼번에 발행된다. hi 단일 f16 전용.
+#define PF_KC 64
+#define PF_SROW 80  // smem 행 길이(halves) = 160 B
+
+__device__ __forceinline__ void pf_cp16(uint16_t* sdst, const uint16_t* gsrc) {
+  const uint32_t sa = (uint32_t)__cvta_generic_to_shared(sdst);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gsrc));
+}
+
+template <int KIND>
+__device__ __forceinline__ void pf_warp_gemm2(const uint32_t* __restrict__ wbase, int rowtile, int K,
+                                              const uint16_t* __restrict__ xh, const int* xrow_s, uint16_t* sB,
+                                              float (&acc)[PF_NT][4], int nnt) {
+  typedef PfTier<KIND> TR;
+  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int tc = K >> 4, nchunk = K / PF_KC;
+  float part[PF_NT][4];
+#pragma unroll
+  for (int q = 0; q < PF_NT; ++q) { part[q][0] = part[q][1] = part[q][2] = part[q][3] = 0.f; }
+  const PfStep sa = pf_make_step<KIND>(lane), sb = pf_make_step<KIND>(lane + 32);
+  const __half2 subh = __float2half2_rn((float)(1024 + TR::CFL));
+  const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
+  const uint32_t* base = wbase + (size_t)rowtile * tc * TR::W;
+  auto issue = [&](int c, int stage) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = tid + 128 * i, r = idx >> 3, sg = idx & 7;
+      pf_cp16(sB + (size_t)stage * (PF_TB * PF_SROW) + r * PF_SROW + sg * 8, xh + (size_t)xrow_s[r] * K + c * PF_KC + sg * 8);
+    }
+  };
+  issue(0, 0);
+  asm volatile("cp.async.commit_group;\n");
+  if (nchunk > 1) issue(1, 1);
+  asm volatile("cp.async.commit_group;\n");
+  for (int c = 0; c < nchunk; ++c) {
+    asm volatile("cp.async.wait_group 1;\n");
+    __syncthreads();
+    if (c + 2 < nchunk) issue(c + 2, (c + 2) % 3);
+    asm volatile("cp.async.commit_group;\n");
+    const uint16_t* sb_ = sB + (size_t)(c % 3) * (PF_TB * PF_SROW);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t* tile = base + (size_t)(c * 4 + s) * TR::W;
+      const uint32_t ra = pf_decode_step<KIND>(tile, sa);
+      const uint32_t rb = pf_decode_step<KIND>(tile, sb);
+      const uint32_t a0 = pf_pair_f16(ra, 0x5140u, sub2);
+      const uint32_t a1 = pf_pair_f16(rb, 0x5140u, sub2);
+      const uint32_t a2 = pf_pair_f16(ra, 0x5342u, sub2);
+      const uint32_t a3 = pf_pair_f16(rb, 0x5342u, sub2);
+#pragma unroll
+      for (int nt = 0; nt < PF_NT; ++nt) {
+        if (nt < nnt) {
+          const uint2 b = *reinterpret_cast<const uint2*>(sb_ + (nt * 8 + g) * PF_SROW + s * 16 + 4 * t);
+          pf_mma16(part[nt], a0, a1, a2, a3, b.x, b.y);
+        }
+      }
+    }
+    PF_FLUSH()
+  }
+  asm volatile("cp.async.wait_group 0;\n");
+}
+
+extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe2(
+    const uint16_t* __restrict__ xh, const float* __restrict__ sumx, const uint64_t* __restrict__ tb_streams,
+    const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier, const float* __restrict__ tb_unit,
+    const int4* __restrict__ wl, const int* __restrict__ nwl, const int* __restrict__ sorted_slot,
+    float* __restrict__ y, int N, int K, int gu_mode) {
+  __shared__ int xrow_s[PF_TB];
+  __shared__ int out_s[PF_TB];
+  __shared__ __align__(16) uint16_t sB[3 * PF_TB * PF_SROW];
+  const int w = blockIdx.y;
+  if (w >= *nwl) return;
+  const int4 it = wl[w];
+  const int e = it.x, cnt = it.z;
+  for (int i = threadIdx.x; i < PF_TB; i += 128) {
+    const int slot = sorted_slot[it.y + min(i, cnt - 1)];
+    xrow_s[i] = gu_mode ? (slot >> 3) : slot;
+    out_s[i] = slot;
+  }
+  __syncthreads();
+  const int rowtile = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int nnt = (cnt + 7) >> 3;
+  float acc[PF_NT][4];
+#pragma unroll
+  for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0.f; }
+  const uint32_t* wp = reinterpret_cast<const uint32_t*>(tb_streams[e]);
+  const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
+  const float unit = tb_unit[e];
+#define PF_MOE2_CASE(T)                                                                         \
+  case T:                                                                                       \
+    pf_warp_gemm2<T>(wp, rowtile, K, xh, xrow_s, sB, acc, nnt);                                 \
+    pf_store<T>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit);                        \
+    break;
+  switch (tb_tier[e]) {
+    PF_MOE2_CASE(0) PF_MOE2_CASE(1) PF_MOE2_CASE(2) PF_MOE2_CASE(3) PF_MOE2_CASE(4) PF_MOE2_CASE(5)
+    default: pf_warp_gemm2<6>(wp, rowtile, K, xh, xrow_s, sB, acc, nnt);
+             pf_store<6>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit); break;
+  }
+#undef PF_MOE2_CASE
+}

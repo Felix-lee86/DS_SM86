@@ -123,6 +123,7 @@ pub struct ChunkPrefill<'e, 'd> {
     /// 활성 hi/lo 분할 비트마스크(1 = BF16 exact·라우터, 2 = dense FITQ, 4 = MoE). 환경변수 `PF_HL`.
     hl: u32,
     cb: Option<CublasF16>,
+    moe2: bool,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
 }
@@ -241,6 +242,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             taps_on: Cell::new(false),
             hl,
             cb,
+            moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
     }
@@ -506,8 +508,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());
         let (wl, nwl, sorted) = (b.wl, b.nwl, b.sorted);
         let (n, k, gm) = (set.n as i32, set.k as i32, gu as i32);
-        let mut p = kargs![xh, xl, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
+        if self.hl & 4 == 0 && self.moe2 {
+            let mut p = kargs![xh, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
+            return unsafe { self.pf.launch("pf_gemm_moe2", [set.n.div_ceil(64) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
+        }
+        let mut p = kargs![xh, xl, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
         unsafe { self.pf.launch("pf_gemm_moe", [set.n.div_ceil(64) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) }
     }
 
