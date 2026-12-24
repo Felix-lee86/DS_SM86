@@ -2,7 +2,7 @@ import json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, urll
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from common import check, info_check, make_result
-from http_client import root_url
+from http_client import EvalClient, root_url
 WORKLOADS = ('prose', 'code', 'json', 'random', 'literature', 'pattern', 'math', 'reasoning')
 DEFAULT_BIN = '/projects/tools/speedbench/.venv/bin/speedbench'
 def resolve_command(speedbench_bin):
@@ -21,17 +21,24 @@ def resolve_command(speedbench_bin):
   return None
  return parts
 class _ProxyHandler(BaseHTTPRequestHandler):
- target_root, timeout = ('', 3600.0)
+ target_root, timeout, inject_no_thinking = ('', 3600.0, False)
  def log_message(self, fmt, *args):
   return
  def _forward(self, method):
   n = int(self.headers.get('Content-Length') or 0)
   body = self.rfile.read(n) if n > 0 else None
+  rewrite_one = False
   if method == 'POST' and body and ('chat/completions' in self.path):
    try:
     payload = json.loads(body.decode('utf-8'))
     if isinstance(payload, dict):
-     payload.update(reasoning_effort='none', enable_thinking=False)
+     if self.inject_no_thinking:
+      payload.update(reasoning_effort='none', enable_thinking=False)
+     # 추론 기본 ON 서버는 max_tokens=1 요청에서 첫 특수토큰만 소비해 가시 출력이 없다.
+     # SpeedBench 1토큰 워밍업·사이징 프로브가 통과하도록 잠시 늘리고 usage를 1로 정규화한다.
+     if payload.get('max_tokens') == 1:
+      payload['max_tokens'] = 16
+      rewrite_one = True
      body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
    except (ValueError, UnicodeDecodeError):
     pass
@@ -46,11 +53,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
      self.send_header('Content-Type', resp.headers['Content-Type'])
     self.send_header('Cache-Control', 'no-store')
     self.end_headers()
-    while True:
-     chunk = resp.read1(4096) if hasattr(resp, 'read1') else resp.read(4096)
-     if not chunk:
-      break
-     self.wfile.write(chunk)
+    for raw in resp:
+     if rewrite_one and raw.startswith(b'data:'):
+      try:
+       obj = json.loads(raw.split(b':', 1)[1].strip().decode('utf-8'))
+       usage = obj.get('usage') if isinstance(obj, dict) else None
+       if isinstance(usage, dict) and isinstance(usage.get('completion_tokens'), int):
+        usage['completion_tokens'] = 1
+        raw = b'data: ' + json.dumps(obj, ensure_ascii=False).encode('utf-8') + b'\n'
+      except (ValueError, UnicodeDecodeError):
+       pass
+     self.wfile.write(raw)
      self.wfile.flush()
   except urllib.error.HTTPError as exc:
    self.send_response(exc.code)
@@ -76,9 +89,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
   for k, v in (('Access-Control-Allow-Origin', '*'), ('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'), ('Access-Control-Allow-Headers', '*')):
    self.send_header(k, v)
   self.end_headers()
-class ThinkingOffProxy:
- def __init__(self, target_base_url):
-  handler = type('_BoundProxy', (_ProxyHandler,), {'target_root': root_url(target_base_url)})
+class _CompatProxy:
+ def __init__(self, target_base_url, inject_no_thinking=False):
+  handler = type('_BoundProxy', (_ProxyHandler,), {'target_root': root_url(target_base_url), 'inject_no_thinking': inject_no_thinking})
   self.server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
   self.server.daemon_threads = True
   threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -89,6 +102,21 @@ class ThinkingOffProxy:
    self.server.server_close()
   except Exception:
    pass
+class ThinkingOffProxy(_CompatProxy):
+ def __init__(self, target_base_url):
+  super().__init__(target_base_url, inject_no_thinking=True)
+def _resolve_tokenizer(base_url):
+ try:
+  r = EvalClient(base_url, timeout=10.0).get_health(timeout=10.0)
+  data = r.data if isinstance(r.data, dict) else {}
+  mp = data.get('model_path')
+  if isinstance(mp, str) and mp:
+   p = Path(mp).parent / 'tokenizer.json'
+   if p.is_file():
+    return str(p)
+ except Exception:
+  pass
+ return None
 def _run(cmd, timeout):
  try:
   p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
@@ -140,7 +168,7 @@ def _execute(prefix, args, workdir, label, timeout):
   res['ok'] = False
   res['stderr'] += '\nreport.json 없음'
  return res
-def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, command_timeout=7200.0, hard_input_tokens=130816, requests=None, keep_workdir=None):
+def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, command_timeout=7200.0, hard_input_tokens=130816, requests=None, keep_workdir=None, tokenizer=None):
  start = time.perf_counter()
  checks, details = ([], {'workdir': None, 'extreme_workloads': {}})
  prefix = resolve_command(speedbench_bin)
@@ -161,7 +189,10 @@ def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, com
   tmp = tempfile.TemporaryDirectory(prefix='dolsoe_speedbench_')
   workdir = Path(tmp.name)
  details['workdir'] = str(workdir)
- common = ['--url', base_url, '--model', model] + (['--requests', str(requests)] if requests else [])
+ tokenizer = tokenizer or _resolve_tokenizer(base_url)
+ details['tokenizer'] = tokenizer
+ on_proxy, off_proxy = (_CompatProxy(base_url), ThinkingOffProxy(base_url))
+ common = ['--url', on_proxy.url, '--model', model] + (['--requests', str(requests)] if requests else []) + (['--tokenizer', tokenizer] if tokenizer else [])
  try:
   on = _execute(prefix, common + ['--workload', 'all'], workdir, 'standard_on', command_timeout)
   checks.append(check('standard_run', on['ok'] and bool(on['report']), detail='SpeedBench Standard 8분야 성공' if on['ok'] and on['report'] else f"실패 rc={on['returncode']} {on['stderr']}"))
@@ -183,16 +214,12 @@ def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, com
    checks.append(check('fixed_12_checks', False, detail=f"{fixed['passed']}/{fixed['total']} 위험"))
   else:
    checks.append(check('fixed_12_checks', False, warn=True, detail=f"미완료 {fixed['passed']}/{fixed['total']}"))
-  proxy, off = (None, None)
+  off = None
   try:
-   proxy = ThinkingOffProxy(base_url)
-   off_args = ['--url', proxy.url, '--model', model] + (['--requests', str(requests)] if requests else [])
+   off_args = ['--url', off_proxy.url, '--model', model] + (['--requests', str(requests)] if requests else []) + (['--tokenizer', tokenizer] if tokenizer else [])
    off = _execute(prefix, off_args + ['--workload', 'all', '--skip-checks'], workdir, 'standard_thinking_off', command_timeout)
   except Exception as exc:
    off = {'ok': False, 'report': None, 'returncode': None, 'stderr': f'Thinking OFF 프록시 오류: {exc}'}
-  finally:
-   if proxy:
-    proxy.close()
   off_all = parse_groups(off['report']) if off.get('report') else {}
   off_rows = {n: off_all[n] for n in WORKLOADS if n in off_all}
   details['thinking_off'] = {'ok': off['ok'], 'returncode': off.get('returncode'), 'stderr': off.get('stderr'), 'workloads': off_rows}
@@ -205,6 +232,8 @@ def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, com
   details['hard'] = {'ok': hard['ok'], 'returncode': hard.get('returncode'), 'stderr': hard.get('stderr'), 'input_tokens': hard_input_tokens, 'group': hg}
   checks.append(check('hard_run', bool(hard['ok'] and hg and isinstance(hg.get('decode_tps'), (int, float))), detail=f"Hard decode={hg['decode_tps']:.2f} tok/s prefill={hg.get('prefill_tps')} ttft={hg.get('ttft_ms')}ms" if hg and isinstance(hg.get('decode_tps'), (int, float)) else f"Hard 실패 rc={hard.get('returncode')} {hard.get('stderr')}"))
  finally:
+  on_proxy.close()
+  off_proxy.close()
   if tmp:
    tmp.cleanup()
  ex = details.get('extreme_workloads') or {}

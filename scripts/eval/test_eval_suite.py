@@ -156,3 +156,16 @@ class T(unittest.TestCase):
    with urllib.request.urlopen(req,timeout=10) as r:self.assertEqual(r.status,200);self.assertIn('choices',json.loads(r.read().decode()))
   finally:p.close()
   f=[r for r in self.st.requests if r['method']=='POST' and 'chat/completions' in r['path']][-1]['body'];self.assertEqual(f.get('reasoning_effort'),'none');self.assertFalse(f.get('enable_thinking'))
+ def test_proxy_one_token_rewrite(self):
+  p=ThinkingOffProxy(self.url)
+  try:
+   req=urllib.request.Request(p.url+'/v1/chat/completions',data=json.dumps({'model':MODEL,'max_tokens':1,'stream':True,'messages':[{'role':'user','content':'hello'}]}).encode(),method='POST',headers={'Content-Type':'application/json'})
+   with urllib.request.urlopen(req,timeout=10) as r:
+    lines=r.read().decode('utf-8').splitlines()
+  finally:p.close()
+  f=[r for r in self.st.requests if r['method']=='POST' and 'chat/completions' in r['path']][-1]['body'];self.assertEqual(f.get('max_tokens'),16)
+  usage=None
+  for line in lines:
+   if line.startswith('data:') and line[5:].strip()!='[DONE]':
+    obj=json.loads(line[5:]);usage=obj.get('usage') or usage
+  self.assertIsNotNone(usage);self.assertEqual(usage.get('completion_tokens'),1)
