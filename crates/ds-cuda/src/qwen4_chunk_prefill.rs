@@ -167,6 +167,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let meta_n = 2 + m / QSA_QB + 2 + m / PLE_SUB + 2;
         let inbuf = a(2 * m * D * 4 + meta_n * 4)?;
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
+        // 수명이 겹치지 않는 버퍼 별칭: y_dn ← [qkv|cvb](GDN 전용, MoE 때는 죽어 있음), y_gu ← gate_rot(HC 믹스 후 죽음).
+        let qc = a(f(WIDE) * 2)?;
+        let gate_rot = a(f(WIDE))?;
         let b = CBufs {
             inbuf,
             emb_in: inbuf,
@@ -175,7 +178,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             res: a(f(WIDE))?,
             xn: a(f(WIDE))?,
             xr: a(f(WIDE))?,
-            gate_rot: a(f(WIDE))?,
+            gate_rot,
             xh_big: a(2 * m * WIDE)?,
             xl_big: a(if hl != 0 { 2 * m * WIDE } else { 16 })?,
             xl_blk: a(if hl != 0 { 2 * m * D } else { 16 })?,
@@ -195,8 +198,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             inj_m: a(f(4))?,
             lo: a(f(256))?,
             lo2: a(f(256))?,
-            qkv: a(f(WIDE))?,
-            cvb: a(f(WIDE))?,
+            qkv: qc,
+            cvb: qc + f(WIDE) as u64,
             zbuf: a(f(4096))?,
             gated: a(f(4096))?,
             gated_rot: a(f(4096))?,
@@ -220,11 +223,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             sh_g: a(f(512))?,
             sh_u: a(f(512))?,
             sh_h: a(2 * m * 512)?,
-            y_gu: a(f(8 * 1024))?,
+            y_gu: gate_rot,
             xdn: a(f(8 * 512))?,
             xdn_h: a(2 * 8 * m * 512)?,
             sumx_dn: a(f(8))?,
-            y_dn: a(f(8 * 2048))?,
+            y_dn: qc,
             cnt: a(NEXP * 4)?,
             off: a(NEXP * 4)?,
             cursor: a(NEXP * 4)?,
