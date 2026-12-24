@@ -3,7 +3,13 @@
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서 30B급 Dense 모델(`Muse-Glimmer-1.5-30B-FITQ-t4`)을 **최대 1M(1,048,576) 컨텍스트**까지 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
 모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(9개 cubin / 132함수 전원 `spill 0 B`)으로 빌드해 단일 바이너리(`ds-server`)에 내장하며, Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.1.4`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.4) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.1.5`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.1.5) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.1.5 패치 요약
+
+- **24GB+ 자동 `DS_KV_RESIDENT` (`512K`/`256K`)**: GPU 자동 감지가 24GB+ 카드에서 CUDA `cuMemGetInfo_v2` 가용 VRAM을 실측해 `>= 23,000 MiB`면 `524288`(512K), 미만(Windows WDDM·모니터 연결)이면 `262144`(256K)를 자동 주입합니다(`DS_MAX_CONTEXT` 지정 시 상한 클램프, 사용자 `DS_KV_RESIDENT`/`DS_VRAM_BUDGET_MIB` 최우선). RTX 3090에서 `DS_KV_RESIDENT` 미지정·`DS_FA2_SPARSE_TOPK=0` 90K 3문항이 **Before v2.1.4 `0/3`(전부 180s 타임아웃) → After v2.1.5 `3/3`(37~39s, `DS_BLOCK_KV=0`)**로 개선됐습니다.
+- **커뮤니티 리포트 3건 버그픽스**: (A) `T>0` 도구 호출 조기 종료 형식 가드 `DS_EOM_GUARD=1` + 도구 스키마 키 순서 보존(`ordered_json`), (B) `DS_FA2_SPARSE_TOPK=0` 장문 Far 프리필 `[far-prefill]` 경고, (C) `lmhead_svd512.bin` 누락 `[fitq-svd]` 경고 + `/health` `"draft_svd"`.
+- **README 최적 기동 가이드**: `운영 OS · 상태 × GPU VRAM (24GB / 16GB / 12GB)` 표와 자동 감지 기본값 요약·정확도 우선 옵션 안내를 갱신했습니다. 상세: [`CHANGELOG.md`](CHANGELOG.md)
 
 ### v2.1.4 패치 요약
 
@@ -213,7 +219,7 @@ python3 scripts/download_models.py --dir /projects/models/fitq --tier t3   # 12G
 # 1) sm_86 커널 9종 cubin 빌드 및 SASS 감사 (build/sm86-cubins/sass_audit.tsv)
 bash scripts/build_sm86_cubins.sh
 
-# 2) 테스트 (358 PASS) 및 릴리스 빌드
+# 2) 테스트 (377 PASS) 및 릴리스 빌드
 cargo test --workspace --offline
 cargo build --release --offline -p ds-server
 ```

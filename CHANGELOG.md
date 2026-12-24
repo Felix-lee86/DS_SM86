@@ -8,9 +8,17 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
-## [Unreleased] — 커뮤니티 리포트 3건 (브랜치 `fix/glimmer-community-reports`)
+## [2.1.5] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
 
 ### 수정 (Fixed)
+- **24GB+ 자동 `DS_KV_RESIDENT` (`512K`/`256K`) — 장문 기본 구성 모순 해소** (`crates/ds-cuda/src/gpu_profile.rs`)
+  - 원인: `gpu_profile.rs`가 `12G`=`16384`, `16G`=`65536`은 자동 주입하면서 `24G+`는 아무것도 주입하지 않아 `config.rs` 기본값 `32,768`(32K)으로 떨어졌습니다. `DS_FA2_SPARSE_TOPK=0`(전부 읽기) 장문은 32K 초과 구간이 Far KV PCIe 전량 읽기로 급락해 90K가 180초 타임아웃(`504`)이 됐습니다.
+  - 수정: `resolve_with_free(vram_mib, free_vram_mib, sm_count, get)`를 추가하고 `apply_from_env()`가 CUDA 디바이스 0의 `cuMemGetInfo_v2`로 가용 VRAM을 실측합니다. `24G` 등급에서 `DS_VRAM_BUDGET_MIB`와 `DS_KV_RESIDENT`를 모두 미지정하면 가용 VRAM `>= 23,000 MiB` → `524288`(512K), 미만(Windows WDDM·모니터 연결) → `262144`(256K)를 자동 주입합니다. `DS_MAX_CONTEXT` 지정 시 `near_def.min(max_ctx.max(1))`로 상한을 클램프하고 사용자 환경변수는 항상 최우선입니다.
+  - 단위 테스트 4종 추가: 24G 고속(24,000 MiB) `524288`, 24G 저여유(21,500 MiB) `262144`, `DS_MAX_CONTEXT=131072` 클램프 `131072`, 사용자 `DS_KV_RESIDENT=65536` 유지. 기존 12G/16G 테스트 전원 통과.
+  - **실측 (RTX 3090 290W, GPU0, `DS_KV_RESIDENT` 미지정, `DS_FA2_SPARSE_TOPK=0` + `DS_MAX_PROMPT_TOKENS=131072`, `scripts/needle_9q.py` 90K 3문항 20/50/80%)**:
+    - 기동 로그: `[gpu-profile] vram=24124 MiB, sm=82, tier=24G, budget=none, host_embed=false, ddtree=true, m_cap=4096, near=524288, low_sm=false`
+    - `/health`: `"version":"2.1.5"`, `"ready":true`, `"cublas":true`, `"draft_svd":true`, `vram_used_bytes=23631888384` (`~22,537 MiB`)
+    - Before(`v2.1.4`, `near=32768`) → After(`v2.1.5`, `near=524288`, `DS_BLOCK_KV=0`): `0/3`(3문항 전부 180s `504` 타임아웃) → **`3/3` 정답** (wall `37.4s` / `38.0s` / `39.4s`; prefill `2,423.7` / `2,386.2` / `1,256.3 tok/s`; `engine_round_ms` `30.2` / `28.7` / `29.1 ms`).
 - **A. `T>0`에서 도구 호출 에이전트가 "확인하겠습니다"만 말하고 멈춤** (`crates/ds-models/src/engine.rs`, `crates/ds-core/src/chat_template.rs`)
   - 1차 증거: 원시 토큰/원문(`DS_DEBUG_RAW_TOKENS=1`)과 호스트 전체 어휘 확률(`DS_DEBUG_STRUCT_PROBS=1`)에서, `to=commentary` 안내문이나 `to=self` 사고 **직후 `<|eot|>`(200008)** 가 뽑혀 턴이 끝남(예: 안내문 직후 `p_eot=0.82`, 사고 직후 `0.96`). 공식 템플릿은 이 두 수신자의 메시지를 항상 `<|eom|>`으로 닫고 다음 메시지를 잇는다(`end_turn=false`). `T=0`은 argmax가 `<|eom|>`을 고르는 경우가 많아 가려지고, `T>0`은 이 꼬리가 뽑힌다.
   - 샘플러 자체는 정상: 같은 시나리오에서 호스트 전체 어휘 기준 샘플러와 GPU Top-K/Top-P 샘플러의 조기 중단이 12회 중 5회/5회로 구분되지 않음(`top_k=0` → 상위 64 절단 차이도 영향 없음). AR/선형 체인/DDTree 모두 동일하게 발생.
@@ -19,9 +27,12 @@
 - **B. `DS_FA2_SPARSE_TOPK=0` 장문(70K~90K) 질의 실패** — 코드 결함이 아닌 구성/성능 한계로 규명, **기동 경고 추가**
   - 정확도는 Near(`DS_KV_RESIDENT`≥프롬프트)에서 9/9(Dense/Sparse 160 모두). 기본값 `DS_KV_RESIDENT=32768`이면 32K 초과 프리필이 Far KV를 PCIe로 전량 읽어 처리량이 급락(20K `3,004` → 64K `891 tok/s`)하고 90K는 기본 `DS_REQUEST_TIMEOUT_SECS=180`을 넘겨 `504`가 된다(70K/80K 6개 성공 + 90K 3개 실패 = "9개 중 6개").
   - 별도 관찰: `DS_BLOCK_KV=1`(기본) 연속 질의에서 70K 1문항이 토큰 1개 누락(`DPCF-66131`→`DPC-66131`). 같은 문항이 `DS_BLOCK_KV=0`에서는 정답. 블록 KV 조립은 문맥이 달라진 블록을 재사용하는 근사 설계라 기본값 변경은 보류(팀장 결정 필요).
-  - 수정: `DS_FA2_SPARSE_TOPK=0`이고 `DS_MAX_PROMPT_TOKENS > DS_KV_RESIDENT`이면 `[far-prefill] 경고:`로 원인과 대처(`DS_KV_RESIDENT` 상향·타임아웃 상향·`DS_FA2_SPARSE_TOPK=64`)를 출력.
+  - 수정: `DS_FA2_SPARSE_TOPK=0`이고 `DS_MAX_PROMPT_TOKENS > DS_KV_RESIDENT`이면 `[far-prefill] 경고:`로 원인과 대처(`DS_KV_RESIDENT` 상향·타임아웃 상향·`DS_FA2_SPARSE_TOPK=64`)를 출력. `v2.1.5`의 24GB+ 자동 `524288`/`262144` 주입으로 24GB 카드는 별도 설정 없이 90K+ 구간을 Near로 처리합니다.
 - **C. `lmhead_svd512.bin` 누락이 조용히 폴백** (`crates/ds-cuda/src/fitq_weights.rs`, `crates/ds-server/src/main.rs`)
   - `DS_SPEC_DECODE=1`인데 SVD 헤드 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`(속도 영향 `~125 → ~70 tok/s`·내려받기 안내)를 출력, 읽기 실패/형식 불일치도 경고. `/health`에 `"draft_svd": true|false` 추가, README 체크리스트 4번 추가.
+
+### 문서 (Docs)
+- **README 최적 기동 가이드 개편**: 기존 「시스템 사양별 권장 기동 가이드」를 **「운영 OS · 상태 × GPU VRAM (`24GB` / `16GB` / `12GB`) 최적 기동 가이드」**로 정비해 Linux 헤드리스/Docker, Linux 데스크톱·모니터 연결, Windows 11 WDDM별 `DS_MAX_CONTEXT`·`DS_KV_RESIDENT`·`DS_VRAM_BUDGET_MIB`·`DS_RAM_KV_CACHE_MIB` 복사-붙여넣기 값을 제시했습니다. 자동 감지 기본값 요약표(`24G`: 가용 VRAM `>= 23000 MiB` → `524288`, 미만 → `262144`)과 정확도 우선 옵션(`DS_FA2_SPARSE_TOPK=0`+`DS_KV_RESIDENT`, `DS_BLOCK_KV=0`, `DS_EOM_GUARD`) 안내를 추가했습니다.
 
 ### 추가 (Added)
 - 진단 환경변수 `DS_DEBUG_RAW_TOKENS=1`(요청별 확정 토큰 ID·원문), `DS_DEBUG_STRUCT_PROBS=1`(호스트 샘플링 경로의 `<|eom|>/<|eot|>/<|start|>` 확률).
