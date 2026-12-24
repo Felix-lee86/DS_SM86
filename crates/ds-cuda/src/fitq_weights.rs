@@ -321,6 +321,25 @@ pub struct FitqLmHeadSvd<'a> {
     pub vram_bytes: u64,
 }
 
+/// `DS_SPEC_DECODE`가 켜져 드래프터가 실제로 쓰이는지(`ds-models`의 해석과 동일: `1`/`true`/`on`).
+fn spec_decode_env_on() -> bool {
+    matches!(
+        std::env::var("DS_SPEC_DECODE").ok().as_deref().map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+    )
+}
+
+/// 드래프터 SVD LM-Head(`lmhead_svd512.bin`/`384.bin`) 누락 경고문. 속도 영향과 내려받기 안내를 포함한다.
+pub fn lm_head_svd_missing_message(dir: &std::path::Path) -> String {
+    format!(
+        "[fitq-svd] 경고: 드래프터 SVD LM-Head 파일이 없어 원본 LM-Head로 폴백합니다 \
+         ({d}/lmhead_svd512.bin, lmhead_svd384.bin 모두 없음). 한국어 디코드가 약 125 → 70 tok/s로 느려집니다. \
+         https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.0.0 에서 lmhead_svd512.bin(97,754,688 B)을 받아 \
+         모델 폴더에 두거나 DS_DRAFT_SVD_PATH로 지정한 뒤 재기동하고, /health의 \"draft_svd\": true를 확인하세요.",
+        d = dir.display()
+    )
+}
+
 fn load_lm_head_svd<'a>(
     driver: &'a CudaDriver,
     context: CUcontext,
@@ -344,13 +363,29 @@ fn load_lm_head_svd<'a>(
         } else if p384.is_file() {
             p384
         } else {
+            if spec_decode_env_on() {
+                eprintln!("{}", lm_head_svd_missing_message(dir));
+            }
             return None;
         }
     };
-    let bytes = std::fs::read(&candidate).ok()?;
+    let bytes = match std::fs::read(&candidate) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!(
+                "[fitq-svd] 경고: SVD LM-Head 파일을 읽지 못해 원본 LM-Head로 폴백합니다: {} ({err})",
+                candidate.display()
+            );
+            return None;
+        }
+    };
     let is_v2 = bytes.len() >= 64 && &bytes[0..8] == b"DS86SVD2";
     let is_v1 = bytes.len() >= 64 && &bytes[0..8] == b"DS86SVD1";
     if !is_v2 && !is_v1 {
+        eprintln!(
+            "[fitq-svd] 경고: SVD LM-Head 파일 형식(DS86SVD1/2)이 아니어서 무시합니다: {}",
+            candidate.display()
+        );
         return None;
     }
     let vocab = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
@@ -859,7 +894,7 @@ fn low_sm_cap(n: u32, splits: u32) -> u32 {
 
 #[cfg(test)]
 mod low_sm_tests {
-    use super::low_sm_cap_for;
+    use super::{lm_head_svd_missing_message, low_sm_cap_for};
 
     #[test]
     fn low_sm_caps_splitws() {
@@ -869,5 +904,16 @@ mod low_sm_tests {
         assert_eq!(low_sm_cap_for(true, 6656, 3), 2);
         assert_eq!(low_sm_cap_for(true, 6656, 1), 1);
         assert_eq!(low_sm_cap_for(true, 256, 13), 6);
+    }
+
+    #[test]
+    fn svd_missing_message_has_speed_impact_and_download_guide() {
+        let msg = lm_head_svd_missing_message(std::path::Path::new("/m/model"));
+        assert!(msg.contains("lmhead_svd512.bin"));
+        assert!(msg.contains("125 → 70 tok/s"));
+        assert!(msg.contains("releases/tag/v2.0.0"));
+        assert!(msg.contains("DS_DRAFT_SVD_PATH"));
+        assert!(msg.contains("\"draft_svd\": true"));
+        assert!(msg.contains("/m/model"));
     }
 }

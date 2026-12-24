@@ -5,9 +5,11 @@
 //!   OpenAI `tool_calls`로 변환한다(`parse_atem_calls`).
 //!
 //! 공식 템플릿의 `tojson`은 `json.dumps(ensure_ascii=False)`(구분자 `", "`/`": "`)이므로
-//! `py_json`이 같은 문자열을 만든다. 키 순서는 `serde_json`의 `preserve_order`로 보존한다.
+//! `py_json`이 같은 문자열을 만든다. 키 순서는 `ordered_json::OJson`(요청 원문 순서 보존)으로 맞춘다.
+//! `serde_json::Value`는 키를 알파벳순으로 정렬하므로, 원문 순서가 없을 때만 알파벳순으로 폴백한다.
 
 use crate::error::{EngineError, Result};
+use crate::ordered_json::OJson;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,38 +39,10 @@ pub fn esc_attr(value: &str) -> String {
 }
 
 /// Python `json.dumps(value, ensure_ascii=False)`와 같은 직렬화(구분자 `", "`, `": "`).
+///
+/// `Value`는 키가 알파벳순이다. 클라이언트 원문 순서가 필요하면 `OJson::py_json`을 쓴다.
 pub fn py_json(value: &Value) -> String {
-    let mut out = String::new();
-    write_py_json(value, &mut out);
-    out
-}
-
-fn write_py_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_py_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&serde_json::to_string(key).unwrap_or_default());
-                out.push_str(": ");
-                write_py_json(item, out);
-            }
-            out.push('}');
-        }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
-    }
+    OJson::from_value(value).py_json()
 }
 
 fn json_str(s: &str) -> String {
@@ -91,7 +65,7 @@ fn fn_name(tool: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn fn_line(name: &str, func: &Value, deferred: bool) -> String {
+fn fn_line(name: &str, func: &Value, deferred: bool, ordered: Option<&OJson>) -> String {
     let desc = func
         .get("description")
         .and_then(Value::as_str)
@@ -100,16 +74,22 @@ fn fn_line(name: &str, func: &Value, deferred: bool) -> String {
         let description = format!("{desc} [deferred: use tool_search to load full schema]");
         return format!("\n{{\"name\": {}, \"description\": {}, \"defer_loading\": true}}", esc(&json_str(name)), esc(&json_str(&description)));
     }
+    // 원문 순서가 있으면(같은 도구로 확인된 경우) `parameters`를 그 순서대로 렌더링한다.
+    let ordered_params = ordered
+        .map(|o| o.get("function").unwrap_or(o))
+        .and_then(|o| o.get("parameters"))
+        .filter(|p| p.as_object().is_some_and(|m| !m.is_empty()));
     let params = match func.get("parameters") {
         Some(Value::Object(map)) if !map.is_empty() => {
-            if map.contains_key("additionalProperties") {
-                py_json(&Value::Object(map.clone()))
-            } else {
-                let mut s = py_json(&Value::Object(map.clone()));
+            let mut s = match ordered_params {
+                Some(p) if p.to_value() == Value::Object(map.clone()) => p.py_json(),
+                _ => py_json(&Value::Object(map.clone())),
+            };
+            if !map.contains_key("additionalProperties") {
                 s.pop();
                 s.push_str(", \"additionalProperties\": false}");
-                s
             }
+            s
         }
         Some(v) if !v.is_object() && !v.is_null() => py_json(v),
         _ => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
@@ -125,10 +105,16 @@ fn fn_line(name: &str, func: &Value, deferred: bool) -> String {
 
 /// 시스템 프롬프트의 도구 정의 절(`render_tool_defs`).
 pub fn render_tool_defs(tools: &[Value]) -> String {
+    render_tool_defs_ordered(tools, &[])
+}
+
+/// `render_tool_defs`와 같되, `ordered[i]`가 `tools[i]`와 같은 도구이면 스키마 키를 원문 순서로 렌더링한다.
+pub fn render_tool_defs_ordered(tools: &[Value], ordered: &[OJson]) -> String {
     let mut meta = String::new();
     let mut fns = String::new();
     let mut loose = false;
-    for tool in tools {
+    for (tool_idx, tool) in tools.iter().enumerate() {
+        let ordered_tool = ordered.get(tool_idx).filter(|o| o.to_value() == *tool);
         if is_namespace(tool) {
             let ns_name = tool.get("name").and_then(Value::as_str).unwrap_or("");
             let ns_desc = tool.get("description").and_then(Value::as_str).unwrap_or("");
@@ -147,12 +133,14 @@ pub fn render_tool_defs(tools: &[Value]) -> String {
                 .unwrap_or(&[]);
             let any_eager = members.iter().any(|m| function_of(m).get("defer_loading") == Some(&Value::Bool(false)));
             let any_deferred = members.iter().any(|m| function_of(m).get("defer_loading") != Some(&Value::Bool(false)));
-            for member in members {
+            let ordered_members = ordered_tool.and_then(|o| o.get("tools")).and_then(OJson::as_array);
+            for (member_idx, member) in members.iter().enumerate() {
+                let ordered_member = ordered_members.and_then(|m| m.get(member_idx));
                 let func = function_of(member);
                 let full = format!("{ns_name}.{}", fn_name(member));
                 let eager = any_eager && any_deferred && func.get("defer_loading") == Some(&Value::Bool(false));
                 if !deferred || eager {
-                    fns.push_str(&fn_line(&full, func, !eager && func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)));
+                    fns.push_str(&fn_line(&full, func, !eager && func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false), ordered_member));
                 }
             }
         } else {
@@ -161,7 +149,7 @@ pub fn render_tool_defs(tools: &[Value]) -> String {
                 loose = true;
             }
             let func = function_of(tool);
-            fns.push_str(&fn_line(fn_name(tool), func, func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)));
+            fns.push_str(&fn_line(fn_name(tool), func, func.get("defer_loading").and_then(Value::as_bool).unwrap_or(false), ordered_tool));
         }
     }
     let mut out = String::new();
@@ -224,7 +212,14 @@ pub fn render_valid_recipients(tools: &[Value]) -> String {
 }
 
 /// 이전 턴 assistant `tool_calls` 1건을 `<atem:function_calls>` 블록으로 렌더링한다.
+///
+/// `Value` 인자는 키가 알파벳순이므로 원문 순서가 필요하면 `render_atem_ordered`를 쓴다.
 pub fn render_atem(name: &str, arguments: &Value) -> Result<String> {
+    render_atem_ordered(name, &OJson::from_value(arguments))
+}
+
+/// `render_atem`의 원문 키 순서 보존 버전(공식 템플릿은 `args.items()` 순서대로 렌더링한다).
+pub fn render_atem_ordered(name: &str, arguments: &OJson) -> Result<String> {
     let Some(args) = arguments.as_object() else {
         return Err(EngineError::InvalidConfig(
             "tool_call.function.arguments는 JSON 객체여야 합니다".into(),
@@ -238,17 +233,47 @@ pub fn render_atem(name: &str, arguments: &Value) -> Result<String> {
         out.push_str(&esc_attr(key));
         out.push_str("\">");
         match value {
-            Value::Bool(true) => out.push_str("true"),
-            Value::Bool(false) => out.push_str("false"),
-            Value::Null => out.push_str("null"),
-            Value::Object(_) | Value::Array(_) => out.push_str(&esc(&py_json(value))),
-            Value::String(s) => out.push_str(&esc(s)),
-            Value::Number(n) => out.push_str(&esc(&n.to_string())),
+            OJson::Bool(true) => out.push_str("true"),
+            OJson::Bool(false) => out.push_str("false"),
+            OJson::Null => out.push_str("null"),
+            OJson::Obj(_) | OJson::Arr(_) => out.push_str(&esc(&value.py_json())),
+            OJson::Str(s) => out.push_str(&esc(s)),
+            OJson::Num(n) => out.push_str(&esc(n)),
         }
         out.push_str("</atem:parameter>\n");
     }
     out.push_str("</atem:invoke>\n</atem:function_calls>");
     Ok(out)
+}
+
+/// 요청 본문에서 `tools` 원문(키 순서 보존)을 읽어, 파싱된 `tools`와 같은 도구끼리 정렬해 돌려준다.
+///
+/// 같은 도구를 찾지 못하면 그 자리는 `OJson::Null`(= 알파벳순 폴백)이다. `tools`가 비면 본문을 읽지 않는다.
+pub fn ordered_tools_from_body(body: &str, tools: &[Value]) -> Vec<OJson> {
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let raw = OJson::parse(body);
+    let Some(raw_tools) = raw.as_ref().and_then(|r| r.get("tools")).and_then(OJson::as_array) else {
+        return Vec::new();
+    };
+    let mut used = vec![false; raw_tools.len()];
+    tools
+        .iter()
+        .map(|tool| {
+            let hit = raw_tools
+                .iter()
+                .enumerate()
+                .find(|(i, r)| !used[*i] && r.to_value() == *tool);
+            match hit {
+                Some((i, r)) => {
+                    used[i] = true;
+                    r.clone()
+                }
+                None => OJson::Null,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -519,5 +544,54 @@ mod tests {
             &hints,
         );
         assert_eq!(calls[0].arguments, json!({"zip":"12345"}));
+    }
+
+    const ORDERED_BODY: &str = r#"{"tools":[{"type":"function","function":{"name":"read_file","description":"d","parameters":{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"string"}},"required":["path"]}}}]}"#;
+
+    fn ordered_fixture() -> (Vec<Value>, Vec<OJson>) {
+        let tools: Vec<Value> = serde_json::from_str::<Value>(ORDERED_BODY).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let ordered = ordered_tools_from_body(ORDERED_BODY, &tools);
+        (tools, ordered)
+    }
+
+    #[test]
+    fn tool_schema_keeps_request_key_order_like_official_tojson() {
+        let (tools, ordered) = ordered_fixture();
+        let defs = render_tool_defs_ordered(&tools, &ordered);
+        assert!(
+            defs.contains("\"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"mode\": {\"type\": \"string\"}}, \"required\": [\"path\"], \"additionalProperties\": false}"),
+            "{defs}"
+        );
+        // 원문 순서가 없으면 `Value`의 알파벳순으로 폴백한다(기존 동작).
+        let fallback = render_tool_defs(&tools);
+        assert!(fallback.contains("\"parameters\": {\"properties\": {\"mode\""), "{fallback}");
+    }
+
+    #[test]
+    fn mismatched_ordered_tool_is_ignored() {
+        let (tools, _) = ordered_fixture();
+        // 다른 도구의 순서본(또는 Null)은 스키마가 달라 쓰지 않고 알파벳순으로 폴백한다.
+        let other = OJson::parse(r#"{"type":"function","function":{"name":"x","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}"#).unwrap();
+        assert_eq!(render_tool_defs_ordered(&tools, &[other]), render_tool_defs(&tools));
+        assert_eq!(render_tool_defs_ordered(&tools, &[OJson::Null]), render_tool_defs(&tools));
+        assert!(ordered_tools_from_body("{\"messages\":[]}", &tools).is_empty());
+        assert!(ordered_tools_from_body("not json", &tools).is_empty());
+    }
+
+    #[test]
+    fn history_tool_call_arguments_keep_order() {
+        let args = OJson::parse(r#"{"path":"a.txt","limit":5,"opts":{"z":1,"a":[3,2]}}"#).unwrap();
+        let block = render_atem_ordered("read_file", &args).unwrap();
+        let p = block.find("name=\"path\"").unwrap();
+        let l = block.find("name=\"limit\"").unwrap();
+        let o = block.find("name=\"opts\"").unwrap();
+        assert!(p < l && l < o, "{block}");
+        assert!(block.contains("{\"z\": 1, \"a\": [3, 2]}"), "{block}");
+        // `Value` 경로는 기존처럼 알파벳순이다.
+        let sorted = render_atem("read_file", &args.to_value()).unwrap();
+        assert!(sorted.find("name=\"limit\"").unwrap() < sorted.find("name=\"path\"").unwrap());
     }
 }

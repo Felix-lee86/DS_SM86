@@ -1,34 +1,21 @@
-# HANDOFF (2026-12-24 · v2.1.4 패치 릴리스)
+# HANDOFF (2026-12-24 · 커뮤니티 리포트 3건 · 브랜치 `fix/glimmer-community-reports`, `main` 미병합)
 
 ## 현재 상태
-- `v2.1.4` 패치: 이슈 `#3` (`tokenizer.json` 경로 사전 토큰화 정규식 누락) 버그픽스 완료.
-- `crates/ds-core/src/tokenizer.rs`: `extract_split_regex(pre_tokenizer)`로 `Sequence` 첫 `Split` 또는 단일 `Split`의 `pattern.Regex`를 추출. `\s+(?!\S)|\s+`는 기존 `muse_pretokenize` 꼬리 공백 분리로 처리하고 `muse_pattern`에 설정. 정규식 없는 JSON·일반 Split은 기존 폴백 유지. `ignore_merges` 완전 일치 토큰 우선도 함께 복원.
-- 단위 테스트 2종 추가(Sequence/단일 Split 사전 토큰화, 정규식 없는 폴백).
-- `Cargo.toml`/`Cargo.lock` 4크레이트 `2.1.4`, `CHANGELOG.md` `[2.1.4]`, `README.md` 버전·패치 요약 갱신.
-- 로컬 `cargo test --workspace --offline --quiet`: **365 passed, 1 ignored, 경고 0**.
-- 서버 `/projects/DS_SM86`: `main` ff 갱신 후 CPU 전용(`CUDA_VISIBLE_DEVICES=""`) `ds-server` 릴리스 빌드·경고 0.
+- 기준 `origin/main` `5250de7`(v2.1.4). 코드 수정 완료·로컬 `cargo test --workspace --offline` 374 통과(경고 0), 서버 release 빌드 경고 0. 버전 범프·태그 없음(`CHANGELOG [Unreleased]`).
+- **A (T>0에서 "확인하겠습니다"만 말하고 멈춤)**: 원인 = `to=commentary`/`to=self` 직후 모델이 `<|eot|>`를 뽑음(호스트 전체 어휘 확률 `p_eot` 0.82~0.96). 수정 = 엔진 형식 가드(`<|eot|>`→`<|eom|>` 이어 쓰기, `DS_EOM_GUARD=0`으로 끔). 부가 수정 = 도구 스키마·이력 인자 키 순서 보존(`ordered_json.rs`, 공식 jinja와 바이트 일치).
+- **B (`DS_FA2_SPARSE_TOPK=0` 70~90K)**: 코드 결함 아님. `DS_KV_RESIDENT=32768`이면 Far 프리필 PCIe 전량 읽기로 64K `891 tok/s`, 90K는 180s 타임아웃 504. 기동 경고(`[far-prefill]`)+README만 추가. `DS_BLOCK_KV=1`은 1/9 토큰 누락(근사 조립) — 기본값 변경 보류.
+- **C**: `[fitq-svd] 경고:` + `/health` `draft_svd` + README 체크리스트 4번.
 
 ## 확정된 결정
-- SemVer 패치 규칙 `v2.1.3 → v2.1.4`. 외부 크레이트 추가 없음(`--offline` 유지).
-- `pre_tokenizer` `Split` 정규식은 마지막 공백 전방 탐색 `\s+(?!\S)|\s+` 포함 시에만 `muse_pattern`으로 활성화(하위 호환).
-- 작업 순서: `origin/main`(`ef32e20`) 기준 `fix/tokenizer-json-pretokenizer` → `main` fast-forward.
-- GPU0/GPU1/`:8096`·docker·CUDA 커널 무접촉. 원본 `16이면`·기존 보존 브랜치 무접촉.
-
-## 실측 — Before(`v2.1.3` `ef32e20`) vs After(`v2.1.4`) vs HF `tokenizers` 0.22.2
-서버 CPU 전용, `Muse-Glimmer-1.5-30B-FITQ-t4/tokenizer.json`, `add_special_tokens=False`.
-
-| 케이스 | 공식 HF | Before | After | After ID 일치 |
-|---|---:|---:|---:|---|
-| 들여쓴 파이썬 코드 | 200 | 230 | 200 | 100% (200/200) |
-| 연속 줄바꿈 | 120 | 160 | 120 | 100% (120/120) |
-| 기호 많은 코드 | 180 | 210 | 180 | 100% (180/180) |
-| `snake_case` 이름 | 71 | 121 | 71 | 100% (71/71) |
-| 한/영/탭 혼합 다중 턴 채팅 | 630 | 690 | 630 | 100% (630/630) |
-| 대형 소스 `tokenizer.rs` 전체 | 17,349 | 21,423 | 17,349 | 100% (17,349/17,349) |
+- 새 크레이트 금지 → `serde_json preserve_order`(Cargo.lock에 `foldhash` 추가됨) 폐기, 자체 `OJson` 파서 사용.
+- 가드는 `to=self`/`to=commentary` 직후에만 적용, 요청당 최대 8회. 도구 호출·`to=user`의 `<|eot|>`는 정상 종료.
 
 ## 실패한 시도 (재시도 금지)
-- Windows에서 생성한 테스트 케이스의 `\r\n`이 Rust 원문과 HF Python 텍스트 모드에서 다르게 읽혀 초기 비교 오차 발생 → 원격 케이스를 LF로 정규화 후 재측정(코드 문제 아님).
+- `preserve_order` feature(새 크레이트 필요, 서버 offline 레지스트리에 `foldhash` 없음).
+- Far 희소 디코드를 `DS_FA2_SPARSE_TOPK`에서 분리(`muse_gpu_exec.rs`): 병목은 프리필이라 이득 없어 되돌림.
+- 키 순서만 고쳐서는 문제 A 개선 없음(T=1 4→7/36 잡음 수준). 형식 가드가 효과(7→16/36).
+- AR(M=1) 반복 매트릭스: 느려서 중단(T=0 4096토큰 루프).
 
 ## 다음 할 일
-- `v2.1.4` annotated 태그·GitHub Release 게시, 이슈 `#3` 답글 게시(제보자 확인 전 close 금지).
-- 로컬 임시 worktree `C:\Users\ktit6\projects\DS_SM86_wt_v214`·브랜치 `fix/tokenizer-json-pretokenizer` 삭제.
+- 팀장 검수 후 `v2.1.5` 릴리스(버전·태그·README 요약). `DS_BLOCK_KV` 기본값/Far 프리필 개선은 별도 결정.
+- 측정 스크립트: `scripts/agentic_sampling_bench.py`, `scripts/needle_9q.py`.

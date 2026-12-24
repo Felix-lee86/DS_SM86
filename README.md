@@ -53,6 +53,7 @@
    docker run -e LD_LIBRARY_PATH=/usr/local/cuda/lib64 ... strata-opt:sm86
    ```
 3. 기동 로그에서 `[cublas] 활성: <경로>`를 확인합니다. 실패 시 `[cublas] 경고: libcublas.so.12 로드 실패 → 프리필 저속 폴백`과 함께 `DS_CUBLAS_PATH` 설정 가이드가 출력됩니다.
+4. **투기 디코드(`DS_SPEC_DECODE=1`)를 쓴다면 `/health`에서 `"draft_svd": true`도 확인**합니다. `false`면 모델 폴더에 `lmhead_svd512.bin`이 없어 드래프터가 원본 LM-Head로 폴백한 것으로, 한국어 디코드가 약 `125 → 70 tok/s`로 느려집니다(기동 로그에 `[fitq-svd] 경고:`가 출력됨). 아래 모델 파일 표의 `lmhead_svd512.bin`을 모델 폴더에 두고 재기동하세요.
 
 ---
 
@@ -289,8 +290,10 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
 | `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
-| `DS_DRAFT_SVD_HEAD` | `0` | SVD-512 드래프터 LM-Head 활성 (`1`) |
-| `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) |
+| `DS_DRAFT_SVD_HEAD` | `1`(파일 있으면 자동) | SVD 드래프터 LM-Head. 모델 폴더의 `lmhead_svd512.bin`(없으면 `384`)을 적재하며 `0`이면 끈다. **`DS_SPEC_DECODE=1`인데 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`가 나오고 `/health`의 `draft_svd`가 `false`**(한국어 디코드 `~125 → ~70 tok/s`) |
+| `DS_EOM_GUARD` | `1` | Glimmer 형식 가드. `to=self`/`to=commentary` 메시지 직후의 `<|eot|>`(학습 형식에 없는 턴 종료)를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성한다(`0`이면 끔, A/B 측정용). 한 요청당 최대 8회 |
+| `DS_DEBUG_RAW_TOKENS` | `0` | `1`이면 요청마다 확정 토큰 ID 전량과 구조 토큰 포함 원문을 stderr에 `[raw-out]` 한 줄로 남긴다(진단용) |
+| `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) — **`0`이고 프롬프트가 `DS_KV_RESIDENT`(기본 `32768`)를 넘으면 Far KV를 PCIe로 전량 읽어 프리필이 급락(64K `~891 tok/s`)하고 90K는 기본 요청 타임아웃(180s)을 넘길 수 있음**(기동 시 `[far-prefill] 경고:` 출력). 장문 Dense 정독은 `DS_KV_RESIDENT`를 프롬프트 길이 이상(24GB는 `131072`까지 실측)으로 올리세요 |
 | `DS_FA2_RAD_ALPHA` | `0.25` | 프리필 스파스 스크리닝의 `\|q\|·K_rad` 가중치(0.0..=2.0); 헤드별 Top-K 라운드로빈 합집합 선택 |
 | `DS_NEAR_SPARSE` | `1` | Near VRAM 직접 희소 디코딩 활성화; `DS_FA2_SPARSE_TOPK=0`인 완전 Dense 프리필과 독립 동작 |
 | `DS_DECODE_SPARSE_TOPK` / `DS_DECODE_RAD_ALPHA` | `160` / `0.25` | 1M Far 오프로딩 디코드 Per-Head Fair Top-K 및 `K_rad` 가중치 |

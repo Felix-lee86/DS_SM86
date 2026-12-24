@@ -11,6 +11,7 @@ pub mod glimmer_tools;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
+pub mod ordered_json;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;
@@ -39,7 +40,8 @@ pub use sampler::{
     VerifyResult,
 };
 pub use chat_template::{
-    ChannelDelta, MuseGlimmerOutputParser, OutputChannel, ReasoningEffort,
+    eot_is_invalid_turn_end, last_message_recipient, ChannelDelta, MuseGlimmerOutputParser,
+    OutputChannel, ReasoningEffort,
 };
 pub use tokenizer::{
     ChatImage, ChatMessage, IMAGE_MARKER, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,

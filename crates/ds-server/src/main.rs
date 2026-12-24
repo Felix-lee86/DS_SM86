@@ -175,6 +175,7 @@ struct ServerInner {
     vram_weights_bytes: u64,
     /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 로드 여부.
     cublas_available: bool,
+    draft_svd_loaded: bool,
     /// GPU 초기화/가중치 적재 실패 원문.
     gpu_error: Option<String>,
     /// 실모델(.fitq) 경로가 지정됐는데 GPU 적재에 실패한 상태(가짜 정상 서버 방지).
@@ -240,6 +241,7 @@ impl AppState {
         let weights_loaded = engine.weights_loaded();
         let vram_weights_bytes = engine.vram_weights_bytes();
         let cublas_available = engine.cublas_available();
+        let draft_svd_loaded = engine.draft_svd_loaded();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
         let degraded = is_fitq_model_path(cfg.model_path.as_deref())
             && !weights_loaded
@@ -259,6 +261,7 @@ impl AppState {
                 weights_loaded,
                 vram_weights_bytes,
                 cublas_available,
+                draft_svd_loaded,
                 gpu_error,
                 degraded,
                 vision_max_tokens,
@@ -840,6 +843,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "weights_loaded": state.inner.weights_loaded,
         "vram_weights_bytes": state.inner.vram_weights_bytes,
         "cublas": state.inner.cublas_available,
+        "draft_svd": state.inner.draft_svd_loaded,
         "gpu_name": gpu.as_ref().map(|g| g.name.clone()),
         "gpu_error": state.inner.gpu_error,
         "vram_total_bytes": gpu.as_ref().map(|g| g.total_bytes),
@@ -1066,6 +1070,38 @@ fn parse_messages(
     Ok(out)
 }
 
+/// `DS_FA2_SPARSE_TOPK=0`(프리필 전부 읽기)인데 허용 프롬프트가 Near(`DS_KV_RESIDENT`)를 넘으면 경고문을 만든다.
+///
+/// Near를 넘는 구간의 프리필 어텐션은 Far KV를 PCIe로 전량 읽어 처리량이 급락한다
+/// (RTX 3090 실측: 20K `3,004 tok/s` → 64K `891 tok/s`, 90K는 기본 요청 타임아웃 180초 초과 `504`).
+fn far_prefill_warning(
+    kv_resident: usize,
+    max_prompt_tokens: usize,
+    fa2_sparse_topk: Option<&str>,
+) -> Option<String> {
+    let dense = fa2_sparse_topk.and_then(|v| v.trim().parse::<i32>().ok()) == Some(0);
+    (dense && max_prompt_tokens > kv_resident).then(|| {
+        format!(
+            "[far-prefill] 경고: DS_FA2_SPARSE_TOPK=0(프리필 전부 읽기)인데 DS_KV_RESIDENT={kv_resident} < DS_MAX_PROMPT_TOKENS={max_prompt_tokens}입니다. \
+             {kv_resident} 토큰을 넘는 프리필은 Far KV를 PCIe로 전량 읽어 처리량이 급락해(64K에서 약 891 tok/s) 90K 요청이 DS_REQUEST_TIMEOUT_SECS(기본 180) 안에 끝나지 않을 수 있습니다. \
+             DS_KV_RESIDENT를 프롬프트 길이 이상으로 올리거나(24GB는 131072까지 실측), DS_REQUEST_TIMEOUT_SECS를 늘리거나, DS_FA2_SPARSE_TOPK=64를 사용하세요."
+        )
+    })
+}
+
+/// 요청 원문의 `tools` 키 순서를 첫 메시지에 붙인다(공식 템플릿 `tojson`의 순서 보존 재현).
+///
+/// `serde_json::Value`는 키를 알파벳순으로 정렬하므로, 이를 그대로 렌더링하면 도구 스키마의
+/// `type`/`properties`/`required` 순서가 학습 분포와 달라진다. 도구가 없으면 본문을 다시 읽지 않는다.
+fn attach_ordered_tools(messages: &mut [ChatMessage], body: &[u8]) {
+    if let Some(first) = messages.first_mut() {
+        if !first.tools.is_empty() {
+            let text = std::str::from_utf8(body).unwrap_or("");
+            first.tools_ordered = ds_core::glimmer_tools::ordered_tools_from_body(text, &first.tools);
+        }
+    }
+}
+
 /// `reasoning_effort`(none|low|medium|high)와 `enable_thinking`(bool)을 해석한다.
 ///
 /// `enable_thinking: true`만 지정된 경우 기본 `medium` 수준으로 활성화한다.
@@ -1253,10 +1289,11 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    attach_ordered_tools(&mut messages, &body);
     let reasoning = match parse_reasoning_effort(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1412,10 +1449,11 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    attach_ordered_tools(&mut messages, &body);
     let max_tokens = match parse_max_tokens(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1728,6 +1766,13 @@ fn load_engine(
                 .unwrap_or(false)
         });
     let tokenizer = load_tokenizer(cfg)?;
+    if let Some(msg) = far_prefill_warning(
+        cfg.kv_resident,
+        env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
+        std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
+    ) {
+        eprintln!("{msg}");
+    }
     let pack = PackHeader {
         magic: *b"FITQFILE",
         format_version: 1,
@@ -3000,5 +3045,14 @@ mod tests {
             let res = request(addr, &post_req("/v1/messages", body)).await;
             assert!(res.starts_with("HTTP/1.1 400"), "body={body} res={res}");
         }
+    }
+
+    #[test]
+    fn far_prefill_warning_only_when_dense_prefill_exceeds_near() {
+        let w = far_prefill_warning(32_768, 131_072, Some("0")).expect("경고");
+        assert!(w.contains("DS_KV_RESIDENT=32768") && w.contains("891 tok/s"));
+        assert!(far_prefill_warning(131_072, 131_072, Some("0")).is_none());
+        assert!(far_prefill_warning(32_768, 131_072, Some("64")).is_none());
+        assert!(far_prefill_warning(32_768, 131_072, None).is_none());
     }
 }

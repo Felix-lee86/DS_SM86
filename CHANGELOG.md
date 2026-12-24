@@ -8,6 +8,25 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [Unreleased] — 커뮤니티 리포트 3건 (브랜치 `fix/glimmer-community-reports`)
+
+### 수정 (Fixed)
+- **A. `T>0`에서 도구 호출 에이전트가 "확인하겠습니다"만 말하고 멈춤** (`crates/ds-models/src/engine.rs`, `crates/ds-core/src/chat_template.rs`)
+  - 1차 증거: 원시 토큰/원문(`DS_DEBUG_RAW_TOKENS=1`)과 호스트 전체 어휘 확률(`DS_DEBUG_STRUCT_PROBS=1`)에서, `to=commentary` 안내문이나 `to=self` 사고 **직후 `<|eot|>`(200008)** 가 뽑혀 턴이 끝남(예: 안내문 직후 `p_eot=0.82`, 사고 직후 `0.96`). 공식 템플릿은 이 두 수신자의 메시지를 항상 `<|eom|>`으로 닫고 다음 메시지를 잇는다(`end_turn=false`). `T=0`은 argmax가 `<|eom|>`을 고르는 경우가 많아 가려지고, `T>0`은 이 꼬리가 뽑힌다.
+  - 샘플러 자체는 정상: 같은 시나리오에서 호스트 전체 어휘 기준 샘플러와 GPU Top-K/Top-P 샘플러의 조기 중단이 12회 중 5회/5회로 구분되지 않음(`top_k=0` → 상위 64 절단 차이도 영향 없음). AR/선형 체인/DDTree 모두 동일하게 발생.
+  - 수정: 형식 가드. `to=self`/`to=commentary` 직후 `<|eot|>`는 확정하지 않고 `<|eom|>`으로 바꿔 **같은 요청 안에서 이어 생성**(Prefix 캐시 LCP로 KV 재사용, 요청당 최대 8회, `DS_EOM_GUARD=0`으로 끔). 도구 호출·`to=user` 최종 답변의 `<|eot|>`는 그대로 종료.
+  - 별도 발견·수정: 도구 스키마 JSON 키가 `serde_json` 기본 동작으로 **알파벳순**으로 렌더링되어 공식 템플릿(`tojson`, 요청 순서 유지)과 프롬프트가 달랐음(`"type"`이 `required` 뒤로 밀림). 새 크레이트 없이 키 순서 보존 파서(`ordered_json`)로 도구 스키마·이전 턴 도구 호출 인자를 요청 원문 순서대로 렌더링해 공식 jinja 렌더와 4개 케이스 바이트 일치.
+- **B. `DS_FA2_SPARSE_TOPK=0` 장문(70K~90K) 질의 실패** — 코드 결함이 아닌 구성/성능 한계로 규명, **기동 경고 추가**
+  - 정확도는 Near(`DS_KV_RESIDENT`≥프롬프트)에서 9/9(Dense/Sparse 160 모두). 기본값 `DS_KV_RESIDENT=32768`이면 32K 초과 프리필이 Far KV를 PCIe로 전량 읽어 처리량이 급락(20K `3,004` → 64K `891 tok/s`)하고 90K는 기본 `DS_REQUEST_TIMEOUT_SECS=180`을 넘겨 `504`가 된다(70K/80K 6개 성공 + 90K 3개 실패 = "9개 중 6개").
+  - 별도 관찰: `DS_BLOCK_KV=1`(기본) 연속 질의에서 70K 1문항이 토큰 1개 누락(`DPCF-66131`→`DPC-66131`). 같은 문항이 `DS_BLOCK_KV=0`에서는 정답. 블록 KV 조립은 문맥이 달라진 블록을 재사용하는 근사 설계라 기본값 변경은 보류(팀장 결정 필요).
+  - 수정: `DS_FA2_SPARSE_TOPK=0`이고 `DS_MAX_PROMPT_TOKENS > DS_KV_RESIDENT`이면 `[far-prefill] 경고:`로 원인과 대처(`DS_KV_RESIDENT` 상향·타임아웃 상향·`DS_FA2_SPARSE_TOPK=64`)를 출력.
+- **C. `lmhead_svd512.bin` 누락이 조용히 폴백** (`crates/ds-cuda/src/fitq_weights.rs`, `crates/ds-server/src/main.rs`)
+  - `DS_SPEC_DECODE=1`인데 SVD 헤드 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`(속도 영향 `~125 → ~70 tok/s`·내려받기 안내)를 출력, 읽기 실패/형식 불일치도 경고. `/health`에 `"draft_svd": true|false` 추가, README 체크리스트 4번 추가.
+
+### 추가 (Added)
+- 진단 환경변수 `DS_DEBUG_RAW_TOKENS=1`(요청별 확정 토큰 ID·원문), `DS_DEBUG_STRUCT_PROBS=1`(호스트 샘플링 경로의 `<|eom|>/<|eot|>/<|start|>` 확률).
+- 측정 스크립트 `scripts/agentic_sampling_bench.py`(도구 호출 12시나리오 샘플링 대조), `scripts/needle_9q.py`(70K/80K/90K × 20/50/80% 바늘 9문항).
+
 ## [2.1.4] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
 
 ### 수정 (Fixed)

@@ -991,6 +991,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
     pub tools: Vec<serde_json::Value>,
+    /// `tools`와 같은 순서의 원문 키 순서 보존본(없거나 `Null`이면 알파벳순 폴백). 공식 템플릿의 `tojson` 순서 재현용.
+    pub tools_ordered: Vec<crate::ordered_json::OJson>,
     pub response_format: Option<serde_json::Value>,
     pub tool_choice: Option<serde_json::Value>,
 }
@@ -1006,6 +1008,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             tools: Vec::new(),
+            tools_ordered: Vec::new(),
             response_format: None,
             tool_choice: None,
         }
@@ -1133,7 +1136,7 @@ impl ChatTemplate {
             rest = &messages[1..];
         }
         let tools = &messages[0].tools;
-        if !tools.is_empty() { parts.push(crate::glimmer_tools::render_tool_defs(tools)); }
+        if !tools.is_empty() { parts.push(crate::glimmer_tools::render_tool_defs_ordered(tools, &messages[0].tools_ordered)); }
         if !tools.is_empty() {
             match messages[0].tool_choice.as_ref() {
                 Some(serde_json::Value::String(choice)) if choice == "required" => parts.push("You must call at least one of the available functions before responding.".to_string()),
@@ -1206,9 +1209,9 @@ impl ChatTemplate {
                             let f = tc.get("function").ok_or_else(|| tok_err("함수 호출 누락"))?;
                             let name = f.get("name").and_then(serde_json::Value::as_str).ok_or_else(|| tok_err("함수 이름 누락"))?;
                             let raw = f.get("arguments").ok_or_else(|| tok_err("함수 인자 누락"))?;
-                            let args = if let Some(text) = raw.as_str() { serde_json::from_str(text).map_err(|_| tok_err("함수 인자 JSON 오류"))? } else { raw.clone() };
+                            let args = if let Some(text) = raw.as_str() { crate::ordered_json::OJson::parse(text).ok_or_else(|| tok_err("함수 인자 JSON 오류"))? } else { crate::ordered_json::OJson::from_value(raw) };
                             out.push_str(&format!("<|start|>assistant to={}<|message|>", crate::glimmer_tools::esc_header(name)));
-                            out.push_str(&crate::glimmer_tools::render_atem(name, &args)?);
+                            out.push_str(&crate::glimmer_tools::render_atem_ordered(name, &args)?);
                             out.push_str(if i + 1 < msg.tool_calls.len() || rest.get(message_index + 1).is_some_and(|next| next.role == Role::Assistant) { "<|eom|>" } else { "<|eot|>" });
                         }
                     } else if !body.is_empty() || reasoning.is_none() {
