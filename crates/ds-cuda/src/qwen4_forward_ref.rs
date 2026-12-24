@@ -1608,4 +1608,21 @@ mod tests {
         let (c, m) = cosine_max_abs(&[1.0, 2.0], &[1.0, 2.0]);
         assert!((c - 1.0).abs() < 1e-12 && m == 0.0);
     }
+
+    /// 실제 Unbound v1.2 `model.fitq` 전 40층 정합(서버 전용). HF `modeling_qwen4_exp`(fp32) 기준선 Top-5 로짓.
+    /// 실행: `QWEN4_FITQ_DIR=<모델 폴더> cargo test --release -p ds-cuda qwen4_real_model -- --ignored`
+    #[test]
+    #[ignore]
+    fn qwen4_real_model_matches_hf_baseline_top5() {
+        let Ok(dir) = std::env::var("QWEN4_FITQ_DIR") else { return };
+        let m = Qwen4Ref::open(&format!("{dir}/model.fitq"), 24.0).unwrap();
+        let mut st = Qwen4State::new(m.n_layers);
+        let mut cap = Vec::new();
+        let (_, logits) = m.forward(&mut st, &[178031, 148928, 154735, 159951, 16072], &mut cap).unwrap();
+        let want = [(159301usize, 17.4219f32), (162634, 17.3764), (59228, 13.8309), (190976, 12.377), (175665, 12.2884)];
+        for (got, w) in top_k(&logits, 5).iter().zip(want) {
+            assert_eq!(got.0, w.0);
+            assert!((got.1 - w.1).abs() < 1e-2, "{} vs {}", got.1, w.1);
+        }
+    }
 }
