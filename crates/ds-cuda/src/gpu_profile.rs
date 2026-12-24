@@ -1,7 +1,8 @@
 //! GPU 자동 감지 → VRAM 등급별 기본 프로파일(환경변수 미지정 항목만 채운다).
 //!
-//! 순수 로직(`resolve`)과 부수효과(`apply_from_env`)를 분리한다. 사용자가 명시한 환경변수는
-//! 항상 최우선이며, 24GB+ 카드는 어떤 환경변수도 건드리지 않아 기존 동작과 비트 동일하다.
+//! 순수 로직(`resolve`/`resolve_with_free`)과 부수효과(`apply_from_env`)를 분리한다. 사용자가
+//! 명시한 환경변수는 항상 최우선이며, 24GB+ 카드는 가용 VRAM에 따라 Near KV를 자동 주입한다
+//! (>=23 GiB: 512K, 그 미만: 256K). 예산(`DS_VRAM_BUDGET_MIB`)을 명시하면 기존 저-VRAM 경로를 탄다.
 
 use crate::low_vram::{
     parse_low_vram_budget, LOW_VRAM_12G_MAX_MIB, LOW_VRAM_12G_NEAR_CELLS, LOW_VRAM_12G_ROWS,
@@ -20,6 +21,12 @@ const BUDGET_MARGIN_MIB: u32 = 1024;
 pub const G12_DEFAULT_MAX_CONTEXT: u32 = 262_144;
 /// 12GB 등급 여유(MiB). RTX 3060 실측: 11,909-512=11,397 ≥ 실점유 11,053.
 const BUDGET_MARGIN_12G_MIB: u32 = 512;
+/// 24GB+ 등급 고속 자동 Near KV(512K): 가용 VRAM이 넉넉한 Linux 헤드리스(예: RTX 3090).
+pub const G24_DEFAULT_NEAR_CELLS_HIGH: u32 = 524_288;
+/// 24GB+ 등급 안전 자동 Near KV(256K): Windows WDDM/모니터 연결 등으로 가용 VRAM이 줄어든 경우.
+pub const G24_DEFAULT_NEAR_CELLS_SAFE: u32 = 262_144;
+/// 24GB+ 등급에서 512K 자동 선택 기준 가용 VRAM(MiB).
+pub const G24_FREE_HIGH_THRESHOLD_MIB: u32 = 23_000;
 
 /// VRAM 등급.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +83,20 @@ fn env_u32(get: EnvGet<'_>, key: &str) -> Option<u32> {
 ///
 /// 우선순위: 사용자 환경변수 > 예산(수동 `DS_VRAM_BUDGET_MIB` 또는 자동) 기본값.
 pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Vec<(&'static str, String)>) {
+    resolve_with_free(vram_mib, Some(vram_mib), sm_count, get)
+}
+
+/// 가용 VRAM(`free_vram_mib`)까지 반영해 프로파일을 계산한다.
+///
+/// 24GB+ 등급(`DS_VRAM_BUDGET_MIB`·`DS_KV_RESIDENT` 모두 미지정)은 가용 VRAM이
+/// `G24_FREE_HIGH_THRESHOLD_MIB` 이상이면 512K, 미만이면 256K를 `DS_KV_RESIDENT`에 주입한다.
+/// `DS_MAX_CONTEXT`가 지정돼 있으면 그 값으로 상한을 둔다. 그 외 등급은 `resolve`와 동일하다.
+pub fn resolve_with_free(
+    vram_mib: u32,
+    free_vram_mib: Option<u32>,
+    sm_count: u32,
+    get: EnvGet<'_>,
+) -> (GpuProfile, Vec<(&'static str, String)>) {
     let tier = tier_for(vram_mib);
     let user_budget = parse_low_vram_budget(get("DS_VRAM_BUDGET_MIB").as_deref());
     let auto_budget = match tier {
@@ -96,8 +117,17 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
         }
     }
     let low = budget.map_or(false, |b| b <= LOW_VRAM_12G_MAX_MIB);
+    // 24G+ 자동 Near: 예산·KV 모두 사용자 미지정일 때만.
+    let g24_auto_near =
+        tier == GpuTier::G24 && get("DS_VRAM_BUDGET_MIB").is_none() && get("DS_KV_RESIDENT").is_none();
+    let g24_high_free = free_vram_mib.map_or(false, |f| f >= G24_FREE_HIGH_THRESHOLD_MIB);
     let (rows_def, near_def) = if low {
         (LOW_VRAM_12G_ROWS, LOW_VRAM_12G_NEAR_CELLS)
+    } else if g24_auto_near {
+        (
+            LOW_VRAM_16G_ROWS,
+            if g24_high_free { G24_DEFAULT_NEAR_CELLS_HIGH } else { G24_DEFAULT_NEAR_CELLS_SAFE },
+        )
     } else {
         (LOW_VRAM_16G_ROWS, LOW_VRAM_16G_NEAR_CELLS)
     };
@@ -107,6 +137,7 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
         Some(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
         None => !low,
     };
+    let mut g24_near_set: Option<u32> = None;
     if budget.is_some() {
         put("DS_FITQ_PREFILL_ROWS", rows_def.to_string());
         // kv_resident가 max_context를 넘으면 설정 검증이 실패하므로 max_context로 상한을 둔다.
@@ -121,6 +152,11 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
             put("DS_DDTREE", "0".to_string());
         }
         put("DS_EMBED_ON_HOST", "1".to_string());
+    } else if g24_auto_near {
+        let eff_ctx = env_u32(get, "DS_MAX_CONTEXT");
+        let near_set = eff_ctx.map_or(near_def, |m| near_def.min(m.max(1)));
+        put("DS_KV_RESIDENT", near_set.to_string());
+        g24_near_set = Some(near_set);
     }
     let low_sm = sm_count > 0 && sm_count <= LOW_SM_MAX;
     if low_sm {
@@ -134,7 +170,15 @@ pub fn resolve(vram_mib: u32, sm_count: u32, get: EnvGet<'_>) -> (GpuProfile, Ve
         host_embed: budget.is_some(),
         ddtree,
         m_cap: if budget.is_some() { m_cap } else { crate::muse_gpu_exec::MUSE_PREFILL_BATCH_ROWS },
-        near_cells: if budget.is_some() { near_cells } else { 32_768 },
+        near_cells: if budget.is_some() {
+            near_cells
+        } else if let Some(v) = g24_near_set {
+            v
+        } else if tier == GpuTier::G24 {
+            near_cells
+        } else {
+            32_768
+        },
         low_sm,
     };
     (profile, set)
@@ -165,12 +209,27 @@ pub fn apply_from_env() -> Option<GpuProfile> {
         let driver = crate::driver::CudaDriver::load().ok()?;
         driver.init().ok()?;
         let dev = driver.device(0).ok()?;
-        Some((driver.device_total_mem_mib(dev).ok()?, driver.device_sm_count(dev).ok()?))
+        let total = driver.device_total_mem_mib(dev).ok()?;
+        let sm = driver.device_sm_count(dev).ok()?;
+        // cuMemGetInfo_v2는 현재 컨텍스트가 필요하므로 Primary Context를 잠시 빌려 조회한다.
+        let free_mib = driver
+            .primary_ctx_retain(dev)
+            .ok()
+            .and_then(|ctx| {
+                let info = driver.ctx_set_current(ctx).and_then(|_| driver.mem_get_info());
+                let _ = driver.ctx_set_current(std::ptr::null_mut());
+                let _ = driver.primary_ctx_release(dev);
+                info.ok()
+            })
+            .map(|(free, _total)| (free / (1024 * 1024)) as u32);
+        Some((total, sm, free_mib))
     })();
     let get = |k: &str| std::env::var(k).ok();
-    let vram = env_u32(&get, "DS_GPU_PROFILE_VRAM_MIB").or(detected.map(|d| d.0))?;
+    let ovr_vram = env_u32(&get, "DS_GPU_PROFILE_VRAM_MIB");
+    let vram = ovr_vram.or(detected.map(|d| d.0))?;
+    let free = if ovr_vram.is_some() { Some(vram) } else { detected.and_then(|d| d.2) };
     let sm = env_u32(&get, "DS_GPU_PROFILE_SM").or(detected.map(|d| d.1)).unwrap_or(0);
-    let (profile, set) = resolve(vram, sm, &get);
+    let (profile, set) = resolve_with_free(vram, free, sm, &get);
     for (k, v) in &set {
         std::env::set_var(k, v);
     }
@@ -184,10 +243,19 @@ mod tests {
     use std::collections::HashMap;
 
     fn run(vram: u32, sm: u32, env: &[(&str, &str)]) -> (GpuProfile, HashMap<&'static str, String>) {
+        run_with_free(vram, Some(vram), sm, env)
+    }
+
+    fn run_with_free(
+        vram: u32,
+        free: Option<u32>,
+        sm: u32,
+        env: &[(&str, &str)],
+    ) -> (GpuProfile, HashMap<&'static str, String>) {
         let m: HashMap<String, String> =
             env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let get = move |k: &str| m.get(k).cloned();
-        let (p, set) = resolve(vram, sm, &get);
+        let (p, set) = resolve_with_free(vram, free, sm, &get);
         (p, set.into_iter().collect())
     }
 
@@ -250,12 +318,48 @@ mod tests {
     }
 
     #[test]
-    fn tier_24g_is_untouched() {
-        let (p, set) = run(24_576, 82, &[]);
+    fn tier_24g_auto_injects_near_512k_when_free_high() {
+        // Linux 헤드리스 RTX 3090: 가용 VRAM 24,000 MiB → 512K 자동.
+        let (p, set) = run_with_free(24_574, Some(24_000), 82, &[]);
         assert_eq!(p.tier, GpuTier::G24);
         assert_eq!(p.budget_mib, None);
-        assert!(set.is_empty(), "24GB는 환경변수를 건드리지 않는다: {set:?}");
+        assert_eq!(set.len(), 1, "24G 자동은 DS_KV_RESIDENT만 주입해야 한다: {set:?}");
+        assert_eq!(set["DS_KV_RESIDENT"], "524288");
+        assert_eq!(p.near_cells, 524_288);
         assert!(p.ddtree && !p.low_sm);
+    }
+
+    #[test]
+    fn tier_24g_auto_near_256k_when_free_low() {
+        // Windows WDDM / 모니터 연결: 가용 VRAM 21,500 MiB → 256K 안전 자동.
+        let (p, set) = run_with_free(24_574, Some(21_500), 82, &[]);
+        assert_eq!(p.tier, GpuTier::G24);
+        assert_eq!(set["DS_KV_RESIDENT"], "262144");
+        assert_eq!(p.near_cells, 262_144);
+    }
+
+    #[test]
+    fn tier_24g_auto_near_clamped_by_max_context() {
+        let (p, set) = run_with_free(
+            24_574,
+            Some(24_000),
+            82,
+            &[("DS_MAX_CONTEXT", "131072")],
+        );
+        assert_eq!(set["DS_KV_RESIDENT"], "131072");
+        assert_eq!(p.near_cells, 131_072);
+    }
+
+    #[test]
+    fn tier_24g_user_kv_resident_wins() {
+        let (p, set) = run_with_free(
+            24_574,
+            Some(24_000),
+            82,
+            &[("DS_KV_RESIDENT", "65536")],
+        );
+        assert!(!set.contains_key("DS_KV_RESIDENT"));
+        assert_eq!(p.near_cells, 65_536);
     }
 
     #[test]

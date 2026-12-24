@@ -1084,7 +1084,7 @@ fn far_prefill_warning(
         format!(
             "[far-prefill] 경고: DS_FA2_SPARSE_TOPK=0(프리필 전부 읽기)인데 DS_KV_RESIDENT={kv_resident} < DS_MAX_PROMPT_TOKENS={max_prompt_tokens}입니다. \
              {kv_resident} 토큰을 넘는 프리필은 Far KV를 PCIe로 전량 읽어 처리량이 급락해(64K에서 약 891 tok/s) 90K 요청이 DS_REQUEST_TIMEOUT_SECS(기본 180) 안에 끝나지 않을 수 있습니다. \
-             DS_KV_RESIDENT를 프롬프트 길이 이상으로 올리거나(24GB는 131072까지 실측), DS_REQUEST_TIMEOUT_SECS를 늘리거나, DS_FA2_SPARSE_TOPK=64를 사용하세요."
+             DS_KV_RESIDENT를 프롬프트 길이 이상으로 올리거나(24GB는 자동 262144/524288), DS_REQUEST_TIMEOUT_SECS를 늘리거나, DS_FA2_SPARSE_TOPK=64를 사용하세요."
         )
     })
 }
@@ -1877,7 +1877,7 @@ async fn main() {
         println!("{USAGE}");
         return;
     }
-    // GPU 자동 감지 → 미지정 환경변수만 등급별 기본값으로 채운다(24GB+는 무변경, 사용자 값 우선).
+    // GPU 자동 감지 → 미지정 환경변수만 등급별 기본값으로 채운다(24GB+는 가용 VRAM에 따라 512K/256K 자동, 사용자 값 우선).
     let _ = ds_cuda::gpu_profile::apply_from_env();
     let cfg = match resolve_config(&cli) {
         Ok(v) => v,

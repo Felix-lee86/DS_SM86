@@ -71,29 +71,39 @@
 | 순수 프리필 `32K` | `3,103.4 tok/s` | `808.2 tok/s` |
 | 무손실 · 비전 | `8/8 LOSSLESS` · PASS | `8/8 LOSSLESS` · `3/3 PASS` (`2.49~3.43 s`) |
 
-**GPU 자동 감지 프로파일** (환경변수 0개, 사용자 환경변수가 항상 우선): `12G` 예산 = 총 VRAM − `512 MiB` · `16G` 예산 = 총 VRAM − `1024 MiB` · `24G+` 변경 없음. 12GB 카드는 `--tier t3`로 받은 모델을 사용합니다.
+**GPU 자동 감지 프로파일** (환경변수 0개, 사용자 환경변수가 항상 우선): `12G` 예산 = 총 VRAM − `512 MiB` · `16G` 예산 = 총 VRAM − `1024 MiB` · `24G+` 가용 VRAM `>= 23 GiB`면 `DS_KV_RESIDENT=524288`, 미만이면 `262144`를 자동 주입합니다. 12GB 카드는 `--tier t3`로 받은 모델을 사용합니다.
 
-### 시스템 사양(GPU VRAM × 호스트 RAM)별 권장 기동 가이드
+### 운영 OS · 상태 × GPU VRAM (`24GB` / `16GB` / `12GB`) 최적 기동 가이드
 
-사람과 AI 에이전트 모두 대상 장비의 GPU VRAM(`nvidia-smi --query-gpu=memory.total --format=csv`)과 호스트 RAM(`free -g`)을 확인한 뒤 아래 표에서 행을 고르세요. **사용자가 명시한 환경변수가 항상 최우선**이며, 시스템 VRAM·RAM 여유에 맞춰 유동 조정할 수 있습니다.
+사람과 AI 에이전트 모두 대상 장비의 OS·실행 상태(헤드리스/Docker vs 모니터 연결·WDDM), GPU 전체 VRAM(`nvidia-smi --query-gpu=memory.total --format=csv`), 가용 VRAM(`nvidia-smi --query-gpu=memory.free --format=csv`), 호스트 RAM(`free -g`)을 확인한 뒤 아래 표에서 행을 고르세요. **사용자가 명시한 환경변수가 항상 최우선**이며, 시스템 VRAM·RAM 여유에 맞춰 유동 조정할 수 있습니다.
 
-| GPU VRAM | 호스트 RAM | 모델 (`--tier`) | `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_RAM_KV_CACHE_MIB` |
-|---|---|---|---|---|---|
-| 12GB | 16GB | `t3` | `131072`~`262144` (자동 기본 `262144`, 비전 동시 사용 시 `131072` 권장) | `16384` (자동) | `2048` |
-| 12GB | 32GB+ | `t3` | `262144`~`524288` (필요 시 `1048576` 확장 가능) | `16384` (자동) | 선택 |
-| 16GB | 32GB+ | `t3` | `524288`~`1048576` | `65536` (자동) | 선택 |
-| 24GB | 32GB | `t4` | `524288` | `262144`~`524288` | 선택 |
-| 24GB | 64GB+ | `t4` | `1048576` (1M 풀스펙) | `524288` | `16384` |
+| GPU VRAM (`--tier`) | 운영 OS · 상태 | 호스트 RAM | `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | `DS_VRAM_BUDGET_MIB` | `DS_RAM_KV_CACHE_MIB` |
+|---|---|---|---:|---:|---|---:|
+| **24GB** (`--tier t4`, RTX 3090/4090 등) | Linux 헤드리스 / Docker (가용 VRAM `>= 23 GiB`) | 64GB+ | `1048576` | `524288` *(자동)* | — | `16384` |
+| **24GB** (`t4`) | Linux 헤드리스 / Docker (가용 VRAM `>= 23 GiB`) | 32GB | `524288` | `524288` *(자동)* | — | `4096` |
+| **24GB** (`t4`) | Windows 11 (WDDM) / Linux 데스크톱 (모니터 연결, 가용 VRAM `21~22.9 GiB`) | 32~64GB | `524288` | `262144` *(자동 폴백)* | — | `4096~8192` |
+| **16GB** (`--tier t3`, RTX 4080 16GB/A4000 등) | Linux 헤드리스 | 32GB+ | `524288~1048576` | `65536` *(자동)* | 총−`1024` *(자동)* | `8192` |
+| **16GB** (`t3`) | Windows 11 / Linux 데스크톱 (모니터 연결) | 32GB+ | `262144~524288` | `32768~65536` | 총−`1536` 권장 | — |
+| **12GB** (`--tier t3`, RTX 3060 12GB/A2000/3080 Ti 12GB 등) | Linux 헤드리스 | 32GB+ | `262144~524288` | `16384` *(자동)* | 총−`512` *(자동)* | — |
+| **12GB** (`t3`) | Linux / Windows 11 (16GB RAM 또는 모니터 연결·비전 병행) | 16GB | `131072~262144` | `16384` *(자동)* | Windows 모니터 연결 시 총−`1024` 권장 | `2048` |
+
+> 12GB Linux 헤드리스는 `DS_DDTREE=0`, `DS_EMBED_ON_HOST=1`이 자동 적용됩니다. 16GB·12GB는 `DS_MAX_PROMPT_TOKENS`(기본 `32768`)을 실제 프롬프트 길이에 맞춰 함께 올려야 초장문 요청이 수락됩니다. 24GB 자동 `DS_KV_RESIDENT`는 `DS_MAX_CONTEXT`가 지정되면 그 값으로 상한이 클램프됩니다.
 
 **자동 감지 기본값 요약** (미지정 변수만 채움):
 
-| 등급 | `DS_VRAM_BUDGET_MIB` | `DS_MAX_CONTEXT` | 기타 |
-|---|---|---|---|
-| 12G | 총 VRAM − 512 | **`262144` (256K)** — 16~32GB RAM에서 Pinned KV·Host Embed·비전 합산 OOM 방지 | `DS_KV_RESIDENT=16384`, `DS_DDTREE=0`, `DS_LOW_SM=1`(저-SM) |
-| 16G | 총 VRAM − 1024 | 미주입(기본 1M) | `DS_KV_RESIDENT=65536` |
-| 24G+ | 없음 | 미주입(기본 1M) | 변경 없음 |
+| 등급 | `DS_VRAM_BUDGET_MIB` | `DS_MAX_CONTEXT` | `DS_KV_RESIDENT` | 기타 |
+|---|---|---|---|---|
+| 12G | 총 VRAM − 512 | **`262144` (256K)** — 16~32GB RAM에서 Pinned KV·Host Embed·비전 합산 OOM 방지 | `16384` | `DS_DDTREE=0`, `DS_LOW_SM=1`(저-SM), `DS_EMBED_ON_HOST=1` |
+| 16G | 총 VRAM − 1024 | 미주입(기본 1M) | `65536` | `DS_EMBED_ON_HOST=1` |
+| 24G+ | 없음 | 미주입(기본 1M) | 가용 VRAM `>= 23000 MiB` → **`524288` (512K)**, 미만 → **`262144` (256K)** | `DS_MAX_CONTEXT` 지정 시 상한 클램프, 사용자 `DS_KV_RESIDENT`/`DS_VRAM_BUDGET_MIB` 최우선 |
 
 12GB에서 512K/1M이 필요하면 `DS_MAX_CONTEXT=524288` 또는 `1048576`을 직접 지정하되, 1M은 Pinned Far KV ~6.8 GiB + Host Embed 2.5 GiB + 비전 3.7 GiB가 RAM에 상주하므로 32GB+ RAM에서만 권장합니다. 아래 12GB 실측은 128K 기동 기준입니다.
+
+**정확도 우선 옵션 안내**
+
+- `DS_FA2_SPARSE_TOPK=0`(장문 전부 읽기, 100% Dense) 사용 시 **반드시 `DS_KV_RESIDENT` ≥ 예상 프롬프트 길이**를 유지하세요. 24GB 자동 `512K`/`256K`로 별도 KV 설정 없이 90K+ 질의가 고속 처리됩니다(프롬프트 길이에 맞춰 `DS_MAX_PROMPT_TOKENS` 상향 필요; 기본 `32768`).
+- 반복 동일 문서의 중간 내용을 바꿔 연속 질의할 때 엄격 무손실이 필요하면 `DS_BLOCK_KV=0`을 지정하세요(블록 KV 조립은 문맥이 달라진 블록을 재사용하는 근사 설계).
+- `DS_EOM_GUARD=1`(기본 ON)은 `to=self`/`to=commentary` 직후 `<|eot|>`를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성합니다(`0`으로 해제).
 
 ### 📊 공식 벤치마크 보고서
 
@@ -284,7 +294,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
 | `DS_CUBLAS_PATH` | 자동 탐색 | **런타임** cuBLAS 라이브러리 절대 경로 최우선 지정(예: `/usr/local/cuda/lib64/libcublas.so.12`); 미지정 시 표준 CUDA 경로·`CUDA_HOME`/`CUDA_PATH` 자동 탐색 |
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
-| `DS_KV_RESIDENT` | `32768` | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`) |
+| `DS_KV_RESIDENT` | 자동 (`24G`: `524288`/`262144`, `16G`: `65536`, `12G`: `16384`; 미탑재 시 `32768`) | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`). GPU 자동 감지가 미지정 시 주입하며 사용자 값이 최우선 |
 | `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
 | `DS_DEFAULT_MAX_TOKENS` | `8192` | 요청에 출력 토큰 한도가 없을 때 적용 |
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
@@ -293,7 +303,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_DRAFT_SVD_HEAD` | `1`(파일 있으면 자동) | SVD 드래프터 LM-Head. 모델 폴더의 `lmhead_svd512.bin`(없으면 `384`)을 적재하며 `0`이면 끈다. **`DS_SPEC_DECODE=1`인데 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`가 나오고 `/health`의 `draft_svd`가 `false`**(한국어 디코드 `~125 → ~70 tok/s`) |
 | `DS_EOM_GUARD` | `1` | Glimmer 형식 가드. `to=self`/`to=commentary` 메시지 직후의 `<|eot|>`(학습 형식에 없는 턴 종료)를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성한다(`0`이면 끔, A/B 측정용). 한 요청당 최대 8회 |
 | `DS_DEBUG_RAW_TOKENS` | `0` | `1`이면 요청마다 확정 토큰 ID 전량과 구조 토큰 포함 원문을 stderr에 `[raw-out]` 한 줄로 남긴다(진단용) |
-| `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) — **`0`이고 프롬프트가 `DS_KV_RESIDENT`(기본 `32768`)를 넘으면 Far KV를 PCIe로 전량 읽어 프리필이 급락(64K `~891 tok/s`)하고 90K는 기본 요청 타임아웃(180s)을 넘길 수 있음**(기동 시 `[far-prefill] 경고:` 출력). 장문 Dense 정독은 `DS_KV_RESIDENT`를 프롬프트 길이 이상(24GB는 `131072`까지 실측)으로 올리세요 |
+| `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) — **`0`이고 프롬프트가 `DS_KV_RESIDENT`를 넘으면 Far KV를 PCIe로 전량 읽어 프리필이 급락(64K `~891 tok/s`)하고 90K는 기본 요청 타임아웃(180s)을 넘길 수 있음**(기동 시 `[far-prefill] 경고:` 출력). 장문 Dense 정독은 `DS_KV_RESIDENT`를 프롬프트 길이 이상으로 유지하세요(24GB는 자동 `262144`/`524288`) |
 | `DS_FA2_RAD_ALPHA` | `0.25` | 프리필 스파스 스크리닝의 `\|q\|·K_rad` 가중치(0.0..=2.0); 헤드별 Top-K 라운드로빈 합집합 선택 |
 | `DS_NEAR_SPARSE` | `1` | Near VRAM 직접 희소 디코딩 활성화; `DS_FA2_SPARSE_TOPK=0`인 완전 Dense 프리필과 독립 동작 |
 | `DS_DECODE_SPARSE_TOPK` / `DS_DECODE_RAD_ALPHA` | `160` / `0.25` | 1M Far 오프로딩 디코드 Per-Head Fair Top-K 및 `K_rad` 가중치 |
