@@ -1369,7 +1369,10 @@ pf_quant_i8(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restr
 #define PF_KC8 128    // 청크당 k 바이트(= k32 스텝 4개)
 #define PF_RA8 (PF_TB * PF_KC8)  // 활성 스테이지 바이트(64행 × 128 B, 16 B 조각 XOR 스위즐)
 template <int KIND> struct PfI8Cfg {
-  static constexpr int NST = (KIND == PF_KIND_P8) ? 2 : 3;      // 파이프라인 단수
+#ifndef PF_I8_NST
+#define PF_I8_NST 2
+#endif
+  static constexpr int NST = (KIND == PF_KIND_P8) ? 2 : PF_I8_NST;  // 파이프라인 단수
   static constexpr int RW = (KIND == PF_KIND_P8) ? 2048 : 1536;  // 워프당 가중치 스테이지 바이트(P8 16행×128 B, FITQ 8타일×W워드)
 };
 __device__ __forceinline__ void pf_cpa16(void* sdst, const void* gsrc) {
@@ -1537,8 +1540,8 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
     const int* __restrict__ sorted_slot, float* __restrict__ y, int N, int K, int gu_mode) {
   __shared__ int xrow_s[PF_TB];
   __shared__ int out_s[PF_TB];
-  __shared__ __align__(16) uint8_t sA[3 * PF_RA8];
-  __shared__ __align__(16) uint8_t sW[3 * 4 * 1536];
+  __shared__ __align__(16) uint8_t sA[PF_I8_NST * PF_RA8];
+  __shared__ __align__(16) uint8_t sW[PF_I8_NST * 4 * 1536];
   const int w = blockIdx.y;
   if (w >= *nwl) return;
   const int4 it = wl[w];
