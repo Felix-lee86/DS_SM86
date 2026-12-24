@@ -963,7 +963,7 @@ extern "C" __global__ void __launch_bounds__(256)
 pf_gdn_rec2(const float* __restrict__ cv, const float* __restrict__ ab_a, const float* __restrict__ ab_b,
             const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias, float* __restrict__ S,
             float* __restrict__ o_out, int M) {
-  __shared__ __align__(16) float sq[PF_GT][128], sk[PF_GT][128], sv[PF_GT][32], so[PF_GT][32];
+  __shared__ __align__(16) float sq[PF_GT][160], sk[PF_GT][160], sv[PF_GT][32], so[PF_GT][32];  // 16 float마다 4 패딩: 레인 8개 float4 읽기 충돌 없음
   __shared__ float sdec[PF_GT], sbet[PF_GT];
   const int h = blockIdx.x >> 2, vs = blockIdx.x & 3, kh = h >> 1;
   const int t = threadIdx.x, vl = t >> 3, part = t & 7, vi = vs * 32 + vl;
@@ -1002,8 +1002,8 @@ pf_gdn_rec2(const float* __restrict__ cv, const float* __restrict__ ab_a, const 
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int idx = t + 256 * i;
-      sq[idx >> 7][idx & 127] = rq[i];
-      sk[idx >> 7][idx & 127] = rk[i];
+      sq[idx >> 7][(idx & 127) + (((idx & 127) >> 4) << 2)] = rq[i];
+      sk[idx >> 7][(idx & 127) + (((idx & 127) >> 4) << 2)] = rk[i];
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -1025,7 +1025,7 @@ pf_gdn_rec2(const float* __restrict__ cv, const float* __restrict__ ab_a, const 
       float kv0 = 0.f, kv1 = 0.f;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4]);
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4 + (part << 2)]);
         kv0 = fmaf(srow[c * 4 + 0], k4.x, kv0);
         kv1 = fmaf(srow[c * 4 + 1], k4.y, kv1);
         kv0 = fmaf(srow[c * 4 + 2], k4.z, kv0);
@@ -1039,8 +1039,8 @@ pf_gdn_rec2(const float* __restrict__ cv, const float* __restrict__ ab_a, const 
       float o0 = 0.f, o1 = 0.f;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4]);
-        const float4 q4 = *reinterpret_cast<const float4*>(&sq[m][(4 * part + c) * 4]);
+        const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(4 * part + c) * 4 + (part << 2)]);
+        const float4 q4 = *reinterpret_cast<const float4*>(&sq[m][(4 * part + c) * 4 + (part << 2)]);
         float4 n;
         n.x = fmaf(d, k4.x, srow[c * 4 + 0]);
         n.y = fmaf(d, k4.y, srow[c * 4 + 1]);
