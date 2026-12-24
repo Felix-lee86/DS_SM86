@@ -563,6 +563,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             if self.stop.get() == Some((l, 4)) {
                 return Ok(());
             }
+            pend = Some(Pend { blk: b.blk_moe, inj: b.inj_m, osign: 0 });
         }
         Ok(())
     }
