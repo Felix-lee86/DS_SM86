@@ -1423,6 +1423,161 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
+    let req = match parse_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(state.model_id())
+        .to_string();
+    let prompt = match req.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => return json_error(StatusCode::BAD_REQUEST, "prompt 문자열 누락"),
+    };
+    if prompt.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "prompt가 비어 있습니다");
+    }
+    let reasoning = ReasoningEffort::None;
+    let messages = vec![ChatMessage::user(prompt)];
+    let max_tokens = match parse_max_tokens(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let penalties = match parse_penalties(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = state.check_prompt_limit(&messages, reasoning) {
+        return resp;
+    }
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stops = match parse_stop(&req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let include_usage = req
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let id = format!("cmpl-{}", now_secs());
+    if stream {
+        let created = now_secs();
+        let delta_id = id.clone();
+        let delta_model = model.clone();
+        let delta_event = move |channel: OutputChannel, piece: &str| {
+            if channel == OutputChannel::Tool {
+                return Vec::new();
+            }
+            let payload = json!({
+                "id": &delta_id,
+                "object": "text_completion",
+                "created": created,
+                "model": &delta_model,
+                "choices": [{ "index": 0, "text": piece, "logprobs": null, "finish_reason": null }],
+            });
+            vec![Event::default().data(payload.to_string())]
+        };
+        let done_id = id;
+        let done_model = model;
+        let done_events = move |result: Result<CompletionStats, (StatusCode, String)>| match result {
+            Ok(stats) => {
+                let finish = if stats.reached_length { "length" } else { "stop" };
+                let mut done = json!({
+                    "id": &done_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": &done_model,
+                    "choices": [{ "index": 0, "text": "", "logprobs": null, "finish_reason": finish }],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens(&stats),
+                        "completion_tokens": stats.decode_toks,
+                        "total_tokens": prompt_tokens(&stats) + stats.decode_toks,
+                    },
+                    "ds_sm86": stats_json(&stats),
+                });
+                if !include_usage {
+                    done.as_object_mut().unwrap().remove("usage");
+                }
+                vec![Event::default().data(done.to_string()), Event::default().data("[DONE]")]
+            }
+            Err((_, message)) => {
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
+        };
+        return match spawn_streaming_response(
+            &state,
+            messages,
+            max_tokens,
+            sampler,
+            reasoning,
+            Vec::new(),
+            stops,
+            Arc::new(AtomicBool::new(false)),
+            penalties,
+            delta_event,
+            done_events,
+        )
+        .await
+        {
+            Ok(rx) => sse_response(rx),
+            Err(resp) => resp,
+        };
+    }
+    let stats = match state
+        .run_completion_guarded(messages, max_tokens, sampler, reasoning, stops.clone(), penalties)
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
+    let mut text = String::new();
+    if let Some(mut parser) = OutputParser::new(template, state.inner.model_kind, reasoning, &[]) {
+        let mut deltas = parser.feed(&stats.output);
+        deltas.extend(parser.finish());
+        for delta in deltas {
+            if delta.channel == OutputChannel::Content {
+                text.push_str(&delta.text);
+            }
+        }
+    } else {
+        text = stats.output.clone();
+    }
+    let mut filter = ContentStopFilter::new(stops);
+    let mut visible = filter.push(&text);
+    visible.push_str(&filter.finish());
+    let finish = if stats.reached_length { "length" } else { "stop" };
+    let input_tokens = prompt_tokens(&stats);
+    let output_tokens = stats.decode_toks;
+    Json(json!({
+        "id": id,
+        "object": "text_completion",
+        "created": now_secs(),
+        "model": model,
+        "choices": [{ "index": 0, "text": visible, "logprobs": null, "finish_reason": finish }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+        "ds_sm86": stats_json(&stats),
+    }))
+    .into_response()
+}
+
 async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Response {
     let req = match parse_body(&body) {
         Ok(v) => v,
@@ -1761,6 +1916,7 @@ fn app(state: AppState) -> Router {
         .route("/admin/events", get(admin_events))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
         .route("/v1/messages", post(anthropic_messages))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(cors))
