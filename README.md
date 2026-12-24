@@ -239,6 +239,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
 | `DS_DRAFT_SVD_HEAD` | `0` | SVD-512 드래프터 LM-Head 활성 (`1`) |
 | `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) |
+| `DS_FA2_RAD_ALPHA` | `0.25` | 프리필 스파스 스크리닝의 `\|q\|·K_rad` 가중치(0.0..=2.0); 헤드별 Top-K 라운드로빈 합집합 선택 |
 | `DS_NEAR_SPARSE` | `1` | Near VRAM 직접 희소 디코딩 활성화; `DS_FA2_SPARSE_TOPK=0`인 완전 Dense 프리필과 독립 동작 |
 | `DS_DECODE_SPARSE_TOPK` / `DS_DECODE_RAD_ALPHA` | `160` / `0.25` | 1M Far 오프로딩 디코드 Per-Head Fair Top-K 및 `K_rad` 가중치 |
 | `DS_PREFIX_CACHE` | `1` | 1-슬롯 VRAM Prefix Caching (`0` 비활성) |
