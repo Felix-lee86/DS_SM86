@@ -431,7 +431,7 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     /// 검증창 한 번(토큰 M개)의 전 과정을 스트림에 쌓는다(이거·캡처 공통).
-    fn enqueue_m(&self, m: usize) -> Result<(), String> {
+    fn enqueue_m(&self, m: usize, stop: Option<(usize, u32)>) -> Result<(), String> {
         let v = &self.v8.b;
         {
             let (emb, res) = (v.inbuf, v.res);
@@ -460,14 +460,26 @@ impl<'d> Qwen4Exec<'d> {
                 Qwen4Mixer::Full(a) => a.q_proj.sign_in,
             };
             self.hc_mix_m(&ly.attn_hc, pend.take(), v.inj_a, rot_sign, self.v8.tap_ptr(l), m)?;
+            if stop == Some((l, 1)) {
+                return Ok(());
+            }
             let osign = match &ly.mixer {
                 Qwen4Mixer::Gdn(g) => self.gdn_m(l, g, m)?,
                 Qwen4Mixer::Full(a) => self.full_attn_m(l, a, m)?,
             };
+            if stop == Some((l, 2)) {
+                return Ok(());
+            }
             pend = Some(Pend { blk: v.mixer_rot, inj: v.inj_a, osign });
             let gu_sign = ly.mlp.gate_up.sign_in[0];
             self.hc_mix_m(&ly.mlp_hc, pend.take(), v.inj_m, gu_sign, 0, m)?;
+            if stop == Some((l, 3)) {
+                return Ok(());
+            }
             self.moe_m(ly, m)?;
+            if stop == Some((l, 4)) {
+                return Ok(());
+            }
             pend = Some(Pend { blk: v.blk_moe, inj: v.inj_m, osign: 0 });
         }
         // 마지막 층(39)의 탭(= 최종 믹서 입력)은 TAP_LAYERS에 없으므로(최대 35) 별도 처리 불필요.
@@ -527,7 +539,54 @@ impl<'d> Qwen4Exec<'d> {
     /// GDN 상태 S는 전진하지 않는다(`commit_accepted` 필요). KV·conv 링·PLE 히스토리는 기록된다.
     pub fn verify_eager(&self, tokens: &[u32], pos: usize, m: usize) -> Result<(), String> {
         self.upload_inputs_m(tokens, pos, m)?;
-        self.enqueue_m(m)
+        self.enqueue_m(m, None)
+    }
+
+    /// 디버그: `(layer, stage)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE). 중간 버퍼는 `read_buf8`로 읽는다.
+    pub fn verify_stop(&self, tokens: &[u32], pos: usize, m: usize, layer: usize, stage: u32) -> Result<(), String> {
+        self.upload_inputs_m(tokens, pos, m)?;
+        self.enqueue_m(m, Some((layer, stage)))
+    }
+
+    /// 디버그: 검증창 중간 버퍼 `[m][행 길이]`.
+    pub fn read_buf8(&self, name: &str, m: usize) -> Result<Vec<f32>, String> {
+        let b = &self.v8.b;
+        let (addr, n) = match name {
+            "res" => (b.res, WIDE),
+            "xn" => (b.xn, WIDE),
+            "blk_in" => (b.blk_in, D),
+            "xrot" => (b.xrot, D),
+            "inj_a" => (b.inj_a, 4),
+            "inj_m" => (b.inj_m, 4),
+            "qkv" => (b.qkv, WIDE),
+            "zbuf" => (b.zbuf, 4096),
+            "gated" => (b.gated, 4096),
+            "mixer_rot" => (b.mixer_rot, D),
+            "blk_moe" => (b.blk_moe, D),
+            "y_sh" => (b.y_sh, D),
+            "sh_h" => (b.sh_h, 512),
+            "lo" => (b.lo, 256),
+            "lo2" => (b.lo2, 256),
+            "gate_rot" => (b.gate_rot, WIDE),
+            "xr" => (b.xr, WIDE),
+            "top_w" => (b.top_w, 8),
+            "attn_out" => (b.attn_out, 4096),
+            "qbuf" => (b.qbuf, 4096),
+            _ => return Err(format!("알 수 없는 버퍼 {name}")),
+        };
+        self.read_f32(addr, n * m)
+    }
+
+    /// 디버그: 검증창 라우터 결과(top ids `[m][8]`, 고유 전문가 수).
+    pub fn read_router8(&self, m: usize) -> Result<(Vec<i32>, i32), String> {
+        self.synchronize()?;
+        let mut raw = vec![0u8; 4 * 8 * m];
+        self.drv.memcpy_d2h_async_at(&mut raw, self.v8.b.top_ids, &self.stream).map_err(s)?;
+        let mut nu = vec![0u8; 4];
+        self.drv.memcpy_d2h_async_at(&mut nu, self.v8.b.n_uniq, &self.stream).map_err(s)?;
+        self.synchronize()?;
+        let ids = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        Ok((ids, i32::from_le_bytes([nu[0], nu[1], nu[2], nu[3]])))
     }
 
     /// 검증창을 CUDA Graph로 실행한다(M별 첫 호출 시 캡처).
@@ -536,7 +595,7 @@ impl<'d> Qwen4Exec<'d> {
         if !self.v8.graphs.borrow().contains_key(&m) {
             self.synchronize()?;
             self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
-            let r = self.enqueue_m(m);
+            let r = self.enqueue_m(m, None);
             let g = self.stream.end_capture().map_err(s)?;
             r?;
             let exec = g.instantiate(0).map_err(s)?;

@@ -829,6 +829,8 @@ impl<'d> Qwen4Exec<'d> {
             "lo" => (b.lo, 256),
             "lo2" => (b.lo2, 256),
             "gate_rot" => (b.gate_rot, WIDE),
+            "mixer_rot" => (b.mixer_rot, D),
+            "top_w" => (b.top_w, 8),
             _ => return Err(format!("알 수 없는 버퍼 {name}")),
         };
         self.read_f32(addr, n)

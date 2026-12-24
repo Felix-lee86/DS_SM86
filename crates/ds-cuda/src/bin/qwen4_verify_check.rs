@@ -76,6 +76,9 @@ fn main() -> Result<(), String> {
         vram(&drv)
     );
     let mut all_ok = true;
+    if let Some(spec) = arg(&args, "--dbg") {
+        return dbg_compare(&exec, &prompt, &spec);
+    }
 
     // ── 1) AR 기준: 창 토큰 W, 스텝별 로짓, 이어서 32토큰
     exec.set_taps(true);
@@ -229,4 +232,49 @@ fn main() -> Result<(), String> {
     println!("최종 VRAM {:.3} GiB", vram(&drv));
     println!("전체 게이트: {}", if all_ok { "PASS" } else { "FAIL" });
     if all_ok { Ok(()) } else { Err("검증 게이트 실패".into()) }
+}
+
+/// 디버그: 창 m행을 AR M=1과 층·단계별로 대조한다. `--dbg L:S:M` = 층 L, 단계 S(1..4), 창 행 수 M(토큰 = 프롬프트 앞 M개, 위치 0..M).
+fn dbg_compare(exec: &Qwen4Exec, p: &[u32], spec: &str) -> Result<(), String> {
+    let v: Vec<usize> = spec.split(':').filter_map(|x| x.parse().ok()).collect();
+    let (layer, stage, m) = (v[0], v[1] as u32, v[2]);
+    let toks: Vec<u32> = p[..m].to_vec();
+    // AR: 앞 m-1토큰 소비 후 마지막 토큰 위치에서 중단
+    exec.reset()?;
+    for pos in 0..m - 1 {
+        exec.step_eager(&toks, pos, true)?;
+    }
+    exec.step_stop(&toks, m - 1, layer, stage)?;
+    exec.synchronize()?;
+    let names: &[&str] = match stage {
+        1 => &["xn", "inj_a", "blk_in", "xrot"],
+        2 => &["qkv", "zbuf", "gated", "mixer_rot", "attn_out"],
+        3 => &["inj_m", "blk_in", "xrot"],
+        _ => &["blk_moe", "y_sh", "sh_h", "top_w"],
+    };
+    let mut ar: Vec<(String, Vec<f32>)> = Vec::new();
+    for n in names {
+        ar.push((n.to_string(), exec.read_buf(n)?));
+    }
+    exec.reset()?;
+    exec.verify_stop(&toks, 0, m, layer, stage)?;
+    exec.synchronize()?;
+    for (n, a) in &ar {
+        let all = exec.read_buf8(n, m)?;
+        let row = all.len() / m;
+        let b = &all[(m - 1) * row..m * row];
+        if a.len() != row {
+            println!("{n}: 길이 불일치 {} vs {row}", a.len());
+            continue;
+        }
+        let maxabs = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("층{layer} 단계{stage} 행{} {n:<10} cos {:.10} max_abs {maxabs:.3e}", m - 1, cos(a, b));
+    }
+    if stage == 4 {
+        let (ids, nu) = exec.read_router8(m)?;
+        println!("검증 라우터 ids(마지막 행) {:?} 고유 {nu}", &ids[(m - 1) * 8..m * 8]);
+        let (ai, _) = exec.read_router()?;
+        println!("AR 라우터 ids {:?}", ai);
+    }
+    Ok(())
 }
