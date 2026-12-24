@@ -15,6 +15,14 @@
 #define PF_EPS 1e-6f
 #define PF_KIND_P8 7
 #define PF_KIND_BF 8
+// 텐서코어 fp32 누산은 절단(RZ)이라 긴 사슬은 편향이 커진다 → mma 몇 개마다 부분합 `part`를 일반 fp32 `acc`에 RN으로 합산한다.
+#define PF_FLUSH()                                         \
+  _Pragma("unroll") for (int q = 0; q < PF_NT; ++q) {      \
+    acc[q][0] += part[q][0]; part[q][0] = 0.f;             \
+    acc[q][1] += part[q][1]; part[q][1] = 0.f;             \
+    acc[q][2] += part[q][2]; part[q][2] = 0.f;             \
+    acc[q][3] += part[q][3]; part[q][3] = 0.f;             \
+  }
 
 // ───────────────────────────── 워프 GEMM 코어 ─────────────────────────────
 
@@ -28,6 +36,9 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
   int xo[PF_NT];
 #pragma unroll
   for (int nt = 0; nt < PF_NT; ++nt) xo[nt] = xrow_s[min(nt * 8 + g, cnt - 1)] * K;
+  float part[PF_NT][4];
+#pragma unroll
+  for (int q = 0; q < PF_NT; ++q) { part[q][0] = part[q][1] = part[q][2] = part[q][3] = 0.f; }
   if constexpr (KIND < PF_KIND_P8) {
     typedef PfTier<KIND> TR;
     const int tc = K >> 4;
@@ -48,14 +59,16 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
       for (int nt = 0; nt < PF_NT; ++nt) {
         if (nt < nnt) {
           const uint2 b = __ldg(reinterpret_cast<const uint2*>(xh + xo[nt] + j * 16 + 4 * t));
-          pf_mma16(acc[nt], a0, a1, a2, a3, b.x, b.y);
+          pf_mma16(part[nt], a0, a1, a2, a3, b.x, b.y);
           if (xl != nullptr) {
             const uint2 l = __ldg(reinterpret_cast<const uint2*>(xl + xo[nt] + j * 16 + 4 * t));
-            pf_mma16(acc[nt], a0, a1, a2, a3, l.x, l.y);
+            pf_mma16(part[nt], a0, a1, a2, a3, l.x, l.y);
           }
         }
       }
+      if ((j & 7) == 7) PF_FLUSH()
     }
+    PF_FLUSH()
   } else if constexpr (KIND == PF_KIND_P8) {
     const __half2 subh = __float2half2_rn(1152.0f);  // 1024 + 128
     const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
@@ -79,21 +92,23 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
         if (nt < nnt) {
           const uint4* bp = reinterpret_cast<const uint4*>(xh + xo[nt] + c + 16 * t);
           const uint4 b0 = __ldg(bp), b1 = __ldg(bp + 1);
-          pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
-          pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
-          pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
-          pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+          pf_mma16(part[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
+          pf_mma16(part[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
+          pf_mma16(part[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
+          pf_mma16(part[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
           if (xl != nullptr) {
             const uint4* lp = reinterpret_cast<const uint4*>(xl + xo[nt] + c + 16 * t);
             const uint4 l0 = __ldg(lp), l1 = __ldg(lp + 1);
-            pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
-            pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
-            pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
-            pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
+            pf_mma16(part[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
+            pf_mma16(part[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
+            pf_mma16(part[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
+            pf_mma16(part[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
           }
         }
       }
+      if (((c >> 6) & 1) == 1) PF_FLUSH()
     }
+    PF_FLUSH()
   } else {  // BF16 exact [N][K] (행 우선)
     const uint16_t* wA = reinterpret_cast<const uint16_t*>(wptr) + (size_t)(rowtile * 16 + g) * K + 16 * t;
     const uint16_t* wB = wA + (size_t)8 * K;
@@ -117,21 +132,23 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
         if (nt < nnt) {
           const uint4* bp = reinterpret_cast<const uint4*>(xh + xo[nt] + c + 16 * t);
           const uint4 b0 = __ldg(bp), b1 = __ldg(bp + 1);
-          pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
-          pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
-          pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
-          pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+          pf_mma16(part[nt], a[0][0], a[0][1], a[0][2], a[0][3], b0.x, b0.y);
+          pf_mma16(part[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
+          pf_mma16(part[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
+          pf_mma16(part[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
           if (xl != nullptr) {
             const uint4* lp = reinterpret_cast<const uint4*>(xl + xo[nt] + c + 16 * t);
             const uint4 l0 = __ldg(lp), l1 = __ldg(lp + 1);
-            pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
-            pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
-            pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
-            pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
+            pf_mma16(part[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
+            pf_mma16(part[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
+            pf_mma16(part[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
+            pf_mma16(part[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
           }
         }
       }
+      if (((c >> 6) & 1) == 1) PF_FLUSH()
     }
+    PF_FLUSH()
   }
 }
 
