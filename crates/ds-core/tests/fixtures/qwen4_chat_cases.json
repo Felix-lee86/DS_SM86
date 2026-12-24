@@ -1,0 +1,457 @@
+[
+ {
+  "name": "기본 대화(system·developer)",
+  "effort": null,
+  "messages": [
+   {
+    "content": "당신은 도우미",
+    "role": "system"
+   },
+   {
+    "content": "간결하게",
+    "role": "developer"
+   },
+   {
+    "content": "안녕하세요 😀",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\n당신은 도우미<|im_end|>\n<|im_start|>system\n간결하게<|im_end|>\n<|im_start|>user\n안녕하세요 😀<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort off",
+  "effort": "off",
+  "messages": [
+   {
+    "content": "hi",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "effort low",
+  "effort": "low",
+  "messages": [
+   {
+    "content": "hi",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort high",
+  "effort": "high",
+  "messages": [
+   {
+    "content": "hi",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort xhigh",
+  "effort": "xhigh",
+  "messages": [
+   {
+    "content": "hi",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools + tool_response 2턴",
+  "effort": null,
+  "messages": [
+   {
+    "content": "도구를 적극 활용하라.",
+    "role": "system"
+   },
+   {
+    "content": "서울과 부산 날씨?",
+    "role": "user"
+   },
+   {
+    "content": "확인해볼게요.",
+    "reasoning_content": "두 도시 호출",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "city": "서울",
+        "days": 2
+       },
+       "name": "get_weather"
+      },
+      "id": "c1",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": {
+        "city": "Busan",
+        "opts": {
+         "l": [
+          1,
+          2.5,
+          null,
+          true
+         ],
+         "u": "c"
+        }
+       },
+       "name": "get_weather"
+      },
+      "id": "c2",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "부산: 맑음",
+    "role": "tool",
+    "tool_call_id": "c2"
+   },
+   {
+    "content": "서울: 흐림\n기온 3도",
+    "role": "tool",
+    "tool_call_id": "c1"
+   },
+   {
+    "content": "서울은 흐리고 부산은 맑아요.",
+    "role": "assistant"
+   },
+   {
+    "content": "고마워",
+    "role": "user"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "description": "날씨 조회 — city 필수",
+     "name": "get_weather",
+     "parameters": {
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "description": "두 수 덧셈",
+    "name": "add",
+    "parameters": {
+     "properties": {
+      "a": {
+       "type": "number"
+      }
+     },
+     "type": "object"
+    }
+   },
+   {
+    "function": {
+     "name": "ping",
+     "parameters": {}
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"날씨 조회 — city 필수\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"type\": \"function\", \"function\": {\"description\": \"두 수 덧셈\", \"name\": \"add\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"number\"}}, \"type\": \"object\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n도구를 적극 활용하라.<|im_end|>\n<|im_start|>user\n서울과 부산 날씨?<|im_end|>\n<|im_start|>assistant\n<think>두 도시 호출</think>확인해볼게요.<tool_call>\n<function=get_weather>\n<parameter=city>\n서울\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nBusan\n</parameter>\n<parameter=opts>\n{\"l\": [1, 2.5, null, true], \"u\": \"c\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n서울: 흐림\n기온 3도\n<|im_end|>\n<|im_start|>tool\n부산: 맑음\n<|im_end|>\n<|im_start|>assistant\n<think></think>서울은 흐리고 부산은 맑아요.<|im_end|>\n<|im_start|>user\n고마워<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools xhigh 생성프롬프트 없음",
+  "effort": "xhigh",
+  "messages": [
+   {
+    "content": "도구를 적극 활용하라.",
+    "role": "system"
+   },
+   {
+    "content": "서울과 부산 날씨?",
+    "role": "user"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "description": "날씨 조회 — city 필수",
+     "name": "get_weather",
+     "parameters": {
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ],
+  "add_generation_prompt": false,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"날씨 조회 — city 필수\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n도구를 적극 활용하라.<|im_end|>\n<|im_start|>user\n서울과 부산 날씨?<|im_end|>\n"
+ },
+ {
+  "name": "assistant 사고·공백 trim",
+  "effort": "low",
+  "messages": [
+   {
+    "content": "q",
+    "role": "user"
+   },
+   {
+    "content": "  \n답변  \n",
+    "reasoning_content": "\n\n  생각  \n",
+    "role": "assistant"
+   },
+   {
+    "content": "q2",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>생각</think>답변<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "preserve_thinking=false",
+  "effort": "high",
+  "messages": [
+   {
+    "content": "u1",
+    "role": "user"
+   },
+   {
+    "content": "a1",
+    "reasoning_content": "r1",
+    "role": "assistant"
+   },
+   {
+    "content": "u2",
+    "role": "user"
+   },
+   {
+    "content": "a2",
+    "reasoning_content": "r2",
+    "role": "assistant"
+   },
+   {
+    "content": "u3",
+    "role": "user"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nu1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nu2<|im_end|>\n<|im_start|>assistant\n<think></think>a2<|im_end|>\n<|im_start|>user\nu3<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool id 미매칭 → 입력 순서",
+  "effort": null,
+  "messages": [
+   {
+    "content": "q",
+    "role": "user"
+   },
+   {
+    "content": "",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {},
+       "name": "f"
+      },
+      "id": "a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": {},
+       "name": "f"
+      },
+      "id": "b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "rb",
+    "role": "tool",
+    "tool_call_id": "b"
+   },
+   {
+    "content": "rx",
+    "role": "tool"
+   },
+   {
+    "content": "ra",
+    "role": "tool",
+    "tool_call_id": "a"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nrb\n<|im_end|>\n<|im_start|>tool\nrx\n<|im_end|>\n<|im_start|>tool\nra\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool 구간 2개 독립 정렬",
+  "effort": "off",
+  "messages": [
+   {
+    "content": "q",
+    "role": "user"
+   },
+   {
+    "content": "",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "k": "v"
+       },
+       "name": "f"
+      },
+      "id": "a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": {},
+       "name": "g"
+      },
+      "id": "b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "rb",
+    "role": "tool",
+    "tool_call_id": "b"
+   },
+   {
+    "content": "ra",
+    "role": "tool",
+    "tool_call_id": "a"
+   },
+   {
+    "content": "중간",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {
+        "x": "1\n2"
+       },
+       "name": "h"
+      },
+      "id": "z",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "rz",
+    "role": "tool",
+    "tool_call_id": "z"
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nra\n<|im_end|>\n<|im_start|>tool\nrb\n<|im_end|>\n<|im_start|>assistant\n<think></think>중간<tool_call>\n<function=h>\n<parameter=x>\n1\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nrz\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "assistant tool_calls 인자 없음·특수문자",
+  "effort": "high",
+  "messages": [
+   {
+    "content": "q",
+    "role": "user"
+   },
+   {
+    "content": "",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": {},
+       "name": "noargs"
+      },
+      "id": "a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": {
+        "e": [],
+        "f": -1.5,
+        "n": 0,
+        "s": "따옴표\" 역슬래시\\ 탭\t"
+       },
+       "name": "q"
+      },
+      "id": "b",
+      "type": "function"
+     }
+    ]
+   }
+  ],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=noargs>\n</function>\n</tool_call><tool_call>\n<function=q>\n<parameter=e>\n[]\n</parameter>\n<parameter=f>\n-1.5\n</parameter>\n<parameter=n>\n0\n</parameter>\n<parameter=s>\n따옴표\" 역슬래시\\ 탭\t\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "빈 대화",
+  "effort": null,
+  "messages": [],
+  "tools": [],
+  "add_generation_prompt": true,
+  "preserve_thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]
