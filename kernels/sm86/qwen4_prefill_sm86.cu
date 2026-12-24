@@ -1572,3 +1572,147 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe_i8(
   }
 #undef PF_MOEI8_CASE
 }
+
+// ───────────────────────────── 어텐션 v2: QKᵀ·PV 모두 텐서코어(GQA 8헤드, 청크당 배리어 1회) ─────────────────────────────
+// 블록 = (KV 헤드 kh, 쿼리 행), 워프 4개. 키 64개 청크마다:
+//  1) 워프 w가 키 16개(n8 타일 2개)의 QKᵀ: A 행 0-7 = q_hi(헤드 8개), 행 8-15 = q_lo → c0+c2 = q·k(22비트 정밀), mma 수 절반.
+//  2) 점수(×1/16)를 smem(이중 버퍼)에 쓰고 배리어 1회.
+//  3) 모든 워프가 헤드 g의 64점수로 같은 online softmax(m, α, p)를 계산 — 레인(g,t)은 키 {2t,2t+1,2t+8,2t+9}+16ks만 맡아
+//     PV A 프래그먼트(a0/a2 = p_hi, a1/a3 = p_lo 잔차 → 행 g+8 출력을 행 g에 더함)를 셔플 없이 만든다.
+//  4) PV: 워프 w = 차원 64개(n8 타일 8개, 열 n = g ↔ 차원 w·64 + 8g + nt) — V는 키별 LDG.128 한 번 + __byte_perm.
+// 워프마다 소유 차원이 달라 워프 간 결합이 필요 없다. 슬롯 → 토큰 규약은 pf_attn_tc와 동일. grid = (2, M), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+pf_attn_tc2(const float* __restrict__ q_in, const float* __restrict__ g_in, const __half* __restrict__ kq,
+            const __half* __restrict__ vq, const int* __restrict__ meta, const int* __restrict__ sel,
+            float* __restrict__ out) {
+  __shared__ int sTk[2112];  // nk ≤ 2051 → 64 배수 올림
+  __shared__ float sS[2][8][68];
+  const int kh = blockIdx.x, row = blockIdx.y;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > 2051;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (2048 + (n_kv - nb4)) : n_kv;
+  q_in += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  g_in += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  out += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  sel += (size_t)row * 512;
+  const int nkp = (nk + 63) & ~63;
+  for (int j = tid; j < nkp; j += 128) {
+    int tk = 0;
+    if (j < nk) tk = sparse ? ((j < 2048) ? (__ldg(sel + (j >> 2)) << 2) + (j & 3) : nb4 + (j - 2048)) : j;
+    sTk[j] = tk;
+  }
+  uint32_t qh0[16], qh2[16], ql0[16], ql2[16];
+#pragma unroll
+  for (int s = 0; s < 16; ++s) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(q_in + g * 256 + s * 16 + 4 * t));
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    const __half2 la = __floats2half2_rn(v.x - fa.x, v.y - fa.y), lb = __floats2half2_rn(v.z - fb.x, v.w - fb.y);
+    qh0[s] = *reinterpret_cast<const uint32_t*>(&a);
+    qh2[s] = *reinterpret_cast<const uint32_t*>(&b);
+    ql0[s] = *reinterpret_cast<const uint32_t*>(&la);
+    ql2[s] = *reinterpret_cast<const uint32_t*>(&lb);
+  }
+  __syncthreads();
+  float acc[8][4];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f; }
+  float m_run = -1e30f, lsum = 0.f;
+  const int dbase = warp * 64 + 8 * g;  // V LDG.128: 차원 dbase..dbase+7
+  int buf = 0;
+  for (int c0 = 0; c0 < nk; c0 += 64, buf ^= 1) {
+    // 1) QKᵀ(워프 키 16개)
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int kl = warp * 16 + nt * 8;
+      float sc[4] = {0.f, 0.f, 0.f, 0.f};
+      const __half* kr = kq + ((size_t)sTk[c0 + kl + g] * 2 + kh) * 256 + 4 * t;
+#pragma unroll
+      for (int s = 0; s < 16; ++s) {
+        const uint2 b = __ldg(reinterpret_cast<const uint2*>(kr + s * 16));
+        pf_mma16(sc, qh0[s], ql0[s], qh2[s], ql2[s], b.x, b.y);
+      }
+      const int k0 = kl + 2 * t;
+      sS[buf][g][k0] = (c0 + k0 < nk) ? (sc[0] + sc[2]) * 0.0625f : -INFINITY;
+      sS[buf][g][k0 + 1] = (c0 + k0 + 1 < nk) ? (sc[1] + sc[3]) * 0.0625f : -INFINITY;
+    }
+    __syncthreads();
+    // 3) online softmax(헤드 g, 레인 t 담당 키 16개)
+    float sv[4][4];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const float2 x0 = *reinterpret_cast<const float2*>(&sS[buf][g][ks * 16 + 2 * t]);
+      const float2 x1 = *reinterpret_cast<const float2*>(&sS[buf][g][ks * 16 + 2 * t + 8]);
+      sv[ks][0] = x0.x; sv[ks][1] = x0.y; sv[ks][2] = x1.x; sv[ks][3] = x1.y;
+      mx = fmaxf(mx, fmaxf(fmaxf(x0.x, x0.y), fmaxf(x1.x, x1.y)));
+    }
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    const float m_new = fmaxf(m_run, mx);
+    const float al = expf(m_run - m_new);
+    m_run = m_new;
+    lsum *= al;
+    uint32_t pa[4][4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      float pv[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) { pv[i] = expf(sv[ks][i] - m_new); lsum += pv[i]; }
+      const __half2 h0 = __floats2half2_rn(pv[0], pv[1]), h2 = __floats2half2_rn(pv[2], pv[3]);
+      const float2 f0 = __half22float2(h0), f2 = __half22float2(h2);
+      const __half2 l0 = __floats2half2_rn(pv[0] - f0.x, pv[1] - f0.y), l2 = __floats2half2_rn(pv[2] - f2.x, pv[3] - f2.y);
+      pa[ks][0] = *reinterpret_cast<const uint32_t*>(&h0);
+      pa[ks][1] = *reinterpret_cast<const uint32_t*>(&l0);
+      pa[ks][2] = *reinterpret_cast<const uint32_t*>(&h2);
+      pa[ks][3] = *reinterpret_cast<const uint32_t*>(&l2);
+    }
+    // 4) PV(워프 차원 64개)
+    float part[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { part[i][0] = part[i][1] = part[i][2] = part[i][3] = 0.f; }
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int kb = c0 + ks * 16 + 2 * t;
+      const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(vq + ((size_t)sTk[kb] * 2 + kh) * 256 + dbase));
+      const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(vq + ((size_t)sTk[kb + 1] * 2 + kh) * 256 + dbase));
+      const uint4 v8 = __ldg(reinterpret_cast<const uint4*>(vq + ((size_t)sTk[kb + 8] * 2 + kh) * 256 + dbase));
+      const uint4 v9 = __ldg(reinterpret_cast<const uint4*>(vq + ((size_t)sTk[kb + 9] * 2 + kh) * 256 + dbase));
+      const uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w}, r1[4] = {v1.x, v1.y, v1.z, v1.w};
+      const uint32_t r8[4] = {v8.x, v8.y, v8.z, v8.w}, r9[4] = {v9.x, v9.y, v9.z, v9.w};
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const uint32_t sl = (nt & 1) ? 0x7632u : 0x5410u;
+        const uint32_t b0 = __byte_perm(r0[nt >> 1], r1[nt >> 1], sl);
+        const uint32_t b1 = __byte_perm(r8[nt >> 1], r9[nt >> 1], sl);
+        pf_mma16(part[nt], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      acc[nt][0] = fmaf(acc[nt][0], al, part[nt][0] + part[nt][2]);
+      acc[nt][1] = fmaf(acc[nt][1], al, part[nt][1] + part[nt][3]);
+    }
+  }
+  lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+  lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+  const float inv = 1.0f / lsum;
+  // 레인(g,t): 헤드 g, 차원 w·64 + 16t + i  (c0 → i = nt, c1 → i = 8 + nt)
+  const int d0 = warp * 64 + 16 * t;
+  float o[16];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) { o[nt] = acc[nt][0]; o[8 + nt] = acc[nt][1]; }
+#pragma unroll
+  for (int i = 0; i < 16; i += 4) {
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(g_in + g * 256 + d0 + i));
+    float4 r;
+    r.x = o[i] * inv * q4c_sigmoid(gv.x);
+    r.y = o[i + 1] * inv * q4c_sigmoid(gv.y);
+    r.z = o[i + 2] * inv * q4c_sigmoid(gv.z);
+    r.w = o[i + 3] * inv * q4c_sigmoid(gv.w);
+    *reinterpret_cast<float4*>(out + g * 256 + d0 + i) = r;
+  }
+}

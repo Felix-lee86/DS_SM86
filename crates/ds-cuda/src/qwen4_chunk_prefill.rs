@@ -153,6 +153,8 @@ pub struct ChunkPrefill<'e, 'd> {
     /// INT8 적용 구간 비트(1 = MoE, 2 = dense 투영, 4 = HC). `PF_I8_MASK`, 기본 7.
     i8_mask: u32,
     attn_tc: bool,
+    /// 어텐션 v2(QKᵀ·PV 텐서코어, `PF_ATTN_V2=0` 폴백: v1 `pf_attn_tc`).
+    attn_v2: bool,
     rec2: bool,
     score_tc: bool,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
@@ -310,6 +312,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
             i8_mask: std::env::var("PF_I8_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
+            attn_v2: std::env::var("PF_ATTN_V2").map(|v| v != "0").unwrap_or(true),
             score_tc: std::env::var("PF_SCORE_TC").map(|v| v != "0").unwrap_or(true),
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
@@ -677,7 +680,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
         let mut p = kargs![qi, gi_, kq, vq, meta, sel, out];
         if self.attn_tc {
-            unsafe { self.pf.launch("pf_attn_tc", [2, m as u32, 1], 128, 0, st, &mut p)? };
+            let name = if self.attn_v2 { "pf_attn_tc2" } else { "pf_attn_tc" };
+            unsafe { self.pf.launch(name, [2, m as u32, 1], 128, 0, st, &mut p)? };
         } else {
             unsafe { self.qk.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
         }
