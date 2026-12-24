@@ -117,11 +117,11 @@ __device__ __forceinline__ void q4c_wht256(float (&v)[8], int lane) {
   }
 #pragma unroll
   for (int s = 0; s < 5; ++s) {
-    const bool upper = (lane >> s) & 1;
+    const float sg = ((lane >> s) & 1) ? -1.0f : 1.0f;  // 상위 레인: o - v, 하위: v + o  ≡ o + sg·v (±1 곱은 정확)
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const float o = __shfl_xor_sync(0xffffffffu, v[i], 1 << s);
-      v[i] = upper ? (o - v[i]) : (v[i] + o);
+      v[i] = fmaf(sg, v[i], o);
     }
   }
 }
@@ -161,15 +161,15 @@ __device__ __forceinline__ float4 q4c_h128_out_w(float4 in, uint32_t sword, int 
   a = v1; b = v3; v1 = a + b; v3 = a - b;
 #pragma unroll
   for (int s = 0; s < 5; ++s) {
-    const bool upper = (lane >> s) & 1;
+    const float sg = ((lane >> s) & 1) ? -1.0f : 1.0f;
     const float o0 = __shfl_xor_sync(0xffffffffu, v0, 1 << s);
     const float o1 = __shfl_xor_sync(0xffffffffu, v1, 1 << s);
     const float o2 = __shfl_xor_sync(0xffffffffu, v2, 1 << s);
     const float o3 = __shfl_xor_sync(0xffffffffu, v3, 1 << s);
-    v0 = upper ? (o0 - v0) : (v0 + o0);
-    v1 = upper ? (o1 - v1) : (v1 + o1);
-    v2 = upper ? (o2 - v2) : (v2 + o2);
-    v3 = upper ? (o3 - v3) : (v3 + o3);
+    v0 = fmaf(sg, v0, o0);
+    v1 = fmaf(sg, v1, o1);
+    v2 = fmaf(sg, v2, o2);
+    v3 = fmaf(sg, v3, o3);
   }
   const float scale = 1.0f / sqrtf(128.0f);
   const uint32_t nib = (sword >> (gi & 31)) & 0xFu;
