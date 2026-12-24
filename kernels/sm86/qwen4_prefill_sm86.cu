@@ -21,8 +21,8 @@
 // 워프 1개 = 16행 타일(rowtile) × cnt(≤PF_TB) 토큰. xrow_s[i] = i번째 토큰의 x 행 번호(f16 [Mx][K]).
 template <int KIND>
 __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int rowtile, int K,
-                                             const uint16_t* __restrict__ xh, const int* xrow_s, int cnt,
-                                             float (&acc)[PF_NT][4]) {
+                                             const uint16_t* __restrict__ xh, const uint16_t* __restrict__ xl,
+                                             const int* xrow_s, int cnt, float (&acc)[PF_NT][4]) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int nnt = (cnt + 7) >> 3;
   int xo[PF_NT];
@@ -49,6 +49,10 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
         if (nt < nnt) {
           const uint2 b = __ldg(reinterpret_cast<const uint2*>(xh + xo[nt] + j * 16 + 4 * t));
           pf_mma16(acc[nt], a0, a1, a2, a3, b.x, b.y);
+          if (xl != nullptr) {
+            const uint2 l = __ldg(reinterpret_cast<const uint2*>(xl + xo[nt] + j * 16 + 4 * t));
+            pf_mma16(acc[nt], a0, a1, a2, a3, l.x, l.y);
+          }
         }
       }
     }
@@ -79,6 +83,14 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
           pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
           pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
           pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+          if (xl != nullptr) {
+            const uint4* lp = reinterpret_cast<const uint4*>(xl + xo[nt] + c + 16 * t);
+            const uint4 l0 = __ldg(lp), l1 = __ldg(lp + 1);
+            pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
+            pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
+            pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
+            pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
+          }
         }
       }
     }
@@ -109,6 +121,14 @@ __device__ __forceinline__ void pf_warp_gemm(const void* __restrict__ wptr, int 
           pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], b0.z, b0.w);
           pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], b1.x, b1.y);
           pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], b1.z, b1.w);
+          if (xl != nullptr) {
+            const uint4* lp = reinterpret_cast<const uint4*>(xl + xo[nt] + c + 16 * t);
+            const uint4 l0 = __ldg(lp), l1 = __ldg(lp + 1);
+            pf_mma16(acc[nt], a[0][0], a[0][1], a[0][2], a[0][3], l0.x, l0.y);
+            pf_mma16(acc[nt], a[1][0], a[1][1], a[1][2], a[1][3], l0.z, l0.w);
+            pf_mma16(acc[nt], a[2][0], a[2][1], a[2][2], a[2][3], l1.x, l1.y);
+            pf_mma16(acc[nt], a[3][0], a[3][1], a[3][2], a[3][3], l1.z, l1.w);
+          }
         }
       }
     }
@@ -150,8 +170,9 @@ __device__ __forceinline__ void pf_store(const float (&acc)[PF_NT][4], int rowti
 // grid = (ceil(N/64), ceil(M/PF_TB)), block = 128(워프 4개 = 16행 타일 4개). y[M][N].
 #define PF_DENSE(KIND, NAME)                                                                              \
   extern "C" __global__ void __launch_bounds__(128) pf_gemm_dense_##NAME(                                 \
-      const uint16_t* __restrict__ xh, const float* __restrict__ sumx, const void* __restrict__ w,         \
-      const __half* __restrict__ sr, float unit, float* __restrict__ y, int N, int K, int M) {             \
+      const uint16_t* __restrict__ xh, const uint16_t* __restrict__ xl, const float* __restrict__ sumx,   \
+      const void* __restrict__ w, const __half* __restrict__ sr, float unit, float* __restrict__ y,       \
+      int N, int K, int M) {                                                                               \
     __shared__ int xrow_s[PF_TB];                                                                          \
     const int m0 = blockIdx.y * PF_TB;                                                                     \
     const int cnt = min(PF_TB, M - m0);                                                                    \
@@ -161,7 +182,7 @@ __device__ __forceinline__ void pf_store(const float (&acc)[PF_NT][4], int rowti
     if (rowtile * 16 >= N) return;                                                                         \
     float acc[PF_NT][4];                                                                                   \
     _Pragma("unroll") for (int a = 0; a < PF_NT; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0.f; } \
-    pf_warp_gemm<KIND>(w, rowtile, K, xh, xrow_s, cnt, acc);                                               \
+    pf_warp_gemm<KIND>(w, rowtile, K, xh, xl, xrow_s, cnt, acc);                                           \
     pf_store<KIND>(acc, rowtile, N, y, xrow_s, xrow_s, cnt, sumx, sr, unit);                               \
   }
 PF_DENSE(0, t2)
@@ -179,7 +200,8 @@ PF_DENSE(8, bf)
 // gu_mode=1: x 행 = 토큰(s>>3, 8전문가 공유 입력), 0: x 행 = 슬롯 s(down 입력). 출력 행 = 슬롯 s.
 // grid = (N/64, 최대 작업 수), block = 128.
 extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe(
-    const uint16_t* __restrict__ xh, const float* __restrict__ sumx, const uint64_t* __restrict__ tb_streams,
+    const uint16_t* __restrict__ xh, const uint16_t* __restrict__ xl, const float* __restrict__ sumx,
+    const uint64_t* __restrict__ tb_streams,
     const uint64_t* __restrict__ tb_srow, const uint32_t* __restrict__ tb_tier, const float* __restrict__ tb_unit,
     const int4* __restrict__ wl, const int* __restrict__ nwl, const int* __restrict__ sorted_slot,
     float* __restrict__ y, int N, int K, int gu_mode) {
@@ -205,12 +227,12 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe(
   const float unit = tb_unit[e];
 #define PF_MOE_CASE(T)                                                       \
   case T:                                                                    \
-    pf_warp_gemm<T>(wp, rowtile, K, xh, xrow_s, cnt, acc);                   \
+    pf_warp_gemm<T>(wp, rowtile, K, xh, xl, xrow_s, cnt, acc);               \
     pf_store<T>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit);     \
     break;
   switch (tb_tier[e]) {
     PF_MOE_CASE(0) PF_MOE_CASE(1) PF_MOE_CASE(2) PF_MOE_CASE(3) PF_MOE_CASE(4) PF_MOE_CASE(5)
-    default: pf_warp_gemm<6>(wp, rowtile, K, xh, xrow_s, cnt, acc);
+    default: pf_warp_gemm<6>(wp, rowtile, K, xh, xl, xrow_s, cnt, acc);
              pf_store<6>(acc, rowtile, N, y, xrow_s, out_s, cnt, sumx, sr, unit); break;
   }
 #undef PF_MOE_CASE
@@ -220,7 +242,7 @@ extern "C" __global__ void __launch_bounds__(128) pf_gemm_moe(
 
 // f32 [M][K] → f16 [M][K] + 행 합(f16 반올림 값 기준, 고정 순서). grid = M, block = 256.
 extern "C" __global__ void __launch_bounds__(256)
-pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, float* __restrict__ sumx, int K) {
+pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, uint16_t* __restrict__ xl, float* __restrict__ sumx, int K) {
   __shared__ float red[8];
   const size_t row = blockIdx.x;
   x += row * K;
@@ -231,6 +253,15 @@ pf_cvt_f16(const float* __restrict__ x, uint16_t* __restrict__ xh, float* __rest
     const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
     const float2 fa = __half22float2(a), fb = __half22float2(b);
     s += (fa.x + fa.y) + (fb.x + fb.y);
+    if (xl != nullptr) {  // 잔차 f16(hi+lo ≈ 22비트): Σx에도 lo를 더한다
+      const __half2 la = __floats2half2_rn(v.x - fa.x, v.y - fa.y), lb = __floats2half2_rn(v.z - fb.x, v.w - fb.y);
+      const float2 fla = __half22float2(la), flb = __half22float2(lb);
+      s += (fla.x + fla.y) + (flb.x + flb.y);
+      uint2 lo;
+      lo.x = *reinterpret_cast<const uint32_t*>(&la);
+      lo.y = *reinterpret_cast<const uint32_t*>(&lb);
+      *reinterpret_cast<uint2*>(xl + i) = lo;
+    }
     uint2 o;
     o.x = *reinterpret_cast<const uint32_t*>(&a);
     o.y = *reinterpret_cast<const uint32_t*>(&b);
