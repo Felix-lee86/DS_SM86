@@ -229,10 +229,10 @@ impl<'d> Qwen4Exec<'d> {
             }
             LinearKind::Plain8 => {
                 let wpr = rows_wpr(l.n);
-                let name = self.nm(format!("qwen4_fitq_gemv_plain8_w{wpr}_m8"));
+                let name = self.nm(format!("qwen4_fitq_gemv_plain8_w{wpr}_r4_m8"));
                 let (n, k, mi) = (l.n as i32, l.k as i32, m as i32);
                 let (data, s_row) = (l.data, l.s_row);
-                let rpb = 8 / wpr;
+                let rpb = (8 / wpr) * 4; // 워프 그룹당 연속 4행(x 청크 재사용)
                 let mut p = kargs![x, data, s_row, y, n, k, mi];
                 unsafe { self.fit.launch(name, [l.n.div_ceil(rpb) as u32, 1, 1], 256, 0, &self.stream, &mut p) }
             }
@@ -337,7 +337,8 @@ impl<'d> Qwen4Exec<'d> {
         let (n, k) = (set.n as i32, set.k as i32);
         let mut p = kargs![x, ts, tr, tt, tu, uids, umask, nu, ids, y, n, k];
         let nm = self.nm(format!("{name_prefix}_w{nw}"));
-        unsafe { self.fit.launch(nm, [(set.n / 16) as u32, (MM * 8) as u32, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
+        // 슬롯 64 × 패스 2(활성 행 5개 이상인 전문가의 나머지)
+        unsafe { self.fit.launch(nm, [(set.n / 16) as u32, (MM * 8 * 2) as u32, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
     }
 
     fn moe_m(&self, ly: &Qwen4Layer, m: usize) -> Result<(), String> {
@@ -363,14 +364,14 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { self.fit.launch("qwen4_moe_router_m_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         let gu = &mlp.gate_up;
-        self.moe_gemv_m("qwen4_moe_gemv_m_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
+        self.moe_gemv_m("qwen4_moe_gemv_m4_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
         let dn = &mlp.down;
         {
             let (ygu, ids, osg, dsin, xdn) = (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn);
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
             unsafe { self.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
-        self.moe_gemv_m("qwen4_moe_gemv_m_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
+        self.moe_gemv_m("qwen4_moe_gemv_m4_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (v.y_dn, v.top_ids, v.top_w, dn.out_signs_table(), v.y_sh, v.sg, v.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
