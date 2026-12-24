@@ -1757,15 +1757,9 @@ pf_unpack_s8_p8(const uint4* __restrict__ w, uint4* __restrict__ out, int ng) {
   out[2 * i + 1] = make_uint4(lo.z ^ x, hi.z ^ x, lo.w ^ x, hi.w ^ x);
 }
 
-// 제자리 s32 → f32: y[m][n] = (acc + corr·sq[m])·sx[m]·unit·s_row[n]. grid = (ceil(N/1024), M), block = 256. N은 4의 배수.
-extern "C" __global__ void __launch_bounds__(256)
-pf_epi_i8(float* __restrict__ y, const float* __restrict__ sx, const float* __restrict__ sq, const __half* __restrict__ sr,
-          float unit, float corr, int N) {
-  const int n = (blockIdx.x * 256 + threadIdx.x) * 4;
-  if (n >= N) return;
-  const size_t m = blockIdx.y;
-  float* p = y + m * N + n;
-  const int4 a = *reinterpret_cast<const int4*>(p);
+// INT8 에필로그 4원소: (acc + corr·sq[m])·sx[m]·unit·s_row[n..n+3] (pf_store_i8과 같은 연산 순서).
+__device__ __forceinline__ float4 pf_epi4(int4 a, const float* __restrict__ sx, const float* __restrict__ sq,
+                                          const __half* __restrict__ sr, float unit, float corr, size_t m, int n) {
   const float cq = corr * __ldg(sq + m), xs = __ldg(sx + m);
   const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(sr + n));
   const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s2.x));
@@ -1775,7 +1769,113 @@ pf_epi_i8(float* __restrict__ y, const float* __restrict__ sx, const float* __re
   o.y = ((float)a.y + cq) * (xs * (unit * f0.y));
   o.z = ((float)a.z + cq) * (xs * (unit * f1.x));
   o.w = ((float)a.w + cq) * (xs * (unit * f1.y));
-  *reinterpret_cast<float4*>(p) = o;
+  return o;
+}
+
+// 제자리 s32 → f32: y[m][n] = (acc + corr·sq[m])·sx[m]·unit·s_row[n]. grid = (ceil(N/1024), M), block = 256. N은 4의 배수.
+extern "C" __global__ void __launch_bounds__(256)
+pf_epi_i8(float* __restrict__ y, const float* __restrict__ sx, const float* __restrict__ sq, const __half* __restrict__ sr,
+          float unit, float corr, int N) {
+  const int n = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (n >= N) return;
+  const size_t m = blockIdx.y;
+  float* p = y + m * N + n;
+  *reinterpret_cast<float4*>(p) = pf_epi4(*reinterpret_cast<const int4*>(p), sx, sq, sr, unit, corr, m, n);
+}
+
+// split-K 부분합(s32 [splits][M][N]) 합산 + 에필로그 → y f32 [M][N]. grid = (ceil(N/1024), M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_epi_i8_sum(const int* __restrict__ c, int splits, float* __restrict__ y, const float* __restrict__ sx,
+              const float* __restrict__ sq, const __half* __restrict__ sr, float unit, float corr, int N, int M) {
+  const int n = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (n >= N) return;
+  const size_t m = blockIdx.y;
+  int4 a = make_int4(0, 0, 0, 0);
+  for (int s = 0; s < splits; ++s) {
+    const int4 v = __ldg(reinterpret_cast<const int4*>(c + ((size_t)s * M + m) * N + n));
+    a.x += v.x; a.y += v.y; a.z += v.z; a.w += v.w;
+  }
+  *reinterpret_cast<float4*>(y + m * N + n) = pf_epi4(a, sx, sq, sr, unit, corr, m, n);
+}
+
+// 제자리 s32 → f32 + 출력 회전(qwen4_rht_out_f32와 같은 H128·부호·1/√128). grid = ceil(M·N/128/4), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+pf_rht_out_i8(float* __restrict__ y, const uint32_t* __restrict__ sign_bits, const float* __restrict__ sx,
+              const float* __restrict__ sq, const __half* __restrict__ sr, float unit, float corr, int N, int M) {
+  const int lane = threadIdx.x & 31, wid = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int nb = N >> 7;
+  if (wid >= M * nb) return;
+  const int row = wid / nb, blk = wid - row * nb;
+  const int gi = blk * 128 + 4 * lane;
+  float* p = y + (size_t)row * N + gi;
+  const float4 v = pf_epi4(*reinterpret_cast<const int4*>(p), sx, sq, sr, unit, corr, row, gi);
+  *reinterpret_cast<float4*>(p) = q4c_h128_out_w(v, __ldg(sign_bits + (gi >> 5)), gi, lane);
+}
+
+// qwen4_hc_mix_out_f32와 같은 계산이지만 gate_rot이 INT8 GEMM의 s32 누산(에필로그 미적용)이다 → 에필로그 패스 융합.
+extern "C" __global__ void __launch_bounds__(1024)
+pf_hc_mix_out_i8(const int* __restrict__ gate_acc, const uint32_t* __restrict__ osign, const float* __restrict__ sx,
+                 const float* __restrict__ sq, const __half* __restrict__ sr, float unit, float corr,
+                 const float* __restrict__ xn, const uint32_t* __restrict__ rot_sign, float* __restrict__ blk_in,
+                 float* __restrict__ xrot, float* __restrict__ tap) {
+  __shared__ float sm[8192];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const size_t r = blockIdx.y;
+  gate_acc += r * 8192;
+  xn += r * 8192;
+  blk_in += r * 2048;
+  if (xrot != nullptr) xrot += r * 2048;
+  if (tap != nullptr) tap += r * 10240;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int c = warp + i * 32;
+    float4 v = pf_epi4(*reinterpret_cast<const int4*>(gate_acc + c * 128 + lane * 4), sx, sq, sr, unit, corr, r, c * 128 + lane * 4);
+    v = q4c_h128_out(v, osign, c * 128, lane);
+    const float4 n = q4c_ld4(xn + c * 128 + lane * 4);
+    float4 o;
+    o.x = q4c_sigmoid(v.x) * n.x;
+    o.y = q4c_sigmoid(v.y) * n.y;
+    o.z = q4c_sigmoid(v.z) * n.z;
+    o.w = q4c_sigmoid(v.w) * n.w;
+    *reinterpret_cast<float4*>(&sm[c * 128 + lane * 4]) = o;
+  }
+  __syncthreads();
+  float a0, a1;
+  {
+    float a = sm[t];
+    a += sm[2048 + t];
+    a += sm[4096 + t];
+    a += sm[6144 + t];
+    a0 = a / 4.0f;
+    float b = sm[t + 1024];
+    b += sm[2048 + t + 1024];
+    b += sm[4096 + t + 1024];
+    b += sm[6144 + t + 1024];
+    a1 = b / 4.0f;
+  }
+  blk_in[t] = a0;
+  blk_in[t + 1024] = a1;
+  if (tap != nullptr) {
+    tap[t] = a0;
+    tap[t + 1024] = a1;
+  }
+  if (rot_sign == nullptr) return;
+  __syncthreads();
+  sm[t] = a0;
+  sm[t + 1024] = a1;
+  __syncthreads();
+  if (warp < 8) {
+    float v[8];
+    const int base = warp * 256 + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = sm[base + i];
+    q4c_sign_in8(v, rot_sign, base);
+    q4c_wht_block<8>(v, warp, lane, sm + 2048, 1);
+    const float sc = 1.0f / sqrtf(2048.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= sc;
+    q4c_st8(xrot + base, v);
+  }
 }
 
 // ───────────────────────────── Phase 2B-4: GDN chunkwise(WY) 점화식 ─────────────────────────────
@@ -1791,7 +1891,7 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
           const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias, float* __restrict__ ut,
           float* __restrict__ wt, float* __restrict__ aqk, float* __restrict__ gl, int M, int MS) {
   __shared__ float sK[PF_WC][33], sQ[PF_WC][33];
-  __shared__ __align__(16) float sA[PF_WC][68];
+  __shared__ __align__(16) float sAT[PF_WC][68];  // Aᵀ: sAT[s][t] = A[t][s]
   __shared__ float sg[PF_WC], sb[PF_WC];
   const int h = blockIdx.x, c = blockIdx.y, kh = h >> 1, tid = threadIdx.x;
   const int m0 = c * PF_WC, tn = min(PF_WC, M - m0);
@@ -1852,7 +1952,7 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
     for (int j = 0; j < 4; ++j) {
       const int r = ti + 16 * i, cl = si + 16 * j;
       // A[t=r][s=cl] (s<t)
-      sA[r][cl] = (cl < r) ? sb[r] * expf(sg[r] - sg[cl]) * kk[i][j] : 0.f;
+      sAT[cl][r] = (cl < r) ? sb[r] * expf(sg[r] - sg[cl]) * kk[i][j] : 0.f;
       // Aqkᵀ[s=r][t=cl] (s≤t)
       aq[r * PF_WC + cl] = (r <= cl) ? expf(sg[cl] - sg[r]) * kq[i][j] : 0.f;
     }
@@ -1871,18 +1971,18 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
     }
     x[t] = v;
   }
+  // 열 방향(right-looking): x[s] 확정 후 x[t>s] −= A[t][s]·x[s] — t끼리 독립이라 FMA 사슬 지연이 겹친다.
 #pragma unroll
-  for (int t = 1; t < PF_WC; ++t) {
-    float a0 = 0.f, a1 = 0.f;
+  for (int s = 0; s < PF_WC - 1; ++s) {
+    const float xs = x[s];
 #pragma unroll
-    for (int s = 0; s < t; s += 4) {
-      const float4 av = *reinterpret_cast<const float4*>(&sA[t][s]);
-      a0 = fmaf(av.x, x[s], a0);
-      a1 = fmaf(av.y, x[s + 1], a1);
-      a0 = fmaf(av.z, x[s + 2], a0);
-      a1 = fmaf(av.w, x[s + 3], a1);
+    for (int t4 = (s + 1) & ~3; t4 < PF_WC; t4 += 4) {
+      const float4 av = *reinterpret_cast<const float4*>(&sAT[s][t4]);
+      if (t4 + 0 > s) x[t4 + 0] = fmaf(-av.x, xs, x[t4 + 0]);
+      if (t4 + 1 > s) x[t4 + 1] = fmaf(-av.y, xs, x[t4 + 1]);
+      if (t4 + 2 > s) x[t4 + 2] = fmaf(-av.z, xs, x[t4 + 2]);
+      if (t4 + 3 > s) x[t4 + 3] = fmaf(-av.w, xs, x[t4 + 3]);
     }
-    x[t] -= a0 + a1;
   }
   float* dst = (isw ? wt : ut) + ((size_t)h * MS + m0) * 128 + j;
 #pragma unroll
@@ -1892,7 +1992,8 @@ pf_gdn_wy(const float* __restrict__ cv, const float* __restrict__ ab_a, const fl
 }
 
 // K2. 블록 = (헤드 h, v 32열 조각 vs) → 상태 Sᵀ[128 k][32 v]를 smem에 두고 서브청크를 순차 처리. grid = 128, block = 256.
-// 스레드 타일: rg = tid>>3 (행 4개), vg = tid&7 (v 4개).
+// 스레드 타일: rg = tid>>3 (행 4개), vg = tid&7 (v 4개). 서브청크당 스테이지 7개(0-3: [W;Q] k조각, 4: Aqkᵀ, 5-6: K 32행)를
+// smem에 올리는데, 다음 스테이지의 전역 로드를 현재 스테이지 계산 전에 레지스터로 발행해 지연을 숨긴다.
 extern "C" __global__ void __launch_bounds__(256)
 pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const float* __restrict__ wt,
              const float* __restrict__ aqk, const float* __restrict__ gl, float* __restrict__ S,
@@ -1909,33 +2010,72 @@ pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const f
     sST[k][v] = Sh[(k >> 2) * 512 + (vs * 32 + v) * 4 + (k & 3)];
   }
   const int nch = (M + PF_WC - 1) / PF_WC;
+  const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 pre[4], uu[4];
+  float gpre = 0.f;
+  auto fetch = [&](int c, int j) {
+    const int m0 = c * PF_WC, tn = min(PF_WC, M - m0);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = tid + 256 * i;
+      if (j < 4) {
+        const int r = idx >> 3, k4 = idx & 7;
+        if (r < PF_WC) pre[i] = r < tn ? *reinterpret_cast<const float4*>(wt + ((size_t)h * MS + m0 + r) * 128 + j * 32 + k4 * 4) : z4;
+        else pre[i] = (r - PF_WC) < tn ? *reinterpret_cast<const float4*>(cv + (size_t)(m0 + r - PF_WC) * 8192 + kh * 128 + j * 32 + k4 * 4) : z4;
+      } else if (j == 4) {
+        pre[i] = reinterpret_cast<const float4*>(aqk + ((size_t)h * nch + c) * (PF_WC * PF_WC))[idx];
+      } else {
+        const int r = idx >> 5, k4 = idx & 31, t = (j - 5) * 32 + r;
+        pre[i] = t < tn ? *reinterpret_cast<const float4*>(cv + (size_t)(m0 + t) * 8192 + 2048 + kh * 128 + k4 * 4) : z4;
+      }
+    }
+    if (j == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int t = rg * 4 + i;
+        uu[i] = (rg < 16 && t < tn) ? *reinterpret_cast<const float4*>(ut + ((size_t)h * MS + m0 + t) * 128 + vs * 32 + vg * 4) : z4;
+      }
+      gpre = tid < tn ? gl[(size_t)h * MS + m0 + tid] : 0.f;
+    }
+  };
+  auto stash = [&](int j) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = tid + 256 * i;
+      if (j < 4) {
+        const int r = idx >> 3, k4 = idx & 7;
+        sX[(k4 * 4 + 0) * 132 + r] = pre[i].x;
+        sX[(k4 * 4 + 1) * 132 + r] = pre[i].y;
+        sX[(k4 * 4 + 2) * 132 + r] = pre[i].z;
+        sX[(k4 * 4 + 3) * 132 + r] = pre[i].w;
+      } else if (j == 4) {
+        reinterpret_cast<float4*>(sX)[idx] = pre[i];
+      } else {
+        const int r = idx >> 5, k4 = idx & 31;
+        *reinterpret_cast<float4*>(&sX[r * 132 + k4 * 4]) = pre[i];
+      }
+    }
+  };
+  fetch(0, 0);
   for (int c = 0; c < nch; ++c) {
     const int m0 = c * PF_WC, tn = min(PF_WC, M - m0);
-    __syncthreads();
-    if (tid < PF_WC) sg[tid] = tid < tn ? gl[(size_t)h * MS + m0 + tid] : 0.f;
     // ── A/B: [W; Q] (128행) · Sᵀ → 행 0..63 = W S₀ᵀ, 64..127 = Q S₀ᵀ
     float acc[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int jj = 0; jj < 4; ++jj) acc[i][jj] = 0.f;
+    float4 uc[4];
     for (int ks = 0; ks < 4; ++ks) {
       __syncthreads();
+      stash(ks);
+      if (ks == 0) {
+        if (tid < PF_WC) sg[tid] = gpre;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int idx = tid + 256 * i, r = idx >> 3, k4 = idx & 7;
-        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (r < PF_WC) {
-          if (r < tn) v = *reinterpret_cast<const float4*>(wt + ((size_t)h * MS + m0 + r) * 128 + ks * 32 + k4 * 4);
-        } else if (r - PF_WC < tn) {
-          v = *reinterpret_cast<const float4*>(cv + (size_t)(m0 + r - PF_WC) * 8192 + kh * 128 + ks * 32 + k4 * 4);
-        }
-        sX[(k4 * 4 + 0) * 132 + r] = v.x;
-        sX[(k4 * 4 + 1) * 132 + r] = v.y;
-        sX[(k4 * 4 + 2) * 132 + r] = v.z;
-        sX[(k4 * 4 + 3) * 132 + r] = v.w;
+        for (int i = 0; i < 4; ++i) uc[i] = uu[i];
       }
       __syncthreads();
+      fetch(c, ks + 1);
 #pragma unroll 8
       for (int kk = 0; kk < 32; ++kk) {
         const float4 a = *reinterpret_cast<const float4*>(&sX[kk * 132 + rg * 4]);
@@ -1949,13 +2089,9 @@ pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const f
     }
     if (rg < 16) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int t = rg * 4 + i;
-        float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (t < tn) u = *reinterpret_cast<const float4*>(ut + ((size_t)h * MS + m0 + t) * 128 + vs * 32 + vg * 4);
-        *reinterpret_cast<float4*>(&sU[t][vg * 4]) =
-            make_float4(u.x - acc[i][0], u.y - acc[i][1], u.z - acc[i][2], u.w - acc[i][3]);
-      }
+      for (int i = 0; i < 4; ++i)
+        *reinterpret_cast<float4*>(&sU[rg * 4 + i][vg * 4]) =
+            make_float4(uc[i].x - acc[i][0], uc[i].y - acc[i][1], uc[i].z - acc[i][2], uc[i].w - acc[i][3]);
     } else {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -1966,12 +2102,9 @@ pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const f
     }
     __syncthreads();
     // ── C: O += Aqk·U (Aqkᵀ [64 s][64 t]를 sX에)
-    {
-      const float4* src = reinterpret_cast<const float4*>(aqk + ((size_t)h * nch + c) * (PF_WC * PF_WC));
-#pragma unroll
-      for (int i = 0; i < 4; ++i) reinterpret_cast<float4*>(sX)[tid + 256 * i] = src[tid + 256 * i];
-    }
+    stash(4);
     __syncthreads();
+    fetch(c, 5);
     if (rg >= 16) {
       const int t0 = (rg - 16) * 4;
       const int smax = min(t0 + 4, tn);
@@ -2004,20 +2137,16 @@ pf_gdn_chunk(const float* __restrict__ cv, const float* __restrict__ ut, const f
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int jj = 0; jj < 4; ++jj) d[i][jj] = 0.f;
-    for (int ts = 0; ts < 4; ++ts) {
+    for (int ts = 0; ts < 2; ++ts) {
       __syncthreads();
-#pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const int idx = tid + 256 * i, r = idx >> 5, k4 = idx & 31, t = ts * 16 + r;
-        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (t < tn) v = *reinterpret_cast<const float4*>(cv + (size_t)(m0 + t) * 8192 + 2048 + kh * 128 + k4 * 4);
-        *reinterpret_cast<float4*>(&sX[r * 132 + k4 * 4]) = v;
-      }
+      stash(5 + ts);
       __syncthreads();
-#pragma unroll
-      for (int r = 0; r < 16; ++r) {
+      if (ts == 0) fetch(c, 6);
+      else if (c + 1 < nch) fetch(c + 1, 0);
+#pragma unroll 8
+      for (int r = 0; r < 32; ++r) {
         const float4 kv = *reinterpret_cast<const float4*>(&sX[r * 132 + rg * 4]);
-        const float4 u = *reinterpret_cast<const float4*>(&sU[ts * 16 + r][vg * 4]);
+        const float4 u = *reinterpret_cast<const float4*>(&sU[ts * 32 + r][vg * 4]);
         const float kvv[4] = {kv.x, kv.y, kv.z, kv.w}, uv[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i)

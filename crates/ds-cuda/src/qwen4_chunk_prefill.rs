@@ -455,8 +455,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             if !self.lin_i8(l) {
                 return Err(format!("INT8 경로 불가 형상 N={} K={}", l.n, l.k));
             }
-            if self.dcublas && m >= 128 && l.n * l.k <= 2 * 8192 * 2048 {
-                return self.gemm_lin_i8_cublas(l, xh, sumx, sx, y, m);
+            if self.dcublas_ok(l, m) {
+                return self.gemm_lin_i8_cublas(l, xh, sumx, sx, y, m, false).map(|_| ());
             }
             let name: &'static str = match l.kind {
                 LinearKind::Packed(t) => self.ex.nm(format!("pf_gemm_dense_i8_{}", t.code())),
@@ -487,8 +487,30 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
     }
 
+    fn dcublas_ok(&self, l: &GpuLinear, m: usize) -> bool {
+        self.dcublas && m >= 128 && l.n * l.k <= 2 * 8192 * 2048
+    }
+
+    /// 좁고 긴 형상(N ≤ 512, K ≥ 4096: HC down)은 split-K로 병렬도를 확보한다. 분할 수(1 = 미사용).
+    fn splitk(l: &GpuLinear) -> usize {
+        if l.n <= 512 && l.k >= 4096 && l.k % 1024 == 0 {
+            l.k / 1024
+        } else {
+            1
+        }
+    }
+
+    /// INT8 dense GEMM. `defer`이고 cuBLAS 경로면 y에 s32 누산만 남기고 `Some((unit, corr))`을 돌려준다(소비 커널이 에필로그 융합).
+    fn gemm_lin_defer(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize) -> Result<Option<(f32, f32)>, String> {
+        if sx != 0 && self.dcublas_ok(l, m) && Self::splitk(l) == 1 {
+            return self.gemm_lin_i8_cublas(l, xh, sumx, sx, y, m, true);
+        }
+        self.gemm_lin(l, xh, xl, sumx, sx, y, m)?;
+        Ok(None)
+    }
+
     /// INT8 dense: FITQ/plain8 → s8(교차 배치) 언팩 → cublasGemmEx(INT8, INT32 출력 = y 자리) → 제자리 f32 에필로그.
-    fn gemm_lin_i8_cublas(&self, l: &GpuLinear, xq: u64, sq: u64, sx: u64, y: u64, m: usize) -> Result<(), String> {
+    fn gemm_lin_i8_cublas(&self, l: &GpuLinear, xq: u64, sq: u64, sx: u64, y: u64, m: usize, defer: bool) -> Result<Option<(f32, f32)>, String> {
         let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
         let st = &self.ex.stream;
         let (n, k, w8) = (l.n, l.k, self.b.wbuf);
@@ -507,10 +529,34 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 (1.0f32, 0.0f32)
             }
         };
-        unsafe { cb.gemm_i8_nt(m, n, k, xq, w8, y, st.handle())? };
         let (sr, ni) = (l.s_row, n as i32);
+        let splits = Self::splitk(l);
+        if splits > 1 {
+            // 부분합 [splits][m][n] s32는 언팩 가중치 뒤 wbuf 여유 공간(32 MiB 중 N·K 이후)에 둔다.
+            let cpart = w8 + ((n * k + 255) & !255usize) as u64;
+            if (n * k + 255) / 256 * 256 + splits * m * n * 4 > 2 * 8192 * 2048 {
+                return Err(format!("split-K 스크래치 부족 N={n} K={k} M={m}"));
+            }
+            unsafe { cb.gemm_i8_nt_splitk(m, n, k, splits, xq, w8, cpart, st.handle())? };
+            let (sp, mi) = (splits as i32, m as i32);
+            let mut p = kargs![cpart, sp, y, sx, sq, sr, unit, corr, ni, mi];
+            unsafe { self.pf.launch("pf_epi_i8_sum", [n.div_ceil(1024) as u32, m as u32, 1], 256, 0, st, &mut p)? };
+            return Ok(None);
+        }
+        unsafe { cb.gemm_i8_nt(m, n, k, xq, w8, y, st.handle())? };
+        if defer {
+            return Ok(Some((unit, corr)));
+        }
         let mut p = kargs![y, sx, sq, sr, unit, corr, ni];
-        unsafe { self.pf.launch("pf_epi_i8", [n.div_ceil(1024) as u32, m as u32, 1], 256, 0, st, &mut p) }
+        unsafe { self.pf.launch("pf_epi_i8", [n.div_ceil(1024) as u32, m as u32, 1], 256, 0, st, &mut p)? };
+        Ok(None)
+    }
+
+    /// 지연 에필로그 + 출력 회전(qkv/z): y(s32) → f32 회전 결과 제자리.
+    fn rht_out_i8(&self, y: u64, signs: u64, sx: u64, sq: u64, sr: u64, (unit, corr): (f32, f32), n: usize, m: usize) -> Result<(), String> {
+        let (ni, mi) = (n as i32, m as i32);
+        let mut p = kargs![y, signs, sx, sq, sr, unit, corr, ni, mi];
+        unsafe { self.pf.launch("pf_rht_out_i8", [(m * (n / 128)).div_ceil(4) as u32, 1, 1], 128, 0, &self.ex.stream, &mut p) }
     }
 
     fn gemm_bf(&self, w: &GpuExact, xh: u64, xl: u64, y: u64, m: usize) -> Result<(), String> {
@@ -598,10 +644,16 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let mut p = kargs![lo, osg, isg, lo2];
         unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, st, &mut p)? };
         let sx2 = self.act(b.lo2, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 256, m, 2, 4)?;
-        self.gemm_lin(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
+        let du = self.gemm_lin_defer(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
-        let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
-        unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+        if let Some((unit, corr)) = du {
+            let (sq, sr) = (b.sumx_big, hc.up.s_row);
+            let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, xn2, rot_sign, bi, xo, tap];
+            unsafe { self.pf.launch("pf_hc_mix_out_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+        } else {
+            let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
+            unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+        }
         self.tick("hc")
     }
 
@@ -614,14 +666,20 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
         let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?;
-        self.gemm_lin(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
-        self.gemm_lin(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
+        let dq = self.gemm_lin_defer(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
+        let dz = self.gemm_lin_defer(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
         self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
         self.gemm_bf(&g.in_proj_a, b.xh_blk, b.xl_blk, b.ab_a, m)?;
         self.gemm_bf(&g.in_proj_b, b.xh_blk, b.xl_blk, b.ab_b, m)?;
         self.tick("gdn_proj")?;
-        self.rht_out(b.qkv, g.in_proj_qkv.out_signs, b.qkv, WIDE, m)?;
-        self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?;
+        match dq {
+            Some(e) => self.rht_out_i8(b.qkv, g.in_proj_qkv.out_signs, b.sx_rot, b.sumx_rot, g.in_proj_qkv.s_row, e, WIDE, m)?,
+            None => self.rht_out(b.qkv, g.in_proj_qkv.out_signs, b.qkv, WIDE, m)?,
+        }
+        match dz {
+            Some(e) => self.rht_out_i8(b.zbuf, g.in_proj_z.out_signs, b.sx_rot, b.sumx_rot, g.in_proj_z.s_row, e, 4096, m)?,
+            None => self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?,
+        }
         let ring = ex.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
         let sst = ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (qkv, cw, meta, cvb, mi) = (b.qkv, g.conv1d.ptr, b.meta, b.cvb, m as i32);

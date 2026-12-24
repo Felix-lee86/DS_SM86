@@ -29,11 +29,18 @@ type GemmExFn = unsafe extern "C" fn(
     *mut c_void, i32, i32, i32, i32,
 ) -> i32;
 
+#[allow(clippy::type_complexity)]
+type GemmSbExFn = unsafe extern "C" fn(
+    Handle, i32, i32, i32, i32, i32, *const c_void, *const c_void, i32, i32, i64, *const c_void, i32, i32, i64,
+    *const c_void, *mut c_void, i32, i32, i64, i32, i32, i32,
+) -> i32;
+
 pub struct CublasF16 {
     _lib: libloading::Library,
     handle: Handle,
     set_stream: SetStreamFn,
     gemm_ex: GemmExFn,
+    gemm_sb_ex: GemmSbExFn,
     destroy: DestroyFn,
 }
 
@@ -62,12 +69,13 @@ impl CublasF16 {
         let destroy: DestroyFn = sym!("cublasDestroy_v2", DestroyFn);
         let set_stream: SetStreamFn = sym!("cublasSetStream_v2", SetStreamFn);
         let gemm_ex: GemmExFn = sym!("cublasGemmEx", GemmExFn);
+        let gemm_sb_ex: GemmSbExFn = sym!("cublasGemmStridedBatchedEx", GemmSbExFn);
         let mut handle: Handle = ptr::null_mut();
         let st = unsafe { create(&mut handle) };
         if st != 0 || handle.is_null() {
             return Err(format!("cublasCreate_v2 실패 {st}"));
         }
-        Ok(Self { _lib: lib, handle, set_stream, gemm_ex, destroy })
+        Ok(Self { _lib: lib, handle, set_stream, gemm_ex, gemm_sb_ex, destroy })
     }
 
     /// `C[m,n] (f32) = beta·C + X[m,k] (f16) · W[n,k]ᵀ (f16)`. 포인터는 디바이스 주소.
@@ -137,6 +145,32 @@ impl CublasF16 {
         );
         if st != 0 {
             return Err(format!("cublasGemmEx(i8) 실패 {st}"));
+        }
+        Ok(())
+    }
+}
+
+impl CublasF16 {
+    /// split-K INT8: `C[s][m,n] (i32) = X[m, s·ks..(s+1)·ks] · W[n, s·ks..]ᵀ`, s = 0..splits (k = splits·ks, 부분합은 호출자가 합산).
+    pub unsafe fn gemm_i8_nt_splitk(&self, m: usize, n: usize, k: usize, splits: usize, x: u64, w: u64, c: u64, stream: *mut c_void) -> Result<(), String> {
+        let ss = (self.set_stream)(self.handle, stream);
+        if ss != 0 {
+            return Err(format!("cublasSetStream 실패 {ss}"));
+        }
+        let (alpha, beta) = (1i32, 0i32);
+        let ks = k / splits;
+        let (n32, m32, k32, ks32) = (n as i32, m as i32, k as i32, ks as i32);
+        let st = (self.gemm_sb_ex)(
+            self.handle, OP_T, OP_N, n32, m32, ks32,
+            &alpha as *const i32 as *const c_void,
+            w as *const c_void, CUDA_R_8I, k32, ks as i64,
+            x as *const c_void, CUDA_R_8I, k32, ks as i64,
+            &beta as *const i32 as *const c_void,
+            c as *mut c_void, CUDA_R_32I, n32, (m * n) as i64,
+            splits as i32, COMPUTE_32I, GEMM_DEFAULT,
+        );
+        if st != 0 {
+            return Err(format!("cublasGemmStridedBatchedEx(i8 split-K) 실패 {st}"));
         }
         Ok(())
     }
