@@ -173,7 +173,6 @@ struct ReqState {
     log_acc: u64,
     log_prop: u64,
     log_spec_ns: u64,
-    log_sparse_ns: u64,
 }
 
 impl ReqState {
@@ -476,39 +475,81 @@ impl Qwen4GpuRuntime {
             *counts.entry(t).or_insert(0) += 1;
         }
         let root = if sampling {
-            if out.last_logits.len() < VOCAB {
-                return Err(format!("프리필 로짓 길이 부족: {}", out.last_logits.len()));
+            let cfg = sampler.config;
+            let mut gpu_tok: Option<u32> = None;
+            if !cfg.is_greedy() {
+                if let Some(k_top) = topk_k_for(&cfg) {
+                    // 창 프리필(≤64)은 마지막 창의 마지막 행이, 청크 프리필은 row0이 마지막 로짓이다.
+                    let row_count = if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
+                        let r = prompt.len() % VERIFY_M;
+                        if r == 0 { VERIFY_M } else { r }
+                    } else {
+                        1
+                    };
+                    if pen.active() {
+                        self.exec
+                            .apply_verify_penalties(
+                                row_count,
+                                &counts_keys,
+                                &[],
+                                &[],
+                                &[0],
+                                &[],
+                                &[0],
+                                pen.repeat_penalty,
+                                pen.presence_penalty,
+                            )
+                            .map_err(|e| format!("Qwen4 프리필 GPU 페널티 실패: {e}"))?;
+                    }
+                    let rows = self
+                        .exec
+                        .extract_verify_topk(row_count, k_top, 1.0 / cfg.temperature)
+                        .map_err(|e| format!("Qwen4 프리필 로짓 추출 실패: {e}"))?;
+                    if let Some(row) = rows.last() {
+                        if let Ok(p) = sparse_from_topk(row, &cfg) {
+                            if !p.ids.is_empty() {
+                                gpu_tok = Some(sample_sparse(&p, &mut sampler.rng));
+                            }
+                        }
+                    }
+                }
             }
-            let mut logits = out.last_logits;
-            let tmp = ReqState {
-                seq: Vec::new(),
-                committed: prompt.len(),
-                root: 0,
-                sampling: true,
-                penalties: pen,
-                counts: counts.clone(),
-                counts_keys: counts_keys.clone(),
-                gen_seen: HashMap::new(),
-                gen_keys: Vec::new(),
-                ctx_pending: 0,
-                ctx_sync_pos: prompt.len(),
-                mode: SpecMode::Spec,
-                history: VecDeque::new(),
-                ar_tokens: 0,
-                probe_left: 0,
-                probe_accepted: Vec::new(),
-                probe_hint: false,
-                log_rounds: 0,
-                log_spec_rounds: 0,
-                log_ar_rounds: 0,
-                log_tokens: 0,
-                log_acc: 0,
-                log_prop: 0,
-                log_spec_ns: 0,
-                log_sparse_ns: 0,
-            };
-            tmp.apply_penalties(&mut logits);
-            sampler.sample(&mut logits)
+            if let Some(tok) = gpu_tok {
+                tok
+            } else {
+                if out.last_logits.len() < VOCAB {
+                    return Err(format!("프리필 로짓 길이 부족: {}", out.last_logits.len()));
+                }
+                let mut logits = out.last_logits;
+                let tmp = ReqState {
+                    seq: Vec::new(),
+                    committed: prompt.len(),
+                    root: 0,
+                    sampling: true,
+                    penalties: pen,
+                    counts: counts.clone(),
+                    counts_keys: counts_keys.clone(),
+                    gen_seen: HashMap::new(),
+                    gen_keys: Vec::new(),
+                    ctx_pending: 0,
+                    ctx_sync_pos: prompt.len(),
+                    mode: SpecMode::Spec,
+                    history: VecDeque::new(),
+                    ar_tokens: 0,
+                    probe_left: 0,
+                    probe_accepted: Vec::new(),
+                    probe_hint: false,
+                    log_rounds: 0,
+                    log_spec_rounds: 0,
+                    log_ar_rounds: 0,
+                    log_tokens: 0,
+                    log_acc: 0,
+                    log_prop: 0,
+                    log_spec_ns: 0,
+                };
+                tmp.apply_penalties(&mut logits);
+                sampler.sample(&mut logits)
+            }
         } else {
             out.next
         };
@@ -539,7 +580,6 @@ impl Qwen4GpuRuntime {
             log_acc: 0,
             log_prop: 0,
             log_spec_ns: 0,
-            log_sparse_ns: 0,
         });
         Ok(prefill_s)
     }
@@ -663,15 +703,49 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 AR 스텝 실패: {e}"))?;
         let next = if st.sampling {
             st.note_context_token(root);
-            let mut logits = self
-                .exec
-                .read_logits()
-                .map_err(|e| format!("Qwen4 로짓 읽기 실패: {e}"))?;
-            if logits.len() < VOCAB {
-                return Err(format!("Qwen4 로짓 길이 {} < {VOCAB}", logits.len()));
+            let cfg = sampler.config;
+            let mut gpu_tok: Option<u32> = None;
+            if !cfg.is_greedy() {
+                if let Some(k_top) = topk_k_for(&cfg) {
+                    if st.penalties.active() {
+                        self.exec
+                            .apply_ar_penalties(
+                                &st.counts_keys,
+                                &st.gen_keys,
+                                st.penalties.repeat_penalty,
+                                st.penalties.presence_penalty,
+                            )
+                            .map_err(|e| format!("Qwen4 AR GPU 페널티 실패: {e}"))?;
+                    }
+                    let rows = self
+                        .exec
+                        .extract_ar_topk(k_top, 1.0 / cfg.temperature)
+                        .map_err(|e| format!("Qwen4 AR 로짓 추출 실패: {e}"))?;
+                    if let Some(row) = rows.first() {
+                        if let Ok(p) = sparse_from_topk(row, &cfg) {
+                            if !p.ids.is_empty() {
+                                gpu_tok = Some(sample_sparse(&p, &mut sampler.rng));
+                            }
+                        }
+                    }
+                }
             }
-            st.apply_penalties(&mut logits);
-            sampler.sample(&mut logits)
+            if let Some(tok) = gpu_tok {
+                tok
+            } else {
+                let mut logits = self
+                    .exec
+                    .read_logits()
+                    .map_err(|e| format!("Qwen4 로짓 읽기 실패: {e}"))?;
+                if logits.len() < VOCAB {
+                    return Err(format!("Qwen4 로짓 길이 {} < {VOCAB}", logits.len()));
+                }
+                // GPU 페널티를 이미 적용했을 수 있으므로(present), 호스트 페널티는 미적용인 경우만.
+                if !st.penalties.active() || cfg.is_greedy() || topk_k_for(&cfg).is_none() {
+                    st.apply_penalties(&mut logits);
+                }
+                sampler.sample(&mut logits)
+            }
         } else {
             self.exec
                 .read_next_token()

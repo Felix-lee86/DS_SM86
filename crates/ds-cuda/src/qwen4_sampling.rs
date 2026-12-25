@@ -138,6 +138,12 @@ impl<'d> Qwen4Exec<'d> {
         self.extract_topk_from(logits, rows, k, inv_temp)
     }
 
+    /// AR M=1 로짓 `[VOCAB]`에서 상위 `k`개와 통계를 GPU로 추출한다.
+    pub fn extract_ar_topk(&self, k: usize, inv_temp: f32) -> Result<Vec<TopkRow>, String> {
+        let logits = self.b.logits;
+        self.extract_topk_from(logits, 1, k, inv_temp)
+    }
+
     /// 검증창 로짓 `[rows][VOCAB]`에 페널티를 in-place 적용한다(반복→존재 순서, 추가 창 접두 포함).
     #[allow(clippy::too_many_arguments)]
     pub fn apply_verify_penalties(
@@ -152,10 +158,60 @@ impl<'d> Qwen4Exec<'d> {
         repeat_penalty: f32,
         presence_penalty: f32,
     ) -> Result<(), String> {
+        self.apply_penalties_at(
+            self.v8.b.logits,
+            rows,
+            rep_ids,
+            gen_ids,
+            extra_rep,
+            extra_rep_n,
+            extra_gen,
+            extra_gen_n,
+            repeat_penalty,
+            presence_penalty,
+        )
+    }
+
+    /// AR M=1 로짓 `[VOCAB]`에 페널티를 in-place 적용한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ar_penalties(
+        &self,
+        rep_ids: &[u32],
+        gen_ids: &[u32],
+        repeat_penalty: f32,
+        presence_penalty: f32,
+    ) -> Result<(), String> {
+        self.apply_penalties_at(
+            self.b.logits,
+            1,
+            rep_ids,
+            gen_ids,
+            &[],
+            &[0],
+            &[],
+            &[0],
+            repeat_penalty,
+            presence_penalty,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_penalties_at(
+        &self,
+        logits: u64,
+        rows: usize,
+        rep_ids: &[u32],
+        gen_ids: &[u32],
+        extra_rep: &[u32],
+        extra_rep_n: &[i32],
+        extra_gen: &[u32],
+        extra_gen_n: &[i32],
+        repeat_penalty: f32,
+        presence_penalty: f32,
+    ) -> Result<(), String> {
         if rows == 0 || rows > TOPK_MAX_ROWS {
             return Err(format!("페널티 rows 범위 오류: {rows}"));
         }
-        let logits = self.v8.b.logits;
         let rp_on = repeat_penalty.is_finite() && (repeat_penalty - 1.0).abs() > 1e-9;
         let pp_on = presence_penalty.is_finite() && presence_penalty.abs() > 1e-9;
         let rep_bytes: Vec<u8> = rep_ids.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
