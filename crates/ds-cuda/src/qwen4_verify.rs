@@ -79,8 +79,8 @@ pub(crate) struct Bufs8 {
     key_rot: u64,
     val_rot: u64,
     ple_gated: u64,
-    pub(crate) hfin: u64,
-    pub(crate) hrot: u64,
+    hfin: u64,
+    hrot: u64,
     pub(crate) logits: u64,
     part_val: u64,
     part_idx: u64,
@@ -104,8 +104,6 @@ pub(crate) struct VerifyState<'d> {
     taps_on: Cell<bool>,
     /// true면 `enqueue_m`이 lm_head·argmax(`head_m`)를 생략한다(프리필 중간 창: 로짓 불필요).
     skip_head: Cell<bool>,
-    /// head_m 실행 모드: 0=full lm_head+argmax, 1=pruned 2-bit 무손실 argmax, 2=final_mixer만(hfin/hrot 출력 후 외부 pruned_topk).
-    head_mode: Cell<u8>,
     n_gdn: usize,
 }
 
@@ -186,7 +184,6 @@ impl<'d> VerifyState<'d> {
             pinned_out: RefCell::new(drv.mem_host_alloc(4 * MM).map_err(|e| e.to_string())?),
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
-            head_mode: Cell::new(0),
             n_gdn,
         })
     }
@@ -527,24 +524,6 @@ impl<'d> Qwen4Exec<'d> {
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
-        match self.v8.head_mode.get() {
-            1 => {
-                // Step 2: 2-bit 무손실 Pruned Unembed argmax(508 MB → 127 MB, 100% 수학적 동일)
-                return self.pruned_target_argmax(v.hrot, v.hfin, v.part_val, v.part_idx, v.next_tok, m);
-            }
-            2 => {
-                // Step 2: final_mixer(hfin/hrot)까지만 캡처(이후 pruned_verify_topk가 3-bit 무손실 Top-K 수행)
-                return Ok(());
-            }
-            _ => {}
-        }
-        self.finish_verify_full_lm_head(m)
-    }
-
-    /// 검증창 `v8.b.hrot`/`hfin`으로부터 full `lm_head` + KO-Gate + argmax를 실행한다(기본 경로 및 오버플로 폴백).
-    pub(crate) fn finish_verify_full_lm_head(&self, m: usize) -> Result<(), String> {
-        let v = &self.v8.b;
-        let lm = &self.w.lm_head;
         self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
         if alpha != 0.0 {
@@ -755,46 +734,6 @@ impl<'d> Qwen4Exec<'d> {
         }
         let gr = self.v8.graphs.borrow();
         gr[&m].launch(&self.stream).map_err(s)
-    }
-
-    /// Step 2: 2-bit 무손실 Pruned Unembed argmax 검증창 그래프(캐시 키 `m + 128`).
-    pub fn verify_graph_pruned_argmax(&self, tokens: &[u32], pos: usize, m: usize) -> Result<(), String> {
-        self.upload_inputs_m(tokens, pos, m)?;
-        let key = m + 128;
-        if !self.v8.graphs.borrow().contains_key(&key) {
-            self.synchronize()?;
-            self.v8.head_mode.set(1);
-            self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
-            let r = self.enqueue_m(m, None);
-            let g = self.stream.end_capture().map_err(s);
-            self.v8.head_mode.set(0);
-            let g = g?;
-            r?;
-            let exec = g.instantiate(0).map_err(s)?;
-            self.v8.graphs.borrow_mut().insert(key, exec);
-        }
-        let gr = self.v8.graphs.borrow();
-        gr[&key].launch(&self.stream).map_err(s)
-    }
-
-    /// Step 2: `final_mixer`(`hfin/hrot`)까지 실행하는 검증창 그래프(캐시 키 `m + 192`, 직후 `pruned_verify_topk` 호출).
-    pub fn verify_graph_for_pruned_topk(&self, tokens: &[u32], pos: usize, m: usize) -> Result<(), String> {
-        self.upload_inputs_m(tokens, pos, m)?;
-        let key = m + 192;
-        if !self.v8.graphs.borrow().contains_key(&key) {
-            self.synchronize()?;
-            self.v8.head_mode.set(2);
-            self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
-            let r = self.enqueue_m(m, None);
-            let g = self.stream.end_capture().map_err(s);
-            self.v8.head_mode.set(0);
-            let g = g?;
-            r?;
-            let exec = g.instantiate(0).map_err(s)?;
-            self.v8.graphs.borrow_mut().insert(key, exec);
-        }
-        let gr = self.v8.graphs.borrow();
-        gr[&key].launch(&self.stream).map_err(s)
     }
 
     /// 프리필 중간 창: lm_head·argmax 없이 검증창 그래프를 재생한다(M별 별도 캐시 키 `m + 64`).

@@ -287,7 +287,6 @@ pub struct Qwen4GpuRuntime {
     use_suffix: bool,
     use_tree: bool,
     tree_edge_scale: f32,
-    use_pruned_head: bool,
     prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
 }
@@ -404,48 +403,13 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
+        let cond_sample = env_flag("Q4D_COND_SAMPLE");
+        let cond_beta = env_f64("Q4D_COND_BETA", 0.6) as f32;
         let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
         let use_tree = env_flag("DS_QWEN4_TREE");
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
-        let pruned_req = std::env::var("DS_PRUNED_HEAD").map_or(true, |v| {
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-        });
-        let use_pruned_head = if pruned_req && drafter.is_some() {
-            let cur_free_mib = drv.mem_get_info().ok().map(|(f, _)| f / (1024 * 1024));
-            if cur_free_mib.is_some_and(|f| f < 360) {
-                eprintln!(
-                    "[qwen4] 가용 VRAM 부족({} MiB < 360 MiB) — Pruned Unembed 자동 비활성",
-                    cur_free_mib.unwrap_or(0)
-                );
-                false
-            } else {
-                match exec.init_pruned_head() {
-                    Ok(bytes) => {
-                        eprintln!(
-                            "[qwen4] 2/3-bit 무손실 Pruned Unembed 활성 ({:.1} MiB)",
-                            bytes as f64 / 1_048_576.0
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        eprintln!("[qwen4] Pruned Unembed 초기화 실패(폴백): {e}");
-                        false
-                    }
-                }
-            }
-        } else {
-            false
-        };
-        let cond_sample = match std::env::var("Q4D_COND_SAMPLE") {
-            Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-            Err(_) => use_pruned_head,
-        };
-        let cond_beta = env_f64("Q4D_COND_BETA", 0.6) as f32;
-        if let Some(dr) = drafter {
-            dr.set_pruned_head(use_pruned_head && cond_sample);
-        }
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
         let prefix_cache_on = if prefix_cache_req
@@ -513,7 +477,6 @@ impl Qwen4GpuRuntime {
             use_suffix,
             use_tree,
             tree_edge_scale,
-            use_pruned_head,
             prefix_cache,
             req: None,
         };
@@ -1240,9 +1203,9 @@ impl Qwen4GpuRuntime {
             return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
         }
         let root = st.root;
-        // Suffix 매칭(≥8-gram, 쿨다운 0): 확실한 반복 구간에서만 드래프터 실행 생략(-2.0 ms/rnd)
+        // Suffix 매칭(≥4-gram, 쿨다운 0): 드래프터 실행 생략(-2.0 ms/rnd)
         let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
-            suffix_draft_m8(&st.seq[..=pos], 8)
+            suffix_draft_m8(&st.seq[..=pos], 4)
         } else {
             None
         };
@@ -1269,15 +1232,9 @@ impl Qwen4GpuRuntime {
         window[1..].copy_from_slice(&draft_toks);
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window);
-        if self.use_pruned_head {
-            self.exec
-                .verify_graph_pruned_argmax(&st.seq, pos, VERIFY_M)
-                .map_err(|e| format!("Qwen4 Pruned 검증창 실행 실패: {e}"))?;
-        } else {
-            self.exec
-                .verify_graph(&st.seq, pos, VERIFY_M)
-                .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
-        }
+        self.exec
+            .verify_graph(&st.seq, pos, VERIFY_M)
+            .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
         let g = self
             .exec
             .read_verify_tokens(VERIFY_M)
@@ -1311,7 +1268,7 @@ impl Qwen4GpuRuntime {
         }
         let next_is_suffix = self.use_suffix
             && st.suffix_cooldown == 0
-            && suffix_draft_m8(&st.seq[..=pos + k], 8).is_some();
+            && suffix_draft_m8(&st.seq[..=pos + k], 4).is_some();
         if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
             dr.draft_run(true)
                 .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
@@ -1348,9 +1305,9 @@ impl Qwen4GpuRuntime {
         }
         let inv_t = 1.0f32 / cfg.temperature;
         let root = st.root;
-        // T>0 Suffix 매칭(≥10-gram): 타깃과 독립인 결정론적 제안 → 타깃 직접 샘플링(y ~ p, y == s_i)으로 100% 수학적 무손실!
+        // T>0 Suffix 매칭(≥5-gram): 타깃과 독립인 결정론적 제안 → 타깃 직접 샘플링(y ~ p, y == s_i)으로 100% 수학적 무손실!
         let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
-            suffix_draft_m8(&st.seq[..=pos], 10)
+            suffix_draft_m8(&st.seq[..=pos], 5)
         } else {
             None
         };
@@ -1407,64 +1364,55 @@ impl Qwen4GpuRuntime {
         window[1..].copy_from_slice(&drafts);
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window);
-        let use_pruned_target = self.use_pruned_head && k_top <= 64 && !st.penalties.active();
-        let target_rows = if use_pruned_target {
-            self.exec
-                .verify_graph_for_pruned_topk(&st.seq, pos, VERIFY_M)
-                .map_err(|e| format!("Qwen4 Pruned 검증창 실행 실패: {e}"))?;
-            self.exec
-                .pruned_verify_topk(VERIFY_M, k_top, inv_t)
-                .map_err(|e| format!("Qwen4 Pruned 타깃 로짓 추출 실패: {e}"))?
-        } else {
-            self.exec
-                .verify_graph(&st.seq, pos, VERIFY_M)
-                .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
+        self.exec
+            .verify_graph(&st.seq, pos, VERIFY_M)
+            .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
 
-            if st.penalties.active() {
-                let rows = VERIFY_M;
-                let mut extra_rep = vec![0u32; rows * 8];
-                let mut extra_rep_n = vec![0i32; rows];
-                let mut extra_gen = vec![0u32; rows * 8];
-                let mut extra_gen_n = vec![0i32; rows];
-                for r in 0..rows {
-                    let mut nr = 0usize;
-                    let mut ng = 0usize;
-                    for j in 0..=r {
-                        let tok = window[j];
-                        if !st.counts.contains_key(&tok) && !extra_rep[r * 8..r * 8 + nr].contains(&tok) {
-                            if nr < 8 {
-                                extra_rep[r * 8 + nr] = tok;
-                                nr += 1;
-                            }
-                        }
-                        if !st.gen_seen.contains_key(&tok) && !extra_gen[r * 8..r * 8 + ng].contains(&tok) {
-                            if ng < 8 {
-                                extra_gen[r * 8 + ng] = tok;
-                                ng += 1;
-                            }
+        if st.penalties.active() {
+            let rows = VERIFY_M;
+            let mut extra_rep = vec![0u32; rows * 8];
+            let mut extra_rep_n = vec![0i32; rows];
+            let mut extra_gen = vec![0u32; rows * 8];
+            let mut extra_gen_n = vec![0i32; rows];
+            for r in 0..rows {
+                let mut nr = 0usize;
+                let mut ng = 0usize;
+                for j in 0..=r {
+                    let tok = window[j];
+                    if !st.counts.contains_key(&tok) && !extra_rep[r * 8..r * 8 + nr].contains(&tok) {
+                        if nr < 8 {
+                            extra_rep[r * 8 + nr] = tok;
+                            nr += 1;
                         }
                     }
-                    extra_rep_n[r] = nr as i32;
-                    extra_gen_n[r] = ng as i32;
+                    if !st.gen_seen.contains_key(&tok) && !extra_gen[r * 8..r * 8 + ng].contains(&tok) {
+                        if ng < 8 {
+                            extra_gen[r * 8 + ng] = tok;
+                            ng += 1;
+                        }
+                    }
                 }
-                self.exec
-                    .apply_verify_penalties(
-                        rows,
-                        &st.counts_keys,
-                        &st.gen_keys,
-                        &extra_rep,
-                        &extra_rep_n,
-                        &extra_gen,
-                        &extra_gen_n,
-                        st.penalties.repeat_penalty,
-                        st.penalties.presence_penalty,
-                    )
-                    .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
+                extra_rep_n[r] = nr as i32;
+                extra_gen_n[r] = ng as i32;
             }
             self.exec
-                .extract_verify_topk(VERIFY_M, k_top, inv_t)
-                .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?
-        };
+                .apply_verify_penalties(
+                    rows,
+                    &st.counts_keys,
+                    &st.gen_keys,
+                    &extra_rep,
+                    &extra_rep_n,
+                    &extra_gen,
+                    &extra_gen_n,
+                    st.penalties.repeat_penalty,
+                    st.penalties.presence_penalty,
+                )
+                .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
+        }
+        let target_rows = self
+            .exec
+            .extract_verify_topk(VERIFY_M, k_top, inv_t)
+            .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?;
 
         let mut accepted = 0usize;
         let mut correction: Option<u32> = None;
@@ -1539,7 +1487,7 @@ impl Qwen4GpuRuntime {
         }
         let next_is_suffix = self.use_suffix
             && st.suffix_cooldown == 0
-            && suffix_draft_m8(&st.seq[..=pos + k], 10).is_some();
+            && suffix_draft_m8(&st.seq[..=pos + k], 5).is_some();
         if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
             dr.draft_run(true)
                 .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;

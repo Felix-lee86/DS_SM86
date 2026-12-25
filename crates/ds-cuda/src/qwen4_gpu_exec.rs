@@ -239,8 +239,6 @@ pub struct Qwen4Exec<'d> {
     pub(crate) v8: crate::qwen4_verify::VerifyState<'d>,
     /// Phase B: M≤16 확률-최적 트리 검증창 상태(첫 호출 시 lazy-init).
     pub(crate) t16: RefCell<Option<crate::qwen4_tree::TreeState<'d>>>,
-    /// Step 2: Pruned Unembed (2-bit/3-bit 무손실 lm_head 프루닝) 공용 인덱스.
-    pub(crate) pruned: RefCell<Option<crate::qwen4_pruned_head::PrunedHeadState<'d>>>,
     /// Q1 GPU 상위-K 로짓 추출·페널티 스크래치.
     pub(crate) smp: crate::qwen4_sampling::SamplingScratch<'d>,
     /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
@@ -476,7 +474,6 @@ impl<'d> Qwen4Exec<'d> {
             attn_index,
             v8,
             t16: RefCell::new(None),
-            pruned: RefCell::new(None),
             smp,
             qsa,
             host_prep_s: Cell::new(0.0),

@@ -141,8 +141,6 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     block_mode: Cell<bool>,
     /// 텐서코어 GEMV 사용(기본). `Q4D_TC=0`이면 범용 plain8 r4_m8 커널로(A/B 비교용).
     use_tc: Cell<bool>,
-    /// 2-bit Pruned Unembed로 드래프터 `lm_head` top-16을 직접 산출(`b.logits` 생략).
-    use_pruned_head: Cell<bool>,
     /// 슬랩(가중치) 바이트.
     pub weight_bytes: u64,
 }
@@ -342,7 +340,6 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             dump_layers: Cell::new(false),
             block_mode: Cell::new(std::env::var("Q4D_BLOCK_MODE").map_or(false, |v| v == "1")),
             use_tc: Cell::new(std::env::var("Q4D_TC").map_or(true, |v| v != "0")),
-            use_pruned_head: Cell::new(false),
             weight_bytes: payload as u64,
         })
     }
@@ -356,14 +353,6 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     pub fn set_debug_dump(&self, on: bool) {
         self.dump_layers.set(on);
         *self.draft_graph.borrow_mut() = None;
-    }
-
-    /// 2-bit Pruned Unembed 드래프트 헤드 활성/비활성(그래프 무효화).
-    pub fn set_pruned_head(&self, on: bool) {
-        if self.use_pruned_head.get() != on {
-            self.use_pruned_head.set(on);
-            *self.draft_graph.borrow_mut() = None;
-        }
     }
 
     // ───────────────────────────── 커널 런치 ─────────────────────────────
@@ -497,47 +486,43 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             let mut p = kargs![x, sg, y];
             unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, 7, 1], 256, 0, st, &mut p)? };
         }
+        self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
         let hn1 = b.hn + (DF_H * 4) as u64;
-        self.gemm(hn1, &[(&self.hproj, b.hp)], 7, 4)?;
-        if self.use_pruned_head.get() && self.ex.pruned_head_ready() {
-            self.ex.pruned_draft_top16(b.hrot, hn1, b.cval, b.cidx, 7)?;
-        } else {
-            self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
-            // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용해 KO-Gate 활성 시 수락률 저하를 방지한다.
-            let alpha = self.ex.alpha.get();
-            if alpha != 0.0 {
-                if let Some(kg) = self.ex.w.ko_gate.as_ref() {
-                    let (h, vv, u, lg, hid, voc, rk) = (
-                        hn1,
-                        kg.v.as_raw(),
-                        kg.u.as_raw(),
-                        b.logits,
-                        kg.hidden as i32,
-                        kg.vocab as i32,
-                        kg.rank as i32,
-                    );
-                    let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
-                    unsafe {
-                        self.ex.fit.launch(
-                            "qwen4_apply_ko_gate_f32",
-                            [VOCAB.div_ceil(256) as u32, 7, 1],
-                            256,
-                            0,
-                            st,
-                            &mut p,
-                        )?
-                    };
-                }
+        // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용해 KO-Gate 활성 시 수락률 저하를 방지한다.
+        let alpha = self.ex.alpha.get();
+        if alpha != 0.0 {
+            if let Some(kg) = self.ex.w.ko_gate.as_ref() {
+                let (h, vv, u, lg, hid, voc, rk) = (
+                    hn1,
+                    kg.v.as_raw(),
+                    kg.u.as_raw(),
+                    b.logits,
+                    kg.hidden as i32,
+                    kg.vocab as i32,
+                    kg.rank as i32,
+                );
+                let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
+                unsafe {
+                    self.ex.fit.launch(
+                        "qwen4_apply_ko_gate_f32",
+                        [VOCAB.div_ceil(256) as u32, 7, 1],
+                        256,
+                        0,
+                        st,
+                        &mut p,
+                    )?
+                };
             }
+        }
+        self.gemm(hn1, &[(&self.hproj, b.hp)], 7, 4)?;
+        {
             let (lg, pv, pi) = (b.logits, b.pval, b.pidx);
             let mut p = kargs![lg, pv, pi];
             unsafe { self.km.launch("qwen4_dflash2_topk1_f32", [NB1 as u32, 7, 1], 256, 0, st, &mut p)? };
             let (cv, ci) = (b.cval, b.cidx);
             let mut p = kargs![pv, pi, cv, ci];
             unsafe { self.km.launch("qwen4_dflash2_topk2_f32", [7, 1, 1], 32, 0, st, &mut p)? };
-        }
-        {
-            let (cv, ci, hp, pr, su, meta, dr) = (b.cval, b.cidx, b.hp, self.pred, self.succ, self.meta(), b.drafts);
+            let (hp, pr, su, meta, dr) = (b.hp, self.pred, self.succ, self.meta(), b.drafts);
             let mut p = kargs![cv, ci, hp, pr, su, meta, dr];
             unsafe { self.km.launch("qwen4_dflash2_select_path_f32", [1, 1, 1], 512, 0, st, &mut p)? };
         }
