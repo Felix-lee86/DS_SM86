@@ -172,7 +172,6 @@ struct ReqState {
     log_tokens: u64,
     log_acc: u64,
     log_prop: u64,
-    log_spec_ns: u64,
 }
 
 impl ReqState {
@@ -545,7 +544,6 @@ impl Qwen4GpuRuntime {
                     log_tokens: 0,
                     log_acc: 0,
                     log_prop: 0,
-                    log_spec_ns: 0,
                 };
                 tmp.apply_penalties(&mut logits);
                 sampler.sample(&mut logits)
@@ -579,7 +577,6 @@ impl Qwen4GpuRuntime {
             log_tokens: 0,
             log_acc: 0,
             log_prop: 0,
-            log_spec_ns: 0,
         });
         Ok(prefill_s)
     }
@@ -850,7 +847,6 @@ impl Qwen4GpuRuntime {
         dr: &'static Qwen4Drafter<'static, 'static>,
         sampler: &mut CoreSampler,
     ) -> Result<Option<(CommittedWindow, u32)>, String> {
-        let _t_round = Instant::now();
         let cfg = sampler.config;
         let Some(k_top) = topk_k_for(&cfg) else {
             return Ok(None);
@@ -866,14 +862,9 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
         dr.draft_run(true)
             .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
-        if self.spec_log && st.log_rounds < 2 {
-            self.exec.synchronize()?;
-        }
-        let _t_topk = Instant::now();
         let draft_rows = dr
             .draft_topk(k_top, inv_t)
             .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
-        let draft_topk_ms = _t_topk.elapsed().as_secs_f64() * 1000.0;
         if draft_rows.len() != (VERIFY_M - 1) {
             return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
         }
@@ -882,12 +873,7 @@ impl Qwen4GpuRuntime {
         for i in 0..(VERIFY_M - 1) {
             let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                other => {
-                    if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] draft row={i} err={:?} {}", other.as_ref().err(), debug_topk_row(&draft_rows[i], &cfg));
-                    }
-                    return Ok(None);
-                }
+                _ => return Ok(None),
             };
             drafts[i] = sample_sparse(&q, &mut sampler.rng);
             draft_q.push(q);
@@ -942,27 +928,17 @@ impl Qwen4GpuRuntime {
                 )
                 .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
         }
-        if self.spec_log && st.log_rounds < 2 {
-            self.exec.synchronize()?;
-        }
-        let _t_topk2 = Instant::now();
         let target_rows = self
             .exec
             .extract_verify_topk(VERIFY_M, k_top, inv_t)
             .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?;
-        if self.spec_log && st.log_rounds < 2 {
-            eprintln!("[qwen4-topk-timing] k={} draft_ms={:.2} target_ms={:.2} {}", k_top, draft_topk_ms, _t_topk2.elapsed().as_secs_f64()*1000.0, debug_topk_row(&target_rows[0], &cfg));
-        }
 
         let mut accepted = 0usize;
         let mut correction: Option<u32> = None;
         for i in 0..(VERIFY_M - 1) {
             let p = match sparse_from_topk(&target_rows[i], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                other => {
-                    if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] target row={i} err={:?} {}", other.as_ref().err(), debug_topk_row(&target_rows[i], &cfg));
-                    }
+                _ => {
                     st.seq.truncate(pos);
                     st.seq.push(root);
                     return Ok(None);
@@ -981,10 +957,7 @@ impl Qwen4GpuRuntime {
         } else {
             let p7 = match sparse_from_topk(&target_rows[VERIFY_M - 1], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                other => {
-                    if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] bonus row=7 err={:?} {}", other.as_ref().err(), debug_topk_row(&target_rows[VERIFY_M - 1], &cfg));
-                    }
+                _ => {
                     st.seq.truncate(pos);
                     st.seq.push(root);
                     return Ok(None);
@@ -1017,7 +990,6 @@ impl Qwen4GpuRuntime {
         st.ctx_sync_pos = pos + k;
         let acc = (k - 1) as u32;
         st.note_spec_round(acc, k);
-        st.log_spec_ns += _t_round.elapsed().as_nanos() as u64;
         Ok(Some((
             CommittedWindow {
                 tokens: window[..k].to_vec(),
@@ -1086,11 +1058,6 @@ impl Qwen4GpuRuntime {
                     avg,
                     st.committed
                 );
-                eprintln!(
-                    "[qwen4-spec-time] spec_total_ms={:.1} per_spec_ms={:.2}",
-                    st.log_spec_ns as f64 / 1e6,
-                    if st.log_spec_rounds > 0 { st.log_spec_ns as f64 / 1e6 / st.log_spec_rounds as f64 } else { 0.0 }
-                );
             }
         }
         self.req = None;
@@ -1130,33 +1097,6 @@ fn topk_k_for(cfg: &SamplerConfig) -> Option<usize> {
 }
 
 /// GPU 상위-K 추출 결과를 ds-core 희소 필터로 변환한다.
-fn debug_topk_row(row: &ds_cuda::qwen4_sampling::TopkRow, cfg: &SamplerConfig) -> String {
-    let temp = cfg.temperature as f64;
-    let max_scaled = row.max_logit as f64 / temp;
-    let total = ((row.lse_scaled as f64) - max_scaled).exp();
-    let mut vals: Vec<f32> = row.cands.iter().map(|x| x.1).collect();
-    vals.sort_by(|a, b| b.total_cmp(a));
-    let mut wsum = 0.0f64;
-    for &v in &vals {
-        wsum += ((v as f64 / temp) - max_scaled).exp();
-    }
-    let mut ids: Vec<u32> = row.cands.iter().map(|x| x.0).collect();
-    ids.sort_unstable();
-    let uniq = ids.windows(2).filter(|w| w[0] != w[1]).count() + 1;
-    let dups = vals.windows(2).filter(|w| w[0] == w[1]).count();
-    format!(
-        "max={} lse={} total={:.6} cand_sum={:.6} ratio={:.6} top={:?} uniq={} dups={}",
-        row.max_logit,
-        row.lse_scaled,
-        total,
-        wsum,
-        if total > 0.0 { wsum / total } else { 0.0 },
-        &vals[..vals.len().min(4)],
-        uniq,
-        dups
-    )
-}
-
 fn sparse_from_topk_proposal(
     row: &ds_cuda::qwen4_sampling::TopkRow,
     cfg: &SamplerConfig,
