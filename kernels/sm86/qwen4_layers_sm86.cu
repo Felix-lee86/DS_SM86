@@ -422,6 +422,35 @@ qwen4_hc_norm_h2048_m8_f32(float* __restrict__ res, const float* __restrict__ pe
   q4c_st8(xr_out + local_e, x);
 }
 
+// Step 3D: 64-CTA hc_up_sig 출력(gate_rot[m][4][2048] = sigmoid*xn) 4스트림 고정순서 평균 → blk_in(& tap) + WHT2048 → xrot.
+// grid = (1, M), block = 256 (8워프), sm[2048](8 KiB). 별도 rot_in2048 80회 런치 완전 제거!
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_avg4_rot2048_m8_f32(const float* __restrict__ gate_sig_xn, const uint32_t* __restrict__ rot_sign,
+                             float* __restrict__ blk_in, float* __restrict__ xrot, float* __restrict__ tap) {
+  __shared__ float sm[2048];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const size_t r = (size_t)blockIdx.y;
+  const int e = warp * 256 + lane * 8;
+  const float* src = gate_sig_xn + r * 8192 + e;
+  float v0[8], v1[8], v2[8], v3[8];
+  q4c_ld8(src, v0);
+  q4c_ld8(src + 2048, v1);
+  q4c_ld8(src + 4096, v2);
+  q4c_ld8(src + 6144, v3);
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = ((v0[i] + v1[i]) + (v2[i] + v3[i])) * 0.25f;
+  q4c_st8(blk_in + r * 2048 + e, v);
+  if (tap != nullptr) q4c_st8(tap + r * 10240 + e, v);
+  if (rot_sign == nullptr) return;
+  q4c_sign_in8(v, rot_sign, e);
+  q4c_wht_block<8>(v, warp, lane, sm, 0);
+  const float sc = 1.0f / sqrtf(2048.0f);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= sc;
+  q4c_st8(xrot + r * 2048 + e, v);
+}
+
 // block_inject [4, 8192] BF16 × xn [M, 8192] → inj_out [M, 4]. inj_w 1회 로드로 M개 토큰 전부 dot.
 // grid = 4(스트림 s), block = 512.
 extern "C" __global__ void __launch_bounds__(512)
@@ -2290,6 +2319,47 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   }
 }
 
+// 256스레드 병렬 히스토그램 내림차순 선택(2048/1024 스텝 직렬 스캔 → 48스텝, 42× 단축, 비트 100% 일치).
+template <int NBINS>
+__device__ __forceinline__ void q4t_select_bin(const unsigned int* __restrict__ hist, unsigned int* __restrict__ lsum,
+                                               unsigned int* __restrict__ wsum, int rem, unsigned int& out_chosen,
+                                               unsigned int& out_cum) {
+  constexpr int BPT = NBINS / 256;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int b0 = NBINS - 1 - tid * BPT;
+  unsigned int s = 0u;
+#pragma unroll
+  for (int i = 0; i < BPT; ++i) s += hist[b0 - i];
+  lsum[tid] = s;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (lane == 0) wsum[warp] = s;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int cum = 0u;
+    int tw = 7;
+    for (int w = 0; w < 8; ++w) {
+      if (cum + wsum[w] >= (unsigned int)rem) { tw = w; break; }
+      cum += wsum[w];
+    }
+    int tl = 31;
+    for (int l = 0; l < 32; ++l) {
+      const unsigned int c = lsum[tw * 32 + l];
+      if (cum + c >= (unsigned int)rem) { tl = l; break; }
+      cum += c;
+    }
+    const int bstart = NBINS - 1 - (tw * 32 + tl) * BPT;
+    int chosen = 0;
+    for (int i = 0; i < BPT; ++i) {
+      const unsigned int c = hist[bstart - i];
+      if (cum + c >= (unsigned int)rem) { chosen = bstart - i; break; }
+      cum += c;
+    }
+    out_chosen = (unsigned int)chosen;
+    out_cum = cum;
+  }
+}
+
 // 고속 1-pass 레지스터 로컬 Top-K (K ≤ 64, vocab ≤ 64*256*16 = 262,144).
 // logits[row]를 단 1회 GMEM에서 레지스터 rv[16]로 읽고, LSE·3-pass radix·후보 추출을 100% 레지스터/SMEM으로 처리한다.
 // grid = (64, rows), block = 256. local_val/idx: [rows][64][K] (64*K ≤ 4096 = 기존 버퍼 100% 재사용, VRAM 추가 0 B).
@@ -2299,6 +2369,8 @@ qwen4_topk_local_fast_f32(const float* __restrict__ logits, int rows, int vocab,
                           float* __restrict__ local_val, int* __restrict__ local_idx,
                           float* __restrict__ block_max, double* __restrict__ block_sum) {
   __shared__ unsigned int hist[2048];
+  __shared__ unsigned int lsum_s[256];
+  __shared__ unsigned int wsum_s[8];
   __shared__ unsigned int red_u[8];
   __shared__ double red_d[8];
   __shared__ int red_i[8];
@@ -2370,16 +2442,15 @@ qwen4_topk_local_fast_f32(const float* __restrict__ logits, int rows, int vocab,
     double s = red_d[0];
     for (int w = 1; w < 8; ++w) s += red_d[w];
     block_sum[row * Q4T_FAST_BLOCKS + blockIdx.x] = s;
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 2047; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
-      cum += c;
+  }
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<2048>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= (ch << 21);
+      s_mask |= (0x7FFu << 21);
+      s_remaining -= (int)cm;
     }
-    s_prefix |= ((unsigned int)chosen << 21);
-    s_mask |= (0x7FFu << 21);
-    s_remaining -= (int)cum;
   }
   __syncthreads();
 
@@ -2397,17 +2468,14 @@ qwen4_topk_local_fast_f32(const float* __restrict__ logits, int rows, int vocab,
     }
   }
   __syncthreads();
-  if (tid == 0) {
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 2047; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
-      cum += c;
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<2048>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= (ch << 10);
+      s_mask |= (0x7FFu << 10);
+      s_remaining -= (int)cm;
     }
-    s_prefix |= ((unsigned int)chosen << 10);
-    s_mask |= (0x7FFu << 10);
-    s_remaining -= (int)cum;
   }
   __syncthreads();
 
@@ -2425,18 +2493,15 @@ qwen4_topk_local_fast_f32(const float* __restrict__ logits, int rows, int vocab,
     }
   }
   __syncthreads();
-  if (tid == 0) {
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 1023; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
-      cum += c;
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<1024>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= ch;
+      s_remaining -= (int)cm;
+      s_out_cnt = 0u;
+      s_eqcnt = 0u;
     }
-    s_prefix |= (unsigned int)chosen;
-    s_remaining -= (int)cum;
-    s_out_cnt = 0u;
-    s_eqcnt = 0u;
   }
   __syncthreads();
 
@@ -2505,6 +2570,8 @@ qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* 
                      const double* __restrict__ block_sum, float* __restrict__ out_val,
                      int* __restrict__ out_idx, float* __restrict__ out_stats) {
   __shared__ unsigned int hist[2048];
+  __shared__ unsigned int lsum_s[256];
+  __shared__ unsigned int wsum_s[8];
   __shared__ int red_i[8];
   __shared__ unsigned int s_prefix, s_mask;
   __shared__ int s_remaining;
@@ -2534,6 +2601,10 @@ qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* 
         ? (gmax * inv_temp + logf((float)gsum)) : -INFINITY;
     out_stats[row * 4 + 2] = 0.0f;
     out_stats[row * 4 + 3] = (float)n;
+    s_prefix = 0u;
+    s_mask = 0u;
+    s_remaining = K;
+    s_out_cnt = 0u;
   }
   for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
   __syncthreads();
@@ -2541,21 +2612,15 @@ qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* 
     const unsigned int key = q4t_key(lv[j]);
     atomicAdd(&hist[key >> 21], 1u);
   }
-  if (tid == 0) {
-    s_prefix = 0u;
-    s_mask = 0u;
-    s_remaining = K;
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 2047; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)K) { chosen = b; break; }
-      cum += c;
+  __syncthreads();
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<2048>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= (ch << 21);
+      s_mask |= (0x7FFu << 21);
+      s_remaining = K - (int)cm;
     }
-    s_prefix |= ((unsigned int)chosen << 21);
-    s_mask |= (0x7FFu << 21);
-    s_remaining = K - (int)cum;
-    s_out_cnt = 0u;
   }
   __syncthreads();
   // pass 1
@@ -2569,17 +2634,14 @@ qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* 
     }
   }
   __syncthreads();
-  if (tid == 0) {
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 2047; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
-      cum += c;
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<2048>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= (ch << 10);
+      s_mask |= (0x7FFu << 10);
+      s_remaining -= (int)cm;
     }
-    s_prefix |= ((unsigned int)chosen << 10);
-    s_mask |= (0x7FFu << 10);
-    s_remaining -= (int)cum;
   }
   __syncthreads();
   // pass 2
@@ -2593,16 +2655,13 @@ qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* 
     }
   }
   __syncthreads();
-  if (tid == 0) {
-    unsigned int cum = 0u;
-    int chosen = 0;
-    for (int b = 1023; b >= 0; --b) {
-      const unsigned int c = hist[b];
-      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
-      cum += c;
+  {
+    unsigned int ch = 0u, cm = 0u;
+    q4t_select_bin<1024>(hist, lsum_s, wsum_s, s_remaining, ch, cm);
+    if (tid == 0) {
+      s_prefix |= ch;
+      s_remaining -= (int)cm;
     }
-    s_prefix |= (unsigned int)chosen;
-    s_remaining -= (int)cum;
   }
   __syncthreads();
   const unsigned int prefix = s_prefix;

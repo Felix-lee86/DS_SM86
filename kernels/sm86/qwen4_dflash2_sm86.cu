@@ -452,8 +452,8 @@ qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restr
                               float top_p, float min_p, int* __restrict__ out_drafts, int* __restrict__ out_cidx,
                               double* __restrict__ out_probs) {
   __shared__ float score[Q4D_TOPK];
-  __shared__ double sc_s[Q4D_TOPK];
-  __shared__ double w_s[Q4D_TOPK];
+  __shared__ float sc_s[Q4D_TOPK];
+  __shared__ float w_s[Q4D_TOPK];
   __shared__ int ord_s[Q4D_TOPK];
   __shared__ int prev_s;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -475,83 +475,95 @@ qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restr
     // 온도 1/T는 로짓(cval)에만 적용하고, 전이 log-odds 보정(v)은 trans_beta로 분리해 고확신 구간 과증폭을 막는다.
     if (lane == 0) score[warp] = cval[p * Q4D_TOPK + warp] * inv_temp + v * trans_beta;
     __syncthreads();
-    if (threadIdx.x == 0) {
-      for (int k = 0; k < Q4D_TOPK; ++k) {
-        const float raw = score[k];
-        sc_s[k] = isnan(raw) ? -INFINITY : (double)raw;
-        ord_s[k] = k;
+    // FP32 워프 16레인 병렬 expf (기존 FP64 1스레드 직렬 112회 exp 제거: 118 → ~20 µs!)
+    if (warp == 0) {
+      if (lane < Q4D_TOPK) {
+        const float raw = score[lane];
+        sc_s[lane] = isnan(raw) ? -INFINITY : raw;
+        ord_s[lane] = lane;
       }
-      // 삽입 정렬(내림차순, 동점은 작은 토큰 ID 우선)
-      for (int i = 1; i < Q4D_TOPK; ++i) {
-        const int ki = ord_s[i];
-        const double si = sc_s[ki];
-        const int idi = cidx[p * Q4D_TOPK + ki];
-        int j = i - 1;
-        while (j >= 0) {
-          const int kj = ord_s[j];
-          const double sj = sc_s[kj];
-          const int idj = cidx[p * Q4D_TOPK + kj];
-          if (si > sj || (si == sj && idi < idj)) {
-            ord_s[j + 1] = kj;
-            --j;
-          } else {
-            break;
-          }
-        }
-        ord_s[j + 1] = ki;
-      }
-      int keep = (top_k > 0 && top_k < Q4D_TOPK) ? top_k : Q4D_TOPK;
-      const double mx = sc_s[ord_s[0]];
-      for (int j = 0; j < keep; ++j) {
-        w_s[j] = isinf(mx) ? (isinf(sc_s[ord_s[j]]) ? 1.0 : 0.0) : exp(sc_s[ord_s[j]] - mx);
-      }
-      if (apply_min_p) {
-        const double thr = w_s[0] * (double)min_p;
-        int cut = 1;
-        for (int j = 1; j < keep; ++j) {
-          if (w_s[j] < thr) break;
-          ++cut;
-        }
-        keep = cut;
-      }
-      if (apply_top_p) {
-        double kept_sum = 0.0;
-        for (int j = 0; j < keep; ++j) kept_sum += w_s[j];
-        if (kept_sum > 0.0 && isfinite(kept_sum)) {
-          double cum = 0.0;
-          const double tp = (double)top_p;
-          for (int j = 0; j < keep; ++j) {
-            cum += w_s[j];
-            if (cum / kept_sum >= tp) {
-              keep = j + 1;
+      __syncwarp();
+      if (lane == 0) {
+        for (int i = 1; i < Q4D_TOPK; ++i) {
+          const int ki = ord_s[i];
+          const float si = sc_s[ki];
+          const int idi = cidx[p * Q4D_TOPK + ki];
+          int j = i - 1;
+          while (j >= 0) {
+            const int kj = ord_s[j];
+            const float sj = sc_s[kj];
+            const int idj = cidx[p * Q4D_TOPK + kj];
+            if (si > sj || (si == sj && idi < idj)) {
+              ord_s[j + 1] = kj;
+              --j;
+            } else {
               break;
             }
           }
+          ord_s[j + 1] = ki;
         }
       }
-      double inc_sum = 0.0;
-      for (int j = 0; j < keep; ++j) inc_sum += w_s[j];
-      const double inv_sum = (inc_sum > 0.0 && isfinite(inc_sum)) ? (1.0 / inc_sum) : 0.0;
-      const double u = u_rand[p];
-      double cum = 0.0;
-      int chosen = keep - 1;
-      bool picked = false;
-      for (int j = 0; j < Q4D_TOPK; ++j) {
-        const int idx_k = ord_s[j];
-        out_cidx[p * Q4D_TOPK + j] = cidx[p * Q4D_TOPK + idx_k];
-        const double pj = (j < keep) ? (w_s[j] * inv_sum) : 0.0;
-        out_probs[p * Q4D_TOPK + j] = pj;
-        if (!picked && j < keep) {
-          cum += pj;
-          if (u < cum) {
-            chosen = j;
-            picked = true;
+      __syncwarp();
+      const int k_cap = (top_k > 0 && top_k < Q4D_TOPK) ? top_k : Q4D_TOPK;
+      const float mx = sc_s[ord_s[0]];
+      if (lane < Q4D_TOPK) {
+        if (lane < k_cap) {
+          const float sj = sc_s[ord_s[lane]];
+          w_s[lane] = isinf(mx) ? (isinf(sj) ? 1.0f : 0.0f) : __expf(sj - mx);
+        } else {
+          w_s[lane] = 0.0f;
+        }
+      }
+      __syncwarp();
+      if (lane == 0) {
+        int keep = k_cap;
+        if (apply_min_p) {
+          const float thr = w_s[0] * min_p;
+          int cut = 1;
+          for (int j = 1; j < keep; ++j) {
+            if (w_s[j] < thr) break;
+            ++cut;
+          }
+          keep = cut;
+        }
+        if (apply_top_p) {
+          float kept_sum = 0.0f;
+          for (int j = 0; j < keep; ++j) kept_sum += w_s[j];
+          if (kept_sum > 0.0f && isfinite(kept_sum)) {
+            float cum = 0.0f;
+            for (int j = 0; j < keep; ++j) {
+              cum += w_s[j];
+              if (cum / kept_sum >= top_p) {
+                keep = j + 1;
+                break;
+              }
+            }
           }
         }
+        float inc_sum = 0.0f;
+        for (int j = 0; j < keep; ++j) inc_sum += w_s[j];
+        const float inv_sum = (inc_sum > 0.0f && isfinite(inc_sum)) ? (1.0f / inc_sum) : 0.0f;
+        const float u = (float)u_rand[p];
+        float cum = 0.0f;
+        int chosen = keep - 1;
+        bool picked = false;
+        for (int j = 0; j < Q4D_TOPK; ++j) {
+          const int idx_k = ord_s[j];
+          out_cidx[p * Q4D_TOPK + j] = cidx[p * Q4D_TOPK + idx_k];
+          const float pj = (j < keep) ? (w_s[j] * inv_sum) : 0.0f;
+          out_probs[p * Q4D_TOPK + j] = (double)pj;
+          if (!picked && j < keep) {
+            cum += pj;
+            if (u < cum) {
+              chosen = j;
+              picked = true;
+            }
+          }
+        }
+        const int tok = cidx[p * Q4D_TOPK + ord_s[chosen]];
+        out_drafts[p] = tok;
+        prev_s = tok;
       }
-      const int tok = cidx[p * Q4D_TOPK + ord_s[chosen]];
-      out_drafts[p] = tok;
-      prev_s = tok;
     }
     __syncthreads();
   }

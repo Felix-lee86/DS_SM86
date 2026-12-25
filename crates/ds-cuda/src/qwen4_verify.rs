@@ -350,8 +350,28 @@ impl<'d> Qwen4Exec<'d> {
                     self.fit.launch("qwen4_fitq_gemv_plain8_tc_h4_split_m8", [8, 8, 1], 256, 0, &self.stream, &mut p)?
                 };
             }
-            // reduce_mid + hc.up + H128_out + sigmoid*xn 4스트림 평균 1커널 융합 (gate_rot 256 KB 왕복 제거!)
-            {
+            // reduce_mid + hc.up + H128_out + sigmoid*xn (64-CTA 4배 SM 포화) → avg4 + rot_in2048 1방!
+            if std::env::var("Q4_HC_UP64").map_or(true, |x| x != "0") {
+                let (part, sd, dos, uis, wup, sup, uos, gr, mi, ks) = (
+                    v.p8_part,
+                    hc.down.s_row,
+                    hc.down.out_signs,
+                    hc.up.sign_in,
+                    hc.up.data,
+                    hc.up.s_row,
+                    hc.up.out_signs,
+                    v.gate_rot,
+                    m as i32,
+                    8i32,
+                );
+                let mut p = kargs![part, sd, dos, uis, wup, sup, uos, xn, gr, mi, ks];
+                unsafe { self.fit.launch("qwen4_hc_up_sig_tc_m8", [16, 4, 1], 128, 0, &self.stream, &mut p)? };
+                let (bi, xo) = (v.blk_in, v.xrot);
+                let mut p = kargs![gr, rot_sign, bi, xo, tap];
+                unsafe {
+                    self.lay.launch("qwen4_hc_avg4_rot2048_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)?
+                };
+            } else {
                 let (part, sd, dos, uis, wup, sup, uos, bi, mi, ks) = (
                     v.p8_part,
                     hc.down.s_row,
@@ -366,9 +386,9 @@ impl<'d> Qwen4Exec<'d> {
                 );
                 let mut p = kargs![part, sd, dos, uis, wup, sup, uos, xn, bi, tap, mi, ks];
                 unsafe { self.fit.launch("qwen4_hc_up_mix_tc_m8", [16, 1, 1], 512, 0, &self.stream, &mut p)? };
-            }
-            if rot_sign != 0 {
-                self.rot_in2048_m(v.blk_in, rot_sign, v.xrot, D, m)?;
+                if rot_sign != 0 {
+                    self.rot_in2048_m(v.blk_in, rot_sign, v.xrot, D, m)?;
+                }
             }
             return self.stream.wait_event(&self.ev_join).map_err(s);
         }
@@ -527,15 +547,25 @@ impl<'d> Qwen4Exec<'d> {
             let mut p = kargs![x, wsg, lg, ids, tw, sg, uids, umask, nu, mi];
             unsafe { self.fit.launch("qwen4_moe_router_top8_m_f32", [1, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
+        let gu_nw = std::env::var("Q4_GU_NW")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| matches!(v, 2 | 4 | 8))
+            .unwrap_or(self.cfg.gu_nw);
+        let dn_nw = std::env::var("Q4_DN_NW")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| matches!(v, 1 | 2 | 4 | 8))
+            .unwrap_or(self.cfg.dn_nw);
         let gu = &mlp.gate_up;
-        self.moe_gemv_m("qwen4_moe_gemv_tc_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
+        self.moe_gemv_m("qwen4_moe_gemv_tc_gu", gu_nw, v.xrot, gu, v.y_gu)?;
         let dn = &mlp.down;
         {
             let (ygu, ids, osg, dsin, xdn) = (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn);
             let mut p = kargs![ygu, ids, osg, dsin, xdn];
             unsafe { self.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
-        self.moe_gemv_m("qwen4_moe_gemv_tc_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
+        self.moe_gemv_m("qwen4_moe_gemv_tc_dn", dn_nw, v.xdn, dn, v.y_dn)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (v.y_dn, v.top_ids, v.top_w, dn.out_signs_table(), v.y_sh, v.sg, v.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
