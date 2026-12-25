@@ -476,119 +476,94 @@ __device__ __forceinline__ void q4_gemv_tier_rows(const float* __restrict__ x, c
   }
 }
 
-// M≤8 packed GEMV Tensor Core(m16n8k16 f16, fp32 누산, TILES=2 → 32행/블록으로 x·hl4 2배 재사용).
-// 가중치 16x16 타일 2개를 워프가 디코드해 `mma.m16n8k16`(가중치 행 16 × 토큰 8 × K 16)으로 처리한다.
+// M≤8 packed GEMV Tensor Core(m16n8k16 f16, fp32 누산). 가중치 16x16 타일을 워프가 디코드해
+// `mma.m16n8k16` 한 번(가중치 행 16 × 토큰 8 × K 16)으로 16×16 타일을 처리한다.
 // 레인 (g=lane>>2, t=lane&3): A = 행 g/g+8의 열 4t..4t+3(스텝 lane/lane+32 그대로), B = 토큰 g의 열 4t..4t+3.
 // 정수 가중치(q−floor(c))는 f16 정확, x는 hi/lo 분할, 소수부 frac·Σx 보정은 스칼라 FP32 유지.
 template <int T, int NW>
 __device__ __forceinline__ void q4_gemv_tier_tc_m8(const float* __restrict__ x, const uint32_t* __restrict__ streams,
                                                    const __half* __restrict__ s_row, float* __restrict__ y, int N,
                                                    int K, int M, float unit) {
-  constexpr int TILES = 2;
   typedef Q4Tier<T> TR;
-  __shared__ float red[NW][32][TILES * 4];
+  __shared__ float red[NW][32][4];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int g = lane >> 2, t = lane & 3;
-  const int tile0 = blockIdx.x * TILES;
+  const int blk = blockIdx.x;
   const int tc = K >> 4;
   const Q4Step sa = q4_make_step<T>(lane);
   const Q4Step sb = q4_make_step<T>(lane + 32);
   const __half2 subh = __float2half2_rn((float)(1024 + TR::CFL));
   const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
   const float frac = TR::FRAC;
-  float acc[TILES][4];
-#pragma unroll
-  for (int r = 0; r < TILES; ++r) {
-    acc[r][0] = 0.f;
-    acc[r][1] = 0.f;
-    acc[r][2] = 0.f;
-    acc[r][3] = 0.f;
-  }
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
   float xs = 0.f;
-  const uint32_t* base0 = streams + (size_t)tile0 * tc * TR::W;
-  const size_t tile_stride = (size_t)tc * TR::W;
+  const uint32_t* base = streams + (size_t)blk * tc * TR::W;
   const bool active_g = g < M;
   for (int j = warp; j < tc; j += NW) {
+    const uint32_t* tile = base + (size_t)j * TR::W;
+    const uint32_t ra = q4_decode_step<T>(tile, sa);
+    const uint32_t rb = q4_decode_step<T>(tile, sb);
+    const uint32_t a0 = q4_tc_pair_f16(ra, 0x5140u, sub2);
+    const uint32_t a1 = q4_tc_pair_f16(rb, 0x5140u, sub2);
+    const uint32_t a2 = q4_tc_pair_f16(ra, 0x5342u, sub2);
+    const uint32_t a3 = q4_tc_pair_f16(rb, 0x5342u, sub2);
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = q4_ldx4(x + (size_t)g * K + (size_t)j * 16 + 4 * t);
     xs += (xv.x + xv.y) + (xv.z + xv.w);
 #if Q4_TC_LO
     uint32_t bh0, bh1, bl0, bl1;
     q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bl0, bl1);
 #else
     uint32_t bh0, bh1;
     q4_tc_h4(xv, bh0, bh1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
 #endif
-#pragma unroll
-    for (int r = 0; r < TILES; ++r) {
-      const uint32_t* tile = base0 + (size_t)r * tile_stride + (size_t)j * TR::W;
-      const uint32_t ra = q4_decode_step<T>(tile, sa);
-      const uint32_t rb = q4_decode_step<T>(tile, sb);
-      const uint32_t a0 = q4_tc_pair_f16(ra, 0x5140u, sub2);
-      const uint32_t a1 = q4_tc_pair_f16(rb, 0x5140u, sub2);
-      const uint32_t a2 = q4_tc_pair_f16(ra, 0x5342u, sub2);
-      const uint32_t a3 = q4_tc_pair_f16(rb, 0x5342u, sub2);
-      q4_tc_mma(acc[r], a0, a1, a2, a3, bh0, bh1);
-#if Q4_TC_LO
-      q4_tc_mma(acc[r], a0, a1, a2, a3, bl0, bl1);
-#endif
-    }
   }
   xs += __shfl_xor_sync(0xffffffffu, xs, 1);
   xs += __shfl_xor_sync(0xffffffffu, xs, 2);
   const int n0 = 2 * t, n1 = n0 + 1;
   const float xs0 = __shfl_sync(0xffffffffu, xs, n0 * 4);
   const float xs1 = __shfl_sync(0xffffffffu, xs, n1 * 4);
-#pragma unroll
-  for (int r = 0; r < TILES; ++r) {
-    acc[r][0] = fmaf(-frac, xs0, acc[r][0]);
-    acc[r][1] = fmaf(-frac, xs1, acc[r][1]);
-    acc[r][2] = fmaf(-frac, xs0, acc[r][2]);
-    acc[r][3] = fmaf(-frac, xs1, acc[r][3]);
-  }
+  acc[0] = fmaf(-frac, xs0, acc[0]);
+  acc[1] = fmaf(-frac, xs1, acc[1]);
+  acc[2] = fmaf(-frac, xs0, acc[2]);
+  acc[3] = fmaf(-frac, xs1, acc[3]);
   if (NW > 1) {
     if (warp > 0) {
 #pragma unroll
-      for (int r = 0; r < TILES; ++r) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) red[warp][lane][r * 4 + i] = acc[r][i];
-      }
+      for (int i = 0; i < 4; ++i) red[warp][lane][i] = acc[i];
     }
     __syncthreads();
     if (warp == 0) {
 #pragma unroll
       for (int w = 1; w < NW; ++w) {
 #pragma unroll
-        for (int r = 0; r < TILES; ++r) {
-#pragma unroll
-          for (int i = 0; i < 4; ++i) acc[r][i] += red[w][lane][r * 4 + i];
-        }
+        for (int i = 0; i < 4; ++i) acc[i] += red[w][lane][i];
       }
     }
   }
   if (warp == 0) {
-#pragma unroll
-    for (int r = 0; r < TILES; ++r) {
-      const int ra_ = (tile0 + r) * 16 + g, rb_ = ra_ + 8;
-      if (ra_ < N) {
-        const float sa_ = unit * __half2float(__ldg(s_row + ra_));
-        const float sb_ = unit * __half2float(__ldg(s_row + rb_));
-        if (n0 < M) {
-          y[(size_t)n0 * N + ra_] = acc[r][0] * sa_;
-          y[(size_t)n0 * N + rb_] = acc[r][2] * sb_;
-        }
-        if (n1 < M) {
-          y[(size_t)n1 * N + ra_] = acc[r][1] * sa_;
-          y[(size_t)n1 * N + rb_] = acc[r][3] * sb_;
-        }
+    const int ra_ = blk * 16 + g, rb_ = ra_ + 8;
+    if (ra_ < N) {
+      const float sa_ = unit * __half2float(__ldg(s_row + ra_));
+      const float sb_ = unit * __half2float(__ldg(s_row + rb_));
+      if (n0 < M) {
+        y[(size_t)n0 * N + ra_] = acc[0] * sa_;
+        y[(size_t)n0 * N + rb_] = acc[2] * sb_;
+      }
+      if (n1 < M) {
+        y[(size_t)n1 * N + ra_] = acc[1] * sa_;
+        y[(size_t)n1 * N + rb_] = acc[3] * sb_;
       }
     }
   }
 }
 
 #define Q4_TIER_KERNEL_M8(T, NAME, NW)                                                             \
-  extern "C" __global__ void __launch_bounds__(NW * 32, 2)                                       \
+  extern "C" __global__ void __launch_bounds__(NW * 32, 1)                                       \
       qwen4_fitq_gemv_##NAME##_w##NW##_m8(const float* __restrict__ x,                             \
                                           const uint32_t* __restrict__ st,                         \
                                           const __half* __restrict__ sr, float* __restrict__ y,    \
@@ -1100,11 +1075,11 @@ Q4_BF16_TC_KERNEL(4)
 Q4_BF16_TC_KERNEL(8)
 Q4_BF16_TC_KERNEL(16)
 
-// 공유 전문가 gate/up(BF16 [512,2048] 2개) + SwiGLU M≤8 Tensor Core, NW=16(블록=512, grid=N/16=32 → 16,384 스레드 대역 포화).
-extern "C" __global__ void __launch_bounds__(512, 2)
+// 공유 전문가 gate/up(BF16 [512,2048] 2개) + SwiGLU M≤8 Tensor Core, NW=4(블록=128, grid=N/16=32).
+extern "C" __global__ void __launch_bounds__(128)
 qwen4_shared_gu_swiglu_tc_bf16_m(const float* __restrict__ x, const uint16_t* __restrict__ wg,
                                  const uint16_t* __restrict__ wu, float* __restrict__ h, int M) {
-  constexpr int NW = 16;
+  constexpr int NW = 4;
   __shared__ float red[NW][32][8];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g = lane >> 2, t = lane & 3;
