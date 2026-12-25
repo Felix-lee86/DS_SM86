@@ -241,8 +241,6 @@ pub struct Qwen4Exec<'d> {
     pub(crate) smp: crate::qwen4_sampling::SamplingScratch,
     /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
     pub(crate) qsa: Option<crate::qwen4_qsa::QsaState<'d>>,
-    /// 사전 언팩 s8 가중치 매핑(`l.data` → `s8` 디바이스 주소, 방안 ②-B).
-    pub(crate) s8_cache: RefCell<HashMap<u64, u64>>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).
     pub host_prep_s: Cell<f64>,
 }
@@ -475,17 +473,10 @@ impl<'d> Qwen4Exec<'d> {
             v8,
             smp,
             qsa,
-            s8_cache: RefCell::new(HashMap::new()),
             host_prep_s: Cell::new(0.0),
         };
         ex.reset()?;
         Ok(ex)
-    }
-
-    /// 사전 언팩 s8 가중치 포인터를 등록한다(방안 ②-B: 프리필과 M≤8 검증창 공유).
-    pub(crate) fn register_s8_cache(&self, src_data: u64, s8_ptr: u64) {
-        self.s8_cache.borrow_mut().insert(src_data, s8_ptr);
-        self.v8.clear_graphs();
     }
 
     /// O(1) GPU Prefix 스냅샷 슬롯 1개를 VRAM에 할당한다(약 76 MiB, 드래프터 포함 시 116 MiB).

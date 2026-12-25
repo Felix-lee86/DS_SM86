@@ -34,8 +34,10 @@ use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
 
-/// 기본 256K 컨텍스트(FP16 KV + DFlash2 피크 VRAM ≤ 23,000 MiB).
-pub const QWEN4_DEFAULT_CTX: usize = 262_144;
+/// 기본 512K 컨텍스트(INT8 KV + DFlash2 + 116 MiB O(1) GPU Prefix 캐시, 피크 VRAM ~22,493 MiB ≤ 23,000 MiB).
+pub const QWEN4_DEFAULT_CTX: usize = 524_288;
+/// FP16 KV 폴백 시 기본 안전 컨텍스트 상한(256K).
+pub const QWEN4_FP16_DEFAULT_CTX: usize = 262_144;
 /// 이 길이 이하 프롬프트는 M=8 창 프리필, 초과는 M=2048 청크 프리필을 사용한다.
 pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
 /// 청크 프리필 청크 크기.
@@ -63,6 +65,11 @@ pub fn qwen4_spec_decode_enabled_from(raw: Option<&str>) -> bool {
 
 /// `DS_ADAPTIVE_SPEC` 해석(Qwen4 기본 ON, `0`/`false`/`off`/`no`면 OFF).
 pub fn qwen4_adaptive_spec_enabled_from(raw: Option<&str>) -> bool {
+    qwen4_spec_decode_enabled_from(raw)
+}
+
+/// `DS_PREFIX_CACHE` 해석(기본 ON — 116 MiB O(1) GPU Prefix 스냅샷 캐시, `0`/`false`/`off`/`no`면 OFF).
+pub fn qwen4_prefix_cache_enabled_from(raw: Option<&str>) -> bool {
     qwen4_spec_decode_enabled_from(raw)
 }
 
@@ -280,7 +287,13 @@ impl Qwen4GpuRuntime {
         ctx_request: usize,
     ) -> Result<Self, String> {
         let dir = normalize_model_dir(model_path)?;
-        let ctx = qwen4_ctx_from(ctx_request);
+        let kv_fp16 = qwen4_kv_fp16_from(std::env::var("DS_KV_DTYPE").ok().as_deref());
+        let ctx_env = std::env::var("DS_QWEN4_CTX").ok();
+        let ctx = if kv_fp16 && ctx_env.as_deref().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).is_none() {
+            ctx_request.min(QWEN4_FP16_DEFAULT_CTX).max(1)
+        } else {
+            qwen4_ctx_from(ctx_request)
+        };
         let drv0 = CudaDriver::load().map_err(|e| format!("CUDA 드라이버 로드 실패: {e}"))?;
         drv0.init().map_err(|e| format!("CUDA 초기화 실패: {e}"))?;
         let dev = drv0.device(0).map_err(|e| format!("CUDA 디바이스 조회 실패: {e}"))?;
@@ -308,7 +321,6 @@ impl Qwen4GpuRuntime {
             0.0
         };
 
-        let kv_fp16 = qwen4_kv_fp16_from(std::env::var("DS_KV_DTYPE").ok().as_deref());
         let kv_dtype = if kv_fp16 { "fp16" } else { "int8" };
         let cfg = ExecConfig {
             max_ctx: ctx,
@@ -350,12 +362,13 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
-        let prefix_cache = if env_flag("DS_PREFIX_CACHE") {
+        let prefix_cache_on = qwen4_prefix_cache_enabled_from(std::env::var("DS_PREFIX_CACHE").ok().as_deref());
+        let prefix_cache = if prefix_cache_on {
             let buf = exec
                 .alloc_prefix_buf(drafter)
                 .map_err(|e| format!("Qwen4 GPU Prefix 캐시 할당 실패: {e}"))?;
             eprintln!(
-                "[qwen4] DS_PREFIX_CACHE=1: O(1) GPU Prefix 스냅샷 슬롯 {:.1} MiB 할당",
+                "[qwen4] O(1) GPU Prefix 스냅샷 캐시 활성 ({:.1} MiB)",
                 buf.total_bytes as f64 / 1_048_576.0
             );
             Some(PrefixCacheSlot { buf, tokens: Vec::new() })
@@ -494,7 +507,7 @@ impl Qwen4GpuRuntime {
         };
         let sampling = !config.is_greedy() || pen.active();
         let t0 = Instant::now();
-        let mut last_win_rows: usize = 1;
+        let last_win_rows: usize;
         let out = if let Some(ref mut pc) = self.prefix_cache {
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
             if !pc.tokens.is_empty()
@@ -507,7 +520,27 @@ impl Qwen4GpuRuntime {
                     .restore_prefix_state(&pc.buf, self.drafter)
                     .map_err(|e| format!("Qwen4 Prefix 복원 실패: {e}"))?;
                 let rem = prompt.len() - sp;
-                if rem <= QWEN4_SHORT_PREFILL_MAX {
+                let chk2 = (prompt.len() - 1) & !3;
+                if rem >= 16 && chk2 > sp {
+                    // 다회차 대화 슬라이딩 전진: sp..chk2를 먼저 전진 후 스냅샷 갱신 → 100턴 연속 O(1) HIT 유지!
+                    if chk2 - sp <= QWEN4_SHORT_PREFILL_MAX {
+                        self.exec
+                            .prefill_windows_from(&prompt[..chk2], sp, self.drafter, false)
+                            .map_err(|e| format!("Qwen4 Prefix 슬라이딩 창 프리필 실패: {e}"))?;
+                    } else {
+                        cp.prefill_from(&prompt[..chk2], sp, self.drafter, false, false)
+                            .map_err(|e| format!("Qwen4 Prefix 슬라이딩 청크 프리필 실패: {e}"))?;
+                    }
+                    self.exec
+                        .save_prefix_state(&pc.buf, self.drafter)
+                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}"))?;
+                    pc.tokens.clear();
+                    pc.tokens.extend_from_slice(&prompt[..chk2]);
+                    last_win_rows = prompt.len() - chk2;
+                    self.exec
+                        .prefill_windows_from(prompt, chk2, self.drafter, sampling)
+                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 꼬리 마무리 실패: {e}"))?
+                } else if rem <= QWEN4_SHORT_PREFILL_MAX {
                     let r = rem % VERIFY_M;
                     last_win_rows = if r == 0 { VERIFY_M } else { r };
                     self.exec
