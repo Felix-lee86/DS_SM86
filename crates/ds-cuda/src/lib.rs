@@ -40,6 +40,7 @@ pub mod qwen4_gpu_exec;
 pub mod qwen4_prefill;
 pub mod qwen4_qsa;
 pub mod qwen4_sampling;
+pub mod qwen4_tree;
 pub mod qwen4_verify;
 pub mod qwen4_weights;
 pub mod vision;

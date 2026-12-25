@@ -237,6 +237,8 @@ pub struct Qwen4Exec<'d> {
     pub(crate) attn_index: Vec<Option<usize>>,
     /// 검증창(M=1..8) 전용 상태(스크래치·GDN 롤백 캐시·그래프).
     pub(crate) v8: crate::qwen4_verify::VerifyState<'d>,
+    /// Phase B: M≤16 확률-최적 트리 검증창 상태(첫 호출 시 lazy-init).
+    pub(crate) t16: RefCell<Option<crate::qwen4_tree::TreeState<'d>>>,
     /// Q1 GPU 상위-K 로짓 추출·페널티 스크래치.
     pub(crate) smp: crate::qwen4_sampling::SamplingScratch<'d>,
     /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
@@ -471,6 +473,7 @@ impl<'d> Qwen4Exec<'d> {
             gdn_index,
             attn_index,
             v8,
+            t16: RefCell::new(None),
             smp,
             qsa,
             host_prep_s: Cell::new(0.0),
@@ -551,6 +554,9 @@ impl<'d> Qwen4Exec<'d> {
             self.alpha.set(alpha);
             *self.graph.borrow_mut() = None;
             self.v8.clear_graphs(); // 검증창 그래프도 α를 커널 인자로 굽는다(미무효화 시 AR과 KO-Gate 적용이 달라진다)
+            if let Some(t) = self.t16.borrow().as_ref() {
+                t.clear_graphs();
+            }
         }
     }
 

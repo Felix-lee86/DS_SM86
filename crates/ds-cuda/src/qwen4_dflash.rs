@@ -94,6 +94,7 @@ struct DfBufs {
     cval: u64,
     cidx: u64,
     drafts: u64,
+    tree_out: u64,
     cond_u: u64,
     cond_out: u64,
     cstage: u64,
@@ -128,6 +129,7 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     pin_ev: CudaEvent<'d>,
     pin_used: Cell<bool>,
     pin_out: RefCell<PinnedBuf<'d>>,
+    pin_tree_out: RefCell<PinnedBuf<'d>>,
     pin_cond_in: RefCell<PinnedBuf<'d>>,
     pin_cond_out: RefCell<PinnedBuf<'d>>,
     ctx_graph: RefCell<Option<CudaGraphExec<'d>>>,
@@ -283,6 +285,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             cval: a(f(7 * DF_TOPK))?,
             cidx: a(f(7 * DF_TOPK))?,
             drafts: a(64)?,
+            tree_out: a(256)?,
             cond_u: a(64)?,
             cond_out: a(32 + 7 * DF_TOPK * 4 + 7 * DF_TOPK * 8)?,
             cstage: a(f(8 * DF_TAPS))?,
@@ -306,6 +309,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         ex.stream.synchronize().map_err(s)?;
         let pin = drv.mem_host_alloc(INB_BYTES + 16).map_err(s)?;
         let pin_out = drv.mem_host_alloc(64).map_err(s)?;
+        let pin_tree_out = drv.mem_host_alloc(256).map_err(s)?;
         let pin_cond_in = drv.mem_host_alloc(64).map_err(s)?;
         let pin_cond_out = drv.mem_host_alloc(32 + 7 * DF_TOPK * 4 + 7 * DF_TOPK * 8).map_err(s)?;
         let pin_ev = drv.event_create(0).map_err(s)?;
@@ -327,6 +331,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             pin_ev,
             pin_used: Cell::new(false),
             pin_out: RefCell::new(pin_out),
+            pin_tree_out: RefCell::new(pin_tree_out),
             pin_cond_in: RefCell::new(pin_cond_in),
             pin_cond_out: RefCell::new(pin_cond_out),
             ctx_graph: RefCell::new(None),
@@ -697,6 +702,29 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     /// 드래프터 컨텍스트 K/V 링 1개당 바이트 크기 및 `(ring_k, ring_v)` 디바이스 주소(Prefix 스냅샷용).
     pub fn ring_bytes(&self) -> usize {
         DF_LAYERS * DF_CAP * 256 * 4
+    }
+
+    /// 드래프터 탭 스테이징 버퍼 `[8][10240]` f32 디바이스 주소(트리 커밋 수집용).
+    pub fn cstage_ptr(&self) -> u64 {
+        self.b.cstage
+    }
+
+    /// Phase B: 방금 실행한 `draft_run`의 `cval/cidx/hp` + `pred/succ`로 추가 드래프트 호출 없이
+    /// 16노드 Best-First 확률-최적 트리(`Tree16`)를 GPU에서 구축해 읽어온다(256 B D2H, ~0.04 ms).
+    pub fn build_tree16(&self, edge_scale: f32) -> Result<crate::qwen4_tree::Tree16, String> {
+        let (cv, ci, hp, pr, su, meta, out) =
+            (self.b.cval, self.b.cidx, self.b.hp, self.pred, self.succ, self.meta(), self.b.tree_out);
+        let mut p = kargs![cv, ci, hp, pr, su, meta, edge_scale, out];
+        unsafe { self.km.launch("qwen4_dflash2_build_tree16_f32", [1, 1, 1], 512, 0, &self.ex.stream, &mut p)? };
+        let mut pin = self.pin_tree_out.borrow_mut();
+        self.drv.memcpy_d2h_async_at(&mut pin.as_mut_slice()[..256], out, &self.ex.stream).map_err(s)?;
+        self.ex.stream.synchronize().map_err(s)?;
+        let sl = pin.as_slice();
+        let mut raw = [0i32; 64];
+        for i in 0..64 {
+            raw[i] = i32::from_le_bytes([sl[4 * i], sl[4 * i + 1], sl[4 * i + 2], sl[4 * i + 3]]);
+        }
+        crate::qwen4_tree::Tree16::from_raw_bfs(&raw)
     }
 
     pub fn ring_ptrs(&self) -> (u64, u64) {

@@ -213,6 +213,10 @@ impl<'d> VerifyState<'d> {
         self.graphs.borrow_mut().clear();
     }
 
+    pub(crate) fn taps_enabled(&self) -> bool {
+        self.taps_on.get()
+    }
+
 }
 
 fn s(e: impl ToString) -> String {
@@ -801,6 +805,9 @@ impl<'d> Qwen4Exec<'d> {
     pub fn set_taps(&self, on: bool) {
         self.v8.set_taps(on);
         *self.graph.borrow_mut() = None;
+        if let Some(t) = self.t16.borrow().as_ref() {
+            t.clear_graphs();
+        }
     }
 
     /// 새 시퀀스 시작 시 호출: 검증창 라우터 카운터를 0으로 되돌린다(링·히스토리·GDN S는 `reset()`이 비운다).

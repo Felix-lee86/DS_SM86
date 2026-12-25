@@ -11,8 +11,8 @@ use crate::qwen4_gpu_exec::{dev_alloc, kargs, Qwen4Exec, VOCAB};
 
 /// 한 번에 추출하는 최대 후보 수.
 pub const TOPK_MAX_K: usize = 256;
-/// 한 번에 추출하는 최대 행 수(검증창 M=8).
-pub const TOPK_MAX_ROWS: usize = 8;
+/// 한 번에 추출하는 최대 행 수(검증창 M=8 및 Phase B 트리 검증창 M=16).
+pub const TOPK_MAX_ROWS: usize = 16;
 /// 어휘 분할 블록 수(로컬 Top-K 파티션).
 const TOPK_BLOCKS: usize = 16;
 
@@ -52,8 +52,8 @@ impl<'d> SamplingScratch<'d> {
             stats: a(TOPK_MAX_ROWS * 4 * 4)?,
             pen_rep: a(vocab * 4)?,
             pen_gen: a(vocab * 4)?,
-            // extra_rep[8][8] + extra_rep_n[8] + extra_gen[8][8] + extra_gen_n[8] = 144 i32
-            pen_extra: a(144 * 4)?,
+            // extra_rep[16][8] + extra_rep_n[16] + extra_gen[16][8] + extra_gen_n[16] = 288 i32
+            pen_extra: a(288 * 4)?,
             local_val: a(TOPK_MAX_ROWS * TOPK_BLOCKS * TOPK_MAX_K * 4)?,
             local_idx: a(TOPK_MAX_ROWS * TOPK_BLOCKS * TOPK_MAX_K * 4)?,
             block_max: a(TOPK_MAX_ROWS * TOPK_BLOCKS * 4)?,
@@ -219,7 +219,7 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_penalties_at(
+    pub(crate) fn apply_penalties_at(
         &self,
         logits: u64,
         rows: usize,
@@ -239,14 +239,14 @@ impl<'d> Qwen4Exec<'d> {
         let pp_on = presence_penalty.is_finite() && presence_penalty.abs() > 1e-9;
         let rep_bytes: Vec<u8> = rep_ids.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
         let gen_bytes: Vec<u8> = gen_ids.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
-        let mut extra = vec![0i32; 144];
+        let mut extra = vec![0i32; 288];
         for r in 0..rows {
             for i in 0..8 {
                 extra[r * 8 + i] = *extra_rep.get(r * 8 + i).unwrap_or(&0) as i32;
-                extra[72 + r * 8 + i] = *extra_gen.get(r * 8 + i).unwrap_or(&0) as i32;
+                extra[144 + r * 8 + i] = *extra_gen.get(r * 8 + i).unwrap_or(&0) as i32;
             }
-            extra[64 + r] = *extra_rep_n.get(r).unwrap_or(&0);
-            extra[136 + r] = *extra_gen_n.get(r).unwrap_or(&0);
+            extra[128 + r] = *extra_rep_n.get(r).unwrap_or(&0);
+            extra[272 + r] = *extra_gen_n.get(r).unwrap_or(&0);
         }
         if rp_on && !rep_bytes.is_empty() {
             if rep_ids.len() > VOCAB {
@@ -307,8 +307,8 @@ impl<'d> Qwen4Exec<'d> {
         }
         if extra_any {
             let base = self.smp.pen_extra;
-            let (e_rep, e_rep_n) = (base, base + 64 * 4);
-            let (e_gen, e_gen_n) = (base + 72 * 4, base + 136 * 4);
+            let (e_rep, e_rep_n) = (base, base + 128 * 4);
+            let (e_gen, e_gen_n) = (base + 144 * 4, base + 272 * 4);
             let mut p = kargs![logits, rows_i, vocab_i, e_rep, e_rep_n, e_gen, e_gen_n, repeat_penalty, presence_penalty];
             unsafe {
                 self.lay.launch(

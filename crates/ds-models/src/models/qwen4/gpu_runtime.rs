@@ -281,6 +281,8 @@ pub struct Qwen4GpuRuntime {
     adapt_probe_max: usize,
     spec_log: bool,
     cond_sample: bool,
+    use_tree: bool,
+    tree_edge_scale: f32,
     prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
 }
@@ -398,6 +400,10 @@ impl Qwen4GpuRuntime {
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
         let cond_sample = env_flag("Q4D_COND_SAMPLE");
+        let use_tree = std::env::var("DS_QWEN4_TREE").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        });
+        let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
         let prefix_cache_on = if prefix_cache_req
@@ -461,6 +467,8 @@ impl Qwen4GpuRuntime {
             adapt_probe_max,
             spec_log,
             cond_sample,
+            use_tree,
+            tree_edge_scale,
             prefix_cache,
             req: None,
         };
@@ -859,11 +867,232 @@ impl Qwen4GpuRuntime {
         sampler: &mut CoreSampler,
         stochastic: bool,
     ) -> Result<Option<(CommittedWindow, u32)>, String> {
-        if stochastic {
+        if self.use_tree {
+            if stochastic {
+                self.stochastic_tree_round(st, dr, sampler)
+            } else {
+                self.spec_tree_round(st, dr).map(Some)
+            }
+        } else if stochastic {
             self.stochastic_spec_round(st, dr, sampler)
         } else {
             self.spec_round(st, dr).map(Some)
         }
+    }
+
+    /// Phase B: M=16 확률-최적 트리 검증 투기적 디코드 1라운드(탐욕 T=0, 무손실).
+    fn spec_tree_round(
+        &self,
+        st: &mut ReqState,
+        dr: &'static Qwen4Drafter<'static, 'static>,
+    ) -> Result<(CommittedWindow, u32), String> {
+        let pos = st.committed;
+        if pos + VERIFY_M > self.ctx {
+            return Err(format!("트리 검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
+        }
+        let root = st.root;
+        if !st.prefetched_draft {
+            self.flush_ctx(st, dr)?;
+            dr.upload_round(root, pos, 0, 0)
+                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        } else {
+            st.prefetched_draft = false;
+        }
+        let tree = dr
+            .build_tree16(self.tree_edge_scale)
+            .map_err(|e| format!("Qwen4 M=16 트리 구축 실패: {e}"))?;
+        st.seq.truncate(pos);
+        self.exec
+            .verify_tree16_graph(&st.seq, &tree, pos)
+            .map_err(|e| format!("Qwen4 트리 검증 실행 실패: {e}"))?;
+        let g = self
+            .exec
+            .read_tree_tokens(tree.m)
+            .map_err(|e| format!("Qwen4 트리 argmax 읽기 실패: {e}"))?;
+        let mut path = Vec::with_capacity(VERIFY_M);
+        let mut cur = 0usize;
+        path.push(cur);
+        let bonus = loop {
+            let want = g[cur];
+            if path.len() < VERIFY_M {
+                if let Some(next_node) = tree.find_child(cur, want) {
+                    path.push(next_node);
+                    cur = next_node;
+                    continue;
+                }
+            }
+            break want;
+        };
+        let k = path.len();
+        self.exec
+            .commit_tree16(pos, &path, Some(dr.cstage_ptr()))
+            .map_err(|e| format!("Qwen4 트리 커밋 실패: {e}"))?;
+        dr.upload_round(bonus, pos + k, pos, k)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
+        dr.ctx_run(true)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        if pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
+        let accepted_toks: Vec<u32> = path.iter().map(|&ni| tree.tok[ni]).collect();
+        st.seq.truncate(pos);
+        st.seq.extend_from_slice(&accepted_toks);
+        st.seq.push(bonus);
+        st.committed = pos + k;
+        st.root = bonus;
+        st.ctx_pending = 0;
+        st.ctx_sync_pos = pos + k;
+        let accepted = (k - 1) as u32;
+        st.note_spec_round(accepted, k);
+        Ok((
+            CommittedWindow {
+                tokens: accepted_toks,
+                accepted_draft_tokens: accepted,
+                proposed_draft_tokens: (VERIFY_M - 1) as u32,
+            },
+            accepted,
+        ))
+    }
+
+    /// Phase B: T>0 수학적 100% 무손실 M=16 트리 직접 샘플링 라운드.
+    /// 트리는 타깃 분포와 독립적으로 드래프터만으로 결정론적 구축되므로, 각 노드에서 타깃 분포 `p`로부터
+    /// `y ~ p`를 직접 샘플링하고 `y ∈ children(cur)`이면 해당 자식으로 전진한다(수락 확률 Σ_{c∈S} p(c) = Bayes-Optimal,
+    /// `dr.draft_topk` 248K 스캔·D2H 완전 제거).
+    fn stochastic_tree_round(
+        &self,
+        st: &mut ReqState,
+        dr: &'static Qwen4Drafter<'static, 'static>,
+        sampler: &mut CoreSampler,
+    ) -> Result<Option<(CommittedWindow, u32)>, String> {
+        let cfg = sampler.config;
+        let Some(k_top) = topk_k_for(&cfg) else {
+            st.prefetched_draft = false;
+            return Ok(None);
+        };
+        let pos = st.committed;
+        if pos + VERIFY_M > self.ctx {
+            return Err(format!("트리 검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
+        }
+        let inv_t = 1.0f32 / cfg.temperature;
+        let root = st.root;
+        if !st.prefetched_draft {
+            self.flush_ctx(st, dr)?;
+            dr.upload_round(root, pos, 0, 0)
+                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        } else {
+            st.prefetched_draft = false;
+        }
+        let tree = dr
+            .build_tree16(self.tree_edge_scale)
+            .map_err(|e| format!("Qwen4 M=16 트리 구축 실패: {e}"))?;
+        st.seq.truncate(pos);
+        self.exec
+            .verify_tree16_graph(&st.seq, &tree, pos)
+            .map_err(|e| format!("Qwen4 트리 검증 실행 실패: {e}"))?;
+        let rows = tree.m;
+        if st.penalties.active() {
+            let mut extra_rep = vec![0u32; rows * 8];
+            let mut extra_rep_n = vec![0i32; rows];
+            let mut extra_gen = vec![0u32; rows * 8];
+            let mut extra_gen_n = vec![0i32; rows];
+            for r in 0..rows {
+                let mut nr = 0usize;
+                let mut ng = 0usize;
+                for ni in tree.path_to(r) {
+                    let tok = tree.tok[ni];
+                    if !st.counts.contains_key(&tok) && !extra_rep[r * 8..r * 8 + nr].contains(&tok) && nr < 8 {
+                        extra_rep[r * 8 + nr] = tok;
+                        nr += 1;
+                    }
+                    if !st.gen_seen.contains_key(&tok) && !extra_gen[r * 8..r * 8 + ng].contains(&tok) && ng < 8 {
+                        extra_gen[r * 8 + ng] = tok;
+                        ng += 1;
+                    }
+                }
+                extra_rep_n[r] = nr as i32;
+                extra_gen_n[r] = ng as i32;
+            }
+            self.exec
+                .apply_tree_penalties(
+                    rows,
+                    &st.counts_keys,
+                    &st.gen_keys,
+                    &extra_rep,
+                    &extra_rep_n,
+                    &extra_gen,
+                    &extra_gen_n,
+                    st.penalties.repeat_penalty,
+                    st.penalties.presence_penalty,
+                )
+                .map_err(|e| format!("Qwen4 트리 GPU 페널티 실패: {e}"))?;
+        }
+        let target_rows = self
+            .exec
+            .extract_tree_topk(rows, k_top, inv_t)
+            .map_err(|e| format!("Qwen4 트리 타깃 로짓 추출 실패: {e}"))?;
+
+        let mut path = Vec::with_capacity(VERIFY_M);
+        let mut cur = 0usize;
+        path.push(cur);
+        let bonus = loop {
+            let p = match sparse_from_topk(&target_rows[cur], &cfg) {
+                Ok(d) if !d.ids.is_empty() => d,
+                _ => {
+                    st.seq.truncate(pos);
+                    st.seq.push(root);
+                    return Ok(None);
+                }
+            };
+            let y = sample_sparse(&p, &mut sampler.rng);
+            if path.len() < VERIFY_M {
+                if let Some(next_node) = tree.find_child(cur, y) {
+                    path.push(next_node);
+                    cur = next_node;
+                    continue;
+                }
+            }
+            break y;
+        };
+        let k = path.len();
+        self.exec
+            .commit_tree16(pos, &path, Some(dr.cstage_ptr()))
+            .map_err(|e| format!("Qwen4 트리 커밋 실패: {e}"))?;
+        dr.upload_round(bonus, pos + k, pos, k)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
+        dr.ctx_run(true)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        if pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
+        let accepted_toks: Vec<u32> = path.iter().map(|&ni| tree.tok[ni]).collect();
+        st.seq.truncate(pos);
+        st.seq.extend_from_slice(&accepted_toks);
+        st.seq.push(bonus);
+        for &tok in &accepted_toks {
+            st.note_context_token(tok);
+        }
+        st.committed = pos + k;
+        st.root = bonus;
+        st.ctx_pending = 0;
+        st.ctx_sync_pos = pos + k;
+        let acc = (k - 1) as u32;
+        st.note_spec_round(acc, k);
+        Ok(Some((
+            CommittedWindow {
+                tokens: accepted_toks,
+                accepted_draft_tokens: acc,
+                proposed_draft_tokens: (VERIFY_M - 1) as u32,
+            },
+            acc,
+        )))
     }
 
     /// AR M=1 한 토큰(탐욕 또는 호스트 샘플링).

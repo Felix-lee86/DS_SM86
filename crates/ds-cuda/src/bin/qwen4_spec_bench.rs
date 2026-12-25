@@ -113,6 +113,11 @@ fn main() -> Result<(), String> {
             tie_check(&cx, &ids, alpha, at)
         }
         "tree-sim" => tree_sim(&cx, &args),
+        "tree-verify-cost" => {
+            let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
+            tree_verify_cost(&cx, &ids)
+        }
+        "tree-gates" => tree_gates(&cx, &args),
         o => Err(format!("알 수 없는 명령 {o}")),
     }
 }
@@ -895,6 +900,176 @@ fn verify_cost(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
             let _ = ex.read_verify_tokens(m)?;
         }
         println!("  M={m}: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    }
+    Ok(())
+}
+
+/// Phase B: M=8 선형 vs M=16 트리 검증창 GPU 시간 1:1 비교.
+fn tree_verify_cost(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
+    let ex = cx.exec;
+    let dr = cx.dr;
+    let p = prompt.len();
+    ex.set_taps(true);
+    ex.reset()?;
+    for pos in 0..p - 1 {
+        ex.step_graph(prompt, pos)?;
+    }
+    let mut toks = prompt.to_vec();
+    toks.extend((0..8).map(|i| 100 + i as u32));
+    ex.verify_graph(&toks, p - 1, 8)?;
+    let _ = ex.read_verify_tokens(8)?;
+    let t8 = Instant::now();
+    for _ in 0..50 {
+        ex.verify_graph(&toks, p - 1, 8)?;
+        let _ = ex.read_verify_tokens(8)?;
+    }
+    let ms8 = t8.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    // 실제 드래프터에서 16노드 Best-First 트리 생성 후 50회 검증 측정
+    dr.upload_round(prompt[p - 1], p - 1, 0, 0)?;
+    dr.draft_run(true)?;
+    let t_bld = Instant::now();
+    let mut tree = dr.build_tree16(0.6)?;
+    for _ in 0..19 {
+        tree = dr.build_tree16(0.6)?;
+    }
+    let ms_bld = t_bld.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    ex.verify_tree16_graph(prompt, &tree, p - 1)?;
+    let _ = ex.read_tree_tokens(16)?;
+    let t16 = Instant::now();
+    for _ in 0..50 {
+        ex.verify_tree16_graph(prompt, &tree, p - 1)?;
+        let _ = ex.read_tree_tokens(16)?;
+    }
+    let ms16 = t16.elapsed().as_secs_f64() * 1000.0 / 50.0;
+    println!(
+        "verify_m8 = {ms8:.3} ms | verify_tree16 = {ms16:.3} ms (+{:.3} ms, +{:.1}%) | build_tree16 = {ms_bld:.3} ms | tree16_vram = {:.2} MiB",
+        ms16 - ms8,
+        (ms16 - ms8) * 100.0 / ms8,
+        ex.tree16_bytes() as f64 / 1_048_576.0
+    );
+    Ok(())
+}
+
+/// Phase B: AR M=1 vs M=16 트리 Spec 무손실 100% 일치 + 속도·수락률 비교 게이트.
+fn tree_gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
+    let manifest = arg(args, "--manifest").ok_or("--manifest 필요")?;
+    let n_gen: usize = arg(args, "--n-gen").and_then(|s| s.parse().ok()).unwrap_or(128);
+    let scale: f32 = arg(args, "--scale").and_then(|s| s.parse().ok()).unwrap_or(0.6);
+    let ex = cx.exec;
+    let dr = cx.dr;
+    ex.set_taps(true);
+    let mut any_fail = false;
+    println!("| 워크로드 | AR tok/s | M8 Spec tok/s (tok/rnd) | Tree16 Spec tok/s (tok/rnd) | Tree16 vs M8 | AR==Tree16 |");
+    println!("|---|---:|---:|---:|---:|---|");
+    for line in std::fs::read_to_string(&manifest).map_err(|e| format!("{manifest}: {e}"))?.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let name = parts[0];
+        let alpha: f32 = parts[1].parse().unwrap_or(1.0);
+        let prompt = ids_of(parts[2]);
+        ex.set_alpha(alpha);
+        // 1) AR M=1 기준선
+        ex.reset()?;
+        let p = prompt.len();
+        let mut ar_seq = prompt.clone();
+        for pos in 0..p {
+            ex.step_graph(&ar_seq, pos)?;
+        }
+        let mut root = ex.read_next_token()?;
+        let t_ar = Instant::now();
+        let mut ar_gen = vec![root];
+        ar_seq.push(root);
+        for step in 0..(n_gen - 1) {
+            ex.step_graph(&ar_seq, p + step)?;
+            root = ex.read_next_token()?;
+            ar_gen.push(root);
+            ar_seq.push(root);
+        }
+        let ar_tps = n_gen as f64 / t_ar.elapsed().as_secs_f64();
+
+        // 2) M=8 선형 Spec
+        ex.reset()?;
+        let m8 = spec_generate(ex, dr, &prompt, n_gen, true, false)?;
+        let m8_tps = m8.tokens.len() as f64 / m8.stats.decode_s;
+        let m8_tr = m8.tokens.len() as f64 / m8.stats.rounds.max(1) as f64;
+
+        // 3) M=16 트리 Spec
+        ex.reset()?;
+        let mut t_seq = prompt.clone();
+        for c0 in (0..p).step_by(DF_BLOCK) {
+            let m = (p - c0).min(DF_BLOCK);
+            ex.verify_graph(&t_seq, c0, m)?;
+            ex.commit_accepted(m)?;
+            dr.stage_taps_from_exec()?;
+            dr.ctx_prefill(c0, m, true)?;
+        }
+        let g0 = ex.read_verify_tokens(((p - 1) % DF_BLOCK) + 1)?;
+        let mut cur_root = *g0.last().unwrap();
+        let mut tree_gen = Vec::with_capacity(n_gen);
+        let mut pos = p;
+        let mut rounds = 0usize;
+        let t_tr = Instant::now();
+        dr.upload_round(cur_root, pos, 0, 0)?;
+        dr.draft_run(true)?;
+        while tree_gen.len() < n_gen {
+            let tree = dr.build_tree16(scale)?;
+            t_seq.truncate(pos);
+            ex.verify_tree16_graph(&t_seq, &tree, pos)?;
+            let g = ex.read_tree_tokens(tree.m)?;
+            let mut path = Vec::with_capacity(DF_BLOCK);
+            let mut cur = 0usize;
+            path.push(cur);
+            let bonus = loop {
+                let want = g[cur];
+                if path.len() < DF_BLOCK {
+                    if let Some(ni) = tree.find_child(cur, want) {
+                        path.push(ni);
+                        cur = ni;
+                        continue;
+                    }
+                }
+                break want;
+            };
+            let k = path.len();
+            ex.commit_tree16(pos, &path, Some(dr.cstage_ptr()))?;
+            for &ni in &path {
+                if tree_gen.len() < n_gen {
+                    tree_gen.push(tree.tok[ni]);
+                }
+                t_seq.push(tree.tok[ni]);
+            }
+            pos += k;
+            cur_root = bonus;
+            rounds += 1;
+            if tree_gen.len() < n_gen {
+                dr.upload_round(cur_root, pos, pos - k, k)?;
+                dr.ctx_run(true)?;
+                dr.draft_run(true)?;
+            }
+        }
+        let tr_tps = tree_gen.len() as f64 / t_tr.elapsed().as_secs_f64();
+        let tr_tr = tree_gen.len() as f64 / rounds.max(1) as f64;
+        let eq = ar_gen == tree_gen;
+        if !eq {
+            any_fail = true;
+            let mm = ar_gen.iter().zip(&tree_gen).position(|(a, b)| a != b);
+            eprintln!("[MISMATCH {name}] first_diff={mm:?} ar={:?} tree={:?}", mm.map(|i| ar_gen[i]), mm.map(|i| tree_gen[i]));
+        }
+        println!(
+            "| {name} | {ar_tps:.1} | {m8_tps:.1} ({m8_tr:.2}) | **{tr_tps:.1} ({tr_tr:.2})** | {:+.1}% | {} |",
+            (tr_tps - m8_tps) * 100.0 / m8_tps,
+            if eq { "PASS 100%" } else { "FAIL" }
+        );
+    }
+    if any_fail {
+        return Err("Tree16 AR==Spec 불일치 발생".into());
     }
     Ok(())
 }
