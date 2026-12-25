@@ -8,6 +8,32 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [2.2.0] - 2026-12-25 (마이너 업데이트 — Qwen4-35B-A3B 공식 지원 · 512K · O(1) GPU Prefix 캐시)
+
+### 추가 (Added)
+- **Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw 풀스택 GPU 추론 엔진** (`kernels/sm86/qwen4_*.cu` 5종, 384함수 전원 `spill 0 B`, 기존 Muse 9 `.cu` diff 0줄):
+  - 40층 하이브리드 아키텍처(30층 GDN + 10층 FullAttn `16Q/2KV HD256` + 256-전문가 MoE Top-8 + Hyper-Connections + PLE + `KO-Gate` Rank-1 `alpha`) 및 7종 FITQ 코덱(`plain8`/`int8row` 포함) 구현.
+  - **DFlash2 5층 투기적 디코딩 + `M=8` Tensor Core 검증창 CUDA Graph**: `verify_m8` **`9.977 ms`** (`INT8 KV`, `cos ≥ 0.9999999999`), 드래프터 **`1.361 ms`**, `T>0` GPU Top-K + 무손실 Leviathan 거부 샘플링 + 적응형 Spec(`DS_ADAPTIVE_SPEC`, 기본 ON), `Qwen4HostTables` 읽기 전용 `mmap` 0-alloc(`0.026 ms`), `AR == Spec` **3/3 100% 일치**.
+  - **고속 청크 프리필 (`M=2048/4096`) + QSA (`n_kv > 2,051`, 4Q/1KV, budget 2048)**: `INT8 KV` 전 경로 + FP16 QSA `blkk` + 전치 `pf_attn_tc2_i8` + FP16 TC GDN 청크 커널.
+  - **여유 VRAM 최적화 (`512K` 기본 컨텍스트 + `116 MiB` O(1) GPU Prefix 스냅샷 캐시)**: Linux 헤드리스 24GB 기본 `ctx=524,288` + `INT8 KV` + 다회차 슬라이딩 Prefix 캐시(`DS_PREFIX_CACHE=1`), 피크 VRAM **`22.49 GiB`** (`≤ 23 GiB`). OpenAI `usage.prompt_tokens_details.cached_tokens` 정확 보고.
+  - **Qwen4 전용 채팅·도구 호출 (`crates/ds-core/src/qwen4_chat.rs`)**: 공식 `chat_template.jinja` 100% 일치, `<think>`/`<tool_call>` 증분 스트림 파싱, `ordered_json`으로 도구 스키마 및 이전 턴 도구 호출 인자 키 순서 원문 보존.
+- **모델 자동 분기 & 가용 VRAM 안전 가드 (`crates/ds-server/src/main.rs`, `crates/ds-models/src/models/qwen4/gpu_runtime.rs`)**:
+  - `model.fitq` 헤더 64 KiB 내 `"model_type"`(`qwen4*`/`muse*`)으로 폴더명·심볼릭 링크 무관 100% 자동 분기. Muse·Qwen4 모두 파일/디렉토리 경로 양쪽(`model.fitq`/`drafter.fitq`) 지원.
+  - `cuMemGetInfo_v2` 가용 VRAM 실측 기반 Qwen4 자동 `ctx` 하향(`>=22.5 GiB → 512K`, Windows WDDM `20~22.5 GiB → 256K`, `17.5~20 GiB → 64K`, 미만 `16K`) + `chunk_m`/`prefix_cache` 가드 + `qwen4_cublas` 명시 로그 + Muse 전용 `gpu_profile`/`far_prefill_warning` 격리.
+  - `/health`에서 Muse·Qwen4 공통 `spec_decode`, `kv_dtype` (`Muse:"fp16"`, `Qwen4:"int8"/"fp16"`), `prefix_cache` 실측값 정확 노출.
+
+### 성능 실측 (Benchmarks, 동일 RTX 3090 `290 W`, `Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw` + `DFlash2`)
+- **SpeedBench 1.0.0 Standard 8분야 개별 Decode `tok/s` (Thinking ON, Before `2C-2A` → `v2.2.0`)**:
+  - `prose`: `107.91 → 193.01` (`+78.9%`) · `code`: `155.65 → 334.81` (`+115.1%`, TensorFold `318.35` 추월) · `json`: `136.83 → 235.95` (`+72.4%`) · `random`: `88.62 → 154.93` (`+74.8%`) · `literature`: `114.23 → 163.09` (`+42.8%`) · `pattern`: `153.08 → 230.06` (`+50.3%`) · `math`: `100.52 → 342.32` (`+240.5%`, `3.41×`) · `reasoning`: `165.36 → 336.19` (`+103.3%`, TensorFold `283.43` 추월).
+  - Thinking OFF 8분야: `prose 224.29`, `code 494.99`, `json 370.18`, `random 129.66`, `literature 109.97`, `pattern 854.76`, `math 263.62`, `reasoning 304.83`.
+  - 고정 12문항: **12/12 PASS** · Hard 128K Prefill: **`7,347.76 tok/s`** (`+39.6%`, TTFT `20,372 ms`).
+- **장문 프리필 & NIAH 3바늘**: `32K 7,838` / `128K 7,476` / `256K 7,061` / **`512K 6,328 tok/s`**, 32K·128K·256K·**500K NIAH 3바늘 전부 `3/3` Exact Match** (`2.1s / 8.7s / 18.0s / 39.7s`).
+- **O(1) GPU Prefix 캐시 (`+116 MiB`)**: 42K TTFT `5.52s → 98.5 ms` (`56.1×`), 160K `21.56s → 144.2 ms` (`149.5×`), 3턴 슬라이딩 `5,802ms → 115.8ms → 99.4ms` (`Exact Match`).
+- **Muse-Glimmer 회귀 0 게이트 (동일 바이너리)**: 6대 축 **6/6 PASS**, `AR == Spec` **3/3 일치**, 피크 VRAM `22,875 MiB` (회귀 0).
+
+### 문서 (Docs)
+- `README.md`에 Qwen4 `v2.2.0` 벤치마크 표·PNG([`docs/BENCHMARK_QWEN4_v2.2.0_2026-12-25.png`](docs/BENCHMARK_QWEN4_v2.2.0_2026-12-25.png)), 운영 OS × GPU VRAM별 Qwen4 권장 `ctx` 가이드 표, 모델 자동 분기 규칙, 기동 예시 3종 및 Qwen4 전용 환경변수 표 추가.
+
 ## [2.1.5] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)
 
 ### 수정 (Fixed)
