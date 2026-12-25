@@ -288,7 +288,14 @@ pub fn render_qwen4_chat(
             }
             Role::User => {
                 out.push_str("<|im_start|>user\n");
-                out.push_str(&message.content);
+                if message.content.contains(crate::IMAGE_MARKER) {
+                    out.push_str(&message.content.replace(
+                        crate::IMAGE_MARKER,
+                        "<|vision_start|><|image_pad|><|vision_end|>",
+                    ));
+                } else {
+                    out.push_str(&message.content);
+                }
                 out.push_str("<|im_end|>\n");
             }
             Role::Assistant => {
@@ -872,5 +879,13 @@ mod tests {
         let k_limit = rendered.find("<parameter=limit>\n5\n</parameter>").unwrap();
         let k_opts = rendered.find("<parameter=opts>\n{\"z\": 1, \"a\": 2}\n</parameter>").unwrap();
         assert!(k_path < k_limit && k_limit < k_opts);
+    }
+
+    #[test]
+    fn user_image_marker_expands_to_qwen4_vision_tags() {
+        let user = ChatMessage::user(format!("앞{}뒤", crate::IMAGE_MARKER));
+        let rendered = render_qwen4_chat(&[user], &[], &Qwen4ChatOptions::default()).unwrap();
+        assert!(rendered.contains("앞<|vision_start|><|image_pad|><|vision_end|>뒤"));
+        assert!(!rendered.contains(crate::IMAGE_MARKER));
     }
 }

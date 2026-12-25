@@ -163,6 +163,8 @@ pub(crate) struct Bufs {
     pub(crate) ks: u64,
     pub(crate) vq: u64,
     pub(crate) vs: u64,
+    /// M-RoPE 디코드 위치 오프셋(`i32` 1개, 텍스트=0, 이미지=mrope_delta).
+    pub(crate) rope_delta: u64,
 }
 
 pub(crate) const INBUF_BYTES: usize = (D + PLE_DIM) * 4 + 16;
@@ -431,6 +433,7 @@ impl<'d> Qwen4Exec<'d> {
             ks: a(na * ctx * 2 * 8 * 4)?,
             vq: a(na * ctx * KV_TOK_BYTES * kvb)?,
             vs: a(na * ctx * 2 * 8 * 4)?,
+            rope_delta: a(16)?,
         };
         let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
         let qsa = if cfg.max_ctx > crate::qwen4_qsa::QSA_DENSE_MAX {
@@ -544,8 +547,23 @@ impl<'d> Qwen4Exec<'d> {
         zero_fill(self.drv, &self.stream, b.gdn_ring, ng * GDN_RING_SLOTS * WIDE * 4)?;
         zero_fill(self.drv, &self.stream, b.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
         zero_fill(self.drv, &self.stream, b.counter, 16)?;
+        zero_fill(self.drv, &self.stream, b.rope_delta, 16)?;
         self.reset_verify()?;
         Ok(())
+    }
+
+    /// M-RoPE 디코드 위치 오프셋을 설정한다(텍스트=0, 이미지=mrope_delta; 그래프 무효화 불필요).
+    pub fn set_mrope_delta(&self, delta: i32) -> Result<(), String> {
+        let bytes = delta.to_le_bytes();
+        self.drv
+            .memcpy_h2d_async_at(self.b.rope_delta, &bytes, &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
+    /// 실행기 메인 CUDA 스트림 참조(Zero-VRAM 비전 스트리밍 공유용).
+    pub fn stream(&self) -> &CudaStream<'d> {
+        &self.stream
     }
 
     /// KO-Gate α를 바꾼다(그래프는 α를 커널 인자로 굽기 때문에 무효화한다).
@@ -752,8 +770,9 @@ impl<'d> Qwen4Exec<'d> {
         let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * max_ctx * 2 * 8 * 4) as u64;
         let (kq, ks, vq, vs) = (b.kq + kvo, b.ks + so, b.vq + kvo, b.vs + so);
-        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
-        unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
+        let (zero_ptr, rd) = (0u64, b.rope_delta);
+        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
+        unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
         if self.qsa.is_some() {
             self.qsa_attn(ai, a, b.blk_in, meta, qi, gi_, out, 1)?;

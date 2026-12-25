@@ -30,6 +30,9 @@ use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{Qwen4Drafter, SpecStats};
 use ds_cuda::qwen4_dflash_ref::DF_BLOCK;
 use ds_cuda::qwen4_gpu_exec::{ExecConfig, PrefixStateBuf, Qwen4Exec};
+use ds_cuda::qwen4_vision::{
+    qwen4_build_mrope_positions, Qwen4VisionExec, Q4V_OUT_DIM, QWEN4_IMAGE_TOKEN_ID,
+};
 use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
@@ -269,6 +272,8 @@ pub struct Qwen4GpuRuntime {
     exec: &'static Qwen4Exec<'static>,
     drafter: Option<&'static Qwen4Drafter<'static, 'static>>,
     chunk: Option<&'static ChunkPrefill<'static, 'static>>,
+    vision: Option<&'static Qwen4VisionExec<'static>>,
+    vision_max_tokens: Option<usize>,
     ctx: usize,
     adaptive_spec: bool,
     ko_gate_alpha: f32,
@@ -440,8 +445,30 @@ impl Qwen4GpuRuntime {
             None
         };
         let qsa_budget = ds_cuda::qwen4_qsa::QSA_TOPK as u32 * 4;
+        // Zero-VRAM Qwen4 ViT 초기화(model.fitq 내 model.visual.* 인덱싱만 수행, 상주 VRAM +0 B)
+        let fitq_file = dir.join("model.fitq");
+        let (vision, vision_max_tokens) = match chunk.and_then(|cp| cp.cublas().map(|_| cp.vision_scratch_pool())) {
+            Some(pool) if pool.max_image_tokens() >= 64 => {
+                match Qwen4VisionExec::new(drv, &fitq_file) {
+                    Ok(Some(v)) => {
+                        let req_max = env_usize("DS_VISION_MAX_TOKENS", 1024).min(4096);
+                        let cap = req_max.min(pool.max_image_tokens()).max(64);
+                        eprintln!(
+                            "[qwen4-vision] Zero-VRAM ViT 활성(상주 VRAM +0 MiB, 스크래치 재활용, max_tokens={cap})"
+                        );
+                        (Some(&*Box::leak(Box::new(v))), Some(cap))
+                    }
+                    Ok(None) => (None, None),
+                    Err(e) => {
+                        eprintln!("[qwen4-vision] 비전 초기화 경고(텍스트 전용 폴백): {e}");
+                        (None, None)
+                    }
+                }
+            }
+            _ => (None, None),
+        };
         eprintln!(
-            "[qwen4] 적재 완료 {:.1}s dir={} ctx={} kv={} chunk={} spec={} adaptive={} ko_alpha={} qsa={} vram_weights={} MiB",
+            "[qwen4] 적재 완료 {:.1}s dir={} ctx={} kv={} chunk={} spec={} adaptive={} ko_alpha={} qsa={} vision={} vram_weights={} MiB",
             t0.elapsed().as_secs_f64(),
             dir.display(),
             ctx,
@@ -451,6 +478,7 @@ impl Qwen4GpuRuntime {
             adaptive_spec,
             ko_gate_alpha,
             qsa_budget,
+            vision.is_some(),
             (weights.stats.resident_bytes + weights.stats.extra_bytes
                 + drafter.map(|d| d.weight_bytes).unwrap_or(0)) / (1024 * 1024)
         );
@@ -461,6 +489,8 @@ impl Qwen4GpuRuntime {
             exec,
             drafter,
             chunk,
+            vision,
+            vision_max_tokens,
             ctx,
             adaptive_spec,
             ko_gate_alpha,
@@ -546,6 +576,219 @@ impl Qwen4GpuRuntime {
 
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
+    }
+
+    pub fn vision_max_tokens(&self) -> Option<usize> {
+        self.vision_max_tokens
+    }
+
+    /// 이미지 포함 요청을 처리한다(`images`가 비어 있으면 기존 `begin_request`와 100% 동일).
+    /// 반환값: `(프리필 시간(초), 캐시 재사용 토큰 수, 실제 확장된 프롬프트 토큰 수)`.
+    pub fn begin_request_with_images(
+        &mut self,
+        prompt: &[u32],
+        images: &[ds_core::ChatImage],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+    ) -> Result<(f64, usize, usize), String> {
+        if images.is_empty() {
+            let (s, c) = self.begin_request(prompt, config, penalties, sampler)?;
+            return Ok((s, c, prompt.len()));
+        }
+        self.bind_ctx()?;
+        let vis = self
+            .vision
+            .ok_or_else(|| "Qwen4 비전 실행기가 비활성 상태입니다".to_string())?;
+        let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
+        let cb = cp.cublas().ok_or("Qwen4 비전은 cuBLAS가 필요합니다")?;
+        let pool = cp.vision_scratch_pool();
+
+        let t0 = Instant::now();
+        // 1) 모든 이미지를 Zero-VRAM ViT 스트리밍으로 인코딩
+        let mut encoded: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(images.len());
+        for img in images {
+            let (lh, lw, emb) =
+                vis.encode_image(self.exec.stream(), cb, pool, &img.rgb, img.width, img.height)?;
+            encoded.push((lh, lw, emb));
+        }
+        // 2) 프롬프트 내 각 QWEN4_IMAGE_TOKEN_ID 1개를 (lh*lw)개로 확장 + 위치별 2048 임베딩 매핑
+        let mut expanded: Vec<u32> = Vec::with_capacity(prompt.len() + encoded.len() * 256);
+        let mut img_embeds: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut grids: Vec<(usize, usize)> = Vec::with_capacity(encoded.len());
+        let mut img_idx = 0usize;
+        for &tok in prompt {
+            if tok == QWEN4_IMAGE_TOKEN_ID {
+                let (lh, lw, ref emb) = encoded
+                    .get(img_idx)
+                    .ok_or_else(|| format!("프롬프트의 이미지 토큰 수가 이미지 수({})를 초과", encoded.len()))?;
+                let n = lh * lw;
+                let base_pos = expanded.len();
+                for k in 0..n {
+                    expanded.push(QWEN4_IMAGE_TOKEN_ID);
+                    img_embeds.insert(base_pos + k, emb[k * Q4V_OUT_DIM..(k + 1) * Q4V_OUT_DIM].to_vec());
+                }
+                grids.push((*lh, *lw));
+                img_idx += 1;
+            } else {
+                expanded.push(tok);
+            }
+        }
+        if img_idx != encoded.len() {
+            return Err(format!("프롬프트 내 이미지 자리 수({img_idx}) != 이미지 수({})", encoded.len()));
+        }
+        if expanded.len() > self.ctx {
+            return Err(format!("확장 프롬프트 {} 토큰 > ctx {}", expanded.len(), self.ctx));
+        }
+        let (mrope_pos, mrope_delta) = qwen4_build_mrope_positions(&expanded, &grids)?;
+
+        // 3) 멀티모달 프리필 (Prefix 캐시 오염 방지: 캐시 무효화)
+        if let Some(ref mut pc) = self.prefix_cache {
+            pc.tokens.clear();
+        }
+        let pen = Qwen4Penalties {
+            repeat_penalty: if penalties.repeat_penalty > 0.0 && penalties.repeat_penalty.is_finite() {
+                penalties.repeat_penalty
+            } else {
+                1.0
+            },
+            presence_penalty: if penalties.presence_penalty.is_finite() {
+                penalties.presence_penalty
+            } else {
+                0.0
+            },
+        };
+        let sampling = !config.is_greedy() || pen.active();
+        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
+        let out = cp
+            .prefill_mm(&expanded, &img_embeds, &mrope_pos, mrope_delta, self.drafter, need_host_logits)
+            .map_err(|e| format!("Qwen4 멀티모달 청크 프리필 실패: {e}"))?;
+        let prefill_s = t0.elapsed().as_secs_f64();
+        let eff_len = expanded.len();
+        self.init_req_state(expanded, out, 1, pen, sampling, sampler)?;
+        Ok((prefill_s, 0, eff_len))
+    }
+
+    fn init_req_state(
+        &mut self,
+        mut seq: Vec<u32>,
+        out: ds_cuda::qwen4_prefill::PrefillOut,
+        last_win_rows: usize,
+        pen: Qwen4Penalties,
+        sampling: bool,
+        sampler: &mut CoreSampler,
+    ) -> Result<(), String> {
+        let prompt_len = seq.len();
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        let mut counts_keys: Vec<u32> = Vec::new();
+        for &t in &seq {
+            if !counts.contains_key(&t) {
+                counts_keys.push(t);
+            }
+            *counts.entry(t).or_insert(0) += 1;
+        }
+        let root = if sampling {
+            let cfg = sampler.config;
+            let mut gpu_tok: Option<u32> = None;
+            if !cfg.is_greedy() {
+                if let Some(k_top) = topk_k_for(&cfg) {
+                    if pen.active() {
+                        self.exec
+                            .apply_verify_penalties(
+                                last_win_rows,
+                                &counts_keys,
+                                &[],
+                                &[],
+                                &[0],
+                                &[],
+                                &[0],
+                                pen.repeat_penalty,
+                                pen.presence_penalty,
+                            )
+                            .map_err(|e| format!("Qwen4 프리필 GPU 페널티 실패: {e}"))?;
+                    }
+                    let rows = self
+                        .exec
+                        .extract_verify_topk(last_win_rows, k_top, 1.0 / cfg.temperature)
+                        .map_err(|e| format!("Qwen4 프리필 로짓 추출 실패: {e}"))?;
+                    if let Some(row) = rows.last() {
+                        if let Ok(p) = sparse_from_topk(row, &cfg) {
+                            if !p.ids.is_empty() {
+                                gpu_tok = Some(sample_sparse(&p, &mut sampler.rng));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(tok) = gpu_tok {
+                tok
+            } else {
+                if out.last_logits.len() < VOCAB {
+                    return Err(format!("프리필 로짓 길이 부족: {}", out.last_logits.len()));
+                }
+                let mut logits = out.last_logits;
+                let tmp = ReqState {
+                    seq: Vec::new(),
+                    committed: prompt_len,
+                    root: 0,
+                    sampling: true,
+                    penalties: pen,
+                    counts: counts.clone(),
+                    counts_keys: counts_keys.clone(),
+                    gen_seen: HashMap::new(),
+                    gen_keys: Vec::new(),
+                    ctx_pending: 0,
+                    ctx_sync_pos: prompt_len,
+                    prefetched_draft: false,
+                    suffix_cooldown: 0,
+                    mode: SpecMode::Spec,
+                    history: VecDeque::new(),
+                    ar_tokens: 0,
+                    probe_left: 0,
+                    probe_accepted: Vec::new(),
+                    probe_hint: false,
+                    log_rounds: 0,
+                    log_spec_rounds: 0,
+                    log_ar_rounds: 0,
+                    log_tokens: 0,
+                    log_acc: 0,
+                    log_prop: 0,
+                };
+                tmp.apply_penalties(&mut logits);
+                sampler.sample(&mut logits)
+            }
+        } else {
+            out.next
+        };
+        seq.push(root);
+        self.req = Some(ReqState {
+            seq,
+            committed: prompt_len,
+            root,
+            sampling,
+            penalties: pen,
+            counts,
+            counts_keys,
+            gen_seen: HashMap::new(),
+            gen_keys: Vec::new(),
+            ctx_pending: 0,
+            ctx_sync_pos: prompt_len,
+            prefetched_draft: false,
+            suffix_cooldown: 0,
+            mode: SpecMode::Spec,
+            history: VecDeque::new(),
+            ar_tokens: 0,
+            probe_left: 0,
+            probe_accepted: Vec::new(),
+            probe_hint: false,
+            log_rounds: 0,
+            log_spec_rounds: 0,
+            log_ar_rounds: 0,
+            log_tokens: 0,
+            log_acc: 0,
+            log_prop: 0,
+        });
+        Ok(())
     }
 
     /// 프롬프트를 리셋·프리필하고 첫 토큰을 확정한다. 반환값은 `(프리필 시간(초), 캐시 재사용 토큰 수)`.
@@ -691,117 +934,7 @@ impl Qwen4GpuRuntime {
                 .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
         };
         let prefill_s = t0.elapsed().as_secs_f64();
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        let mut counts_keys: Vec<u32> = Vec::new();
-        for &t in prompt {
-            if !counts.contains_key(&t) {
-                counts_keys.push(t);
-            }
-            *counts.entry(t).or_insert(0) += 1;
-        }
-        let root = if sampling {
-            let cfg = sampler.config;
-            let mut gpu_tok: Option<u32> = None;
-            if !cfg.is_greedy() {
-                if let Some(k_top) = topk_k_for(&cfg) {
-                    let row_count = last_win_rows;
-                    if pen.active() {
-                        self.exec
-                            .apply_verify_penalties(
-                                row_count,
-                                &counts_keys,
-                                &[],
-                                &[],
-                                &[0],
-                                &[],
-                                &[0],
-                                pen.repeat_penalty,
-                                pen.presence_penalty,
-                            )
-                            .map_err(|e| format!("Qwen4 프리필 GPU 페널티 실패: {e}"))?;
-                    }
-                    let rows = self
-                        .exec
-                        .extract_verify_topk(row_count, k_top, 1.0 / cfg.temperature)
-                        .map_err(|e| format!("Qwen4 프리필 로짓 추출 실패: {e}"))?;
-                    if let Some(row) = rows.last() {
-                        if let Ok(p) = sparse_from_topk(row, &cfg) {
-                            if !p.ids.is_empty() {
-                                gpu_tok = Some(sample_sparse(&p, &mut sampler.rng));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(tok) = gpu_tok {
-                tok
-            } else {
-                if out.last_logits.len() < VOCAB {
-                    return Err(format!("프리필 로짓 길이 부족: {}", out.last_logits.len()));
-                }
-                let mut logits = out.last_logits;
-                let tmp = ReqState {
-                    seq: Vec::new(),
-                    committed: prompt.len(),
-                    root: 0,
-                    sampling: true,
-                    penalties: pen,
-                    counts: counts.clone(),
-                    counts_keys: counts_keys.clone(),
-                    gen_seen: HashMap::new(),
-                    gen_keys: Vec::new(),
-                    ctx_pending: 0,
-                    ctx_sync_pos: prompt.len(),
-                    prefetched_draft: false,
-                    suffix_cooldown: 0,
-                    mode: SpecMode::Spec,
-                    history: VecDeque::new(),
-                    ar_tokens: 0,
-                    probe_left: 0,
-                    probe_accepted: Vec::new(),
-                    probe_hint: false,
-                    log_rounds: 0,
-                    log_spec_rounds: 0,
-                    log_ar_rounds: 0,
-                    log_tokens: 0,
-                    log_acc: 0,
-                    log_prop: 0,
-                };
-                tmp.apply_penalties(&mut logits);
-                sampler.sample(&mut logits)
-            }
-        } else {
-            out.next
-        };
-        let mut seq = prompt.to_vec();
-        seq.push(root);
-        self.req = Some(ReqState {
-            seq,
-            committed: prompt.len(),
-            root,
-            sampling,
-            penalties: pen,
-            counts,
-            counts_keys,
-            gen_seen: HashMap::new(),
-            gen_keys: Vec::new(),
-            ctx_pending: 0,
-            ctx_sync_pos: prompt.len(),
-            prefetched_draft: false,
-            suffix_cooldown: 0,
-            mode: SpecMode::Spec,
-            history: VecDeque::new(),
-            ar_tokens: 0,
-            probe_left: 0,
-            probe_accepted: Vec::new(),
-            probe_hint: false,
-            log_rounds: 0,
-            log_spec_rounds: 0,
-            log_ar_rounds: 0,
-            log_tokens: 0,
-            log_acc: 0,
-            log_prop: 0,
-        });
+        self.init_req_state(prompt.to_vec(), out, last_win_rows, pen, sampling, sampler)?;
         Ok((prefill_s, cached_toks))
     }
 

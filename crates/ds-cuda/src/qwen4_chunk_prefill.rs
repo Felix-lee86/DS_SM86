@@ -126,6 +126,8 @@ struct CBufs {
     sx_dn: u64,
     /// HC 정규화 그룹별 1/rms [M][4](xn 재계산용).
     hc_inv: u64,
+    /// M-RoPE 3D 위치 버퍼 [M][3] i32 (48 KiB @ M=4096, 이미지 프리필 시에만 사용).
+    mrope: u64,
 }
 
 pub struct ChunkPrefill<'e, 'd> {
@@ -146,6 +148,8 @@ pub struct ChunkPrefill<'e, 'd> {
     pub host_s: Cell<f64>,
     /// 탭을 기록 중인가(청크마다 설정).
     taps_on: Cell<bool>,
+    /// M-RoPE 3D 프리필 활성 여부(이미지 요청 시에만 true).
+    mrope_on: Cell<bool>,
     /// 활성 hi/lo 분할 비트마스크(1 = BF16 exact·라우터, 2 = dense FITQ, 4 = MoE). 환경변수 `PF_HL`.
     hl: u32,
     cb: Option<CublasF16>,
@@ -317,6 +321,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             sx_rot: a(f(1))?,
             sx_dn: a(f(8))?,
             hc_inv: a(f(4))?,
+            mrope: a(m * 12)?,
         };
         let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
@@ -341,6 +346,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             prof_acc: RefCell::new(BTreeMap::new()),
             host_s: Cell::new(0.0),
             taps_on: Cell::new(false),
+            mrope_on: Cell::new(false),
             hl,
             cb,
             hc_fuse,
@@ -378,6 +384,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     /// cuBLAS f16 경로 사용 가능 여부(/health 표시용).
     pub fn has_cublas(&self) -> bool {
         self.cb.is_some()
+    }
+
+    /// 내부 cuBLAS 핸들 참조(Zero-VRAM 비전 인코더 공유용).
+    pub fn cublas(&self) -> Option<&CublasF16> {
+        self.cb.as_ref()
+    }
+
+    /// Zero-VRAM 비전 인코더가 빌려 쓸 스크래치 풀(`y_dn`=`qc` + `gate_rot`, 추가 VRAM 0 B).
+    pub fn vision_scratch_pool(&self) -> crate::qwen4_vision::VisionScratchPool {
+        crate::qwen4_vision::VisionScratchPool {
+            act_ptr: self.b.y_dn,
+            act_bytes: self.m * WIDE * 8,
+            w_ptr: self.b.gate_rot,
+            w_bytes: self.m * WIDE * 4,
+        }
     }
 
     fn tick(&self, name: &'static str) -> Result<(), String> {
@@ -842,8 +863,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * ctx * 2 * 8 * 4) as u64;
         let (kq, ks, vq, vs) = (ex.b.kq + kvo, ex.b.ks + so, ex.b.vq + kvo, ex.b.vs + so);
-        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
-        unsafe { ex.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
+        if self.mrope_on.get() {
+            let (mr, zero_rd) = (b.mrope, 0u64);
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd];
+            unsafe { ex.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
+        } else {
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
+            unsafe { ex.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
+        }
         let sel = b.sel;
         if let Some(qs) = ex.qsa.as_ref() {
             // 인덱서: 투영 → q(RMSNorm+RoPE)/원시 키(8192행 링) → 블록 키 → (희소 구간이 있으면) 점수·top-512
@@ -1212,6 +1239,102 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.prefill_from(tokens, 0, dr, want_logits, true)
     }
 
+    /// 멀티모달(비전) 청크 프리필: `img_embeds`에 등록된 위치의 토큰 임베딩을 ViT 출력(`2048` f32)으로 교체하고
+    /// 3D 인터리브 M-RoPE(`mrope_pos`)로 프리필한 뒤, 디코드용 `rope_delta`를 설정한다.
+    pub fn prefill_mm(
+        &self,
+        tokens: &[u32],
+        img_embeds: &std::collections::HashMap<usize, Vec<f32>>,
+        mrope_pos: &[[i32; 3]],
+        mrope_delta: i32,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+    ) -> Result<PrefillOut, String> {
+        let p = tokens.len();
+        let ex = self.ex;
+        if p == 0 || p > ex.cfg.max_ctx || mrope_pos.len() != p {
+            return Err(format!("멀티모달 프리필 범위 오류: len={p}, mrope={}, max_ctx={}", mrope_pos.len(), ex.cfg.max_ctx));
+        }
+        ex.reset()?;
+        self.prof_acc.borrow_mut().clear();
+        self.host_s.set(0.0);
+        let t0 = Instant::now();
+        self.prof_last.set(t0);
+        let drafter_from = p.saturating_sub(2048 + 8);
+        let nch = p.div_ceil(self.m);
+        let mut m_last = 0usize;
+        self.mrope_on.set(true);
+        let run_res = (|| -> Result<(), String> {
+            for c in 0..nch {
+                let pos0 = c * self.m;
+                let m = (p - pos0).min(self.m);
+                m_last = m;
+                let ring = c % 3;
+                if c >= 3 {
+                    self.pin_ev[ring].synchronize().map_err(s)?;
+                }
+                {
+                    let mut ps = self.pinned.borrow_mut();
+                    fill_inputs_mm(
+                        ps[ring].as_mut_slice(),
+                        self.m,
+                        self.host_threads,
+                        &ex.w.host,
+                        &ex.ple_hash,
+                        ex.ple_rows_per_shard,
+                        tokens,
+                        img_embeds,
+                        pos0,
+                        m,
+                    )?;
+                }
+                self.h2d_ring(ring)?;
+                let mrope_slice = &mrope_pos[pos0..pos0 + m];
+                let mrope_bytes = unsafe {
+                    std::slice::from_raw_parts(mrope_slice.as_ptr().cast::<u8>(), mrope_slice.len() * 12)
+                };
+                ex.drv
+                    .memcpy_h2d_async_at(self.b.mrope, mrope_bytes, &ex.stream)
+                    .map_err(s)?;
+                let need_taps = dr.is_some() && pos0 + m > drafter_from;
+                self.taps_on.set(need_taps && self.b.taps != 0);
+                self.enqueue_chunk(pos0, m)?;
+                if let (Some(dr), true) = (dr, self.taps_on.get()) {
+                    let mut r = 0usize;
+                    while r < m {
+                        let rows = (m - r).min(8);
+                        if pos0 + r + rows > drafter_from {
+                            let src = self.b.taps + (r * TAP_ROW * 4) as u64;
+                            ex.drv.memcpy_dtod_async_at(ex.taps_ptr(), src, rows * TAP_ROW * 4, &ex.stream).map_err(s)?;
+                            dr.stage_taps_from_exec()?;
+                            dr.ctx_prefill(pos0 + r, rows, true)?;
+                        }
+                        r += rows;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.mrope_on.set(false);
+        run_res?;
+        let b = &self.b;
+        let last = m_last - 1;
+        ex.head_last_row(
+            b.res + (last * WIDE * 4) as u64,
+            b.blk_moe + (last * D * 4) as u64,
+            b.inj_m + (last * 16) as u64,
+        )?;
+        ex.set_mrope_delta(mrope_delta)?;
+        let next = *ex.read_verify_tokens(1)?.last().ok_or("빈 검증 토큰")?;
+        let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
+        Ok(PrefillOut {
+            next,
+            last_logits,
+            seconds: t0.elapsed().as_secs_f64(),
+            windows: nch,
+        })
+    }
+
     /// `start_pos == 0`이면 `reset()`, `> 0`이면 기존 상태(Prefix 복원 직후)에서 `start_pos..`만 청크 프리필한다.
     /// `run_head == false`면 마지막 토큰 head(lm_head)를 생략하고 상태만 `tokens.len()`까지 전진시킨다(체크포인트 저장용).
     pub fn prefill_from(
@@ -1352,6 +1475,38 @@ fn fill_inputs(
     pos0: usize,
     m: usize,
 ) -> Result<(), String> {
+    fill_inputs_inner(buf, cap_m, threads, host, ph, shards, tokens, None, pos0, m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_inputs_mm(
+    buf: &mut [u8],
+    cap_m: usize,
+    threads: usize,
+    host: &crate::qwen4_weights::Qwen4HostTables,
+    ph: &crate::qwen4_forward_ref::PleHash,
+    shards: usize,
+    tokens: &[u32],
+    img_embeds: &std::collections::HashMap<usize, Vec<f32>>,
+    pos0: usize,
+    m: usize,
+) -> Result<(), String> {
+    fill_inputs_inner(buf, cap_m, threads, host, ph, shards, tokens, Some(img_embeds), pos0, m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_inputs_inner(
+    buf: &mut [u8],
+    cap_m: usize,
+    threads: usize,
+    host: &crate::qwen4_weights::Qwen4HostTables,
+    ph: &crate::qwen4_forward_ref::PleHash,
+    shards: usize,
+    tokens: &[u32],
+    img_embeds: Option<&std::collections::HashMap<usize, Vec<f32>>>,
+    pos0: usize,
+    m: usize,
+) -> Result<(), String> {
     let row_bytes = D * 4;
     let half = cap_m * row_bytes;
     let (emb_ple, meta_bytes) = buf.split_at_mut(2 * half);
@@ -1372,7 +1527,13 @@ fn fill_inputs(
                 let mut ple = [0f32; D];
                 for j in 0..cnt {
                     let i = b0 + j;
-                    crate::qwen4_gpu_exec::token_inputs_into(host, ph, shards, tokens, pos0 + i, &mut emb, &mut ple)?;
+                    let gpos = pos0 + i;
+                    crate::qwen4_gpu_exec::token_inputs_into(host, ph, shards, tokens, gpos, &mut emb, &mut ple)?;
+                    if let Some(map) = img_embeds {
+                        if let Some(v) = map.get(&gpos) {
+                            emb.copy_from_slice(&v[..D]);
+                        }
+                    }
                     let eo = j * row_bytes;
                     crate::qwen4_gpu_exec::copy_f32_le(&emb, &mut ep[eo..eo + row_bytes]);
                     crate::qwen4_gpu_exec::copy_f32_le(&ple, &mut pp[eo..eo + row_bytes]);

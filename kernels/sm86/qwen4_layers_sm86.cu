@@ -1589,6 +1589,108 @@ qwen4_attn_prep_kv_f32(const float* __restrict__ q_rot, const uint32_t* __restri
   }
 }
 
+// 인터리브 3D M-RoPE(mrope_section=[11,11,10], dim=64, 32쌍): t%3==1 → H(11개), t%3==2 → W(10개), 나머지 → T(11개).
+// pt==ph==pw일 때는 q4l_rope64와 비트 100% 동일.
+__device__ __forceinline__ void q4l_mrope64(float* v256, int pt, int ph, int pw, int t) {
+  if (t < 32) {
+    const int rem = t % 3;
+    const int rpos = (rem == 1) ? ph : ((rem == 2) ? pw : pt);
+    q4l_rope64(v256, rpos, t);
+  }
+}
+
+// M-RoPE 지원 Full-Attn prep+KV 저장 커널(기존 qwen4_attn_prep_kv_f32와 동일 레이아웃, spill 0 B).
+// - mrope_pos != nullptr: 프리필용 3D 좌표 [M][3](pt, ph, pw) 적용.
+// - mrope_pos == nullptr: 디코드용 1D 좌표 (pos + *rope_delta) 적용(텍스트는 *rope_delta==0으로 기존과 비트 동일).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                             const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                             const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                             const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
+                             int8_t* __restrict__ kq, float* __restrict__ ks, int8_t* __restrict__ vq,
+                             float* __restrict__ vs, int kv_mode,
+                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
+  __shared__ float sx[256];
+  __shared__ float sg[256];
+  __shared__ float red[8];
+  const int b = blockIdx.x;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int row = blockIdx.y;
+  const int pos = meta[0] + row;
+  int pt, ph, pw;
+  if (mrope_pos != nullptr) {
+    pt = mrope_pos[row * 3 + 0];
+    ph = mrope_pos[row * 3 + 1];
+    pw = mrope_pos[row * 3 + 2];
+  } else {
+    const int rp = pos + (rope_delta != nullptr ? *rope_delta : 0);
+    pt = rp;
+    ph = rp;
+    pw = rp;
+  }
+  q_rot += (size_t)row * 8192;
+  k_raw += (size_t)row * 512;
+  v_raw += (size_t)row * 512;
+  q_out += (size_t)row * 4096;
+  g_out += (size_t)row * 4096;
+  if (b < 16) {
+    if (warp < 4) {
+      float4 v = q4c_ld4(q_rot + b * 512 + warp * 128 + lane * 4);
+      v = q4c_h128_out(v, q_osign, b * 512 + warp * 128, lane);
+      float* dst = (warp < 2) ? &sx[warp * 128 + lane * 4] : &sg[(warp - 2) * 128 + lane * 4];
+      *reinterpret_cast<float4*>(dst) = v;
+    }
+    __syncthreads();
+    g_out[b * 256 + t] = sg[t];
+    const float x = sx[t];
+    const float ss = q4c_block_sum<256>(x * x, red);
+    const float inv = 1.0f / sqrtf(ss / 256.0f + Q4L_EPS);
+    const float xn = x * inv * (1.0f + q4c_bf16(q_norm, t));
+    __syncthreads();
+    sx[t] = xn;
+    __syncthreads();
+    q4l_mrope64(sx, pt, ph, pw, t);
+    __syncthreads();
+    q_out[b * 256 + t] = sx[t];
+    return;
+  }
+  const int kh = b - 16;
+  {
+    const float x = k_raw[kh * 256 + t];
+    const float ss = q4c_block_sum<256>(x * x, red);
+    const float inv = 1.0f / sqrtf(ss / 256.0f + Q4L_EPS);
+    sx[t] = x * inv * (1.0f + q4c_bf16(k_norm, t));
+    __syncthreads();
+    q4l_mrope64(sx, pt, ph, pw, t);
+    __syncthreads();
+    const float kval = sx[t];
+    if (kv_mode == 1) {
+      reinterpret_cast<__half*>(kq)[((size_t)pos * 2 + kh) * 256 + t] = __float2half(kval);
+    } else {
+      const float amax = q4c_warp_max(fabsf(kval));
+      const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
+      int q = __float2int_rn(kval / scale);
+      q = max(-127, min(127, q));
+      kq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
+      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+    }
+    __syncthreads();
+  }
+  {
+    const float vval = v_raw[kh * 256 + t];
+    if (kv_mode == 1) {
+      reinterpret_cast<__half*>(vq)[((size_t)pos * 2 + kh) * 256 + t] = __float2half(vval);
+    } else {
+      const float amax = q4c_warp_max(fabsf(vval));
+      const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
+      int q = __float2int_rn(vval / scale);
+      q = max(-127, min(127, q));
+      vq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
+      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+    }
+  }
+}
+
 // 헤드 h(블록 1개, 워프 8개가 토큰을 나눠 맡는 online-softmax) 디코드 어텐션 + sigmoid(gate). n_kv = pos+1.
 // out[h*256 + d] = softmax(q·k/16)·v · sigmoid(gate). grid = 16, block = 256.
 extern "C" __global__ void __launch_bounds__(256)

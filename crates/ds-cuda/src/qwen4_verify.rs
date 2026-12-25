@@ -474,8 +474,9 @@ impl<'d> Qwen4Exec<'d> {
         let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * max_ctx * 2 * 8 * 4) as u64;
         let (kq, ks, vq, vs) = (self.b.kq + kvo, self.b.ks + so, self.b.vq + kvo, self.b.vs + so);
-        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
-        unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        let (zero_ptr, rd) = (0u64, self.b.rope_delta);
+        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
+        unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
         if self.qsa.is_some() {
             self.qsa_attn_inner(ai, a, v.blk_in, meta, qi, gi_, out, m, qsa_pre)?;

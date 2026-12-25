@@ -747,6 +747,10 @@ impl FitqFileRef {
         &self.header
     }
 
+    pub fn payload_base(&self) -> u64 {
+        self.payload_base
+    }
+
     pub fn tensor_names(&self) -> Vec<String> {
         self.header
             .get("tensors")

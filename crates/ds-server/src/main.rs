@@ -1109,6 +1109,15 @@ fn parse_content(
     vision_max_tokens: Option<usize>,
     allow_images: bool,
 ) -> Result<(String, Vec<ChatImage>), Response> {
+    parse_content_for_kind(content, vision_max_tokens, allow_images, ModelKind::Muse)
+}
+
+fn parse_content_for_kind(
+    content: Option<&Value>,
+    vision_max_tokens: Option<usize>,
+    allow_images: bool,
+    model_kind: ModelKind,
+) -> Result<(String, Vec<ChatImage>), Response> {
     let strip = |s: &str| s.replace(ds_core::IMAGE_MARKER, "");
     let Some(Value::Array(parts)) = content else {
         return Ok((strip(&content_text(content)), Vec::new()));
@@ -1133,8 +1142,11 @@ fn parse_content(
             let url = image_part_url(part).ok_or_else(|| {
                 json_error(StatusCode::BAD_REQUEST, "image_url.url 누락")
             })?;
-            let img = ds_models::vision_input::load_image_url(url, max_tokens)
-                .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
+            let img = match model_kind {
+                ModelKind::Qwen4 => ds_models::vision_input::load_image_url_qwen4(url, max_tokens),
+                ModelKind::Muse => ds_models::vision_input::load_image_url(url, max_tokens),
+            }
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
             images.push(img);
             pieces.push(ds_core::IMAGE_MARKER.to_string());
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
@@ -1147,9 +1159,18 @@ fn parse_content(
     Ok((pieces.join(sep), images))
 }
 
+#[cfg(test)]
 fn parse_messages(
     req: &Value,
     vision_max_tokens: Option<usize>,
+) -> Result<Vec<ChatMessage>, Response> {
+    parse_messages_for_kind(req, vision_max_tokens, ModelKind::Muse)
+}
+
+fn parse_messages_for_kind(
+    req: &Value,
+    vision_max_tokens: Option<usize>,
+    model_kind: ModelKind,
 ) -> Result<Vec<ChatMessage>, Response> {
     let arr = req
         .get("messages")
@@ -1177,7 +1198,8 @@ fn parse_messages(
                 ))
             }
         };
-        let (text, images) = parse_content(msg.get("content"), vision_max_tokens, role == Role::User)?;
+        let (text, images) =
+            parse_content_for_kind(msg.get("content"), vision_max_tokens, role == Role::User, model_kind)?;
         let mut parsed = ChatMessage::new(role, text).with_images(images);
         parsed.tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
         parsed.tool_call_id = msg.get("tool_call_id").and_then(Value::as_str).map(str::to_string);
@@ -1635,7 +1657,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1805,7 +1827,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
         Ok(m) => m,
         Err(resp) => return resp,
     };

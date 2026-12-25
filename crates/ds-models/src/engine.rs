@@ -1249,6 +1249,11 @@ impl InferenceEngine {
             .as_ref()
             .and_then(|g| g.vision.as_ref())
             .map(|v| v.max_tokens)
+            .or_else(|| {
+                self.qwen4_gpu
+                    .as_deref()
+                    .and_then(|r| r.vision_max_tokens())
+            })
     }
 
     /// 요청 이미지들을 기존 프리필 스크래치에서 인코딩한다(각 `[n_out, 6656]` FP32 정규화 임베딩).
@@ -2099,16 +2104,20 @@ impl InferenceEngine {
         self.model_sampler = ContractSampler {
             temperature_milli: temperature_milli(&sampler_cfg),
         };
+        let all_images: Vec<ds_core::ChatImage> = messages
+            .iter()
+            .flat_map(|m| m.images.iter().cloned())
+            .collect();
         let penalties = self.qwen4_penalties;
         let prefill_started = Instant::now();
-        let (prefill_s, cached_toks) = {
+        let (prefill_s, cached_toks, effective_prompt_len) = {
             let Self {
                 qwen4_gpu, sampler, ..
             } = self;
             let gpu = qwen4_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-            gpu.begin_request(&prompt_tokens, &sampler_cfg, penalties, sampler)
+            gpu.begin_request_with_images(&prompt_tokens, &all_images, &sampler_cfg, penalties, sampler)
                 .map_err(EngineError::Gpu)?
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64().max(prefill_s);
@@ -2127,7 +2136,7 @@ impl InferenceEngine {
         let mut decode_rounds = 0usize;
         let mut spec_rounds = 0usize;
         let mut engine_decode_secs = 0.0f64;
-        let mut committed_now = prompt_tokens.len();
+        let mut committed_now = effective_prompt_len;
 
         while decode_toks < self.max_new_tokens && committed_now < max_ctx {
             let round_started = Instant::now();
@@ -2212,7 +2221,7 @@ impl InferenceEngine {
             }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
-        let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
+        let prefill_toks = effective_prompt_len.saturating_sub(cached_toks);
         let prefill_tps = if prefill_toks > 0 {
             prefill_toks as f64 / prefill_secs.max(1e-9)
         } else {
