@@ -226,14 +226,23 @@ impl<'d> Qwen4Exec<'d> {
     fn gemv_lin_m_on(&self, st: &crate::driver::CudaStream<'d>, x: u64, l: &GpuLinear, y: u64, m: usize) -> Result<(), String> {
         match l.kind {
             LinearKind::Packed(tier) => {
+                let use_t2 = l.n % 32 == 0
+                    && std::env::var("Q4_DENSE_T2").map_or(true, |v| v != "0");
+                let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
+                let (data, s_row) = (l.data, l.s_row);
+                let mut p = kargs![x, data, s_row, y, n, k, mi, unit];
+                if use_t2 {
+                    let nw = if l.n >= 4096 { 4usize } else { 8usize };
+                    let name = self.nm(format!("qwen4_fitq_gemv_{}_t2_w{nw}_m8", tier.code()));
+                    return unsafe {
+                        self.fit.launch(name, [(l.n / 32) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p)
+                    };
+                }
                 let nw = packed_nw(l.n, l.k);
                 if nw != 8 && nw != 16 {
                     return Err(format!("M행 packed GEMV는 NW 8/16만 지원(N={}, K={}, NW={nw})", l.n, l.k));
                 }
                 let name = self.nm(format!("qwen4_fitq_gemv_{}_w{nw}_m8", tier.code()));
-                let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
-                let (data, s_row) = (l.data, l.s_row);
-                let mut p = kargs![x, data, s_row, y, n, k, mi, unit];
                 unsafe { self.fit.launch(name, [(l.n / 16) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p) }
             }
             LinearKind::Plain8 => {
@@ -344,7 +353,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin_m(v.lo2, &hc.up, v.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (v.gate_rot, hc.up.out_signs, v.xn, v.blk_in, v.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
         self.stream.wait_event(&self.ev_join).map_err(s)
     }
 
@@ -391,11 +400,17 @@ impl<'d> Qwen4Exec<'d> {
         let v = &self.v8.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
         let max_ctx = self.cfg.max_ctx;
-        // q_proj(main) ∥ k_proj+v_proj(side) 병렬 실행
+        // q_proj(main) ∥ k_proj+v_proj(+QSA index_qk_proj)(side) 병렬 실행
         self.ev_fork.record(&self.stream).map_err(s)?;
         self.side.wait_event(&self.ev_fork).map_err(s)?;
         self.gemv_bf16_m(&self.side, v.blk_in, &a.k_proj, v.kraw, m)?;
         self.gemv_bf16_m(&self.side, v.blk_in, &a.v_proj, v.vraw, m)?;
+        let qsa_pre = if self.qsa.is_some() {
+            self.qsa_idx_proj_on(&self.side, a, v.blk_in, m)?;
+            true
+        } else {
+            false
+        };
         self.ev_join.record(&self.side).map_err(s)?;
         self.gemv_lin_m(v.xrot, &a.q_proj, v.qrot, m)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
@@ -411,7 +426,7 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
         if self.qsa.is_some() {
-            self.qsa_attn(ai, a, v.blk_in, meta, qi, gi_, out, m)?;
+            self.qsa_attn_inner(ai, a, v.blk_in, meta, qi, gi_, out, m, qsa_pre)?;
         } else if self.cfg.kv_fp16 {
             let mut p = kargs![qi, gi_, kq, vq, meta, out, mi];
             unsafe { self.lay.launch("qwen4_attn_decode_gate_m_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
@@ -513,7 +528,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_bf16_m(&self.stream, v.lo2, &fm.up, v.gate_rot, m)?;
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
         self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
         if alpha != 0.0 {

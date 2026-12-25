@@ -84,7 +84,8 @@ qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restric
   blkk[(size_t)b * 128 + t] = __float2half(sx[t]);
 }
 
-// 블록 점수(FP16 blkk). CTA 하나 = 블록 64개(워프 8개 × 8행). grid = (ceil(max_blocks/64), M), block = 256.
+// 블록 점수(FP16 blkk). CTA 하나 = 블록 64개씩 스트라이드(512K에서도 grid.x≤128로 빈 CTA 오버헤드 차단).
+// grid = (min(128, ceil(max_blocks/64)), M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ blkk, const int* __restrict__ meta,
                     float* __restrict__ scores, int stride) {
@@ -93,8 +94,7 @@ qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ b
   const int p = meta[0] + row;
   if (p + 1 <= Q4Q_DENSE_MAX) return;
   const int nvis = (p + 1) >> 2;
-  const int base = blockIdx.x * 64;
-  if (base >= nvis) return;
+  if ((int)blockIdx.x * 64 >= nvis) return;
   for (int i = threadIdx.x; i < 512; i += 256) sq[i] = qidx[(size_t)row * 512 + i];
   __syncthreads();
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -102,24 +102,27 @@ qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ b
 #pragma unroll
   for (int h = 0; h < 4; ++h) qv[h] = *reinterpret_cast<const float4*>(&sq[h * 128 + lane * 4]);
   const float scale = 1.0f / sqrtf(128.0f);
+  const int step = (int)gridDim.x * 64;
+  for (int base = (int)blockIdx.x * 64; base < nvis; base += step) {
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int b = base + warp + 8 * i;
-    if (b >= nvis) break;
-    const uint2 kh2 = __ldg(reinterpret_cast<const uint2*>(blkk + (size_t)b * 128 + lane * 4));
-    const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.x));
-    const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.y));
-    float d[4];
+    for (int i = 0; i < 8; ++i) {
+      const int b = base + warp + 8 * i;
+      if (b >= nvis) break;
+      const uint2 kh2 = __ldg(reinterpret_cast<const uint2*>(blkk + (size_t)b * 128 + lane * 4));
+      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.x));
+      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.y));
+      float d[4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) d[h] = fmaf(qv[h].w, k1.y, fmaf(qv[h].z, k1.x, fmaf(qv[h].y, k0.y, qv[h].x * k0.x)));
+      for (int h = 0; h < 4; ++h) d[h] = fmaf(qv[h].w, k1.y, fmaf(qv[h].z, k1.x, fmaf(qv[h].y, k0.y, qv[h].x * k0.x)));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
+      for (int o = 16; o > 0; o >>= 1) {
 #pragma unroll
-      for (int h = 0; h < 4; ++h) d[h] += __shfl_xor_sync(0xffffffffu, d[h], o);
-    }
-    if (lane == 0) {
-      const float s = fmaxf(d[0], 0.f) + fmaxf(d[1], 0.f) + fmaxf(d[2], 0.f) + fmaxf(d[3], 0.f);
-      scores[(size_t)row * stride + b] = s * scale;
+        for (int h = 0; h < 4; ++h) d[h] += __shfl_xor_sync(0xffffffffu, d[h], o);
+      }
+      if (lane == 0) {
+        const float s = fmaxf(d[0], 0.f) + fmaxf(d[1], 0.f) + fmaxf(d[2], 0.f) + fmaxf(d[3], 0.f);
+        scores[(size_t)row * stride + b] = s * scale;
+      }
     }
   }
 }
@@ -398,6 +401,208 @@ qwen4_attn_qsa_gate_f32(const float* __restrict__ q_in, const float* __restrict_
   out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
 }
 
+// ───────────────────────────── Q4 고속 GQA-8Q 공유 KV + Split-KV 어텐션 ─────────────────────────────
+// 기존 `qwen4_attn_qsa_gate*_f32`는 Q헤드 16개마다 따로 KV를 읽어 8Q:1KV GQA에서 KV를 8배 중복 로드했다.
+// 새 커널은 블록 1개가 (KV헤드 kh, 행 row, split sp)를 맡아 8워프가 4토큰의 K/V를 SMEM(8 KiB)에 1회만 협력 로드하고
+// 8개 Q헤드(워프 0..7)가 동시에 공유 소비한다(KV 읽기량 8× 감소 + 82 SM 풀가동).
+#define Q4Q_SPLIT 8
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_i8_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
+                           const float* __restrict__ ks, const int8_t* __restrict__ vq,
+                           const float* __restrict__ vs, const int* __restrict__ meta,
+                           const int* __restrict__ sel, float* __restrict__ part_ml,
+                           float* __restrict__ part_acc) {
+  __shared__ float sK[4][256];
+  __shared__ float sV[4][256];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int h = kh * 8 + warp;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  sel += (size_t)row * Q4Q_TOPK;
+  const float* qrow = q_in + (size_t)row * 4096 + h * 256 + lane * 8;
+  float q8[8];
+  const float4 q0 = __ldg(reinterpret_cast<const float4*>(qrow));
+  const float4 q1 = __ldg(reinterpret_cast<const float4*>(qrow + 4));
+  q8[0] = q0.x; q8[1] = q0.y; q8[2] = q0.z; q8[3] = q0.w;
+  q8[4] = q1.x; q8[5] = q1.y; q8[6] = q1.z; q8[7] = q1.w;
+  float m = -INFINITY, l = 0.f;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int load_ti = warp & 3;
+  const bool load_v = (warp >= 4);
+  for (int j0 = sp * 4; j0 < nk; j0 += Q4Q_SPLIT * 4) {
+    const int cnt = min(4, nk - j0);
+    if (load_ti < cnt) {
+      const int j = j0 + load_ti;
+      const int tk = sparse
+                         ? ((j < Q4Q_TOPK * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb4 + (j - Q4Q_TOPK * 4)))
+                         : j;
+      const size_t tk_h = (size_t)tk * 2 + kh;
+      const size_t row_off = tk_h * 256 + lane * 8;
+      const uint2 raw = __ldg(reinterpret_cast<const uint2*>((load_v ? vq : kq) + row_off));
+      const float sc = __ldg((load_v ? vs : ks) + tk_h * 8 + (lane >> 2));
+      float4 f0, f1;
+      f0.x = (float)(int8_t)(raw.x & 0xFFu) * sc;
+      f0.y = (float)(int8_t)((raw.x >> 8) & 0xFFu) * sc;
+      f0.z = (float)(int8_t)((raw.x >> 16) & 0xFFu) * sc;
+      f0.w = (float)(int8_t)((raw.x >> 24) & 0xFFu) * sc;
+      f1.x = (float)(int8_t)(raw.y & 0xFFu) * sc;
+      f1.y = (float)(int8_t)((raw.y >> 8) & 0xFFu) * sc;
+      f1.z = (float)(int8_t)((raw.y >> 16) & 0xFFu) * sc;
+      f1.w = (float)(int8_t)((raw.y >> 24) & 0xFFu) * sc;
+      float* dst = load_v ? &sV[load_ti][lane * 8] : &sK[load_ti][lane * 8];
+      *reinterpret_cast<float4*>(dst) = f0;
+      *reinterpret_cast<float4*>(dst + 4) = f1;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+      if (ti < cnt) {
+        const float4 k0 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8]);
+        const float4 k1 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8 + 4]);
+        float dot = fmaf(q8[0], k0.x, fmaf(q8[1], k0.y, fmaf(q8[2], k0.z, q8[3] * k0.w)));
+        dot = fmaf(q8[4], k1.x, fmaf(q8[5], k1.y, fmaf(q8[6], k1.z, fmaf(q8[7], k1.w, dot))));
+        dot = q4c_warp_sum(dot);
+        const float s = dot * 0.0625f;
+        const float mn = fmaxf(m, s);
+        const float a = expf(m - mn);
+        const float pr = expf(s - mn);
+        l = l * a + pr;
+        const float4 v0 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8]);
+        const float4 v1 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8 + 4]);
+        acc[0] = fmaf(v0.x, pr, acc[0] * a);
+        acc[1] = fmaf(v0.y, pr, acc[1] * a);
+        acc[2] = fmaf(v0.z, pr, acc[2] * a);
+        acc[3] = fmaf(v0.w, pr, acc[3] * a);
+        acc[4] = fmaf(v1.x, pr, acc[4] * a);
+        acc[5] = fmaf(v1.y, pr, acc[5] * a);
+        acc[6] = fmaf(v1.z, pr, acc[6] * a);
+        acc[7] = fmaf(v1.w, pr, acc[7] * a);
+        m = mn;
+      }
+    }
+    __syncthreads();
+  }
+  const size_t slot = ((size_t)row * 16 + h) * Q4Q_SPLIT + sp;
+  if (lane == 0) {
+    part_ml[slot * 2] = m;
+    part_ml[slot * 2 + 1] = l;
+  }
+  float* dst = part_acc + slot * 256 + lane * 8;
+  *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_f16_part(const float* __restrict__ q_in, const __half* __restrict__ kq,
+                            const __half* __restrict__ vq, const int* __restrict__ meta,
+                            const int* __restrict__ sel, float* __restrict__ part_ml,
+                            float* __restrict__ part_acc) {
+  __shared__ float sK[4][256];
+  __shared__ float sV[4][256];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int h = kh * 8 + warp;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  sel += (size_t)row * Q4Q_TOPK;
+  const float* qrow = q_in + (size_t)row * 4096 + h * 256 + lane * 8;
+  float q8[8];
+  const float4 q0 = __ldg(reinterpret_cast<const float4*>(qrow));
+  const float4 q1 = __ldg(reinterpret_cast<const float4*>(qrow + 4));
+  q8[0] = q0.x; q8[1] = q0.y; q8[2] = q0.z; q8[3] = q0.w;
+  q8[4] = q1.x; q8[5] = q1.y; q8[6] = q1.z; q8[7] = q1.w;
+  float m = -INFINITY, l = 0.f;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int load_ti = warp & 3;
+  const bool load_v = (warp >= 4);
+  for (int j0 = sp * 4; j0 < nk; j0 += Q4Q_SPLIT * 4) {
+    const int cnt = min(4, nk - j0);
+    if (load_ti < cnt) {
+      const int j = j0 + load_ti;
+      const int tk = sparse
+                         ? ((j < Q4Q_TOPK * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb4 + (j - Q4Q_TOPK * 4)))
+                         : j;
+      const size_t row_off = ((size_t)tk * 2 + kh) * 256 + lane * 8;
+      const uint4 raw = __ldg(reinterpret_cast<const uint4*>((load_v ? vq : kq) + row_off));
+      const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+      const float2 a0 = __half22float2(h2[0]), a1 = __half22float2(h2[1]);
+      const float2 a2 = __half22float2(h2[2]), a3 = __half22float2(h2[3]);
+      float* dst = load_v ? &sV[load_ti][lane * 8] : &sK[load_ti][lane * 8];
+      *reinterpret_cast<float4*>(dst) = make_float4(a0.x, a0.y, a1.x, a1.y);
+      *reinterpret_cast<float4*>(dst + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+      if (ti < cnt) {
+        const float4 k0 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8]);
+        const float4 k1 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8 + 4]);
+        float dot = fmaf(q8[0], k0.x, fmaf(q8[1], k0.y, fmaf(q8[2], k0.z, q8[3] * k0.w)));
+        dot = fmaf(q8[4], k1.x, fmaf(q8[5], k1.y, fmaf(q8[6], k1.z, fmaf(q8[7], k1.w, dot))));
+        dot = q4c_warp_sum(dot);
+        const float s = dot * 0.0625f;
+        const float mn = fmaxf(m, s);
+        const float a = expf(m - mn);
+        const float pr = expf(s - mn);
+        l = l * a + pr;
+        const float4 v0 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8]);
+        const float4 v1 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8 + 4]);
+        acc[0] = fmaf(v0.x, pr, acc[0] * a);
+        acc[1] = fmaf(v0.y, pr, acc[1] * a);
+        acc[2] = fmaf(v0.z, pr, acc[2] * a);
+        acc[3] = fmaf(v0.w, pr, acc[3] * a);
+        acc[4] = fmaf(v1.x, pr, acc[4] * a);
+        acc[5] = fmaf(v1.y, pr, acc[5] * a);
+        acc[6] = fmaf(v1.z, pr, acc[6] * a);
+        acc[7] = fmaf(v1.w, pr, acc[7] * a);
+        m = mn;
+      }
+    }
+    __syncthreads();
+  }
+  const size_t slot = ((size_t)row * 16 + h) * Q4Q_SPLIT + sp;
+  if (lane == 0) {
+    part_ml[slot * 2] = m;
+    part_ml[slot * 2 + 1] = l;
+  }
+  float* dst = part_acc + slot * 256 + lane * 8;
+  *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+}
+
+// Q4 GQA Split-KV 병합 + sigmoid(gate). grid = (16, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_merge_f32(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
+                             const float* __restrict__ g_in, float* __restrict__ out) {
+  __shared__ float s_m[Q4Q_SPLIT], s_l[Q4Q_SPLIT];
+  const int h = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
+  const size_t base = ((size_t)row * 16 + h) * Q4Q_SPLIT;
+  if (t < Q4Q_SPLIT) {
+    s_m[t] = part_ml[(base + t) * 2];
+    s_l[t] = part_ml[(base + t) * 2 + 1];
+  }
+  __syncthreads();
+  float M = s_m[0];
+#pragma unroll
+  for (int s = 1; s < Q4Q_SPLIT; ++s) M = fmaxf(M, s_m[s]);
+  float L = 0.f, A = 0.f;
+#pragma unroll
+  for (int s = 0; s < Q4Q_SPLIT; ++s) {
+    const float e = (s_m[s] == -INFINITY) ? 0.f : expf(s_m[s] - M);
+    L = fmaf(e, s_l[s], L);
+    A = fmaf(e, part_acc[(base + s) * 256 + t], A);
+  }
+  out[(size_t)row * 4096 + h * 256 + t] = (A / L) * q4c_sigmoid(g_in[(size_t)row * 4096 + h * 256 + t]);
+}
+
 // QSA/dense 겸용 디코드 어텐션(32차원 그룹별 absmax INT8 KV).
 // n_kv ≤ 2051이면 `qwen4_attn_decode_gate_f32`(kv_mode 0)과 동일한 방문 순서·수식. grid = (16, M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
@@ -471,4 +676,206 @@ qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restri
     A = fmaf(e, s_acc[w][t], A);
   }
   out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
+}
+
+// ───────────────────────────── Q4 고속 GQA-8Q 공유 KV + Split-KV 어텐션 ─────────────────────────────
+// 기존 `qwen4_attn_qsa_gate*_f32`는 Q헤드 16개마다 따로 KV를 읽어 8Q:1KV GQA에서 KV를 8배 중복 로드했다.
+// 새 커널은 블록 1개가 (KV헤드 kh, 행 row, split sp)를 맡아 8워프가 4토큰의 K/V를 SMEM(8 KiB)에 1회만 협력 로드하고
+// 8개 Q헤드(워프 0..7)가 동시에 공유 소비한다(KV 읽기량 8× 감소 + 82 SM 풀가동).
+#define Q4Q_SPLIT 8
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_i8_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
+                           const float* __restrict__ ks, const int8_t* __restrict__ vq,
+                           const float* __restrict__ vs, const int* __restrict__ meta,
+                           const int* __restrict__ sel, float* __restrict__ part_ml,
+                           float* __restrict__ part_acc) {
+  __shared__ float sK[4][256];
+  __shared__ float sV[4][256];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int h = kh * 8 + warp;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  sel += (size_t)row * Q4Q_TOPK;
+  const float* qrow = q_in + (size_t)row * 4096 + h * 256 + lane * 8;
+  float q8[8];
+  const float4 q0 = __ldg(reinterpret_cast<const float4*>(qrow));
+  const float4 q1 = __ldg(reinterpret_cast<const float4*>(qrow + 4));
+  q8[0] = q0.x; q8[1] = q0.y; q8[2] = q0.z; q8[3] = q0.w;
+  q8[4] = q1.x; q8[5] = q1.y; q8[6] = q1.z; q8[7] = q1.w;
+  float m = -INFINITY, l = 0.f;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int load_ti = warp & 3;
+  const bool load_v = (warp >= 4);
+  for (int j0 = sp * 4; j0 < nk; j0 += Q4Q_SPLIT * 4) {
+    const int cnt = min(4, nk - j0);
+    if (load_ti < cnt) {
+      const int j = j0 + load_ti;
+      const int tk = sparse
+                         ? ((j < Q4Q_TOPK * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb4 + (j - Q4Q_TOPK * 4)))
+                         : j;
+      const size_t tk_h = (size_t)tk * 2 + kh;
+      const size_t row_off = tk_h * 256 + lane * 8;
+      const uint2 raw = __ldg(reinterpret_cast<const uint2*>((load_v ? vq : kq) + row_off));
+      const float sc = __ldg((load_v ? vs : ks) + tk_h * 8 + (lane >> 2));
+      float4 f0, f1;
+      f0.x = (float)(int8_t)(raw.x & 0xFFu) * sc;
+      f0.y = (float)(int8_t)((raw.x >> 8) & 0xFFu) * sc;
+      f0.z = (float)(int8_t)((raw.x >> 16) & 0xFFu) * sc;
+      f0.w = (float)(int8_t)((raw.x >> 24) & 0xFFu) * sc;
+      f1.x = (float)(int8_t)(raw.y & 0xFFu) * sc;
+      f1.y = (float)(int8_t)((raw.y >> 8) & 0xFFu) * sc;
+      f1.z = (float)(int8_t)((raw.y >> 16) & 0xFFu) * sc;
+      f1.w = (float)(int8_t)((raw.y >> 24) & 0xFFu) * sc;
+      float* dst = load_v ? &sV[load_ti][lane * 8] : &sK[load_ti][lane * 8];
+      *reinterpret_cast<float4*>(dst) = f0;
+      *reinterpret_cast<float4*>(dst + 4) = f1;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+      if (ti < cnt) {
+        const float4 k0 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8]);
+        const float4 k1 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8 + 4]);
+        float dot = fmaf(q8[0], k0.x, fmaf(q8[1], k0.y, fmaf(q8[2], k0.z, q8[3] * k0.w)));
+        dot = fmaf(q8[4], k1.x, fmaf(q8[5], k1.y, fmaf(q8[6], k1.z, fmaf(q8[7], k1.w, dot))));
+        dot = q4c_warp_sum(dot);
+        const float s = dot * 0.0625f;
+        const float mn = fmaxf(m, s);
+        const float a = expf(m - mn);
+        const float pr = expf(s - mn);
+        l = l * a + pr;
+        const float4 v0 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8]);
+        const float4 v1 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8 + 4]);
+        acc[0] = fmaf(v0.x, pr, acc[0] * a);
+        acc[1] = fmaf(v0.y, pr, acc[1] * a);
+        acc[2] = fmaf(v0.z, pr, acc[2] * a);
+        acc[3] = fmaf(v0.w, pr, acc[3] * a);
+        acc[4] = fmaf(v1.x, pr, acc[4] * a);
+        acc[5] = fmaf(v1.y, pr, acc[5] * a);
+        acc[6] = fmaf(v1.z, pr, acc[6] * a);
+        acc[7] = fmaf(v1.w, pr, acc[7] * a);
+        m = mn;
+      }
+    }
+    __syncthreads();
+  }
+  const size_t slot = ((size_t)row * 16 + h) * Q4Q_SPLIT + sp;
+  if (lane == 0) {
+    part_ml[slot * 2] = m;
+    part_ml[slot * 2 + 1] = l;
+  }
+  float* dst = part_acc + slot * 256 + lane * 8;
+  *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_f16_part(const float* __restrict__ q_in, const __half* __restrict__ kq,
+                            const __half* __restrict__ vq, const int* __restrict__ meta,
+                            const int* __restrict__ sel, float* __restrict__ part_ml,
+                            float* __restrict__ part_acc) {
+  __shared__ float sK[4][256];
+  __shared__ float sV[4][256];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int h = kh * 8 + warp;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  sel += (size_t)row * Q4Q_TOPK;
+  const float* qrow = q_in + (size_t)row * 4096 + h * 256 + lane * 8;
+  float q8[8];
+  const float4 q0 = __ldg(reinterpret_cast<const float4*>(qrow));
+  const float4 q1 = __ldg(reinterpret_cast<const float4*>(qrow + 4));
+  q8[0] = q0.x; q8[1] = q0.y; q8[2] = q0.z; q8[3] = q0.w;
+  q8[4] = q1.x; q8[5] = q1.y; q8[6] = q1.z; q8[7] = q1.w;
+  float m = -INFINITY, l = 0.f;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int load_ti = warp & 3;
+  const bool load_v = (warp >= 4);
+  for (int j0 = sp * 4; j0 < nk; j0 += Q4Q_SPLIT * 4) {
+    const int cnt = min(4, nk - j0);
+    if (load_ti < cnt) {
+      const int j = j0 + load_ti;
+      const int tk = sparse
+                         ? ((j < Q4Q_TOPK * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb4 + (j - Q4Q_TOPK * 4)))
+                         : j;
+      const size_t row_off = ((size_t)tk * 2 + kh) * 256 + lane * 8;
+      const uint4 raw = __ldg(reinterpret_cast<const uint4*>((load_v ? vq : kq) + row_off));
+      const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+      const float2 a0 = __half22float2(h2[0]), a1 = __half22float2(h2[1]);
+      const float2 a2 = __half22float2(h2[2]), a3 = __half22float2(h2[3]);
+      float* dst = load_v ? &sV[load_ti][lane * 8] : &sK[load_ti][lane * 8];
+      *reinterpret_cast<float4*>(dst) = make_float4(a0.x, a0.y, a1.x, a1.y);
+      *reinterpret_cast<float4*>(dst + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+      if (ti < cnt) {
+        const float4 k0 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8]);
+        const float4 k1 = *reinterpret_cast<const float4*>(&sK[ti][lane * 8 + 4]);
+        float dot = fmaf(q8[0], k0.x, fmaf(q8[1], k0.y, fmaf(q8[2], k0.z, q8[3] * k0.w)));
+        dot = fmaf(q8[4], k1.x, fmaf(q8[5], k1.y, fmaf(q8[6], k1.z, fmaf(q8[7], k1.w, dot))));
+        dot = q4c_warp_sum(dot);
+        const float s = dot * 0.0625f;
+        const float mn = fmaxf(m, s);
+        const float a = expf(m - mn);
+        const float pr = expf(s - mn);
+        l = l * a + pr;
+        const float4 v0 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8]);
+        const float4 v1 = *reinterpret_cast<const float4*>(&sV[ti][lane * 8 + 4]);
+        acc[0] = fmaf(v0.x, pr, acc[0] * a);
+        acc[1] = fmaf(v0.y, pr, acc[1] * a);
+        acc[2] = fmaf(v0.z, pr, acc[2] * a);
+        acc[3] = fmaf(v0.w, pr, acc[3] * a);
+        acc[4] = fmaf(v1.x, pr, acc[4] * a);
+        acc[5] = fmaf(v1.y, pr, acc[5] * a);
+        acc[6] = fmaf(v1.z, pr, acc[6] * a);
+        acc[7] = fmaf(v1.w, pr, acc[7] * a);
+        m = mn;
+      }
+    }
+    __syncthreads();
+  }
+  const size_t slot = ((size_t)row * 16 + h) * Q4Q_SPLIT + sp;
+  if (lane == 0) {
+    part_ml[slot * 2] = m;
+    part_ml[slot * 2 + 1] = l;
+  }
+  float* dst = part_acc + slot * 256 + lane * 8;
+  *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+}
+
+// Q4 GQA Split-KV 병합 + sigmoid(gate). grid = (16, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gqa_merge_f32(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
+                             const float* __restrict__ g_in, float* __restrict__ out) {
+  __shared__ float s_m[Q4Q_SPLIT], s_l[Q4Q_SPLIT];
+  const int h = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
+  const size_t base = ((size_t)row * 16 + h) * Q4Q_SPLIT;
+  if (t < Q4Q_SPLIT) {
+    s_m[t] = part_ml[(base + t) * 2];
+    s_l[t] = part_ml[(base + t) * 2 + 1];
+  }
+  __syncthreads();
+  float M = s_m[0];
+#pragma unroll
+  for (int s = 1; s < Q4Q_SPLIT; ++s) M = fmaxf(M, s_m[s]);
+  float L = 0.f, A = 0.f;
+#pragma unroll
+  for (int s = 0; s < Q4Q_SPLIT; ++s) {
+    const float e = (s_m[s] == -INFINITY) ? 0.f : expf(s_m[s] - M);
+    L = fmaf(e, s_l[s], L);
+    A = fmaf(e, part_acc[(base + s) * 256 + t], A);
+  }
+  out[(size_t)row * 4096 + h * 256 + t] = (A / L) * q4c_sigmoid(g_in[(size_t)row * 4096 + h * 256 + t]);
 }

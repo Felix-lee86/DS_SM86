@@ -397,7 +397,7 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
-        let cond_sample = qwen4_spec_decode_enabled_from(std::env::var("Q4D_COND_SAMPLE").ok().as_deref());
+        let cond_sample = env_flag("Q4D_COND_SAMPLE");
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
         let prefix_cache_on = if prefix_cache_req

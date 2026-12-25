@@ -35,6 +35,9 @@ pub(crate) struct QsaState<'d> {
     idxk: u64,
     /// `[na][ctx/4 + 1][128]` 블록 키(FP16, 256K에서 160 MiB).
     blkk: u64,
+    /// Q4 GQA Split-KV 부분 결과: `[MM][16][8][2]` (m, l) + `[MM][16][8][256]` (acc, 1.0 MiB).
+    gqa_ml: u64,
+    gqa_acc: u64,
     stride: usize,
 }
 
@@ -65,6 +68,8 @@ impl<'d> QsaState<'d> {
             sel: dev_alloc(drv, keep, MM * QSA_TOPK * 4)?,
             idxk: dev_alloc(drv, keep, na * QSA_IKC_RING * 128 * 4)?,
             blkk: dev_alloc(drv, keep, na * stride * 128 * 2)?,
+            gqa_ml: dev_alloc(drv, keep, MM * 16 * 8 * 2 * 4)?,
+            gqa_acc: dev_alloc(drv, keep, MM * 16 * 8 * 256 * 4)?,
             stride,
         })
     }
@@ -78,6 +83,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// Full-Attn 1층의 어텐션 본체(prep/KV 기록 이후): 인덱서 투영·점수·top-k·희소(또는 dense) 어텐션.
     /// `x` = HC 믹스 입력 `blk_in`([m][2048]), `meta` = 디바이스 메타(`meta[0] = pos`).
+    /// `idx_precomputed`: `side` 스트림에서 `index_qk_proj`를 이미 계산해 둔 경우 true.
     /// 입력 `q_in`/`g_in`([m][4096]), 출력 `out`([m][4096]). m ≤ 8.
     pub(crate) fn qsa_attn(
         &self,
@@ -90,10 +96,38 @@ impl<'d> Qwen4Exec<'d> {
         out: u64,
         m: usize,
     ) -> Result<(), String> {
+        self.qsa_attn_inner(ai, a, x, meta, q_in, g_in, out, m, false)
+    }
+
+    pub(crate) fn qsa_idx_proj_on(
+        &self,
+        st: &crate::driver::CudaStream<'d>,
+        a: &Qwen4FullAttn,
+        x: u64,
+        m: usize,
+    ) -> Result<(), String> {
+        let qs = self.qsa.as_ref().ok_or("QSA 비활성")?;
+        self.gemv_bf16_m(st, x, &a.index_qk_proj, qs.idx_proj, m)
+    }
+
+    pub(crate) fn qsa_attn_inner(
+        &self,
+        ai: usize,
+        a: &Qwen4FullAttn,
+        x: u64,
+        meta: u64,
+        q_in: u64,
+        g_in: u64,
+        out: u64,
+        m: usize,
+        idx_precomputed: bool,
+    ) -> Result<(), String> {
         let qs = self.qsa.as_ref().ok_or("QSA 비활성")?;
         let ctx = self.cfg.max_ctx;
-        // 1) 인덱서 투영 [m][640]
-        self.gemv_bf16_m(&self.stream, x, &a.index_qk_proj, qs.idx_proj, m)?;
+        // 1) 인덱서 투영 [m][640] (side 스트림 사전 계산이 아닐 때만)
+        if !idx_precomputed {
+            self.gemv_bf16_m(&self.stream, x, &a.index_qk_proj, qs.idx_proj, m)?;
+        }
         // 2) 인덱서 q(RMSNorm+RoPE) + 원시 키 저장(8192행 링)
         let (ip, qn, qi, ik) = (
             qs.idx_proj,
@@ -107,27 +141,34 @@ impl<'d> Qwen4Exec<'d> {
         let (kn, bk) = (a.index_k_layernorm.ptr, qs.blkk + (ai * qs.stride * 128 * 2) as u64);
         let mut p = kargs![ik, kn, meta, bk];
         unsafe { qs.k.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
-        // 4) 점수 + 5) 선택
+        // 4) 점수(512K에서도 grid.x≤128 스트라이드) + 5) 선택
         let (sc, stride) = (qs.scores, qs.stride as i32);
         let mut p = kargs![qi, bk, meta, sc, stride];
-        let gx = (ctx / QSA_RATIO).div_ceil(64) as u32;
+        let gx = (ctx / QSA_RATIO).div_ceil(64).min(128) as u32;
         unsafe { qs.k.launch("qwen4_qsa_score_f32", [gx, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         let sel = qs.sel;
         let mut p = kargs![sc, meta, sel, stride];
         unsafe { qs.k.launch("qwen4_qsa_select_f32", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        // 6) 어텐션(FP16 KV / INT8 KV 분기)
+        // 6) Q4 GQA-8Q 공유 KV + Split-KV(8) 어텐션(FP16 KV / INT8 KV 분기)
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
         let (kq, vq) = (self.b.kq + kvo, self.b.vq + kvo);
+        let (pml, pacc) = (qs.gqa_ml, qs.gqa_acc);
         if self.cfg.kv_fp16 {
-            let mut p = kargs![q_in, g_in, kq, vq, meta, sel, out];
-            unsafe { qs.k.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+            let mut p = kargs![q_in, kq, vq, meta, sel, pml, pacc];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_f16_part", [2, m as u32, 8], 256, 0, &self.stream, &mut p)?
+            };
         } else {
             let so = (ai * ctx * 2 * 8 * 4) as u64;
             let (ks, vs) = (self.b.ks + so, self.b.vs + so);
-            let mut p = kargs![q_in, g_in, kq, ks, vq, vs, meta, sel, out];
-            unsafe { qs.k.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+            let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_part", [2, m as u32, 8], 256, 0, &self.stream, &mut p)?
+            };
         }
+        let mut p = kargs![pml, pacc, g_in, out];
+        unsafe { qs.k.launch("qwen4_attn_qsa_gqa_merge_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
     }
 }
 
