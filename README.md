@@ -1,22 +1,23 @@
 # 돌쇠엔진 (DS_SM86) — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
 
 **돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서
-- **`Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`** (MoE 35B-A3B + GDN/FullAttn 하이브리드 + QSA + DFlash2 + KO-Gate)를 **최대 512K 컨텍스트**까지,
+- **`Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`** (MoE 35B-A3B + GDN/FullAttn 하이브리드 + QSA + DFlash2 + KO-Gate + Zero-VRAM 비전)를 **최대 512K 컨텍스트**까지,
 - **`Muse-Glimmer-1.5-30B-FITQ-t4`** (Dense 30B + Zero-VRAM 비전 + DFlash2 DDTree)를 **최대 1M(1,048,576) 컨텍스트**까지
 
 단일 바이너리(`ds-server`)로 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
-모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(**14개 cubin / `qwen4_*` 311함수 포함 전 함수 `spill 0 B`**)으로 빌드해 바이너리에 내장하며, `model.fitq` 헤더의 `"model_type"`을 읽어 **폴더명과 무관하게 Qwen4 / Muse를 자동 분기**합니다. Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API와 내장 한국어 UI를 제공합니다.
+모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(**15개 cubin / 455함수, `qwen4_*` 321함수 전원 `stack 0 B · spill 0 B`**)으로 빌드해 바이너리에 내장하며, `model.fitq` 헤더의 `"model_type"`을 읽어 **폴더명과 무관하게 Qwen4 / Muse를 자동 분기**합니다. Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI를 제공합니다.
 
 **현재 버전:** [`v2.2.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.2.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
 
-### v2.2.0 마이너 업데이트 요약 — Qwen4-35B-A3B 공식 지원
+### v2.2.0 마이너 업데이트 요약 — Qwen4-35B-A3B 공식 지원 (512K · Zero-VRAM 비전 · O(1) 장문 디코드)
 
-- **Qwen4-35B-A3B 풀스택 GPU 추론 엔진 (`sm_86` 신규 5 cubin, `qwen4_*` 311함수 전원 `spill 0 B`, 기존 Muse 9 `.cu` diff 0줄)**:
-  - **디코드 퀀텀 점프 (`verify_m8 9.270 ms` + O(1) 장문 QSA TC)**: `M=8` Tensor Core 검증창 CUDA Graph **`9.270 ms`** (HC 80블록 3대 융합 + `lm_head+KO-Gate` 융합 + 1-pass 레지스터 Top-K + 병렬 히스토그램 + `commit ∥ ctx` 스트림 병렬화) + 디코드 QSA FP16 TC(`blkk` 1회 공유 `8×` 트래픽 절감 + 2패스 `select_f16`)로 **2K `13.25 ms/rnd (305.3 tok/s)` vs 135K `13.61 ms/rnd (317.7 tok/s)` (컨텍스트 80배 증가에도 오버헤드 단 `+0.36 ms`)** 달성! 고정 `T=0` 256토큰: 산문 **`140.4`** / 코드 **`313.8`** / JSON **`420.7 tok/s`**, `AR == Spec` **3/3 100% 일치**.
-  - **초고속 청크 프리필 & QSA(`>2,051`) + HC `up+mix` 융합**: Standard 2K **`8,539~8,771 tok/s`** (TTFT `300.6 ms`, 동일 모델 TensorFold 전 8분야 완승!), Hard 128K **`7,821.6 tok/s`** (TTFT `17.41 s`, TensorFold `~7,520` 대비 `+4.0%` 완승!), 풀 32K 청크 **`8,364 tok/s`**, NIAH 콜드 **`128K 8,208` / `256K 7,989` (`Dec 327~336 tok/s`) / `500K(490K tok) 6,435 tok/s` (`Dec 232.1 tok/s`)**, 32K·128K·256K·**500K 3바늘 NIAH 전부 `3/3` Exact Match**.
-  - **여유 VRAM 최적화 (`512K` 기본 + `116 MiB` O(1) GPU Prefix 스냅샷 캐시)**: RTX 3090 Linux 헤드리스에서 기본 `ctx=524,288` + `INT8 KV` + Prefix 캐시 피크 **`22.49~22.96 GiB`** (`≤ 23 GiB`). 42K 2턴 TTFT **`5.52s → 98.5 ms` (`56.1×`)**, 160K **`21.56s → 144.2 ms` (`149.5×`)**, 다회차 슬라이딩 전진 및 OpenAI `usage.prompt_tokens_details.cached_tokens` 정확 보고.
+- **Qwen4-35B-A3B 풀스택 GPU 추론 엔진 (`sm_86` 신규 6 cubin, `qwen4_*` 321함수 전원 `stack 0 B · spill 0 B`, 기존 Muse 9 `.cu` diff 0줄)**:
+  - **디코드 퀀텀 점프 (`verify_m8 9.270 ms` + O(1) 장문 QSA TC)**: `M=8` Tensor Core 검증창 CUDA Graph **`9.270 ms`** (HC 80블록 3대 융합 + `lm_head+KO-Gate` 융합 + 1-pass 레지스터 Top-K + 병렬 히스토그램 + `commit ∥ ctx` 스트림 병렬화) + 디코드 QSA FP16 TC(`blkk` 1회 공유 `8×` 트래픽 절감 + 2패스 `select_f16`)로 **2K `13.25 ms/rnd (305.3 tok/s)` vs 135K `13.61 ms/rnd (317.7 tok/s)` (컨텍스트 80배 증가에도 오버헤드 단 `+0.36 ms`)** 달성! 고정 `T=0` 256토큰: 한국어 산문 **`140.4`** / 파이썬 코드 **`313.8`** / JSON **`420.7 tok/s`**, `AR == Spec` **3/3 100% 일치**.
+  - **초고속 청크 프리필 & QSA(`>2,051`) + HC `up+mix` 융합**: Standard 2K **`8,539~8,771 tok/s`** (TTFT `300.6 ms`), 풀 32K 청크 **`8,364 tok/s`**, Hard 128K **`7,821.6 tok/s`** (TTFT `17.41 s`), NIAH 콜드 **`128K 8,208` / `256K 7,989` (`Dec 327~336 tok/s`) / `500K(490K tok) 6,435 tok/s` (`Dec 232.1 tok/s`)**, 32K·128K·256K·**500K 3바늘 NIAH 전부 `3/3` Exact Match**.
+  - **Zero-VRAM 네이티브 비전 (`+0 MiB` 상주 VRAM, 27층 ViT + 3D 인터리브 M-RoPE)**: `model.fitq` 내장 `model.visual.*` 333개 텐서(`428.5 MiB`)를 기존 청크 스크래치 풀로 On-Demand 스트리밍 실행해 **512K INT8 KV 유지 상태 그대로 추가 상주 VRAM `+0 MiB`** 달성 (`22,869 → 22,873 MiB`). `512×512` 도형·색상 **`0.92s`**, OCR(`640×256`) **`0.27~0.30s`**, FHD `1920×1080`(`1,059 tok`) **`2.39s`**, 다중 이미지 2장 SSE **`0.42s` (`TTFT 0.36s`)** 실기 PASS.
+  - **여유 VRAM 최적화 (`512K` 기본 + `116 MiB` O(1) GPU Prefix 스냅샷 캐시)**: RTX 3090 Linux 헤드리스에서 기본 `ctx=524,288` + `INT8 KV` + `chunk=4096` + Prefix 캐시 피크 **`22.49~22.96 GiB`** (`≤ 23 GiB`). 42K 2턴 TTFT **`5.52s → 98.5 ms` (`56.1×`)**, 160K **`21.56s → 144.2 ms` (`149.5×`)**, 다회차 슬라이딩 전진 및 OpenAI `usage.prompt_tokens_details.cached_tokens` 정확 보고.
   - **운영 안전성 & 자동 분기**: `model.fitq` 헤더 `"model_type"` 기반 폴더명 무관 자동 분기(Muse·Qwen4 모두 디렉토리/파일 경로 양쪽 지원), `cuMemGetInfo_v2` 가용 VRAM 실측 기반 자동 `ctx` 하향(Windows WDDM `256K` 자동 폴백), `KO-Gate alpha` (`ko_gate_rank1.bin`), `ordered_json` 도구 스키마·이전 턴 인자 키 순서 보존.
-  - **Muse-Glimmer 회귀 0 검증 완료**: 동일 바이너리 6대 축 **6/6 PASS**, 15K NIAH **3/3 (`5.06 s`)**, `AR == Spec` **3/3 전체 바이트 일치**, 피크 VRAM `22,901 MiB` (회귀 0). 상세: [`reports/2026-12-25-qwen4-quantum-q2-q3.md`](reports/2026-12-25-qwen4-quantum-q2-q3.md) · [`CHANGELOG.md`](CHANGELOG.md)
+  - **Muse-Glimmer 회귀 0 검증 완료**: 동일 바이너리 6대 축 **6/6 PASS**, 비전+텍스트 스모크 PASS (`'Red circle'` `0.72s`, `'156'` `0.16s`), 15K NIAH **3/3 (`5.06 s`)**, `AR == Spec` **3/3 전체 바이트 일치**, 피크 VRAM `22,901 MiB` (회귀 0). 상세: [`CHANGELOG.md`](CHANGELOG.md)
 
 ### v2.1.5 패치 요약
 
@@ -85,33 +86,34 @@
 
 ![돌쇠엔진 v2.2.0 Qwen4-35B-A3B 공식 실측 벤치마크 표](docs/BENCHMARK_QWEN4_v2.2.0_2026-12-25.png)
 
-### 1. SpeedBench 1.0.0 Standard — 8분야별 개별 Decode & Prefill (`tok/s`, 동일 RTX 3090 `290 W`)
+### 1. SpeedBench 1.0.0 Standard — 8분야별 개별 Decode & Prefill (`tok/s`, RTX 3090 `290 W` 단독 실측)
 
-> 종합 평균 단독 표기를 지양하고 8분야 개별 수치를 전부 병기합니다. 고정 12문항 **12/12 PASS** (invalid 0), Hard 128K Prefill **`7,618.8 tok/s`** (`+44.7%`, TensorFold `7,520` 추월, TTFT `17.88 s`) · Decode **`183.6 tok/s`** (`2.32×`).
+> 종합 평균 단독 표기를 지양하고 8분야 개별 수치를 전부 병기합니다. 고정 12문항 **12/12 PASS** (invalid 0), Hard 128K (`135,707` tok) Prefill **`7,821.6 tok/s`** (`TTFT 17.41 s`) · Decode **`183.6 tok/s`** (코드 135K `317.7 tok/s`).
 
-| 분야 | Before (`2C-2A`) | **돌쇠 `v2.2.0` Decode (ON)** | 향상률 (ON) | **돌쇠 `v2.2.0` Prefill (Est.)** | TensorFold Decode / Prefill (ON) | Seppia Decode / Prefill (ON) |
-|---|---:|---:|---:|---:|---:|---:|
-| `prose` | 107.91 | **221.33** *(★ TF 추월)* | **+105.1%** | **8,770.7** *(★ TF 추월)* | 220.45 / 7,994.3 | 374.70 / 8,880.9 |
-| `code` | 155.65 | **252.18** *(시드2: 366.8)* | **+62.0%** | **8,715.4** *(★ TF 추월)* | 318.35 / 7,996.0 | 344.87 / 8,888.1 |
-| `json` | 136.83 | **241.99** *(시드2: 267.4)* | **+76.9%** | **8,673.1** *(★ TF 추월)* | 260.46 / 8,314.8 | 340.47 / 8,781.8 |
-| `random` | 88.62 | **162.85** | **+83.8%** | **8,610.6** *(★ TF 추월)* | 187.44 / 7,501.9 | 285.97 / 8,703.7 |
-| `literature` | 114.23 | **169.45** *(시드2: 206.2)* | **+48.3%** | **8,599.3** *(★ TF 추월)* | 202.09 / 8,304.9 | 319.76 / 8,881.7 |
-| `pattern` | 153.08 | **260.67** *(★ TF 추월)* | **+70.3%** | **8,587.8** *(★ TF 추월)* | 255.32 / 8,110.7 | 347.74 / 8,838.5 |
-| `math` | 100.52 | **363.06** *(시드2: 397.0)* | **+261.2% (3.61×)** | **8,603.4** *(★ TF 추월)* | 385.81 / 8,238.5 | 448.14 / 8,896.1 |
-| `reasoning` | 165.36 | **411.90** *(★ TF +45.3%)* | **+149.1% (2.49×)** | **8,539.5** *(★ TF 추월)* | 283.43 / 8,020.1 | 654.65 / 8,987.4 |
+| 분야 | 초기 구현 (`2C-2A`) | **돌쇠 `v2.2.0` Decode (ON)** | 향상률 | **돌쇠 `v2.2.0` Prefill (Est.)** |
+|---|---:|---:|---:|---:|
+| `prose` | 107.91 | **221.33** | **+105.1%** | **8,770.7** |
+| `code` | 155.65 | **252.18** *(시드2: 366.8)* | **+62.0%** | **8,715.4** |
+| `json` | 136.83 | **241.99** *(시드2: 267.4)* | **+76.9%** | **8,673.1** |
+| `random` | 88.62 | **162.85** | **+83.8%** | **8,610.6** |
+| `literature` | 114.23 | **169.45** *(시드2: 206.2)* | **+48.3%** | **8,599.3** |
+| `pattern` | 153.08 | **260.67** | **+70.3%** | **8,587.8** |
+| `math` | 100.52 | **363.06** *(시드2: 397.0)* | **+261.2% (3.61×)** | **8,603.4** |
+| `reasoning` | 165.36 | **411.90** | **+149.1% (2.49×)** | **8,539.5** |
 
-> **고정 프롬프트 `T=0` 256토큰 (`enable_thinking=false`, 동일 290 W)**: 한국어 산문 **`140.4 tok/s`** (TF `142.7` / Seppia `134.1`), 파이썬 코드 **`313.8 tok/s`** (**★ TF `253.7` +23.7% · Seppia `285.1` +10.1%**), JSON **`420.7 tok/s`** (**★ TF `222.2`의 1.89× · Seppia `281.3`의 1.50×**).  
-> *비교 공정성 주석*: 돌쇠엔진 vs TensorFold는 **100% 동일 NVMe FITQ 파일**(`Unbound-v1.2-FITQ-3.20bpw` + `DFlash2-FITQ-8.00bpw`) 1:1 비교이며, Seppia는 다른 체크포인트·포맷(`Heretic-v3-KO-Gate GGUF Q4_K_M`) 조합입니다.
+> **고정 프롬프트 `T=0` 256토큰 (`enable_thinking=false`, `290 W`)**: 한국어 산문 **`140.4 tok/s`** · 파이썬 코드 **`313.8 tok/s`** · JSON **`420.7 tok/s`**, `AR == Spec` **3/3 100% 일치**.
 
-### 2. 장문 프리필 · 500K NIAH 3바늘 · O(1) GPU Prefix 캐시
+### 2. 장문 프리필 · 500K NIAH 3바늘 · O(1) 장문 디코드 · Prefix 캐시 · Zero-VRAM 비전
 
-| 구간 / 시나리오 | Before (`2C-2A`) | **돌쇠 `v2.2.0`** | TensorFold (`int8 KV`) | Seppia (`fp8 KV`) | 정확성 / 비고 |
-|---|---:|---:|---:|---:|---|
-| **32K / 128K / 256K 콜드 프리필 (NIAH)** | `6,220 / 5,688 / 4,989` | **`8,064 / 8,208 / 7,989 tok/s`** *(풀32K `8,364`)* | `8,415 / 7,910 / 7,529` | `9,024 / 8,658 / 8,387` | **128K·256K TF 완승(+6.1%)**, 3바늘 **3/3 PASS**, 256K Dec **`327~336 tok/s`** |
-| **Hard 128K (`135,707` tok) / 135K 코드** | `5,264` / Dec `79.1` | **`7,822 tok/s` / 135K 코드 `317.7 tok/s`** | `~7,520` / Dec `252.7` | `~8,100` / Dec `254.4` | **Hard 프리필 TF +4.0% 추월 (`17.41 s`)**, 2K→135K **`+0.36ms` O(1) 디코드!** |
-| **500K 프리필 & NIAH (`490,002` tok)** | 불가 | **`6,435 tok/s` · Dec `232.1 tok/s`** | OOM 불가 | OOM 불가 | **500K 3바늘 3/3 Exact Match** (`22.92 GiB`, 돌쇠 단독 구동) |
-| **42K / 160K 2턴 Prefix 캐시** | `5.52 s` / `21.56 s` | **`98.5 ms` (`56.1×`) / `144.2 ms` (`149.5×`)** | — | — | `+116 MiB` VRAM, 캐시 OFF 대비 `Exact Match` |
-| **3턴 연속 슬라이딩 Prefix** | `494.5 ms` (`0`) | **`285.1 ms (944/999) → 258.0 ms (996/1049)`** | — | — | OpenAI `cached_tokens` 정확 보고 |
+| 구간 / 시나리오 | 초기 구현 (`2C-2A`) | **돌쇠 `v2.2.0` 실측** | 피크 VRAM / 정확성 |
+|---|---:|---:|---|
+| **풀 32K 청크 프리필** | `6,220 tok/s` | **`8,364.3 tok/s`** | `INT8 KV` + HC `up+mix` 융합 |
+| **NIAH 32K / 128K / 256K 콜드** | `6,220 / 5,688 / 4,989` | **`8,064 / 8,208 / 7,989 tok/s`** | 3바늘 전부 **3/3 PASS**, 256K Dec **`327~336 tok/s`** |
+| **Hard 128K (`135,707` tok) / 135K 코드** | `5,264` / Dec `79.1` | **`7,821.6 tok/s` (`17.41 s`) / 135K 코드 `317.7 tok/s`** | 2K(`13.25 ms`)→135K(`13.61 ms`) **`+0.36 ms` O(1) 디코드** |
+| **500K 프리필 & NIAH (`490,002` tok)** | 불가 | **`6,435 tok/s` · Dec `232.1 tok/s`** | **500K 3바늘 3/3 Exact Match** (`22,921 MiB`) |
+| **42K / 160K 2턴 Prefix 캐시** | `5.52 s` / `21.56 s` | **`98.5 ms` (`56.1×`) / `144.2 ms` (`149.5×`)** | `+116 MiB` VRAM, 캐시 OFF 대비 `Exact Match` |
+| **3턴 연속 슬라이딩 Prefix** | `494.5 ms` (`0`) | **`285.1 ms (944/999) → 258.0 ms (996/1049)`** | OpenAI `cached_tokens` 정확 보고 |
+| **Zero-VRAM 비전 (`512×512` / OCR / FHD `1920×1080` / 다중 SSE)** | 미지원 | **`0.92 s` / `0.27~0.30 s` / `2.39 s` (`1,059 tok`) / `0.42 s` (`TTFT 0.36 s`)** | **상주 VRAM `+0 MiB`** (`22,869→22,873 MiB`), 27층 ViT + 3D M-RoPE PASS |
 
 ### 3. Qwen4 운영 OS · 상태 × GPU VRAM별 권장 `ctx` 설정 가이드
 
@@ -121,7 +123,7 @@ Qwen4 `INT8 KV` + QSA `blkk` 메모리 증가량은 약 **`11.88 KiB/tok`** (`25
 | GPU VRAM | 운영 OS · 상태 | 가용 VRAM (`memory.free`) | 자동 `DS_QWEN4_CTX` (`int8 KV`) | 권장 기동 설정 | 예상 피크 VRAM |
 |---|---|---:|---:|---|---:|
 | **32GB+ / 48GB+** (RTX 5090 · A6000 등) | Linux / Windows | `>= 30 GiB` | `524288` *(수동 `1048576` 가능)* | `DS_QWEN4_CHUNK_M=4096` (`DS_KV_DTYPE=fp16` 512K도 여유) | `~23.4 GiB` (512K) / `~29.2 GiB` (1M) |
-| **24GB** (RTX 3090 / 4090 등) | **Linux 헤드리스 / Docker** | **`>= 22.5 GiB`** | **`524288` (512K)** *(자동)* | 기본값 유지 (`int8` · `chunk=2048` · `prefix=1`) | **`22.49 GiB`** *(실측)* |
+| **24GB** (RTX 3090 / 4090 등) | **Linux 헤드리스 / Docker** | **`>= 22.5 GiB`** | **`524288` (512K)** *(자동)* | 기본값 유지 (`int8` · `chunk=4096` · `prefix=1` · `vision=Zero-VRAM`) | **`22.87 GiB`** *(실측)* |
 | **24GB** (RTX 3090 / 4090 등) | **Windows 11 (WDDM) / 데스크톱 모니터 연결** | **`20.0~22.4 GiB`** | **`262144` (256K)** *(자동 안전 하향)* | 기본값 유지 (`int8` · `chunk=2048` · `prefix=1`, OOM 방지) | **`~19.6~20.4 GiB`** *(실측)* |
 | **20GB** (RTX A4500 등) | Linux / Windows | `17.5~19.9 GiB` | **`65536` (64K)** *(자동 안전 하향)* | `int8` · `chunk=2048` · `prefix=1` | `~17.5 GiB` |
 | **16GB** (RTX 4080 16GB / A4000) | Linux 헤드리스 | `15.0~17.4 GiB` | **`16384` (16K)** *(자동)* | `DS_SPEC_DECODE=0` · `DS_PREFIX_CACHE=0` · `DS_QWEN4_CHUNK_M=1024` 권장 | `~15.5 GiB` *(AR M=1)* |
@@ -183,7 +185,7 @@ DS_MAX_PROMPT_TOKENS=262144 DS_REQUEST_TIMEOUT_SECS=300 \
 | `DS_DRAFTER_PATH` / `--drafter-path` | 없음 | Qwen4 DFlash2 드래프터 디렉토리(`drafter.fitq` 포함). 미지정 시 AR M=1 단독 모드 |
 | `DS_KO_GATE_ALPHA` | `1.0` *(`ko_gate_rank1.bin` 있을 때)* | 한국어 게이트 Rank-1 강도 (`0.0`~`2.0`, 파일 없으면 자동 `0.0`) |
 | `DS_PREFIX_CACHE` | `1` *(가용 `<16 GiB` 자동 OFF)* | `116 MiB` O(1) GPU Prefix 스냅샷 캐시 + 다회차 슬라이딩 전진 (`0`으로 비활성) |
-| `DS_QWEN4_CHUNK_M` | 자동 (`ctx>300K`·`fp16`·가용`<21.5G` → `2048`, 그 외 `4096`) | 청크 프리필 배치 크기(메모리 여유 적을 때 `1024`/`2048` 권장) |
+| `DS_QWEN4_CHUNK_M` | 자동 (`fp16`·가용`<21.5G` → `2048`, 그 외 `4096`) | 청크 프리필 배치 크기(스크래치 별칭으로 512K INT8에서도 `4096` 기본 수용, 여유 적을 때 `1024`/`2048`) |
 | `DS_QWEN4_SPEC_LOG` | `0` | `1`이면 요청 종료마다 `[qwen4-spec]` 라운드·수락률 진단 1줄 출력 |
 
 > **참고**: `DS_MAX_PROMPT_TOKENS`(기본 `32768`), `DS_DEFAULT_MAX_TOKENS`(기본 `8192`), `DS_DEFAULT_REASONING_EFFORT`(기본 `high`, Qwen4는 `medium` 요청을 `high`로 안전 매핑), `DS_REQUEST_TIMEOUT_SECS`(기본 `180`), `DS_MAX_BODY_MIB`(기본 `32`), `DS_CUBLAS_PATH`는 Qwen4와 Muse 공통으로 적용됩니다.

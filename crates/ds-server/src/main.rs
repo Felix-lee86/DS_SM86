@@ -1104,6 +1104,7 @@ fn image_part_url(part: &Value) -> Option<&str> {
 
 /// `content`를 (본문, 이미지)로 해석한다. 배열이면 텍스트/이미지 순서를 보존하며,
 /// 이미지 자리에는 `<|patch|>` 1개를 넣는다. 비전 미로드(`None`)에서 이미지가 오면 400.
+#[cfg(test)]
 fn parse_content(
     content: Option<&Value>,
     vision_max_tokens: Option<usize>,
