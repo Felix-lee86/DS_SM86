@@ -47,7 +47,7 @@ pub const QWEN4_AUTO_64K_FREE_MIB: u64 = 17_500;
 /// 116 MiB GPU Prefix 스냅샷 캐시를 자동 활성화할 최소 가용 VRAM(MiB).
 pub const QWEN4_PREFIX_CACHE_MIN_FREE_MIB: u64 = 16_000;
 /// 이 길이 이하 프롬프트는 M=8 창 프리필, 초과는 ChunkPrefill(cuBLAS GEMM)을 사용한다.
-pub const QWEN4_SHORT_PREFILL_MAX: usize = 16;
+pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
 /// 청크 프리필 청크 크기.
 pub const QWEN4_CHUNK_PREFILL_M: usize = 2048;
 /// 적응형 Spec 슬라이딩 윈도 라운드 수.
