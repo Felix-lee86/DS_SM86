@@ -1,24 +1,28 @@
-# HANDOFF — DS_SM86 (Qwen4 Phase 2 / v2.2.0 릴리스 직전)
-갱신: 2026-12-25 15:05 KST
+# HANDOFF — DS_SM86 (Qwen4 v2.2.0 릴리스 최종 게이트 완료)
+갱신: 2026-12-25 21:46 KST
 
 ## 1. 현재 상태
-- **완료:** Qwen4 Q1~Q3 + 여유 VRAM `①+③`(512K INT8 KV + 116 MiB O(1) GPU Prefix 캐시) + **모델 분기·글리머 과거 이슈 전수 감사 및 잠복 결함 7종 수정·실기 검증 완료** (`feat/qwen4-phase2` HEAD=`b247bce`, `main`=`df4ce5e` v2.1.5 무수정).
-- **최종 감사 수정(`b247bce`):** FITQ 헤더 `"model_type"` 기반 자동 분기(폴더명 무관), Muse 디렉토리 경로(`model.fitq`/`drafter.fitq`) 자동 해석, Qwen4 가용 VRAM(`cuMemGetInfo_v2`) 기반 자동 `ctx`/`chunk_m`/`prefix_cache` 하향(Windows WDDM OOM 방지), Qwen4 Prefix 캐시 `cached_tokens` 정확 보고, `/health` Muse `kv_dtype="fp16"`/`spec_decode=true`/`prefix_cache=true` 정합성, Qwen4 `ordered_json` 키 순서 보존, `qwen4_cublas` 명시 로그, `gpu_profile`/`far_prefill_warning` Muse 격리.
-- **검증:** 로컬 464/464 테스트 PASS(경고 0, 금지 파일 diff 0줄), RTX 3090 실기(오도 심볼릭 링크 `/tmp/audit-muse-alias` Qwen4 자동 분기 + 3턴 Prefix `cached_tokens` 0→1880→1932 + `T=0/0.7/1.0` 도구호출 3/3 PASS + Muse 디렉토리 경로 자동 분기 `/health`·추론 PASS), GPU0 우리 프로세스 0개·290W·GPU1 무접촉.
-- **대기:** 대표님 승인 즉시 `v2.2.0` 마이너 릴리스(`feat/qwen4-phase2` + `feat/dolsoe-eval-suite` `main` 병합, 버전 범프, 서버 `/projects/DS_SM86` 빌드, `lineups.json` 등록).
+- **완료:** Qwen4 근본 디코드·프리필 최적화(Step 2-R + Step 3A HC 3대 융합 + Step 3D 병렬 Top-K/FP32 `sample_cond` + Step 4 `ADAPT_DOWN 0.35`·4-정렬 Prefix 풀청크·불필요 D2H 제거) 및 전체 최종 게이트 완료 (`feat/qwen4-phase2` `95f1cc0` + 문서/PNG 갱신 커밋).
+- **최종 1차 실측 (`95f1cc0`/`4dfffeb`, RTX 3090 `290 W`, `512K INT8 + M=4096 + DFlash2 + 116 MiB Prefix`):**
+  - `verify_m8`: `11.29 → 9.270 ms` (`-19.2%`), `qwen4_*` 222함수 전원 `0 B stack / 0 B spill`, 로컬 464 PASS, 금지 파일 diff 0줄.
+  - SpeedBench Standard 2K Prefill **`8,539~8,771 tok/s`** (동일 모델 TensorFold 전 8분야 완승), Hard 128K **`7,618.8 tok/s` / Decode `183.6 tok/s`** (`2.32×`, TF 추월).
+  - SpeedBench 8분야 Think ON Decode: `prose 221.3 / code 252.2(시드2 366.8) / json 242.0(267.4) / random 162.9 / literature 169.5(206.2) / pattern 260.7 / math 363.1(397.0) / reasoning 411.9` (prose·pattern·reasoning 등 TF 추월).
+  - 고정 `T=0` 256tok: 산문 `140.4` / 코드 `313.8` / JSON `420.7 tok/s` (코드·JSON TF/Seppia 압도). NIAH 32K/128K/256K/500K 전부 **3/3 PASS** (`7,456 / 7,977 / 7,766 / 6,328 tok/s`).
+  - `AR==Spec` 3/3 일치, 3턴 Prefix HIT(`0→944→996`), 피크 VRAM `22,855~22,963 MiB` (`≤23 GiB`).
+  - **Muse-Glimmer 회귀 0 PASS**: 15K NIAH `3/3 (5.06s)`, `AR==Spec 3/3` 전체 바이트 일치, 피크 `22,901 MiB`.
+- **정리 완료:** 서버 `/tmp/ds86-q4-work`·`/tmp/q4-*`·`/tmp/muse_reg_*` 삭제, GPU0 우리 프로세스 0개(`wgp.py`만 370 MiB)·290W, GPU1 무접촉, `/projects/DS_SM86` (`main` `df4ce5e`) 무수정.
+- **대기:** 대표님 최종 검토 및 **`v2.2.0` 정식 릴리스 승인** 대기.
 
 ## 2. 확정된 결정
-- **모델 분기 정본:** 경로명 문자열이 아닌 `model.fitq` 컨테이너 헤더 64 KiB 내 `"model_type"`(`qwen4*`/`muse*`)으로 1차 판별, Muse·Qwen4 모두 파일/디렉토리 경로 양쪽 지원.
-- **Qwen4 기본 프로파일:** Linux 헤드리스 24GB(`free >= 22,500 MiB`) `ctx=512K`+`INT8 KV`+`Prefix 116 MiB` (`22.49 GiB`), Windows WDDM(`20,000~22,499 MiB`) `ctx=256K` 자동 하향.
-- **철벽 격리 유지:** `Cargo.toml/lock`, `cublas_bf16.rs`, 기존 Muse `.cu` 9개 diff 0줄. 로컬 `C:\Users\ktit6\projects\DS_SM86` untracked `16이면` 절대 무접촉.
+- `verify_m8`: `Q4_TC_LO_MOE=1` 유지, `gu_nw=4, dn_nw=2` 1등 확정, `QWEN4_SHORT_PREFILL_MAX=64` 유지, `ADAPT_DOWN_AVG=0.35 / ADAPT_UP_AVG=0.55`.
+- Qwen4 기본 프로파일: 24GB Linux `ctx=512K`+`INT8 KV`+`Prefix 116 MiB`, Windows WDDM `256K` 자동 하향, `model.fitq` `"model_type"` 기반 자동 분기.
+- 철벽 격리: `main` (`df4ce5e`), untracked `16이면`, 기존 Muse `.cu` 9개, `cublas_bf16.rs`, `Cargo.toml/lock` diff 0줄 유지.
 
 ## 3. 실패한 시도 (재시도 금지)
-- 타깃 검증창 `hi-only`(`Q4_TC_LO=0`) → 40층 MoE 라우팅 경계 1전문가 뒤집힘(드래프터만 `hi-only` 유지).
-- 여유 VRAM ②-A(`M=6144/7168`) 저가성비, ②-B(`DS_PREUNPACK_DENSE`) DRAM +55%로 디코드 역행 → 폐기·제거 완료.
-- `CUBLAS_COMPUTE_16F` / `__match_any_sync` / 128×128 MoE 타일 / `touch build.rs` 누락.
+- Pruned Unembed 2/3-bit Cauchy-Schwarz(2048D 99.9% 생존, `+4.1~5.7 ms` 역행) / Step 3B Dense Packed TC(`+1.678 ms`·ko 불일치) / Step 3C `Q4_TC_LO_MOE=0`(code 불일치) / `HC_UP64`·`dn_w1` / `lm_head_kg hi-only`(12 B spill) / `SHORT_PREFILL_MAX=16`(Baseline `+13 ms`) / `M=6144/7168` / `DS_PREUNPACK_DENSE`.
 
 ## 4. 다음 할 일
-- 대표님 `v2.2.0` 릴리스 승인 수신 시:
-  1. `feat/qwen4-phase2` + `feat/dolsoe-eval-suite` → `main` 병합, `Cargo.toml` `2.2.0` 범프, `CHANGELOG.md`·`README.md` 갱신, `v2.2.0` 태그·릴리스 푸시.
+- 대표님 `v2.2.0` 승인 시:
+  1. `feat/qwen4-phase2` + `feat/dolsoe-eval-suite` → `main` 병합, `Cargo.toml` `2.2.0` 범프, GitHub `v2.2.0` 태그·릴리스 푸시.
   2. 서버 `/projects/DS_SM86` pull + cubin·release 빌드 + `lineups.json` Qwen4 돌쇠엔진 등록.
-- 작업 경로: 로컬 worktree `C:\Users\ktit6\projects\DS_SM86-qwen4-2b`, 보고 리포트 `reports/2026-12-25-qwen4-quantum-q2-q3.md`.
+- 경로: 로컬 worktree `C:\Users\ktit6\projects\DS_SM86-qwen4-2b`, PNG `docs/BENCHMARK_QWEN4_v2.2.0_2026-12-25.png`.
