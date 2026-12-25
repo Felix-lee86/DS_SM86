@@ -128,6 +128,8 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     pin_out: RefCell<PinnedBuf<'d>>,
     ctx_graph: RefCell<Option<CudaGraphExec<'d>>>,
     draft_graph: RefCell<Option<CudaGraphExec<'d>>>,
+    /// `draft_graph` 캡처 시점의 `KO-Gate alpha`(변경 시 자동 재캡처).
+    draft_alpha: Cell<f32>,
     dump_layers: Cell<bool>,
     /// 진단용: 블록 내부 어텐션을 양방향으로(공식은 인과 = false).
     block_mode: Cell<bool>,
@@ -319,6 +321,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             pin_out: RefCell::new(pin_out),
             ctx_graph: RefCell::new(None),
             draft_graph: RefCell::new(None),
+            draft_alpha: Cell::new(ex.alpha.get()),
             dump_layers: Cell::new(false),
             block_mode: Cell::new(std::env::var("Q4D_BLOCK_MODE").map_or(false, |v| v == "1")),
             use_tc: Cell::new(std::env::var("Q4D_TC").map_or(true, |v| v != "0")),
@@ -470,6 +473,32 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         }
         self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
         let hn1 = b.hn + (DF_H * 4) as u64;
+        // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용해 KO-Gate 활성 시 수락률 저하를 방지한다.
+        let alpha = self.ex.alpha.get();
+        if alpha != 0.0 {
+            if let Some(kg) = self.ex.w.ko_gate.as_ref() {
+                let (h, vv, u, lg, hid, voc, rk) = (
+                    hn1,
+                    kg.v.as_raw(),
+                    kg.u.as_raw(),
+                    b.logits,
+                    kg.hidden as i32,
+                    kg.vocab as i32,
+                    kg.rank as i32,
+                );
+                let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
+                unsafe {
+                    self.ex.fit.launch(
+                        "qwen4_apply_ko_gate_f32",
+                        [VOCAB.div_ceil(256) as u32, 7, 1],
+                        256,
+                        0,
+                        st,
+                        &mut p,
+                    )?
+                };
+            }
+        }
         self.gemm(hn1, &[(&self.hproj, b.hp)], 7, 4)?;
         {
             let (lg, pv, pi) = (b.logits, b.pval, b.pidx);
@@ -570,6 +599,11 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     }
 
     pub fn draft_run(&self, use_graph: bool) -> Result<(), String> {
+        let cur_alpha = self.ex.alpha.get();
+        if self.draft_alpha.get().to_bits() != cur_alpha.to_bits() {
+            *self.draft_graph.borrow_mut() = None;
+            self.draft_alpha.set(cur_alpha);
+        }
         self.run_graph(&self.draft_graph, use_graph, || self.enqueue_draft())
     }
 
