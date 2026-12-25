@@ -422,35 +422,6 @@ qwen4_hc_norm_h2048_m8_f32(float* __restrict__ res, const float* __restrict__ pe
   q4c_st8(xr_out + local_e, x);
 }
 
-// Step 3D: 64-CTA hc_up_sig 출력(gate_rot[m][4][2048] = sigmoid*xn) 4스트림 고정순서 평균 → blk_in(& tap) + WHT2048 → xrot.
-// grid = (1, M), block = 256 (8워프), sm[2048](8 KiB). 별도 rot_in2048 80회 런치 완전 제거!
-extern "C" __global__ void __launch_bounds__(256, 4)
-qwen4_hc_avg4_rot2048_m8_f32(const float* __restrict__ gate_sig_xn, const uint32_t* __restrict__ rot_sign,
-                             float* __restrict__ blk_in, float* __restrict__ xrot, float* __restrict__ tap) {
-  __shared__ float sm[2048];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const size_t r = (size_t)blockIdx.y;
-  const int e = warp * 256 + lane * 8;
-  const float* src = gate_sig_xn + r * 8192 + e;
-  float v0[8], v1[8], v2[8], v3[8];
-  q4c_ld8(src, v0);
-  q4c_ld8(src + 2048, v1);
-  q4c_ld8(src + 4096, v2);
-  q4c_ld8(src + 6144, v3);
-  float v[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] = ((v0[i] + v1[i]) + (v2[i] + v3[i])) * 0.25f;
-  q4c_st8(blk_in + r * 2048 + e, v);
-  if (tap != nullptr) q4c_st8(tap + r * 10240 + e, v);
-  if (rot_sign == nullptr) return;
-  q4c_sign_in8(v, rot_sign, e);
-  q4c_wht_block<8>(v, warp, lane, sm, 0);
-  const float sc = 1.0f / sqrtf(2048.0f);
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] *= sc;
-  q4c_st8(xrot + r * 2048 + e, v);
-}
-
 // block_inject [4, 8192] BF16 × xn [M, 8192] → inj_out [M, 4]. inj_w 1회 로드로 M개 토큰 전부 dot.
 // grid = 4(스트림 s), block = 512.
 extern "C" __global__ void __launch_bounds__(512)
