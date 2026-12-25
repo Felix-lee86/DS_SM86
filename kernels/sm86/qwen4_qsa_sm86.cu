@@ -253,25 +253,42 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const uint32_t k0 = q4q_okey16((uint16_t)(ws[j] & 0xFFFFu));
-          if ((k0 & mask) == want) atomicAdd(&hist[bank][(k0 >> shift) & 255u], 1);
+          if ((k0 & mask) == want) {
+            const uint32_t b0 = (k0 >> shift) & 255u;
+            if (shift == 0 || b0 != 0u) atomicAdd(&hist[bank][b0], 1);
+          }
           const uint32_t k1 = q4q_okey16((uint16_t)(ws[j] >> 16));
-          if ((k1 & mask) == want) atomicAdd(&hist[bank][(k1 >> shift) & 255u], 1);
+          if ((k1 & mask) == want) {
+            const uint32_t b1 = (k1 >> shift) & 255u;
+            if (shift == 0 || b1 != 0u) atomicAdd(&hist[bank][b1], 1);
+          }
         }
       }
       for (int i = tail0 + t; i < nvis; i += 1024) {
         const uint32_t k = q4q_okey16(__ldg(sc + i));
-        if ((k & mask) == want) atomicAdd(&hist[bank][(k >> shift) & 255u], 1);
+        if ((k & mask) == want) {
+          const uint32_t b = (k >> shift) & 255u;
+          if (shift == 0 || b != 0u) atomicAdd(&hist[bank][b], 1);
+        }
       }
     } else {
       for (int i = t; i < nvis; i += 1024) {
         const uint32_t k = q4q_okey16(__ldg(sc + i));
-        if ((k & mask) == want) atomicAdd(&hist[bank][(k >> shift) & 255u], 1);
+        if ((k & mask) == want) {
+          const uint32_t b = (k >> shift) & 255u;
+          if (shift == 0 || b != 0u) atomicAdd(&hist[bank][b], 1);
+        }
       }
     }
     __syncthreads();
     if (t < 256) hist[0][t] += hist[1][t] + hist[2][t] + hist[3][t];
     __syncthreads();
     if (t == 0) {
+      if (shift == 8) {
+        int nz = 0;
+        for (int i = 1; i < 256; ++i) nz += hist[0][i];
+        hist[0][0] = nvis - nz;
+      }
       int cum = 0, d = 255;
       const int krem = s_krem;
       for (; d > 0; --d) {

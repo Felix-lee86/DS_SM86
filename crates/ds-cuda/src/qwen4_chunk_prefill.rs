@@ -24,7 +24,7 @@ use crate::qwen4_weights::{ExpertSet, GpuExact, GpuLinear, LinearKind, Qwen4Laye
 /// 커널 cubin 이름(`kernels/sm86/qwen4_prefill_sm86.cu`).
 pub const QWEN4_PREFILL_STEM: &str = "qwen4_prefill_sm86";
 const PF_TB: usize = 64;
-const QSA_QB: usize = 128;
+const QSA_QB: usize = 256;
 const PLE_SUB: usize = 16;
 const TAP_ROW: usize = 5 * D;
 const NEXP: usize = 256;
@@ -173,6 +173,8 @@ pub struct ChunkPrefill<'e, 'd> {
     dcublas: bool,
     /// GDN 점화식을 64토큰 서브청크 WY(`pf_gdn_wy` + `pf_gdn_chunk`)로 실행(`PF_WY=0` 폴백: `pf_gdn_rec2`).
     wy: Cell<bool>,
+    /// GDN WY/Chunk를 FP16 텐서코어(`pf_gdn_wy_f16` + `pf_gdn_chunk_f16`, S 원본 FP32 유지)로 실행(`PF_WY_F16=0` 폴백: TF32).
+    wy_f16: bool,
     /// 디버그: WY를 이 층 이상에서만 적용(검증 시 입력을 같게 둔다).
     wy_from: Cell<usize>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
@@ -342,6 +344,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             rec2: std::env::var("PF_REC2").map(|v| v != "0").unwrap_or(true),
             wy_from: Cell::new(0),
             wy: Cell::new(std::env::var("PF_WY").map(|v| v != "0").unwrap_or(true)),
+            wy_f16: std::env::var("PF_WY_F16").map(|v| v != "0").unwrap_or(true),
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
         })
@@ -748,10 +751,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             // Ũ/W → qkv 버퍼(conv·링 커밋 후 죽음, [32][ms][128] × 2), Aqkᵀ·g → gated 버퍼(게이트 전까지 비어 있음).
             let (ut, wt) = (b.qkv, b.qkv + (32 * ms * 128 * 4) as u64);
             let (aq, gl, msi) = (b.gated, b.gated + aq_bytes as u64, ms as i32);
+            let (k1, k2) = if self.wy_f16 { ("pf_gdn_wy_f16", "pf_gdn_chunk_f16") } else { ("pf_gdn_wy", "pf_gdn_chunk") };
             let mut p = kargs![cvb, aa, ab, al, dtb, ut, wt, aq, gl, mi, msi];
-            unsafe { self.pf.launch("pf_gdn_wy", [32, nch as u32, 1], 256, 0, st, &mut p)? };
+            unsafe { self.pf.launch(k1, [32, nch as u32, 1], 256, 0, st, &mut p)? };
             let mut p = kargs![cvb, ut, wt, aq, gl, sst, o, mi, msi];
-            unsafe { self.pf.launch("pf_gdn_chunk", [128, 1, 1], 256, 0, st, &mut p)? };
+            unsafe { self.pf.launch(k2, [128, 1, 1], 256, 0, st, &mut p)? };
         } else if self.rec2 {
             let mut p = kargs![cvb, aa, ab, al, dtb, sst, o, mi];
             unsafe { self.pf.launch("pf_gdn_rec2", [128, 1, 1], 256, 0, st, &mut p)? };
@@ -835,7 +839,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     if self.score_tc {
                         let rws = rows as i32;
                         let mut p = kargs![qsb, bk, msb, sc, stride, rws];
-                        unsafe { self.pf.launch("pf_qsa_score_tc_f16", [gx, rows.div_ceil(128) as u32, 1], 128, 0, st, &mut p)? };
+                        unsafe { self.pf.launch("pf_qsa_score_tc_f16", [gx, rows.div_ceil(256) as u32, 1], 128, 0, st, &mut p)? };
                         let mut p = kargs![sc, msb, ssb, stride];
                         unsafe { self.qk.launch("qwen4_qsa_select_f16", [rows as u32, 1, 1], 1024, 0, st, &mut p)? };
                     } else {
