@@ -1564,7 +1564,6 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   const int rem = s_remaining;
   float* lv = local_val + ((size_t)row * Q4T_BLOCKS + blockIdx.x) * K;
   int* li = local_idx + ((size_t)row * Q4T_BLOCKS + blockIdx.x) * K;
-  const bool take_all_eq = (rem > 0 && rem == 1) ? true : false;  // exact key count은 아래에서 재확인 불필요: key==prefix는 모두 동치
   // key == prefix 동치군 수를 세어 K 경계 상에 tie가 있는지 판정한다.
   __shared__ unsigned int s_eqcnt;
   if (tid == 0) s_eqcnt = 0u;
@@ -1575,7 +1574,6 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   }
   __syncthreads();
   const bool all_eq = ((int)s_eqcnt == rem);
-  (void)take_all_eq;
   for (int i = start + tid; i < vocab; i += stride) {
     const float v = lg[i];
     const unsigned int key = q4t_key(v);
@@ -1625,7 +1623,6 @@ qwen4_topk_final_f32(int rows, int K, float inv_temp, const float* __restrict__ 
                      const double* __restrict__ block_sum, float* __restrict__ out_val,
                      int* __restrict__ out_idx, float* __restrict__ out_stats) {
   __shared__ unsigned int hist[2048];
-  __shared__ unsigned int red_u[8];
   __shared__ int red_i[8];
   __shared__ unsigned int s_prefix, s_mask;
   __shared__ int s_remaining;
@@ -1658,10 +1655,8 @@ qwen4_topk_final_f32(int rows, int K, float inv_temp, const float* __restrict__ 
   }
   for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
   __syncthreads();
-  unsigned int kmax = 0u;
   for (int j = tid; j < n; j += nt) {
     const unsigned int key = q4t_key(lv[j]);
-    if (key > kmax) kmax = key;
     atomicAdd(&hist[key >> 21], 1u);
   }
   if (tid == 0) {

@@ -41,13 +41,13 @@ pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
 /// 청크 프리필 청크 크기.
 pub const QWEN4_CHUNK_PREFILL_M: usize = 2048;
 /// 적응형 Spec 슬라이딩 윈도 라운드 수.
-const ADAPT_WINDOW: usize = 6;
+const ADAPT_WINDOW: usize = 24;
 /// AR 전환 임계(최근 윈도 평균 수락 초안 토큰, 손익분기 0.75 아래 안전 임계).
 const ADAPT_DOWN_AVG: f64 = 0.65;
 /// Spec 복귀 임계(프로브 평균 수락 초안 토큰).
-const ADAPT_UP_AVG: f64 = 1.0;
+const ADAPT_UP_AVG: f64 = 0.8;
 /// AR 구간 Spec 프로브 주기(토큰).
-const ADAPT_PROBE_INTERVAL: usize = 24;
+const ADAPT_PROBE_INTERVAL: usize = 16;
 /// 프로브 최대 라운드 수.
 const ADAPT_PROBE_MAX_ROUNDS: usize = 2;
 /// 검증창 크기(= DFlash2 블록 크기 8).
