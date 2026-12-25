@@ -1,28 +1,26 @@
-# HANDOFF (2026-12-24 · v2.1.5 패치 릴리스)
+# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-## 현재 상태
-- `v2.1.5` 패치 완료·릴리스 준비: `origin/fix/glimmer-community-reports`(`63432c0`) 기반 `release/v2.1.5` → `main` fast-forward.
-- `crates/ds-cuda/src/gpu_profile.rs`: `resolve_with_free(vram_mib, free_vram_mib, sm_count, get)` 추가. `apply_from_env()`가 CUDA 디바이스 0 `cuMemGetInfo_v2`로 가용 VRAM 실측.
-  - 24G+에서 `DS_VRAM_BUDGET_MIB`·`DS_KV_RESIDENT` 모두 미지정 시 가용 VRAM `>= 23,000 MiB` → `DS_KV_RESIDENT=524288`(512K), 미만(Windows WDDM/모니터) → `262144`(256K) 자동 주입.
-  - `DS_MAX_CONTEXT` 지정 시 상한 클램프(`near.min(max_ctx.max(1))`), 사용자 환경변수 항상 최우선. 12G/16G 기존 동작 유지.
-  - 단위 테스트 4종 추가(24G 24,000→512K, 21,500→256K, MAX_CONTEXT=131072 클램프, 사용자 65536 유지). 로컬 `cargo test --workspace --offline --quiet`: **377 passed, 1 ignored, 코드 경고 0**.
-- README: 「운영 OS · 상태 × GPU VRAM (`24GB`/`16GB`/`12GB`) 최적 기동 가이드」 표 + 자동 감지 요약 + 정확도 우선 옵션(`DS_FA2_SPARSE_TOPK=0`, `DS_BLOCK_KV=0`, `DS_EOM_GUARD`).
-- CHANGELOG: `[2.1.5] - 2026-12-24 (패치 업데이트 — 버그픽스·문제해결)`로 정리(24G+ 자동 512K/256K + 커뮤니티 리포트 A/B/C + 실측). 버전 `2.1.5`(Cargo.toml/Cargo.lock 4크레이트).
-- RTX 3090 실측(GPU0, `:18096`, `flock /tmp/gpu3090.lock`, `DS_KV_RESIDENT` 미지정, `DS_FA2_SPARSE_TOPK=0`+`DS_MAX_PROMPT_TOKENS=131072`):
-  - 기동: `[gpu-profile] vram=24124 MiB, sm=82, tier=24G, budget=none, host_embed=false, ddtree=true, m_cap=4096, near=524288, low_sm=false`
-  - `/health`: `version=2.1.5, ready=true, cublas=true, draft_svd=true, vram_used_bytes=23631888384`
-  - 90K 3문항(20/50/80%): Before `v2.1.4`(`near=32768`) 180s `504` 타임아웃(워커56 확정 0/3, 본 세션 첫 문항 `180.1s 504` 재현) → After `v2.1.5`(`near=524288`, `DS_BLOCK_KV=0`) **3/3 정답**, wall `37.4s/38.0s/39.4s`.
-- 서버 테스트 후 원복: ds-server 0개, GPU0 `1 MiB`(limit `290 W`), GPU1 `10,496 MiB`(limit `170 W`) 무접촉.
+- **갱신:** 2026-12-25 23:40 KST (로컬 LLM 개발팀장 LLM돌쇠)
 
-## 확정된 결정
-- 24G+ 자동 Near는 `DS_VRAM_BUDGET_MIB`·`DS_KV_RESIDENT` 모두 미지정일 때만 주입(사용자 예산 수동 지정 시 기존 저-VRAM 경로 유지).
-- `resolve()`는 `resolve_with_free(vram, Some(vram), ...)`로 위임해 기존 테스트/호출 호환.
-- `DS_BLOCK_KV=1`(기본)은 반복 문서 중간 변경 시 근사 조립 오차(90K 1/3) → 엄격 무손실 반복 질의는 `DS_BLOCK_KV=0` 권장(README 명시, 기본값 변경 보류).
-- 외부 크레이트 추가 없음, CUDA `.cu` 무수정, `--offline` 유지. 원본 `16이면`·보존 브랜치 무접촉.
+## 1. 현재 상태
+- **완료 (`feat/qwen4-phase2`, Qwen4 Phase 0~3 전 구간 완료):**
+  - Qwen4-35B-A3B 풀스택 GPU 추론 엔진 완성: 40층(30 GDN + 10 FullAttn + 256-MoE + HC + PLE + KO-Gate) + 512K INT8 KV + O(1) 장문 QSA FP16 TC(`2K 13.25ms → 135K 13.61ms`, `+0.36ms`) + HC `up+mix` 융합(`Hard 128K 7,821.6 tok/s`, `풀 32K 8,364.3`, `500K NIAH 3/3 6,435 tok/s`) + `116 MiB` O(1) GPU Prefix 캐시(`42K 98.5ms / 160K 144.2ms`).
+  - **Phase 3 Zero-VRAM 네이티브 비전 (`2025acb`):** `kernels/sm86/qwen4_vision_sm86.cu` 9커널 + `qwen4_attn_prep_kv_mrope_f32` 전원 `stack 0 B · spill 0 B` (15 cubin / 455함수). `model.visual.*` 333텐서(`428.5 MiB`) On-Demand 스크래치 재활용으로 **상주 VRAM `+0 MiB`** (`22,869 → 22,873 MiB`). `512×512` 도형(`0.92s`), OCR(`0.27~0.30s`), FHD `1920×1080` 4사분면+`"512K"`(`2.39s`), 다중 이미지 SSE(`0.42s`) 전부 실기 PASS.
+  - **Muse-Glimmer 회귀 0:** 동일 바이너리 6대 축 6/6, 15K NIAH 3/3, `AR==Spec` 3/3, 비전(`0.72s`)+텍스트(`0.16s`) 스모크 PASS.
+  - **문서·PNG:** 대표님 지시대로 타사 비교 제거, 돌쇠엔진 단독 평가 기준으로 `README.md`, `CHANGELOG.md`, `docs/BENCHMARK_QWEN4_v2.2.0_2026-12-25.png` 갱신 완료.
+- **진행 중:**
+  - 워커(`71982509-13aa-411b-9c90-05ec1591350b`, Pi-DS1): ISTA-DASLab `Muse Glimmer 1.5-30B` GSQ-RCO(`IQ3_XXS` 9.94GB) 기술 조사 및 돌쇠엔진 적용 가능성 보고서 작성 중(`reports/2026-12-25-gsq-rco-muse-feasibility.md`).
+  - `v2.2.0` 정식 병합·태그·릴리스·서버 배포 진행 예정.
 
-## 실패한 시도 (재시도 금지)
-- Before 측정 시 이전 타임아웃 요청의 Prefix/Block 캐시가 남아 22.9s PASS로 오염 → `DS_PREFIX_CACHE=0 DS_BLOCK_KV=0` 재시작으로 격리(팀장 지시로 추가 2문항 대기는 중단).
-- `pkill -f before90k.py`가 원격 셸 명령줄 자체를 매치해 SSH가 종료됨 → 이후 명시적 PID로만 종료.
+## 2. 확정된 결정
+- 공개 문서·벤치마크 보고서는 **비교 엔진 없이 돌쇠엔진 단독 실측 기준**으로 작성, SpeedBench 종합 평균 단독 표기 금지(8분야 개별 병기).
+- `qwen4_*` 전 함수 `0 B stack · 0 B spill` 유지, 기존 Muse `.cu` 9개·`cublas_bf16.rs` 무수정 격리.
+- Qwen4 비전은 `model.fitq` 내장 텐서를 청크 스크래치 풀(`y_dn`+`gate_rot`)에 On-Demand 스트리밍하는 Zero-VRAM(`+0 MiB`) 구조 채택.
 
-## 다음 할 일
-- `main` fast-forward 병합·푸시, annotated 태그 `v2.1.5`, GitHub Release, 서버 `/projects/DS_SM86` pull+release 빌드(경고 0), 서버/로컬 임시 worktree·브랜치·파일 정리.
+## 3. 실패한 시도 (재시도 금지)
+- Pruned Unembed 2/3-bit Cauchy-Schwarz / Step 3B Dense Packed TC / `Q4_TC_LO_MOE=0` / `HC_UP64`·`dn_w1` / `lm_head_kg hi-only` (12 B spill) / `SHORT_PREFILL_MAX=16` / `M=6144/7168` / `DS_PREUNPACK_DENSE`.
+- PowerShell `ssh` 인자 내 큰따옴표/CRLF 혼입: 반드시 `tr -d '\r' | bash -s` 파이프 사용.
+
+## 4. 다음 할 일
+- `feat/qwen4-phase2` 최종 문서·경고정리 커밋·푸시 → `main` 병합, `Cargo.toml` `2.2.0` 범프, `v2.2.0` 태그·GitHub 릴리스, 서버 `/projects/DS_SM86` 정식 15-cubin + release 빌드 및 `/home/felix/.paseo/info/LLM돌쇠.md` 갱신.
+- GSQ-RCO 조사 워커 완료 보고 수신 후 검토·대표님 보고 및 워커 아카이브.

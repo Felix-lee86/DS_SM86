@@ -49,12 +49,25 @@ pub fn decode_data_uri(url: &str) -> Result<Vec<u8>, String> {
 
 /// 이미지 바이트(PNG/JPEG/WebP/BMP) → Lanczos3로 `muse_glimmer_grid_size` 크기에 맞춘 RGB.
 pub fn decode_and_resize(bytes: &[u8], max_tokens: usize) -> Result<ChatImage, String> {
+    decode_and_resize_inner(bytes, max_tokens, false)
+}
+
+/// 이미지 바이트 → Qwen4 공식 `qwen4_smart_resize` (`factor=32`, Lanczos3) RGB.
+pub fn decode_and_resize_qwen4(bytes: &[u8], max_tokens: usize) -> Result<ChatImage, String> {
+    decode_and_resize_inner(bytes, max_tokens, true)
+}
+
+fn decode_and_resize_inner(bytes: &[u8], max_tokens: usize, is_qwen4: bool) -> Result<ChatImage, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("이미지 디코드 실패: {e}"))?;
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_SRC_PIXELS {
         return Err(format!("지원하지 않는 이미지 크기 {w}x{h}"));
     }
-    let (tw, th) = muse_glimmer_grid_size(w, h, 28, max_tokens);
+    let (tw, th) = if is_qwen4 {
+        ds_cuda::qwen4_vision::qwen4_smart_resize(w, h, max_tokens)?
+    } else {
+        muse_glimmer_grid_size(w, h, 28, max_tokens)
+    };
     let rgb = img.to_rgb8();
     let rgb = if tw == w && th == h {
         rgb
@@ -68,9 +81,14 @@ pub fn decode_and_resize(bytes: &[u8], max_tokens: usize) -> Result<ChatImage, S
     })
 }
 
-/// `image_url` 문자열 1건 → 전처리된 이미지.
+/// `image_url` 문자열 1건 → 전처리된 이미지(Muse 28배수).
 pub fn load_image_url(url: &str, max_tokens: usize) -> Result<ChatImage, String> {
     decode_and_resize(&decode_data_uri(url)?, max_tokens)
+}
+
+/// `image_url` 문자열 1건 → 전처리된 이미지(Qwen4 32배수).
+pub fn load_image_url_qwen4(url: &str, max_tokens: usize) -> Result<ChatImage, String> {
+    decode_and_resize_qwen4(&decode_data_uri(url)?, max_tokens)
 }
 
 #[cfg(test)]

@@ -19,6 +19,23 @@ fn tok_err(msg: impl Into<String>) -> EngineError {
     EngineError::InvalidConfig(format!("tokenizer: {}", msg.into()))
 }
 
+/// Qwen4 `tokenizer.json`의 `pre_tokenizer.Split` 정규식(검출 키).
+const QWEN4_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// 전방 탐색 `\s+(?!\S)|\s+`을 제외한 Qwen4 패턴 앞부분(Rust `regex`가 직접 지원).
+/// 공백 연속 구간의 마지막 두 대안은 [`qwen4_pretokenize`]가 수동으로 처리한다.
+const QWEN4_SPLIT_HEAD: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+";
+
+/// 사전 토큰화(pre-tokenizer) 종류.
+///
+/// `tokenizer.json`에서 Qwen4 Split 패턴이 검출될 때만 [`PreTokenizerKind::Qwen4`]이며,
+/// Muse·Tekken·범용 토크나이저는 기존 경로(`Default`)를 그대로 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizerKind {
+    Default,
+    Qwen4,
+}
+
 /// `tokenizer.json` 기반 BPE 토크나이저.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
@@ -40,6 +57,8 @@ pub struct Tokenizer {
     added_all_angle: bool,
     byte_level: bool,
     muse_pattern: Option<regex::Regex>,
+    pre_kind: PreTokenizerKind,
+    qwen4_pattern: Option<regex::Regex>,
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
     unk_token: Option<u32>,
@@ -54,7 +73,52 @@ impl Tokenizer {
         let text = std::fs::read_to_string(path).map_err(|e| {
             tok_err(format!("failed to read {}: {e}", path.display()))
         })?;
-        Self::from_json_str(&text)
+        let mut tok = Self::from_json_str(&text)?;
+        if tok.pre_kind == PreTokenizerKind::Qwen4 {
+            // Qwen4: 같은 디렉터리 config.json의 vocab_size까지 reserved 특수 토큰을 등록한다.
+            let cfg_path = path.with_file_name("config.json");
+            if let Ok(cfg_text) = std::fs::read_to_string(&cfg_path) {
+                let cfg: Value = serde_json::from_str(&cfg_text).map_err(|e| {
+                    tok_err(format!("invalid {}: {e}", cfg_path.display()))
+                })?;
+                let vocab_size = cfg
+                    .get("text_config")
+                    .and_then(|t| t.get("vocab_size"))
+                    .or_else(|| cfg.get("vocab_size"))
+                    .and_then(Value::as_u64);
+                if let Some(vocab_size) = vocab_size {
+                    tok.register_reserved_tokens(vocab_size)?;
+                }
+            }
+        }
+        Ok(tok)
+    }
+
+    /// `max_added_id+1 .. vocab_size` 구간(및 빈 슬롯)을 `<|reserved_token_{id}|>` 특수 토큰으로 등록한다.
+    fn register_reserved_tokens(&mut self, vocab_size: u64) -> Result<()> {
+        let vocab_size = usize::try_from(vocab_size)
+            .ok()
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| tok_err(format!("vocab_size {vocab_size} exceeds u32")))?;
+        if self.id_to_token.len() < vocab_size {
+            self.id_to_token.resize(vocab_size, None);
+        }
+        for id in 0..vocab_size {
+            if self.id_to_token[id].is_some() {
+                continue;
+            }
+            let content = format!("<|reserved_token_{id}|>");
+            let id = id as u32;
+            self.id_to_token[id as usize] = Some(content.clone());
+            self.literal_ids.insert(id);
+            self.special_ids.insert(id);
+            self.added_tokens.push((content, id));
+        }
+        self.added_tokens
+            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        self.added_all_angle = !self.added_tokens.is_empty()
+            && self.added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+        Ok(())
     }
 
     /// `tokenizer.json` 문자열에서 로드한다.
@@ -173,6 +237,21 @@ impl Tokenizer {
         let added_all_angle = !added_tokens.is_empty()
             && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
 
+        let (pre_kind, qwen4_pattern) =
+            if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
+                let pattern = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})"))
+                    .map_err(|e| tok_err(format!("Qwen4 사전 토큰화 패턴 오류: {e}")))?;
+                (PreTokenizerKind::Qwen4, Some(pattern))
+            } else {
+                (PreTokenizerKind::Default, None)
+            };
+        // Qwen4 Split 패턴도 꼬리 공백 전방 탐색을 포함하지만 Qwen4 전용 경로를 쓴다.
+        let muse_pattern = if pre_kind == PreTokenizerKind::Qwen4 {
+            None
+        } else {
+            muse_pattern
+        };
+
         Ok(Self {
             vocab,
             id_to_token,
@@ -185,6 +264,8 @@ impl Tokenizer {
             added_all_angle,
             byte_level,
             muse_pattern,
+            pre_kind,
+            qwen4_pattern,
             byte_encoder,
             byte_decoder,
             unk_token,
@@ -323,6 +404,8 @@ impl Tokenizer {
             added_all_angle,
             byte_level,
             muse_pattern,
+            pre_kind: PreTokenizerKind::Default,
+            qwen4_pattern: None,
             byte_encoder,
             byte_decoder,
             unk_token: None,
@@ -344,11 +427,24 @@ impl Tokenizer {
         })
     }
 
-    /// 텍스트를 토큰 ID 열로 인코딩한다.
+    /// 사전 토큰화 종류(Qwen4 Split 패턴 검출 여부).
+    pub fn pre_tokenizer_kind(&self) -> PreTokenizerKind {
+        self.pre_kind
+    }
+
+    /// 텍스트를 토큰 ID 열로 인코딩한다(added/special 토큰 문자열을 인식한다).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with_special(text, true)
+    }
+
+    /// 텍스트를 토큰 ID 열로 인코딩한다.
+    ///
+    /// `parse_special=false`이면 added/special 토큰 문자열을 매칭하지 않고
+    /// 전체를 리터럴 BPE로 인코딩한다(사용자 입력이 제어 토큰이 되지 않게 할 때).
+    pub fn encode_with_special(&self, text: &str, parse_special: bool) -> Result<Vec<u32>> {
         let mut out = Vec::with_capacity(text.len() / 3 + 16);
         let mut piece_cache: HashMap<&str, (usize, usize)> = HashMap::new();
-        if self.added_tokens.is_empty() {
+        if !parse_special || self.added_tokens.is_empty() {
             self.encode_segment(text, &mut out, &mut piece_cache)?;
             return Ok(out);
         }
@@ -370,6 +466,13 @@ impl Tokenizer {
             }
         } else {
             while i < text.len() {
+                if self.pre_kind == PreTokenizerKind::Qwen4 {
+                    // Qwen4 added token은 모두 '<'로 시작하므로 다음 '<'까지 건너뛴다.
+                    match text[i..].find('<') {
+                        Some(rel) => i += rel,
+                        None => break,
+                    }
+                }
                 if let Some((content, id)) = self.match_added(&text[i..]) {
                     if segment_start < i {
                         self.encode_segment(&text[segment_start..i], &mut out, &mut piece_cache)?;
@@ -413,9 +516,10 @@ impl Tokenizer {
             return Ok(());
         }
         if self.byte_level {
-            let pieces = match &self.muse_pattern {
-                Some(pattern) => muse_pretokenize(segment, pattern)?,
-                None => pretokenize(segment),
+            let pieces = match (&self.muse_pattern, &self.qwen4_pattern) {
+                (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
+                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                (None, None) => pretokenize(segment),
             };
             let mut encoded = String::new();
             let mut ids_scratch = Vec::new();
@@ -430,8 +534,9 @@ impl Tokenizer {
                     encoded.push(self.byte_encoder[b as usize]);
                 }
                 // Basalt의 ignore_merges 옵션은 완전 일치하는 일반 토큰을 우선한다.
+                // Qwen4(`ignore_merges: true`)도 동일하게 완전 일치 vocab 토큰을 우선한다.
                 let mut matched_whole = false;
-                if self.muse_pattern.is_some() {
+                if self.muse_pattern.is_some() || self.qwen4_pattern.is_some() {
                     if let Some(&id) = self.vocab.get(&encoded) {
                         if !self.special_ids.contains(&id) {
                             out.push(id);
@@ -752,6 +857,45 @@ fn muse_pretokenize<'a>(mut text: &'a str, pattern: &regex::Regex) -> Result<Vec
         }
         pieces.push(piece);
         text = &text[piece.len()..];
+    }
+    Ok(pieces)
+}
+
+/// JSON 트리 어디에든 `"Regex": pattern` 문자열이 있는지 검사한다.
+fn has_split_regex(value: Option<&Value>, pattern: &str) -> bool {
+    match value {
+        Some(Value::Object(map)) => {
+            map.get("Regex").and_then(Value::as_str) == Some(pattern)
+                || map.values().any(|v| has_split_regex(Some(v), pattern))
+        }
+        Some(Value::Array(arr)) => arr.iter().any(|v| has_split_regex(Some(v), pattern)),
+        _ => false,
+    }
+}
+
+/// Qwen4 사전 토큰화.
+///
+/// 정규식 `...|\s*[\r\n]+|\s+(?!\S)|\s+`에서 전방 탐색을 쓰는 마지막 두 대안만 수동 처리한다:
+/// 공백 구간이 텍스트 끝이면 전체, 아니면 마지막 공백 1개를 남기고(길이 1이면 그대로) 자른다.
+/// (`head`가 매칭되지 않는 위치는 개행 없는 공백 구간뿐이다.)
+fn qwen4_pretokenize<'a>(mut text: &'a str, head: &regex::Regex) -> Result<Vec<&'a str>> {
+    let mut pieces = Vec::new();
+    while !text.is_empty() {
+        let len = match head.find(text).filter(|m| !m.is_empty()) {
+            Some(m) => m.end(),
+            None => {
+                let ws_end = scan_class(text, 0, char::is_whitespace);
+                if ws_end == 0 {
+                    return Err(tok_err("Qwen4 사전 토큰화 실패"));
+                }
+                match text[..ws_end].char_indices().next_back() {
+                    Some((last, _)) if ws_end < text.len() && last > 0 => last,
+                    _ => ws_end,
+                }
+            }
+        };
+        pieces.push(&text[..len]);
+        text = &text[len..];
     }
     Ok(pieces)
 }
@@ -1933,5 +2077,76 @@ mod tests {
         assert!(Tokenizer::from_vocab_and_merges("[]", merges, None).is_err());
         assert!(Tokenizer::from_vocab_and_merges("{", merges, None).is_err());
         assert!(Tokenizer::from_vocab_and_merges(vocab, merges, Some("{")).is_err());
+    }
+
+    #[test]
+    fn qwen4_pretokenize는_파이썬_regex_정답과_일치한다() {
+        let head = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})")).unwrap();
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/qwen4_pretok_cases.json"
+        ))
+        .unwrap();
+        assert!(cases.len() > 600);
+        for case in cases {
+            let text = case["text"].as_str().unwrap();
+            let want: Vec<&str> = case["pieces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap())
+                .collect();
+            assert_eq!(qwen4_pretokenize(text, &head).unwrap(), want, "입력 {text:?}");
+        }
+    }
+
+    fn qwen4_json(pattern: &str) -> String {
+        format!(
+            r#"{{"model":{{"type":"BPE","vocab":{{"a":0,"b":1,"ab":2}},"merges":["a b"]}},
+"added_tokens":[{{"id":3,"content":"<|im_end|>","special":true}}],
+"pre_tokenizer":{{"type":"Sequence","pretokenizers":[
+ {{"type":"Split","pattern":{{"Regex":{pattern}}},"behavior":"Isolated","invert":false}},
+ {{"type":"ByteLevel","add_prefix_space":false,"use_regex":false}}]}},
+"decoder":{{"type":"ByteLevel"}}}}"#
+        )
+    }
+
+    #[test]
+    fn qwen4_패턴이_있을_때만_qwen4_종류로_감지한다() {
+        let qwen4 = serde_json::to_string(QWEN4_SPLIT_PATTERN).unwrap();
+        let t = Tokenizer::from_json_str(&qwen4_json(&qwen4)).unwrap();
+        assert_eq!(t.pre_tokenizer_kind(), PreTokenizerKind::Qwen4);
+        let other = Tokenizer::from_json_str(&qwen4_json("\"\\\\s+\"")).unwrap();
+        assert_eq!(other.pre_tokenizer_kind(), PreTokenizerKind::Default);
+        // 기존 테스트 토크나이저(ByteLevel, Split 없음)는 Default 유지.
+        assert_eq!(test_tokenizer().pre_tokenizer_kind(), PreTokenizerKind::Default);
+    }
+
+    #[test]
+    fn encode_with_special_false는_특수토큰을_리터럴로_인코딩한다() {
+        let t = test_tokenizer();
+        let special = t.encode_with_special("<|im_end|>", true).unwrap();
+        let literal = t.encode_with_special("<|im_end|>", false).unwrap();
+        assert_eq!(special, t.encode("<|im_end|>").unwrap());
+        assert_eq!(special.len(), 1);
+        assert!(literal.len() > 1 && !literal.contains(&special[0]));
+        assert_eq!(t.decode(&literal, false).unwrap(), "<|im_end|>");
+    }
+
+    #[test]
+    fn qwen4_reserved_토큰은_vocab_size까지_from_file이_등록한다() {
+        let dir = std::env::temp_dir().join(format!("ds_qwen4_tok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let qwen4 = serde_json::to_string(QWEN4_SPLIT_PATTERN).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), qwen4_json(&qwen4)).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"text_config":{"vocab_size":6}}"#).unwrap();
+        let t = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        assert_eq!(t.encode_with_special("<|reserved_token_4|>", true).unwrap(), vec![4]);
+        assert_eq!(t.encode_with_special("<|reserved_token_5|>", true).unwrap(), vec![5]);
+        // 범위 밖(6)은 특수 토큰이 아니므로 리터럴 BPE로 간다(이 최소 vocab에는 글자가 없어 오류).
+        assert_ne!(t.encode_with_special("<|reserved_token_6|>", true).ok(), Some(vec![6]));
+        assert!(t.encode_with_special("<|reserved_token_6|>", true).is_err());
+        assert_eq!(t.decode(&[4], false).unwrap(), "<|reserved_token_4|>");
+        assert_eq!(t.decode(&[4], true).unwrap(), "");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

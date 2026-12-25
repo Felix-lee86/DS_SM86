@@ -19,10 +19,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    ChatImage, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser, OutputChannel,
-    PackHeader, ReasoningEffort, Role, SamplerConfig, Tokenizer,
+    ChannelDelta, ChatImage, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser,
+    OutputChannel, PackHeader, Qwen4StreamParser, Qwen4ToolCall, ReasoningEffort, Role,
+    SamplerConfig, Tokenizer,
 };
 use ds_models::contract::RuntimeConfig;
+use ds_models::models::qwen4::gpu_runtime::Qwen4RuntimeInfo;
 use ds_models::models::ModelKind;
 use ds_models::{CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo};
 use rust_embed::RustEmbed;
@@ -176,12 +178,20 @@ struct ServerInner {
     /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 로드 여부.
     cublas_available: bool,
     draft_svd_loaded: bool,
+    /// 투기적 디코드(DFlash2 드래프터) 실제 활성 여부(Muse·Qwen4 공통).
+    spec_decode_active: bool,
+    /// GPU Prefix 캐시 활성 여부(Muse·Qwen4 공통).
+    prefix_cache_active: bool,
+    /// KV 캐시 정밀도 라벨(`"fp16"`/`"int8"`).
+    kv_dtype: &'static str,
     /// GPU 초기화/가중치 적재 실패 원문.
     gpu_error: Option<String>,
     /// 실모델(.fitq) 경로가 지정됐는데 GPU 적재에 실패한 상태(가짜 정상 서버 방지).
     degraded: bool,
     /// 비전 로드 시 이미지 리사이즈 최대 출력 토큰(미로드면 `None` → 이미지 요청 400).
     vision_max_tokens: Option<usize>,
+    /// Qwen4 GPU 런타임 정적 정보(미적재면 `None`).
+    qwen4_info: Option<Qwen4RuntimeInfo>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -242,11 +252,16 @@ impl AppState {
         let vram_weights_bytes = engine.vram_weights_bytes();
         let cublas_available = engine.cublas_available();
         let draft_svd_loaded = engine.draft_svd_loaded();
+        let spec_decode_active = engine.spec_decode_active();
+        let prefix_cache_active = engine.prefix_cache_active();
+        let kv_dtype = engine.kv_dtype_label();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
-        let degraded = is_fitq_model_path(cfg.model_path.as_deref())
+        let degraded = (is_fitq_model_path(cfg.model_path.as_deref())
+            || model_kind == ModelKind::Qwen4 && cfg.model_path.is_some())
             && !weights_loaded
             && gpu_error.is_some();
         let vision_max_tokens = engine.vision_max_tokens();
+        let qwen4_info = engine.qwen4_runtime_info();
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -262,9 +277,13 @@ impl AppState {
                 vram_weights_bytes,
                 cublas_available,
                 draft_svd_loaded,
+                spec_decode_active,
+                prefix_cache_active,
+                kv_dtype,
                 gpu_error,
                 degraded,
                 vision_max_tokens,
+                qwen4_info,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(1)),
@@ -355,13 +374,7 @@ impl AppState {
         messages: &[ChatMessage],
         reasoning: ReasoningEffort,
     ) -> Result<Vec<u32>, String> {
-        let template = chat_template_for(self.inner.model_kind, &self.inner.tokenizer);
-        let mut prompt = template
-            .format_with_reasoning(messages, reasoning)
-            .map_err(|e| format!("프롬프트 포맷 실패: {e}"))?;
-        if template == ChatTemplate::MuseGlimmer && reasoning == ReasoningEffort::None && messages.first().is_none_or(|m| m.tools.is_empty()) {
-            prompt.push_str(" to=user<|message|>");
-        }
+        let prompt = format_chat_prompt(self.inner.model_kind, &self.inner.tokenizer, messages, reasoning)?;
         self.inner
             .tokenizer
             .encode(&prompt)
@@ -450,20 +463,19 @@ impl AppState {
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
         stops: Vec<String>,
+        penalties: (f32, f32),
     ) -> Result<CompletionStats, Response> {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if stops.is_empty() { return inner.run_completion_sync(&messages, max_tokens, sampler, reasoning); }
+            if stops.is_empty() { return inner.run_completion_sync(&messages, max_tokens, sampler, reasoning, penalties); }
             let template = chat_template_for(inner.model_kind, &inner.tokenizer);
             let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
-            let mut parser = if template == ChatTemplate::MuseGlimmer {
-                let mut p = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty()); p.set_tools(tools); Some(p)
-            } else { None };
+            let mut parser = OutputParser::new(template, inner.model_kind, reasoning, tools);
             let mut filter = ContentStopFilter::new(stops);
-            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, |piece| {
+            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, penalties, |piece| {
                 if let Some(p) = parser.as_mut() {
                     for delta in p.feed(piece) { if delta.channel == OutputChannel::Content { filter.push(&delta.text); } }
                 } else { filter.push(piece); }
@@ -527,6 +539,7 @@ async fn spawn_streaming_response<FDelta, FDone>(
     initial_events: Vec<Event>,
     stops: Vec<String>,
     stop_hit: Arc<AtomicBool>,
+    penalties: (f32, f32),
     mut delta_event: FDelta,
     done_events: FDone,
 ) -> Result<mpsc::Receiver<Event>, Response>
@@ -550,13 +563,7 @@ where
         }
         let template = chat_template_for(inner.model_kind, &inner.tokenizer);
         let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
-        let mut parser = if template == ChatTemplate::MuseGlimmer {
-            let mut parser = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty());
-            parser.set_tools(tools);
-            Some(parser)
-        } else {
-            None
-        };
+        let mut parser = OutputParser::new(template, inner.model_kind, reasoning, tools);
         let mut timed_out = false;
         let mut stop_filter = ContentStopFilter::new(stops);
         let result = inner.run_completion_streaming_sync(
@@ -564,6 +571,7 @@ where
             max_tokens,
             sampler,
             reasoning,
+            penalties,
             |piece| {
                 if std::time::Instant::now() >= worker_deadline {
                     timed_out = true;
@@ -642,8 +650,9 @@ impl ServerInner {
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
+        penalties: (f32, f32),
     ) -> Result<CompletionStats, (StatusCode, String)> {
-        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, |_| true)
+        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, penalties, |_| true)
     }
 
     /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 확정 조각마다 콜백을 호출한다.
@@ -653,6 +662,7 @@ impl ServerInner {
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
+        penalties: (f32, f32),
         mut on_text: F,
     ) -> Result<CompletionStats, (StatusCode, String)>
     where
@@ -670,6 +680,7 @@ impl ServerInner {
         }
         let previous_reasoning = engine.reasoning_effort();
         engine.set_reasoning_effort(reasoning);
+        engine.set_qwen4_penalties(penalties.0, penalties.1);
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let result = engine.run_completion_streaming(
             messages,
@@ -704,6 +715,135 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
             ds_core::ChatTemplate::MuseGlimmer
         }
         ModelKind::Muse => ds_core::ChatTemplate::Muse,
+        ModelKind::Qwen4 => ds_core::ChatTemplate::ChatML,
+    }
+}
+
+/// 모델 종류별 요청 프롬프트를 렌더링한다(엔진의 포맷 규칙과 동일).
+fn format_chat_prompt(
+    kind: ModelKind,
+    tokenizer: &Tokenizer,
+    messages: &[ChatMessage],
+    reasoning: ReasoningEffort,
+) -> Result<String, String> {
+    let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
+    if kind == ModelKind::Qwen4 {
+        return ds_core::render_qwen4_chat(
+            messages,
+            tools,
+            &ds_core::Qwen4ChatOptions {
+                reasoning_effort: Some(reasoning),
+                add_generation_prompt: true,
+                preserve_thinking: true,
+            },
+        )
+        .map_err(|e| format!("프롬프트 포맷 실패: {e}"));
+    }
+    let template = chat_template_for(kind, tokenizer);
+    let mut prompt = template
+        .format_with_reasoning(messages, reasoning)
+        .map_err(|e| format!("프롬프트 포맷 실패: {e}"))?;
+    if template == ChatTemplate::MuseGlimmer
+        && reasoning == ReasoningEffort::None
+        && messages.first().is_none_or(|m| m.tools.is_empty())
+    {
+        prompt.push_str(" to=user<|message|>");
+    }
+    Ok(prompt)
+}
+
+/// Qwen4 `<tool_call>` 를 OpenAI `tool_calls[]` 항목으로 변환한다.
+fn qwen4_tool_call_json(call: &Qwen4ToolCall, id: String) -> String {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": call.arguments_json(),
+        }
+    })
+    .to_string()
+}
+
+fn qwen4_normalize_deltas(
+    parser: &mut Qwen4StreamParser,
+    next_id: &mut usize,
+    raw: Vec<ChannelDelta>,
+) -> Vec<ChannelDelta> {
+    let calls = parser.take_tool_calls();
+    let mut call_deltas: Vec<ChannelDelta> = Vec::new();
+    for call in &calls {
+        let id = format!("call_{}", *next_id);
+        *next_id += 1;
+        call_deltas.push(ChannelDelta {
+            channel: OutputChannel::Tool,
+            text: qwen4_tool_call_json(call, id),
+        });
+    }
+    let mut out = Vec::new();
+    let mut inserted = false;
+    for delta in raw {
+        if delta.channel == OutputChannel::Tool {
+            if !inserted {
+                out.append(&mut call_deltas);
+                inserted = true;
+            }
+        } else {
+            out.push(delta);
+        }
+    }
+    out.append(&mut call_deltas);
+    out
+}
+
+/// Muse Glimmer / Qwen4 출력을 채널별 조각으로 분해하는 통합 파서.
+enum OutputParser {
+    Muse(MuseGlimmerOutputParser),
+    Qwen4 {
+        parser: Qwen4StreamParser,
+        next_id: usize,
+    },
+}
+
+impl OutputParser {
+    fn new(
+        template: ChatTemplate,
+        kind: ModelKind,
+        reasoning: ReasoningEffort,
+        tools: &[Value],
+    ) -> Option<Self> {
+        if template == ChatTemplate::MuseGlimmer {
+            let mut p = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty());
+            p.set_tools(tools);
+            Some(Self::Muse(p))
+        } else if kind == ModelKind::Qwen4 {
+            Some(Self::Qwen4 {
+                parser: Qwen4StreamParser::new(reasoning.is_enabled()),
+                next_id: 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn feed(&mut self, piece: &str) -> Vec<ChannelDelta> {
+        match self {
+            Self::Muse(p) => p.feed(piece),
+            Self::Qwen4 { parser, next_id } => {
+                let raw = parser.feed(piece);
+                qwen4_normalize_deltas(parser, next_id, raw)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Vec<ChannelDelta> {
+        match self {
+            Self::Muse(p) => p.finish(),
+            Self::Qwen4 { parser, next_id } => {
+                let raw = parser.finish();
+                qwen4_normalize_deltas(parser, next_id, raw)
+            }
+        }
     }
 }
 
@@ -725,12 +865,9 @@ fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
     (reasoning, content)
 }
 
-/// `--model-path`가 실모델(`.fitq`)을 가리키는지 여부.
+/// `--model-path`가 실모델(`.fitq` 파일 또는 `model.fitq`를 담은 디렉토리)을 가리키는지 여부.
 fn is_fitq_model_path(path: Option<&str>) -> bool {
-    path.map(Path::new)
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    path.and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq")).is_some()
 }
 
 fn backend_label(backend: ExecutionBackend) -> &'static str {
@@ -750,6 +887,7 @@ fn escape_prom_label(value: &str) -> String {
 fn model_id_for(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Muse => "muse-glimmer-1.5",
+        ModelKind::Qwen4 => "qwen4-35b-a3b",
     }
 }
 
@@ -833,6 +971,14 @@ async fn health(State(state): State<AppState>) -> Response {
         "stage": STAGE,
         "ready": ready,
         "model": state.model_id(),
+        "model_kind": state.inner.model_kind.arch_id(),
+        "ctx": state.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(state.inner.cfg.max_context),
+        "spec_decode": state.inner.spec_decode_active,
+        "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
+        "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
+        "qsa_budget": state.inner.qwen4_info.as_ref().map(|i| i.qsa_budget).unwrap_or(0),
+        "kv_dtype": state.inner.kv_dtype,
+        "prefix_cache": state.inner.prefix_cache_active,
         "version": env!("CARGO_PKG_VERSION"),
         "backend": state.backend_name(),
         "model_path": state.inner.cfg.model_path,
@@ -958,10 +1104,20 @@ fn image_part_url(part: &Value) -> Option<&str> {
 
 /// `content`를 (본문, 이미지)로 해석한다. 배열이면 텍스트/이미지 순서를 보존하며,
 /// 이미지 자리에는 `<|patch|>` 1개를 넣는다. 비전 미로드(`None`)에서 이미지가 오면 400.
+#[cfg(test)]
 fn parse_content(
     content: Option<&Value>,
     vision_max_tokens: Option<usize>,
     allow_images: bool,
+) -> Result<(String, Vec<ChatImage>), Response> {
+    parse_content_for_kind(content, vision_max_tokens, allow_images, ModelKind::Muse)
+}
+
+fn parse_content_for_kind(
+    content: Option<&Value>,
+    vision_max_tokens: Option<usize>,
+    allow_images: bool,
+    model_kind: ModelKind,
 ) -> Result<(String, Vec<ChatImage>), Response> {
     let strip = |s: &str| s.replace(ds_core::IMAGE_MARKER, "");
     let Some(Value::Array(parts)) = content else {
@@ -987,8 +1143,11 @@ fn parse_content(
             let url = image_part_url(part).ok_or_else(|| {
                 json_error(StatusCode::BAD_REQUEST, "image_url.url 누락")
             })?;
-            let img = ds_models::vision_input::load_image_url(url, max_tokens)
-                .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
+            let img = match model_kind {
+                ModelKind::Qwen4 => ds_models::vision_input::load_image_url_qwen4(url, max_tokens),
+                ModelKind::Muse => ds_models::vision_input::load_image_url(url, max_tokens),
+            }
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
             images.push(img);
             pieces.push(ds_core::IMAGE_MARKER.to_string());
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
@@ -1001,9 +1160,18 @@ fn parse_content(
     Ok((pieces.join(sep), images))
 }
 
+#[cfg(test)]
 fn parse_messages(
     req: &Value,
     vision_max_tokens: Option<usize>,
+) -> Result<Vec<ChatMessage>, Response> {
+    parse_messages_for_kind(req, vision_max_tokens, ModelKind::Muse)
+}
+
+fn parse_messages_for_kind(
+    req: &Value,
+    vision_max_tokens: Option<usize>,
+    model_kind: ModelKind,
 ) -> Result<Vec<ChatMessage>, Response> {
     let arr = req
         .get("messages")
@@ -1031,7 +1199,8 @@ fn parse_messages(
                 ))
             }
         };
-        let (text, images) = parse_content(msg.get("content"), vision_max_tokens, role == Role::User)?;
+        let (text, images) =
+            parse_content_for_kind(msg.get("content"), vision_max_tokens, role == Role::User, model_kind)?;
         let mut parsed = ChatMessage::new(role, text).with_images(images);
         parsed.tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
         parsed.tool_call_id = msg.get("tool_call_id").and_then(Value::as_str).map(str::to_string);
@@ -1107,7 +1276,21 @@ fn attach_ordered_tools(messages: &mut [ChatMessage], body: &[u8]) {
 /// `enable_thinking: true`만 지정된 경우 기본 `medium` 수준으로 활성화한다.
 /// 잘못된 타입/값은 400으로 거부한다.
 fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
-    let effort = match req.get("reasoning_effort") {
+    let kwargs = match req.get("chat_template_kwargs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "chat_template_kwargs는 객체여야 합니다",
+            ))
+        }
+    };
+    let effort_value = match req.get("reasoning_effort") {
+        Some(v) => Some(v),
+        None => kwargs.and_then(|m| m.get("reasoning_effort")),
+    };
+    let effort = match effort_value {
         None | Some(Value::Null) => ReasoningEffort::None,
         Some(Value::String(raw)) => ReasoningEffort::parse(raw).ok_or_else(|| {
             json_error(
@@ -1122,7 +1305,11 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
             ))
         }
     };
-    let enable_thinking = match req.get("enable_thinking") {
+    let enable_value = match req.get("enable_thinking") {
+        Some(v) => Some(v),
+        None => kwargs.and_then(|m| m.get("enable_thinking")),
+    };
+    let enable_thinking = match enable_value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(v)) => *v,
         Some(_) => {
@@ -1137,6 +1324,21 @@ fn parse_reasoning_effort(req: &Value) -> Result<ReasoningEffort, Response> {
     } else {
         effort
     })
+}
+
+/// 요청에 reasoning_effort/enable_thinking(또는 chat_template_kwargs)이 명시됐는지.
+fn reasoning_explicit(req: &Value) -> bool {
+    req.get("reasoning_effort").is_some_and(|v| !v.is_null())
+        || req
+            .get("enable_thinking")
+            .is_some_and(|v| !v.is_null())
+        || req
+            .get("chat_template_kwargs")
+            .and_then(Value::as_object)
+            .is_some_and(|m| {
+                m.get("reasoning_effort").is_some_and(|v| !v.is_null())
+                    || m.get("enable_thinking").is_some_and(|v| !v.is_null())
+            })
 }
 
 fn default_reasoning_effort() -> ReasoningEffort {
@@ -1272,11 +1474,178 @@ fn parse_sampler_config(req: &Value) -> Result<SamplerConfig, Response> {
     })
 }
 
+fn parse_penalties(req: &Value) -> Result<(f32, f32), Response> {
+    let repeat = parse_optional_finite_f32(req, "repeat_penalty", 1.0)?;
+    if repeat <= 0.0 {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "repeat_penalty는 0보다 큰 실수여야 합니다",
+        ));
+    }
+    let presence = parse_optional_finite_f32(req, "presence_penalty", 0.0)?;
+    Ok((repeat, presence))
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
+    let req = match parse_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(state.model_id())
+        .to_string();
+    let prompt = match req.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => return json_error(StatusCode::BAD_REQUEST, "prompt 문자열 누락"),
+    };
+    if prompt.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "prompt가 비어 있습니다");
+    }
+    let reasoning = ReasoningEffort::None;
+    let messages = vec![ChatMessage::user(prompt)];
+    let max_tokens = match parse_max_tokens(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let penalties = match parse_penalties(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = state.check_prompt_limit(&messages, reasoning) {
+        return resp;
+    }
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stops = match parse_stop(&req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let include_usage = req
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let id = format!("cmpl-{}", now_secs());
+    if stream {
+        let created = now_secs();
+        let delta_id = id.clone();
+        let delta_model = model.clone();
+        let delta_event = move |channel: OutputChannel, piece: &str| {
+            if channel == OutputChannel::Tool {
+                return Vec::new();
+            }
+            let payload = json!({
+                "id": &delta_id,
+                "object": "text_completion",
+                "created": created,
+                "model": &delta_model,
+                "choices": [{ "index": 0, "text": piece, "logprobs": null, "finish_reason": null }],
+            });
+            vec![Event::default().data(payload.to_string())]
+        };
+        let done_id = id;
+        let done_model = model;
+        let done_events = move |result: Result<CompletionStats, (StatusCode, String)>| match result {
+            Ok(stats) => {
+                let finish = if stats.reached_length { "length" } else { "stop" };
+                let mut done = json!({
+                    "id": &done_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": &done_model,
+                    "choices": [{ "index": 0, "text": "", "logprobs": null, "finish_reason": finish }],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens(&stats),
+                        "completion_tokens": stats.decode_toks,
+                        "total_tokens": prompt_tokens(&stats) + stats.decode_toks,
+                    },
+                    "ds_sm86": stats_json(&stats),
+                });
+                if !include_usage {
+                    done.as_object_mut().unwrap().remove("usage");
+                }
+                vec![Event::default().data(done.to_string()), Event::default().data("[DONE]")]
+            }
+            Err((_, message)) => {
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
+        };
+        return match spawn_streaming_response(
+            &state,
+            messages,
+            max_tokens,
+            sampler,
+            reasoning,
+            Vec::new(),
+            stops,
+            Arc::new(AtomicBool::new(false)),
+            penalties,
+            delta_event,
+            done_events,
+        )
+        .await
+        {
+            Ok(rx) => sse_response(rx),
+            Err(resp) => resp,
+        };
+    }
+    let stats = match state
+        .run_completion_guarded(messages, max_tokens, sampler, reasoning, stops.clone(), penalties)
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
+    let mut text = String::new();
+    if let Some(mut parser) = OutputParser::new(template, state.inner.model_kind, reasoning, &[]) {
+        let mut deltas = parser.feed(&stats.output);
+        deltas.extend(parser.finish());
+        for delta in deltas {
+            if delta.channel == OutputChannel::Content {
+                text.push_str(&delta.text);
+            }
+        }
+    } else {
+        text = stats.output.clone();
+    }
+    let mut filter = ContentStopFilter::new(stops);
+    let mut visible = filter.push(&text);
+    visible.push_str(&filter.finish());
+    let finish = if stats.reached_length { "length" } else { "stop" };
+    let input_tokens = prompt_tokens(&stats);
+    let output_tokens = stats.decode_toks;
+    Json(json!({
+        "id": id,
+        "object": "text_completion",
+        "created": now_secs(),
+        "model": model,
+        "choices": [{ "index": 0, "text": visible, "logprobs": null, "finish_reason": finish }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+        "ds_sm86": stats_json(&stats),
+    }))
+    .into_response()
 }
 
 async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Response {
@@ -1289,7 +1658,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1298,9 +1667,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let reasoning = if req.get("reasoning_effort").is_none_or(Value::is_null)
-        && req.get("enable_thinking").is_none_or(Value::is_null)
-    {
+    let reasoning = if !reasoning_explicit(&req) {
         default_reasoning_effort()
     } else {
         reasoning
@@ -1310,6 +1677,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Err(resp) => return resp,
     };
     let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let penalties = match parse_penalties(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1379,6 +1750,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
             Vec::new(),
             stops,
             stop_hit,
+            penalties,
             delta_event,
             done_events,
         )
@@ -1390,7 +1762,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     }
 
     let stats = match state
-        .run_completion_guarded(messages, max_tokens, sampler, reasoning, stops.clone())
+        .run_completion_guarded(messages, max_tokens, sampler, reasoning, stops.clone(), penalties)
         .await
     {
         Ok(v) => v,
@@ -1400,16 +1772,23 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     let mut reasoning_text = String::new();
     let mut answer = String::new();
     let mut calls = Vec::new();
-    if template == ChatTemplate::MuseGlimmer {
-        let mut parser = MuseGlimmerOutputParser::new(reasoning.is_enabled() || !tools.is_empty());
-        parser.set_tools(&tools);
-        let mut deltas = parser.feed(&stats.output); deltas.extend(parser.finish());
-        for delta in deltas { match delta.channel {
-            OutputChannel::Reasoning => reasoning_text.push_str(&delta.text),
-            OutputChannel::Content => answer.push_str(&delta.text),
-            OutputChannel::Tool => if let Ok(call) = serde_json::from_str::<Value>(&delta.text) { calls.push(call); },
-        }}
-    } else { answer = stats.output.clone(); }
+    if let Some(mut parser) = OutputParser::new(template, state.inner.model_kind, reasoning, &tools) {
+        let mut deltas = parser.feed(&stats.output);
+        deltas.extend(parser.finish());
+        for delta in deltas {
+            match delta.channel {
+                OutputChannel::Reasoning => reasoning_text.push_str(&delta.text),
+                OutputChannel::Content => answer.push_str(&delta.text),
+                OutputChannel::Tool => {
+                    if let Ok(call) = serde_json::from_str::<Value>(&delta.text) {
+                        calls.push(call);
+                    }
+                }
+            }
+        }
+    } else {
+        answer = stats.output.clone();
+    }
     let mut filter = ContentStopFilter::new(stops);
     let mut visible = filter.push(&answer); visible.push_str(&filter.finish());
     let finish = if !calls.is_empty() { "tool_calls" } else if filter.hit { "stop" } else if stats.reached_length { "length" } else { "stop" };
@@ -1449,7 +1828,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
-    let mut messages = match parse_messages(&req, state.inner.vision_max_tokens) {
+    let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1459,6 +1838,10 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         Err(resp) => return resp,
     };
     let sampler = match parse_sampler_config(&req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let penalties = match parse_penalties(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1544,6 +1927,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
             initial_events,
             Vec::new(),
             Arc::new(AtomicBool::new(false)),
+            penalties,
             delta_event,
             done_events,
         )
@@ -1555,7 +1939,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
     }
 
     let stats = match state
-        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None, Vec::new())
+        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None, Vec::new(), penalties)
         .await
     {
         Ok(v) => v,
@@ -1604,6 +1988,7 @@ fn app(state: AppState) -> Router {
         .route("/admin/events", get(admin_events))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
         .route("/v1/messages", post(anthropic_messages))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(cors))
@@ -1647,6 +2032,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
             "--config" => out.config = Some(take_value("--config")?),
             "--bind" => out.bind = Some(take_value("--bind")?),
             "--model-kind" => out.model_kind = Some(take_value("--model-kind")?),
+            "--model" => out.model_path = Some(take_value("--model")?),
             "--model-path" => out.model_path = Some(take_value("--model-path")?),
             "--drafter-path" => out.drafter_path = Some(take_value("--drafter-path")?),
             "--lego-kv" => out.lego_kv = Some(take_value("--lego-kv")?),
@@ -1675,7 +2061,10 @@ fn require_gpu_enabled(cli: &CliArgs) -> bool {
 fn parse_model_kind(raw: &str) -> Result<ModelKind, String> {
     match raw.to_ascii_lowercase().as_str() {
         "muse" | "muse-glimmer" => Ok(ModelKind::Muse),
-        other => Err(format!("지원하지 않는 --model-kind: {other} (muse)")),
+        "qwen4" | "qwen4-moe" | "qwen4-35b-a3b" => Ok(ModelKind::Qwen4),
+        other => Err(format!(
+            "지원하지 않는 --model-kind: {other} (muse|qwen4)"
+        )),
     }
 }
 
@@ -1686,6 +2075,93 @@ fn parse_lego_flag(raw: &str) -> Result<bool, String> {
         other => Err(format!(
             "지원하지 않는 --lego-kv: {other} (on|off)"
         )),
+    }
+}
+
+/// `.fitq` 파일 경로이거나 `default_name`(`model.fitq`/`drafter.fitq`)을 담은 디렉토리면
+/// 실제 `.fitq` 파일 경로를 돌려준다.
+fn resolve_fitq_file_path(path: &Path, default_name: &str) -> Option<std::path::PathBuf> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let candidate = path.join(default_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `FITQ` 컨테이너 헤더 앞부분(최대 64 KiB)의 `"model_type"` 값으로 모델 아키텍처를 1차 판별한다.
+///
+/// 폴더명·심볼릭 링크 이름이 바뀌어도 `model.fitq` 파일 내용만으로 Qwen4 / Muse를 정확히 분기한다.
+fn detect_model_kind_from_fitq_header(fitq_path: &Path) -> Option<ModelKind> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(fitq_path).ok()?;
+    let mut prefix = [0u8; 16];
+    f.read_exact(&mut prefix).ok()?;
+    if &prefix[0..4] != b"FITQ" {
+        return None;
+    }
+    let header_len = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
+    let read_len = header_len.min(65_536) as usize;
+    let mut buf = vec![0u8; read_len];
+    f.read_exact(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let idx = text.find("\"model_type\"")?;
+    let after = text[idx + "\"model_type\"".len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    let mt = after[..end].to_ascii_lowercase();
+    if mt.starts_with("qwen4") {
+        Some(ModelKind::Qwen4)
+    } else if mt.starts_with("muse") {
+        Some(ModelKind::Muse)
+    } else {
+        None
+    }
+}
+
+fn detect_model_kind(model_path: Option<&str>) -> ModelKind {
+    let Some(raw) = model_path.filter(|s| !s.trim().is_empty()) else {
+        return ModelKind::Muse;
+    };
+    let path = Path::new(raw);
+    // 1차(정본): 실제 FITQ 헤더의 `"model_type"` 필드로 폴더명 무관 정확 분기.
+    if let Some(fitq_path) = resolve_fitq_file_path(path, "model.fitq") {
+        if let Some(kind) = detect_model_kind_from_fitq_header(&fitq_path) {
+            return kind;
+        }
+    }
+    // 2차 폴백: config.json / meta.toml / 경로명.
+    let dir = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let mut is_qwen4 = raw.to_ascii_lowercase().contains("qwen4")
+        || dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase().contains("qwen4"))
+            .unwrap_or(false);
+    for name in ["config.json", "meta.toml"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            if text.to_ascii_lowercase().contains("qwen4") {
+                is_qwen4 = true;
+            }
+        }
+    }
+    if is_qwen4 {
+        ModelKind::Qwen4
+    } else {
+        ModelKind::Muse
     }
 }
 
@@ -1758,20 +2234,16 @@ fn load_engine(
     let fitq_target_path = cfg
         .model_path
         .as_deref()
-        .map(Path::new)
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("fitq"))
-                .unwrap_or(false)
-        });
+        .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"));
     let tokenizer = load_tokenizer(cfg)?;
-    if let Some(msg) = far_prefill_warning(
-        cfg.kv_resident,
-        env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
-        std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
-    ) {
-        eprintln!("{msg}");
+    if kind == ModelKind::Muse {
+        if let Some(msg) = far_prefill_warning(
+            cfg.kv_resident,
+            env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
+            std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
+        ) {
+            eprintln!("{msg}");
+        }
     }
     let pack = PackHeader {
         magic: *b"FITQFILE",
@@ -1789,6 +2261,37 @@ fn load_engine(
     let mut engine = InferenceEngine::load(kind, &pack, runtime, tokenizer)
         .map_err(|e| format!("추론 엔진 로드 실패: {e}"))?;
     engine.set_max_new_tokens(env_positive_usize("DS_DEFAULT_MAX_TOKENS", 8192));
+    if kind == ModelKind::Qwen4 {
+        if let Some(path) = cfg.model_path.as_deref().map(Path::new) {
+            let drafter_path = drafter_path
+                .map(str::to_string)
+                .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
+                .filter(|s| !s.trim().is_empty());
+            let drafter_path = drafter_path.as_deref().map(Path::new);
+            match engine.load_qwen4_weights(path, drafter_path) {
+                Ok(()) => {
+                    let info = engine.qwen4_runtime_info();
+                    eprintln!(
+                        "Qwen4 GPU 가중치 적재 완료: {} B (ctx={}, spec={}, adaptive={}, ko_alpha={})",
+                        engine.vram_weights_bytes(),
+                        info.as_ref().map(|i| i.ctx).unwrap_or(0),
+                        info.as_ref().is_some_and(|i| i.spec_decode),
+                        info.as_ref().is_some_and(|i| i.adaptive_spec),
+                        info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
+                    );
+                }
+                Err(err) => {
+                    if require_gpu {
+                        return Err(format!("--require-gpu: Qwen4 GPU 적재 실패: {err}"));
+                    }
+                    eprintln!(
+                        "Qwen4 GPU 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
+                    );
+                    engine.record_gpu_error(format!("Qwen4 GPU 적재 실패: {err}"));
+                }
+            }
+        }
+    }
     if require_gpu && engine.backend() != ExecutionBackend::CudaSm86 {
         return Err(format!(
             "--require-gpu: CUDA sm_86 백엔드를 사용할 수 없음: {}",
@@ -1797,7 +2300,7 @@ fn load_engine(
                 .unwrap_or("모델 종류가 CUDA 경로를 지원하지 않음")
         ));
     }
-    if let Some(target_path) = fitq_target_path {
+    if let Some(target_path) = fitq_target_path.as_deref() {
         if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
             let target = ds_core::FitqFile::open(target_path)
                 .map_err(|e| format!("FITQ 타깃 열기 실패({}): {e}", target_path.display()))?;
@@ -1807,10 +2310,14 @@ fn load_engine(
                 .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
                 .filter(|s| !s.trim().is_empty());
             let drafter = match drafter_path {
-                Some(dp) => Some(
-                    ds_core::FitqFile::open(&dp)
-                        .map_err(|e| format!("FITQ 드래프터 열기 실패({dp}): {e}"))?,
-                ),
+                Some(dp) => {
+                    let resolved = resolve_fitq_file_path(Path::new(&dp), "drafter.fitq")
+                        .unwrap_or_else(|| std::path::PathBuf::from(&dp));
+                    Some(
+                        ds_core::FitqFile::open(&resolved)
+                            .map_err(|e| format!("FITQ 드래프터 열기 실패({}): {e}", resolved.display()))?,
+                    )
+                }
                 None => None,
             };
             match engine.load_muse_fitq_weights(target, drafter) {
@@ -1861,7 +2368,7 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
 
 #[tokio::main]
@@ -1877,9 +2384,9 @@ async fn main() {
         println!("{USAGE}");
         return;
     }
-    // GPU 자동 감지 → 미지정 환경변수만 등급별 기본값으로 채운다(24GB+는 가용 VRAM에 따라 512K/256K 자동, 사용자 값 우선).
-    let _ = ds_cuda::gpu_profile::apply_from_env();
-    let cfg = match resolve_config(&cli) {
+    // 모델 종류를 먼저 확정한다(FITQ 헤더 기반). Muse 전용 gpu_profile은 Muse일 때만 적용해
+    // Qwen4 기동 시 Muse 전용 환경변수(DS_KV_RESIDENT/DS_DDTREE 등) 주입과 로그 혼선을 막는다.
+    let preview_cfg = match resolve_config(&cli) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -1894,7 +2401,19 @@ async fn main() {
                 std::process::exit(2);
             }
         },
-        None => ModelKind::Muse,
+        None => detect_model_kind(preview_cfg.model_path.as_deref()),
+    };
+    let cfg = if kind == ModelKind::Muse {
+        let _ = ds_cuda::gpu_profile::apply_from_env();
+        match resolve_config(&cli) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        preview_cfg
     };
     let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
     let drafter_override = cli
@@ -2421,6 +2940,15 @@ mod tests {
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:9999"));
         assert_eq!(cli.model_path.as_deref(), Some("models/muse.basalt"));
         assert_eq!(parse_model_kind("muse").unwrap(), ModelKind::Muse);
+        assert_eq!(parse_model_kind("qwen4").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("qwen4-moe").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("qwen4-35b-a3b").unwrap(), ModelKind::Qwen4);
+        assert_eq!(parse_model_kind("QWEN4").unwrap(), ModelKind::Qwen4);
+        assert_eq!(model_id_for(ModelKind::Qwen4), "qwen4-35b-a3b");
+        assert_eq!(
+            chat_template_for(ModelKind::Qwen4, &test_tokenizer()),
+            ds_core::ChatTemplate::ChatML
+        );
         assert!(parse_model_kind("other").is_err());
         assert!(!parse_lego_flag("off").unwrap());
         assert!(parse_lego_flag("maybe").is_err());
@@ -3054,5 +3582,56 @@ mod tests {
         assert!(far_prefill_warning(131_072, 131_072, Some("0")).is_none());
         assert!(far_prefill_warning(32_768, 131_072, Some("64")).is_none());
         assert!(far_prefill_warning(32_768, 131_072, None).is_none());
+    }
+
+    fn write_fake_fitq(path: &Path, header_json: &str) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"FITQ");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header_json.as_bytes());
+        std::fs::write(path, bytes).expect("가짜 FITQ 작성");
+    }
+
+    #[test]
+    fn detect_model_kind_reads_fitq_header_regardless_of_dir_name() {
+        let root = std::env::temp_dir().join(format!(
+            "ds_sm86_detect_kind_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let generic_qwen = root.join("my-custom-llm");
+        let misleading_muse = root.join("qwen4-alias-dir");
+        std::fs::create_dir_all(&generic_qwen).unwrap();
+        std::fs::create_dir_all(&misleading_muse).unwrap();
+
+        let q_fitq = generic_qwen.join("model.fitq");
+        write_fake_fitq(&q_fitq, r#"{"format":"FITQ","meta":{"model":{"model_type":"qwen4_moe"}}}"#);
+        let m_fitq = misleading_muse.join("model.fitq");
+        write_fake_fitq(&m_fitq, r#"{"format":"FITQ","meta":{"model":{"model_type":"muse_glimmer"}}}"#);
+
+        // 폴더명에 qwen4가 없어도 헤더에서 Qwen4로 정확 분기
+        assert_eq!(detect_model_kind(generic_qwen.to_str()), ModelKind::Qwen4);
+        assert_eq!(detect_model_kind(q_fitq.to_str()), ModelKind::Qwen4);
+        // 폴더명에 qwen4가 있어도 헤더가 muse_glimmer면 Muse로 정확 분기
+        assert_eq!(detect_model_kind(misleading_muse.to_str()), ModelKind::Muse);
+        assert_eq!(detect_model_kind(m_fitq.to_str()), ModelKind::Muse);
+        // 디렉토리·파일 모두 FITQ 파일 경로 해석
+        assert_eq!(resolve_fitq_file_path(&misleading_muse, "model.fitq"), Some(m_fitq.clone()));
+        assert_eq!(resolve_fitq_file_path(&m_fitq, "model.fitq"), Some(m_fitq));
+        assert!(is_fitq_model_path(misleading_muse.to_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn health_reports_accurate_kv_dtype_and_prefix_cache_for_muse() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        let res = request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        let body: Value = serde_json::from_str(res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model_kind"], "Muse");
+        assert_eq!(body["kv_dtype"], "fp16");
+        assert_eq!(body["prefix_cache"], true);
     }
 }

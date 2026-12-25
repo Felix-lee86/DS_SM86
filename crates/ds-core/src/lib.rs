@@ -12,6 +12,7 @@ pub mod error;
 pub mod lego_kv;
 pub mod meta;
 pub mod ordered_json;
+pub mod qwen4_chat;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;
@@ -36,12 +37,18 @@ pub use lego_kv::{
 };
 pub use meta::PackHeader;
 pub use sampler::{
-    filtered_probs_f32, sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier,
-    VerifyResult,
+    filtered_probs_f32, filtered_probs_sparse, proposal_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
+    SparseRejection, Sampler, SamplerConfig, SamplerRng, SparseDist, SparseDistError,
+    SpeculativeVerifier, VerifyResult,
 };
 pub use chat_template::{
     eot_is_invalid_turn_end, last_message_recipient, ChannelDelta, MuseGlimmerOutputParser,
     OutputChannel, ReasoningEffort,
+};
+pub use qwen4_chat::{
+    parse_qwen4_tool_calls, qwen4_effort_str, render_qwen4_chat, Qwen4ChatOptions, Qwen4StreamParser,
+    Qwen4ToolCall, QWEN4_THINK_CLOSE_ID, QWEN4_THINK_OPEN_ID, QWEN4_TOOL_CALL_CLOSE_ID,
+    QWEN4_TOOL_CALL_OPEN_ID,
 };
 pub use tokenizer::{
     ChatImage, ChatMessage, IMAGE_MARKER, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, ChatTemplate, Role, TokenStreamDecoder, Tokenizer, Utf8StreamDecoder,
