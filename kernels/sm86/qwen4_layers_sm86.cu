@@ -390,10 +390,12 @@ qwen4_hc_norm_h2048_m8_f32(float* __restrict__ res, const float* __restrict__ pe
     *reinterpret_cast<float4*>(&sm[p1]) = v1;
     __syncwarp();
     const float w = 2.0f * q4c_sigmoid(pend_inj[s] / 4.0f);
-    float pb[8];
-    q4c_ld8(&sm[local_e], pb);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) x[i] = fmaf(pb[i], w, x[i]);
+    const float4 pa = *reinterpret_cast<const float4*>(&sm[local_e]);
+    const float4 pb = *reinterpret_cast<const float4*>(&sm[local_e + 4]);
+    x[0] = fmaf(pa.x, w, x[0]); x[1] = fmaf(pa.y, w, x[1]);
+    x[2] = fmaf(pa.z, w, x[2]); x[3] = fmaf(pa.w, w, x[3]);
+    x[4] = fmaf(pb.x, w, x[4]); x[5] = fmaf(pb.y, w, x[5]);
+    x[6] = fmaf(pb.z, w, x[6]); x[7] = fmaf(pb.w, w, x[7]);
     q4c_st8(res + local_e, x);
   }
   float ss = 0.f;
