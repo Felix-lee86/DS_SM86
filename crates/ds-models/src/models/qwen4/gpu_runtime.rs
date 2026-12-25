@@ -785,9 +785,11 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
         dr.draft_run(true)
             .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        let _t_topk = Instant::now();
         let draft_rows = dr
             .draft_topk(k_top, inv_t)
             .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
+        let draft_topk_ms = _t_topk.elapsed().as_secs_f64() * 1000.0;
         if draft_rows.len() != (VERIFY_M - 1) {
             return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
         }
@@ -856,10 +858,14 @@ impl Qwen4GpuRuntime {
                 )
                 .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
         }
+        let _t_topk2 = Instant::now();
         let target_rows = self
             .exec
             .extract_verify_topk(VERIFY_M, k_top, inv_t)
             .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?;
+        if self.spec_log && st.log_rounds < 2 {
+            eprintln!("[qwen4-topk-timing] k={} draft_ms={:.2} target_ms={:.2} {}", k_top, draft_topk_ms, _t_topk2.elapsed().as_secs_f64()*1000.0, debug_topk_row(&target_rows[0], &cfg));
+        }
 
         let mut accepted = 0usize;
         let mut correction: Option<u32> = None;
@@ -1044,15 +1050,17 @@ fn debug_topk_row(row: &ds_cuda::qwen4_sampling::TopkRow, cfg: &SamplerConfig) -
     let mut ids: Vec<u32> = row.cands.iter().map(|x| x.0).collect();
     ids.sort_unstable();
     let uniq = ids.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+    let dups = vals.windows(2).filter(|w| w[0] == w[1]).count();
     format!(
-        "max={} lse={} total={:.6} cand_sum={:.6} ratio={:.6} top={:?} uniq={}",
+        "max={} lse={} total={:.6} cand_sum={:.6} ratio={:.6} top={:?} uniq={} dups={}",
         row.max_logit,
         row.lse_scaled,
         total,
         wsum,
         if total > 0.0 { wsum / total } else { 0.0 },
         &vals[..vals.len().min(4)],
-        uniq
+        uniq,
+        dups
     )
 }
 
