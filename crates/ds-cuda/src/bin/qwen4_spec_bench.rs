@@ -540,6 +540,7 @@ struct TreeNode {
     tok: u32,
     depth: usize, // 0 = root, 1..7 = 1차 드래프트 p=0..6
     parent: isize,
+    #[allow(dead_code)]
     logp: f64,
 }
 
