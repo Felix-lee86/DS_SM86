@@ -2932,3 +2932,128 @@ Q4_MOE_TC_M16_KERNEL(gu, true, 4)
 Q4_MOE_TC_M16_KERNEL(dn, false, 2)
 Q4_MOE_TC_M16_KERNEL(dn, false, 4)
 
+// ═════════════════════════════════════════════════════════════════════════════
+// Step 3B: Dense Packed 40층 Tensor Core M≤8 GEMV (t2..t6, mma.m16n8k16 + hi/lo + -frac·Σx)
+// 기존 스칼라 t{4,5,6}_w{8,16}_m8(2.11 ms/rnd, 11.3 GFLOP 연산 병목) → Tensor Core 2타일(32행/블록)!
+// grid = (N/32, 1, 1), block = NW*32 (N>=4096: NW=4, N<4096: NW=8).
+// ═════════════════════════════════════════════════════════════════════════════
+
+template <int T, int NW>
+__device__ __forceinline__ void q4_dense_tc_body(const float* __restrict__ x, const uint32_t* __restrict__ streams,
+                                                 const __half* __restrict__ s_row, float* __restrict__ y, int N, int K,
+                                                 int M, float unit) {
+  constexpr int TILES = 2;
+  typedef Q4Tier<T> TR;
+  __shared__ float red[NW * 32 * TILES * 4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  const int tc = K >> 4;
+  const Q4Step sa = q4_make_step<T>(lane);
+  const Q4Step sb = q4_make_step<T>(lane + 32);
+  const __half2 subh = __float2half2_rn((float)(1024 + TR::CFL));
+  const uint32_t sub2 = *reinterpret_cast<const uint32_t*>(&subh);
+  const float frac = TR::FRAC;
+  float acc[TILES][4];
+#pragma unroll
+  for (int r = 0; r < TILES; ++r) {
+    acc[r][0] = 0.f;
+    acc[r][1] = 0.f;
+    acc[r][2] = 0.f;
+    acc[r][3] = 0.f;
+  }
+  float xs = 0.f;
+  const int tile0 = (int)blockIdx.x * TILES;
+  const bool active_g = g < M;
+  const float* xg = x + (size_t)g * K;
+  for (int j = warp; j < tc; j += NW) {
+    float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (active_g) xv = __ldg(reinterpret_cast<const float4*>(xg + (size_t)j * 16 + 4 * t));
+    xs += (xv.x + xv.y) + (xv.z + xv.w);
+#if Q4_TC_LO
+    uint32_t bh0, bh1, bl0, bl1;
+    q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
+#else
+    uint32_t bh0, bh1;
+    q4_tc_h4(xv, bh0, bh1);
+#endif
+#pragma unroll
+    for (int r = 0; r < TILES; ++r) {
+      const uint32_t* tile = streams + ((size_t)(tile0 + r) * tc + j) * TR::W;
+      const uint32_t ra = q4_decode_step<T>(tile, sa);
+      const uint32_t rb = q4_decode_step<T>(tile, sb);
+      const uint32_t a0 = q4_tc_pair_f16(ra, 0x5140u, sub2);
+      const uint32_t a1 = q4_tc_pair_f16(rb, 0x5140u, sub2);
+      const uint32_t a2 = q4_tc_pair_f16(ra, 0x5342u, sub2);
+      const uint32_t a3 = q4_tc_pair_f16(rb, 0x5342u, sub2);
+      q4_tc_mma(acc[r], a0, a1, a2, a3, bh0, bh1);
+#if Q4_TC_LO
+      q4_tc_mma(acc[r], a0, a1, a2, a3, bl0, bl1);
+#endif
+    }
+  }
+  xs += __shfl_xor_sync(0xffffffffu, xs, 1);
+  xs += __shfl_xor_sync(0xffffffffu, xs, 2);
+  const int n0 = 2 * t, n1 = n0 + 1;
+  const float xs0 = __shfl_sync(0xffffffffu, xs, n0 * 4);
+  const float xs1 = __shfl_sync(0xffffffffu, xs, n1 * 4);
+#pragma unroll
+  for (int r = 0; r < TILES; ++r) {
+    acc[r][0] = fmaf(-frac, xs0, acc[r][0]);
+    acc[r][1] = fmaf(-frac, xs1, acc[r][1]);
+    acc[r][2] = fmaf(-frac, xs0, acc[r][2]);
+    acc[r][3] = fmaf(-frac, xs1, acc[r][3]);
+  }
+  if (warp > 0) {
+#pragma unroll
+    for (int r = 0; r < TILES; ++r) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) red[((warp * 32 + lane) * TILES + r) * 4 + i] = acc[r][i];
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int w = 1; w < NW; ++w) {
+#pragma unroll
+      for (int r = 0; r < TILES; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[r][i] += red[((w * 32 + lane) * TILES + r) * 4 + i];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < TILES; ++r) {
+      const int ra_ = (tile0 + r) * 16 + g, rb_ = ra_ + 8;
+      if (ra_ < N) {
+        const float sa_ = unit * __half2float(__ldg(s_row + ra_));
+        const float sb_ = unit * __half2float(__ldg(s_row + rb_));
+        if (n0 < M) {
+          y[(size_t)n0 * N + ra_] = acc[r][0] * sa_;
+          y[(size_t)n0 * N + rb_] = acc[r][2] * sb_;
+        }
+        if (n1 < M) {
+          y[(size_t)n1 * N + ra_] = acc[r][1] * sa_;
+          y[(size_t)n1 * N + rb_] = acc[r][3] * sb_;
+        }
+      }
+    }
+  }
+}
+
+#define Q4_DENSE_TC_KERNEL(NAME, T, NW)                                                                        \
+  extern "C" __global__ void __launch_bounds__((NW) * 32)                                                      \
+      qwen4_fitq_gemv_tc_##NAME##_w##NW##_m8(const float* __restrict__ x, const uint32_t* __restrict__ streams, \
+                                             const __half* __restrict__ s_row, float* __restrict__ y, int N,    \
+                                             int K, int M, float unit) {                                        \
+    q4_dense_tc_body<T, NW>(x, streams, s_row, y, N, K, M, unit);                                              \
+  }
+#define Q4_DENSE_TC_TIER(NAME, T) \
+  Q4_DENSE_TC_KERNEL(NAME, T, 4)  \
+  Q4_DENSE_TC_KERNEL(NAME, T, 8)
+Q4_DENSE_TC_TIER(t2, 0)
+Q4_DENSE_TC_TIER(t2p5, 1)
+Q4_DENSE_TC_TIER(t3, 2)
+Q4_DENSE_TC_TIER(t3p5, 3)
+Q4_DENSE_TC_TIER(t4, 4)
+Q4_DENSE_TC_TIER(t5, 5)
+Q4_DENSE_TC_TIER(t6, 6)
+
