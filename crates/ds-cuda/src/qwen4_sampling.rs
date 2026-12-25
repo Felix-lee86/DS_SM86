@@ -13,8 +13,9 @@ use crate::qwen4_gpu_exec::{dev_alloc, kargs, Qwen4Exec, VOCAB};
 pub const TOPK_MAX_K: usize = 256;
 /// 한 번에 추출하는 최대 행 수(검증창 M=8 및 Phase B 트리 검증창 M=16).
 pub const TOPK_MAX_ROWS: usize = 16;
-/// 어휘 분할 블록 수(로컬 Top-K 파티션).
+/// 어휘 분할 블록 수(로컬 Top-K 파티션: 범용 16 / 고속 1-pass K≤64는 64).
 const TOPK_BLOCKS: usize = 16;
+const TOPK_FAST_BLOCKS: usize = 64;
 
 /// 상위-K 추출/페널티용 고정 VRAM 버퍼 주소 묶음.
 pub struct SamplingScratch<'d> {
@@ -56,8 +57,8 @@ impl<'d> SamplingScratch<'d> {
             pen_extra: a(288 * 4)?,
             local_val: a(TOPK_MAX_ROWS * TOPK_BLOCKS * TOPK_MAX_K * 4)?,
             local_idx: a(TOPK_MAX_ROWS * TOPK_BLOCKS * TOPK_MAX_K * 4)?,
-            block_max: a(TOPK_MAX_ROWS * TOPK_BLOCKS * 4)?,
-            block_sum: a(TOPK_MAX_ROWS * TOPK_BLOCKS * 8)?,
+            block_max: a(TOPK_MAX_ROWS * TOPK_FAST_BLOCKS * 4)?,
+            block_sum: a(TOPK_MAX_ROWS * TOPK_FAST_BLOCKS * 8)?,
             pin_stats: RefCell::new(pin_stats),
             pin_val: RefCell::new(pin_val),
             pin_idx: RefCell::new(pin_idx),
@@ -93,18 +94,22 @@ impl<'d> Qwen4Exec<'d> {
         let s = &self.smp;
         let (bm, bs) = (s.block_max, s.block_sum);
         let (lval, lidx) = (s.local_val, s.local_idx);
+        let use_fast = k <= 64 && VOCAB <= TOPK_FAST_BLOCKS * 256 * 16;
+        let nblocks = if use_fast { TOPK_FAST_BLOCKS } else { TOPK_BLOCKS };
+        let local_kernel = if use_fast { "qwen4_topk_local_fast_f32" } else { "qwen4_topk_local_f32" };
         let mut p = kargs![logits, rows_i, vocab_i, k_i, inv_temp, lval, lidx, bm, bs];
         unsafe {
             self.lay.launch(
-                "qwen4_topk_local_f32",
-                [TOPK_BLOCKS as u32, rows as u32, 1],
+                local_kernel,
+                [nblocks as u32, rows as u32, 1],
                 256,
                 0,
                 &self.stream,
                 &mut p,
             )?;
         }
-        let mut p = kargs![rows_i, k_i, inv_temp, lval, lidx, bm, bs, val, idx, stats];
+        let nb_i = nblocks as i32;
+        let mut p = kargs![rows_i, nb_i, k_i, inv_temp, lval, lidx, bm, bs, val, idx, stats];
         unsafe {
             self.lay.launch(
                 "qwen4_topk_final_f32",

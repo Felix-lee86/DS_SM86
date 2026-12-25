@@ -90,6 +90,8 @@ pub(crate) struct Bufs8 {
     gdn_cache: u64,
     /// plain8 split-K(HC down [256,8192]) 부분합 [8][MM][256] f32.
     p8_part: u64,
+    /// KO-Gate rank-1 스칼라 `vh[MM]` f32 (`lm_head + KO-Gate` 융합용).
+    kg_vh: u64,
 }
 
 pub(crate) struct VerifyState<'d> {
@@ -104,6 +106,8 @@ pub(crate) struct VerifyState<'d> {
     taps_on: Cell<bool>,
     /// true면 `enqueue_m`이 lm_head·argmax(`head_m`)를 생략한다(프리필 중간 창: 로짓 불필요).
     skip_head: Cell<bool>,
+    /// true면 `head_m`이 argmax 2커널(7.95 MB 스캔)을 생략한다(T>0 샘플링 라운드 전용).
+    skip_argmax: Cell<bool>,
     n_gdn: usize,
 }
 
@@ -167,6 +171,7 @@ impl<'d> VerifyState<'d> {
             taps: a(f(TAP_STRIDE))?,
             gdn_cache: a(n_gdn * MM * 32 * GDN_CACHE_ROW * 4)?,
             p8_part: a(8 * MM * 256 * 4)?,
+            kg_vh: a(MM * 4)?,
         };
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
@@ -184,6 +189,7 @@ impl<'d> VerifyState<'d> {
             pinned_out: RefCell::new(drv.mem_host_alloc(4 * MM).map_err(|e| e.to_string())?),
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
+            skip_argmax: Cell::new(false),
             n_gdn,
         })
     }
@@ -524,16 +530,45 @@ impl<'d> Qwen4Exec<'d> {
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
-        self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
-        if alpha != 0.0 {
-            let kg = self.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
-            let (h, vv, u, lg, hid, voc, rk) =
-                (v.hfin, kg.v.as_raw(), kg.u.as_raw(), v.logits, kg.hidden as i32, kg.vocab as i32, kg.rank as i32);
-            let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
+        let fused_kg = alpha != 0.0
+            && matches!(lm.kind, LinearKind::Plain8)
+            && lm.n % 64 == 0
+            && lm.k % 1024 == 0
+            && m <= MM
+            && self.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1);
+        if fused_kg {
+            let kg = self.w.ko_gate.as_ref().unwrap();
+            let (h, vv, vh, hid) = (v.hfin, kg.v.as_raw(), v.kg_vh, kg.hidden as i32);
+            let mut p = kargs![h, vv, vh, hid, alpha];
+            unsafe { self.fit.launch("qwen4_ko_gate_vh_f32", [m as u32, 1, 1], 256, 0, &self.stream, &mut p)? };
+            let (xr, data, s_row, lg, kgu, ni, ki, mi) =
+                (v.hrot, lm.data, lm.s_row, v.logits, kg.u.as_raw(), lm.n as i32, lm.k as i32, m as i32);
+            let mut p = kargs![xr, data, s_row, lg, vh, kgu, ni, ki, mi];
             unsafe {
-                self.fit.launch("qwen4_apply_ko_gate_f32", [VOCAB.div_ceil(256) as u32, m as u32, 1], 256, 0, &self.stream, &mut p)?
+                self.fit.launch(
+                    "qwen4_fitq_gemv_plain8_tc_t4k1_s1024_kg_m8",
+                    [(lm.n / 64) as u32, 1, 1],
+                    128,
+                    0,
+                    &self.stream,
+                    &mut p,
+                )?
             };
+        } else {
+            self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
+            if alpha != 0.0 {
+                let kg = self.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
+                let (h, vv, u, lg, hid, voc, rk) =
+                    (v.hfin, kg.v.as_raw(), kg.u.as_raw(), v.logits, kg.hidden as i32, kg.vocab as i32, kg.rank as i32);
+                let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
+                unsafe {
+                    self.fit.launch("qwen4_apply_ko_gate_f32", [VOCAB.div_ceil(256) as u32, m as u32, 1], 256, 0, &self.stream, &mut p)?
+                };
+            }
+        }
+        if self.v8.skip_argmax.get() {
+            return Ok(());
         }
         let (lg, pv, pidx, nt, n) = (v.logits, v.part_val, v.part_idx, v.next_tok, VOCAB as i32);
         let mut p = kargs![lg, n, pv, pidx];
@@ -756,6 +791,26 @@ impl<'d> Qwen4Exec<'d> {
         gr[&key].launch(&self.stream).map_err(s)
     }
 
+    /// T>0 샘플링 검증창: 불필요한 argmax 2커널(7.95 MB 스캔) 없이 로짓까지만 계산한다(캐시 키 `m + 128`).
+    pub fn verify_graph_noargmax(&self, tokens: &[u32], pos: usize, m: usize) -> Result<(), String> {
+        self.upload_inputs_m(tokens, pos, m)?;
+        let key = m + 128;
+        if !self.v8.graphs.borrow().contains_key(&key) {
+            self.synchronize()?;
+            self.v8.skip_argmax.set(true);
+            self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
+            let r = self.enqueue_m(m, None);
+            let g = self.stream.end_capture().map_err(s);
+            self.v8.skip_argmax.set(false);
+            let g = g?;
+            r?;
+            let exec = g.instantiate(0).map_err(s)?;
+            self.v8.graphs.borrow_mut().insert(key, exec);
+        }
+        let gr = self.v8.graphs.borrow();
+        gr[&key].launch(&self.stream).map_err(s)
+    }
+
     /// 방금 실행한 창의 **전체 m행**을 수락한 것으로 GDN 상태를 전진시킨다(메타 수락 길이 = m 기본값 사용, H2D·동기화 없음).
     pub fn commit_window_all(&self) -> Result<(), String> {
         let vs = &self.v8;
@@ -773,6 +828,26 @@ impl<'d> Qwen4Exec<'d> {
         let (sa, cache, ki, ng) = (self.b.gdn_s, vs.b.gdn_cache, k as i32, vs.n_gdn as u32);
         let mut p = kargs![sa, cache, ki];
         unsafe { self.lay.launch("qwen4_gdn_replay_k_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
+    }
+
+    /// `commit_accepted(k)`를 보조 스트림(`side`)에서 비동기 실행해 `dr.ctx_run`과 병렬 겹침(-0.16 ms/rnd).
+    /// 다음 타깃 검증 전에 반드시 [`Self::wait_side`]로 합류해야 한다.
+    pub fn commit_accepted_on_side(&self, k: usize) -> Result<(), String> {
+        if k > MM {
+            return Err(format!("수락 길이 {k} > {MM}"));
+        }
+        self.ev_fork.record(&self.stream).map_err(s)?;
+        self.side.wait_event(&self.ev_fork).map_err(s)?;
+        let vs = &self.v8;
+        let (sa, cache, ki, ng) = (self.b.gdn_s, vs.b.gdn_cache, k as i32, vs.n_gdn as u32);
+        let mut p = kargs![sa, cache, ki];
+        unsafe { self.lay.launch("qwen4_gdn_replay_k_f32", [32, ng, 1], 256, 0, &self.side, &mut p)? };
+        self.ev_join.record(&self.side).map_err(s)
+    }
+
+    /// [`Self::commit_accepted_on_side`] 작업을 메인 스트림에 합류시킨다(GPU 측 비동기 대기).
+    pub fn wait_side(&self) -> Result<(), String> {
+        self.stream.wait_event(&self.ev_join).map_err(s)
     }
 
     /// 검증창 argmax 토큰 M개를 읽는다(4·M B D2H).

@@ -597,8 +597,9 @@ __device__ __forceinline__ uint32_t q4d_u8x2_f16(uint32_t w, uint32_t sel) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-template <int KW>
-__device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
+template <int KW, bool FUSE_KG = false>
+__device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P, const float* __restrict__ kg_vh = nullptr,
+                                                 const float* __restrict__ kg_u = nullptr) {
   constexpr int SS = 1024 / KW;  // 워프당 한 반복의 K 폭
   constexpr int TILES = 4 / KW;  // 블록당 행 타일 수
   __shared__ __align__(16) __half xh[8][Q4D_XS];
@@ -725,19 +726,38 @@ __device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
     const int ra = row0 + g, rb = row0 + g + 8;
     const float sa = __half2float(__ldg(mat.s + ra)), sb = __half2float(__ldg(mat.s + rb));
     const int n0 = 2 * t, n1 = 2 * t + 1;
-    if (n0 < M) {
-      mat.y[(size_t)n0 * N + ra] = acc[0] * sa;
-      mat.y[(size_t)n0 * N + rb] = acc[2] * sb;
-    }
-    if (n1 < M) {
-      mat.y[(size_t)n1 * N + ra] = acc[1] * sa;
-      mat.y[(size_t)n1 * N + rb] = acc[3] * sb;
+    if constexpr (FUSE_KG) {
+      const float uA = __ldg(kg_u + ra), uB = __ldg(kg_u + rb);
+      if (n0 < M) {
+        const float vh0 = __ldg(kg_vh + n0);
+        mat.y[(size_t)n0 * N + ra] = fmaf(vh0, uA, acc[0] * sa);
+        mat.y[(size_t)n0 * N + rb] = fmaf(vh0, uB, acc[2] * sb);
+      }
+      if (n1 < M) {
+        const float vh1 = __ldg(kg_vh + n1);
+        mat.y[(size_t)n1 * N + ra] = fmaf(vh1, uA, acc[1] * sa);
+        mat.y[(size_t)n1 * N + rb] = fmaf(vh1, uB, acc[3] * sb);
+      }
+    } else {
+      if (n0 < M) {
+        mat.y[(size_t)n0 * N + ra] = acc[0] * sa;
+        mat.y[(size_t)n0 * N + rb] = acc[2] * sb;
+      }
+      if (n1 < M) {
+        mat.y[(size_t)n1 * N + ra] = acc[1] * sa;
+        mat.y[(size_t)n1 * N + rb] = acc[3] * sb;
+      }
     }
   }
 }
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_dflash2_gemv_tc_kw1(const __grid_constant__ Q4DMats P) {
   q4d_gemv_tc_body<1>(P);
+}
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_dflash2_gemv_tc_kw1_kg(const __grid_constant__ Q4DMats P, const float* __restrict__ kg_vh,
+                             const float* __restrict__ kg_u) {
+  q4d_gemv_tc_body<1, true>(P, kg_vh, kg_u);
 }
 extern "C" __global__ void __launch_bounds__(128) qwen4_dflash2_gemv_tc_kw2(const __grid_constant__ Q4DMats P) {
   q4d_gemv_tc_body<2>(P);

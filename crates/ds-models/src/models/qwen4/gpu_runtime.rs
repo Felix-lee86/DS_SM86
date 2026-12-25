@@ -403,7 +403,9 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
-        let cond_sample = env_flag("Q4D_COND_SAMPLE");
+        let cond_sample = std::env::var("Q4D_COND_SAMPLE").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        });
         let cond_beta = env_f64("Q4D_COND_BETA", 0.6) as f32;
         let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
@@ -1203,9 +1205,9 @@ impl Qwen4GpuRuntime {
             return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
         }
         let root = st.root;
-        // Suffix 매칭(≥4-gram, 쿨다운 0): 드래프터 실행 생략(-2.0 ms/rnd)
+        // Suffix 매칭(≥8-gram, 쿨다운 0): 확실한 반복 구간에서만 드래프터 실행 생략(-2.0 ms/rnd)
         let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
-            suffix_draft_m8(&st.seq[..=pos], 4)
+            suffix_draft_m8(&st.seq[..=pos], 8)
         } else {
             None
         };
@@ -1244,8 +1246,9 @@ impl Qwen4GpuRuntime {
             return Err(format!("검증 수락 길이 오류: {k}"));
         }
         let bonus = g[k - 1];
+        // GDN 롤백 커밋(side 스트림) ∥ 드래프터 탭 복사·컨텍스트 갱신(main 스트림) 병렬 겹침(-0.16 ms/rnd)
         self.exec
-            .commit_accepted(k)
+            .commit_accepted_on_side(k)
             .map_err(|e| format!("Qwen4 GDN 수락 커밋 실패: {e}"))?;
         dr.stage_taps_from_exec()
             .map_err(|e| format!("Qwen4 드래프터 수락 탭 복사 실패: {e}"))?;
@@ -1253,6 +1256,9 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        self.exec
+            .wait_side()
+            .map_err(|e| format!("Qwen4 GDN 커밋 합류 실패: {e}"))?;
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -1268,7 +1274,7 @@ impl Qwen4GpuRuntime {
         }
         let next_is_suffix = self.use_suffix
             && st.suffix_cooldown == 0
-            && suffix_draft_m8(&st.seq[..=pos + k], 4).is_some();
+            && suffix_draft_m8(&st.seq[..=pos + k], 8).is_some();
         if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
             dr.draft_run(true)
                 .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
@@ -1305,9 +1311,9 @@ impl Qwen4GpuRuntime {
         }
         let inv_t = 1.0f32 / cfg.temperature;
         let root = st.root;
-        // T>0 Suffix 매칭(≥5-gram): 타깃과 독립인 결정론적 제안 → 타깃 직접 샘플링(y ~ p, y == s_i)으로 100% 수학적 무손실!
+        // T>0 Suffix 매칭(≥10-gram): 타깃과 독립인 결정론적 제안 → 타깃 직접 샘플링(y ~ p, y == s_i)으로 100% 수학적 무손실!
         let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
-            suffix_draft_m8(&st.seq[..=pos], 5)
+            suffix_draft_m8(&st.seq[..=pos], 10)
         } else {
             None
         };
@@ -1365,7 +1371,7 @@ impl Qwen4GpuRuntime {
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window);
         self.exec
-            .verify_graph(&st.seq, pos, VERIFY_M)
+            .verify_graph_noargmax(&st.seq, pos, VERIFY_M)
             .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
 
         if st.penalties.active() {
@@ -1460,8 +1466,9 @@ impl Qwen4GpuRuntime {
         if !(1..=VERIFY_M).contains(&k) {
             return Err(format!("검증 수락 길이 오류: {k}"));
         }
+        // GDN 롤백 커밋(side 스트림) ∥ 드래프터 탭 복사·컨텍스트 갱신(main 스트림) 병렬 겹침(-0.16 ms/rnd)
         self.exec
-            .commit_accepted(k)
+            .commit_accepted_on_side(k)
             .map_err(|e| format!("Qwen4 GDN 수락 커밋 실패: {e}"))?;
         dr.stage_taps_from_exec()
             .map_err(|e| format!("Qwen4 드래프터 수락 탭 복사 실패: {e}"))?;
@@ -1469,6 +1476,9 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        self.exec
+            .wait_side()
+            .map_err(|e| format!("Qwen4 GDN 커밋 합류 실패: {e}"))?;
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -1487,7 +1497,7 @@ impl Qwen4GpuRuntime {
         }
         let next_is_suffix = self.use_suffix
             && st.suffix_cooldown == 0
-            && suffix_draft_m8(&st.seq[..=pos + k], 5).is_some();
+            && suffix_draft_m8(&st.seq[..=pos + k], 10).is_some();
         if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
             dr.draft_run(true)
                 .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;

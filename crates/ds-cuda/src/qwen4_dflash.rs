@@ -105,6 +105,7 @@ struct DfBufs {
     ring_k: u64,
     ring_v: u64,
     dbg: u64,
+    kg_vh: u64,
 }
 
 /// 호스트가 읽는 드래프트 한 번의 결과.
@@ -296,6 +297,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             ring_k: a(ring)?,
             ring_v: a(ring)?,
             dbg: a(f(DF_LAYERS * 8 * DF_H))?,
+            kg_vh: a(32)?,
         };
         // 마스크 임베딩 7행(타깃 임베딩, 한 번만)
         let me = ex.w.host.embed_row(DF_MASK_ID as usize)?;
@@ -486,32 +488,55 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             let mut p = kargs![x, sg, y];
             unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, 7, 1], 256, 0, st, &mut p)? };
         }
-        self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
         let hn1 = b.hn + (DF_H * 4) as u64;
-        // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용해 KO-Gate 활성 시 수락률 저하를 방지한다.
+        // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용(rank-1이면 lm_head 커널 내 1방 융합: apply_ko_gate 7 MB R+W 제거!).
         let alpha = self.ex.alpha.get();
-        if alpha != 0.0 {
-            if let Some(kg) = self.ex.w.ko_gate.as_ref() {
-                let (h, vv, u, lg, hid, voc, rk) = (
-                    hn1,
-                    kg.v.as_raw(),
-                    kg.u.as_raw(),
-                    b.logits,
-                    kg.hidden as i32,
-                    kg.vocab as i32,
-                    kg.rank as i32,
-                );
-                let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
-                unsafe {
-                    self.ex.fit.launch(
-                        "qwen4_apply_ko_gate_f32",
-                        [VOCAB.div_ceil(256) as u32, 7, 1],
-                        256,
-                        0,
-                        st,
-                        &mut p,
-                    )?
-                };
+        let fused_kg = alpha != 0.0
+            && self.use_tc.get()
+            && self.ex.w.lm_head.k % 1024 == 0
+            && self.ex.w.lm_head.n % 16 == 0
+            && self.ex.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1);
+        if fused_kg {
+            let kg = self.ex.w.ko_gate.as_ref().unwrap();
+            let (h, vv, vh, hid) = (hn1, kg.v.as_raw(), b.kg_vh, kg.hidden as i32);
+            let mut p = kargs![h, vv, vh, hid, alpha];
+            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [7, 1, 1], 256, 0, st, &mut p)? };
+            let lm = &self.ex.w.lm_head;
+            let mut pm = Q4DMats { x: b.hrot, nmat: 1, k: lm.k as i32, mrows: 7, ..Default::default() };
+            pm.m[0] = Q4DMat { u8: lm.data, s: lm.s_row, y: b.logits, n: lm.n as i32, blk0: 0 };
+            let blk = (lm.n / 16).div_ceil(4);
+            let kgu = kg.u.as_raw();
+            let mut args = [
+                &pm as *const Q4DMats as *mut std::ffi::c_void,
+                &vh as *const u64 as *mut std::ffi::c_void,
+                &kgu as *const u64 as *mut std::ffi::c_void,
+            ];
+            unsafe { self.km.launch("qwen4_dflash2_gemv_tc_kw1_kg", [blk as u32, 1, 1], 128, 0, st, &mut args)? };
+        } else {
+            self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
+            if alpha != 0.0 {
+                if let Some(kg) = self.ex.w.ko_gate.as_ref() {
+                    let (h, vv, u, lg, hid, voc, rk) = (
+                        hn1,
+                        kg.v.as_raw(),
+                        kg.u.as_raw(),
+                        b.logits,
+                        kg.hidden as i32,
+                        kg.vocab as i32,
+                        kg.rank as i32,
+                    );
+                    let mut p = kargs![h, vv, u, lg, hid, voc, rk, alpha];
+                    unsafe {
+                        self.ex.fit.launch(
+                            "qwen4_apply_ko_gate_f32",
+                            [VOCAB.div_ceil(256) as u32, 7, 1],
+                            256,
+                            0,
+                            st,
+                            &mut p,
+                        )?
+                    };
+                }
             }
         }
         self.gemm(hn1, &[(&self.hproj, b.hp)], 7, 4)?;

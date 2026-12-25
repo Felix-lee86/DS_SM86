@@ -826,10 +826,11 @@ Q4_PLAIN8_RT_KERNEL(8)
 // 바이트(16열)를 읽고 s=0..3의 4바이트를 mma k 위치에 쓴다(64열 청크 = 4 mma × hi/lo).
 // A 가중치 = 행 g/g+8, B 활성 = 토큰 g의 같은 열, C = 행 g/g+8 × 토큰 2t/2t+1.
 
-template <int TILES, int KW, int SS, bool SPLIT>
+template <int TILES, int KW, int SS, bool SPLIT, bool FUSE_KG = false>
 __device__ __forceinline__ void q4_gemv_plain8_tc_body(const float* __restrict__ x, const uint8_t* __restrict__ u8,
                                                        const __half* __restrict__ s_row, float* __restrict__ y,
-                                                       int N, int K, int M) {
+                                                       int N, int K, int M, const float* __restrict__ kg_vh = nullptr,
+                                                       const float* __restrict__ kg_u = nullptr) {
   constexpr int NW = TILES * KW;
   constexpr int SLAB = KW * SS;
   constexpr int XS = SLAB + 4;
@@ -964,13 +965,28 @@ __device__ __forceinline__ void q4_gemv_plain8_tc_body(const float* __restrict__
     } else {
       const float sa_ = __half2float(__ldg(s_row + ra_));
       const float sb_ = __half2float(__ldg(s_row + rb_));
-      if (n0 < M) {
-        y[(size_t)n0 * N + ra_] = acc[0] * sa_;
-        y[(size_t)n0 * N + rb_] = acc[2] * sb_;
-      }
-      if (n1 < M) {
-        y[(size_t)n1 * N + ra_] = acc[1] * sa_;
-        y[(size_t)n1 * N + rb_] = acc[3] * sb_;
+      if constexpr (FUSE_KG) {
+        const float uA = __ldg(kg_u + ra_);
+        const float uB = __ldg(kg_u + rb_);
+        if (n0 < M) {
+          const float vh0 = __ldg(kg_vh + n0);
+          y[(size_t)n0 * N + ra_] = fmaf(vh0, uA, acc[0] * sa_);
+          y[(size_t)n0 * N + rb_] = fmaf(vh0, uB, acc[2] * sb_);
+        }
+        if (n1 < M) {
+          const float vh1 = __ldg(kg_vh + n1);
+          y[(size_t)n1 * N + ra_] = fmaf(vh1, uA, acc[1] * sa_);
+          y[(size_t)n1 * N + rb_] = fmaf(vh1, uB, acc[3] * sb_);
+        }
+      } else {
+        if (n0 < M) {
+          y[(size_t)n0 * N + ra_] = acc[0] * sa_;
+          y[(size_t)n0 * N + rb_] = acc[2] * sb_;
+        }
+        if (n1 < M) {
+          y[(size_t)n1 * N + ra_] = acc[1] * sa_;
+          y[(size_t)n1 * N + rb_] = acc[3] * sb_;
+        }
       }
     }
   }
@@ -990,6 +1006,35 @@ Q4_PLAIN8_TC_KERNEL(t1k4_s256, 1, 4, 256, false)
 Q4_PLAIN8_TC_KERNEL(t1k16_s64, 1, 16, 64, false)
 Q4_PLAIN8_TC_KERNEL(t1k4_s256_split, 1, 4, 256, true)
 Q4_PLAIN8_TC_KERNEL(t2k4_s256_split, 2, 4, 256, true)
+
+// lm_head(plain8) + KO-Gate rank-1 1커널 융합: apply_ko_gate 별도 커널(7.95 MB R+W + 7,760× dot 중복) 완전 제거!
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_fitq_gemv_plain8_tc_t4k1_s1024_kg_m8(const float* __restrict__ x, const uint8_t* __restrict__ u8,
+                                           const __half* __restrict__ sr, float* __restrict__ y,
+                                           const float* __restrict__ kg_vh, const float* __restrict__ kg_u,
+                                           int N, int K, int M) {
+  q4_gemv_plain8_tc_body<4, 1, 1024, false, true>(x, u8, sr, y, N, K, M, kg_vh, kg_u);
+}
+
+// KO-Gate rank-1 스칼라 vh[m] = alpha * dot(V[0,:], h[m,:]) 1회 선계산. grid = M, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_ko_gate_vh_f32(const float* __restrict__ h, const float* __restrict__ V,
+                     float* __restrict__ vh_out, int hidden, float alpha) {
+  __shared__ float red[8];
+  const int m = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const float* hm = h + (size_t)m * hidden;
+  float p = 0.f;
+  for (int k = tid; k < hidden; k += 256) p = fmaf(__ldg(V + k), __ldg(hm + k), p);
+  p = q4_warp_sum(p);
+  if (lane == 0) red[warp] = p;
+  __syncthreads();
+  if (tid == 0) {
+    float d = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) d += red[w];
+    vh_out[m] = alpha * d;
+  }
+}
 
 // split-K plain8 부분합(KS부)을 s_row 스케일과 함께 결정적 순서로 합산한다. grid = M, block = 256.
 extern "C" __global__ void __launch_bounds__(256)

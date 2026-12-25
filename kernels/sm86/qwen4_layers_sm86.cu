@@ -2057,7 +2057,6 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   __shared__ double red_d[8];
   __shared__ int red_i[8];
   __shared__ float s_bmax;
-  __shared__ double s_bsum;
   __shared__ unsigned int s_prefix, s_mask;
   __shared__ int s_remaining;
   __shared__ unsigned int s_out_cnt;
@@ -2130,7 +2129,6 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   if (tid == 0) {
     double s = red_d[0];
     for (int w = 1; w < 8; ++w) s += red_d[w];
-    s_bsum = s;
     block_sum[row * Q4T_BLOCKS + blockIdx.x] = s;
     unsigned int cum = 0u;
     int chosen = 0;
@@ -2226,9 +2224,217 @@ qwen4_topk_local_f32(const float* __restrict__ logits, int rows, int vocab, int 
   }
 }
 
-// grid = rows, block = 256. 로컬 후보 16*K에서 전역 Top-K + LSE 결합.
+// 고속 1-pass 레지스터 로컬 Top-K (K ≤ 64, vocab ≤ 64*256*16 = 262,144).
+// logits[row]를 단 1회 GMEM에서 레지스터 rv[16]로 읽고, LSE·3-pass radix·후보 추출을 100% 레지스터/SMEM으로 처리한다.
+// grid = (64, rows), block = 256. local_val/idx: [rows][64][K] (64*K ≤ 4096 = 기존 버퍼 100% 재사용, VRAM 추가 0 B).
+#define Q4T_FAST_BLOCKS 64
 extern "C" __global__ void __launch_bounds__(256)
-qwen4_topk_final_f32(int rows, int K, float inv_temp, const float* __restrict__ local_val,
+qwen4_topk_local_fast_f32(const float* __restrict__ logits, int rows, int vocab, int K, float inv_temp,
+                          float* __restrict__ local_val, int* __restrict__ local_idx,
+                          float* __restrict__ block_max, double* __restrict__ block_sum) {
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int red_u[8];
+  __shared__ double red_d[8];
+  __shared__ int red_i[8];
+  __shared__ float s_bmax;
+  __shared__ unsigned int s_prefix, s_mask;
+  __shared__ int s_remaining;
+  __shared__ unsigned int s_out_cnt;
+  __shared__ int s_last;
+  __shared__ unsigned int s_eqcnt;
+
+  const int row = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
+  const float* lg = logits + (size_t)row * vocab;
+  const int base = (int)blockIdx.x * 256 + tid;
+  const int stride = Q4T_FAST_BLOCKS * 256;
+
+  // 단 1회 GMEM 로드 → 레지스터 rv[16] + 블록 최댓값 kmax
+  float rv[16];
+  unsigned int kmax = 0u;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int idx = base + j * stride;
+    if (idx < vocab) {
+      const float v = __ldg(lg + idx);
+      rv[j] = v;
+      const unsigned int k = q4t_key(v);
+      if (k > kmax) kmax = k;
+    } else {
+      rv[j] = -INFINITY;
+    }
+  }
+  for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
+  for (int o = 16; o > 0; o >>= 1) {
+    const unsigned int ov = __shfl_xor_sync(0xffffffffu, kmax, o);
+    if (ov > kmax) kmax = ov;
+  }
+  if (lane == 0) red_u[warp] = kmax;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int m = red_u[0];
+    for (int w = 1; w < 8; ++w) if (red_u[w] > m) m = red_u[w];
+    s_bmax = q4t_unkey(m);
+    block_max[row * Q4T_FAST_BLOCKS + blockIdx.x] = s_bmax;
+    s_prefix = 0u;
+    s_mask = 0u;
+    s_remaining = K;
+  }
+  __syncthreads();
+
+  // Pass 0 (상위 11비트) + 블록 LSE 합 (전부 레지스터 rv[16], GMEM 읽기 0회!)
+  double lsum = 0.0;
+  const float bmax_scaled = s_bmax * inv_temp;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int idx = base + j * stride;
+    if (idx < vocab) {
+      const float v = rv[j];
+      const unsigned int key = q4t_key(v);
+      atomicAdd(&hist[key >> 21], 1u);
+      const float sc = (v == v) ? (v * inv_temp) : -INFINITY;
+      lsum += (double)expf(sc - bmax_scaled);
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+  if (lane == 0) red_d[warp] = lsum;
+  __syncthreads();
+  if (tid == 0) {
+    double s = red_d[0];
+    for (int w = 1; w < 8; ++w) s += red_d[w];
+    block_sum[row * Q4T_FAST_BLOCKS + blockIdx.x] = s;
+    unsigned int cum = 0u;
+    int chosen = 0;
+    for (int b = 2047; b >= 0; --b) {
+      const unsigned int c = hist[b];
+      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
+      cum += c;
+    }
+    s_prefix |= ((unsigned int)chosen << 21);
+    s_mask |= (0x7FFu << 21);
+    s_remaining -= (int)cum;
+  }
+  __syncthreads();
+
+  // Pass 1 (중간 11비트, 레지스터 전용)
+  for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
+  __syncthreads();
+  {
+    const unsigned int pref = s_prefix, msk = s_mask;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      if (base + j * stride < vocab) {
+        const unsigned int key = q4t_key(rv[j]);
+        if ((key & msk) == pref) atomicAdd(&hist[(key >> 10) & 2047u], 1u);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int cum = 0u;
+    int chosen = 0;
+    for (int b = 2047; b >= 0; --b) {
+      const unsigned int c = hist[b];
+      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
+      cum += c;
+    }
+    s_prefix |= ((unsigned int)chosen << 10);
+    s_mask |= (0x7FFu << 10);
+    s_remaining -= (int)cum;
+  }
+  __syncthreads();
+
+  // Pass 2 (하위 10비트, 레지스터 전용)
+  for (int b = tid; b < 1024; b += nt) hist[b] = 0u;
+  __syncthreads();
+  {
+    const unsigned int pref = s_prefix, msk = s_mask;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      if (base + j * stride < vocab) {
+        const unsigned int key = q4t_key(rv[j]);
+        if ((key & msk) == pref) atomicAdd(&hist[key & 1023u], 1u);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int cum = 0u;
+    int chosen = 0;
+    for (int b = 1023; b >= 0; --b) {
+      const unsigned int c = hist[b];
+      if (cum + c >= (unsigned int)s_remaining) { chosen = b; break; }
+      cum += c;
+    }
+    s_prefix |= (unsigned int)chosen;
+    s_remaining -= (int)cum;
+    s_out_cnt = 0u;
+    s_eqcnt = 0u;
+  }
+  __syncthreads();
+
+  const unsigned int prefix = s_prefix;
+  const int rem = s_remaining;
+  float* lv = local_val + ((size_t)row * Q4T_FAST_BLOCKS + blockIdx.x) * K;
+  int* li = local_idx + ((size_t)row * Q4T_FAST_BLOCKS + blockIdx.x) * K;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    if (base + j * stride < vocab && q4t_key(rv[j]) == prefix) atomicAdd(&s_eqcnt, 1u);
+  }
+  __syncthreads();
+  const bool all_eq = ((int)s_eqcnt == rem);
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int idx = base + j * stride;
+    if (idx < vocab) {
+      const float v = rv[j];
+      const unsigned int key = q4t_key(v);
+      if (key > prefix || (all_eq && key == prefix)) {
+        const unsigned int pos = atomicAdd(&s_out_cnt, 1u);
+        if (pos < (unsigned int)K) {
+          lv[pos] = v;
+          li[pos] = idx;
+        }
+      }
+    }
+  }
+  if (!all_eq) {
+    __syncthreads();
+    const int base_pos = K - rem;
+    int last = -1;
+    for (int rep = 0; rep < rem; ++rep) {
+      int best = 0x7fffffff;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int idx = base + j * stride;
+        if (idx < vocab && idx > last && idx < best && q4t_key(rv[j]) == prefix) best = idx;
+      }
+      for (int o = 16; o > 0; o >>= 1) {
+        const int ov = __shfl_xor_sync(0xffffffffu, best, o);
+        if (ov < best) best = ov;
+      }
+      if (lane == 0) red_i[warp] = best;
+      __syncthreads();
+      if (tid == 0) {
+        int m = red_i[0];
+        for (int w = 1; w < 8; ++w) if (red_i[w] < m) m = red_i[w];
+        s_last = m;
+        const int pos = base_pos + rep;
+        if (m >= 0 && m < vocab && pos < K) {
+          lv[pos] = lg[m];
+          li[pos] = m;
+        }
+      }
+      __syncthreads();
+      last = s_last;
+    }
+  }
+}
+
+// grid = rows, block = 256. 로컬 후보 nblocks*K에서 전역 Top-K + LSE 결합.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_final_f32(int rows, int nblocks, int K, float inv_temp, const float* __restrict__ local_val,
                      const int* __restrict__ local_idx, const float* __restrict__ block_max,
                      const double* __restrict__ block_sum, float* __restrict__ out_val,
                      int* __restrict__ out_idx, float* __restrict__ out_stats) {
@@ -2242,20 +2448,20 @@ qwen4_topk_final_f32(int rows, int K, float inv_temp, const float* __restrict__ 
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
-  const int n = Q4T_BLOCKS * K;
-  const float* lv = local_val + (size_t)row * Q4T_BLOCKS * K;
-  const int* li = local_idx + (size_t)row * Q4T_BLOCKS * K;
+  const int n = nblocks * K;
+  const float* lv = local_val + (size_t)row * nblocks * K;
+  const int* li = local_idx + (size_t)row * nblocks * K;
 
   if (tid == 0) {
-    float gmax = block_max[row * Q4T_BLOCKS];
-    for (int b = 1; b < Q4T_BLOCKS; ++b) {
-      const float m = block_max[row * Q4T_BLOCKS + b];
+    float gmax = block_max[row * nblocks];
+    for (int b = 1; b < nblocks; ++b) {
+      const float m = block_max[row * nblocks + b];
       if (m > gmax) gmax = m;
     }
     double gsum = 0.0;
-    for (int b = 0; b < Q4T_BLOCKS; ++b) {
-      const float bm = block_max[row * Q4T_BLOCKS + b];
-      gsum += block_sum[row * Q4T_BLOCKS + b] * exp((double)(bm - gmax) * (double)inv_temp);
+    for (int b = 0; b < nblocks; ++b) {
+      const float bm = block_max[row * nblocks + b];
+      gsum += block_sum[row * nblocks + b] * exp((double)(bm - gmax) * (double)inv_temp);
     }
     out_stats[row * 4] = gmax;
     out_stats[row * 4 + 1] = (gsum > 0.0)
