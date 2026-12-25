@@ -81,9 +81,12 @@ __device__ __forceinline__ uint32_t q4_tc_u8pair_f16(uint32_t w, uint32_t sel) {
   return q4_tc_pair_f16(w, sel, *reinterpret_cast<const uint32_t*>(&s));
 }
 
-// M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부(0 = hi-only 단일 FP16 mma, 1 = hi+lo 2× mma).
+// M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부(1 = hi+lo 2× mma 기본: AR==Spec 100% 무손실, 0 = hi-only 실험용).
 #ifndef Q4_TC_LO
-#define Q4_TC_LO 0
+#define Q4_TC_LO 1
+#endif
+#ifndef Q4_TC_LO_MOE
+#define Q4_TC_LO_MOE Q4_TC_LO
 #endif
 
 // f32 4개 → f16 hi(2 regs)만 변환(3.2 bpw / plain8 / BF16 가중치 정밀도 대비 FP16 활성 10비트 가수 충분).
@@ -1790,7 +1793,7 @@ __device__ __forceinline__ void q4_moe_tc_run(const float* __restrict__ x, const
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = __ldg(reinterpret_cast<const float4*>(xg + (size_t)j * 16 + 4 * t));
     xs += (xv.x + xv.y) + (xv.z + xv.w);
-#if Q4_TC_LO
+#if Q4_TC_LO_MOE
     uint32_t bh0, bh1, bl0, bl1;
     q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
 #else
@@ -1807,7 +1810,7 @@ __device__ __forceinline__ void q4_moe_tc_run(const float* __restrict__ x, const
       const uint32_t a2 = q4_tc_pair_f16(ra, 0x5342u, sub2);
       const uint32_t a3 = q4_tc_pair_f16(rb, 0x5342u, sub2);
       q4_tc_mma(acc[r], a0, a1, a2, a3, bh0, bh1);
-#if Q4_TC_LO
+#if Q4_TC_LO_MOE
       q4_tc_mma(acc[r], a0, a1, a2, a3, bl0, bl1);
 #endif
     }
@@ -1926,47 +1929,44 @@ Q4_MOE_TC_KERNEL(dn, false, 4)
 Q4_MOE_TC_KERNEL(dn, false, 8)
 
 // 라우터 top-8 + 고유 전문가 합집합 압축 + 공유 전문가 게이트(sigmoid) — 로짓은 BF16 TC 커널이 먼저 계산한다.
-// grid = 1, block = 256. 토큰 워프(0..M-1)가 softmax+top-8을, 스레드 256명이 합집합을, 전원이 공유 게이트 dot을 한다.
+// grid = 1, block = 256. 워프(0..M-1)가 레지스터 v[8]로 softmax+top-8(SMEM 8 KiB 제거), wsg 로드는 커널 선두 선발행.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_moe_router_top8_m_f32(const float* __restrict__ x, const uint16_t* __restrict__ wsg,
                             const float* __restrict__ logits, int* __restrict__ top_ids, float* __restrict__ top_w,
                             float* __restrict__ sg_out, int* __restrict__ uids, unsigned int* __restrict__ umask,
                             int* __restrict__ n_uniq, int M) {
-  __shared__ float sp[8][256];
   __shared__ int sel[8][8];
   __shared__ int wcnt_s[8];
   __shared__ float sgr[8][8];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int e0 = tid * 8;
+  // wsg(BF16 4 KiB) 선두 선발행: softmax/top-8/합집합 계산 동안 L2 지연 은닉
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wsg + e0));
   if (warp < M) {
-    const float* lg = logits + (size_t)warp * 256;
-    float mx = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const float v = __ldcg(lg + lane * 8 + i);
-      sp[warp][lane * 8 + i] = v;
-      mx = fmaxf(mx, v);
-    }
+    const float* lg = logits + (size_t)warp * 256 + lane * 8;
+    const float4 l0 = __ldcg(reinterpret_cast<const float4*>(lg));
+    const float4 l1 = __ldcg(reinterpret_cast<const float4*>(lg + 4));
+    float v[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+    float mx = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
     mx = q4c_warp_max(mx);
     float ex = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const float ee = expf(sp[warp][lane * 8 + i] - mx);
-      sp[warp][lane * 8 + i] = ee;
-      ex += ee;
+      v[i] = expf(v[i] - mx);
+      ex += v[i];
     }
-    const float sum = q4c_warp_sum(ex);
+    const float inv_sum = 1.0f / q4c_warp_sum(ex);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) sp[warp][lane * 8 + i] /= sum;
-    __syncwarp();
+    for (int i = 0; i < 8; ++i) v[i] *= inv_sum;
     float sel_p = 0.f, tot = 0.f;
     int sel_i = 0;
+#pragma unroll
     for (int r = 0; r < 8; ++r) {
-      float bv = sp[warp][lane * 8];
+      float bv = v[0];
       int bi = lane * 8;
 #pragma unroll
       for (int i = 1; i < 8; ++i) {
-        const float c = sp[warp][lane * 8 + i];
-        if (c > bv) { bv = c; bi = lane * 8 + i; }
+        if (v[i] > bv) { bv = v[i]; bi = lane * 8 + i; }
       }
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) {
@@ -1974,8 +1974,13 @@ qwen4_moe_router_top8_m_f32(const float* __restrict__ x, const uint16_t* __restr
         const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
       }
-      if ((bi >> 3) == lane) sp[warp][bi] = -1.0f;
-      __syncwarp();
+      if ((bi >> 3) == lane) {
+        const int wi = bi & 7;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (i == wi) v[i] = -1.0f;
+        }
+      }
       if (lane == r) { sel_p = bv; sel_i = bi; }
       tot += bv;
     }
@@ -2013,13 +2018,9 @@ qwen4_moe_router_top8_m_f32(const float* __restrict__ x, const uint16_t* __restr
     if (tid == 0) *n_uniq = total;
   }
   {  // 공유 전문가 게이트 dot: sg_out[m] = sigmoid(wsg · x[m])
-    float acc[8];
-#pragma unroll
-    for (int m = 0; m < 8; ++m) acc[m] = 0.f;
-    const int e0 = tid * 8;
-    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wsg + e0));
     float wf[8];
     q4c_unpack_bf8(wv, wf);
+#pragma unroll
     for (int m = 0; m < 8; ++m) {
       if (m < M) {
         const float4 xa = __ldg(reinterpret_cast<const float4*>(x + (size_t)m * 2048 + e0));
@@ -2027,13 +2028,7 @@ qwen4_moe_router_top8_m_f32(const float* __restrict__ x, const uint16_t* __restr
         float a = 0.f;
         a = fmaf(wf[0], xa.x, fmaf(wf[1], xa.y, fmaf(wf[2], xa.z, fmaf(wf[3], xa.w, a))));
         a = fmaf(wf[4], xb.x, fmaf(wf[5], xb.y, fmaf(wf[6], xb.z, fmaf(wf[7], xb.w, a))));
-        acc[m] = a;
-      }
-    }
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-      if (m < M) {
-        const float v = q4c_warp_sum(acc[m]);
+        const float v = q4c_warp_sum(a);
         if (lane == 0) sgr[warp][m] = v;
       }
     }

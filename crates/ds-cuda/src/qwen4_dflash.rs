@@ -509,7 +509,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
 
     /// 앵커 임베딩 + 메타(`s` = 앵커 위치, `ctx_pos0`/`k_acc` = 컨텍스트로 추가할 탭 행의 시작 위치·수, `anchor` = 앵커 토큰)를 올린다.
     pub fn upload_round(&self, anchor: u32, s_pos: usize, ctx_pos0: usize, k_acc: usize) -> Result<(), String> {
-        let emb = self.ex.w.host.embed_row(anchor as usize)?;
+        let mut emb = [0f32; DF_H];
+        self.ex.w.host.embed_into(anchor as usize, &mut emb)?;
         self.write_inb(Some(&emb), [s_pos as i32, ctx_pos0 as i32, k_acc as i32, anchor as i32])
     }
 
@@ -526,9 +527,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         let sl = pin.as_mut_slice();
         let (off, len) = match emb {
             Some(e) => {
-                for (i, v) in e.iter().enumerate() {
-                    sl[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
+                crate::qwen4_gpu_exec::copy_f32_le(e, &mut sl[..e.len() * 4]);
                 (0usize, INB_BYTES)
             }
             None => (INB_META as usize, 16),

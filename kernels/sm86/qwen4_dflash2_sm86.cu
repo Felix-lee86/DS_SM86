@@ -460,6 +460,10 @@ struct Q4DMats {
 };
 
 #define Q4D_XS 1028  // smem 행 간격(halves): 1024 + 4
+// 드래프터 전용 hi-only FP16 TC mma(0 = hi-only 기본: 투기 초안이라 타깃 무손실 100% 유지, xl SMEM 절반 절감).
+#ifndef Q4D_TC_LO
+#define Q4D_TC_LO 0
+#endif
 
 __device__ __forceinline__ void q4d_mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
@@ -481,7 +485,9 @@ __device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
   constexpr int SS = 1024 / KW;  // 워프당 한 반복의 K 폭
   constexpr int TILES = 4 / KW;  // 블록당 행 타일 수
   __shared__ __align__(16) __half xh[8][Q4D_XS];
+#if Q4D_TC_LO
   __shared__ __align__(16) __half xl[8][Q4D_XS];
+#endif
   __shared__ float red[4][32][4];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
@@ -499,7 +505,11 @@ __device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
   const uint8_t* pB = mat.u8 + (size_t)rB * K + (size_t)kw * Kp + 16 * t;
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
   constexpr int NC = SS / 64;          // 반복당 64열 청크 수
+#if Q4D_TC_LO
   constexpr int GR = NC < 4 ? NC : 4;  // 한 번에 레지스터로 당겨 오는 청크 수
+#else
+  constexpr int GR = NC < 2 ? NC : 2;  // hi-only에서 레지스터 압박·스필 0 B 보장
+#endif
   constexpr int GPI = NC / GR;         // 반복당 그룹 수
   const int NIT = Kp / SS;
   // 가중치는 x와 무관하므로 첫 그룹을 x 슬랩 변환(전역 지연)과 겹쳐 미리 당겨 온다. 이후에도 다음 그룹을 계산 전에 발행한다.
@@ -527,10 +537,12 @@ __device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
       float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
       if (token < M) v = __ldg(reinterpret_cast<const float4*>(P.x + (size_t)token * K + (size_t)kk * Kp + it * SS + j));
       const __half2 h01 = __floats2half2_rn(v.x, v.y), h23 = __floats2half2_rn(v.z, v.w);
+      *reinterpret_cast<uint2*>(&xh[token][cl]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+#if Q4D_TC_LO
       const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
       const __half2 l01 = __floats2half2_rn(v.x - f01.x, v.y - f01.y), l23 = __floats2half2_rn(v.z - f23.x, v.w - f23.y);
-      *reinterpret_cast<uint2*>(&xh[token][cl]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
       *reinterpret_cast<uint2*>(&xl[token][cl]) = make_uint2(*reinterpret_cast<const uint32_t*>(&l01), *reinterpret_cast<const uint32_t*>(&l23));
+#endif
     }
     __syncthreads();
 #pragma unroll
@@ -559,11 +571,13 @@ __device__ __forceinline__ void q4d_gemv_tc_body(const Q4DMats& P) {
           for (int s = 0; s < 4; ++s) {
             const int col = kw * SS + (gs * GR + c) * 64 + 16 * t + 4 * s;
             const uint2 bh = *reinterpret_cast<const uint2*>(&xh[g][col]);
-            const uint2 bl = *reinterpret_cast<const uint2*>(&xl[g][col]);
             const uint32_t a0 = q4d_u8x2_f16(wav[s], 0x5140u), a1 = q4d_u8x2_f16(wbv[s], 0x5140u);
             const uint32_t a2 = q4d_u8x2_f16(wav[s], 0x5342u), a3 = q4d_u8x2_f16(wbv[s], 0x5342u);
             q4d_mma(acc, a0, a1, a2, a3, bh.x, bh.y);
+#if Q4D_TC_LO
+            const uint2 bl = *reinterpret_cast<const uint2*>(&xl[g][col]);
             q4d_mma(acc, a0, a1, a2, a3, bl.x, bl.y);
+#endif
           }
         }
       }

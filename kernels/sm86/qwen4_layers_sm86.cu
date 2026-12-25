@@ -254,6 +254,254 @@ qwen4_hc_mix_out_f32(const float* __restrict__ gate_rot, const uint32_t* __restr
   }
 }
 
+// ───────────────────── Q3 고속 M≤8 HC 커널(512/256스레드, 100% 무손실) ─────────────────────
+
+// M≤8 HC norm + RHT(8192): block=512(16워프), sm[8192](32 KiB, sblk 별칭), 512스레드 전원 참여 32점 WHT + 128B 코얼레싱 직출력.
+// block_inject는 별도 커널(`qwen4_hc_inject_m8_f32`)이 inj_w를 1회만 읽어 8토큰 전부 처리한다(8× 중복 읽기 제거).
+// grid = (1, M), block = 512.
+extern "C" __global__ void __launch_bounds__(512, 2)
+qwen4_hc_norm_rht_m8_f32(float* __restrict__ res, const float* __restrict__ pend_blk, const float* __restrict__ pend_inj,
+                         const uint32_t* __restrict__ pend_osign, const uint16_t* __restrict__ hc_norm,
+                         const uint32_t* __restrict__ sign_bits, float* __restrict__ xn_out,
+                         float* __restrict__ xr_out) {
+  __shared__ float sm[8192];
+  __shared__ float red[16];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int g = warp >> 2, lw = warp & 3;
+  const int e0 = g * 2048 + lw * 256 + lane * 8;
+  const int e1 = g * 2048 + (lw + 4) * 256 + lane * 8;
+  {
+    const size_t r = blockIdx.y;
+    res += r * 8192;
+    xn_out += r * 8192;
+    if (xr_out != nullptr) xr_out += r * 8192;
+    if (pend_blk != nullptr) { pend_blk += r * 2048; pend_inj += r * 4; }
+  }
+  if (pend_blk != nullptr) {
+    float4 v = q4c_ld4(pend_blk + warp * 128 + lane * 4);
+    v = q4c_h128_out(v, pend_osign, warp * 128, lane);
+    *reinterpret_cast<float4*>(&sm[warp * 128 + lane * 4]) = v;
+  }
+  float x0[8], x1[8];
+  q4c_ld8(res + e0, x0);
+  q4c_ld8(res + e1, x1);
+  if (pend_blk != nullptr) {
+    __syncthreads();
+    const float w = 2.0f * q4c_sigmoid(pend_inj[g] / 4.0f);
+    const int b0 = lw * 256 + lane * 8;
+    const int b1 = (lw + 4) * 256 + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      x0[i] += sm[b0 + i] * w;
+      x1[i] += sm[b1 + i] * w;
+    }
+    q4c_st8(res + e0, x0);
+    q4c_st8(res + e1, x1);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    ss = fmaf(x0[i], x0[i], ss);
+    ss = fmaf(x1[i], x1[i], ss);
+  }
+  ss = q4c_warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  const float gs = red[g * 4 + 0] + red[g * 4 + 1] + red[g * 4 + 2] + red[g * 4 + 3];
+  const float inv = 1.0f / sqrtf(gs / 2048.0f + Q4L_EPS);
+  float gm0[8], gm1[8];
+  q4c_ldbf8(hc_norm + e0, gm0);
+  q4c_ldbf8(hc_norm + e1, gm1);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    x0[i] = x0[i] * inv * (1.0f + gm0[i]);
+    x1[i] = x1[i] * inv * (1.0f + gm1[i]);
+  }
+  q4c_st8(xn_out + e0, x0);
+  q4c_st8(xn_out + e1, x1);
+  if (sign_bits == nullptr) return;
+  q4c_sign_in8(x0, sign_bits, e0);
+  q4c_wht256(x0, lane);
+  q4c_sign_in8(x1, sign_bits, e1);
+  q4c_wht256(x1, lane);
+  q4c_st8(sm + e0, x0);
+  q4c_st8(sm + e1, x1);
+  __syncthreads();
+  // 512스레드 전원 참여 32점 WHT: col=t&255, half=t>>8 (각 16점 WHT + 1회 sm 교환으로 h=16 완성 → 128B 코얼레싱 직출력)
+  const int col = t & 255, half = t >> 8;
+  float c[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) c[i] = sm[(half * 16 + i) * 256 + col];
+#pragma unroll
+  for (int h = 1; h < 16; h <<= 1) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      if (!(i & h)) {
+        const float a = c[i], b = c[i + h];
+        c[i] = a + b;
+        c[i + h] = a - b;
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 16; ++i) sm[(half * 16 + i) * 256 + col] = c[i];
+  __syncthreads();
+  const float sc = 1.0f / sqrtf(8192.0f);
+  const int ohalf = 1 - half;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float o = sm[(ohalf * 16 + i) * 256 + col];
+    const float val = half == 0 ? (c[i] + o) : (o - c[i]);
+    xr_out[(half * 16 + i) * 256 + col] = val * sc;
+  }
+}
+
+// block_inject [4, 8192] BF16 × xn [M, 8192] → inj_out [M, 4]. inj_w 1회 로드로 M개 토큰 전부 dot.
+// grid = 4(스트림 s), block = 512.
+extern "C" __global__ void __launch_bounds__(512)
+qwen4_hc_inject_m8_f32(const float* __restrict__ xn, const uint16_t* __restrict__ inj_w, float* __restrict__ inj_out,
+                       int M) {
+  __shared__ float red[16][8];
+  const int s = blockIdx.x;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int e0 = t * 16;
+  const uint16_t* wp = inj_w + (size_t)s * 8192 + e0;
+  float w0[8], w1[8];
+  q4c_ldbf8(wp, w0);
+  q4c_ldbf8(wp + 8, w1);
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    if (m < M) {
+      const float* xp = xn + (size_t)m * 8192 + e0;
+      float x0[8], x1[8];
+      q4c_ld8(xp, x0);
+      q4c_ld8(xp + 8, x1);
+      float a = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a = fmaf(w0[i], x0[i], a);
+        a = fmaf(w1[i], x1[i], a);
+      }
+      a = q4c_warp_sum(a);
+      if (lane == 0) red[warp][m] = a;
+    }
+  }
+  __syncthreads();
+  if (t < M) {
+    float a = 0.f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) a += red[w][t];
+    inj_out[t * 4 + s] = a;
+  }
+}
+
+// hc.down split-K 부분합 합산 + s_row 스케일 + H128 역회전 + SiLU(/4) + S_in·H_in(256) 1커널 융합(80회 런치·lo 왕복 제거).
+// grid = (1, M), block = 64.
+extern "C" __global__ void __launch_bounds__(64)
+qwen4_hc_down_reduce_mid_f32(const float* __restrict__ part, const __half* __restrict__ s_row,
+                             const uint32_t* __restrict__ osign, const uint32_t* __restrict__ isign,
+                             float* __restrict__ lo2, int M, int KS) {
+  __shared__ float sm[256];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int m = blockIdx.y;
+  const int col = warp * 128 + lane * 4;
+  float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int ks = 0; ks < KS; ++ks) {
+    const float4 p4 = q4c_ld4(part + ((size_t)ks * M + m) * 256 + col);
+    acc.x += p4.x;
+    acc.y += p4.y;
+    acc.z += p4.z;
+    acc.w += p4.w;
+  }
+  acc.x *= __half2float(__ldg(s_row + col + 0));
+  acc.y *= __half2float(__ldg(s_row + col + 1));
+  acc.z *= __half2float(__ldg(s_row + col + 2));
+  acc.w *= __half2float(__ldg(s_row + col + 3));
+  float4 v = q4c_h128_out(acc, osign, col, lane);
+  sm[col + 0] = q4c_silu(v.x / 4.0f);
+  sm[col + 1] = q4c_silu(v.y / 4.0f);
+  sm[col + 2] = q4c_silu(v.z / 4.0f);
+  sm[col + 3] = q4c_silu(v.w / 4.0f);
+  __syncthreads();
+  lo2 += (size_t)m * 256;
+  if (isign == nullptr) {
+    for (int i = threadIdx.x; i < 256; i += 64) lo2[i] = sm[i];
+    return;
+  }
+  if (warp == 0) {
+    float u[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] = sm[lane * 8 + i];
+    q4c_sign_in8(u, isign, lane * 8);
+    q4c_wht256(u, lane);
+    const float sc = 1.0f / sqrtf(256.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] *= sc;
+    q4c_st8(lo2 + lane * 8, u);
+  }
+}
+
+// M≤8 HC mix_out + WHT2048: block=256(8워프), sm[2048](8 KiB, 1/4 축소), 4스트림 레지스터 누산 → 256스레드 100% 가동.
+// grid = (1, M), block = 256. 스트림 합산 순서(0,1,2,3) 기존과 100% 비트 일치.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_hc_mix_out_m8_f32(const float* __restrict__ gate_rot, const uint32_t* __restrict__ osign,
+                        const float* __restrict__ xn, const uint32_t* __restrict__ rot_sign,
+                        float* __restrict__ blk_in, float* __restrict__ xrot, float* __restrict__ tap) {
+  __shared__ float sm[2048];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  {
+    const size_t r = blockIdx.y;
+    gate_rot += r * 8192;
+    xn += r * 8192;
+    blk_in += r * 2048;
+    if (xrot != nullptr) xrot += r * 2048;
+    if (tap != nullptr) tap += r * 10240;
+  }
+  float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  const int o0 = warp * 256 + lane * 4;
+  const int o1 = o0 + 128;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int base0 = s * 2048 + o0;
+    const int base1 = s * 2048 + o1;
+    float4 g0 = q4c_h128_out(q4c_ld4(gate_rot + base0), osign, s * 2048 + warp * 256, lane);
+    float4 n0 = q4c_ld4(xn + base0);
+    a0.x += q4c_sigmoid(g0.x) * n0.x;
+    a0.y += q4c_sigmoid(g0.y) * n0.y;
+    a0.z += q4c_sigmoid(g0.z) * n0.z;
+    a0.w += q4c_sigmoid(g0.w) * n0.w;
+    float4 g1 = q4c_h128_out(q4c_ld4(gate_rot + base1), osign, s * 2048 + warp * 256 + 128, lane);
+    float4 n1 = q4c_ld4(xn + base1);
+    a1.x += q4c_sigmoid(g1.x) * n1.x;
+    a1.y += q4c_sigmoid(g1.y) * n1.y;
+    a1.z += q4c_sigmoid(g1.z) * n1.z;
+    a1.w += q4c_sigmoid(g1.w) * n1.w;
+  }
+  a0.x *= 0.25f; a0.y *= 0.25f; a0.z *= 0.25f; a0.w *= 0.25f;
+  a1.x *= 0.25f; a1.y *= 0.25f; a1.z *= 0.25f; a1.w *= 0.25f;
+  *reinterpret_cast<float4*>(blk_in + o0) = a0;
+  *reinterpret_cast<float4*>(blk_in + o1) = a1;
+  if (tap != nullptr) {
+    *reinterpret_cast<float4*>(tap + o0) = a0;
+    *reinterpret_cast<float4*>(tap + o1) = a1;
+  }
+  if (rot_sign == nullptr) return;
+  *reinterpret_cast<float4*>(&sm[o0]) = a0;
+  *reinterpret_cast<float4*>(&sm[o1]) = a1;
+  __syncwarp();
+  float v[8];
+  const int base = warp * 256 + lane * 8;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = sm[base + i];
+  q4c_sign_in8(v, rot_sign, base);
+  q4c_wht_block<8>(v, warp, lane, sm, 0);
+  const float sc = 1.0f / sqrtf(2048.0f);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= sc;
+  q4c_st8(xrot + base, v);
+}
+
 // ───────────────────── HC 융합 체인(M=1): front → up_mid → mix_out ─────────────────────
 // 기존 5커널(norm_rht → down → mid → up → mix_out, 합 29.7 µs/HC)을 3커널로 줄인다.
 //  - front : 지연 combine + 그룹 RMSNorm + S_in·H_in(8192) 회전 + down(plain8 [256,8192]) GEMV.
@@ -836,6 +1084,221 @@ qwen4_gdn_verify_f32(const float* __restrict__ qkv_rot, const float* __restrict_
       gated_out[(size_t)m * 4096 + h * 128 + vi] = so[m][vi] * inv * q4c_bf16(norm_w, vi) * q4c_sigmoid(sz[m][vi]);
     }
   }
+}
+
+// ───────────────────── Q3 GDN 검증창 3단계 분리(128-CTA S 병렬 + gate·rot 융합) ─────────────────────
+// 1단계(prep): 역회전 + a/b dot + conv+SiLU + ring + L2norm → cache(k,v,dec,beta) + q_out + z_out. grid = 32, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_gdn_verify_prep_f32(const float* __restrict__ qkv_rot, const float* __restrict__ z_rot, const float* __restrict__ x,
+                          const uint32_t* __restrict__ qkv_osign, const uint32_t* __restrict__ z_osign,
+                          const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                          const uint16_t* __restrict__ conv_w, const uint16_t* __restrict__ a_log,
+                          const uint16_t* __restrict__ dt_bias, float* ring, const int* __restrict__ meta,
+                          float* __restrict__ q_out, float* __restrict__ z_out, float* __restrict__ cache, int M) {
+  __shared__ float sq[8][128], sk[8][128], sv[8][128], sz[8][128];
+  __shared__ float redq[8][8], redk[8][8];
+  __shared__ float sab[8][2];
+  const int h = blockIdx.x, kh = h >> 1;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int pos = meta[0];
+
+  for (int j = warp; j < 4 * M; j += 8) {
+    const int m = j >> 2, sec = j & 3;
+    const float* src;
+    const uint32_t* sg;
+    int gi0;
+    float* dst;
+    if (sec == 0) { src = qkv_rot + (size_t)m * 8192 + kh * 128; sg = qkv_osign; gi0 = kh * 128; dst = sq[m]; }
+    else if (sec == 1) { src = qkv_rot + (size_t)m * 8192 + 2048 + kh * 128; sg = qkv_osign; gi0 = 2048 + kh * 128; dst = sk[m]; }
+    else if (sec == 2) { src = qkv_rot + (size_t)m * 8192 + 4096 + h * 128; sg = qkv_osign; gi0 = 4096 + h * 128; dst = sv[m]; }
+    else { src = z_rot + (size_t)m * 4096 + h * 128; sg = z_osign; gi0 = h * 128; dst = sz[m]; }
+    float4 v = q4c_ld4(src + lane * 4);
+    v = q4c_h128_out(v, sg, gi0, lane);
+    *reinterpret_cast<float4*>(dst + lane * 4) = v;
+  }
+  for (int j = warp; j < 2 * M; j += 8) {
+    const int m = j >> 1, which = j & 1;
+    const uint16_t* w = (which ? wb : wa) + (size_t)h * 2048;
+    const float* xm = x + (size_t)m * 2048;
+    float acc = 0.f;
+    for (int c = lane; c < 256; c += 32) {
+      float f[8], xv[8];
+      q4c_ldbf8(w + c * 8, f);
+      q4c_ld8(xm + c * 8, xv);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc = fmaf(f[i], xv[i], acc);
+    }
+    acc = q4c_warp_sum(acc);
+    if (lane == 0) sab[m][which] = acc;
+  }
+  __syncthreads();
+
+  float cq[8], ck[8], cv[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) { cq[m] = 0.f; ck[m] = 0.f; cv[m] = 0.f; }
+  if (t < 128) {
+    const int cq_ch = kh * 128 + t, ck_ch = 2048 + kh * 128 + t, cv_ch = 4096 + h * 128 + t;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        float aq = 0.f, ak = 0.f, av = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int idx = m - (3 - k);
+          float vq, vk, vv;
+          if (idx >= 0) {
+            vq = sq[idx][t]; vk = sk[idx][t]; vv = sv[idx][t];
+          } else {
+            const float* r = ring + (size_t)((pos + idx) & 15) * 8192;
+            vq = r[cq_ch]; vk = r[ck_ch]; vv = r[cv_ch];
+          }
+          aq += q4c_bf16(conv_w, cq_ch * 4 + k) * vq;
+          ak += q4c_bf16(conv_w, ck_ch * 4 + k) * vk;
+          av += q4c_bf16(conv_w, cv_ch * 4 + k) * vv;
+        }
+        cq[m] = q4c_silu(aq);
+        ck[m] = q4c_silu(ak);
+        cv[m] = q4c_silu(av);
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      float* wr = ring + (size_t)((pos + m) & 15) * 8192;
+      if ((h & 1) == 0) {
+        wr[cq_ch] = sq[m][t];
+        wr[ck_ch] = sk[m][t];
+      }
+      wr[cv_ch] = sv[m][t];
+      z_out[(size_t)m * 4096 + h * 128 + t] = sz[m][t];
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    const float qw = q4c_warp_sum(cq[m] * cq[m]);
+    const float kw = q4c_warp_sum(ck[m] * ck[m]);
+    if (lane == 0) { redq[warp][m] = qw; redk[warp][m] = kw; }
+  }
+  if (t < M) {
+    const float a_v = sab[t][0], b_v = sab[t][1];
+    const float sp_in = a_v + q4c_bf16(dt_bias, h);
+    const float softplus = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+    const float g = -expf(q4c_bf16(a_log, h)) * softplus;
+    float* cc = cache + ((size_t)t * 32 + h) * 258;
+    cc[256] = expf(g);
+    cc[257] = q4c_sigmoid(b_v);
+  }
+  __syncthreads();
+  if (t < 128) {
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        float qs = 0.f, ks = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { qs += redq[w][m]; ks += redk[w][m]; }
+        const float qv = (cq[m] * (1.0f / sqrtf(qs + Q4L_EPS))) * (1.0f / sqrtf(128.0f));
+        const float kv = ck[m] * (1.0f / sqrtf(ks + Q4L_EPS));
+        q_out[(size_t)m * 4096 + h * 128 + t] = qv;
+        float* cc = cache + ((size_t)m * 32 + h) * 258;
+        cc[t] = kv;
+        cc[128 + t] = cv[m];
+      }
+    }
+  }
+}
+
+// 2단계(rec): V-차원 128을 4분할(grid=(32,4)=128 CTA, block=64)해 상태 S(60 MB/30층) DRAM 병렬도 4×. 연산 순서 100% 비트 일치.
+extern "C" __global__ void __launch_bounds__(64)
+qwen4_gdn_verify_rec_f32(const float* __restrict__ S, const float* __restrict__ q_in,
+                         const float* __restrict__ cache, float* __restrict__ so_out, int M) {
+  __shared__ float sq[8][128], sk[8][128], sv[8][32];
+  __shared__ float sdec[8], sbet[8];
+  const int h = blockIdx.x, v0 = blockIdx.y * 32;
+  const int t = threadIdx.x;
+  for (int m = 0; m < M; ++m) {
+    const float* qi = q_in + (size_t)m * 4096 + h * 128;
+    const float* cc = cache + ((size_t)m * 32 + h) * 258;
+    sq[m][t] = qi[t];
+    sq[m][t + 64] = qi[t + 64];
+    sk[m][t] = cc[t];
+    sk[m][t + 64] = cc[t + 64];
+    if (t < 32) sv[m][t] = cc[128 + v0 + t];
+    if (t == 0) {
+      sdec[m] = cc[256];
+      sbet[m] = cc[257];
+    }
+  }
+  __syncthreads();
+  const int lvi = t >> 1, vi = v0 + lvi, half = t & 1;
+  const float* Sh = S + (size_t)h * 16384;
+  float srow[64];
+#pragma unroll
+  for (int kc = 0; kc < 16; ++kc) {
+    const float4 s4 = *reinterpret_cast<const float4*>(Sh + (half * 16 + kc) * 512 + vi * 4);
+    srow[kc * 4 + 0] = s4.x; srow[kc * 4 + 1] = s4.y; srow[kc * 4 + 2] = s4.z; srow[kc * 4 + 3] = s4.w;
+  }
+  for (int m = 0; m < M; ++m) {
+    const float decay = sdec[m], beta = sbet[m];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) srow[i] *= decay;
+    float kv = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 16; ++kc) {
+      const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(half * 16 + kc) * 4]);
+      kv = fmaf(srow[kc * 4 + 0], k4.x, kv);
+      kv = fmaf(srow[kc * 4 + 1], k4.y, kv);
+      kv = fmaf(srow[kc * 4 + 2], k4.z, kv);
+      kv = fmaf(srow[kc * 4 + 3], k4.w, kv);
+    }
+    kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+    const float d = (sv[m][lvi] - kv) * beta;
+    float o = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 16; ++kc) {
+      const float4 k4 = *reinterpret_cast<const float4*>(&sk[m][(half * 16 + kc) * 4]);
+      const float4 q4 = *reinterpret_cast<const float4*>(&sq[m][(half * 16 + kc) * 4]);
+      float4 n;
+      n.x = fmaf(d, k4.x, srow[kc * 4 + 0]);
+      n.y = fmaf(d, k4.y, srow[kc * 4 + 1]);
+      n.z = fmaf(d, k4.z, srow[kc * 4 + 2]);
+      n.w = fmaf(d, k4.w, srow[kc * 4 + 3]);
+      o = fmaf(n.x, q4.x, o);
+      o = fmaf(n.y, q4.y, o);
+      o = fmaf(n.z, q4.z, o);
+      o = fmaf(n.w, q4.w, o);
+      srow[kc * 4 + 0] = n.x; srow[kc * 4 + 1] = n.y; srow[kc * 4 + 2] = n.z; srow[kc * 4 + 3] = n.w;
+    }
+    o += __shfl_xor_sync(0xffffffffu, o, 1);
+    if (half == 0) so_out[(size_t)m * 4096 + h * 128 + vi] = o;
+  }
+}
+
+// 3단계(gate+rot 융합): 헤드별 RMSNorm(16스레드 반워프 shfl, 배리어 0) × sigmoid(z) + S_in·H_in(2048).
+// grid = (2, M), block = 256. 기존 `qwen4_rot_in2048_f32` 30회 런치 완전 제거.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_gdn_gate_rot_f32(const float* __restrict__ so, const float* __restrict__ z, const uint16_t* __restrict__ norm_w,
+                       const uint32_t* __restrict__ sign_bits, float* __restrict__ y) {
+  __shared__ float sm[2048];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int base = blockIdx.x * 2048 + warp * 256 + lane * 8;
+  const int j0 = (t & 15) * 8;
+  const size_t row = (size_t)blockIdx.y * 4096;
+  float v[8], zv[8], nw[8];
+  q4c_ld8(so + row + base, v);
+  q4c_ld8(z + row + base, zv);
+  q4c_ldbf8(norm_w + j0, nw);
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  const float inv = 1.0f / sqrtf(ss / 128.0f + Q4L_EPS);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = v[i] * inv * nw[i] * q4c_sigmoid(zv[i]);
+  q4c_sign_in8(v, sign_bits, base);
+  q4c_wht_block<8>(v, warp, lane, sm, 0);
+  const float sc = 1.0f / sqrtf(2048.0f);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= sc;
+  q4c_st8(y + row + base, v);
 }
 
 // 수락 길이 k(meta[2])만큼 모든 GDN 층의 상태 S를 캐시된 (k, v, decay, β)로 전진시킨다(제자리, 롤백/커밋 겸용).
