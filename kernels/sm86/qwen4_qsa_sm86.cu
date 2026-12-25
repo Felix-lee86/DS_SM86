@@ -691,6 +691,96 @@ __device__ __forceinline__ void q4q_mma16(float (&c)[4], uint32_t a0, uint32_t a
                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// 디코드(M≤8) 고속 QSA 점수 커널(FP16 blkk 1회 공유 로드 + mma.m16n8k16 + FP16 점수 출력).
+// 기존 qwen4_qsa_score_f32는 grid.y=M으로 같은 blkk를 8회 중복 읽기(128K 696 MB, 512K 2.68 GB)했으나,
+// 본 커널은 최대 8쿼리×4헤드=32행을 SMEM(8.5 KiB)에 1회 적재하고 blkk 64블록씩 단 1회만 읽어 M행 전원 공유한다(blkk 트래픽 8× 절감).
+// pf_qsa_score_tc_f16과 동일한 mma·셔플·FP16 반올림 순서를 써서 AR(M=1) == Verify(M=4/8) 비트 일치를 보장한다.
+// grid = (min(256, ceil(max_blocks/64)), 1, 1), block = 128.
+#define Q4Q_QS16 136
+extern "C" __global__ void __launch_bounds__(128, 2)
+qwen4_qsa_score_tc_f16(const float* __restrict__ qidx, const __half* __restrict__ blkk,
+                       const int* __restrict__ meta, uint16_t* __restrict__ scores,
+                       int stride, int rows) {
+  __shared__ __align__(16) uint16_t sQh[32 * Q4Q_QS16];
+  const int pos0 = meta[0];
+  const int plast = pos0 + rows - 1;
+  if (plast + 1 <= Q4Q_DENSE_MAX) return;
+  const int nvis_max = (plast + 1) >> 2;
+  if ((int)blockIdx.x * 64 >= nvis_max) return;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  // 최대 8쿼리 × 4헤드 = 32행 × 128차원 FP16 적재 (1024 float4 / 128스레드 = 8회)
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int idx = tid + 128 * i, r = idx >> 5, c4 = idx & 31;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if ((r >> 2) < rows) v = __ldg(reinterpret_cast<const float4*>(qidx + (size_t)r * 128 + c4 * 4));
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(&sQh[r * Q4Q_QS16 + c4 * 4]) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+  }
+  __syncthreads();
+  const float scale = 1.0f / sqrtf(128.0f);
+  const int nmt = (rows + 3) >> 2;
+  const int step = (int)gridDim.x * 64;
+  for (int base = (int)blockIdx.x * 64; base < nvis_max; base += step) {
+    uint32_t bh[2][8][2];
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int b = base + warp * 16 + n * 8 + g;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        uint2 v = make_uint2(0u, 0u);
+        if (b < nvis_max) v = __ldg(reinterpret_cast<const uint2*>(blkk + (size_t)b * 128 + k * 16 + 4 * t));
+        bh[n][k][0] = v.x;
+        bh[n][k][1] = v.y;
+      }
+    }
+#pragma unroll 1
+    for (int mt = 0; mt < nmt; ++mt) {
+      float C[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint2 h0 = *reinterpret_cast<const uint2*>(&sQh[(16 * mt + g) * Q4Q_QS16 + k * 16 + 4 * t]);
+        const uint2 h8 = *reinterpret_cast<const uint2*>(&sQh[(16 * mt + g + 8) * Q4Q_QS16 + k * 16 + 4 * t]);
+        q4q_mma16(C[0], h0.x, h8.x, h0.y, h8.y, bh[0][k][0], bh[0][k][1]);
+        q4q_mma16(C[1], h0.x, h8.x, h0.y, h8.y, bh[1][k][0], bh[1][k][1]);
+      }
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          v[i] = fmaxf(C[n][i], 0.f);
+          v[i] += __shfl_xor_sync(0xffffffffu, v[i], 4);
+          v[i] += __shfl_xor_sync(0xffffffffu, v[i], 8);
+        }
+        if ((g & 3) == 0) {
+          const int col = base + warp * 16 + n * 8 + 2 * t;
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            const int qi = 4 * mt + (g >> 2) + 2 * half;
+            if (qi < rows) {
+              const int p_qi = pos0 + qi;
+              if (p_qi + 1 > Q4Q_DENSE_MAX) {
+                const int nvis = (p_qi + 1) >> 2;
+                uint16_t* sp = scores + (size_t)qi * stride;
+                if (col < nvis) {
+                  const __half h0 = __float2half_rn(v[2 * half] * scale);
+                  sp[col] = *reinterpret_cast<const uint16_t*>(&h0);
+                }
+                if (col + 1 < nvis) {
+                  const __half h1 = __float2half_rn(v[2 * half + 1] * scale);
+                  sp[col + 1] = *reinterpret_cast<const uint16_t*>(&h1);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 template <bool FP16_KV>
 __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, const void* __restrict__ kq_v,
                                                 const float* __restrict__ ks, const void* __restrict__ vq_v,

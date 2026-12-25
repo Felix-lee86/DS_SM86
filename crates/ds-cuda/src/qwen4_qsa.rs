@@ -141,14 +141,14 @@ impl<'d> Qwen4Exec<'d> {
         let (kn, bk) = (a.index_k_layernorm.ptr, qs.blkk + (ai * qs.stride * 128 * 2) as u64);
         let mut p = kargs![ik, kn, meta, bk];
         unsafe { qs.k.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
-        // 4) 점수(512K에서도 grid.x≤128 스트라이드) + 5) 선택
-        let (sc, stride) = (qs.scores, qs.stride as i32);
-        let mut p = kargs![qi, bk, meta, sc, stride];
-        let gx = (ctx / QSA_RATIO).div_ceil(64).min(128) as u32;
-        unsafe { qs.k.launch("qwen4_qsa_score_f32", [gx, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        // 4) 점수(FP16 TC 1회 blkk 공유 로드, blkk 대역폭 8× 절감) + 5) 2패스 FP16 radix 선택
+        let (sc, stride, rows) = (qs.scores, qs.stride as i32, m as i32);
+        let mut p = kargs![qi, bk, meta, sc, stride, rows];
+        let gx = (ctx / QSA_RATIO).div_ceil(64).min(256) as u32;
+        unsafe { qs.k.launch("qwen4_qsa_score_tc_f16", [gx, 1, 1], 128, 0, &self.stream, &mut p)? };
         let sel = qs.sel;
         let mut p = kargs![sc, meta, sel, stride];
-        unsafe { qs.k.launch("qwen4_qsa_select_f32", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
+        unsafe { qs.k.launch("qwen4_qsa_select_f16", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
         // 6) Q4 GQA-8Q 공유 KV + Split-KV(8) 어텐션(FP16 KV / INT8 KV 분기)
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;

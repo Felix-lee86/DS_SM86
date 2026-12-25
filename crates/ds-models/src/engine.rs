@@ -1394,9 +1394,11 @@ impl InferenceEngine {
 
     /// 투기적 디코드(DFlash2 드래프터) 실제 활성 여부(Muse·Qwen4 공통).
     pub fn spec_decode_active(&self) -> bool {
-        self.muse_gpu
-            .as_ref()
-            .is_some_and(|state| state.dflash.is_some())
+        (spec_decode_enabled()
+            && self
+                .muse_gpu
+                .as_ref()
+                .is_some_and(|state| state.dflash.is_some()))
             || self
                 .qwen4_gpu
                 .as_deref()
