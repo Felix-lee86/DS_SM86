@@ -1205,28 +1205,29 @@ qwen4_gdn_verify_prep_f32(const float* __restrict__ qkv_rot, const float* __rest
   }
 }
 
-// 2단계(rec): V-차원 128을 4분할(grid=(32,4)=128 CTA, block=64)해 상태 S(60 MB/30층) DRAM 병렬도 4×. 연산 순서 100% 비트 일치.
-extern "C" __global__ void __launch_bounds__(64)
+// 2단계(rec): V-차원 128을 8분할(grid=(32,8)=256 CTA, block=32=1워프)해 상태 S(60 MB/30층) DRAM 병렬도 8×. 연산 순서 100% 비트 일치.
+extern "C" __global__ void __launch_bounds__(32)
 qwen4_gdn_verify_rec_f32(const float* __restrict__ S, const float* __restrict__ q_in,
                          const float* __restrict__ cache, float* __restrict__ so_out, int M) {
-  __shared__ float sq[8][128], sk[8][128], sv[8][32];
+  __shared__ float sq[8][128], sk[8][128], sv[8][16];
   __shared__ float sdec[8], sbet[8];
-  const int h = blockIdx.x, v0 = blockIdx.y * 32;
+  const int h = blockIdx.x, v0 = blockIdx.y * 16;
   const int t = threadIdx.x;
   for (int m = 0; m < M; ++m) {
     const float* qi = q_in + (size_t)m * 4096 + h * 128;
     const float* cc = cache + ((size_t)m * 32 + h) * 258;
-    sq[m][t] = qi[t];
-    sq[m][t + 64] = qi[t + 64];
-    sk[m][t] = cc[t];
-    sk[m][t + 64] = cc[t + 64];
-    if (t < 32) sv[m][t] = cc[128 + v0 + t];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      sq[m][t + i * 32] = qi[t + i * 32];
+      sk[m][t + i * 32] = cc[t + i * 32];
+    }
+    if (t < 16) sv[m][t] = cc[128 + v0 + t];
     if (t == 0) {
       sdec[m] = cc[256];
       sbet[m] = cc[257];
     }
   }
-  __syncthreads();
+  __syncwarp();
   const int lvi = t >> 1, vi = v0 + lvi, half = t & 1;
   const float* Sh = S + (size_t)h * 16384;
   float srow[64];
@@ -1299,6 +1300,59 @@ qwen4_gdn_gate_rot_f32(const float* __restrict__ so, const float* __restrict__ z
 #pragma unroll
   for (int i = 0; i < 8; ++i) v[i] *= sc;
   q4c_st8(y + row + base, v);
+}
+
+// 수락 길이 k(커널 스칼라 인자)만큼 모든 GDN 층의 상태 S를 비동기 전진(H2D·호스트 sync 0회).
+// grid = (32 헤드, n_layers), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_gdn_replay_k_f32(float* __restrict__ S_all, const float* __restrict__ cache_all, int kacc) {
+  __shared__ float skv[8][256];
+  __shared__ float sdb[8][2];
+  const int h = blockIdx.x, layer = blockIdx.y;
+  const int t = threadIdx.x;
+  const float* cache = cache_all + (size_t)layer * 8 * 32 * 258;
+  for (int m = 0; m < kacc; ++m) {
+    skv[m][t] = cache[((size_t)m * 32 + h) * 258 + t];
+    if (t < 2) sdb[m][t] = cache[((size_t)m * 32 + h) * 258 + 256 + t];
+  }
+  __syncthreads();
+  const int vi = t >> 1, half = t & 1;
+  float* Sh = S_all + (size_t)layer * 32 * 16384 + (size_t)h * 16384;
+  float srow[64];
+#pragma unroll
+  for (int kc = 0; kc < 16; ++kc) {
+    const float4 s4 = *reinterpret_cast<const float4*>(Sh + (half * 16 + kc) * 512 + vi * 4);
+    srow[kc * 4 + 0] = s4.x; srow[kc * 4 + 1] = s4.y; srow[kc * 4 + 2] = s4.z; srow[kc * 4 + 3] = s4.w;
+  }
+  for (int m = 0; m < kacc; ++m) {
+    const float decay = sdb[m][0], beta = sdb[m][1];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) srow[i] *= decay;
+    float kv = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 16; ++kc) {
+      const float4 k4 = *reinterpret_cast<const float4*>(&skv[m][(half * 16 + kc) * 4]);
+      kv = fmaf(srow[kc * 4 + 0], k4.x, kv);
+      kv = fmaf(srow[kc * 4 + 1], k4.y, kv);
+      kv = fmaf(srow[kc * 4 + 2], k4.z, kv);
+      kv = fmaf(srow[kc * 4 + 3], k4.w, kv);
+    }
+    kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+    const float d = (skv[m][128 + vi] - kv) * beta;
+#pragma unroll
+    for (int kc = 0; kc < 16; ++kc) {
+      const float4 k4 = *reinterpret_cast<const float4*>(&skv[m][(half * 16 + kc) * 4]);
+      srow[kc * 4 + 0] = fmaf(d, k4.x, srow[kc * 4 + 0]);
+      srow[kc * 4 + 1] = fmaf(d, k4.y, srow[kc * 4 + 1]);
+      srow[kc * 4 + 2] = fmaf(d, k4.z, srow[kc * 4 + 2]);
+      srow[kc * 4 + 3] = fmaf(d, k4.w, srow[kc * 4 + 3]);
+    }
+  }
+#pragma unroll
+  for (int kc = 0; kc < 16; ++kc) {
+    *reinterpret_cast<float4*>(Sh + (half * 16 + kc) * 512 + vi * 4) =
+        make_float4(srow[kc * 4 + 0], srow[kc * 4 + 1], srow[kc * 4 + 2], srow[kc * 4 + 3]);
+  }
 }
 
 // 수락 길이 k(meta[2])만큼 모든 GDN 층의 상태 S를 캐시된 (k, v, decay, β)로 전진시킨다(제자리, 롤백/커밋 겸용).

@@ -99,7 +99,6 @@ pub(crate) struct VerifyState<'d> {
     pin_events: Vec<CudaEvent<'d>>,
     pin_ring: Cell<usize>,
     pin_used: Vec<Cell<bool>>,
-    pinned_k: RefCell<PinnedBuf<'d>>,
     pinned_out: RefCell<PinnedBuf<'d>>,
     /// 탭(DFlash2 은닉) 기록 여부. 꺼두면 `tap` 인자가 null이라 mix_out가 쓰지 않는다.
     taps_on: Cell<bool>,
@@ -182,7 +181,6 @@ impl<'d> VerifyState<'d> {
             pin_events,
             pin_ring: Cell::new(0),
             pin_used: (0..PIN_RING).map(|_| Cell::new(false)).collect(),
-            pinned_k: RefCell::new(drv.mem_host_alloc(16).map_err(|e| e.to_string())?),
             pinned_out: RefCell::new(drv.mem_host_alloc(4 * MM).map_err(|e| e.to_string())?),
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
@@ -304,18 +302,22 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 블록 단위(M행) ─────────────────────────────
 
-    /// HC 입력 믹스(M행, Q3 고속 커널: norm_rht_m8 + inject_m8 + down_split/reduce_mid 융합 + up + mix_out_m8).
+    /// HC 입력 믹스(M행, Q3 고속 커널: norm_rht_m8 + side 스트림 inject_m8 병렬 + down_split/reduce_mid 융합 + up + mix_out).
     fn hc_mix_m(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize) -> Result<(), String> {
         let v = &self.v8.b;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, sg, xn, xr) = (v.res, hc.hc_norm.ptr, hc.down.sign_in, v.xn, v.xr);
         let mut p = kargs![res, pb, pi, po, hcn, sg, xn, xr];
         unsafe { self.lay.launch("qwen4_hc_norm_rht_m8_f32", [1, m as u32, 1], 512, 0, &self.stream, &mut p)? };
+        // inj_out은 다음 블록에서만 읽히므로 side 스트림에서 down/reduce_mid/up/mix_out(21 µs)과 100% 병렬 실행한다.
+        self.ev_fork.record(&self.stream).map_err(s)?;
+        self.side.wait_event(&self.ev_fork).map_err(s)?;
         {
             let (injw, mi) = (hc.block_inject.ptr, m as i32);
             let mut p = kargs![xn, injw, inj_out, mi];
-            unsafe { self.lay.launch("qwen4_hc_inject_m8_f32", [4, 1, 1], 512, 0, &self.stream, &mut p)? };
+            unsafe { self.lay.launch("qwen4_hc_inject_m8_f32", [4, 1, 1], 512, 0, &self.side, &mut p)? };
         }
+        self.ev_join.record(&self.side).map_err(s)?;
         // hc.down(plain8 [256, 8192]): split-K 부분합 직후 reduce+mid 1커널 융합(80회 런치·lo 왕복 제거)
         if matches!(hc.down.kind, LinearKind::Plain8) && hc.down.n == 256 && hc.down.k % 8192 == 0 && m <= MM {
             let part = v.p8_part;
@@ -337,7 +339,8 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin_m(v.lo2, &hc.up, v.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (v.gate_rot, hc.up.out_signs, v.xn, v.blk_in, v.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p) }
+        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
+        self.stream.wait_event(&self.ev_join).map_err(s)
     }
 
     fn gdn_m(&self, l: usize, g: &Qwen4Gdn, m: usize) -> Result<u64, String> {
@@ -363,7 +366,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         {
             let mut p = kargs![sst, q_tmp, cache, so_buf, mi];
-            unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 4, 1], 64, 0, &self.stream, &mut p)? };
+            unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 8, 1], 32, 0, &self.stream, &mut p)? };
         }
         {
             let out_sign = g.out_proj.sign_in;
@@ -491,7 +494,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_bf16_m(&self.stream, v.lo2, &fm.up, v.gate_rot, m)?;
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
         self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
         if alpha != 0.0 {
@@ -732,25 +735,15 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { self.lay.launch("qwen4_gdn_replay_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
     }
 
-    /// 수락 길이 `k`(1..=M)로 GDN 상태를 정확히 `pos + k` 시점으로 전진시킨다(캐시 재생). 이후 `pos + k`부터 AR/검증을 이어갈 수 있다.
+    /// 수락 길이 `k`(1..=M)로 GDN 상태를 정확히 `pos + k` 시점으로 비동기 전진시킨다(H2D·동기화 0회).
     pub fn commit_accepted(&self, k: usize) -> Result<(), String> {
         if k > MM {
             return Err(format!("수락 길이 {k} > {MM}"));
         }
         let vs = &self.v8;
-        {
-            let mut pk = vs.pinned_k.borrow_mut();
-            pk.as_mut_slice()[..4].copy_from_slice(&(k as i32).to_le_bytes());
-        }
-        let pk = vs.pinned_k.borrow();
-        self.drv
-            .memcpy_h2d_async_at(vs.b.inbuf + OFF8_META + 8, &pk.as_slice()[..4], &self.stream)
-            .map_err(s)?;
-        let (sa, cache, meta, ng) = (self.b.gdn_s, vs.b.gdn_cache, vs.b.inbuf + OFF8_META, vs.n_gdn as u32);
-        let mut p = kargs![sa, cache, meta];
-        unsafe { self.lay.launch("qwen4_gdn_replay_f32", [32, ng, 1], 256, 0, &self.stream, &mut p)? };
-        // 핀드 4 B는 H2D 완료 전에 덮이면 안 되므로 동기화한다(커밋은 라운드당 1회, 비용 무시 가능).
-        self.synchronize()
+        let (sa, cache, ki, ng) = (self.b.gdn_s, vs.b.gdn_cache, k as i32, vs.n_gdn as u32);
+        let mut p = kargs![sa, cache, ki];
+        unsafe { self.lay.launch("qwen4_gdn_replay_k_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
     }
 
     /// 검증창 argmax 토큰 M개를 읽는다(4·M B D2H).

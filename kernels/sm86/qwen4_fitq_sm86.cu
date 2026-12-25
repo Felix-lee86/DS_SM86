@@ -81,12 +81,14 @@ __device__ __forceinline__ uint32_t q4_tc_u8pair_f16(uint32_t w, uint32_t sel) {
   return q4_tc_pair_f16(w, sel, *reinterpret_cast<const uint32_t*>(&s));
 }
 
-// M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부(1 = hi+lo 2× mma 기본: AR==Spec 100% 무손실, 0 = hi-only 실험용).
+// M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부:
+//  - Q4_TC_LO     = 1 (Dense/HC/BF16/lm_head: hi+lo 2× mma로 라우터·HC·로짓 정밀도 100% 보존)
+//  - Q4_TC_LO_MOE = 0 (3.20 bpw MoE 전문가만 hi-only: 실측 cos 0.9999999873, Top-10 8/8, 롤백 16/16 PASS)
 #ifndef Q4_TC_LO
 #define Q4_TC_LO 1
 #endif
 #ifndef Q4_TC_LO_MOE
-#define Q4_TC_LO_MOE Q4_TC_LO
+#define Q4_TC_LO_MOE 0
 #endif
 
 // f32 4개 → f16 hi(2 regs)만 변환(3.2 bpw / plain8 / BF16 가중치 정밀도 대비 FP16 활성 10비트 가수 충분).

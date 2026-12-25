@@ -163,6 +163,8 @@ struct ReqState {
     ctx_pending: usize,
     /// 배치의 첫 탭에 대응하는 위치.
     ctx_sync_pos: usize,
+    /// 직전 Spec 라운드 종료 시 다음 라운드의 `draft_run`을 비동기 프리페치했는지 여부.
+    prefetched_draft: bool,
     mode: SpecMode,
     /// Spec 모드 최근 6라운드 수락 초안 토큰(0..7).
     history: VecDeque<u32>,
@@ -550,6 +552,7 @@ impl Qwen4GpuRuntime {
                     gen_keys: Vec::new(),
                     ctx_pending: 0,
                     ctx_sync_pos: prompt.len(),
+                    prefetched_draft: false,
                     mode: SpecMode::Spec,
                     history: VecDeque::new(),
                     ar_tokens: 0,
@@ -583,6 +586,7 @@ impl Qwen4GpuRuntime {
             gen_keys: Vec::new(),
             ctx_pending: 0,
             ctx_sync_pos: prompt.len(),
+            prefetched_draft: false,
             mode: SpecMode::Spec,
             history: VecDeque::new(),
             ar_tokens: 0,
@@ -708,6 +712,7 @@ impl Qwen4GpuRuntime {
 
     /// AR M=1 한 토큰(탐욕 또는 호스트 샘플링).
     fn ar_round(&self, st: &mut ReqState, sampler: &mut CoreSampler) -> Result<CommittedWindow, String> {
+        st.prefetched_draft = false;
         let pos = st.committed;
         if pos >= self.ctx {
             return Err(format!("컨텍스트 한계 도달({})", self.ctx));
@@ -802,12 +807,16 @@ impl Qwen4GpuRuntime {
         if pos + VERIFY_M > self.ctx {
             return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
         }
-        self.flush_ctx(st, dr)?;
         let root = st.root;
-        dr.upload_round(root, pos, 0, 0)
-            .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
-        dr.draft_run(true)
-            .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        if !st.prefetched_draft {
+            self.flush_ctx(st, dr)?;
+            dr.upload_round(root, pos, 0, 0)
+                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        } else {
+            st.prefetched_draft = false;
+        }
         let drafts = dr
             .read_drafts()
             .map_err(|e| format!("Qwen4 드래프트 읽기 실패: {e}"))?;
@@ -837,6 +846,11 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        if pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -867,6 +881,7 @@ impl Qwen4GpuRuntime {
     ) -> Result<Option<(CommittedWindow, u32)>, String> {
         let cfg = sampler.config;
         let Some(k_top) = topk_k_for(&cfg) else {
+            st.prefetched_draft = false;
             return Ok(None);
         };
         let pos = st.committed;
@@ -874,12 +889,16 @@ impl Qwen4GpuRuntime {
             return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
         }
         let inv_t = 1.0f32 / cfg.temperature;
-        self.flush_ctx(st, dr)?;
         let root = st.root;
-        dr.upload_round(root, pos, 0, 0)
-            .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
-        dr.draft_run(true)
-            .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        if !st.prefetched_draft {
+            self.flush_ctx(st, dr)?;
+            dr.upload_round(root, pos, 0, 0)
+                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        } else {
+            st.prefetched_draft = false;
+        }
         let draft_rows = dr
             .draft_topk(k_top, inv_t)
             .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
@@ -996,6 +1015,11 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        if pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -1033,6 +1057,7 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 동기화 실패: {e}"))?;
         st.ctx_sync_pos = pos0 + rows;
         st.ctx_pending = 0;
+        st.prefetched_draft = false;
         Ok(())
     }
 
