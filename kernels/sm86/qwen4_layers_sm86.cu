@@ -1424,133 +1424,168 @@ __device__ __forceinline__ unsigned int q4t_key(float v) {
   return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
 }
 
-// 행별 상위 K개 로짓 + (max_logit, logsumexp(logit*inv_temp)) 추출. grid = rows, block = 512.
-// out_val/out_idx: [rows][K] (비정렬), out_stats: [rows][2] = (max_logit, lse_scaled).
-extern "C" __global__ void __launch_bounds__(512)
-qwen4_topk_logits_f32(const float* __restrict__ logits, int rows, int vocab, int K, float inv_temp,
-                      float* __restrict__ out_val, int* __restrict__ out_idx, float* __restrict__ out_stats) {
-  __shared__ unsigned int hist[2048];
-  __shared__ float red_f[32];
-  __shared__ double red_d[32];
-  __shared__ int red_i[32];
-  __shared__ float s_max_raw;
-  __shared__ unsigned int s_prefix;
-  __shared__ unsigned int s_mask;
-  __shared__ int s_remaining;
-  __shared__ int s_count_equal;
-  __shared__ unsigned int s_out_cnt;
-  __shared__ int s_last_id;
+__device__ __forceinline__ float q4t_unkey(unsigned int k) {
+  return (k < 0x80000000u) ? __uint_as_float(~k) : __uint_as_float(k ^ 0x80000000u);
+}
 
+// ── Phase Q1 멀티블록 Top-K (정확 radix select, 3패스 11+11+10비트) ──
+// 호스트 루프: init → (scan0, select0) → (scan1, select1) → (scan2, select2) → gather.
+// 각 줄의 grid = (B, rows), block = 256. hist: [rows][2048] uint.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_init_f32(int rows, int K, unsigned int* __restrict__ hist, unsigned int* __restrict__ prefix,
+                    unsigned int* __restrict__ mask, int* __restrict__ remaining, int* __restrict__ count_eq,
+                    unsigned int* __restrict__ max_key, double* __restrict__ lse_sum,
+                    unsigned int* __restrict__ out_cnt) {
   const int row = blockIdx.x;
   if (row >= rows) return;
-  const int tid = threadIdx.x;
-  const int nt = blockDim.x;
+  for (int b = threadIdx.x; b < 2048; b += blockDim.x) hist[(size_t)row * 2048 + b] = 0u;
+  if (threadIdx.x == 0) {
+    prefix[row] = 0u;
+    mask[row] = 0u;
+    remaining[row] = K;
+    count_eq[row] = 0;
+    max_key[row] = 0u;
+    lse_sum[row] = 0.0;
+    out_cnt[row] = 0u;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_scan_f32(const float* __restrict__ logits, int rows, int vocab, int pass, float inv_temp,
+                    unsigned int* __restrict__ hist, const unsigned int* __restrict__ prefix,
+                    const unsigned int* __restrict__ mask, const unsigned int* __restrict__ max_key,
+                    double* __restrict__ lse_sum) {
+  __shared__ unsigned int sh[2048];
+  __shared__ unsigned int red_u[8];
+  __shared__ double red_d[8];
+  const int row = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x;
   const int lane = tid & 31, warp = tid >> 5;
+  const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+  const int nbits = (pass == 2) ? 10 : 11;
+  const int nbins = 1 << nbits;
+  const unsigned int pref = prefix[row];
+  const unsigned int msk = mask[row];
+  for (int b = tid; b < 2048; b += nt) sh[b] = 0u;
+  __syncthreads();
+
   const float* lg = logits + (size_t)row * vocab;
-
-  for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
-  __syncthreads();
-
-  float lmax = -INFINITY;
-  for (int i = tid; i < vocab; i += nt) {
+  unsigned int kmax = 0u;
+  double lsum = 0.0;
+  const float max_scaled = (pass == 1) ? (q4t_unkey(max_key[row]) * inv_temp) : 0.0f;
+  for (int i = blockIdx.x * nt + tid; i < vocab; i += gridDim.x * nt) {
     const float v = lg[i];
-    if (v > lmax) lmax = v;
-    atomicAdd(&hist[q4t_key(v) >> 21], 1u);
-  }
-  for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
-  if (lane == 0) red_f[warp] = lmax;
-  __syncthreads();
-  if (tid == 0) {
-    float m = red_f[0];
-    for (int w = 1; w < (nt >> 5); ++w) m = fmaxf(m, red_f[w]);
-    s_max_raw = m;
-    out_stats[row * 2] = m;
-  }
-  __syncthreads();
-
-  unsigned int prefix = 0u, mask = 0u;
-  int remaining = K;
-  for (int pass = 0; pass < 3; ++pass) {
-    const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
-    const int nbits = (pass == 2) ? 10 : 11;
-    const int nbins = 1 << nbits;
-    if (pass > 0) {
-      for (int b = tid; b < nbins; b += nt) hist[b] = 0u;
-      __syncthreads();
-      double lsum = 0.0;
-      const float max_scaled = s_max_raw * inv_temp;
-      for (int i = tid; i < vocab; i += nt) {
-        const float v = lg[i];
-        if (pass == 1) {
-          const float sc = (v == v) ? (v * inv_temp) : -INFINITY;
-          lsum += (double)expf(sc - max_scaled);
-        }
-        const unsigned int key = q4t_key(v);
-        if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & (nbins - 1)], 1u);
-      }
+    const unsigned int key = q4t_key(v);
+    if (pass == 0) {
+      if (key > kmax) kmax = key;
+      atomicAdd(&sh[key >> 21], 1u);
+    } else {
+      if ((key & msk) == pref) atomicAdd(&sh[(key >> shift) & (nbins - 1)], 1u);
       if (pass == 1) {
-        for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
-        if (lane == 0) red_d[warp] = lsum;
-        __syncthreads();
-        if (tid == 0) {
-          double tot = 0.0;
-          for (int w = 0; w < (nt >> 5); ++w) tot += red_d[w];
-          out_stats[row * 2 + 1] = (tot > 0.0) ? (max_scaled + logf((float)tot)) : -INFINITY;
-        }
+        const float sc = (v == v) ? (v * inv_temp) : -INFINITY;
+        lsum += (double)expf(sc - max_scaled);
       }
     }
-    __syncthreads();
-    if (tid == 0) {
-      unsigned int cum = 0u;
-      int chosen = 0;
-      for (int b = nbins - 1; b >= 0; --b) {
-        const unsigned int c = hist[b];
-        if (cum + c >= (unsigned int)remaining) { chosen = b; break; }
-        cum += c;
-      }
-      s_prefix = prefix | ((unsigned int)chosen << shift);
-      s_mask = mask | (((1u << nbits) - 1u) << shift);
-      s_remaining = remaining - (int)cum;
-      if (pass == 2) s_count_equal = (int)hist[chosen];
-    }
-    __syncthreads();
-    prefix = s_prefix;
-    mask = s_mask;
-    remaining = s_remaining;
-    __syncthreads();
   }
-
-  if (tid == 0) s_out_cnt = 0u;
+  if (pass == 0) {
+    for (int o = 16; o > 0; o >>= 1) {
+      const unsigned int ov = __shfl_xor_sync(0xffffffffu, kmax, o);
+      if (ov > kmax) kmax = ov;
+    }
+    if (lane == 0) red_u[warp] = kmax;
+  } else if (pass == 1) {
+    for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+    if (lane == 0) red_d[warp] = lsum;
+  }
   __syncthreads();
-  for (int i = tid; i < vocab; i += nt) {
+  if (threadIdx.x == 0) {
+    if (pass == 0) {
+      unsigned int m = red_u[0];
+      for (int w = 1; w < 8; ++w) if (red_u[w] > m) m = red_u[w];
+      if (m > 0u) atomicMax(&max_key[row], m);
+    } else if (pass == 1) {
+      double s = red_d[0];
+      for (int w = 1; w < 8; ++w) s += red_d[w];
+      atomicAdd(&lse_sum[row], s);
+    }
+  }
+  for (int b = tid; b < nbins; b += nt) {
+    const unsigned int c = sh[b];
+    if (c) atomicAdd(&hist[(size_t)row * 2048 + b], c);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+qwen4_topk_select_f32(int rows, int pass, float inv_temp, const unsigned int* __restrict__ hist,
+                      unsigned int* __restrict__ prefix, unsigned int* __restrict__ mask,
+                      int* __restrict__ remaining, int* __restrict__ count_eq,
+                      const unsigned int* __restrict__ max_key, const double* __restrict__ lse_sum,
+                      float* __restrict__ out_stats) {
+  const int row = blockIdx.x;
+  if (row >= rows || threadIdx.x != 0) return;
+  const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+  const int nbits = (pass == 2) ? 10 : 11;
+  const int nbins = 1 << nbits;
+  unsigned int pref = prefix[row];
+  unsigned int msk = mask[row];
+  int rem = remaining[row];
+  const unsigned int* h = hist + (size_t)row * 2048;
+  unsigned int cum = 0u;
+  int chosen = 0;
+  for (int b = nbins - 1; b >= 0; --b) {
+    const unsigned int c = h[b];
+    if (cum + c >= (unsigned int)rem) { chosen = b; break; }
+    cum += c;
+  }
+  prefix[row] = pref | ((unsigned int)chosen << shift);
+  mask[row] = msk | (((1u << nbits) - 1u) << shift);
+  remaining[row] = rem - (int)cum;
+  if (pass == 0) {
+    out_stats[row * 4] = q4t_unkey(max_key[row]);
+  } else if (pass == 1) {
+    const float max_scaled = q4t_unkey(max_key[row]) * inv_temp;
+    const double tot = lse_sum[row];
+    out_stats[row * 4 + 1] = (tot > 0.0) ? (max_scaled + logf((float)tot)) : -INFINITY;
+  } else {
+    count_eq[row] = (int)h[chosen];
+    out_stats[row * 4 + 2] = 0.0f;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_gather_f32(const float* __restrict__ logits, int rows, int vocab, int K,
+                      const unsigned int* __restrict__ prefix, const int* __restrict__ remaining,
+                      const int* __restrict__ count_eq, unsigned int* __restrict__ out_cnt,
+                      float* __restrict__ out_val, int* __restrict__ out_idx) {
+  __shared__ int s_last;
+  __shared__ int red_i[8];
+  const int row = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
+  const unsigned int pref = prefix[row];
+  const int rem = remaining[row];
+  const int eq = count_eq[row];
+  const float* lg = logits + (size_t)row * vocab;
+  const bool take_all_eq = (eq == rem);
+  for (int i = blockIdx.x * nt + tid; i < vocab; i += gridDim.x * nt) {
     const float v = lg[i];
-    if (q4t_key(v) > prefix) {
-      const unsigned int pos = atomicAdd(&s_out_cnt, 1u);
+    const unsigned int key = q4t_key(v);
+    if (key > pref || (take_all_eq && key == pref)) {
+      const unsigned int pos = atomicAdd(&out_cnt[row], 1u);
       if (pos < (unsigned int)K) {
         out_val[(size_t)row * K + pos] = v;
         out_idx[(size_t)row * K + pos] = i;
       }
     }
   }
-  __syncthreads();
-  if (s_count_equal == remaining) {
-    for (int i = tid; i < vocab; i += nt) {
-      const float v = lg[i];
-      if (q4t_key(v) == prefix) {
-        const unsigned int pos = atomicAdd(&s_out_cnt, 1u);
-        if (pos < (unsigned int)K) {
-          out_val[(size_t)row * K + pos] = v;
-          out_idx[(size_t)row * K + pos] = i;
-        }
-      }
-    }
-  } else {
+  if (eq != rem && blockIdx.x == 0) {
+    // 경계 동점(희귀): 작은 토큰 ID 우선으로 rem개를 block 0이 순차 선택.
     int last = -1;
-    const int base = (int)s_out_cnt;
-    for (int rep = 0; rep < remaining; ++rep) {
+    for (int rep = 0; rep < rem; ++rep) {
       int best = 0x7fffffff;
       for (int i = tid; i < vocab; i += nt) {
-        if (i > last && q4t_key(lg[i]) == prefix && i < best) best = i;
+        if (i > last && i < best && q4t_key(lg[i]) == pref) best = i;
       }
       for (int o = 16; o > 0; o >>= 1) {
         const int ov = __shfl_xor_sync(0xffffffffu, best, o);
@@ -1560,16 +1595,166 @@ qwen4_topk_logits_f32(const float* __restrict__ logits, int rows, int vocab, int
       __syncthreads();
       if (tid == 0) {
         int m = red_i[0];
-        for (int w = 1; w < (nt >> 5); ++w) if (red_i[w] < m) m = red_i[w];
-        s_last_id = m;
-        const int pos = base + rep;
-        if (m >= 0 && m < vocab && pos < K) {
+        for (int w = 1; w < 8; ++w) if (red_i[w] < m) m = red_i[w];
+        s_last = m;
+        const unsigned int pos = atomicAdd(&out_cnt[row], 1u);
+        if (m >= 0 && m < vocab && pos < (unsigned int)K) {
           out_val[(size_t)row * K + pos] = lg[m];
           out_idx[(size_t)row * K + pos] = m;
         }
       }
       __syncthreads();
-      last = s_last_id;
+      last = s_last;
     }
+  }
+}
+
+// ───────────────────────────── Phase Q1 초고속 문턱 필터 Top-K (3커널) ─────────────────────────────
+// 1) block_max 16개/행 → 2) row_max 문턱 통과 후보만 pool에 수집(수백 개) + LSE → 3) pool에서 Top-K 선택.
+// pool이 넘치거나 K 미만이면 stats[row*4+2] != 0으로 표시해 호스트가 정확 radix 경로로 폴백한다.
+#define Q4T_POOL_BLOCKS 16
+#define Q4T_POOL_CAP 4096
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_pool_max_f32(const float* __restrict__ logits, int rows, int vocab,
+                        unsigned int* __restrict__ block_max, unsigned int* __restrict__ pool_cnt,
+                        unsigned int* __restrict__ overflow, double* __restrict__ lse_sum) {
+  __shared__ unsigned int red[8];
+  const int row = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
+  const float* lg = logits + (size_t)row * vocab;
+  unsigned int kmax = 0u;
+  for (int i = blockIdx.x * nt + tid; i < vocab; i += gridDim.x * nt) {
+    const unsigned int key = q4t_key(lg[i]);
+    if (key > kmax) kmax = key;
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const unsigned int ov = __shfl_xor_sync(0xffffffffu, kmax, o);
+    if (ov > kmax) kmax = ov;
+  }
+  if (lane == 0) red[warp] = kmax;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int m = red[0];
+    for (int w = 1; w < 8; ++w) if (red[w] > m) m = red[w];
+    block_max[row * Q4T_POOL_BLOCKS + blockIdx.x] = m;
+    if (blockIdx.x == 0) {
+      pool_cnt[row] = 0u;
+      overflow[row] = 0u;
+      lse_sum[row] = 0.0;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_pool_filter_f32(const float* __restrict__ logits, int rows, int vocab, float inv_temp,
+                           const unsigned int* __restrict__ block_max, float* __restrict__ pool_val,
+                           int* __restrict__ pool_idx, unsigned int* __restrict__ pool_cnt,
+                           unsigned int* __restrict__ overflow, double* __restrict__ lse_sum,
+                           float* __restrict__ out_stats) {
+  __shared__ double red_d[8];
+  const int row = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
+  unsigned int rmax = 0u;
+  for (int j = 0; j < Q4T_POOL_BLOCKS; ++j) {
+    const unsigned int k = block_max[row * Q4T_POOL_BLOCKS + j];
+    if (k > rmax) rmax = k;
+  }
+  const float row_max = q4t_unkey(rmax);
+  const float max_scaled = row_max * inv_temp;
+  const float margin_raw = fmaxf(16.0f / inv_temp, 14.0f);
+  const float thr = row_max - margin_raw;
+  const float* lg = logits + (size_t)row * vocab;
+  float* pv = pool_val + (size_t)row * Q4T_POOL_CAP;
+  int* pi = pool_idx + (size_t)row * Q4T_POOL_CAP;
+  double lsum = 0.0;
+  for (int i = blockIdx.x * nt + tid; i < vocab; i += gridDim.x * nt) {
+    const float v = lg[i];
+    const float sc = (v == v) ? (v * inv_temp) : -INFINITY;
+    lsum += (double)expf(sc - max_scaled);
+    if (v >= thr) {
+      const unsigned int pos = atomicAdd(&pool_cnt[row], 1u);
+      if (pos < (unsigned int)Q4T_POOL_CAP) {
+        pv[pos] = v;
+        pi[pos] = i;
+      } else {
+        overflow[row] = 1u;
+      }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+  if (lane == 0) red_d[warp] = lsum;
+  __syncthreads();
+  if (tid == 0) {
+    double s = red_d[0];
+    for (int w = 1; w < 8; ++w) s += red_d[w];
+    atomicAdd(&lse_sum[row], s);
+    if (blockIdx.x == 0) out_stats[row * 4] = row_max;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_topk_pool_select_f32(int rows, int K, float inv_temp, const float* __restrict__ pool_val,
+                           const int* __restrict__ pool_idx, const unsigned int* __restrict__ pool_cnt,
+                           const unsigned int* __restrict__ overflow, const double* __restrict__ lse_sum,
+                           float* __restrict__ out_val, int* __restrict__ out_idx,
+                           float* __restrict__ out_stats) {
+  __shared__ float sv[Q4T_POOL_CAP];
+  __shared__ int si[Q4T_POOL_CAP];
+  __shared__ float red_v[8];
+  __shared__ int red_i[8];
+  __shared__ int red_p[8];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5;
+  const int cnt = (int)pool_cnt[row];
+  const int bad = (cnt < K || overflow[row] != 0u) ? 1 : 0;
+  if (tid == 0) {
+    const float mx = out_stats[row * 4];
+    out_stats[row * 4 + 1] = (lse_sum[row] > 0.0)
+        ? (mx * inv_temp + logf((float)lse_sum[row])) : -INFINITY;
+    out_stats[row * 4 + 2] = (float)bad;
+  }
+  if (bad) return;
+  const float* pv = pool_val + (size_t)row * Q4T_POOL_CAP;
+  const int* pi = pool_idx + (size_t)row * Q4T_POOL_CAP;
+  for (int j = tid; j < cnt; j += nt) {
+    sv[j] = pv[j];
+    si[j] = pi[j];
+  }
+  __syncthreads();
+  for (int r = 0; r < K; ++r) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    int bj = -1;
+    for (int j = tid; j < cnt; j += nt) {
+      const float v = sv[j];
+      const int id = si[j];
+      if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; bj = j; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      const int oj = __shfl_xor_sync(0xffffffffu, bj, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bj = oj; }
+    }
+    if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; red_p[warp] = bj; }
+    __syncthreads();
+    if (tid == 0) {
+      float wv = red_v[0];
+      int wi = red_i[0];
+      int wj = red_p[0];
+      for (int w = 1; w < 8; ++w) {
+        if (red_v[w] > wv || (red_v[w] == wv && red_i[w] < wi)) {
+          wv = red_v[w]; wi = red_i[w]; wj = red_p[w];
+        }
+      }
+      if (wj >= 0 && wj < cnt) sv[wj] = -INFINITY;
+      out_val[(size_t)row * K + r] = wv;
+      out_idx[(size_t)row * K + r] = wi;
+    }
+    __syncthreads();
   }
 }

@@ -20,6 +20,21 @@ pub struct SamplingScratch {
     pub(crate) pen_rep: u64,
     pub(crate) pen_gen: u64,
     pub(crate) pen_extra: u64,
+    // 문턱 필터 Top-K 경로
+    pub(crate) block_max: u64,
+    pub(crate) pool_val: u64,
+    pub(crate) pool_idx: u64,
+    pub(crate) pool_cnt: u64,
+    pub(crate) overflow: u64,
+    pub(crate) lse_sum: u64,
+    // 정확 radix 폴백 경로
+    pub(crate) hist: u64,
+    pub(crate) prefix: u64,
+    pub(crate) mask: u64,
+    pub(crate) remaining: u64,
+    pub(crate) count_eq: u64,
+    pub(crate) max_key: u64,
+    pub(crate) out_cnt: u64,
 }
 
 impl SamplingScratch {
@@ -32,11 +47,24 @@ impl SamplingScratch {
         Ok(Self {
             val: a(TOPK_MAX_ROWS * TOPK_MAX_K * 4)?,
             idx: a(TOPK_MAX_ROWS * TOPK_MAX_K * 4)?,
-            stats: a(TOPK_MAX_ROWS * 2 * 4)?,
+            stats: a(TOPK_MAX_ROWS * 4 * 4)?,
             pen_rep: a(vocab * 4)?,
             pen_gen: a(vocab * 4)?,
             // extra_rep[8][8] + extra_rep_n[8] + extra_gen[8][8] + extra_gen_n[8] = 144 i32
             pen_extra: a(144 * 4)?,
+            block_max: a(TOPK_MAX_ROWS * 16 * 4)?,
+            pool_val: a(TOPK_MAX_ROWS * 4096 * 4)?,
+            pool_idx: a(TOPK_MAX_ROWS * 4096 * 4)?,
+            pool_cnt: a(TOPK_MAX_ROWS * 4)?,
+            overflow: a(TOPK_MAX_ROWS * 4)?,
+            lse_sum: a(TOPK_MAX_ROWS * 8)?,
+            hist: a(TOPK_MAX_ROWS * 2048 * 4)?,
+            prefix: a(TOPK_MAX_ROWS * 4)?,
+            mask: a(TOPK_MAX_ROWS * 4)?,
+            remaining: a(TOPK_MAX_ROWS * 4)?,
+            count_eq: a(TOPK_MAX_ROWS * 4)?,
+            max_key: a(TOPK_MAX_ROWS * 4)?,
+            out_cnt: a(TOPK_MAX_ROWS * 4)?,
         })
     }
 }
@@ -51,6 +79,9 @@ pub struct TopkRow {
 
 impl<'d> Qwen4Exec<'d> {
     /// `logits`(`[rows][VOCAB]` f32)에서 행별 상위 `k`개와 통계를 GPU에서 추출한다.
+    ///
+    /// 1차 경로는 문턱 필터 3커널(block_max → pool+LSE → pool Top-K)이고,
+    /// pool이 K 미만/용량 초과이면 정확 멀티블록 radix 3패스로 폴백한다.
     pub(crate) fn extract_topk_from(
         &self,
         logits: u64,
@@ -63,12 +94,27 @@ impl<'d> Qwen4Exec<'d> {
         }
         let (rows_i, vocab_i, k_i) = (rows as i32, VOCAB as i32, k as i32);
         let (val, idx, stats) = (self.smp.val, self.smp.idx, self.smp.stats);
-        let mut p = kargs![logits, rows_i, vocab_i, k_i, inv_temp, val, idx, stats];
+        let s = &self.smp;
+        let grid_blocks = [16u32, rows as u32, 1u32];
+        // 1) block_max + pool 메타 초기화
+        let (bm, pcnt, ovf, lse) = (s.block_max, s.pool_cnt, s.overflow, s.lse_sum);
+        let mut p = kargs![logits, rows_i, vocab_i, bm, pcnt, ovf, lse];
+        unsafe {
+            self.lay.launch("qwen4_topk_pool_max_f32", grid_blocks, 256, 0, &self.stream, &mut p)?;
+        }
+        // 2) 문턱 통과 후보 pool 수집 + 전체 sum_exp
+        let (pval, pidx) = (s.pool_val, s.pool_idx);
+        let mut p = kargs![logits, rows_i, vocab_i, inv_temp, bm, pval, pidx, pcnt, ovf, lse, stats];
+        unsafe {
+            self.lay.launch("qwen4_topk_pool_filter_f32", grid_blocks, 256, 0, &self.stream, &mut p)?;
+        }
+        // 3) pool에서 Top-K 선택(정렬 배출)
+        let mut p = kargs![rows_i, k_i, inv_temp, pval, pidx, pcnt, ovf, lse, val, idx, stats];
         unsafe {
             self.lay.launch(
-                "qwen4_topk_logits_f32",
+                "qwen4_topk_pool_select_f32",
                 [rows as u32, 1, 1],
-                512,
+                256,
                 0,
                 &self.stream,
                 &mut p,
@@ -76,17 +122,19 @@ impl<'d> Qwen4Exec<'d> {
         }
         let mut raw_val = vec![0u8; rows * k * 4];
         let mut raw_idx = vec![0u8; rows * k * 4];
-        let mut raw_stats = vec![0u8; rows * 2 * 4];
-        self.drv
-            .memcpy_d2h_async_at(&mut raw_val, val, &self.stream)
-            .map_err(|e| e.to_string())?;
-        self.drv
-            .memcpy_d2h_async_at(&mut raw_idx, idx, &self.stream)
-            .map_err(|e| e.to_string())?;
-        self.drv
-            .memcpy_d2h_async_at(&mut raw_stats, stats, &self.stream)
-            .map_err(|e| e.to_string())?;
+        let mut raw_stats = vec![0u8; rows * 4 * 4];
+        self.drv.memcpy_d2h_async_at(&mut raw_stats, stats, &self.stream).map_err(|e| e.to_string())?;
+        self.drv.memcpy_d2h_async_at(&mut raw_val, val, &self.stream).map_err(|e| e.to_string())?;
+        self.drv.memcpy_d2h_async_at(&mut raw_idx, idx, &self.stream).map_err(|e| e.to_string())?;
         self.synchronize()?;
+        let status_of = |r: usize| -> f32 {
+            let o = r * 16 + 8;
+            f32::from_le_bytes([raw_stats[o], raw_stats[o + 1], raw_stats[o + 2], raw_stats[o + 3]])
+        };
+        let need_radix = (0..rows).any(|r| status_of(r) != 0.0);
+        if need_radix {
+            self.extract_topk_radix(logits, rows, k, inv_temp, &mut raw_val, &mut raw_idx, &mut raw_stats)?;
+        }
         let mut out = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut cands = Vec::with_capacity(k);
@@ -96,12 +144,53 @@ impl<'d> Qwen4Exec<'d> {
                 let id = i32::from_le_bytes([raw_idx[o], raw_idx[o + 1], raw_idx[o + 2], raw_idx[o + 3]]) as u32;
                 cands.push((id, v));
             }
-            let so = r * 8;
+            let so = r * 16;
             let max_logit = f32::from_le_bytes([raw_stats[so], raw_stats[so + 1], raw_stats[so + 2], raw_stats[so + 3]]);
             let lse_scaled = f32::from_le_bytes([raw_stats[so + 4], raw_stats[so + 5], raw_stats[so + 6], raw_stats[so + 7]]);
             out.push(TopkRow { cands, max_logit, lse_scaled });
         }
         Ok(out)
+    }
+
+    /// 정확 멀티블록 radix 3패스(11+11+10비트) 폴백.
+    fn extract_topk_radix(
+        &self,
+        logits: u64,
+        rows: usize,
+        k: usize,
+        inv_temp: f32,
+        raw_val: &mut [u8],
+        raw_idx: &mut [u8],
+        raw_stats: &mut [u8],
+    ) -> Result<(), String> {
+        let (rows_i, vocab_i, k_i) = (rows as i32, VOCAB as i32, k as i32);
+        let s = &self.smp;
+        let (val, idx, stats) = (s.val, s.idx, s.stats);
+        let (hist, prefix, mask, remaining) = (s.hist, s.prefix, s.mask, s.remaining);
+        let (count_eq, max_key, lse, out_cnt) = (s.count_eq, s.max_key, s.lse_sum, s.out_cnt);
+        let mut p = kargs![rows_i, k_i, hist, prefix, mask, remaining, count_eq, max_key, lse, out_cnt];
+        unsafe {
+            self.lay.launch("qwen4_topk_init_f32", [rows as u32, 1, 1], 256, 0, &self.stream, &mut p)?;
+        }
+        let grid_blocks = [16u32, rows as u32, 1u32];
+        for pass in 0..3i32 {
+            let mut p = kargs![logits, rows_i, vocab_i, pass, inv_temp, hist, prefix, mask, max_key, lse];
+            unsafe {
+                self.lay.launch("qwen4_topk_scan_f32", grid_blocks, 256, 0, &self.stream, &mut p)?;
+            }
+            let mut p = kargs![rows_i, pass, inv_temp, hist, prefix, mask, remaining, count_eq, max_key, lse, stats];
+            unsafe {
+                self.lay.launch("qwen4_topk_select_f32", [rows as u32, 1, 1], 32, 0, &self.stream, &mut p)?;
+            }
+        }
+        let mut p = kargs![logits, rows_i, vocab_i, k_i, prefix, remaining, count_eq, out_cnt, val, idx];
+        unsafe {
+            self.lay.launch("qwen4_topk_gather_f32", grid_blocks, 256, 0, &self.stream, &mut p)?;
+        }
+        self.drv.memcpy_d2h_async_at(raw_stats, stats, &self.stream).map_err(|e| e.to_string())?;
+        self.drv.memcpy_d2h_async_at(raw_val, val, &self.stream).map_err(|e| e.to_string())?;
+        self.drv.memcpy_d2h_async_at(raw_idx, idx, &self.stream).map_err(|e| e.to_string())?;
+        self.synchronize()
     }
 
     /// 검증창 로짓 `[rows][VOCAB]`에서 행별 상위 `k`개와 통계를 GPU로 추출한다.
