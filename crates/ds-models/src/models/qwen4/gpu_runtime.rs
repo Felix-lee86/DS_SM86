@@ -328,7 +328,8 @@ impl Qwen4GpuRuntime {
         if drafter.is_some() {
             exec.set_taps(true);
         }
-        let chunk_m = env_usize("DS_QWEN4_CHUNK_M", QWEN4_CHUNK_PREFILL_M);
+        let default_chunk_m = if ctx > 300_000 || kv_fp16 { 2048 } else { 4096 };
+        let chunk_m = env_usize("DS_QWEN4_CHUNK_M", default_chunk_m);
         let chunk: Option<&'static ChunkPrefill<'static, 'static>> = Some(Box::leak(Box::new(
             ChunkPrefill::new(exec, chunk_m, drafter.is_some())
                 .map_err(|e| format!("Qwen4 청크 프리필 초기화 실패: {e}"))?,

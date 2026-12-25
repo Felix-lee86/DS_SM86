@@ -160,6 +160,8 @@ pub struct ChunkPrefill<'e, 'd> {
     moe2: bool,
     /// INT8 MoE 워프당 16행 타일 수(1|2, `PF_MOE_RT`, 기본 2). 2면 B 프래그먼트·활성 타일 L2 재읽기가 절반이다.
     moe_rt: usize,
+    /// M ≥ 2048 INT8 MoE 128×128 타일(256스레드, 가중치 로드·디코드 50% 감축, `PF_MOE_TB128=0` 폴백).
+    moe_tb128: bool,
     /// FITQ dense·MoE를 INT8 텐서코어(`mma.m16n8k32.s8`)로 실행(`PF_I8=0` 폴백: f16 경로).
     i8: bool,
     /// INT8 적용 구간 비트(1 = MoE, 2 = dense 투영, 4 = HC). `PF_I8_MASK`, 기본 7.
@@ -336,6 +338,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             host_threads,
             moe2: std::env::var("PF_MOE2").map(|v| v != "0").unwrap_or(true),
             moe_rt: std::env::var("PF_MOE_RT").ok().and_then(|v| v.parse().ok()).filter(|v| *v == 1 || *v == 2).unwrap_or(2),
+            moe_tb128: std::env::var("PF_MOE_TB128").map(|v| v != "0").unwrap_or(true),
             i8: hl == 0 && std::env::var("PF_I8").map(|v| v != "0").unwrap_or(true),
             i8_mask: std::env::var("PF_I8_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7),
             attn_tc: std::env::var("PF_ATTN_TC").map(|v| v != "0").unwrap_or(true),
@@ -884,7 +887,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         Ok(a.o_proj.out_signs)
     }
 
-    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool) -> Result<(), String> {
+    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool, use_tb128: bool) -> Result<(), String> {
         let b = &self.b;
         if sx != 0 {
             if set.n % 64 != 0 || set.k % 128 != 0 {
@@ -893,6 +896,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());
             let (wl, nwl, sorted) = (b.wl, b.nwl, b.sorted);
             let (n, k, gm) = (set.n as i32, set.k as i32, gu as i32);
+            if use_tb128 && set.n % 128 == 0 {
+                let wl_cap = (8 * m).div_ceil(128) + NEXP;
+                let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
+                return unsafe { self.pf.launch("pf_gemm_moe_i8r2_128", [(set.n / 128) as u32, wl_cap as u32, 1], 256, 0, &self.ex.stream, &mut p) };
+            }
             let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
             let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
             let rt = if set.n % 128 == 0 { self.moe_rt } else { 1 };
@@ -932,11 +940,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let ns = (8 * m) as i32;
             let mut p = kargs![ids, cnt, ns];
             unsafe { self.pf.launch("pf_moe_count", [(8 * m).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+            let use_tb128 = self.moe_tb128 && self.i8 && self.i8_mask & 1 != 0 && self.moe_rt == 2 && m >= 2048;
             let mut p = kargs![cnt, off, cur, wl, nwl];
-            unsafe { self.pf.launch("pf_moe_plan", [1, 1, 1], 256, 0, st, &mut p)? };
+            let plan = if use_tb128 { "pf_moe_plan_128" } else { "pf_moe_plan" };
+            unsafe { self.pf.launch(plan, [1, 1, 1], 256, 0, st, &mut p)? };
             let mut p = kargs![ids, off, cur, sorted, ns];
             unsafe { self.pf.launch("pf_moe_scatter", [(8 * m).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
         }
+        let use_tb128 = self.moe_tb128 && self.i8 && self.i8_mask & 1 != 0 && self.moe_rt == 2 && m >= 2048;
         self.tick("route")?;
         // 공유 전문가
         self.gemm_bf(&mlp.shared_gate_proj, b.xh_blk, b.xl_blk, b.sh_g, m)?;
@@ -955,7 +966,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4, 1)?
         };
         let gu = &mlp.gate_up;
-        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true)?;
+        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true, use_tb128)?;
         self.tick("moe_gu")?;
         let dn = &mlp.down;
         let sx = if self.i8 && self.i8_mask & 1 != 0 && self.stop.get().is_none() {
@@ -971,7 +982,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4, 1)?
         };
         self.tick("moe_act")?;
-        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false)?;
+        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false, use_tb128)?;
         self.tick("moe_dn")?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (b.y_dn, b.top_ids, b.top_w, dn.out_signs_table(), b.y_sh, b.sg, b.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
