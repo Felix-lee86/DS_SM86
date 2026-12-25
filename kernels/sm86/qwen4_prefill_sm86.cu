@@ -1190,12 +1190,13 @@ pf_qsa_score_tc_f16(const float* __restrict__ qidx, const __half* __restrict__ b
             if (qi < qcnt) {
               const int nvis = (meta[0] + qbase + qi + 1) >> 2;
               uint16_t* sp = scores + (size_t)(qbase + qi) * stride;
-              if (col + 1 < nvis) {
-                const __half2 h2 = __floats2half2_rn(v[2 * half] * scale, v[2 * half + 1] * scale);
-                *reinterpret_cast<uint32_t*>(sp + col) = *reinterpret_cast<const uint32_t*>(&h2);
-              } else if (col < nvis) {
+              if (col < nvis) {
                 const __half h0 = __float2half_rn(v[2 * half] * scale);
                 sp[col] = *reinterpret_cast<const uint16_t*>(&h0);
+              }
+              if (col + 1 < nvis) {
+                const __half h1 = __float2half_rn(v[2 * half + 1] * scale);
+                sp[col + 1] = *reinterpret_cast<const uint16_t*>(&h1);
               }
             }
           }
