@@ -90,9 +90,6 @@ pub(crate) struct Bufs8 {
     gdn_cache: u64,
     /// plain8 split-K(HC down [256,8192]) 부분합 [8][MM][256] f32.
     p8_part: u64,
-    /// Q4 Phase A INT8 W8A8 활성 스케일·정수합([MM*8] f32, 총 512 B).
-    sx: u64,
-    sq: u64,
 }
 
 pub(crate) struct VerifyState<'d> {
@@ -107,8 +104,6 @@ pub(crate) struct VerifyState<'d> {
     taps_on: Cell<bool>,
     /// true면 `enqueue_m`이 lm_head·argmax(`head_m`)를 생략한다(프리필 중간 창: 로짓 불필요).
     skip_head: Cell<bool>,
-    /// Q4 Phase A: 디코드 검증창 INT8 W8A8(mma.m16n8k32.s8) 단일 파이프라인(기본 ON, `Q4_VERIFY_I8=0`으로 FP32+hi/lo A/B).
-    use_i8: Cell<bool>,
     n_gdn: usize,
 }
 
@@ -172,8 +167,6 @@ impl<'d> VerifyState<'d> {
             taps: a(f(TAP_STRIDE))?,
             gdn_cache: a(n_gdn * MM * 32 * GDN_CACHE_ROW * 4)?,
             p8_part: a(8 * MM * 256 * 4)?,
-            sx: a(MM * 8 * 4)?,
-            sq: a(MM * 8 * 4)?,
         };
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
@@ -181,9 +174,6 @@ impl<'d> VerifyState<'d> {
             pinned.push(drv.mem_host_alloc(INBUF8_BYTES).map_err(|e| e.to_string())?);
             pin_events.push(drv.event_create(0).map_err(|e| e.to_string())?);
         }
-        let use_i8 = std::env::var("Q4_VERIFY_I8").map_or(true, |v| {
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-        });
         Ok(Self {
             b,
             graphs: RefCell::new(HashMap::new()),
@@ -194,7 +184,6 @@ impl<'d> VerifyState<'d> {
             pinned_out: RefCell::new(drv.mem_host_alloc(4 * MM).map_err(|e| e.to_string())?),
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
-            use_i8: Cell::new(use_i8),
             n_gdn,
         })
     }
@@ -285,63 +274,6 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin_m_on(&self.stream, x, l, y, m)
     }
 
-    /// Q4 Phase A: INT8 W8A8 M행 GEMV(`mma.m16n8k32.s8`, 지정 스트림). M ≤ 8.
-    fn gemv_lin_i8_m_on(
-        &self,
-        st: &crate::driver::CudaStream<'d>,
-        xq: u64,
-        sx: u64,
-        sq: u64,
-        l: &GpuLinear,
-        y: u64,
-        m: usize,
-    ) -> Result<(), String> {
-        match l.kind {
-            LinearKind::Packed(tier) => {
-                let nw = packed_nw(l.n, l.k);
-                let name = self.nm(format!("qwen4_fitq_gemv_i8_{}_w{nw}_m8", tier.code()));
-                let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
-                let (data, s_row) = (l.data, l.s_row);
-                let mut p = kargs![xq, sx, sq, data, s_row, y, n, k, mi, unit];
-                unsafe { self.fit.launch(name, [(l.n / 16) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p) }
-            }
-            LinearKind::Plain8 => {
-                let (n, k) = (l.n, l.k);
-                let (ni, ki, mi) = (n as i32, k as i32, m as i32);
-                let (data, s_row) = (l.data, l.s_row);
-                if n == 256 && k % 8192 == 0 && m <= MM {
-                    let part = self.v8.b.p8_part;
-                    let mut p = kargs![xq, sx, data, s_row, part, ni, ki, mi];
-                    unsafe {
-                        self.fit.launch("qwen4_fitq_gemv_plain8_i8_t2k4_split_m8", [(n / 32) as u32, 8, 1], 256, 0, st, &mut p)?
-                    };
-                    let ks = 8i32;
-                    let mut p = kargs![part, s_row, y, ni, mi, ks];
-                    return unsafe {
-                        self.fit.launch("qwen4_fitq_plain8_splitk_reduce_m8", [m as u32, 1, 1], 256, 0, st, &mut p)
-                    };
-                }
-                let (name, grid) = if k <= 512 || n > 2048 {
-                    ("qwen4_fitq_gemv_plain8_i8_t4k1_m8", n.div_ceil(64))
-                } else {
-                    ("qwen4_fitq_gemv_plain8_i8_t1k4_m8", n / 16)
-                };
-                let mut p = kargs![xq, sx, data, s_row, y, ni, ki, mi];
-                unsafe { self.fit.launch(name, [grid as u32, 1, 1], 128, 0, st, &mut p) }
-            }
-        }
-    }
-
-    fn gemv_lin_i8_m(&self, xq: u64, sx: u64, sq: u64, l: &GpuLinear, y: u64, m: usize) -> Result<(), String> {
-        self.gemv_lin_i8_m_on(&self.stream, xq, sx, sq, l, y, m)
-    }
-
-    fn rot_in2048_i8_m(&self, x: u64, sign: u64, xq: u64, k: usize, m: usize) -> Result<(), String> {
-        let (sx, sq, nblk) = (self.v8.b.sx, self.v8.b.sq, (k / 2048) as i32);
-        let mut p = kargs![x, sign, xq, sx, sq, nblk];
-        unsafe { self.lay.launch("qwen4_rot_in2048_i8_m8", [1, m as u32, 1], 256, 0, &self.stream, &mut p) }
-    }
-
     pub(crate) fn gemv_bf16_m(&self, st: &crate::driver::CudaStream<'d>, x: u64, w: &GpuExact, y: u64, m: usize) -> Result<(), String> {
         let (n, k) = (w.shape[0], w.shape[1]);
         if n % 16 == 0 && k % 16 == 0 && n >= 16 {
@@ -375,39 +307,11 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 블록 단위(M행) ─────────────────────────────
 
-    /// HC 입력 믹스(M행, Q4 Phase A INT8 W8A8 단일 파이프라인 + 기존 FP32+hi/lo 대조 토글).
+    /// HC 입력 믹스(M행, Q3 고속 커널: norm_rht_m8 + side 스트림 inject_m8 병렬 + down_split/reduce_mid 융합 + up + mix_out).
     fn hc_mix_m(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize) -> Result<(), String> {
         let v = &self.v8.b;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, sg, xn, xr) = (v.res, hc.hc_norm.ptr, hc.down.sign_in, v.xn, v.xr);
-        if self.v8.use_i8.get() && matches!(hc.down.kind, LinearKind::Plain8) && hc.down.n == 256 && hc.down.k % 8192 == 0 {
-            let (sx, sq) = (v.sx, v.sq);
-            let mut p = kargs![res, pb, pi, po, hcn, sg, xn, xr, sx, sq];
-            unsafe { self.lay.launch("qwen4_hc_norm_rht_i8_m8", [1, m as u32, 1], 512, 0, &self.stream, &mut p)? };
-            self.ev_fork.record(&self.stream).map_err(s)?;
-            self.side.wait_event(&self.ev_fork).map_err(s)?;
-            {
-                let (injw, mi) = (hc.block_inject.ptr, m as i32);
-                let mut p = kargs![xn, injw, inj_out, mi];
-                unsafe { self.lay.launch("qwen4_hc_inject_m8_f32", [4, 1, 1], 512, 0, &self.side, &mut p)? };
-            }
-            self.ev_join.record(&self.side).map_err(s)?;
-            let part = v.p8_part;
-            let (ni, ki, mi) = (hc.down.n as i32, hc.down.k as i32, m as i32);
-            let (data, s_row) = (hc.down.data, hc.down.s_row);
-            let mut p = kargs![xr, sx, data, s_row, part, ni, ki, mi];
-            unsafe {
-                self.fit.launch("qwen4_fitq_gemv_plain8_i8_t2k4_split_m8", [(hc.down.n / 32) as u32, 8, 1], 256, 0, &self.stream, &mut p)?
-            };
-            let (osg, isg, lo2, ks) = (hc.down.out_signs, hc.up.sign_in, v.lo2, 8i32);
-            let mut p = kargs![part, s_row, osg, isg, lo2, sx, sq, mi, ks];
-            unsafe { self.lay.launch("qwen4_hc_down_reduce_mid_i8_m8", [1, m as u32, 1], 64, 0, &self.stream, &mut p)? };
-            self.gemv_lin_i8_m(v.lo2, sx, sq, &hc.up, v.gate_rot, m)?;
-            let (gr, uo, xn2, bi, xo) = (v.gate_rot, hc.up.out_signs, v.xn, v.blk_in, v.xrot);
-            let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, sx, sq, tap];
-            unsafe { self.lay.launch("qwen4_hc_mix_out_i8_m8", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
-            return self.stream.wait_event(&self.ev_join).map_err(s);
-        }
         let mut p = kargs![res, pb, pi, po, hcn, sg, xn, xr];
         unsafe { self.lay.launch("qwen4_hc_norm_rht_m8_f32", [1, m as u32, 1], 512, 0, &self.stream, &mut p)? };
         // inj_out은 다음 블록에서만 읽히므로 side 스트림에서 down/reduce_mid/up/mix_out(21 µs)과 100% 병렬 실행한다.
@@ -453,15 +357,9 @@ impl<'d> Qwen4Exec<'d> {
         // in_proj_qkv(main) ∥ in_proj_z(side) 병렬 실행
         self.ev_fork.record(&self.stream).map_err(s)?;
         self.side.wait_event(&self.ev_fork).map_err(s)?;
-        if self.v8.use_i8.get() {
-            self.gemv_lin_i8_m_on(&self.side, v.xrot, v.sx, v.sq, &g.in_proj_z, v.zbuf, m)?;
-            self.ev_join.record(&self.side).map_err(s)?;
-            self.gemv_lin_i8_m(v.xrot, v.sx, v.sq, &g.in_proj_qkv, v.qkv, m)?;
-        } else {
-            self.gemv_lin_m_on(&self.side, v.xrot, &g.in_proj_z, v.zbuf, m)?;
-            self.ev_join.record(&self.side).map_err(s)?;
-            self.gemv_lin_m(v.xrot, &g.in_proj_qkv, v.qkv, m)?;
-        }
+        self.gemv_lin_m_on(&self.side, v.xrot, &g.in_proj_z, v.zbuf, m)?;
+        self.ev_join.record(&self.side).map_err(s)?;
+        self.gemv_lin_m(v.xrot, &g.in_proj_qkv, v.qkv, m)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (qkv, z, x, qo, zo) = (v.qkv, v.zbuf, v.blk_in, g.in_proj_qkv.out_signs, g.in_proj_z.out_signs);
         let (wa, wb, cw, al, dt, nw) = (g.in_proj_a.ptr, g.in_proj_b.ptr, g.conv1d.ptr, g.a_log.ptr, g.dt_bias.ptr, g.norm.ptr);
@@ -480,20 +378,12 @@ impl<'d> Qwen4Exec<'d> {
             let mut p = kargs![sst, q_tmp, cache, so_buf, mi];
             unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 8, 1], 32, 0, &self.stream, &mut p)? };
         }
-        if self.v8.use_i8.get() {
+        {
             let out_sign = g.out_proj.sign_in;
-            let (sx, sq) = (v.sx, v.sq);
-            let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot, sx, sq];
-            unsafe { self.lay.launch("qwen4_gdn_gate_rot_i8_m8", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            self.gemv_lin_i8_m(v.gated_rot, sx, sq, &g.out_proj, v.mixer_rot, m)?;
-        } else {
-            {
-                let out_sign = g.out_proj.sign_in;
-                let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
-                unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            }
-            self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
+            let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
+            unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
+        self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
         Ok(g.out_proj.out_signs)
     }
 
@@ -513,11 +403,7 @@ impl<'d> Qwen4Exec<'d> {
             false
         };
         self.ev_join.record(&self.side).map_err(s)?;
-        if self.v8.use_i8.get() {
-            self.gemv_lin_i8_m(v.xrot, v.sx, v.sq, &a.q_proj, v.qrot, m)?;
-        } else {
-            self.gemv_lin_m(v.xrot, &a.q_proj, v.qrot, m)?;
-        }
+        self.gemv_lin_m(v.xrot, &a.q_proj, v.qrot, m)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (qr, qo, kr, vr, qn, kn, meta) =
             (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
@@ -539,24 +425,9 @@ impl<'d> Qwen4Exec<'d> {
             let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, out, mi];
             unsafe { self.lay.launch("qwen4_attn_decode_gate_m_i8_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
-        if self.v8.use_i8.get() {
-            self.rot_in2048_i8_m(v.attn_out, a.o_proj.sign_in, v.attn_rot, 4096, m)?;
-            self.gemv_lin_i8_m(v.attn_rot, v.sx, v.sq, &a.o_proj, v.mixer_rot, m)?;
-        } else {
-            self.rot_in2048_m(v.attn_out, a.o_proj.sign_in, v.attn_rot, 4096, m)?;
-            self.gemv_lin_m(v.attn_rot, &a.o_proj, v.mixer_rot, m)?;
-        }
+        self.rot_in2048_m(v.attn_out, a.o_proj.sign_in, v.attn_rot, 4096, m)?;
+        self.gemv_lin_m(v.attn_rot, &a.o_proj, v.mixer_rot, m)?;
         Ok(a.o_proj.out_signs)
-    }
-
-    fn moe_gemv_i8_m(&self, name_prefix: &str, nw: usize, xq: u64, sx: u64, sq: u64, set: &ExpertSet, y: u64) -> Result<(), String> {
-        let v = &self.v8.b;
-        let (ts, tr, tt, tu) = (set.streams_table(), set.s_row_table(), set.tier_table(), set.unit_table());
-        let (uids, umask, nu, ids) = (v.uids, v.umask, v.n_uniq, v.top_ids);
-        let (n, k) = (set.n as i32, set.k as i32);
-        let mut p = kargs![xq, sx, sq, ts, tr, tt, tu, uids, umask, nu, ids, y, n, k];
-        let nm = self.nm(format!("{name_prefix}_w{nw}"));
-        unsafe { self.fit.launch(nm, [(set.n / 32) as u32, (MM * 8) as u32, 1], (nw * 32) as u32, 0, &self.stream, &mut p) }
     }
 
     fn moe_gemv_m(&self, name_prefix: &str, nw: usize, x: u64, set: &ExpertSet, y: u64) -> Result<(), String> {
@@ -596,25 +467,14 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { self.fit.launch("qwen4_moe_router_top8_m_f32", [1, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         let gu = &mlp.gate_up;
+        self.moe_gemv_m("qwen4_moe_gemv_tc_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
         let dn = &mlp.down;
-        if self.v8.use_i8.get() {
-            self.moe_gemv_i8_m("qwen4_moe_gemv_i8_gu", self.cfg.gu_nw, v.xrot, v.sx, v.sq, gu, v.y_gu)?;
-            {
-                let (ygu, ids, osg, dsin, xdn, sx, sq) =
-                    (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn, v.sx, v.sq);
-                let mut p = kargs![ygu, ids, osg, dsin, xdn, sx, sq];
-                unsafe { self.fit.launch("qwen4_moe_swiglu_rht_i8_m8", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            }
-            self.moe_gemv_i8_m("qwen4_moe_gemv_i8_dn", self.cfg.dn_nw, v.xdn, v.sx, v.sq, dn, v.y_dn)?;
-        } else {
-            self.moe_gemv_m("qwen4_moe_gemv_tc_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
-            {
-                let (ygu, ids, osg, dsin, xdn) = (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn);
-                let mut p = kargs![ygu, ids, osg, dsin, xdn];
-                unsafe { self.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            }
-            self.moe_gemv_m("qwen4_moe_gemv_tc_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
+        {
+            let (ygu, ids, osg, dsin, xdn) = (v.y_gu, v.top_ids, gu.out_signs_table(), dn.sign_in_table(), v.xdn);
+            let mut p = kargs![ygu, ids, osg, dsin, xdn];
+            unsafe { self.fit.launch("qwen4_moe_swiglu_rht_f32", [8, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
+        self.moe_gemv_m("qwen4_moe_gemv_tc_dn", self.cfg.dn_nw, v.xdn, dn, v.y_dn)?;
         self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (v.y_dn, v.top_ids, v.top_w, dn.out_signs_table(), v.y_sh, v.sg, v.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
@@ -627,23 +487,13 @@ impl<'d> Qwen4Exec<'d> {
         if p.key_proj.sign_in != p.value_proj.sign_in {
             return Err("PLE key/value sign_in이 다르다".into());
         }
-        if self.v8.use_i8.get() {
-            self.rot_in2048_i8_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
-            self.ev_fork.record(&self.stream).map_err(s)?;
-            self.side.wait_event(&self.ev_fork).map_err(s)?;
-            self.gemv_lin_i8_m_on(&self.side, v.emb_rot, v.sx, v.sq, &p.value_proj, v.val_rot, m)?;
-            self.ev_join.record(&self.side).map_err(s)?;
-            self.gemv_lin_i8_m(v.emb_rot, v.sx, v.sq, &p.key_proj, v.key_rot, m)?;
-            self.stream.wait_event(&self.ev_join).map_err(s)?;
-        } else {
-            self.rot_in2048_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
-            self.ev_fork.record(&self.stream).map_err(s)?;
-            self.side.wait_event(&self.ev_fork).map_err(s)?;
-            self.gemv_lin_m_on(&self.side, v.emb_rot, &p.value_proj, v.val_rot, m)?;
-            self.ev_join.record(&self.side).map_err(s)?;
-            self.gemv_lin_m(v.emb_rot, &p.key_proj, v.key_rot, m)?;
-            self.stream.wait_event(&self.ev_join).map_err(s)?;
-        }
+        self.rot_in2048_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
+        self.ev_fork.record(&self.stream).map_err(s)?;
+        self.side.wait_event(&self.ev_fork).map_err(s)?;
+        self.gemv_lin_m_on(&self.side, v.emb_rot, &p.value_proj, v.val_rot, m)?;
+        self.ev_join.record(&self.side).map_err(s)?;
+        self.gemv_lin_m(v.emb_rot, &p.key_proj, v.key_rot, m)?;
+        self.stream.wait_event(&self.ev_join).map_err(s)?;
         let (res, kr, vr, ko, vo) = (v.res, v.key_rot, v.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist, meta, gs) =
             (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, self.b.ple_hist, v.inbuf + OFF8_META, v.ple_gated);
@@ -668,16 +518,9 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { self.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, &self.stream, &mut p)? };
         self.gemv_bf16_m(&self.stream, v.lo2, &fm.up, v.gate_rot, m)?;
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
-        if self.v8.use_i8.get() {
-            let (sx, sq) = (v.sx, v.sq);
-            let mut p = kargs![gr, zero, xn2, lsg, hf, hr, sx, sq, zero];
-            unsafe { self.lay.launch("qwen4_hc_mix_out_i8_m8", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
-            self.gemv_lin_i8_m(v.hrot, sx, sq, lm, v.logits, m)?;
-        } else {
-            let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
-            unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
-            self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
-        }
+        let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
+        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
+        self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
         if alpha != 0.0 {
             let kg = self.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
