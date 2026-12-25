@@ -75,6 +75,10 @@ pub struct TopkRow {
     pub cands: Vec<(u32, f32)>,
     pub max_logit: f32,
     pub lse_scaled: f32,
+    /// 문턱 필터 pool 후보 수(진단용).
+    pub pool_count: u32,
+    /// 정확 radix 폴백 사용 여부(진단용).
+    pub used_radix: bool,
 }
 
 impl<'d> Qwen4Exec<'d> {
@@ -131,6 +135,12 @@ impl<'d> Qwen4Exec<'d> {
             let o = r * 16 + 8;
             f32::from_le_bytes([raw_stats[o], raw_stats[o + 1], raw_stats[o + 2], raw_stats[o + 3]])
         };
+        let pool_counts: Vec<u32> = (0..rows)
+            .map(|r| {
+                let o = r * 16 + 12;
+                f32::from_le_bytes([raw_stats[o], raw_stats[o + 1], raw_stats[o + 2], raw_stats[o + 3]]) as u32
+            })
+            .collect();
         let need_radix = (0..rows).any(|r| status_of(r) != 0.0);
         if need_radix {
             self.extract_topk_radix(logits, rows, k, inv_temp, &mut raw_val, &mut raw_idx, &mut raw_stats)?;
@@ -147,7 +157,7 @@ impl<'d> Qwen4Exec<'d> {
             let so = r * 16;
             let max_logit = f32::from_le_bytes([raw_stats[so], raw_stats[so + 1], raw_stats[so + 2], raw_stats[so + 3]]);
             let lse_scaled = f32::from_le_bytes([raw_stats[so + 4], raw_stats[so + 5], raw_stats[so + 6], raw_stats[so + 7]]);
-            out.push(TopkRow { cands, max_logit, lse_scaled });
+            out.push(TopkRow { cands, max_logit, lse_scaled, pool_count: pool_counts[r], used_radix: need_radix });
         }
         Ok(out)
     }

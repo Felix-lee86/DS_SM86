@@ -1517,13 +1517,14 @@ qwen4_topk_scan_f32(const float* __restrict__ logits, int rows, int vocab, int p
 }
 
 extern "C" __global__ void __launch_bounds__(32)
-qwen4_topk_select_f32(int rows, int pass, float inv_temp, const unsigned int* __restrict__ hist,
+qwen4_topk_select_f32(int rows, int pass, float inv_temp, unsigned int* __restrict__ hist,
                       unsigned int* __restrict__ prefix, unsigned int* __restrict__ mask,
                       int* __restrict__ remaining, int* __restrict__ count_eq,
                       const unsigned int* __restrict__ max_key, const double* __restrict__ lse_sum,
                       float* __restrict__ out_stats) {
   const int row = blockIdx.x;
-  if (row >= rows || threadIdx.x != 0) return;
+  if (row >= rows) return;
+  if (threadIdx.x == 0) {
   const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
   const int nbits = (pass == 2) ? 10 : 11;
   const int nbins = 1 << nbits;
@@ -1550,6 +1551,12 @@ qwen4_topk_select_f32(int rows, int pass, float inv_temp, const unsigned int* __
   } else {
     count_eq[row] = (int)h[chosen];
     out_stats[row * 4 + 2] = 0.0f;
+  }
+  }
+  __syncthreads();
+  if (pass < 2) {
+    unsigned int* hw = hist + (size_t)row * 2048;
+    for (int b = threadIdx.x; b < 2048; b += blockDim.x) hw[b] = 0u;
   }
 }
 
@@ -1716,6 +1723,7 @@ qwen4_topk_pool_select_f32(int rows, int K, float inv_temp, const float* __restr
     out_stats[row * 4 + 1] = (lse_sum[row] > 0.0)
         ? (mx * inv_temp + logf((float)lse_sum[row])) : -INFINITY;
     out_stats[row * 4 + 2] = (float)bad;
+    out_stats[row * 4 + 3] = (float)cnt;
   }
   if (bad) return;
   const float* pv = pool_val + (size_t)row * Q4T_POOL_CAP;
