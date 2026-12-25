@@ -1,16 +1,16 @@
-﻿// Qwen4 QSA(Query-Sparse Attention) ?몃뜳??而ㅻ꼸(sm_86). Full-Attn 10痢듭뿉??`n_kv > 2051`???뚮쭔 ?쒖꽦.
-// Muse-Glimmer 而ㅻ꼸쨌`qwen4_layers_sm86.cu`? 遺꾨━??蹂꾨룄 cubin(`qwen4_qsa_sm86`).
+// Qwen4 QSA(Query-Sparse Attention) 인덱서 커널(sm_86). Full-Attn 10층에서 `n_kv > 2051`일 때만 활성.
+// Muse-Glimmer 커널·`qwen4_layers_sm86.cu`와 분리된 별도 cubin(`qwen4_qsa_sm86`).
 //
-// ?섏떇(CPU 李몄“ `qwen4_forward_ref.rs::qwen4_full_attn_step`? ?숈씪):
-//   idx_proj = index_qk_proj[(4+1)*128, 2048] 쨌 x      (BF16 exact, ?몄텧痢?GEMV)
+// 수식(CPU 참조 `qwen4_forward_ref.rs::qwen4_full_attn_step`와 동일):
+//   idx_proj = index_qk_proj[(4+1)*128, 2048] · x      (BF16 exact, 호출측 GEMV)
 //   q_idx[h] = RoPE64(RMSNorm_(1+w)(idx_proj[h*128..]), pos)         h = 0..3
-//   idx_k[pos] = idx_proj[512..640]  (?먯떆 ?? 痢듬퀎 [ctx][128] f32 ???
-//   釉붾줉 b(= ?곗냽 4?좏겙) ?? mean(idx_k[4b..4b+3]) ??RMSNorm_(1+w) ??RoPE64(쨌, 4b)   (4踰덉㎏ ?좏겙???꾩갑?섎뒗 ?쒓컙 ?꾩꽦)
-//   score[b] = 誇_h relu(q_idx[h]쨌blk_k[b]) / ??28,   b < nvis = (pos+1)/4
-//   ?좏깮 = ?먯닔 ?곸쐞 512釉붾줉(?숈젏? ??? ?몃뜳???곗꽑) + 遺덉셿??瑗щ━ ?좏겙(nvis*4 .. pos)
-//   ?댄뀗??= ?좏깮 ?좏겙(??2048+3媛?留?softmax(qk/16)v 쨌 sigmoid(gate)
-// n_kv ??2051?대㈃ 紐⑤뱺 而ㅻ꼸??利됱떆 諛섑솚?섍퀬 ?댄뀗??而ㅻ꼸??dense濡??숈옉??湲곗〈 寃쎈줈? 鍮꾪듃 ?⑥쐞濡?媛숇떎.
-// 紐⑤뱺 而ㅻ꼸? ?붾컮?댁뒪 硫뷀?(`meta[0] = pos`, ??m = pos+m)留??쎈뒗????CUDA Graph 罹≪쿂 ?덉쟾.
+//   idx_k[pos] = idx_proj[512..640]  (원시 키, 층별 [ctx][128] f32 저장)
+//   블록 b(= 연속 4토큰) 키: mean(idx_k[4b..4b+3]) → RMSNorm_(1+w) → RoPE64(·, 4b)   (4번째 토큰이 도착하는 순간 완성)
+//   score[b] = Σ_h relu(q_idx[h]·blk_k[b]) / √128,   b < nvis = (pos+1)/4
+//   선택 = 점수 상위 512블록(동점은 낮은 인덱스 우선) + 불완전 꼬리 토큰(nvis*4 .. pos)
+//   어텐션 = 선택 토큰(≤ 2048+3개)만 softmax(qk/16)v · sigmoid(gate)
+// n_kv ≤ 2051이면 모든 커널이 즉시 반환하고 어텐션 커널이 dense로 동작해 기존 경로와 비트 단위로 같다.
+// 모든 커널은 디바이스 메타(`meta[0] = pos`, 행 m = pos+m)만 읽는다 → CUDA Graph 캡처 안전.
 
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -19,11 +19,11 @@
 #define Q4Q_EPS 1e-6f
 #define Q4Q_DENSE_MAX 2051
 #define Q4Q_TOPK 512
-// ?먯떆 ?몃뜳???ㅻ뒗 吏곸쟾 4?좏겙 釉붾줉 ?됯퇏(pos & 3 == 3)?먮쭔 ?곕?濡?8192??留곸쑝濡?異⑸텇?섎떎(M??096 泥?겕?먯꽌??寃뱀묠 0, 鍮꾪듃 ?숈씪).
+// 원시 인덱서 키는 직전 4토큰 블록 평균(pos & 3 == 3)에만 쓰므로 8192행 링으로 충분하다(M≤4096 청크에서도 겹침 0, 비트 동일).
 #define Q4Q_IKC_RING 8192
 #define Q4Q_IKC_MASK 8191
 
-// neox half-split 遺遺?RoPE(??64李⑥썝, 罐=1e7), fp64 媛곷룄(`qwen4_layers_sm86.cu::q4l_rope64`? ?숈씪 ?섏떇).
+// neox half-split 부분 RoPE(앞 64차원, θ=1e7), fp64 각도(`qwen4_layers_sm86.cu::q4l_rope64`와 동일 수식).
 __device__ __forceinline__ void q4q_rope64(float* v, int pos, int t) {
   if (t < 32) {
     const double inv = exp2(-((double)t) * (2.0 / 64.0) * 23.253496664211536);
@@ -38,7 +38,7 @@ __device__ __forceinline__ void q4q_rope64(float* v, int pos, int t) {
   }
 }
 
-// ?몃뜳??q 4?ㅻ뱶(RMSNorm+RoPE) ??qidx[row][4][128], ?먯떆 ????idxk[pos][128]. grid = (5, M), block = 128.
+// 인덱서 q 4헤드(RMSNorm+RoPE) → qidx[row][4][128], 원시 키 → idxk[pos][128]. grid = (5, M), block = 128.
 extern "C" __global__ void __launch_bounds__(128)
 qwen4_qsa_prep_f32(const float* __restrict__ idx_proj, const uint16_t* __restrict__ q_norm,
                    const int* __restrict__ meta, float* __restrict__ qidx, float* __restrict__ idxk) {
@@ -61,7 +61,7 @@ qwen4_qsa_prep_f32(const float* __restrict__ idx_proj, const uint16_t* __restric
   }
 }
 
-// 4踰덉㎏ ?좏겙(pos & 3 == 3)???꾩갑???됱뿉?쒕쭔 釉붾줉 b = pos>>2???ㅻ? ?꾩꽦?쒕떎(FP16 ??? 256K?먯꽌 320??60 MB, ???룺 2횞). grid = M, block = 128.
+// 4번째 토큰(pos & 3 == 3)이 도착한 행에서만 블록 b = pos>>2의 키를 완성한다(FP16 저장: 256K에서 320→160 MB, 대역폭 2×). grid = M, block = 128.
 extern "C" __global__ void __launch_bounds__(128)
 qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restrict__ k_norm,
                        const int* __restrict__ meta, __half* __restrict__ blkk) {
@@ -84,7 +84,7 @@ qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restric
   blkk[(size_t)b * 128 + t] = __float2half(sx[t]);
 }
 
-// 釉붾줉 ?먯닔(FP16 blkk). CTA ?섎굹 = 釉붾줉 64媛쒖뵫 ?ㅽ듃?쇱씠??512K?먯꽌??grid.x??28濡?鍮?CTA ?ㅻ쾭?ㅻ뱶 李⑤떒).
+// 블록 점수(FP16 blkk). CTA 하나 = 블록 64개씩 스트라이드(512K에서도 grid.x≤128로 빈 CTA 오버헤드 차단).
 // grid = (min(128, ceil(max_blocks/64)), M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ blkk, const int* __restrict__ meta,
@@ -129,10 +129,10 @@ qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ b
 
 __device__ __forceinline__ uint32_t q4q_okey(float f) {
   const uint32_t u = __float_as_uint(f);
-  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);  // ?ㅻ쫫李⑥닚 ?⑥“ 蹂??
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);  // 오름차순 단조 변환
 }
 
-// 釉붾줉(1024?ㅻ젅?? 諛고? prefix ?? `sm`? 32 int. 寃곌낵??寃곗젙?곸씠???뚰봽 shuffle ?ㅼ틪 + ?뚰봽 ?⑷퀎 ?ㅼ틪).
+// 블록(1024스레드) 배타 prefix 합. `sm`은 32 int. 결과는 결정적이다(워프 shuffle 스캔 + 워프 합계 스캔).
 __device__ __forceinline__ int q4q_excl_scan(int v, int* sm) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int x = v;
@@ -155,13 +155,13 @@ __device__ __forceinline__ int q4q_excl_scan(int v, int* sm) {
   }
   __syncthreads();
   const int r = x - v + sm[warp];
-  __syncthreads();  // sm ?ъ궗??蹂댄샇
+  __syncthreads();  // sm 재사용 보호
   return r;
 }
 
-// 荑쇰━ ?됰쭏???먯닔 ?곸쐞 512釉붾줉???몃뜳?ㅻ? **?ㅻ쫫李⑥닚**?쇰줈 sel[row][512]???대떎(?숈젏? ??? ?몃뜳???곗꽑: 李몄“ ?뺣젹怨?媛숈? 吏묓빀).
-// 8鍮꾪듃 radix select 4?⑥뒪濡?K踰덉㎏ ??T瑜?援ы븯怨? T 珥덇낵???꾨?, T? 媛숈? 寃껋? ?욎뿉?쒕???r媛쒕? 痍⑦븳??
-// 異쒕젰 ?쒖꽌媛 寃곗젙???몃뜳???ㅻ쫫李⑥닚)?대씪 ?댄뀗???⑹궛 ?쒖꽌媛 ?ㅽ뻾쨌寃쎈줈(AR/李?? 臾닿??섎떎. grid = M, block = 1024.
+// 쿼리 행마다 점수 상위 512블록의 인덱스를 **오름차순**으로 sel[row][512]에 쓴다(동점은 낮은 인덱스 우선: 참조 정렬과 같은 집합).
+// 8비트 radix select 4패스로 K번째 키 T를 구하고, T 초과는 전부, T와 같은 것은 앞에서부터 r개를 취한다.
+// 출력 순서가 결정적(인덱스 오름차순)이라 어텐션 합산 순서가 실행·경로(AR/창)와 무관하다. grid = M, block = 1024.
 extern "C" __global__ void __launch_bounds__(1024)
 qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ meta, int* __restrict__ sel, int stride) {
   __shared__ int hist[256];
@@ -199,7 +199,7 @@ qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ m
     __syncthreads();
   }
   const uint32_t T = s_want;
-  const int r = s_krem;  // T? 媛숈? ??以?痍⑦븷 媛쒖닔
+  const int r = s_krem;  // T와 같은 키 중 취할 개수
   const int S = (nvis + 1023) / 1024;
   const int lo = t * S, hi = min(nvis, lo + S);
   int eqc = 0;
@@ -220,8 +220,8 @@ qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ m
   }
 }
 
-// ?뚯닔媛 ?꾨땶 FP16 ?먯닔(`uint16_t`, 遺??0?대㈃ ?⑥“ 利앷?)??2?⑥뒪 radix select.
-// 4?⑥뒪횞4B ??2?⑥뒪횞2B濡?256K ?좏깮 ?몃옒??3諛?媛먯냼, ?숈젏 ??? ?몃뜳???곗꽑쨌?ㅻ쫫李⑥닚 寃곗젙??異쒕젰 ?숈씪. grid = M, block = 1024.
+// 음수가 아닌 FP16 점수(`uint16_t`, 부호 0이면 단조 증가)용 2패스 radix select.
+// 4패스×4B → 2패스×2B로 256K 선택 트래픽 3배 감소, 동점 낮은 인덱스 우선·오름차순 결정적 출력 동일. grid = M, block = 1024.
 __device__ __forceinline__ uint32_t q4q_okey16(uint16_t u) {
   return (u & 0x8000u) ? 0u : (uint32_t)u;
 }
@@ -240,7 +240,7 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
   int* out = sel + (size_t)row * Q4Q_TOPK;
   if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
   __syncthreads();
-  // stride媛 ??섏씪 ???덉쑝誘濡????쒖옉 二쇱냼??16B ?뺣젹 ?щ????곕씪 8횞u16 踰≫꽣 濡쒕뱶 遺꾧린
+  // stride가 홀수일 수 있으므로 행 시작 주소의 16B 정렬 여부에 따라 8×u16 벡터 로드 분기
   const bool al16 = (((uintptr_t)sc) & 15u) == 0;
   const int nvec = al16 ? (nvis >> 3) : 0;
   const int tail0 = nvec << 3;
@@ -304,7 +304,7 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
     }
     __syncthreads();
   }
-  // 2???ㅼ틪 ?듯빀: ?ㅼ틪 1?먯꽌 gtc쨌eqc ?숈떆 吏묎퀎 ???쒖옉 ?곌린 ?꾩튂 w = gt_pre + min(eq_pre, r)
+  // 2회 스캔 통합: 스캔 1에서 gtc·eqc 동시 집계 → 시작 쓰기 위치 w = gt_pre + min(eq_pre, r)
   const uint32_t T = s_want;
   const int r = s_krem;
   const int S = (nvis + 1023) / 1024;
@@ -326,10 +326,10 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
   }
 }
 
-// QSA/dense 寃몄슜 ?붿퐫???댄뀗??FP16 KV). ?ㅻ뱶 h 횞 荑쇰━ ??m 釉붾줉 1媛? ?뚰봽 8媛쒓? ???щ’???섎닠 留〓뒗 online-softmax.
-// n_kv ??2051: ?щ’ = ?좏겙(dense, 湲곗〈 `qwen4_attn_decode_gate_f32` kv_mode 1怨?媛숈? 諛⑸Ц ?쒖꽌쨌?곗궛).
-// 洹??? ?щ’ j < 2048 ???좏깮 釉붾줉 sel[j/4]???좏겙 4媛? j ??2048 ??遺덉셿??瑗щ━ ?좏겙.
-// out[m][h*256 + d] = softmax(q쨌k/16)쨌v 쨌 sigmoid(gate). grid = (16, M), block = 256.
+// QSA/dense 겸용 디코드 어텐션(FP16 KV). 헤드 h × 쿼리 행 m 블록 1개, 워프 8개가 키 슬롯을 나눠 맡는 online-softmax.
+// n_kv ≤ 2051: 슬롯 = 토큰(dense, 기존 `qwen4_attn_decode_gate_f32` kv_mode 1과 같은 방문 순서·연산).
+// 그 외: 슬롯 j < 2048 → 선택 블록 sel[j/4]의 토큰 4개, j ≥ 2048 → 불완전 꼬리 토큰.
+// out[m][h*256 + d] = softmax(q·k/16)·v · sigmoid(gate). grid = (16, M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_qsa_gate_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
                         const __half* __restrict__ kq, const __half* __restrict__ vq,
@@ -401,10 +401,85 @@ qwen4_attn_qsa_gate_f32(const float* __restrict__ q_in, const float* __restrict_
   out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
 }
 
-// ????????????????????????????? Q4 怨좎냽 GQA-8Q 怨듭쑀 KV + Split-KV ?댄뀗???????????????????????????????
-// 湲곗〈 `qwen4_attn_qsa_gate*_f32`??Q?ㅻ뱶 16媛쒕쭏???곕줈 KV瑜??쎌뼱 8Q:1KV GQA?먯꽌 KV瑜?8諛?以묐났 濡쒕뱶?덈떎.
-// ??而ㅻ꼸? 釉붾줉 1媛쒓? (KV?ㅻ뱶 kh, ??row, split sp)瑜?留≪븘 8?뚰봽媛 4?좏겙??K/V瑜?SMEM(8 KiB)??1?뚮쭔 ?묐젰 濡쒕뱶?섍퀬
-// 8媛?Q?ㅻ뱶(?뚰봽 0..7)媛 ?숈떆??怨듭쑀 ?뚮퉬?쒕떎(KV ?쎄린??8횞 媛먯냼 + 82 SM ?媛??.
+// QSA/dense 겸용 디코드 어텐션(32차원 그룹별 absmax INT8 KV).
+// n_kv ≤ 2051이면 `qwen4_attn_decode_gate_f32`(kv_mode 0)과 동일한 방문 순서·수식. grid = (16, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
+                           const int8_t* __restrict__ kq, const float* __restrict__ ks,
+                           const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                           const int* __restrict__ meta, const int* __restrict__ sel, float* __restrict__ out) {
+  __shared__ float s_m[8], s_l[8];
+  __shared__ float s_acc[8][256];
+  const int h = blockIdx.x, row = blockIdx.y, kh = h >> 3;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  q_in += (size_t)row * 4096;
+  g_in += (size_t)row * 4096;
+  out += (size_t)row * 4096;
+  sel += (size_t)row * Q4Q_TOPK;
+  float q8[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) q8[i] = q_in[h * 256 + lane * 8 + i];
+  float m = -INFINITY, l = 0.f;
+  float acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+  for (int j = warp; j < nk; j += 8) {
+    int tk = j;
+    if (sparse) tk = (j < Q4Q_TOPK * 4) ? (__ldg(sel + (j >> 2)) << 2) + (j & 3) : nb4 + (j - Q4Q_TOPK * 4);
+    const size_t tk_h = (size_t)tk * 2 + kh;
+    const size_t row_off = tk_h * 256 + lane * 8;
+    const uint2 kb = *reinterpret_cast<const uint2*>(kq + row_off);
+    const uint2 vb = *reinterpret_cast<const uint2*>(vq + row_off);
+    float kf[8], vf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t wk = i < 4 ? kb.x : kb.y;
+      const uint32_t wv = i < 4 ? vb.x : vb.y;
+      kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
+      vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
+    }
+    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
+    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
+    float dot = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dot = fmaf(q8[i], kf[i], dot);
+    dot = q4c_warp_sum(dot * ksc);
+    const float s = dot * 0.0625f;
+    const float mn = fmaxf(m, s);
+    const float a = expf(m - mn);
+    const float pr = expf(s - mn);
+    l = l * a + pr;
+    const float vsc = vsc0 * pr;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = fmaf(vf[i], vsc, acc[i] * a);
+    m = mn;
+  }
+  if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) s_acc[warp][lane * 8 + i] = acc[i];
+  __syncthreads();
+  float M = s_m[0];
+#pragma unroll
+  for (int w = 1; w < 8; ++w) M = fmaxf(M, s_m[w]);
+  float L = 0.f, A = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    const float e = (s_m[w] == -INFINITY) ? 0.f : expf(s_m[w] - M);
+    L = fmaf(e, s_l[w], L);
+    A = fmaf(e, s_acc[w][t], A);
+  }
+  out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
+}
+
+// ───────────────────────────── Q4 고속 GQA-8Q 공유 KV + Split-KV 어텐션 ─────────────────────────────
+// 기존 `qwen4_attn_qsa_gate*_f32`는 Q헤드 16개마다 따로 KV를 읽어 8Q:1KV GQA에서 KV를 8배 중복 로드했다.
+// 새 커널은 블록 1개가 (KV헤드 kh, 행 row, split sp)를 맡아 8워프가 4토큰의 K/V를 SMEM(8 KiB)에 1회만 협력 로드하고
+// 8개 Q헤드(워프 0..7)가 동시에 공유 소비한다(KV 읽기량 8× 감소 + 82 SM 풀가동).
 #define Q4Q_SPLIT 8
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -578,7 +653,7 @@ qwen4_attn_qsa_gqa_f16_part(const float* __restrict__ q_in, const __half* __rest
   *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
 }
 
-// Q4 GQA Split-KV 蹂묓빀 + sigmoid(gate). grid = (16, M), block = 256.
+// Q4 GQA Split-KV 병합 + sigmoid(gate). grid = (16, M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_qsa_gqa_merge_f32(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
                              const float* __restrict__ g_in, float* __restrict__ out) {
@@ -602,77 +677,3 @@ qwen4_attn_qsa_gqa_merge_f32(const float* __restrict__ part_ml, const float* __r
   }
   out[(size_t)row * 4096 + h * 256 + t] = (A / L) * q4c_sigmoid(g_in[(size_t)row * 4096 + h * 256 + t]);
 }
-
-// QSA/dense 寃몄슜 ?붿퐫???댄뀗??32李⑥썝 洹몃９蹂?absmax INT8 KV).
-// n_kv ??2051?대㈃ `qwen4_attn_decode_gate_f32`(kv_mode 0)怨??숈씪??諛⑸Ц ?쒖꽌쨌?섏떇. grid = (16, M), block = 256.
-extern "C" __global__ void __launch_bounds__(256)
-qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
-                           const int8_t* __restrict__ kq, const float* __restrict__ ks,
-                           const int8_t* __restrict__ vq, const float* __restrict__ vs,
-                           const int* __restrict__ meta, const int* __restrict__ sel, float* __restrict__ out) {
-  __shared__ float s_m[8], s_l[8];
-  __shared__ float s_acc[8][256];
-  const int h = blockIdx.x, row = blockIdx.y, kh = h >> 3;
-  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-  const int p = meta[0] + row;
-  const int n_kv = p + 1;
-  const bool sparse = n_kv > Q4Q_DENSE_MAX;
-  const int nb4 = ((p + 1) >> 2) << 2;
-  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
-  q_in += (size_t)row * 4096;
-  g_in += (size_t)row * 4096;
-  out += (size_t)row * 4096;
-  sel += (size_t)row * Q4Q_TOPK;
-  float q8[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) q8[i] = q_in[h * 256 + lane * 8 + i];
-  float m = -INFINITY, l = 0.f;
-  float acc[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) acc[i] = 0.f;
-  for (int j = warp; j < nk; j += 8) {
-    int tk = j;
-    if (sparse) tk = (j < Q4Q_TOPK * 4) ? (__ldg(sel + (j >> 2)) << 2) + (j & 3) : nb4 + (j - Q4Q_TOPK * 4);
-    const size_t tk_h = (size_t)tk * 2 + kh;
-    const size_t row_off = tk_h * 256 + lane * 8;
-    const uint2 kb = *reinterpret_cast<const uint2*>(kq + row_off);
-    const uint2 vb = *reinterpret_cast<const uint2*>(vq + row_off);
-    float kf[8], vf[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t wk = i < 4 ? kb.x : kb.y;
-      const uint32_t wv = i < 4 ? vb.x : vb.y;
-      kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
-      vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
-    }
-    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
-    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
-    float dot = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) dot = fmaf(q8[i], kf[i], dot);
-    dot = q4c_warp_sum(dot * ksc);
-    const float s = dot * 0.0625f;
-    const float mn = fmaxf(m, s);
-    const float a = expf(m - mn);
-    const float pr = expf(s - mn);
-    l = l * a + pr;
-    const float vsc = vsc0 * pr;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] = fmaf(vf[i], vsc, acc[i] * a);
-    m = mn;
-  }
-  if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) s_acc[warp][lane * 8 + i] = acc[i];
-  __syncthreads();
-  float M = s_m[0];
-#pragma unroll
-  for (int w = 1; w < 8; ++w) M = fmaxf(M, s_m[w]);
-  float L = 0.f, A = 0.f;
-#pragma unroll
-  for (int w = 0; w < 8; ++w) {
-    const float e = (s_m[w] == -INFINITY) ? 0.f : expf(s_m[w] - M);
-    L = fmaf(e, s_l[w], L);
-    A = fmaf(e, s_acc[w][t], A);
-  }
-  out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
