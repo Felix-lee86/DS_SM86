@@ -1453,7 +1453,7 @@ qwen4_topk_init_f32(int rows, int K, unsigned int* __restrict__ hist, unsigned i
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_topk_scan_f32(const float* __restrict__ logits, int rows, int vocab, int pass, float inv_temp,
                     unsigned int* __restrict__ hist, const unsigned int* __restrict__ prefix,
-                    const unsigned int* __restrict__ mask, const unsigned int* __restrict__ max_key,
+                    const unsigned int* __restrict__ mask, unsigned int* __restrict__ max_key,
                     double* __restrict__ lse_sum) {
   __shared__ unsigned int sh[2048];
   __shared__ unsigned int red_u[8];
