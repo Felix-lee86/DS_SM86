@@ -356,6 +356,70 @@ qwen4_hc_norm_rht_m8_f32(float* __restrict__ res, const float* __restrict__ pend
   }
 }
 
+// Step 3A: H_8192 = H_4 ⊗ H_2048 직교 분리 — 4스트림 완전 독립 병렬 처리!
+// 기존 qwen4_hc_norm_rht_m8_f32(grid=(1,8)=8 CTA, sm=32 KiB) → grid=(4,M)=32 CTA(4× SM 가동), sm=8 KiB(1/4)!
+// 출력 xr_out에는 H_2048 * (1/sqrt(8192))까지 적용되고, 마지막 4점 버터플라이 H_4는 hc.down 커널이 로드 시 즉석 수행한다.
+// grid = (4, M), block = 256 (8워프).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_norm_h2048_m8_f32(float* __restrict__ res, const float* __restrict__ pend_blk, const float* __restrict__ pend_inj,
+                           const uint32_t* __restrict__ pend_osign, const uint16_t* __restrict__ hc_norm,
+                           const uint32_t* __restrict__ sign_bits, float* __restrict__ xn_out,
+                           float* __restrict__ xr_out) {
+  __shared__ float sm[2048];
+  __shared__ float red[8];
+  const int s = (int)blockIdx.x;
+  const size_t r = (size_t)blockIdx.y;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int soff = s * 2048;
+  const int local_e = warp * 256 + lane * 8;
+  const int global_e = soff + local_e;
+  res += r * 8192 + soff;
+  xn_out += r * 8192 + soff;
+  if (xr_out != nullptr) xr_out += r * 8192 + soff;
+  float x[8];
+  q4c_ld8(res + local_e, x);
+  if (pend_blk != nullptr) {
+    pend_blk += r * 2048;
+    pend_inj += r * 4;
+    // 8워프가 2048원소 = 16개 H128 청크를 워프당 2청크씩(256원소) 병렬 역회전 → sm[2048]
+    const int p0 = warp * 256 + lane * 4;
+    const int p1 = p0 + 128;
+    float4 v0 = q4c_h128_out(q4c_ld4(pend_blk + p0), pend_osign, warp * 256, lane);
+    float4 v1 = q4c_h128_out(q4c_ld4(pend_blk + p1), pend_osign, warp * 256 + 128, lane);
+    *reinterpret_cast<float4*>(&sm[p0]) = v0;
+    *reinterpret_cast<float4*>(&sm[p1]) = v1;
+    __syncwarp();
+    const float w = 2.0f * q4c_sigmoid(pend_inj[s] / 4.0f);
+    float pb[8];
+    q4c_ld8(&sm[local_e], pb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = fmaf(pb[i], w, x[i]);
+    q4c_st8(res + local_e, x);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) ss = fmaf(x[i], x[i], ss);
+  ss = q4c_warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float gs = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) gs += red[w];
+  const float inv = 1.0f / sqrtf(gs / 2048.0f + Q4L_EPS);
+  float gm[8];
+  q4c_ldbf8(hc_norm + global_e, gm);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) x[i] = x[i] * inv * (1.0f + gm[i]);
+  q4c_st8(xn_out + local_e, x);
+  if (sign_bits == nullptr) return;
+  q4c_sign_in8(x, sign_bits, global_e);
+  q4c_wht_block<8>(x, warp, lane, sm, 0);
+  const float sc = 1.0f / sqrtf(8192.0f);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) x[i] *= sc;
+  q4c_st8(xr_out + local_e, x);
+}
+
 // block_inject [4, 8192] BF16 × xn [M, 8192] → inj_out [M, 4]. inj_w 1회 로드로 M개 토큰 전부 dot.
 // grid = 4(스트림 s), block = 512.
 extern "C" __global__ void __launch_bounds__(512)

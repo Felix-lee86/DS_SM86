@@ -317,10 +317,61 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 블록 단위(M행) ─────────────────────────────
 
-    /// HC 입력 믹스(M행, Q3 고속 커널: norm_rht_m8 + side 스트림 inject_m8 병렬 + down_split/reduce_mid 융합 + up + mix_out).
+    /// HC 입력 믹스(M행, Step 3A 초고속 4커널 융합: norm_h2048(32 CTA) + side inject ∥ down_h4_split + up_mix_tc + rot_in2048).
     fn hc_mix_m(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize) -> Result<(), String> {
         let v = &self.v8.b;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
+        let use_fused = std::env::var("Q4_HC_FUSED").map_or(true, |x| x != "0")
+            && matches!(hc.down.kind, LinearKind::Plain8)
+            && matches!(hc.up.kind, LinearKind::Plain8)
+            && hc.down.n == 256
+            && hc.down.k == 8192
+            && hc.up.n == 8192
+            && hc.up.k == 256
+            && m <= MM;
+        if use_fused {
+            let (res, hcn, sg, xn, xr) = (v.res, hc.hc_norm.ptr, hc.down.sign_in, v.xn, v.xr);
+            let mut p = kargs![res, pb, pi, po, hcn, sg, xn, xr];
+            unsafe { self.lay.launch("qwen4_hc_norm_h2048_m8_f32", [4, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            // inj_out은 다음 블록에서만 읽히므로 side 스트림에서 down/up_mix/rot과 100% 병렬 실행한다.
+            self.ev_fork.record(&self.stream).map_err(s)?;
+            self.side.wait_event(&self.ev_fork).map_err(s)?;
+            {
+                let (injw, mi) = (hc.block_inject.ptr, m as i32);
+                let mut p = kargs![xn, injw, inj_out, mi];
+                unsafe { self.lay.launch("qwen4_hc_inject_m8_f32", [4, 1, 1], 512, 0, &self.side, &mut p)? };
+            }
+            self.ev_join.record(&self.side).map_err(s)?;
+            // hc.down + 즉석 H_4 버터플라이
+            {
+                let (part, data, ni, mi) = (v.p8_part, hc.down.data, 256i32, m as i32);
+                let mut p = kargs![xr, data, part, ni, mi];
+                unsafe {
+                    self.fit.launch("qwen4_fitq_gemv_plain8_tc_h4_split_m8", [8, 8, 1], 256, 0, &self.stream, &mut p)?
+                };
+            }
+            // reduce_mid + hc.up + H128_out + sigmoid*xn 4스트림 평균 1커널 융합 (gate_rot 256 KB 왕복 제거!)
+            {
+                let (part, sd, dos, uis, wup, sup, uos, bi, mi, ks) = (
+                    v.p8_part,
+                    hc.down.s_row,
+                    hc.down.out_signs,
+                    hc.up.sign_in,
+                    hc.up.data,
+                    hc.up.s_row,
+                    hc.up.out_signs,
+                    v.blk_in,
+                    m as i32,
+                    8i32,
+                );
+                let mut p = kargs![part, sd, dos, uis, wup, sup, uos, xn, bi, tap, mi, ks];
+                unsafe { self.fit.launch("qwen4_hc_up_mix_tc_m8", [16, 1, 1], 512, 0, &self.stream, &mut p)? };
+            }
+            if rot_sign != 0 {
+                self.rot_in2048_m(v.blk_in, rot_sign, v.xrot, D, m)?;
+            }
+            return self.stream.wait_event(&self.ev_join).map_err(s);
+        }
         let (res, hcn, sg, xn, xr) = (v.res, hc.hc_norm.ptr, hc.down.sign_in, v.xn, v.xr);
         let mut p = kargs![res, pb, pi, po, hcn, sg, xn, xr];
         unsafe { self.lay.launch("qwen4_hc_norm_rht_m8_f32", [1, m as u32, 1], 512, 0, &self.stream, &mut p)? };
