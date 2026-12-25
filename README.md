@@ -217,12 +217,27 @@ DS_MAX_PROMPT_TOKENS=262144 DS_REQUEST_TIMEOUT_SECS=300 \
 | **24GB** (`--tier t4`, RTX 3090/4090 등) | Linux 헤드리스 / Docker (가용 VRAM `>= 23 GiB`) | 64GB+ | `1048576` | `524288` *(자동)* | — | `16384` |
 | **24GB** (`t4`) | Linux 헤드리스 / Docker (가용 VRAM `>= 23 GiB`) | 32GB | `524288` | `524288` *(자동)* | — | `4096` |
 | **24GB** (`t4`) | Windows 11 (WDDM) / Linux 데스크톱 (모니터 연결, 가용 VRAM `21~22.9 GiB`) | 32~64GB | `524288` | `262144` *(자동 폴백)* | — | `4096~8192` |
+| **24GB** (`--tier t3`, RTX 3090/4090 등, **ComfyUI 등 타 GPU 프로세스 동시 운용**) | Linux 헤드리스 / Docker (`FITQ-t3` + `lmhead_svd512.bin`, `DS_EMBED_ON_HOST=1`) | 64GB+ | `131072` | `131072` | — | `16384` *(기본)* |
 | **16GB** (`--tier t3`, RTX 4080 16GB/A4000 등) | Linux 헤드리스 | 32GB+ | `524288~1048576` | `65536` *(자동)* | 총−`1024` *(자동)* | `8192` |
 | **16GB** (`t3`) | Windows 11 / Linux 데스크톱 (모니터 연결) | 32GB+ | `262144~524288` | `32768~65536` | 총−`1536` 권장 | — |
 | **12GB** (`--tier t3`, RTX 3060 12GB/A2000/3080 Ti 12GB 등) | Linux 헤드리스 | 32GB+ | `262144~524288` | `16384` *(자동)* | 총−`512` *(자동)* | — |
 | **12GB** (`t3`) | Linux / Windows 11 (16GB RAM 또는 모니터 연결·비전 병행) | 16GB | `131072~262144` | `16384` *(자동)* | Windows 모니터 연결 시 총−`1024` 권장 | `2048` |
 
 > 12GB Linux 헤드리스는 `DS_DDTREE=0`, `DS_EMBED_ON_HOST=1`이 자동 적용됩니다. 16GB·12GB는 `DS_MAX_PROMPT_TOKENS`(기본 `32768`)을 실제 프롬프트 길이에 맞춰 함께 올려야 초장문 요청이 수락됩니다. 24GB 자동 `DS_KV_RESIDENT`는 `DS_MAX_CONTEXT`가 지정되면 그 값으로 상한이 클램프됩니다.
+
+#### 24GB 병렬 상주 128K 실행 예시 (`--tier t3`, `lmhead_svd512.bin`)
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+DS_EMBED_ON_HOST=1 DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=131072 \
+DS_SPEC_DECODE=1 DS_DRAFT_SVD_HEAD=1 \
+DS_DRAFT_SVD_PATH=/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/lmhead_svd512.bin \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t3/model.fitq \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq
+```
+
+동일 조건 A/B 실측(`Muse-Glimmer-1.5-30B-FITQ-t3` + `DFlash2-FITQ-t2`, 128K, `DS_SPEC_DECODE=1`): `draft_svd=false` → `true`에서 피크 VRAM은 `13,841 → 13,935 MiB`(프로세스 `13,466 → 13,560 MiB`, `+94 MiB` = SVD `+93.2 MiB`, 24GB 중 여유 `~10.6 GiB`), 8종 프롬프트 평균 `227.8 → 230.0 tok/s`(오차 범위), 4K/16K 프리필 `2,741.5/2,615.9 → 2,721.8/2,599.0 tok/s`. `content` 출력은 8/8 일치하나 200토큰 상한에서 8종 모두 `reasoning_content`만 생성했고, 추론 포함 원문은 7/8 일치(`EN-json` 1건 차이 — 동일 설정 재실행에서도 나타나는 T=0 trial 변동으로 SVD 헤드 손실 아님).
 
 **자동 감지 기본값 요약** (미지정 변수만 채움):
 
@@ -439,7 +454,7 @@ DS_MAX_CONTEXT=65536 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=1048576 DS_MAX_BO
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
 | `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
-| `DS_DRAFT_SVD_HEAD` | `1`(파일 있으면 자동) | SVD 드래프터 LM-Head. 모델 폴더의 `lmhead_svd512.bin`(없으면 `384`)을 적재하며 `0`이면 끈다. **`DS_SPEC_DECODE=1`인데 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`가 나오고 `/health`의 `draft_svd`가 `false`**(한국어 디코드 `~125 → ~70 tok/s`) |
+| `DS_DRAFT_SVD_HEAD` | `1`(파일 있으면 자동) | SVD 드래프터 LM-Head. 모델 폴더의 `lmhead_svd512.bin`(없으면 `384`)을 적재하며 `0`이면 끈다. `FITQ-t4`(`plain8`)뿐 아니라 `FITQ-t3`(`t4` LM-Head)도 지원하며 VRAM `+93.2 MiB`(12GB 극한 환경은 `0`으로 `+0 MiB` 유지 가능). **`DS_SPEC_DECODE=1`인데 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`가 나오고 `/health`의 `draft_svd`가 `false`**(한국어 디코드 `~125 → ~70 tok/s`) |
 | `DS_EOM_GUARD` | `1` | Glimmer 형식 가드. `to=self`/`to=commentary` 메시지 직후의 `<|eot|>`(학습 형식에 없는 턴 종료)를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성한다(`0`이면 끔, A/B 측정용). 한 요청당 최대 8회 |
 | `DS_DEBUG_RAW_TOKENS` | `0` | `1`이면 요청마다 확정 토큰 ID 전량과 구조 토큰 포함 원문을 stderr에 `[raw-out]` 한 줄로 남긴다(진단용) |
 | `DS_FA2_SPARSE_TOPK` | `64` | Global NoPE Exact-Bound Sparse 프리필 Top-K 블록 수 (`0`이면 100% Dense) — **`0`이고 프롬프트가 `DS_KV_RESIDENT`를 넘으면 Far KV를 PCIe로 전량 읽어 프리필이 급락(64K `~891 tok/s`)하고 90K는 기본 요청 타임아웃(180s)을 넘길 수 있음**(기동 시 `[far-prefill] 경고:` 출력). 장문 Dense 정독은 `DS_KV_RESIDENT`를 프롬프트 길이 이상으로 유지하세요(24GB는 자동 `262144`/`524288`) |
