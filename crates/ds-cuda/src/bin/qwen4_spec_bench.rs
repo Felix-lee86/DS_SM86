@@ -1104,6 +1104,7 @@ fn pruned_check(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
     let surv_t0 = ex.read_pruned_surv_counts(8)?;
     let eq_t0 = full_toks == pruned_toks;
     println!("T=0 argmax: full={full_toks:?} | pruned={pruned_toks:?} | 일치={eq_t0} | surv={surv_t0:?}");
+    println!("  diag(T=0): {}", ex.debug_pruned_stats()?);
 
     // 2) Full lm_head + topk(20) vs Pruned T>0 Top-20 (160/160 일치)
     ex.verify_graph_for_pruned_topk(&toks, p - 1, 8)?;

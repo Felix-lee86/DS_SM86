@@ -340,4 +340,39 @@ impl<'d> Qwen4Exec<'d> {
         self.synchronize()?;
         Ok(raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
+
+    /// 진단용: xnorm/tau/seed/ub/err 일부를 읽어 문자열로 반환한다.
+    pub fn debug_pruned_stats(&self) -> Result<String, String> {
+        let guard = self.pruned.borrow();
+        let ph = guard.as_ref().ok_or("PrunedHead 미초기화")?;
+        let rd_f32 = |ptr: u64, n: usize| -> Result<Vec<f32>, String> {
+            let mut b = vec![0u8; n * 4];
+            self.drv.memcpy_d2h_async_at(&mut b, ptr, &self.stream).map_err(|e| e.to_string())?;
+            self.synchronize()?;
+            Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let rd_i32 = |ptr: u64, n: usize| -> Result<Vec<i32>, String> {
+            let mut b = vec![0u8; n * 4];
+            self.drv.memcpy_d2h_async_at(&mut b, ptr, &self.stream).map_err(|e| e.to_string())?;
+            self.synchronize()?;
+            Ok(b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let rd_f16 = |ptr: u64, n: usize| -> Result<Vec<f32>, String> {
+            let mut b = vec![0u8; n * 2];
+            self.drv.memcpy_d2h_async_at(&mut b, ptr, &self.stream).map_err(|e| e.to_string())?;
+            self.synchronize()?;
+            Ok(b.chunks_exact(2)
+                .map(|c| crate::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        };
+        let xn = rd_f32(ph.xnorm, 4)?;
+        let vh = rd_f32(ph.vh, 4)?;
+        let tau = rd_f32(ph.tau, 4)?;
+        let sv = rd_f32(ph.seed_val, 8)?;
+        let si = rd_i32(ph.seed_idx, 8)?;
+        let e2 = rd_f16(ph.err2, 4)?;
+        let e3 = rd_f16(ph.err3, 4)?;
+        let ub = rd_f16(ph.ub_buf, 8)?;
+        Ok(format!("xn={xn:.3?} vh={vh:.3?} tau={tau:.3?} e2={e2:.4?} e3={e3:.4?} ub0={ub:.2?} sv0={sv:.2?} si0={si:?}"))
+    }
 }
