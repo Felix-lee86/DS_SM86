@@ -2695,7 +2695,7 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
       inj_out[t] = a;
     }
   }
-  // RHT 8192: 각 워프가 256-블록 2개 처리 후 256스레드가 32-point WHT
+  // RHT 8192: 각 워프가 256-블록 2개 처리 후 512스레드 전원 참여 16-point WHT + 1회 교환으로 32-point 완성
   q4c_sign_in8(xn0, sign_bits, e0);
   q4c_wht256(xn0, lane);
   q4c_st8(sm + e0, xn0);
@@ -2703,32 +2703,33 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
   q4c_wht256(xn1, lane);
   q4c_st8(sm + e1, xn1);
   __syncthreads();
-  if (t < 256) {
-    float c[32];
+  const int col = t & 255, half = t >> 8;
+  float c[16];
 #pragma unroll
-    for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
+  for (int m = 0; m < 16; ++m) c[m] = sm[(half * 16 + m) * 256 + col];
 #pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
+  for (int h = 1; h < 16; h <<= 1) {
 #pragma unroll
-      for (int i = 0; i < 32; ++i) {
-        if (!(i & h)) {
-          const float a = c[i], b = c[i + h];
-          c[i] = a + b;
-          c[i + h] = a - b;
-        }
+    for (int i = 0; i < 16; ++i) {
+      if (!(i & h)) {
+        const float a = c[i], b = c[i + h];
+        c[i] = a + b;
+        c[i + h] = a - b;
       }
     }
-#pragma unroll
-    for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
   }
+#pragma unroll
+  for (int m = 0; m < 16; ++m) sm[(half * 16 + m) * 256 + col] = c[m];
   __syncthreads();
   const float sc = 1.0f / sqrtf(8192.0f);
-  float o0[8], o1[8], am = 0.f;
+  const int ohalf = 1 - half;
+  float o[16], am = 0.f;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    o0[i] = sm[e0 + i] * sc;
-    o1[i] = sm[e1 + i] * sc;
-    am = fmaxf(am, fmaxf(fabsf(o0[i]), fabsf(o1[i])));
+  for (int m = 0; m < 16; ++m) {
+    const float ov = sm[(ohalf * 16 + m) * 256 + col];
+    const float val = (half == 0 ? (c[m] + ov) : (ov - c[m])) * sc;
+    o[m] = val;
+    am = fmaxf(am, fabsf(val));
   }
   am = q4c_warp_max(am);
   __syncthreads();
@@ -2739,11 +2740,15 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
   for (int w = 0; w < 16; ++w) am = fmaxf(am, red[w]);
   __syncthreads();
   const float invq = am > 0.f ? 127.0f / am : 0.f;
+  // sm에 8192 양자화 전 값을 재배치하지 않고 직접 레지스터에서 16원소 양자화 후 기록 (col 단위 코얼레싱을 위해 4바이트 팩킹은 32-바이트 블록 정렬 필요 → sm에 o[m] 기록 후 e0/e1로 32-bit 스토어)
+#pragma unroll
+  for (int m = 0; m < 16; ++m) sm[(half * 16 + m) * 256 + col] = o[m];
+  __syncthreads();
   int q0[8], q1[8], qs = 0;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    q0[i] = __float2int_rn(o0[i] * invq);
-    q1[i] = __float2int_rn(o1[i] * invq);
+    q0[i] = __float2int_rn(sm[e0 + i] * invq);
+    q1[i] = __float2int_rn(sm[e1 + i] * invq);
     qs += q0[i] + q1[i];
   }
   const uint32_t a0 = (uint32_t)(q0[0] & 255) | ((uint32_t)(q0[1] & 255) << 8) | ((uint32_t)(q0[2] & 255) << 16) | ((uint32_t)(q0[3] & 255) << 24);
@@ -2815,7 +2820,7 @@ pf_hc_mid_i8(const float* __restrict__ lo_rot, const uint32_t* __restrict__ osig
   }
 }
 
-// 3) pf_hc_mix_out_i8_512: 512스레드(3 CTA/SM 100% 점유율) + xh_blk(f16) & xq_rot(s8)+sx_rot+sq_rot 직출력 융합!
+// 3) pf_hc_mix_out_i8_512: 512스레드(3 CTA/SM 100% 점유율) + 4스트림 레지스터 누산(smem 32→16 KiB, 배리어 2회 제거, 128-bit 벡터 저장!).
 //    gdn/full_attn/moe 진입 시 self.act(xrot) 80회 + self.cvt(blk_in) 80회 + xrot f32 왕복 완전 제거.
 //    grid = (1, M), block = 512.
 extern "C" __global__ void __launch_bounds__(512, 3)
@@ -2825,7 +2830,7 @@ pf_hc_mix_out_i8_512(const int* __restrict__ gate_acc, const uint32_t* __restric
                      const uint32_t* __restrict__ rot_sign, float* __restrict__ blk_in,
                      uint16_t* __restrict__ xh_blk, int8_t* __restrict__ xq_rot,
                      float* __restrict__ sx_rot, float* __restrict__ sq_rot, float* __restrict__ tap) {
-  __shared__ float sm[8192];
+  __shared__ float sm[4096];  // sm[0..2047]=blk_in, sm[2048..4095]=wht 교환 스크래치 (16 KiB, 기존 32 KiB 대비 절반)
   __shared__ float red[16];
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const size_t r = blockIdx.y;
@@ -2835,50 +2840,44 @@ pf_hc_mix_out_i8_512(const int* __restrict__ gate_acc, const uint32_t* __restric
   if (xh_blk != nullptr) xh_blk += r * 2048;
   if (xq_rot != nullptr) xq_rot += r * 2048;
   if (tap != nullptr) tap += r * 10240;
+  const int base = warp * 128 + lane * 4;
+  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int c = warp + i * 16;
-    const int e = c * 128 + lane * 4;
+  for (int s = 0; s < 4; ++s) {
+    const int c = s * 16 + warp;
+    const int e = s * 2048 + base;
     float4 v = pf_epi4(*reinterpret_cast<const int4*>(gate_acc + e), sx, sq, sr, unit, corr, r, e);
     v = q4c_h128_out(v, osign, c * 128, lane);
     const float4 x = q4c_ld4(res + e);
-    const float iv = __ldg(inv + r * 4 + (c >> 4));
-    float4 n;
-    n.x = x.x * iv * (1.0f + q4c_bf16(hc_norm, e));
-    n.y = x.y * iv * (1.0f + q4c_bf16(hc_norm, e + 1));
-    n.z = x.z * iv * (1.0f + q4c_bf16(hc_norm, e + 2));
-    n.w = x.w * iv * (1.0f + q4c_bf16(hc_norm, e + 3));
-    float4 o;
-    o.x = q4c_sigmoid(v.x) * n.x;
-    o.y = q4c_sigmoid(v.y) * n.y;
-    o.z = q4c_sigmoid(v.z) * n.z;
-    o.w = q4c_sigmoid(v.w) * n.w;
-    *reinterpret_cast<float4*>(&sm[e]) = o;
+    const float iv = __ldg(inv + r * 4 + s);
+    sum.x += q4c_sigmoid(v.x) * (x.x * iv * (1.0f + q4c_bf16(hc_norm, e)));
+    sum.y += q4c_sigmoid(v.y) * (x.y * iv * (1.0f + q4c_bf16(hc_norm, e + 1)));
+    sum.z += q4c_sigmoid(v.z) * (x.z * iv * (1.0f + q4c_bf16(hc_norm, e + 2)));
+    sum.w += q4c_sigmoid(v.w) * (x.w * iv * (1.0f + q4c_bf16(hc_norm, e + 3)));
   }
-  __syncthreads();
-  float a[4];
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const int idx = k * 512 + t;
-    a[k] = (sm[idx] + sm[2048 + idx] + sm[4096 + idx] + sm[6144 + idx]) * 0.25f;
-    if (blk_in != nullptr) blk_in[idx] = a[k];
-    if (xh_blk != nullptr) {
-      const __half h = __float2half_rn(a[k]);
-      xh_blk[idx] = *reinterpret_cast<const uint16_t*>(&h);
-    }
-    if (tap != nullptr) tap[idx] = a[k];
+  sum.x *= 0.25f;
+  sum.y *= 0.25f;
+  sum.z *= 0.25f;
+  sum.w *= 0.25f;
+  if (blk_in != nullptr) *reinterpret_cast<float4*>(blk_in + base) = sum;
+  if (xh_blk != nullptr) {
+    const __half2 h0 = __floats2half2_rn(sum.x, sum.y);
+    const __half2 h1 = __floats2half2_rn(sum.z, sum.w);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h0);
+    u.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(xh_blk + base) = u;
   }
+  if (tap != nullptr) *reinterpret_cast<float4*>(tap + base) = sum;
   if (rot_sign == nullptr || xq_rot == nullptr) return;
-  __syncthreads();
-#pragma unroll
-  for (int k = 0; k < 4; ++k) sm[k * 512 + t] = a[k];
+  *reinterpret_cast<float4*>(&sm[base]) = sum;
   __syncthreads();
   float v[8];
   if (warp < 8) {
-    const int base = warp * 256 + lane * 8;
+    const int b = warp * 256 + lane * 8;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = sm[base + i];
-    q4c_sign_in8(v, rot_sign, base);
+    for (int i = 0; i < 8; ++i) v[i] = sm[b + i];
+    q4c_sign_in8(v, rot_sign, b);
     q4c_wht_block<8>(v, warp, lane, sm + 2048, 1);
     const float sc = 1.0f / sqrtf(2048.0f);
     float am = 0.f;
@@ -2893,15 +2892,15 @@ pf_hc_mix_out_i8_512(const int* __restrict__ gate_acc, const uint32_t* __restric
   for (int w = 0; w < 8; ++w) am = fmaxf(am, red[w]);
   __syncthreads();
   if (warp < 8) {
-    const int base = warp * 256 + lane * 8;
+    const int b = warp * 256 + lane * 8;
     const float invq = am > 0.f ? 127.0f / am : 0.f;
     int qi[8], qs = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) { qi[i] = __float2int_rn(v[i] * invq); qs += qi[i]; }
     const uint32_t w0 = (uint32_t)(qi[0] & 255) | ((uint32_t)(qi[1] & 255) << 8) | ((uint32_t)(qi[2] & 255) << 16) | ((uint32_t)(qi[3] & 255) << 24);
     const uint32_t w1 = (uint32_t)(qi[4] & 255) | ((uint32_t)(qi[5] & 255) << 8) | ((uint32_t)(qi[6] & 255) << 16) | ((uint32_t)(qi[7] & 255) << 24);
-    *reinterpret_cast<uint32_t*>(xq_rot + (base & ~31) + pf_i8_pos(base & 31)) = w0;
-    *reinterpret_cast<uint32_t*>(xq_rot + (base & ~31) + pf_i8_pos((base + 4) & 31)) = w1;
+    *reinterpret_cast<uint32_t*>(xq_rot + (b & ~31) + pf_i8_pos(b & 31)) = w0;
+    *reinterpret_cast<uint32_t*>(xq_rot + (b & ~31) + pf_i8_pos((b + 4) & 31)) = w1;
     const float ws = q4c_warp_sum((float)qs);
     if (lane == 0) red[warp] = ws;
   }

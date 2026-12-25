@@ -306,7 +306,7 @@ DS_MAX_PROMPT_TOKENS=262144 DS_REQUEST_TIMEOUT_SECS=300 \
 | `crates/ds-cuda` | 오프라인 `nvcc -arch=sm_86` cubin 빌드, CUDA Driver 래퍼, GPU 실행기·CUDA Graph |
 | `crates/ds-models` | Muse Glimmer & Qwen4-35B-A3B 실행기, Host RAM KV 캐시, 동적 블록 KV 조립(`block_kv_store`), 질문-우선 선별(`selective_prefill`), Qwen4 O(1) GPU Prefix 캐시 |
 | `crates/ds-server` | axum HTTP/SSE 서버(`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/health`, `/metrics`), `FITQ` 헤더 자동 분기, 내장 한국어 UI |
-| `kernels/sm86` | `sm_86` CUDA/PTX 커널 **14종** (`Muse` 9종 + `Qwen4` 5종: `qwen4_sm86`, `qwen4_dflash2_sm86`, `qwen4_qsa_sm86`, `qwen4_chunk_sm86`, `qwen4_sampling_sm86` — 384함수 전원 `spill 0 B`) |
+| `kernels/sm86` | `sm_86` CUDA/PTX 커널 **14종** (`Muse` 9종 + `Qwen4` 5종: `qwen4_fitq_sm86`, `qwen4_layers_sm86`, `qwen4_prefill_sm86`, `qwen4_dflash2_sm86`, `qwen4_qsa_sm86` — 384함수 전원 `spill 0 B`) |
 | `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 6대 축·SpeedBench 종합 평가 스위트(`scripts/eval/`), 벤치·변환 보조 스크립트 |
 | `scripts/download_models.py` | 모델·드래프터·SVD 헤드·비전 원클릭 다운로더 (표준 라이브러리만 사용) |
 | `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트 |
