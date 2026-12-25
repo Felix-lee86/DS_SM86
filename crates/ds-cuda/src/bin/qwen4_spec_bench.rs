@@ -112,6 +112,7 @@ fn main() -> Result<(), String> {
             let at: usize = arg(&args, "--at").and_then(|s| s.parse().ok()).ok_or("--at 필요")?;
             tie_check(&cx, &ids, alpha, at)
         }
+        "tree-sim" => tree_sim(&cx, &args),
         o => Err(format!("알 수 없는 명령 {o}")),
     }
 }
@@ -526,6 +527,350 @@ fn tie_check(cx: &Ctx, prompt: &[u32], alpha: f32, at: usize) -> Result<(), Stri
         }
     }
     println!("  검증창 8행 argmax == AR 8스텝 argmax: {agree}/8");
+    Ok(())
+}
+
+// ───────────────────────────── 1차 원리 트리/깊이 시뮬레이션 ─────────────────────────────
+
+fn bf16_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+struct TreeNode {
+    tok: u32,
+    depth: usize, // 0 = root, 1..7 = 1차 드래프트 p=0..6
+    parent: isize,
+    logp: f64,
+}
+
+fn cond_probs(
+    cands: &[(u32, f32)],
+    hp: &[f32],
+    prev: u32,
+    pred: &[u16],
+    succ: &[u16],
+) -> Vec<(u32, f64)> {
+    const R: usize = 256;
+    let pr = &pred[(prev as usize) * R..(prev as usize + 1) * R];
+    let mut scores = Vec::with_capacity(cands.len());
+    let mut mx = f64::NEG_INFINITY;
+    for &(cand, base) in cands {
+        let sr = &succ[(cand as usize) * R..(cand as usize + 1) * R];
+        let mut dot = 0.0f64;
+        for i in 0..R {
+            dot += (bf16_f32(pr[i]) as f64) * (hp[i] as f64) * (bf16_f32(sr[i]) as f64);
+        }
+        let sc = (base as f64) + dot;
+        if sc > mx {
+            mx = sc;
+        }
+        scores.push((cand, sc));
+    }
+    let mut sum = 0.0f64;
+    let exps: Vec<f64> = scores.iter().map(|&(_, s)| { let e = (s - mx).exp(); sum += e; e }).collect();
+    let mut out: Vec<(u32, f64)> = scores.iter().zip(exps).map(|(&(id, _), e)| (id, e / sum)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// 1-call 그리디 확률 최적 트리(최대 `budget` 노드, root 포함).
+fn build_opt_tree(
+    root: u32,
+    cands: &[Vec<(u32, f32)>],
+    hp: &[f32],
+    pred: &[u16],
+    succ: &[u16],
+    budget: usize,
+) -> Vec<TreeNode> {
+    let mut nodes = vec![TreeNode { tok: root, depth: 0, parent: -1, logp: 0.0 }];
+    // (parent_idx, tok, depth, logp) 후보 풀
+    let mut pool: Vec<(usize, u32, usize, f64)> = Vec::new();
+    let p0 = cond_probs(&cands[0], &hp[0..256], root, pred, succ);
+    for (tok, pr) in p0.into_iter().take(8) {
+        if pr > 1e-6 {
+            pool.push((0, tok, 1, pr.ln()));
+        }
+    }
+    while nodes.len() < budget && !pool.is_empty() {
+        let mut bi = 0;
+        for i in 1..pool.len() {
+            if pool[i].3 > pool[bi].3 {
+                bi = i;
+            }
+        }
+        let (par, tok, depth, lp) = pool.swap_remove(bi);
+        let idx = nodes.len();
+        nodes.push(TreeNode { tok, depth, parent: par as isize, logp: lp });
+        if depth < 7 {
+            let pc = cond_probs(&cands[depth], &hp[depth * 256..(depth + 1) * 256], tok, pred, succ);
+            for (ctok, pr) in pc.into_iter().take(6) {
+                if pr > 1e-6 {
+                    pool.push((idx, ctok, depth + 1, lp + pr.ln()));
+                }
+            }
+        }
+    }
+    nodes
+}
+
+/// 1-call 2-분기 + 3등 트리(M=16): [root, a0..a6, b0..b6, c0].
+fn build_2br_tree(
+    root: u32,
+    cands: &[Vec<(u32, f32)>],
+    hp: &[f32],
+    pred: &[u16],
+    succ: &[u16],
+) -> Vec<TreeNode> {
+    let mut nodes = vec![TreeNode { tok: root, depth: 0, parent: -1, logp: 0.0 }];
+    let p0 = cond_probs(&cands[0], &hp[0..256], root, pred, succ);
+    // Branch A (7)
+    let mut prev = p0[0].0;
+    let mut par = 0usize;
+    for d in 0..7 {
+        let tok = if d == 0 { prev } else { cond_probs(&cands[d], &hp[d * 256..(d + 1) * 256], prev, pred, succ)[0].0 };
+        let idx = nodes.len();
+        nodes.push(TreeNode { tok, depth: d + 1, parent: par as isize, logp: 0.0 });
+        prev = tok;
+        par = idx;
+    }
+    // Branch B (7)
+    if p0.len() > 1 {
+        let mut prev_b = p0[1].0;
+        let mut par_b = 0usize;
+        for d in 0..7 {
+            let tok = if d == 0 { prev_b } else { cond_probs(&cands[d], &hp[d * 256..(d + 1) * 256], prev_b, pred, succ)[0].0 };
+            let idx = nodes.len();
+            nodes.push(TreeNode { tok, depth: d + 1, parent: par_b as isize, logp: 0.0 });
+            prev_b = tok;
+            par_b = idx;
+        }
+    }
+    // c0 (1)
+    if p0.len() > 2 {
+        nodes.push(TreeNode { tok: p0[2].0, depth: 1, parent: 0, logp: 0.0 });
+    }
+    nodes
+}
+
+/// 트리에서 타깃 시퀀스 `gt_next` (`gt_next[0]` = root 다음 정답, ...)와 최장 일치 수락 길이 `k` (1..=depth+1).
+fn tree_accept_len(nodes: &[TreeNode], gt_next: &[u32]) -> usize {
+    let mut cur = 0isize;
+    let mut acc = 0usize;
+    while acc < gt_next.len() {
+        let want = gt_next[acc];
+        let next = nodes.iter().enumerate().find(|&(_, n)| n.parent == cur && n.tok == want).map(|(i, _)| i as isize);
+        match next {
+            Some(ni) => {
+                cur = ni;
+                acc += 1;
+            }
+            None => break,
+        }
+    }
+    acc + 1
+}
+
+/// 앞 문맥 `ctx`에서 마지막 3-gram과 일치하는 최신 위치의 후속 `max_len` 토큰을 찾는다(Prompt/Output Lookup).
+fn ngram_lookup(ctx: &[u32], max_len: usize) -> Vec<u32> {
+    for n in [4usize, 3, 2] {
+        if ctx.len() <= n {
+            continue;
+        }
+        let pat = &ctx[ctx.len() - n..];
+        for i in (0..ctx.len() - n).rev() {
+            if &ctx[i..i + n] == pat {
+                let start = i + n;
+                let end = (start + max_len).min(ctx.len());
+                if end > start {
+                    return ctx[start..end].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn tree_sim(cx: &Ctx, args: &[String]) -> Result<(), String> {
+    let manifest = arg(args, "--manifest").ok_or("--manifest 필요")?;
+    let n_gen: usize = arg(args, "--n-gen").and_then(|s| s.parse().ok()).unwrap_or(256);
+    // pred/succ 코드북만 1회 호스트 로드
+    let fq = FitqFileRef::open(std::path::Path::new(&cx.drafter_dir).join("drafter.fitq"))?;
+    let load_cb = |name: &str| -> Result<Vec<u16>, String> {
+        Ok(fq.part_bytes(name, "data")?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    };
+    let pred = load_cb("candidate_selector.predecessor_codebook")?;
+    let succ = load_cb("candidate_selector.successor_codebook")?;
+    let ex = cx.exec;
+    let dr = cx.dr;
+    ex.set_taps(true);
+
+    println!("| 워크로드 | M8 선형 | M16 2분기(0ms) | M16 최적트리(0ms) | M32 최적트리(0ms) | M15 2-step(+1.36ms) | M16 최적+Ngram | M32 2-step+트리 | 2차 7tok 적중률 |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for line in std::fs::read_to_string(&manifest).map_err(|e| format!("{manifest}: {e}"))?.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let name = parts[0];
+        let alpha: f32 = parts[1].parse().unwrap_or(1.0);
+        let prompt = ids_of(parts[2]);
+        ex.set_alpha(alpha);
+        ex.reset()?;
+        let p = prompt.len();
+        // 1) AR M=1로 정답 시퀀스 n_gen개 생성 + 매 위치의 탭을 호스트에 보관
+        let mut all_toks = prompt.clone();
+        let mut all_taps: Vec<Vec<f32>> = Vec::with_capacity(p + n_gen);
+        for pos in 0..p {
+            ex.step_graph(&all_toks, pos)?;
+            all_taps.push(ex.read_taps(1)?);
+        }
+        let mut root = ex.read_next_token()?;
+        all_toks.push(root);
+        for step in 0..n_gen {
+            let pos = p + step;
+            ex.step_graph(&all_toks, pos)?;
+            all_taps.push(ex.read_taps(1)?);
+            root = ex.read_next_token()?;
+            all_toks.push(root);
+        }
+        // 드래프터 링을 0으로 초기화한 뒤 프롬프트 0..p만 적재 → step마다 순차 적재하며 1차·2차 드래프트 실측(미래 컨닝 0%!)
+        let zeros = vec![0f32; 8 * DF_TAPS];
+        let mut z0 = 0usize;
+        while z0 < p + n_gen + 16 {
+            dr.stage_taps_host(&zeros, 8)?;
+            dr.ctx_prefill(z0, 8, true)?;
+            z0 += 8;
+        }
+        let mut c0 = 0usize;
+        while c0 < p {
+            let rows = (p - c0).min(8);
+            let mut flat = Vec::with_capacity(rows * DF_TAPS);
+            for r in 0..rows {
+                flat.extend_from_slice(&all_taps[c0 + r]);
+            }
+            dr.stage_taps_host(&flat, rows)?;
+            dr.ctx_prefill(c0, rows, true)?;
+            c0 += rows;
+        }
+
+        let mut per_step_cands: Vec<Vec<Vec<(u32, f32)>>> = Vec::with_capacity(n_gen);
+        let mut per_step_hp: Vec<Vec<f32>> = Vec::with_capacity(n_gen);
+        let mut per_step_lin: Vec<[u32; 7]> = Vec::with_capacity(n_gen);
+        let mut per_step_2nd: Vec<[u32; 7]> = Vec::with_capacity(n_gen);
+        let mut step2_full_hits = 0usize;
+        let mut step2_trials = 0usize;
+        for step in 0..n_gen {
+            let pos = p + step;
+            let anchor = all_toks[pos];
+            // 1차 드래프트(링에는 0..pos-1까지만 존재 = 실제 디코드와 100% 동일)
+            dr.upload_round(anchor, pos, 0, 0)?;
+            dr.draft_run(true)?;
+            let d1 = dr.read_drafts()?.0;
+            let c1 = dr.read_cands()?;
+            let h1 = dr.read_hp()?;
+            // 2차 드래프트: d1[6] 앵커 at pos+7 (pos..pos+6 탭은 링에 없음 = 실제 2-step과 100% 동일)
+            dr.upload_round(d1[6], pos + 7, 0, 0)?;
+            dr.draft_run(true)?;
+            let d2 = dr.read_drafts()?.0;
+            if step + 8 < n_gen && d1[..] == all_toks[pos + 1..pos + 8] {
+                step2_trials += 1;
+                let mut h = 0;
+                while h < 7 && pos + 8 + h < all_toks.len() && d2[h] == all_toks[pos + 8 + h] {
+                    h += 1;
+                }
+                step2_full_hits += h;
+            }
+            per_step_cands.push(c1);
+            per_step_hp.push(h1);
+            per_step_lin.push(d1);
+            per_step_2nd.push(d2);
+            // 이제 pos의 타깃 탭 1행 적재
+            dr.stage_taps_host(&all_taps[pos], 1)?;
+            dr.ctx_prefill(pos, 1, true)?;
+        }
+
+        // 시뮬레이션 실행기
+        let sim = |f: &dyn Fn(usize) -> usize| -> f64 {
+            let mut step = 0usize;
+            let mut rounds = 0usize;
+            while step < n_gen {
+                let k = f(step).max(1);
+                step += k;
+                rounds += 1;
+            }
+            step as f64 / rounds as f64
+        };
+
+        let m8_lin = sim(&|s| {
+            let mut a = 0;
+            while a < 7 && p + s + 1 + a < all_toks.len() && per_step_lin[s][a] == all_toks[p + s + 1 + a] {
+                a += 1;
+            }
+            a + 1
+        });
+        let m16_2br = sim(&|s| {
+            let tr = build_2br_tree(all_toks[p + s], &per_step_cands[s], &per_step_hp[s], &pred, &succ);
+            tree_accept_len(&tr, &all_toks[p + s + 1..])
+        });
+        let m16_opt = sim(&|s| {
+            let tr = build_opt_tree(all_toks[p + s], &per_step_cands[s], &per_step_hp[s], &pred, &succ, 16);
+            tree_accept_len(&tr, &all_toks[p + s + 1..])
+        });
+        let m32_opt = sim(&|s| {
+            let tr = build_opt_tree(all_toks[p + s], &per_step_cands[s], &per_step_hp[s], &pred, &succ, 32);
+            tree_accept_len(&tr, &all_toks[p + s + 1..])
+        });
+        let m15_2step = sim(&|s| {
+            let mut a = 0;
+            while a < 7 && p + s + 1 + a < all_toks.len() && per_step_lin[s][a] == all_toks[p + s + 1 + a] {
+                a += 1;
+            }
+            if a == 7 {
+                let mut b = 0;
+                while b < 7 && p + s + 8 + b < all_toks.len() && per_step_2nd[s][b] == all_toks[p + s + 8 + b] {
+                    b += 1;
+                }
+                a += b;
+            }
+            a + 1
+        });
+        let m16_ngram = sim(&|s| {
+            let tr = build_opt_tree(all_toks[p + s], &per_step_cands[s], &per_step_hp[s], &pred, &succ, 16);
+            let k_tr = tree_accept_len(&tr, &all_toks[p + s + 1..]);
+            let ng = ngram_lookup(&all_toks[..=p + s], 15);
+            let mut k_ng = 1usize;
+            for (i, &t) in ng.iter().enumerate() {
+                if p + s + 1 + i < all_toks.len() && all_toks[p + s + 1 + i] == t {
+                    k_ng += 1;
+                } else {
+                    break;
+                }
+            }
+            k_tr.max(k_ng)
+        });
+        let m32_2step_opt = sim(&|s| {
+            let mut tr = build_opt_tree(all_toks[p + s], &per_step_cands[s], &per_step_hp[s], &pred, &succ, 25);
+            // 1등 체인 끝(depth=7)을 찾아 2차 드래프트 7개 붙임(총 32노드)
+            if let Some((leaf_i, _)) = tr.iter().enumerate().find(|&(_, n)| n.depth == 7) {
+                let mut par = leaf_i as isize;
+                for (j, &t2) in per_step_2nd[s].iter().enumerate() {
+                    let idx = tr.len();
+                    tr.push(TreeNode { tok: t2, depth: 8 + j, parent: par, logp: -10.0 });
+                    par = idx as isize;
+                }
+            }
+            tree_accept_len(&tr, &all_toks[p + s + 1..])
+        });
+        let s2_avg = if step2_trials > 0 { step2_full_hits as f64 / step2_trials as f64 } else { 0.0 };
+        println!(
+            "| {name} | {m8_lin:.2} | {m16_2br:.2} | {m16_opt:.2} | {m32_opt:.2} | {m15_2step:.2} | {m16_ngram:.2} | {m32_2step_opt:.2} | {s2_avg:.2} (n={step2_trials}) |"
+        );
+    }
     Ok(())
 }
 

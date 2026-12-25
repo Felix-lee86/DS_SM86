@@ -721,6 +721,11 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         self.rd(self.b.hn, 8 * DF_H)
     }
 
+    /// 후보 선택기 은닉 투영 `hp [7][256]`.
+    pub fn read_hp(&self) -> Result<Vec<f32>, String> {
+        self.rd(self.b.hp, 7 * DF_RANK)
+    }
+
     /// 층 `l`(0..5) 직후 잔차 `[8][2048]`(`set_debug_dump(true)` 필요).
     pub fn read_layer_h(&self, l: usize) -> Result<Vec<f32>, String> {
         self.rd(self.b.dbg + (l * 8 * DF_H * 4) as u64, 8 * DF_H)
