@@ -796,7 +796,12 @@ impl Qwen4GpuRuntime {
         for i in 0..(VERIFY_M - 1) {
             let q = match sparse_from_topk(&draft_rows[i], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                _ => return Ok(None),
+                other => {
+                    if self.spec_log {
+                        eprintln!("[qwen4-spec-fallback] draft row={i} err={:?} max={} lse={} cands={}", other.as_ref().err(), draft_rows[i].max_logit, draft_rows[i].lse_scaled, draft_rows[i].cands.len());
+                    }
+                    return Ok(None);
+                }
             };
             drafts[i] = sample_sparse(&q, &mut sampler.rng);
             draft_q.push(q);
@@ -861,7 +866,10 @@ impl Qwen4GpuRuntime {
         for i in 0..(VERIFY_M - 1) {
             let p = match sparse_from_topk(&target_rows[i], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                _ => {
+                other => {
+                    if self.spec_log {
+                        eprintln!("[qwen4-spec-fallback] target row={i} err={:?} max={} lse={} cands={}", other.as_ref().err(), target_rows[i].max_logit, target_rows[i].lse_scaled, target_rows[i].cands.len());
+                    }
                     st.seq.truncate(pos);
                     st.seq.push(root);
                     return Ok(None);
@@ -880,7 +888,10 @@ impl Qwen4GpuRuntime {
         } else {
             let p7 = match sparse_from_topk(&target_rows[VERIFY_M - 1], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
-                _ => {
+                other => {
+                    if self.spec_log {
+                        eprintln!("[qwen4-spec-fallback] bonus row=7 err={:?} max={} lse={} cands={}", other.as_ref().err(), target_rows[VERIFY_M - 1].max_logit, target_rows[VERIFY_M - 1].lse_scaled, target_rows[VERIFY_M - 1].cands.len());
+                    }
                     st.seq.truncate(pos);
                     st.seq.push(root);
                     return Ok(None);
