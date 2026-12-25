@@ -2795,34 +2795,36 @@ __device__ __forceinline__ void q4p_scan_body(const float* __restrict__ x_rot, c
         w3A[0] = v3A.x; w3A[1] = v3A.y;
         w3B[0] = v3B.x; w3B[1] = v3B.y;
       }
-      const int kbase = ch * 64 + 4 * t;
+      const int kch = ch * 64;
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
-        const uint32_t bA = (w2A[s] >> (8 * t)) & 0xFFu;
-        const uint32_t bB = (w2B[s] >> (8 * t)) & 0xFFu;
-        uint32_t a0 = Q4P_Q2_LUT[bA & 15u];
-        uint32_t a1 = Q4P_Q2_LUT[bB & 15u];
-        uint32_t a2 = Q4P_Q2_LUT[bA >> 4];
-        uint32_t a3 = Q4P_Q2_LUT[bB >> 4];
+        // mma.m16n8k16: a0/a1 = k(2t, 2t+1), a2/a3 = k(2t+8, 2t+9)
+        const uint32_t wA = w2A[s], wB = w2B[s];
+        uint32_t a0 = Q4P_Q2_LUT[(wA >> (4 * t)) & 15u];
+        uint32_t a1 = Q4P_Q2_LUT[(wB >> (4 * t)) & 15u];
+        uint32_t a2 = Q4P_Q2_LUT[(wA >> (16 + 4 * t)) & 15u];
+        uint32_t a3 = Q4P_Q2_LUT[(wB >> (16 + 4 * t)) & 15u];
         if constexpr (USE_B3) {
-          const int sh3 = (s & 1) * 16 + 4 * t;
-          const uint32_t nA = (w3A[s >> 1] >> sh3) & 0xFu;
-          const uint32_t nB = (w3B[s >> 1] >> sh3) & 0xFu;
-          const __half2 d0 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nA & 3u]);
-          const __half2 d1 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nB & 3u]);
-          const __half2 d2 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nA >> 2]);
-          const __half2 d3 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nB >> 2]);
-          __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&a0), d0);
-          __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&a1), d1);
-          __half2 h2 = __hadd2(*reinterpret_cast<const __half2*>(&a2), d2);
-          __half2 h3 = __hadd2(*reinterpret_cast<const __half2*>(&a3), d3);
-          a0 = *reinterpret_cast<const uint32_t*>(&h0);
-          a1 = *reinterpret_cast<const uint32_t*>(&h1);
-          a2 = *reinterpret_cast<const uint32_t*>(&h2);
-          a3 = *reinterpret_cast<const uint32_t*>(&h3);
+          const int sh_half = (s & 1) * 16;
+          const uint32_t hA = w3A[s >> 1] >> sh_half;
+          const uint32_t hB = w3B[s >> 1] >> sh_half;
+          const __half2 d0 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[(hA >> (2 * t)) & 3u]);
+          const __half2 d1 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[(hB >> (2 * t)) & 3u]);
+          const __half2 d2 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[(hA >> (8 + 2 * t)) & 3u]);
+          const __half2 d3 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[(hB >> (8 + 2 * t)) & 3u]);
+          __half2 r0 = __hadd2(*reinterpret_cast<const __half2*>(&a0), d0);
+          __half2 r1 = __hadd2(*reinterpret_cast<const __half2*>(&a1), d1);
+          __half2 r2 = __hadd2(*reinterpret_cast<const __half2*>(&a2), d2);
+          __half2 r3 = __hadd2(*reinterpret_cast<const __half2*>(&a3), d3);
+          a0 = *reinterpret_cast<const uint32_t*>(&r0);
+          a1 = *reinterpret_cast<const uint32_t*>(&r1);
+          a2 = *reinterpret_cast<const uint32_t*>(&r2);
+          a3 = *reinterpret_cast<const uint32_t*>(&r3);
         }
-        const uint2 bh = *reinterpret_cast<const uint2*>(&xh[g][kbase + s * 16]);
-        q4_tc_mma(acc, a0, a1, a2, a3, bh.x, bh.y);
+        const int k0 = kch + s * 16 + 2 * t;
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&xh[g][k0]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&xh[g][k0 + 8]);
+        q4_tc_mma(acc, a0, a1, a2, a3, b0, b1);
       }
     }
     const float scA = 32.0f * __half2float(__ldg(s_row + rA));
