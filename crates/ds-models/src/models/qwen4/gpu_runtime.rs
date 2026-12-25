@@ -400,9 +400,7 @@ impl Qwen4GpuRuntime {
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
         let cond_sample = env_flag("Q4D_COND_SAMPLE");
-        let use_tree = std::env::var("DS_QWEN4_TREE").map_or(true, |v| {
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-        });
+        let use_tree = env_flag("DS_QWEN4_TREE");
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
