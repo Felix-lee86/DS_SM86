@@ -4,7 +4,9 @@
 //! `(max_logit, logsumexp(logit/T))`를 추출해 호스트로은 `rows×K×8 B + rows×16 B`만
 //! 전송한다. 페널티 활성 요청은 로짓에 in-place로 반복/존재 페널티를 적용한다.
 
-use crate::driver::DeviceBuf;
+use std::cell::RefCell;
+
+use crate::driver::{DeviceBuf, PinnedBuf};
 use crate::qwen4_gpu_exec::{dev_alloc, kargs, Qwen4Exec, VOCAB};
 
 /// 한 번에 추출하는 최대 후보 수.
@@ -15,7 +17,7 @@ pub const TOPK_MAX_ROWS: usize = 8;
 const TOPK_BLOCKS: usize = 16;
 
 /// 상위-K 추출/페널티용 고정 VRAM 버퍼 주소 묶음.
-pub struct SamplingScratch {
+pub struct SamplingScratch<'d> {
     pub(crate) val: u64,
     pub(crate) idx: u64,
     pub(crate) stats: u64,
@@ -28,15 +30,22 @@ pub struct SamplingScratch {
     /// 블록별 max raw logit / sum_exp(double).
     pub(crate) block_max: u64,
     pub(crate) block_sum: u64,
+    /// 핀드 출력 버퍼(stats + val + idx, 페이지러블 D2H 힙 할당 제거).
+    pub(crate) pin_stats: RefCell<PinnedBuf<'d>>,
+    pub(crate) pin_val: RefCell<PinnedBuf<'d>>,
+    pub(crate) pin_idx: RefCell<PinnedBuf<'d>>,
 }
 
-impl SamplingScratch {
-    pub(crate) fn new<'d>(
+impl<'d> SamplingScratch<'d> {
+    pub(crate) fn new(
         drv: &'d crate::driver::CudaDriver,
         keep: &mut Vec<DeviceBuf<'d>>,
         vocab: usize,
     ) -> Result<Self, String> {
         let mut a = |bytes: usize| dev_alloc(drv, keep, bytes);
+        let pin_stats = drv.mem_host_alloc(TOPK_MAX_ROWS * 4 * 4).map_err(|e| e.to_string())?;
+        let pin_val = drv.mem_host_alloc(TOPK_MAX_ROWS * TOPK_MAX_K * 4).map_err(|e| e.to_string())?;
+        let pin_idx = drv.mem_host_alloc(TOPK_MAX_ROWS * TOPK_MAX_K * 4).map_err(|e| e.to_string())?;
         Ok(Self {
             val: a(TOPK_MAX_ROWS * TOPK_MAX_K * 4)?,
             idx: a(TOPK_MAX_ROWS * TOPK_MAX_K * 4)?,
@@ -49,6 +58,9 @@ impl SamplingScratch {
             local_idx: a(TOPK_MAX_ROWS * TOPK_BLOCKS * TOPK_MAX_K * 4)?,
             block_max: a(TOPK_MAX_ROWS * TOPK_BLOCKS * 4)?,
             block_sum: a(TOPK_MAX_ROWS * TOPK_BLOCKS * 8)?,
+            pin_stats: RefCell::new(pin_stats),
+            pin_val: RefCell::new(pin_val),
+            pin_idx: RefCell::new(pin_idx),
         })
     }
 }
@@ -103,13 +115,24 @@ impl<'d> Qwen4Exec<'d> {
                 &mut p,
             )?;
         }
-        let mut raw_val = vec![0u8; rows * k * 4];
-        let mut raw_idx = vec![0u8; rows * k * 4];
-        let mut raw_stats = vec![0u8; rows * 4 * 4];
-        self.drv.memcpy_d2h_async_at(&mut raw_stats, stats, &self.stream).map_err(|e| e.to_string())?;
-        self.drv.memcpy_d2h_async_at(&mut raw_val, val, &self.stream).map_err(|e| e.to_string())?;
-        self.drv.memcpy_d2h_async_at(&mut raw_idx, idx, &self.stream).map_err(|e| e.to_string())?;
+        let mut pin_stats = s.pin_stats.borrow_mut();
+        let mut pin_val = s.pin_val.borrow_mut();
+        let mut pin_idx = s.pin_idx.borrow_mut();
+        let stats_len = rows * 4 * 4;
+        let cand_len = rows * k * 4;
+        self.drv
+            .memcpy_d2h_async_at(&mut pin_stats.as_mut_slice()[..stats_len], stats, &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_d2h_async_at(&mut pin_val.as_mut_slice()[..cand_len], val, &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_d2h_async_at(&mut pin_idx.as_mut_slice()[..cand_len], idx, &self.stream)
+            .map_err(|e| e.to_string())?;
         self.synchronize()?;
+        let raw_stats = &pin_stats.as_slice()[..stats_len];
+        let raw_val = &pin_val.as_slice()[..cand_len];
+        let raw_idx = &pin_idx.as_slice()[..cand_len];
         let mut out = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut cands = Vec::with_capacity(k);

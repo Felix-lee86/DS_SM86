@@ -238,7 +238,7 @@ pub struct Qwen4Exec<'d> {
     /// 검증창(M=1..8) 전용 상태(스크래치·GDN 롤백 캐시·그래프).
     pub(crate) v8: crate::qwen4_verify::VerifyState<'d>,
     /// Q1 GPU 상위-K 로짓 추출·페널티 스크래치.
-    pub(crate) smp: crate::qwen4_sampling::SamplingScratch,
+    pub(crate) smp: crate::qwen4_sampling::SamplingScratch<'d>,
     /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
     pub(crate) qsa: Option<crate::qwen4_qsa::QsaState<'d>>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).

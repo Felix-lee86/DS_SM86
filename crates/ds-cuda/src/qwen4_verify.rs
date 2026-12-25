@@ -344,7 +344,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin_m(v.lo2, &hc.up, v.gate_rot, m)?;
         let (gr, uo, xn2, bi, xo) = (v.gate_rot, hc.up.out_signs, v.xn, v.blk_in, v.xrot);
         let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
+        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         self.stream.wait_event(&self.ev_join).map_err(s)
     }
 
@@ -513,7 +513,7 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_bf16_m(&self.stream, v.lo2, &fm.up, v.gate_rot, m)?;
         let (gr, xn2, hf, hr, lsg) = (v.gate_rot, v.xn, v.hfin, v.hrot, lm.sign_in);
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
-        unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
+        unsafe { self.lay.launch("qwen4_hc_mix_out_m8_f32", [1, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         self.gemv_lin_m(v.hrot, lm, v.logits, m)?;
         let alpha = self.alpha.get();
         if alpha != 0.0 {

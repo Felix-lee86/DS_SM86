@@ -280,6 +280,7 @@ pub struct Qwen4GpuRuntime {
     adapt_probe_interval: usize,
     adapt_probe_max: usize,
     spec_log: bool,
+    cond_sample: bool,
     prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
 }
@@ -396,6 +397,7 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
+        let cond_sample = qwen4_spec_decode_enabled_from(std::env::var("Q4D_COND_SAMPLE").ok().as_deref());
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
         let prefix_cache_on = if prefix_cache_req
@@ -458,6 +460,7 @@ impl Qwen4GpuRuntime {
             adapt_probe_interval,
             adapt_probe_max,
             spec_log,
+            cond_sample,
             prefix_cache,
             req: None,
         };
@@ -1052,21 +1055,38 @@ impl Qwen4GpuRuntime {
         } else {
             st.prefetched_draft = false;
         }
-        let draft_rows = dr
-            .draft_topk(k_top, inv_t)
-            .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
-        if draft_rows.len() != (VERIFY_M - 1) {
-            return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
-        }
         let mut draft_q: Vec<SparseDist> = Vec::with_capacity(VERIFY_M - 1);
         let mut drafts = [0u32; VERIFY_M - 1];
-        for i in 0..(VERIFY_M - 1) {
-            let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
-                Ok(d) if !d.ids.is_empty() => d,
-                _ => return Ok(None),
-            };
-            drafts[i] = sample_sparse(&q, &mut sampler.rng);
-            draft_q.push(q);
+        if self.cond_sample {
+            let mut u_rand = [0.0f64; VERIFY_M - 1];
+            for u in &mut u_rand {
+                *u = sampler.rng.next_f64();
+            }
+            let (sampled, dists) = dr
+                .sample_cond_drafts(&u_rand, inv_t, cfg.top_k, cfg.top_p, cfg.min_p)
+                .map_err(|e| format!("Qwen4 조건부 드래프트 샘플링 실패: {e}"))?;
+            for (i, (ids, probs)) in dists.into_iter().enumerate() {
+                if ids.is_empty() {
+                    return Ok(None);
+                }
+                drafts[i] = sampled[i];
+                draft_q.push(SparseDist { ids, probs });
+            }
+        } else {
+            let draft_rows = dr
+                .draft_topk(k_top, inv_t)
+                .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
+            if draft_rows.len() != (VERIFY_M - 1) {
+                return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
+            }
+            for i in 0..(VERIFY_M - 1) {
+                let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
+                    Ok(d) if !d.ids.is_empty() => d,
+                    _ => return Ok(None),
+                };
+                drafts[i] = sample_sparse(&q, &mut sampler.rng);
+                draft_q.push(q);
+            }
         }
         let mut window = [0u32; VERIFY_M];
         window[0] = root;

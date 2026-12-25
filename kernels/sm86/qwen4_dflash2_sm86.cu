@@ -440,6 +440,123 @@ qwen4_dflash2_select_path_f32(const float* __restrict__ cval, const int* __restr
   }
 }
 
+// T>0 무손실 조건부 드래프트 샘플링: 위치 p(0..6)마다 prev(anchor 또는 직전 샘플)에서 16개 후보의
+// 조건부 점수 score = cval + (pred[prev]·hp[p])·succ[cand]를 계산하고, 온도/top_k/min_p/top_p 필터로
+// f64 정규화 제안 분포 q_p를 구성해 호스트 난수 u_rand[p]로 d_p ~ q_p를 샘플링한다.
+// grid = 1, block = 512. 스택 0 B 보장을 위해 소형 배열은 모두 __shared__에 둔다.
+extern "C" __global__ void __launch_bounds__(512)
+qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restrict__ cidx,
+                              const float* __restrict__ hp, const uint16_t* __restrict__ pred,
+                              const uint16_t* __restrict__ succ, const int* __restrict__ meta,
+                              const double* __restrict__ u_rand, float inv_temp, int top_k, float top_p,
+                              float min_p, int* __restrict__ out_drafts, int* __restrict__ out_cidx,
+                              double* __restrict__ out_probs) {
+  __shared__ float score[Q4D_TOPK];
+  __shared__ double sc_s[Q4D_TOPK];
+  __shared__ double w_s[Q4D_TOPK];
+  __shared__ int ord_s[Q4D_TOPK];
+  __shared__ int prev_s;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (threadIdx.x == 0) prev_s = meta[3];
+  __syncthreads();
+  const double inv_t = (double)inv_temp;
+  const bool apply_min_p = isfinite(min_p) && min_p > 0.f;
+  const bool apply_top_p = isfinite(top_p) && top_p > 0.f && top_p < 1.f;
+  for (int p = 0; p < 7; ++p) {
+    const int prev = prev_s;
+    const int cand = cidx[p * Q4D_TOPK + warp];
+    const uint16_t* pr = pred + (size_t)prev * Q4D_RANK;
+    const uint16_t* sr = succ + (size_t)cand * Q4D_RANK;
+    float v = 0.f;
+    for (int i = lane; i < Q4D_RANK; i += 32) {
+      const float ph = __fmul_rn(q4c_bf16(pr, i), hp[p * Q4D_RANK + i]);
+      v = __fmaf_rn(ph, q4c_bf16(sr, i), v);
+    }
+    v = q4c_warp_sum(v);
+    if (lane == 0) score[warp] = cval[p * Q4D_TOPK + warp] + v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      for (int k = 0; k < Q4D_TOPK; ++k) {
+        const float raw = score[k];
+        sc_s[k] = isnan(raw) ? -INFINITY : ((double)raw * inv_t);
+        ord_s[k] = k;
+      }
+      // 삽입 정렬(내림차순, 동점은 작은 토큰 ID 우선)
+      for (int i = 1; i < Q4D_TOPK; ++i) {
+        const int ki = ord_s[i];
+        const double si = sc_s[ki];
+        const int idi = cidx[p * Q4D_TOPK + ki];
+        int j = i - 1;
+        while (j >= 0) {
+          const int kj = ord_s[j];
+          const double sj = sc_s[kj];
+          const int idj = cidx[p * Q4D_TOPK + kj];
+          if (si > sj || (si == sj && idi < idj)) {
+            ord_s[j + 1] = kj;
+            --j;
+          } else {
+            break;
+          }
+        }
+        ord_s[j + 1] = ki;
+      }
+      int keep = (top_k > 0 && top_k < Q4D_TOPK) ? top_k : Q4D_TOPK;
+      const double mx = sc_s[ord_s[0]];
+      for (int j = 0; j < keep; ++j) {
+        w_s[j] = isinf(mx) ? (isinf(sc_s[ord_s[j]]) ? 1.0 : 0.0) : exp(sc_s[ord_s[j]] - mx);
+      }
+      if (apply_min_p) {
+        const double thr = w_s[0] * (double)min_p;
+        int cut = 1;
+        for (int j = 1; j < keep; ++j) {
+          if (w_s[j] < thr) break;
+          ++cut;
+        }
+        keep = cut;
+      }
+      if (apply_top_p) {
+        double kept_sum = 0.0;
+        for (int j = 0; j < keep; ++j) kept_sum += w_s[j];
+        if (kept_sum > 0.0 && isfinite(kept_sum)) {
+          double cum = 0.0;
+          const double tp = (double)top_p;
+          for (int j = 0; j < keep; ++j) {
+            cum += w_s[j];
+            if (cum / kept_sum >= tp) {
+              keep = j + 1;
+              break;
+            }
+          }
+        }
+      }
+      double inc_sum = 0.0;
+      for (int j = 0; j < keep; ++j) inc_sum += w_s[j];
+      const double inv_sum = (inc_sum > 0.0 && isfinite(inc_sum)) ? (1.0 / inc_sum) : 0.0;
+      const double u = u_rand[p];
+      double cum = 0.0;
+      int chosen = keep - 1;
+      bool picked = false;
+      for (int j = 0; j < Q4D_TOPK; ++j) {
+        const int idx_k = ord_s[j];
+        out_cidx[p * Q4D_TOPK + j] = cidx[p * Q4D_TOPK + idx_k];
+        const double pj = (j < keep) ? (w_s[j] * inv_sum) : 0.0;
+        out_probs[p * Q4D_TOPK + j] = pj;
+        if (!picked && j < keep) {
+          cum += pj;
+          if (u < cum) {
+            chosen = j;
+            picked = true;
+          }
+        }
+      }
+      const int tok = cidx[p * Q4D_TOPK + ord_s[chosen]];
+      out_drafts[p] = tok;
+      prev_s = tok;
+    }
+    __syncthreads();
+  }
+}
+
 // ───────────────────────────── plain8 텐서코어 GEMV(M ≤ 8) ─────────────────────────────
 // y[m][n] = s_row[n] · Σ_k (u8[n][k] − 128) · x[m][k]. 가중치는 u8 → f16(정확, (1024+u)−1152)로, 활성은 f16 hi/lo 분할
 // (x = hi + lo, 각 f16 → fp32 정밀도급)로 mma.sync.m16n8k16(f16, fp32 누산)에 넣는다. 가중치 16행 타일을 워프 하나가 맡고

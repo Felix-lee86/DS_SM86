@@ -94,6 +94,8 @@ struct DfBufs {
     cval: u64,
     cidx: u64,
     drafts: u64,
+    cond_u: u64,
+    cond_out: u64,
     cstage: u64,
     cfc: u64,
     chn: u64,
@@ -126,6 +128,8 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     pin_ev: CudaEvent<'d>,
     pin_used: Cell<bool>,
     pin_out: RefCell<PinnedBuf<'d>>,
+    pin_cond_in: RefCell<PinnedBuf<'d>>,
+    pin_cond_out: RefCell<PinnedBuf<'d>>,
     ctx_graph: RefCell<Option<CudaGraphExec<'d>>>,
     draft_graph: RefCell<Option<CudaGraphExec<'d>>>,
     /// `draft_graph` 캡처 시점의 `KO-Gate alpha`(변경 시 자동 재캡처).
@@ -279,6 +283,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             cval: a(f(7 * DF_TOPK))?,
             cidx: a(f(7 * DF_TOPK))?,
             drafts: a(64)?,
+            cond_u: a(64)?,
+            cond_out: a(32 + 7 * DF_TOPK * 4 + 7 * DF_TOPK * 8)?,
             cstage: a(f(8 * DF_TAPS))?,
             cfc: a(f(8 * DF_H))?,
             chn: a(f(8 * DF_H))?,
@@ -300,6 +306,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         ex.stream.synchronize().map_err(s)?;
         let pin = drv.mem_host_alloc(INB_BYTES + 16).map_err(s)?;
         let pin_out = drv.mem_host_alloc(64).map_err(s)?;
+        let pin_cond_in = drv.mem_host_alloc(64).map_err(s)?;
+        let pin_cond_out = drv.mem_host_alloc(32 + 7 * DF_TOPK * 4 + 7 * DF_TOPK * 8).map_err(s)?;
         let pin_ev = drv.event_create(0).map_err(s)?;
         Ok(Self {
             ex,
@@ -319,6 +327,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             pin_ev,
             pin_used: Cell::new(false),
             pin_out: RefCell::new(pin_out),
+            pin_cond_in: RefCell::new(pin_cond_in),
+            pin_cond_out: RefCell::new(pin_cond_out),
             ctx_graph: RefCell::new(None),
             draft_graph: RefCell::new(None),
             draft_alpha: Cell::new(ex.alpha.get()),
@@ -623,6 +633,65 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     /// T>0 드래프트 분포용: 방금 `draft_run`이 계산한 7행 로짓에서 상위 `k` 후보·통계를 추출한다.
     pub fn draft_topk(&self, k: usize, inv_temp: f32) -> Result<Vec<crate::qwen4_sampling::TopkRow>, String> {
         self.ex.extract_topk_from(self.b.logits, 7, k, inv_temp)
+    }
+
+    /// T>0 무손실 조건부 드래프트 샘플링: `draft_run`이 이미 계산한 `cval/cidx/hp`와 `pred/succ`
+    /// 전이 스코어러를 사용해 위치 `p=0..6`을 조건부로 연쇄 샘플링한다(`draft_topk` 248K 스캔 생략).
+    /// 반환: `(drafts[7], 위치별 정규화 (ids, probs) 쌍)`.
+    pub fn sample_cond_drafts(
+        &self,
+        u_rand: &[f64; 7],
+        inv_temp: f32,
+        top_k: u32,
+        top_p: f32,
+        min_p: f32,
+    ) -> Result<([u32; 7], Vec<(Vec<u32>, Vec<f64>)>), String> {
+        const OFF_CIDX: usize = 32;
+        const OFF_PROBS: usize = OFF_CIDX + 7 * DF_TOPK * 4;
+        const OUT_BYTES: usize = OFF_PROBS + 7 * DF_TOPK * 8;
+        let b = &self.b;
+        let st = &self.ex.stream;
+        {
+            let mut pin_in = self.pin_cond_in.borrow_mut();
+            let sl = pin_in.as_mut_slice();
+            for (i, &u) in u_rand.iter().enumerate() {
+                sl[i * 8..(i + 1) * 8].copy_from_slice(&u.to_le_bytes());
+            }
+            self.drv.memcpy_h2d_async_at(b.cond_u, &sl[..56], st).map_err(s)?;
+        }
+        let (cv, ci, hp, pr, su, meta, ur) = (b.cval, b.cidx, b.hp, self.pred, self.succ, self.meta(), b.cond_u);
+        let (od, oc, op) = (b.cond_out, b.cond_out + OFF_CIDX as u64, b.cond_out + OFF_PROBS as u64);
+        let tk = top_k as i32;
+        let mut p = kargs![cv, ci, hp, pr, su, meta, ur, inv_temp, tk, top_p, min_p, od, oc, op];
+        unsafe { self.km.launch("qwen4_dflash2_sample_cond_f32", [1, 1, 1], 512, 0, st, &mut p)? };
+        let mut pin_out = self.pin_cond_out.borrow_mut();
+        self.drv
+            .memcpy_d2h_async_at(&mut pin_out.as_mut_slice()[..OUT_BYTES], b.cond_out, st)
+            .map_err(s)?;
+        self.ex.stream.synchronize().map_err(s)?;
+        let raw = pin_out.as_slice();
+        let mut drafts = [0u32; 7];
+        for (i, d) in drafts.iter_mut().enumerate() {
+            *d = i32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]) as u32;
+        }
+        let mut dists = Vec::with_capacity(7);
+        for pos in 0..7 {
+            let mut ids = Vec::with_capacity(DF_TOPK);
+            let mut probs = Vec::with_capacity(DF_TOPK);
+            for j in 0..DF_TOPK {
+                let idx = pos * DF_TOPK + j;
+                let po = OFF_PROBS + idx * 8;
+                let pr_val = f64::from_le_bytes(raw[po..po + 8].try_into().unwrap());
+                if pr_val > 0.0 && pr_val.is_finite() {
+                    let co = OFF_CIDX + idx * 4;
+                    let id = i32::from_le_bytes([raw[co], raw[co + 1], raw[co + 2], raw[co + 3]]) as u32;
+                    ids.push(id);
+                    probs.push(pr_val);
+                }
+            }
+            dists.push((ids, probs));
+        }
+        Ok((drafts, dists))
     }
 
     /// 드래프터 컨텍스트 K/V 링 1개당 바이트 크기 및 `(ring_k, ring_v)` 디바이스 주소(Prefix 스냅샷용).
