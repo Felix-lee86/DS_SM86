@@ -66,6 +66,14 @@ pub fn qwen4_adaptive_spec_enabled_from(raw: Option<&str>) -> bool {
     qwen4_spec_decode_enabled_from(raw)
 }
 
+/// `DS_KV_DTYPE` 해석(Q2 기본 `int8`, `fp16`/`f16`/`16` 지정 시 FP16 폴백).
+pub fn qwen4_kv_fp16_from(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("fp16") | Some("f16") | Some("16")
+    )
+}
+
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -122,6 +130,7 @@ pub struct Qwen4RuntimeInfo {
     pub ko_gate_alpha: f32,
     pub ko_gate_loaded: bool,
     pub qsa_budget: u32,
+    pub kv_dtype: &'static str,
     pub vram_weights_bytes: u64,
     pub cublas: bool,
 }
@@ -240,6 +249,7 @@ pub struct Qwen4GpuRuntime {
     ko_gate_alpha: f32,
     ko_gate_loaded: bool,
     qsa_budget: u32,
+    kv_dtype: &'static str,
     model_dir: PathBuf,
     adapt_window: usize,
     adapt_down_avg: f64,
@@ -290,10 +300,12 @@ impl Qwen4GpuRuntime {
             0.0
         };
 
+        let kv_fp16 = qwen4_kv_fp16_from(std::env::var("DS_KV_DTYPE").ok().as_deref());
+        let kv_dtype = if kv_fp16 { "fp16" } else { "int8" };
         let cfg = ExecConfig {
             max_ctx: ctx,
             alpha: ko_gate_alpha,
-            kv_fp16: true,
+            kv_fp16,
             gu_nw: 4,
             dn_nw: 2,
         };
@@ -316,8 +328,9 @@ impl Qwen4GpuRuntime {
         if drafter.is_some() {
             exec.set_taps(true);
         }
+        let chunk_m = env_usize("DS_QWEN4_CHUNK_M", QWEN4_CHUNK_PREFILL_M);
         let chunk: Option<&'static ChunkPrefill<'static, 'static>> = Some(Box::leak(Box::new(
-            ChunkPrefill::new(exec, QWEN4_CHUNK_PREFILL_M, drafter.is_some())
+            ChunkPrefill::new(exec, chunk_m, drafter.is_some())
                 .map_err(|e| format!("Qwen4 청크 프리필 초기화 실패: {e}"))?,
         )));
         let adaptive_env = std::env::var("DS_ADAPTIVE_SPEC").ok();
@@ -330,10 +343,12 @@ impl Qwen4GpuRuntime {
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
         let qsa_budget = ds_cuda::qwen4_qsa::QSA_TOPK as u32 * 4;
         eprintln!(
-            "[qwen4] 적재 완료 {:.1}s dir={} ctx={} spec={} adaptive={} ko_alpha={} qsa={} vram_weights={} MiB",
+            "[qwen4] 적재 완료 {:.1}s dir={} ctx={} kv={} chunk={} spec={} adaptive={} ko_alpha={} qsa={} vram_weights={} MiB",
             t0.elapsed().as_secs_f64(),
             dir.display(),
             ctx,
+            kv_dtype,
+            chunk_m,
             drafter.is_some(),
             adaptive_spec,
             ko_gate_alpha,
@@ -353,6 +368,7 @@ impl Qwen4GpuRuntime {
             ko_gate_alpha,
             ko_gate_loaded,
             qsa_budget,
+            kv_dtype,
             model_dir: dir,
             adapt_window,
             adapt_down_avg,
@@ -381,6 +397,7 @@ impl Qwen4GpuRuntime {
             ko_gate_alpha: self.ko_gate_alpha,
             ko_gate_loaded: self.ko_gate_loaded,
             qsa_budget: self.qsa_budget,
+            kv_dtype: self.kv_dtype,
             vram_weights_bytes: self.weights_bytes(),
             cublas: self.chunk.is_some_and(|c| c.has_cublas()),
         }

@@ -68,16 +68,18 @@ fn main() -> Result<(), String> {
         let (free, total) = d.mem_get_info().unwrap_or((0, 0));
         (total - free) as f64 / 1073741824.0
     };
+    let kv_fp16 = !args.iter().any(|a| a == "--kv-int8");
     let w = Qwen4Weights::load(&drv, &dir)?;
     let exec = Qwen4Exec::new(&drv, &w, ExecConfig {
         max_ctx: ctx,
         alpha: 0.0,
-        kv_fp16: true,
+        kv_fp16,
         gu_nw: arg(&args, "--gu-nw").and_then(|s| s.parse().ok()).unwrap_or(4),
         dn_nw: arg(&args, "--dn-nw").and_then(|s| s.parse().ok()).unwrap_or(2),
     })?;
     println!(
-        "ctx {ctx}: 상태/스크래치/KV/검증 캐시 {:.3} GiB, 총 VRAM {:.3} GiB",
+        "ctx {ctx} KV {}: 상태/스크래치/KV/검증 캐시 {:.3} GiB, 총 VRAM {:.3} GiB",
+        if kv_fp16 { "fp16" } else { "int8" },
         exec.state_bytes() as f64 / 1073741824.0,
         vram(&drv)
     );

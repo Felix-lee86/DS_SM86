@@ -17,7 +17,7 @@ use crate::qwen4_gpu_exec::{
     WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
-use crate::qwen4_qsa::{QSA_DENSE_MAX, QWEN4_QSA_STEM};
+use crate::qwen4_qsa::{QSA_DENSE_MAX, QSA_IKC_RING, QWEN4_QSA_STEM};
 use crate::qwen4_verify::TAP_LAYERS;
 use crate::qwen4_weights::{ExpertSet, GpuExact, GpuLinear, LinearKind, Qwen4Layer, Qwen4Mixer};
 
@@ -185,8 +185,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if m == 0 || m % 8 != 0 {
             return Err(format!("청크 크기 {m}는 8의 배수여야 한다"));
         }
-        if !ex.cfg.kv_fp16 {
-            return Err("청크 프리필은 FP16 KV만 지원한다".into());
+        if ex.qsa_enabled() && m > QSA_IKC_RING - 4 {
+            return Err(format!("청크 크기 {m}는 QSA IKC 링 상한({})을 초과할 수 없다", QSA_IKC_RING - 4));
         }
         let hl: u32 = std::env::var("PF_HL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let cb = if std::env::var("PF_CUBLAS").map(|v| v != "0").unwrap_or(true) { CublasF16::load().ok() } else { None };
@@ -204,8 +204,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let qk = KMod::load(drv, QWEN4_QSA_STEM)?;
         let mut keep: Vec<DeviceBuf<'d>> = Vec::new();
         // FP16 KV에서는 INT8 KV 스케일 배열(ks/vs, 층당 ctx·64 B)이 쓰이지 않으므로 청크 스크래치를 그 영역에 얹어 VRAM을 아낀다.
+        // INT8 KV에서는 ks/vs가 실제 KV 스케일 버퍼이므로 절대 별칭하지 않고 전용 할당을 사용한다.
         let na = ex.attn_index.iter().flatten().count();
-        let mut pool: Vec<(u64, usize)> = vec![(ex.b.ks, na * ex.cfg.max_ctx * 64), (ex.b.vs, na * ex.cfg.max_ctx * 64)];
+        let mut pool: Vec<(u64, usize)> = if ex.cfg.kv_fp16 {
+            vec![(ex.b.ks, na * ex.cfg.max_ctx * 64), (ex.b.vs, na * ex.cfg.max_ctx * 64)]
+        } else {
+            Vec::new()
+        };
         let mut a = |bytes: usize| -> Result<u64, String> {
             let need = (bytes.max(16) + 255) & !255usize;
             for r in pool.iter_mut() {
@@ -750,17 +755,23 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.tick("attn_proj")?;
         let (qr, qo, kr, vr, qn, kn, meta) = (b.qrot, a.q_proj.out_signs, b.kraw, b.vraw, a.q_norm.ptr, a.k_norm.ptr, b.meta);
         let (qb, gb) = (b.qbuf, b.gbuf);
-        let kvo = (ai * ctx * KV_TOK_BYTES * 2) as u64;
+        let kvb = if ex.cfg.kv_fp16 { 2 } else { 1 };
+        let kvm = if ex.cfg.kv_fp16 { 1i32 } else { 0i32 };
+        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * ctx * 2 * 8 * 4) as u64;
         let (kq, ks, vq, vs) = (ex.b.kq + kvo, ex.b.ks + so, ex.b.vq + kvo, ex.b.vs + so);
-        let kvm = 1i32;
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
         unsafe { ex.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
         let sel = b.sel;
         if let Some(qs) = ex.qsa.as_ref() {
-            // 인덱서: 투영 → q(RMSNorm+RoPE)/원시 키 → 블록 키 → (희소 구간이 있으면) 점수·top-512
+            // 인덱서: 투영 → q(RMSNorm+RoPE)/원시 키(8192행 링) → 블록 키 → (희소 구간이 있으면) 점수·top-512
             self.gemm_bf(&a.index_qk_proj, b.xh_blk, b.xl_blk, b.idx_proj, m)?;
-            let (ip, iqn, qi, ik) = (b.idx_proj, a.index_q_layernorm.ptr, b.qidx, qs.idxk_ptr() + (ai * ctx * 128 * 4) as u64);
+            let (ip, iqn, qi, ik) = (
+                b.idx_proj,
+                a.index_q_layernorm.ptr,
+                b.qidx,
+                qs.idxk_ptr() + (ai * QSA_IKC_RING * 128 * 4) as u64,
+            );
             let mut p = kargs![ip, iqn, meta, qi, ik];
             unsafe { self.qk.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, st, &mut p)? };
             let (ikn, bk) = (a.index_k_layernorm.ptr, qs.blkk_ptr() + (ai * qs.stride() * 128 * 4) as u64);
@@ -792,12 +803,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         self.tick("qsa_idx")?;
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
-        let mut p = kargs![qi, gi_, kq, vq, meta, sel, out];
-        if self.attn_tc {
-            let name = if self.attn_v2 { "pf_attn_tc2" } else { "pf_attn_tc" };
-            unsafe { self.pf.launch(name, [2, m as u32, 1], 128, 0, st, &mut p)? };
+        if ex.cfg.kv_fp16 {
+            let mut p = kargs![qi, gi_, kq, vq, meta, sel, out];
+            if self.attn_tc {
+                let name = if self.attn_v2 { "pf_attn_tc2" } else { "pf_attn_tc" };
+                unsafe { self.pf.launch(name, [2, m as u32, 1], 128, 0, st, &mut p)? };
+            } else {
+                unsafe { self.qk.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+            }
         } else {
-            unsafe { self.qk.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+            let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out];
+            if self.attn_tc {
+                unsafe { self.pf.launch("pf_attn_tc2_i8", [2, m as u32, 1], 128, 0, st, &mut p)? };
+            } else {
+                unsafe { self.qk.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+            }
         }
         self.tick("attn_core")?;
         self.rot_in2048(b.attn_out, a.o_proj.sign_in, b.attn_rot, 4096, m)?;

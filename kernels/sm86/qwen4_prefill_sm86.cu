@@ -1796,6 +1796,181 @@ pf_attn_tc2(const float* __restrict__ q_in, const float* __restrict__ g_in, cons
   }
 }
 
+// 4바이트 INT8 × 32차원 그룹 스케일 → __half2 2개(uint2) 즉시 역양자화.
+__device__ __forceinline__ uint2 pf_i8x4_to_h2x2(uint32_t w, float sc) {
+  const int8_t b0 = (int8_t)(w & 0xFFu);
+  const int8_t b1 = (int8_t)((w >> 8) & 0xFFu);
+  const int8_t b2 = (int8_t)((w >> 16) & 0xFFu);
+  const int8_t b3 = (int8_t)((w >> 24) & 0xFFu);
+  const __half2 h0 = __floats2half2_rn((float)b0 * sc, (float)b1 * sc);
+  const __half2 h1 = __floats2half2_rn((float)b2 * sc, (float)b3 * sc);
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+// V 8원소(단일 32차원 그룹 vg = warp*2 + (g>>2)) INT8 8B + 4B 스케일 → FP16 uint4.
+__device__ __forceinline__ uint4 pf_load_v8_i8(const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                                               size_t tk_h, int dbase, int vg) {
+  const uint2 q = __ldg(reinterpret_cast<const uint2*>(vq + tk_h * 256 + dbase));
+  const float s = __ldg(vs + tk_h * 8 + vg);
+  const uint2 a = pf_i8x4_to_h2x2(q.x, s);
+  const uint2 b = pf_i8x4_to_h2x2(q.y, s);
+  return make_uint4(a.x, a.y, b.x, b.y);
+}
+
+// 어텐션 v2(INT8 KV): QKᵀ·PV 모두 텐서코어. 32차원 그룹별 absmax INT8 KV(288B/토큰·헤드)로 L2 대역폭 43.75% 절감.
+// QKᵀ: s = 2*g32, 2*g32+1이 단일 32차원 그룹 g32에 속하므로 ksc[g32]를 __half2 변환 시 즉시 곱해 pf_mma16에 투입한다.
+// PV: 레인(g,t)의 dbase = warp*64 + 8*g..+7이 단일 32차원 그룹 vg = warp*2 + (g>>2)에 속해 uint2+vs 1회 로드로 uint4 복원.
+// grid = (2, M), block = 128.
+extern "C" __global__ void __launch_bounds__(128, PF_ATTN2_MINB)
+pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
+               const int8_t* __restrict__ kq, const float* __restrict__ ks,
+               const int8_t* __restrict__ vq, const float* __restrict__ vs,
+               const int* __restrict__ meta, const int* __restrict__ sel,
+               float* __restrict__ out) {
+  __shared__ int sTk[2112];
+  __shared__ float sS[2][8][68];
+  const int kh = blockIdx.x, row = blockIdx.y;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > 2051;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (2048 + (n_kv - nb4)) : n_kv;
+  q_in += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  g_in += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  out += (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+  sel += (size_t)row * 512;
+  const int nkp = (nk + 63) & ~63;
+  for (int j = tid; j < nkp; j += 128) {
+    int tk = 0;
+    if (j < nk) tk = sparse ? ((j < 2048) ? (__ldg(sel + (j >> 2)) << 2) + (j & 3) : nb4 + (j - 2048)) : j;
+    sTk[j] = tk;
+  }
+  uint32_t qh0[16], qh2[16], ql0[16], ql2[16];
+#pragma unroll
+  for (int s = 0; s < 16; ++s) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(q_in + g * 256 + s * 16 + 4 * t));
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    const __half2 la = __floats2half2_rn(v.x - fa.x, v.y - fa.y), lb = __floats2half2_rn(v.z - fb.x, v.w - fb.y);
+    qh0[s] = *reinterpret_cast<const uint32_t*>(&a);
+    qh2[s] = *reinterpret_cast<const uint32_t*>(&b);
+    ql0[s] = *reinterpret_cast<const uint32_t*>(&la);
+    ql2[s] = *reinterpret_cast<const uint32_t*>(&lb);
+  }
+  __syncthreads();
+  float acc[8][4];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f; }
+  float m_run = -1e30f, lsum = 0.f;
+  const int dbase = warp * 64 + 8 * g;
+  const int vg = warp * 2 + (g >> 2);
+  int buf = 0;
+  for (int c0 = 0; c0 < nk; c0 += 64, buf ^= 1) {
+    // 1) QKᵀ(워프 키 16개, 32차원 그룹 g32 = 0..7마다 ks 1회 로드)
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int kl = warp * 16 + nt * 8;
+      float sc[4] = {0.f, 0.f, 0.f, 0.f};
+      const size_t tk_h = (size_t)sTk[c0 + kl + g] * 2 + kh;
+      const int8_t* kr = kq + tk_h * 256 + 4 * t;
+      const float* ksr = ks + tk_h * 8;
+#pragma unroll
+      for (int g32 = 0; g32 < 8; ++g32) {
+        const float ksc = __ldg(ksr + g32);
+        const int s0 = 2 * g32;
+        {
+          const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kr + s0 * 16));
+          const uint2 b = pf_i8x4_to_h2x2(w, ksc);
+          pf_mma16(sc, qh0[s0], ql0[s0], qh2[s0], ql2[s0], b.x, b.y);
+        }
+        {
+          const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kr + (s0 + 1) * 16));
+          const uint2 b = pf_i8x4_to_h2x2(w, ksc);
+          pf_mma16(sc, qh0[s0 + 1], ql0[s0 + 1], qh2[s0 + 1], ql2[s0 + 1], b.x, b.y);
+        }
+      }
+      const int k0 = kl + 2 * t;
+      sS[buf][g][k0] = (c0 + k0 < nk) ? (sc[0] + sc[2]) * 0.0625f : -INFINITY;
+      sS[buf][g][k0 + 1] = (c0 + k0 + 1 < nk) ? (sc[1] + sc[3]) * 0.0625f : -INFINITY;
+    }
+    __syncthreads();
+    // 3) online softmax
+    float sv[4][4];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int ks_i = 0; ks_i < 4; ++ks_i) {
+      const float2 x0 = *reinterpret_cast<const float2*>(&sS[buf][g][ks_i * 16 + 2 * t]);
+      const float2 x1 = *reinterpret_cast<const float2*>(&sS[buf][g][ks_i * 16 + 2 * t + 8]);
+      sv[ks_i][0] = x0.x; sv[ks_i][1] = x0.y; sv[ks_i][2] = x1.x; sv[ks_i][3] = x1.y;
+      mx = fmaxf(mx, fmaxf(fmaxf(x0.x, x0.y), fmaxf(x1.x, x1.y)));
+    }
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    const float m_new = fmaxf(m_run, mx);
+    const float al = expf(m_run - m_new);
+    m_run = m_new;
+    lsum *= al;
+    uint32_t pa[4][4];
+#pragma unroll
+    for (int ks_i = 0; ks_i < 4; ++ks_i) {
+      float pv[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) { pv[i] = expf(sv[ks_i][i] - m_new); lsum += pv[i]; }
+      const __half2 h0 = __floats2half2_rn(pv[0], pv[1]), h2 = __floats2half2_rn(pv[2], pv[3]);
+      const float2 f0 = __half22float2(h0), f2 = __half22float2(h2);
+      const __half2 l0 = __floats2half2_rn(pv[0] - f0.x, pv[1] - f0.y), l2 = __floats2half2_rn(pv[2] - f2.x, pv[3] - f2.y);
+      pa[ks_i][0] = *reinterpret_cast<const uint32_t*>(&h0);
+      pa[ks_i][1] = *reinterpret_cast<const uint32_t*>(&l0);
+      pa[ks_i][2] = *reinterpret_cast<const uint32_t*>(&h2);
+      pa[ks_i][3] = *reinterpret_cast<const uint32_t*>(&l2);
+    }
+    // 4) PV(워프 차원 64개, INT8 8B + vs 4B → uint4 복원 후 동일 __byte_perm + pf_mma16)
+    float part[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { part[i][0] = part[i][1] = part[i][2] = part[i][3] = 0.f; }
+#pragma unroll
+    for (int ks_i = 0; ks_i < 4; ++ks_i) {
+      const int kb = c0 + ks_i * 16 + 2 * t;
+      const uint4 v0 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb] * 2 + kh, dbase, vg);
+      const uint4 v1 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 1] * 2 + kh, dbase, vg);
+      const uint4 v8 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 8] * 2 + kh, dbase, vg);
+      const uint4 v9 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 9] * 2 + kh, dbase, vg);
+      const uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w}, r1[4] = {v1.x, v1.y, v1.z, v1.w};
+      const uint32_t r8[4] = {v8.x, v8.y, v8.z, v8.w}, r9[4] = {v9.x, v9.y, v9.z, v9.w};
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const uint32_t sl = (nt & 1) ? 0x7632u : 0x5410u;
+        const uint32_t b0 = __byte_perm(r0[nt >> 1], r1[nt >> 1], sl);
+        const uint32_t b1 = __byte_perm(r8[nt >> 1], r9[nt >> 1], sl);
+        pf_mma16(part[nt], pa[ks_i][0], pa[ks_i][1], pa[ks_i][2], pa[ks_i][3], b0, b1);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      acc[nt][0] = fmaf(acc[nt][0], al, part[nt][0] + part[nt][2]);
+      acc[nt][1] = fmaf(acc[nt][1], al, part[nt][1] + part[nt][3]);
+    }
+  }
+  lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+  lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+  const float inv = 1.0f / lsum;
+  const int d0 = warp * 64 + 16 * t;
+  float o[16];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) { o[nt] = acc[nt][0]; o[8 + nt] = acc[nt][1]; }
+#pragma unroll
+  for (int i = 0; i < 16; i += 4) {
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(g_in + g * 256 + d0 + i));
+    float4 r;
+    r.x = o[i] * inv * q4c_sigmoid(gv.x);
+    r.y = o[i + 1] * inv * q4c_sigmoid(gv.y);
+    r.z = o[i + 2] * inv * q4c_sigmoid(gv.z);
+    r.w = o[i + 3] * inv * q4c_sigmoid(gv.w);
+    *reinterpret_cast<float4*>(out + g * 256 + d0 + i) = r;
+  }
+}
+
 // ───────────────────────────── Phase 2B-4: cuBLAS INT8 dense 경로 ─────────────────────────────
 // 가중치를 s8 [N][K]로 언팩하고 cublasGemmEx(INT8→INT32)로 곱한 뒤 에필로그로 스케일을 적용한다.
 // k 순서는 활성(pf_quant_i8/pf_hc_norm_rht_i8)과 같은 32-그룹 교차 배치로 둔다 — 두 피연산자의 k 순열이 같으면 내적은 불변.

@@ -72,16 +72,27 @@ fn main() -> Result<(), String> {
     let cx = drv.primary_ctx_retain(dev).map_err(|e| e.to_string())?;
     drv.ctx_set_current(cx).map_err(|e| e.to_string())?;
     let v_base = gib(&drv);
+    let kv_fp16 = if args.iter().any(|a| a == "--kv-int8") {
+        false
+    } else if args.iter().any(|a| a == "--kv-fp16") {
+        true
+    } else {
+        !matches!(
+            std::env::var("DS_KV_DTYPE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("int8") | Some("i8") | Some("8") | Some("q8")
+        )
+    };
     let w = Qwen4Weights::load(&drv, &model_dir)?;
-    let exec = Qwen4Exec::new(&drv, &w, ExecConfig { max_ctx: ctx, alpha: 0.0, kv_fp16: true, gu_nw: 4, dn_nw: 2 })?;
+    let exec = Qwen4Exec::new(&drv, &w, ExecConfig { max_ctx: ctx, alpha: 0.0, kv_fp16, gu_nw: 4, dn_nw: 2 })?;
     let use_spec = args.iter().any(|a| a == "--spec") || drafter_dir != "-" && cmd == "speed";
     let dr = if drafter_dir != "-" { Some(Qwen4Drafter::load(&exec, &drafter_dir)?) } else { None };
     if dr.is_some() {
         exec.set_taps(true);
     }
     println!(
-        "len {} ctx {ctx} QSA {} VRAM(가중치+상태{}) {:.3} GiB (기준 {:.3})",
+        "len {} ctx {ctx} KV {} QSA {} VRAM(가중치+상태{}) {:.3} GiB (기준 {:.3})",
         ids.len(),
+        if kv_fp16 { "fp16" } else { "int8" },
         exec.qsa_enabled(),
         if dr.is_some() { "+드래프터" } else { "" },
         gib(&drv),

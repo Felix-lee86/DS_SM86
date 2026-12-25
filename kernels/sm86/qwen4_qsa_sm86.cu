@@ -19,6 +19,9 @@
 #define Q4Q_EPS 1e-6f
 #define Q4Q_DENSE_MAX 2051
 #define Q4Q_TOPK 512
+// 원시 인덱서 키는 직전 4토큰 블록 평균(pos & 3 == 3)에만 쓰므로 8192행 링으로 충분하다(M≤4096 청크에서도 겹침 0, 비트 동일).
+#define Q4Q_IKC_RING 8192
+#define Q4Q_IKC_MASK 8191
 
 // neox half-split 부분 RoPE(앞 64차원, θ=1e7), fp64 각도(`qwen4_layers_sm86.cu::q4l_rope64`와 동일 수식).
 __device__ __forceinline__ void q4q_rope64(float* v, int pos, int t) {
@@ -54,7 +57,7 @@ qwen4_qsa_prep_f32(const float* __restrict__ idx_proj, const uint16_t* __restric
     __syncthreads();
     qidx[((size_t)row * 4 + b) * 128 + t] = sx[t];
   } else {
-    idxk[(size_t)pos * 128 + t] = idx_proj[512 + t];
+    idxk[(size_t)(pos & Q4Q_IKC_MASK) * 128 + t] = idx_proj[512 + t];
   }
 }
 
@@ -70,7 +73,7 @@ qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restric
   const int b = pos >> 2;
   float m = 0.f;
 #pragma unroll
-  for (int j = 0; j < 4; ++j) m += idxk[(size_t)(4 * b + j) * 128 + t];
+  for (int j = 0; j < 4; ++j) m += idxk[(size_t)((4 * b + j) & Q4Q_IKC_MASK) * 128 + t];
   m /= 4.0f;
   const float ss = q4c_block_sum<128>(m * m, red);
   const float inv = 1.0f / sqrtf(ss / 128.0f + Q4Q_EPS);
@@ -266,6 +269,81 @@ qwen4_attn_qsa_gate_f32(const float* __restrict__ q_in, const float* __restrict_
     const float pr = expf(s - mn);
     l = l * a + pr;
     const float vsc = 1.0f * pr;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = fmaf(vf[i], vsc, acc[i] * a);
+    m = mn;
+  }
+  if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) s_acc[warp][lane * 8 + i] = acc[i];
+  __syncthreads();
+  float M = s_m[0];
+#pragma unroll
+  for (int w = 1; w < 8; ++w) M = fmaxf(M, s_m[w]);
+  float L = 0.f, A = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    const float e = (s_m[w] == -INFINITY) ? 0.f : expf(s_m[w] - M);
+    L = fmaf(e, s_l[w], L);
+    A = fmaf(e, s_acc[w][t], A);
+  }
+  out[h * 256 + t] = (A / L) * q4c_sigmoid(g_in[h * 256 + t]);
+}
+
+// QSA/dense 겸용 디코드 어텐션(32차원 그룹별 absmax INT8 KV).
+// n_kv ≤ 2051이면 `qwen4_attn_decode_gate_f32`(kv_mode 0)과 동일한 방문 순서·수식. grid = (16, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
+                           const int8_t* __restrict__ kq, const float* __restrict__ ks,
+                           const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                           const int* __restrict__ meta, const int* __restrict__ sel, float* __restrict__ out) {
+  __shared__ float s_m[8], s_l[8];
+  __shared__ float s_acc[8][256];
+  const int h = blockIdx.x, row = blockIdx.y, kh = h >> 3;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  q_in += (size_t)row * 4096;
+  g_in += (size_t)row * 4096;
+  out += (size_t)row * 4096;
+  sel += (size_t)row * Q4Q_TOPK;
+  float q8[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) q8[i] = q_in[h * 256 + lane * 8 + i];
+  float m = -INFINITY, l = 0.f;
+  float acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+  for (int j = warp; j < nk; j += 8) {
+    int tk = j;
+    if (sparse) tk = (j < Q4Q_TOPK * 4) ? (__ldg(sel + (j >> 2)) << 2) + (j & 3) : nb4 + (j - Q4Q_TOPK * 4);
+    const size_t tk_h = (size_t)tk * 2 + kh;
+    const size_t row_off = tk_h * 256 + lane * 8;
+    const uint2 kb = *reinterpret_cast<const uint2*>(kq + row_off);
+    const uint2 vb = *reinterpret_cast<const uint2*>(vq + row_off);
+    float kf[8], vf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t wk = i < 4 ? kb.x : kb.y;
+      const uint32_t wv = i < 4 ? vb.x : vb.y;
+      kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
+      vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
+    }
+    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
+    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
+    float dot = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dot = fmaf(q8[i], kf[i], dot);
+    dot = q4c_warp_sum(dot * ksc);
+    const float s = dot * 0.0625f;
+    const float mn = fmaxf(m, s);
+    const float a = expf(m - mn);
+    const float pr = expf(s - mn);
+    l = l * a + pr;
+    const float vsc = vsc0 * pr;
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = fmaf(vf[i], vsc, acc[i] * a);
     m = mn;

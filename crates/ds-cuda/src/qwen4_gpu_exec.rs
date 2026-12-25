@@ -391,9 +391,6 @@ impl<'d> Qwen4Exec<'d> {
         };
         let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
         let qsa = if cfg.max_ctx > crate::qwen4_qsa::QSA_DENSE_MAX {
-            if !cfg.kv_fp16 {
-                return Err("QSA(max_ctx > 2051)는 FP16 KV만 지원한다".into());
-            }
             let k = KMod::load(drv, crate::qwen4_qsa::QWEN4_QSA_STEM)?;
             Some(crate::qwen4_qsa::QsaState::new(drv, &mut keep, k, na, cfg.max_ctx)?)
         } else {

@@ -15,6 +15,8 @@ pub const QWEN4_QSA_STEM: &str = "qwen4_qsa_sm86";
 pub const QSA_DENSE_MAX: usize = 2051;
 /// 점수 상위 블록 수(예산 2048 / 비율 4).
 pub const QSA_TOPK: usize = 512;
+/// 원시 인덱서 키 링 슬롯 수(`qwen4_qsa_sm86.cu::Q4Q_IKC_RING`과 일치; 256K 기준 1.25 GiB → 40 MiB, 비트 동일).
+pub const QSA_IKC_RING: usize = 8192;
 const QSA_RATIO: usize = 4;
 const IDX_PROJ_N: usize = 640; // (4 + 1) × 128
 
@@ -29,7 +31,7 @@ pub(crate) struct QsaState<'d> {
     scores: u64,
     /// `[MM][512]` 선택 블록 인덱스.
     sel: u64,
-    /// `[na][ctx][128]` 원시 인덱서 키.
+    /// `[na][QSA_IKC_RING][128]` 원시 인덱서 키 링(직전 4토큰 블록 평균 전용).
     idxk: u64,
     /// `[na][ctx/4 + 1][128]` 블록 키.
     blkk: u64,
@@ -61,7 +63,7 @@ impl<'d> QsaState<'d> {
             qidx: dev_alloc(drv, keep, MM * 512 * 4)?,
             scores: dev_alloc(drv, keep, MM * stride * 4)?,
             sel: dev_alloc(drv, keep, MM * QSA_TOPK * 4)?,
-            idxk: dev_alloc(drv, keep, na * ctx * 128 * 4)?,
+            idxk: dev_alloc(drv, keep, na * QSA_IKC_RING * 128 * 4)?,
             blkk: dev_alloc(drv, keep, na * stride * 128 * 4)?,
             stride,
         })
@@ -92,8 +94,13 @@ impl<'d> Qwen4Exec<'d> {
         let ctx = self.cfg.max_ctx;
         // 1) 인덱서 투영 [m][640]
         self.gemv_bf16_m(&self.stream, x, &a.index_qk_proj, qs.idx_proj, m)?;
-        // 2) 인덱서 q(RMSNorm+RoPE) + 원시 키 저장
-        let (ip, qn, qi, ik) = (qs.idx_proj, a.index_q_layernorm.ptr, qs.qidx, qs.idxk + (ai * ctx * 128 * 4) as u64);
+        // 2) 인덱서 q(RMSNorm+RoPE) + 원시 키 저장(8192행 링)
+        let (ip, qn, qi, ik) = (
+            qs.idx_proj,
+            a.index_q_layernorm.ptr,
+            qs.qidx,
+            qs.idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
+        );
         let mut p = kargs![ip, qn, meta, qi, ik];
         unsafe { qs.k.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, &self.stream, &mut p)? };
         // 3) 4번째 토큰에서 블록 키 완성
@@ -108,11 +115,19 @@ impl<'d> Qwen4Exec<'d> {
         let sel = qs.sel;
         let mut p = kargs![sc, meta, sel, stride];
         unsafe { qs.k.launch("qwen4_qsa_select_f32", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        // 6) 어텐션
-        let kvo = (ai * ctx * KV_TOK_BYTES * 2) as u64;
+        // 6) 어텐션(FP16 KV / INT8 KV 분기)
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
         let (kq, vq) = (self.b.kq + kvo, self.b.vq + kvo);
-        let mut p = kargs![q_in, g_in, kq, vq, meta, sel, out];
-        unsafe { qs.k.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+        if self.cfg.kv_fp16 {
+            let mut p = kargs![q_in, g_in, kq, vq, meta, sel, out];
+            unsafe { qs.k.launch("qwen4_attn_qsa_gate_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+        } else {
+            let so = (ai * ctx * 2 * 8 * 4) as u64;
+            let (ks, vs) = (self.b.ks + so, self.b.vs + so);
+            let mut p = kargs![q_in, g_in, kq, ks, vq, vs, meta, sel, out];
+            unsafe { qs.k.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+        }
     }
 }
 
@@ -126,5 +141,6 @@ mod tests {
         assert_eq!(QSA_DENSE_MAX, 2048 + 4 - 1);
         assert_eq!(QSA_TOPK, 2048 / QSA_RATIO);
         assert_eq!(IDX_PROJ_N, 5 * 128);
+        assert!(QSA_IKC_RING.is_power_of_two() && QSA_IKC_RING >= 4096 + QSA_RATIO);
     }
 }

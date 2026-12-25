@@ -346,9 +346,6 @@ impl<'d> Qwen4Exec<'d> {
     fn full_attn_m(&self, l: usize, a: &crate::qwen4_weights::Qwen4FullAttn, m: usize) -> Result<u64, String> {
         let v = &self.v8.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
-        if !self.cfg.kv_fp16 {
-            return Err("M행 검증창은 FP16 KV만 지원한다".into());
-        }
         let max_ctx = self.cfg.max_ctx;
         self.gemv_lin_m(v.xrot, &a.q_proj, v.qrot, m)?;
         self.gemv_bf16_m(&self.stream, v.blk_in, &a.k_proj, v.kraw, m)?;
@@ -356,18 +353,22 @@ impl<'d> Qwen4Exec<'d> {
         let (qr, qo, kr, vr, qn, kn, meta) =
             (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
         let (qb, gb) = (v.qbuf, v.gbuf);
-        let kvo = (ai * max_ctx * KV_TOK_BYTES * 2) as u64;
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
+        let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * max_ctx * 2 * 8 * 4) as u64;
         let (kq, ks, vq, vs) = (self.b.kq + kvo, self.b.ks + so, self.b.vq + kvo, self.b.vs + so);
-        let kvm = 1i32;
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm];
         unsafe { self.lay.launch("qwen4_attn_prep_kv_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
         if self.qsa.is_some() {
             self.qsa_attn(ai, a, v.blk_in, meta, qi, gi_, out, m)?;
-        } else {
+        } else if self.cfg.kv_fp16 {
             let mut p = kargs![qi, gi_, kq, vq, meta, out, mi];
             unsafe { self.lay.launch("qwen4_attn_decode_gate_m_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
+        } else {
+            let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, out, mi];
+            unsafe { self.lay.launch("qwen4_attn_decode_gate_m_i8_f32", [16, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         self.rot_in2048_m(v.attn_out, a.o_proj.sign_in, v.attn_rot, 4096, m)?;
         self.gemv_lin_m(v.attn_rot, &a.o_proj, v.mixer_rot, m)?;

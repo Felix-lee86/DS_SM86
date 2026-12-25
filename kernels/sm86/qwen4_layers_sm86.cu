@@ -1176,6 +1176,98 @@ qwen4_attn_decode_gate_m_f32(const float* __restrict__ q_in, const float* __rest
   }
 }
 
+// 검증창(M≤8 쿼리, 32차원 그룹별 absmax INT8 KV): `qwen4_attn_decode_gate_m_f32`의 INT8 대칭 커널.
+// grid = 16, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_decode_gate_m_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
+                                const int8_t* __restrict__ kq, const float* __restrict__ ks,
+                                const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                                const int* __restrict__ meta, float* __restrict__ out, int M) {
+  __shared__ float s_m[8], s_l[8];
+  __shared__ float s_acc[8][256];
+  const int h = blockIdx.x, kh = h >> 3;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int pos = meta[0];
+  const int nmax = pos + M;
+  float q8[8][8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q8[m][i] = (m < M) ? q_in[(size_t)m * 4096 + h * 256 + lane * 8 + i] : 0.f;
+  }
+  float mx[8], l[8], acc[8][8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    mx[m] = -INFINITY;
+    l[m] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[m][i] = 0.f;
+  }
+  for (int tk = warp; tk < nmax; tk += 8) {
+    float kf[8], vf[8];
+    const size_t tk_h = (size_t)tk * 2 + kh;
+    const size_t row = tk_h * 256 + lane * 8;
+    const uint2 kb = *reinterpret_cast<const uint2*>(kq + row);
+    const uint2 vb = *reinterpret_cast<const uint2*>(vq + row);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t wk = i < 4 ? kb.x : kb.y;
+      const uint32_t wv = i < 4 ? vb.x : vb.y;
+      kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
+      vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
+    }
+    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
+    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M && tk <= pos + m) {
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dot = fmaf(q8[m][i], kf[i], dot);
+        dot = q4c_warp_sum(dot * ksc);
+        const float sc = dot * 0.0625f;
+        const float mn = fmaxf(mx[m], sc);
+        const float a = expf(mx[m] - mn);
+        const float p = expf(sc - mn);
+        l[m] = l[m] * a + p;
+        const float vsc = vsc0 * p;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[m][i] = fmaf(vf[i], vsc, acc[m][i] * a);
+        mx[m] = mn;
+      }
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    float lm = 0.f, mm = 0.f;
+    float am[8];
+#pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+      if (mi == m) {
+        lm = l[mi];
+        mm = mx[mi];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) am[i] = acc[mi][i];
+      }
+    }
+    if (lane == 0) { s_m[warp] = mm; s_l[warp] = lm; }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s_acc[warp][lane * 8 + i] = am[i];
+    __syncthreads();
+    float Mx = s_m[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) Mx = fmaxf(Mx, s_m[w]);
+    float L = 0.f, A = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const float e = (s_m[w] == -INFINITY) ? 0.f : expf(s_m[w] - Mx);
+      L = fmaf(e, s_l[w], L);
+      A = fmaf(e, s_acc[w][t], A);
+    }
+    out[(size_t)m * 4096 + h * 256 + t] = (A / L) * q4c_sigmoid(g_in[(size_t)m * 4096 + h * 256 + t]);
+    __syncthreads();
+  }
+}
+
 // ───────────────────────────── PLE(layers.1.ple, 1층만) ─────────────────────────────
 
 // key_proj/value_proj(plain8, 회전 기저) 출력의 H_out·S_out 역회전 → 그룹 RMSNorm(key/query) → 스트림별 부호 sqrt-sigmoid 게이트

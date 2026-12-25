@@ -968,6 +968,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
         "qsa_budget": state.inner.qwen4_info.as_ref().map(|i| i.qsa_budget).unwrap_or(0),
+        "kv_dtype": state.inner.qwen4_info.as_ref().map(|i| i.kv_dtype).unwrap_or("int8"),
         "version": env!("CARGO_PKG_VERSION"),
         "backend": state.backend_name(),
         "model_path": state.inner.cfg.model_path,
