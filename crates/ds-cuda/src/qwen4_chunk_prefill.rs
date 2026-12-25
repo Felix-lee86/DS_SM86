@@ -179,6 +179,8 @@ pub struct ChunkPrefill<'e, 'd> {
     wy_from: Cell<usize>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
+    /// MoE 중간 출력(`y_gu`/`y_dn`) FP16 직결(`PF_MOE_F16=0`으로 FP32 폴백).
+    moe_f16: bool,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -230,17 +232,26 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let meta_n = 2 + m.div_ceil(QSA_QB) + 2 + m.div_ceil(PLE_SUB) + 2;
         let inbuf = a(2 * m * D * 4 + meta_n * 4)?;
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
-        // 수명이 겹치지 않는 버퍼 별칭: y_dn ← [qkv|cvb](GDN 전용, MoE 때는 죽어 있음), y_gu ← gate_rot(HC 믹스 후 죽음).
+        // 수명이 겹치지 않는 버퍼 상호 배타 별칭 (M=4096 스크래치 -656 MiB 절감 → 512K에서도 M=4096 기본 수용!):
+        // - qc = [qkv|cvb] (256M@4K): HC 때는 xn/xr, FullAttn 때는 qrot, MoE 때는 y_dn으로 재사용
+        // - zbuf/gated/gated_rot (64M×3): FullAttn 때는 qbuf/gbuf/attn_rot, MoE 때는 xdn=zbuf로 재사용
+        // - kraw/vraw (8M×2): MoE 때는 sh_g/sh_u로 재사용
+        // - gate_rot (128M): MoE 때는 y_gu로 재사용
         let qc = a(f(WIDE) * 2)?;
         let gate_rot = a(f(WIDE))?;
+        let zbuf = a(f(4096))?;
+        let gated = a(f(4096))?;
+        let gated_rot = a(f(4096))?;
+        let kraw = a(f(512))?;
+        let vraw = a(f(512))?;
         let b = CBufs {
             inbuf,
             emb_in: inbuf,
             ple_in: inbuf + (m * D * 4) as u64,
             meta: inbuf + (2 * m * D * 4) as u64,
             res: a(f(WIDE))?,
-            xn: a(f(WIDE))?,
-            xr: a(f(WIDE))?,
+            xn: qc,
+            xr: qc + f(WIDE) as u64,
             gate_rot,
             xh_big: a(2 * m * WIDE)?,
             xl_big: a(if hl != 0 { 2 * m * WIDE } else { 16 })?,
@@ -263,16 +274,16 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             lo2: a(f(256))?,
             qkv: qc,
             cvb: qc + f(WIDE) as u64,
-            zbuf: a(f(4096))?,
-            gated: a(f(4096))?,
-            gated_rot: a(f(4096))?,
+            zbuf,
+            gated,
+            gated_rot,
             attn_out: a(f(4096))?,
-            attn_rot: a(f(4096))?,
-            qbuf: a(f(4096))?,
-            gbuf: a(f(4096))?,
-            qrot: a(f(WIDE))?,
-            kraw: a(f(512))?,
-            vraw: a(f(512))?,
+            attn_rot: gated_rot,
+            qbuf: zbuf,
+            gbuf: gated,
+            qrot: qc,
+            kraw,
+            vraw,
             ab_a: a(f(32))?,
             ab_b: a(f(32))?,
             idx_proj: a(f(640))?,
@@ -283,11 +294,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             top_ids: a(f(8))?,
             top_w: a(f(8))?,
             sg: a(f(1))?,
-            sh_g: a(f(512))?,
-            sh_u: a(f(512))?,
+            sh_g: kraw,
+            sh_u: vraw,
             sh_h: a(2 * m * 512)?,
             y_gu: gate_rot,
-            xdn: a(f(8 * 512))?,
+            xdn: zbuf,
             xdn_h: a(2 * 8 * m * 512)?,
             sumx_dn: a(f(8))?,
             y_dn: qc,
@@ -347,6 +358,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             wy_f16: std::env::var("PF_WY_F16").map(|v| v != "0").unwrap_or(true),
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
+            moe_f16: std::env::var("PF_MOE_F16").map(|v| v != "0").unwrap_or(true),
         })
     }
 
@@ -884,7 +896,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         Ok(a.o_proj.out_signs)
     }
 
-    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool) -> Result<(), String> {
+    fn moe_gemm(&self, set: &ExpertSet, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize, gu: bool, f16_out: bool) -> Result<(), String> {
         let b = &self.b;
         if sx != 0 {
             if set.n % 64 != 0 || set.k % 128 != 0 {
@@ -896,7 +908,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
             let mut p = kargs![xh, sx, sumx, ts, tr, tt, tu, wl, nwl, sorted, y, n, k, gm];
             let rt = if set.n % 128 == 0 { self.moe_rt } else { 1 };
-            let name = if rt == 2 { "pf_gemm_moe_i8r2" } else { "pf_gemm_moe_i8" };
+            let name = if rt == 2 && f16_out {
+                "pf_gemm_moe_i8r2_f16"
+            } else if rt == 2 {
+                "pf_gemm_moe_i8r2"
+            } else {
+                "pf_gemm_moe_i8"
+            };
             return unsafe { self.pf.launch(name, [(set.n / (64 * rt)) as u32, wl_cap as u32, 1], 128, 0, &self.ex.stream, &mut p) };
         }
         let xl = self.lo(4, xl);
@@ -954,15 +972,17 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         } else {
             self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 4, 1)?
         };
+        let use_moe_f16 = self.moe_f16 && self.i8 && self.i8_mask & 1 != 0 && self.moe_rt == 2 && self.stop.get().is_none() && sx != 0;
         let gu = &mlp.gate_up;
-        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true)?;
+        self.moe_gemm(gu, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.y_gu, m, true, use_moe_f16)?;
         self.tick("moe_gu")?;
         let dn = &mlp.down;
         let sx = if self.i8 && self.i8_mask & 1 != 0 && self.stop.get().is_none() {
             let (ygu, ids, osg, dsin, xq, sxd, sqd) =
                 (b.y_gu, b.top_ids, gu.out_signs_table(), dn.sign_in_table(), b.xdn_h, b.sx_dn, b.sumx_dn);
             let mut p = kargs![ygu, ids, osg, dsin, xq, sxd, sqd];
-            unsafe { self.pf.launch("pf_moe_swiglu_rht_i8", [8, m as u32, 1], 256, 0, st, &mut p)? };
+            let kname = if use_moe_f16 { "pf_moe_swiglu_rht_i8_f16" } else { "pf_moe_swiglu_rht_i8" };
+            unsafe { self.pf.launch(kname, [8, m as u32, 1], 256, 0, st, &mut p)? };
             sxd
         } else {
             let (ygu, ids, osg, dsin, xdn) = (b.y_gu, b.top_ids, gu.out_signs_table(), dn.sign_in_table(), b.xdn);
@@ -971,11 +991,15 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.act(b.xdn, b.xdn_h, b.xl_dn, b.sumx_dn, b.sx_dn, 512, 8 * m, 4, 1)?
         };
         self.tick("moe_act")?;
-        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false)?;
+        self.moe_gemm(dn, b.xdn_h, b.xl_dn, b.sumx_dn, sx, b.y_dn, m, false, use_moe_f16)?;
         self.tick("moe_dn")?;
         let (ydn, ids, tw, dos, ysh, sg, bo) = (b.y_dn, b.top_ids, b.top_w, dn.out_signs_table(), b.y_sh, b.sg, b.blk_moe);
         let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
-        unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+        if use_moe_f16 {
+            unsafe { self.pf.launch("pf_moe_down_reduce_f16", [16, m as u32, 1], 256, 0, st, &mut p)? };
+        } else {
+            unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
+        }
         self.tick("moe_red")
     }
 

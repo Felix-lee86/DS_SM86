@@ -377,7 +377,8 @@ impl Qwen4GpuRuntime {
         if drafter.is_some() {
             exec.set_taps(true);
         }
-        let default_chunk_m = if ctx > 300_000 || kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
+        // M=4096 스크래치가 상호 배타 별칭으로 ~1.35 GiB로 절감되어 512K INT8에서도 기본 M=4096을 23 GiB 안에 수용한다.
+        let default_chunk_m = if kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
             2048
         } else {
             4096
