@@ -118,6 +118,10 @@ fn main() -> Result<(), String> {
             tree_verify_cost(&cx, &ids)
         }
         "tree-gates" => tree_gates(&cx, &args),
+        "pruned-check" => {
+            let ids = ids_of(&arg(&args, "--ids").ok_or("--ids 필요")?);
+            pruned_check(&cx, &ids)
+        }
         o => Err(format!("알 수 없는 명령 {o}")),
     }
 }
@@ -1070,6 +1074,114 @@ fn tree_gates(cx: &Ctx, args: &[String]) -> Result<(), String> {
     }
     if any_fail {
         return Err("Tree16 AR==Spec 불일치 발생".into());
+    }
+    Ok(())
+}
+
+/// Step 2: Pruned Unembed(2/3-bit 무손실 lm_head) 정확성(100% 무손실) + 속도 Before/After 실측.
+fn pruned_check(cx: &Ctx, prompt: &[u32]) -> Result<(), String> {
+    let ex = cx.exec;
+    let dr = cx.dr;
+    let p = prompt.len();
+    ex.set_alpha(1.0);
+    ex.set_taps(true);
+    let idx_bytes = ex.init_pruned_head()?;
+    println!("Pruned Unembed 인덱스 크기: {:.2} MiB", idx_bytes as f64 / 1_048_576.0);
+    ex.reset()?;
+    for pos in 0..p - 1 {
+        ex.step_graph(prompt, pos)?;
+    }
+    let mut toks = prompt.to_vec();
+    toks.extend((0..8).map(|i| 100 + i as u32));
+
+    // 1) Full lm_head vs Pruned T=0 argmax (8/8 일치) + 속도 비교
+    ex.verify_graph(&toks, p - 1, 8)?;
+    let full_toks = ex.read_verify_tokens(8)?;
+    let full_topk = ex.extract_verify_topk(8, 20, 1.0 / 0.6)?;
+
+    ex.verify_graph_pruned_argmax(&toks, p - 1, 8)?;
+    let pruned_toks = ex.read_verify_tokens(8)?;
+    let surv_t0 = ex.read_pruned_surv_counts(8)?;
+    let eq_t0 = full_toks == pruned_toks;
+    println!("T=0 argmax: full={full_toks:?} | pruned={pruned_toks:?} | 일치={eq_t0} | surv={surv_t0:?}");
+
+    // 2) Full lm_head + topk(20) vs Pruned T>0 Top-20 (160/160 일치)
+    ex.verify_graph_for_pruned_topk(&toks, p - 1, 8)?;
+    let pruned_topk = ex.pruned_verify_topk(8, 20, 1.0 / 0.6)?;
+    let surv_t20 = ex.read_pruned_surv_counts(8)?;
+    let mut exact_matches = 0usize;
+    for r in 0..8 {
+        let mut fa: Vec<(u32, f32)> = full_topk[r].cands.clone();
+        fa.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut pa: Vec<(u32, f32)> = pruned_topk[r].cands.clone();
+        pa.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for j in 0..20 {
+            if fa[j].0 == pa[j].0 && (fa[j].1 - pa[j].1).abs() < 1e-3 {
+                exact_matches += 1;
+            }
+        }
+    }
+    println!("T>0 top-20 일치: {exact_matches}/160 | surv={surv_t20:?}");
+
+    // 3) 속도 Before/After (50회 평균)
+    let t_full = Instant::now();
+    for _ in 0..50 {
+        ex.verify_graph(&toks, p - 1, 8)?;
+        let _ = ex.read_verify_tokens(8)?;
+    }
+    let ms_full = t_full.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    let t_p0 = Instant::now();
+    for _ in 0..50 {
+        ex.verify_graph_pruned_argmax(&toks, p - 1, 8)?;
+        let _ = ex.read_verify_tokens(8)?;
+    }
+    let ms_p0 = t_p0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    let t_ftk = Instant::now();
+    for _ in 0..50 {
+        ex.verify_graph(&toks, p - 1, 8)?;
+        let _ = ex.extract_verify_topk(8, 20, 1.0 / 0.6)?;
+    }
+    let ms_ftk = t_ftk.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    let t_ptk = Instant::now();
+    for _ in 0..50 {
+        ex.verify_graph_for_pruned_topk(&toks, p - 1, 8)?;
+        let _ = ex.pruned_verify_topk(8, 20, 1.0 / 0.6)?;
+    }
+    let ms_ptk = t_ptk.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    // 4) 드래프터 Full vs Pruned 2-bit
+    dr.set_pruned_head(false);
+    dr.upload_round(prompt[p - 1], p - 1, 0, 0)?;
+    dr.draft_run(true)?;
+    let df_full = dr.read_drafts()?.0;
+    let t_df0 = Instant::now();
+    for _ in 0..50 {
+        dr.draft_run(true)?;
+        let _ = dr.read_drafts()?;
+    }
+    let ms_df0 = t_df0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    dr.set_pruned_head(true);
+    dr.draft_run(true)?;
+    let df_pr = dr.read_drafts()?.0;
+    let t_df1 = Instant::now();
+    for _ in 0..50 {
+        dr.draft_run(true)?;
+        let _ = dr.read_drafts()?;
+    }
+    let ms_df1 = t_df1.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    println!(
+        "속도(50회 평균):\n  타깃 T=0  : full {ms_full:.3} ms → pruned {ms_p0:.3} ms ({:+.3} ms)\n  타깃 T>0  : full {ms_ftk:.3} ms → pruned {ms_ptk:.3} ms ({:+.3} ms)\n  드래프터  : full {ms_df0:.3} ms → pruned {ms_df1:.3} ms ({:+.3} ms) | drafts full={df_full:?} pruned={df_pr:?}",
+        ms_p0 - ms_full,
+        ms_ptk - ms_ftk,
+        ms_df1 - ms_df0,
+    );
+    if !eq_t0 || exact_matches < 160 {
+        return Err(format!("Pruned Unembed 무손실 게이트 실패: eq_t0={eq_t0}, top20={exact_matches}/160"));
     }
     Ok(())
 }

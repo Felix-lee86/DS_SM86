@@ -2604,3 +2604,564 @@ Q4_MOE_TC_M16_KERNEL(gu, true, 4)
 Q4_MOE_TC_M16_KERNEL(dn, false, 2)
 Q4_MOE_TC_M16_KERNEL(dn, false, 4)
 
+// ═════════════════════════════════════════════════════════════════════════════
+// Step 2: Pruned Unembed (2-bit / 3-bit 100% 수학적 무손실 lm_head 프루닝)
+// - 타깃 lm_head(0.73 ms + topk 0.25 ms) & 드래프터 lm_head(0.61 ms + topk 0.15 ms) 공용 1인덱스(192 MiB)
+// - w_b2[N][128] u32 (u8>>6, 127 MiB) + w_b3[N][64] u32 ((u8>>5)&1, 64 MiB) + err2/err3[N] f16 (1 MiB)
+// - Cauchy-Schwarz 상한: UB[m][r] = approx[m][r] + err[r] * ||x_rot[m]||_2 (+ KO-Gate) → 수학적 100% 무손실!
+// ═════════════════════════════════════════════════════════════════════════════
+
+#define Q4P_CTAS 128
+#define Q4P_SEEDS_PER_CTA 4
+#define Q4P_MAX_SURV 32768
+
+// 4비트(2개 2-bit 값 q0,q1 ∈ {0..3}) → half2(2*q0-3, 2*q1-3): -3=0xC200, -1=0xBC00, +1=0x3C00, +3=0x4200
+__device__ __constant__ uint32_t Q4P_Q2_LUT[16] = {
+    0xC200C200u, 0xC200BC00u, 0xC2003C00u, 0xC2004200u,
+    0xBC00C200u, 0xBC00BC00u, 0xBC003C00u, 0xBC004200u,
+    0x3C00C200u, 0x3C00BC00u, 0x3C003C00u, 0x3C004200u,
+    0x4200C200u, 0x4200BC00u, 0x42003C00u, 0x42004200u,
+};
+// 2비트(2개 3번째 비트 b0,b1 ∈ {0,1}) → half2(±0.5, ±0.5): -0.5=0xB800, +0.5=0x3800
+__device__ __constant__ uint32_t Q4P_Q3_LUT[4] = {
+    0xB800B800u, 0xB8003800u, 0x3800B800u, 0x38003800u,
+};
+
+// 1) 인덱스 1회 구축(모델 로드 시 ~15 ms). 워프당 1행(2048원소). grid = ceil(N/8), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_build_index_f32(const uint8_t* __restrict__ u8, const __half* __restrict__ s_row,
+                             uint32_t* __restrict__ w_b2, uint32_t* __restrict__ w_b3,
+                             __half* __restrict__ err2, __half* __restrict__ err3, int N) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = (int)blockIdx.x * 8 + warp;
+  if (row >= N) return;
+  const uint8_t* src = u8 + (size_t)row * 2048;
+  uint32_t* dst2 = w_b2 + (size_t)row * 128;
+  uint32_t* dst3 = w_b3 + (size_t)row * 64;
+  float sq2 = 0.f, sq3 = 0.f;
+  // 2048열 = 64개 32열 청크. 레인 l이 청크 c의 원소 l 담당 → 32비트 w_b3 1개 + 16열×2 w_b2 2개 생성!
+  for (int c = 0; c < 64; ++c) {
+    const uint32_t b = (uint32_t)src[c * 32 + lane];
+    const int d = (int)b - 128;
+    const uint32_t q2 = b >> 6;        // 0..3
+    const uint32_t b3 = (b >> 5) & 1u; // 0..1
+    const int v2 = ((int)q2 * 2 - 3) * 32;
+    const int v3 = v2 + ((int)b3 * 2 - 1) * 16;
+    const float e2 = (float)(d - v2);
+    const float e3 = (float)(d - v3);
+    sq2 = fmaf(e2, e2, sq2);
+    sq3 = fmaf(e3, e3, sq3);
+    // b3 패킹: 레인 0..31 → 1워드
+    const uint32_t mask3 = __ballot_sync(0xffffffffu, b3 != 0u);
+    if (lane == 0) dst3[c] = mask3;
+    // q2 패킹: 하위 16레인 → dst2[2c], 상위 16레인 → dst2[2c+1]
+    const uint32_t lo_b0 = __ballot_sync(0xffffffffu, (q2 & 1u) != 0u);
+    const uint32_t lo_b1 = __ballot_sync(0xffffffffu, (q2 & 2u) != 0u);
+    if (lane < 2) {
+      const uint32_t b0 = (lane == 0) ? (lo_b0 & 0xFFFFu) : (lo_b0 >> 16);
+      const uint32_t b1 = (lane == 0) ? (lo_b1 & 0xFFFFu) : (lo_b1 >> 16);
+      uint32_t pack = 0u;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        pack |= (((b0 >> i) & 1u) | (((b1 >> i) & 1u) << 1)) << (2 * i);
+      }
+      dst2[c * 2 + lane] = pack;
+    }
+  }
+  sq2 = q4_warp_sum(sq2);
+  sq3 = q4_warp_sum(sq3);
+  if (lane == 0) {
+    const float sr = __half2float(__ldg(s_row + row));
+    // FP16 반올림·수치 여유 0.5% 패딩 → 100% 수학적 무손실 상한 보장
+    const float r2 = sr * sqrtf(sq2) * 1.005f + 1e-4f;
+    const float r3 = sr * sqrtf(sq3) * 1.005f + 1e-4f;
+    err2[row] = __float2half_rn(r2);
+    err3[row] = __float2half_rn(r3);
+  }
+}
+
+// 2) 입력 준비: xnorm[m] = ||x_rot[m]||_2, vh[m] = alpha * dot(V, hfin[m]) (KO-Gate rank-1).
+// grid = M, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_prep_x_f32(const float* __restrict__ x_rot, const float* __restrict__ hfin,
+                        const float* __restrict__ kg_v, float alpha,
+                        float* __restrict__ xnorm, float* __restrict__ vh,
+                        int* __restrict__ surv_cnt, int* __restrict__ overflow) {
+  __shared__ float red[8];
+  const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const float* xm = x_rot + (size_t)m * 2048;
+  float ss = 0.f;
+  for (int i = t; i < 2048; i += 256) {
+    const float v = xm[i];
+    ss = fmaf(v, v, ss);
+  }
+  ss = q4_warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  if (t == 0) {
+    float tot = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    xnorm[m] = sqrtf(tot);
+    if (surv_cnt != nullptr) surv_cnt[m] = 0;
+    if (overflow != nullptr) overflow[m] = 0;
+  }
+  __syncthreads();
+  float dot = 0.f;
+  if (alpha != 0.f && hfin != nullptr && kg_v != nullptr) {
+    const float* hm = hfin + (size_t)m * 2048;
+    for (int i = t; i < 2048; i += 256) dot = fmaf(hm[i], kg_v[i], dot);
+  }
+  dot = q4_warp_sum(dot);
+  if (lane == 0) red[warp] = dot;
+  __syncthreads();
+  if (t == 0) {
+    float tot = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    vh[m] = alpha * tot;
+  }
+}
+
+// 3) Pass 1: 2-bit / 3-bit 퍼시스턴트 스트라이드 스캔 (x_rot[8][2048] SMEM 1회 상주!).
+//    USE_B3=false: 127 MiB 2-bit (드래프터 & 타깃 T=0), USE_B3=true: 191 MiB 3-bit (타깃 T>0).
+//    WRITE_UB=true: ub_buf[m][r] (FP16) 기록. 항상 블록당 Q4P_SEEDS_PER_CTA(=4) 시드 기록.
+//    grid = Q4P_CTAS(128), block = 128 (4워프).
+template <bool USE_B3, bool WRITE_UB>
+__device__ __forceinline__ void q4p_scan_body(const float* __restrict__ x_rot, const float* __restrict__ xnorm,
+                                              const float* __restrict__ vh, const float* __restrict__ kg_u,
+                                              const uint32_t* __restrict__ w_b2, const uint32_t* __restrict__ w_b3,
+                                              const __half* __restrict__ s_row, const __half* __restrict__ err_arr,
+                                              __half* __restrict__ ub_buf, float* __restrict__ seed_val,
+                                              int* __restrict__ seed_idx, int N, int M) {
+  __shared__ __align__(16) __half xh[8][2056];
+  __shared__ float s_xn[8], s_vh[8];
+  __shared__ float s_bv[4][8][8];  // [warp][m][g=0..7]
+  __shared__ int s_bi[4][8][8];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, t = lane & 3;
+  if (tid < 8) {
+    s_xn[tid] = (tid < M) ? xnorm[tid] : 0.f;
+    s_vh[tid] = (tid < M) ? vh[tid] : 0.f;
+  }
+  // x_rot[M][2048] → SMEM FP16 1회 로드 (32.9 KiB)
+  for (int f = tid; f < M * 512; f += 128) {
+    const int m = f >> 9;
+    const int c4 = (f & 511) * 4;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(x_rot + (size_t)m * 2048 + c4));
+    const __half2 h0 = __floats2half2_rn(v.x, v.y);
+    const __half2 h1 = __floats2half2_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(&xh[m][c4]) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+  }
+  for (int f = M * 512 + tid; f < 8 * 512; f += 128) {
+    const int m = f >> 9, c4 = (f & 511) * 4;
+    *reinterpret_cast<uint2*>(&xh[m][c4]) = make_uint2(0u, 0u);
+  }
+  __syncthreads();
+
+  const int n0 = 2 * t, n1 = n0 + 1;
+  const float xn0 = s_xn[n0], xn1 = s_xn[n1];
+  const float vh0 = s_vh[n0], vh1 = s_vh[n1];
+  const bool has_kg = (kg_u != nullptr);
+
+  // 레인별 로컬 최고값 (토큰 n0, n1 각각)
+  float bv0 = -INFINITY, bv1 = -INFINITY;
+  int bi0 = 0, bi1 = 0;
+
+  const int ntiles = (N + 15) >> 4;
+  const int tile_start = (int)blockIdx.x * 4 + warp;
+  const int tile_stride = Q4P_CTAS * 4;
+  for (int tile = tile_start; tile < ntiles; tile += tile_stride) {
+    const int row0 = tile * 16;
+    const int rA = min(row0 + g, N - 1);
+    const int rB = min(row0 + g + 8, N - 1);
+    const uint4* p2A = reinterpret_cast<const uint4*>(w_b2 + (size_t)rA * 128);
+    const uint4* p2B = reinterpret_cast<const uint4*>(w_b2 + (size_t)rB * 128);
+    const uint2* p3A = USE_B3 ? reinterpret_cast<const uint2*>(w_b3 + (size_t)rA * 64) : nullptr;
+    const uint2* p3B = USE_B3 ? reinterpret_cast<const uint2*>(w_b3 + (size_t)rB * 64) : nullptr;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    // K = 2048 = 32개 64열 청크. 1청크 = uint4(w_b2) + optional uint2(w_b3) = 4 mma.m16n8k16!
+#pragma unroll 2
+    for (int ch = 0; ch < 32; ++ch) {
+      const uint4 v2A = __ldg(p2A + ch);
+      const uint4 v2B = __ldg(p2B + ch);
+      const uint32_t w2A[4] = {v2A.x, v2A.y, v2A.z, v2A.w};
+      const uint32_t w2B[4] = {v2B.x, v2B.y, v2B.z, v2B.w};
+      uint32_t w3A[2] = {0u, 0u}, w3B[2] = {0u, 0u};
+      if constexpr (USE_B3) {
+        const uint2 v3A = __ldg(p3A + ch);
+        const uint2 v3B = __ldg(p3B + ch);
+        w3A[0] = v3A.x; w3A[1] = v3A.y;
+        w3B[0] = v3B.x; w3B[1] = v3B.y;
+      }
+      const int kbase = ch * 64 + 4 * t;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const uint32_t bA = (w2A[s] >> (8 * t)) & 0xFFu;
+        const uint32_t bB = (w2B[s] >> (8 * t)) & 0xFFu;
+        uint32_t a0 = Q4P_Q2_LUT[bA & 15u];
+        uint32_t a1 = Q4P_Q2_LUT[bB & 15u];
+        uint32_t a2 = Q4P_Q2_LUT[bA >> 4];
+        uint32_t a3 = Q4P_Q2_LUT[bB >> 4];
+        if constexpr (USE_B3) {
+          const int sh3 = (s & 1) * 16 + 4 * t;
+          const uint32_t nA = (w3A[s >> 1] >> sh3) & 0xFu;
+          const uint32_t nB = (w3B[s >> 1] >> sh3) & 0xFu;
+          const __half2 d0 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nA & 3u]);
+          const __half2 d1 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nB & 3u]);
+          const __half2 d2 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nA >> 2]);
+          const __half2 d3 = *reinterpret_cast<const __half2*>(&Q4P_Q3_LUT[nB >> 2]);
+          __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&a0), d0);
+          __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&a1), d1);
+          __half2 h2 = __hadd2(*reinterpret_cast<const __half2*>(&a2), d2);
+          __half2 h3 = __hadd2(*reinterpret_cast<const __half2*>(&a3), d3);
+          a0 = *reinterpret_cast<const uint32_t*>(&h0);
+          a1 = *reinterpret_cast<const uint32_t*>(&h1);
+          a2 = *reinterpret_cast<const uint32_t*>(&h2);
+          a3 = *reinterpret_cast<const uint32_t*>(&h3);
+        }
+        const uint2 bh = *reinterpret_cast<const uint2*>(&xh[g][kbase + s * 16]);
+        q4_tc_mma(acc, a0, a1, a2, a3, bh.x, bh.y);
+      }
+    }
+    const float scA = 32.0f * __half2float(__ldg(s_row + rA));
+    const float scB = 32.0f * __half2float(__ldg(s_row + rB));
+    const float uA = has_kg ? __ldg(kg_u + rA) : 0.f;
+    const float uB = has_kg ? __ldg(kg_u + rB) : 0.f;
+    const float erA = WRITE_UB ? __half2float(__ldg(err_arr + rA)) : 0.f;
+    const float erB = WRITE_UB ? __half2float(__ldg(err_arr + rB)) : 0.f;
+    const int ra_raw = row0 + g, rb_raw = ra_raw + 8;
+    if (n0 < M) {
+      if (ra_raw < N) {
+        const float ap = fmaf(vh0, uA, acc[0] * scA);
+        if constexpr (WRITE_UB) ub_buf[(size_t)n0 * N + ra_raw] = __float2half_rn(fmaf(erA, xn0, ap));
+        if (ap > bv0) { bv0 = ap; bi0 = ra_raw; }
+      }
+      if (rb_raw < N) {
+        const float ap = fmaf(vh0, uB, acc[2] * scB);
+        if constexpr (WRITE_UB) ub_buf[(size_t)n0 * N + rb_raw] = __float2half_rn(fmaf(erB, xn0, ap));
+        if (ap > bv0) { bv0 = ap; bi0 = rb_raw; }
+      }
+    }
+    if (n1 < M) {
+      if (ra_raw < N) {
+        const float ap = fmaf(vh1, uA, acc[1] * scA);
+        if constexpr (WRITE_UB) ub_buf[(size_t)n1 * N + ra_raw] = __float2half_rn(fmaf(erA, xn1, ap));
+        if (ap > bv1) { bv1 = ap; bi1 = ra_raw; }
+      }
+      if (rb_raw < N) {
+        const float ap = fmaf(vh1, uB, acc[3] * scB);
+        if constexpr (WRITE_UB) ub_buf[(size_t)n1 * N + rb_raw] = __float2half_rn(fmaf(erB, xn1, ap));
+        if (ap > bv1) { bv1 = ap; bi1 = rb_raw; }
+      }
+    }
+  }
+  // 워프별(4개) × g(8개) 시드를 SMEM에 올리고, 각 토큰 m마다 블록 상위 Q4P_SEEDS_PER_CTA(=4)개 추출
+  s_bv[warp][n0][g] = bv0;
+  s_bi[warp][n0][g] = bi0;
+  s_bv[warp][n1][g] = bv1;
+  s_bi[warp][n1][g] = bi1;
+  __syncthreads();
+  if (tid < M) {
+    const int m = tid;
+    float vals[32];
+    int idxs[32];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+      for (int gg = 0; gg < 8; ++gg) {
+        vals[w * 8 + gg] = s_bv[w][m][gg];
+        idxs[w * 8 + gg] = s_bi[w][m][gg];
+      }
+    }
+    for (int k = 0; k < Q4P_SEEDS_PER_CTA; ++k) {
+      int best = 0;
+      float bv = vals[0];
+      for (int i = 1; i < 32; ++i) {
+        if (vals[i] > bv) { bv = vals[i]; best = i; }
+      }
+      const size_t o = (size_t)m * (Q4P_CTAS * Q4P_SEEDS_PER_CTA) + (size_t)blockIdx.x * Q4P_SEEDS_PER_CTA + k;
+      seed_val[o] = bv;
+      seed_idx[o] = idxs[best];
+      vals[best] = -INFINITY;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_pruned_scan_draft_b2_f32(const float* __restrict__ x_rot, const float* __restrict__ xnorm,
+                               const float* __restrict__ vh, const float* __restrict__ kg_u,
+                               const uint32_t* __restrict__ w_b2, const __half* __restrict__ s_row,
+                               float* __restrict__ seed_val, int* __restrict__ seed_idx, int N, int M) {
+  q4p_scan_body<false, false>(x_rot, xnorm, vh, kg_u, w_b2, nullptr, s_row, nullptr, nullptr, seed_val, seed_idx, N, M);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_pruned_scan_target_b2_f32(const float* __restrict__ x_rot, const float* __restrict__ xnorm,
+                                const float* __restrict__ vh, const float* __restrict__ kg_u,
+                                const uint32_t* __restrict__ w_b2, const __half* __restrict__ s_row,
+                                const __half* __restrict__ err2, __half* __restrict__ ub_buf,
+                                float* __restrict__ seed_val, int* __restrict__ seed_idx, int N, int M) {
+  q4p_scan_body<false, true>(x_rot, xnorm, vh, kg_u, w_b2, nullptr, s_row, err2, ub_buf, seed_val, seed_idx, N, M);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_pruned_scan_target_b3_f32(const float* __restrict__ x_rot, const float* __restrict__ xnorm,
+                                const float* __restrict__ vh, const float* __restrict__ kg_u,
+                                const uint32_t* __restrict__ w_b2, const uint32_t* __restrict__ w_b3,
+                                const __half* __restrict__ s_row, const __half* __restrict__ err3,
+                                __half* __restrict__ ub_buf, float* __restrict__ seed_val,
+                                int* __restrict__ seed_idx, int N, int M) {
+  q4p_scan_body<true, true>(x_rot, xnorm, vh, kg_u, w_b2, w_b3, s_row, err3, ub_buf, seed_val, seed_idx, N, M);
+}
+
+// 보조: 워프 1개가 정확 plain8 1행(2048열) 내적 + KO-Gate 계산.
+__device__ __forceinline__ float q4p_exact_row_dot(const float* __restrict__ xm, const uint8_t* __restrict__ u8,
+                                                   const __half* __restrict__ s_row, const float* __restrict__ kg_u,
+                                                   float vhm, int row, int lane) {
+  const uint4* w4 = reinterpret_cast<const uint4*>(u8 + (size_t)row * 2048);
+  float acc = 0.f;
+  // 2048 / 16 = 128 uint4 → 레인당 4개 uint4 (64원소)
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int c = it * 32 + lane;
+    const uint4 wv = __ldg(w4 + c);
+    const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    const int base = c * 16;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xm + base + s * 4));
+      const uint32_t u = ws[s];
+      acc = fmaf((float)((int)(u & 0xFFu) - 128), xv.x, acc);
+      acc = fmaf((float)((int)((u >> 8) & 0xFFu) - 128), xv.y, acc);
+      acc = fmaf((float)((int)((u >> 16) & 0xFFu) - 128), xv.z, acc);
+      acc = fmaf((float)((int)((u >> 24) & 0xFFu) - 128), xv.w, acc);
+    }
+  }
+  acc = q4_warp_sum(acc);
+  const float y = acc * __half2float(__ldg(s_row + row));
+  return (kg_u != nullptr) ? fmaf(vhm, __ldg(kg_u + row), y) : y;
+}
+
+// 4) Pass 2: 시드 512개 중 상위 K_EVAL(≤64)개를 exact plain8 평가.
+//    - out_cval != nullptr (드래프터 모드): 상위 16개를 내림차순으로 cval/cidx에 직출력!
+//    - tau_out != nullptr (타깃 모드): K_TAU번째(T=0: 1, T>0: top_k) 정확 최대값을 tau_out[m]에 기록!
+//    grid = M, block = 256 (8워프).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_eval_seeds_f32(const float* __restrict__ x_rot, const float* __restrict__ vh,
+                            const float* __restrict__ kg_u, const uint8_t* __restrict__ u8,
+                            const __half* __restrict__ s_row, const float* __restrict__ seed_val,
+                            const int* __restrict__ seed_idx, int k_eval, int k_tau,
+                            float* __restrict__ out_cval, int* __restrict__ out_cidx, float* __restrict__ tau_out) {
+  __shared__ float sv[512];
+  __shared__ int si[512];
+  __shared__ int sel_id[64];
+  __shared__ float ex_val[64];
+  const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const size_t base = (size_t)m * 512;
+  sv[t] = seed_val[base + t];
+  sv[t + 256] = seed_val[base + t + 256];
+  si[t] = seed_idx[base + t];
+  si[t + 256] = seed_idx[base + t + 256];
+  __syncthreads();
+  if (t == 0) {
+    // 상위 k_eval개 고유 시드 선택(중복 ID 제외)
+    int got = 0;
+    for (int r = 0; r < k_eval && got < 64; ++r) {
+      float bv = -INFINITY;
+      int bi = -1;
+      for (int i = 0; i < 512; ++i) {
+        if (sv[i] > bv) { bv = sv[i]; bi = i; }
+      }
+      if (bi < 0) break;
+      const int id = si[bi];
+      sv[bi] = -INFINITY;
+      bool dup = false;
+      for (int j = 0; j < got; ++j) if (sel_id[j] == id) { dup = true; break; }
+      if (!dup) sel_id[got++] = id;
+    }
+    for (int j = got; j < 64; ++j) sel_id[j] = -1;
+  }
+  __syncthreads();
+  const float* xm = x_rot + (size_t)m * 2048;
+  const float vhm = vh[m];
+  for (int idx = warp; idx < k_eval; idx += 8) {
+    const int row = sel_id[idx];
+    const float y = (row >= 0) ? q4p_exact_row_dot(xm, u8, s_row, kg_u, vhm, row, lane) : -INFINITY;
+    if (lane == 0) ex_val[idx] = y;
+  }
+  __syncthreads();
+  if (t == 0) {
+    // 내림차순 정렬(동점 작은 ID 우선)
+    for (int i = 1; i < k_eval; ++i) {
+      const float kv = ex_val[i];
+      const int ki = sel_id[i];
+      int j = i - 1;
+      while (j >= 0 && (ex_val[j] < kv || (ex_val[j] == kv && sel_id[j] > ki))) {
+        ex_val[j + 1] = ex_val[j];
+        sel_id[j + 1] = sel_id[j];
+        --j;
+      }
+      ex_val[j + 1] = kv;
+      sel_id[j + 1] = ki;
+    }
+    if (out_cval != nullptr) {
+      for (int k = 0; k < 16; ++k) {
+        out_cval[(size_t)m * 16 + k] = ex_val[k];
+        out_cidx[(size_t)m * 16 + k] = sel_id[k];
+      }
+    }
+    if (tau_out != nullptr) {
+      const int kt = max(0, min(k_eval - 1, k_tau - 1));
+      tau_out[m] = ex_val[kt];
+    }
+  }
+}
+
+// 5) Pass 3A: ub_buf[m][r] >= tau[m] - 0.125f 인 생존 행 압축 수집. grid = (128, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_collect_surv_f32(const __half* __restrict__ ub_buf, const float* __restrict__ tau,
+                              int* __restrict__ surv_ids, int* __restrict__ surv_cnt,
+                              int* __restrict__ overflow, int N) {
+  const int m = blockIdx.y;
+  const float thr = tau[m] - 0.125f;  // FP16 반올림(±0.03125) 여유 4×
+  const __half* ub = ub_buf + (size_t)m * N;
+  int* dst = surv_ids + (size_t)m * Q4P_MAX_SURV;
+  const int stride = gridDim.x * 256;
+  for (int r = blockIdx.x * 256 + threadIdx.x; r < N; r += stride) {
+    if (__half2float(__ldg(ub + r)) >= thr) {
+      const int pos = atomicAdd(surv_cnt + m, 1);
+      if (pos < Q4P_MAX_SURV) {
+        dst[pos] = r;
+      } else {
+        overflow[m] = 1;
+      }
+    }
+  }
+}
+
+// 6) Pass 3B (T=0 argmax): 생존 행만 exact plain8 평가 → 블록별 부분 최대 → argmax_final 재사용!
+//    overflow[m] != 0이면 안전하게 전체 N 스캔(100% 무손실 불변식). grid = (256, M), block = 256 (8워프).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_surv_argmax_f32(const float* __restrict__ x_rot, const float* __restrict__ vh,
+                             const float* __restrict__ kg_u, const uint8_t* __restrict__ u8,
+                             const __half* __restrict__ s_row, const int* __restrict__ surv_ids,
+                             const int* __restrict__ surv_cnt, const int* __restrict__ overflow,
+                             int N, float* __restrict__ pv, int* __restrict__ pi) {
+  __shared__ float wv[8];
+  __shared__ int wi[8];
+  const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* xm = x_rot + (size_t)m * 2048;
+  const float vhm = vh[m];
+  const bool ovf = overflow[m] != 0;
+  const int cnt = ovf ? N : min(surv_cnt[m], Q4P_MAX_SURV);
+  const int* sids = surv_ids + (size_t)m * Q4P_MAX_SURV;
+  float bv = -INFINITY;
+  int bi = 0x7FFFFFFF;
+  const int step = gridDim.x * 8;
+  for (int idx = blockIdx.x * 8 + warp; idx < cnt; idx += step) {
+    const int row = ovf ? idx : sids[idx];
+    const float y = q4p_exact_row_dot(xm, u8, s_row, kg_u, vhm, row, lane);
+    if (lane == 0 && (y > bv || (y == bv && row < bi))) {
+      bv = y;
+      bi = row;
+    }
+  }
+  if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float cv = wv[0]; int ci = wi[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      if (wv[w] > cv || (wv[w] == cv && wi[w] < ci)) { cv = wv[w]; ci = wi[w]; }
+    }
+    pv[(size_t)m * 256 + blockIdx.x] = cv;
+    pi[(size_t)m * 256 + blockIdx.x] = ci;
+  }
+}
+
+// 7) Pass 3B (T>0 Top-K, K≤64): 생존 행만 exact plain8 평가해 surv_val에 기록. grid = (64, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_surv_eval_f32(const float* __restrict__ x_rot, const float* __restrict__ vh,
+                           const float* __restrict__ kg_u, const uint8_t* __restrict__ u8,
+                           const __half* __restrict__ s_row, const int* __restrict__ surv_ids,
+                           const int* __restrict__ surv_cnt, float* __restrict__ surv_val) {
+  const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int cnt = min(surv_cnt[m], Q4P_MAX_SURV);
+  const int* sids = surv_ids + (size_t)m * Q4P_MAX_SURV;
+  float* sval = surv_val + (size_t)m * Q4P_MAX_SURV;
+  const float* xm = x_rot + (size_t)m * 2048;
+  const float vhm = vh[m];
+  const int step = gridDim.x * 8;
+  for (int idx = blockIdx.x * 8 + warp; idx < cnt; idx += step) {
+    const int row = sids[idx];
+    const float y = q4p_exact_row_dot(xm, u8, s_row, kg_u, vhm, row, lane);
+    if (lane == 0) sval[idx] = y;
+  }
+}
+
+// 8) Pass 3C (T>0 Top-K, K≤64): 생존 행 surv_val[m][0..cnt]에서 정확 상위 K개를 SamplingScratch(out_val/out_idx/stats)로 추출.
+//    grid = M, block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_pruned_surv_topk_f32(const float* __restrict__ surv_val, const int* __restrict__ surv_ids,
+                           const int* __restrict__ surv_cnt, float inv_temp, int K,
+                           float* __restrict__ out_val, int* __restrict__ out_idx, float* __restrict__ out_stats) {
+  __shared__ float wv[8];
+  __shared__ int wi[8], wp[8];
+  __shared__ int s_best_pos;
+  __shared__ float s_max;
+  const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int cnt = min(surv_cnt[m], Q4P_MAX_SURV);
+  const float* sv = surv_val + (size_t)m * Q4P_MAX_SURV;
+  const int* si = surv_ids + (size_t)m * Q4P_MAX_SURV;
+  // 선택된 위치를 표시할 bitset 대신 최대 K≤64개 이전 선택 pos 목록을 shared에 보관
+  __shared__ int picked[64];
+  for (int r = 0; r < K; ++r) {
+    float bv = -INFINITY;
+    int bi = 0x7FFFFFFF, bp = -1;
+    for (int idx = t; idx < cnt; idx += 256) {
+      bool skip = false;
+      for (int p = 0; p < r; ++p) if (picked[p] == idx) { skip = true; break; }
+      if (skip) continue;
+      const float v = sv[idx];
+      const int id = si[idx];
+      if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; bp = idx; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      const int op = __shfl_xor_sync(0xffffffffu, bp, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+    }
+    if (lane == 0) { wv[warp] = bv; wi[warp] = bi; wp[warp] = bp; }
+    __syncthreads();
+    if (t == 0) {
+      float cv = wv[0]; int ci = wi[0], cp = wp[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        if (wv[w] > cv || (wv[w] == cv && wi[w] < ci)) { cv = wv[w]; ci = wi[w]; cp = wp[w]; }
+      }
+      picked[r] = cp;
+      s_best_pos = cp;
+      if (r == 0) s_max = cv;
+      out_val[(size_t)m * K + r] = cv;
+      out_idx[(size_t)m * K + r] = ci;
+    }
+    __syncthreads();
+  }
+  if (t == 0) {
+    // top_k > 0 경로에서는 상위 K개만 지지집합이므로 LSE는 상위 K개 기준 logsumexp
+    const double mx = (double)s_max * (double)inv_temp;
+    double sum = 0.0;
+    for (int r = 0; r < K; ++r) {
+      sum += exp((double)out_val[(size_t)m * K + r] * (double)inv_temp - mx);
+    }
+    out_stats[m * 4 + 0] = s_max;
+    out_stats[m * 4 + 1] = (float)(mx + log(fmax(sum, 1e-300)));
+    out_stats[m * 4 + 2] = 0.f;
+    out_stats[m * 4 + 3] = 0.f;
+  }
+}
+

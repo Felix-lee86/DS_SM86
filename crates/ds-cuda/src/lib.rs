@@ -38,6 +38,7 @@ pub mod qwen4_fitq_ref;
 pub mod qwen4_forward_ref;
 pub mod qwen4_gpu_exec;
 pub mod qwen4_prefill;
+pub mod qwen4_pruned_head;
 pub mod qwen4_qsa;
 pub mod qwen4_sampling;
 pub mod qwen4_tree;
