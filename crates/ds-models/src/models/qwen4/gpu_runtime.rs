@@ -172,6 +172,8 @@ struct ReqState {
     log_tokens: u64,
     log_acc: u64,
     log_prop: u64,
+    log_spec_ns: u64,
+    log_sparse_ns: u64,
 }
 
 impl ReqState {
@@ -502,6 +504,8 @@ impl Qwen4GpuRuntime {
                 log_tokens: 0,
                 log_acc: 0,
                 log_prop: 0,
+                log_spec_ns: 0,
+                log_sparse_ns: 0,
             };
             tmp.apply_penalties(&mut logits);
             sampler.sample(&mut logits)
@@ -534,6 +538,8 @@ impl Qwen4GpuRuntime {
             log_tokens: 0,
             log_acc: 0,
             log_prop: 0,
+            log_spec_ns: 0,
+            log_sparse_ns: 0,
         });
         Ok(prefill_s)
     }
@@ -770,6 +776,7 @@ impl Qwen4GpuRuntime {
         dr: &'static Qwen4Drafter<'static, 'static>,
         sampler: &mut CoreSampler,
     ) -> Result<Option<(CommittedWindow, u32)>, String> {
+        let _t_round = Instant::now();
         let cfg = sampler.config;
         let Some(k_top) = topk_k_for(&cfg) else {
             return Ok(None);
@@ -936,6 +943,7 @@ impl Qwen4GpuRuntime {
         st.ctx_sync_pos = pos + k;
         let acc = (k - 1) as u32;
         st.note_spec_round(acc, k);
+        st.log_spec_ns += _t_round.elapsed().as_nanos() as u64;
         Ok(Some((
             CommittedWindow {
                 tokens: window[..k].to_vec(),
@@ -1003,6 +1011,11 @@ impl Qwen4GpuRuntime {
                     st.log_prop,
                     avg,
                     st.committed
+                );
+                eprintln!(
+                    "[qwen4-spec-time] spec_total_ms={:.1} per_spec_ms={:.2}",
+                    st.log_spec_ns as f64 / 1e6,
+                    if st.log_spec_rounds > 0 { st.log_spec_ns as f64 / 1e6 / st.log_spec_rounds as f64 } else { 0.0 }
                 );
             }
         }
