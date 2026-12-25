@@ -798,7 +798,7 @@ impl Qwen4GpuRuntime {
                 Ok(d) if !d.ids.is_empty() => d,
                 other => {
                     if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] draft row={i} err={:?} max={} lse={} cands={}", other.as_ref().err(), draft_rows[i].max_logit, draft_rows[i].lse_scaled, draft_rows[i].cands.len());
+                        eprintln!("[qwen4-spec-fallback] draft row={i} err={:?} {}", other.as_ref().err(), debug_topk_row(&draft_rows[i], &cfg));
                     }
                     return Ok(None);
                 }
@@ -868,7 +868,7 @@ impl Qwen4GpuRuntime {
                 Ok(d) if !d.ids.is_empty() => d,
                 other => {
                     if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] target row={i} err={:?} max={} lse={} cands={}", other.as_ref().err(), target_rows[i].max_logit, target_rows[i].lse_scaled, target_rows[i].cands.len());
+                        eprintln!("[qwen4-spec-fallback] target row={i} err={:?} {}", other.as_ref().err(), debug_topk_row(&target_rows[i], &cfg));
                     }
                     st.seq.truncate(pos);
                     st.seq.push(root);
@@ -890,7 +890,7 @@ impl Qwen4GpuRuntime {
                 Ok(d) if !d.ids.is_empty() => d,
                 other => {
                     if self.spec_log {
-                        eprintln!("[qwen4-spec-fallback] bonus row=7 err={:?} max={} lse={} cands={}", other.as_ref().err(), target_rows[VERIFY_M - 1].max_logit, target_rows[VERIFY_M - 1].lse_scaled, target_rows[VERIFY_M - 1].cands.len());
+                        eprintln!("[qwen4-spec-fallback] bonus row=7 err={:?} {}", other.as_ref().err(), debug_topk_row(&target_rows[VERIFY_M - 1], &cfg));
                     }
                     st.seq.truncate(pos);
                     st.seq.push(root);
@@ -1031,6 +1031,31 @@ fn topk_k_for(cfg: &SamplerConfig) -> Option<usize> {
 }
 
 /// GPU 상위-K 추출 결과를 ds-core 희소 필터로 변환한다.
+fn debug_topk_row(row: &ds_cuda::qwen4_sampling::TopkRow, cfg: &SamplerConfig) -> String {
+    let temp = cfg.temperature as f64;
+    let max_scaled = row.max_logit as f64 / temp;
+    let total = ((row.lse_scaled as f64) - max_scaled).exp();
+    let mut vals: Vec<f32> = row.cands.iter().map(|x| x.1).collect();
+    vals.sort_by(|a, b| b.total_cmp(a));
+    let mut wsum = 0.0f64;
+    for &v in &vals {
+        wsum += ((v as f64 / temp) - max_scaled).exp();
+    }
+    let mut ids: Vec<u32> = row.cands.iter().map(|x| x.0).collect();
+    ids.sort_unstable();
+    let uniq = ids.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+    format!(
+        "max={} lse={} total={:.6} cand_sum={:.6} ratio={:.6} top={:?} uniq={}",
+        row.max_logit,
+        row.lse_scaled,
+        total,
+        wsum,
+        if total > 0.0 { wsum / total } else { 0.0 },
+        &vals[..vals.len().min(4)],
+        uniq
+    )
+}
+
 fn sparse_from_topk(
     row: &ds_cuda::qwen4_sampling::TopkRow,
     cfg: &SamplerConfig,
