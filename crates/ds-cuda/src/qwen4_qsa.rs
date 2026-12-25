@@ -157,14 +157,14 @@ impl<'d> Qwen4Exec<'d> {
         if self.cfg.kv_fp16 {
             let mut p = kargs![q_in, kq, vq, meta, sel, pml, pacc];
             unsafe {
-                qs.k.launch("qwen4_attn_qsa_gqa_f16_part", [2, m as u32, 8], 256, 0, &self.stream, &mut p)?
+                qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
         } else {
             let so = (ai * ctx * 2 * 8 * 4) as u64;
             let (ks, vs) = (self.b.ks + so, self.b.vs + so);
             let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
             unsafe {
-                qs.k.launch("qwen4_attn_qsa_gqa_i8_part", [2, m as u32, 8], 256, 0, &self.stream, &mut p)?
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
         }
         let mut p = kargs![pml, pacc, g_in, out];

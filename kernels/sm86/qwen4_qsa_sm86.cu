@@ -677,3 +677,225 @@ qwen4_attn_qsa_gqa_merge_f32(const float* __restrict__ part_ml, const float* __r
   }
   out[(size_t)row * 4096 + h * 256 + t] = (A / L) * q4c_sigmoid(g_in[(size_t)row * 4096 + h * 256 + t]);
 }
+
+// ───────────────────────────── Q4 고속 GQA-8Q Tensor Core(mma.m16n8k16) + Split-KV ─────────────────────────────
+// 스칼라 GQA(134.8 µs/층)의 연산·배리어 병목을 mma.m16n8k16(FP16 입력, FP32 누산)으로 완전 해소한다.
+// 블록(128스레드 = 4워프) 1개 = (KV헤드 kh, 행 row, split sp), 스텝당 16개 KV토큰 × 8개 Q헤드 동시 처리!
+// QKᵀ: 워프 w(0..3)가 K 차원 [w*64..+64) mma 4회 → sS[4][16][8] 합산 + online softmax → sP[8][16] FP16.
+// PV : 워프 w(0..3)가 Vᵀ[w*64..+64][16] × sP[16][8] mma 4회 → 레지스터 acc[4][4] 직누적. SMEM 25 KiB.
+
+__device__ __forceinline__ void q4q_mma16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                          uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool FP16_KV>
+__device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, const void* __restrict__ kq_v,
+                                                const float* __restrict__ ks, const void* __restrict__ vq_v,
+                                                const float* __restrict__ vs, const int* __restrict__ meta,
+                                                const int* __restrict__ sel, float* __restrict__ part_ml,
+                                                float* __restrict__ part_acc) {
+  __shared__ __align__(16) uint16_t sQ[8][264];
+  __shared__ __align__(16) uint16_t sK[16][264];
+  __shared__ __align__(16) uint16_t sVT[256][20];
+  __shared__ __align__(16) uint16_t sP[8][20];
+  __shared__ float sS[4][16][8];
+  __shared__ float sM[8], sL[8], sAlpha[8];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  const int p = meta[0] + row;
+  const int n_kv = p + 1;
+  const bool sparse = n_kv > Q4Q_DENSE_MAX;
+  const int nb4 = ((p + 1) >> 2) << 2;
+  const int nk = sparse ? (Q4Q_TOPK * 4 + (n_kv - nb4)) : n_kv;
+  sel += (size_t)row * Q4Q_TOPK;
+
+  // Q[8헤드][256] FP16 1회 로드(128스레드 × 4회 × float4 = 2048원소)
+  const float* qbase = q_in + (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = tid + i * 128;  // 0..511 (각 float4)
+    const int h = idx >> 6, d4 = (idx & 63) * 4;
+    const float4 qv = __ldg(reinterpret_cast<const float4*>(qbase + h * 256 + d4));
+    const __half2 h0 = __floats2half2_rn(qv.x, qv.y);
+    const __half2 h1 = __floats2half2_rn(qv.z, qv.w);
+    *reinterpret_cast<uint2*>(&sQ[h][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+  }
+  if (tid < 8) {
+    sM[tid] = -INFINITY;
+    sL[tid] = 0.f;
+  }
+  __syncthreads();
+
+  float acc[4][4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    acc[r][0] = 0.f; acc[r][1] = 0.f; acc[r][2] = 0.f; acc[r][3] = 0.f;
+  }
+
+  const int8_t* kq8 = reinterpret_cast<const int8_t*>(kq_v);
+  const int8_t* vq8 = reinterpret_cast<const int8_t*>(vq_v);
+  const __half* kq16 = reinterpret_cast<const __half*>(kq_v);
+  const __half* vq16 = reinterpret_cast<const __half*>(vq_v);
+
+  for (int j0 = sp * 16; j0 < nk; j0 += Q4Q_SPLIT * 16) {
+    const int cnt = min(16, nk - j0);
+    // 16토큰 × 256차원 K & V 협력 로드 (128스레드 × 4회 × 8원소 = 4096원소: ti = 0..15, d8 = 0..31)
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * 128;  // 0..511
+      const int ti = idx >> 5;         // 0..15
+      const int l = idx & 31;          // 0..31 (차원 l*8..+7)
+      const int d0 = l * 8;
+      if (ti < cnt) {
+        const int j = j0 + ti;
+        const int tk = sparse
+                           ? ((j < Q4Q_TOPK * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb4 + (j - Q4Q_TOPK * 4)))
+                           : j;
+        const size_t tk_h = (size_t)tk * 2 + kh;
+        const size_t row_off = tk_h * 256 + d0;
+        if constexpr (FP16_KV) {
+          const uint4 kb = __ldg(reinterpret_cast<const uint4*>(kq16 + row_off));
+          const uint4 vb = __ldg(reinterpret_cast<const uint4*>(vq16 + row_off));
+          *reinterpret_cast<uint4*>(&sK[ti][d0]) = kb;
+          const uint16_t* vh = reinterpret_cast<const uint16_t*>(&vb);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = vh[q];
+        } else {
+          const uint2 kb = __ldg(reinterpret_cast<const uint2*>(kq8 + row_off));
+          const uint2 vb = __ldg(reinterpret_cast<const uint2*>(vq8 + row_off));
+          const float ksc = __ldg(ks + tk_h * 8 + (l >> 2));
+          const float vsc = __ldg(vs + tk_h * 8 + (l >> 2));
+          __half2 kh2[4];
+          uint16_t vh[8];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const uint32_t wk = q < 2 ? kb.x : kb.y;
+            const uint32_t wv = q < 2 ? vb.x : vb.y;
+            const int sh = (q & 1) * 16;
+            const float k0 = (float)(int8_t)((wk >> sh) & 0xFFu) * ksc;
+            const float k1 = (float)(int8_t)((wk >> (sh + 8)) & 0xFFu) * ksc;
+            kh2[q] = __floats2half2_rn(k0, k1);
+            const float v0 = (float)(int8_t)((wv >> sh) & 0xFFu) * vsc;
+            const float v1 = (float)(int8_t)((wv >> (sh + 8)) & 0xFFu) * vsc;
+            const __half2 h2 = __floats2half2_rn(v0, v1);
+            const uint32_t u = *reinterpret_cast<const uint32_t*>(&h2);
+            vh[2 * q] = (uint16_t)(u & 0xFFFFu);
+            vh[2 * q + 1] = (uint16_t)(u >> 16);
+          }
+          *reinterpret_cast<uint4*>(&sK[ti][d0]) = *reinterpret_cast<const uint4*>(kh2);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = vh[q];
+        }
+      } else {
+        *reinterpret_cast<uint4*>(&sK[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = 0u;
+      }
+    }
+    __syncthreads();
+
+    // 1) QKᵀ: 워프 w가 K 차원 [w*64..+64) mma 4회 → sS[w][16][8]
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k16 = 0; k16 < 4; ++k16) {
+      const int d0 = warp * 64 + k16 * 16;
+      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sK[g][d0 + 2 * t]);
+      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sK[g + 8][d0 + 2 * t]);
+      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sK[g][d0 + 2 * t + 8]);
+      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sK[g + 8][d0 + 2 * t + 8]);
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sQ[g][d0 + 2 * t]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sQ[g][d0 + 2 * t + 8]);
+      q4q_mma16(sc, a0, a1, a2, a3, b0, b1);
+    }
+    sS[warp][g][2 * t] = sc[0];
+    sS[warp][g][2 * t + 1] = sc[1];
+    sS[warp][g + 8][2 * t] = sc[2];
+    sS[warp][g + 8][2 * t + 1] = sc[3];
+    __syncthreads();
+
+    // 2) Online Softmax (8개 Q헤드 병렬, tid < 8): sS[0..3] 합산 → sS[0] 제자리 보관(스택 0 B) → sP[h][0..15] FP16
+    if (tid < 8) {
+      const int h = tid;
+      float mx = sM[h];
+#pragma unroll
+      for (int ti = 0; ti < 16; ++ti) {
+        const float v = (ti < cnt) ? (sS[0][ti][h] + sS[1][ti][h] + sS[2][ti][h] + sS[3][ti][h]) * 0.0625f : -INFINITY;
+        sS[0][ti][h] = v;
+        mx = fmaxf(mx, v);
+      }
+      const float a = (sM[h] == -INFINITY) ? 0.f : expf(sM[h] - mx);
+      float ls = sL[h] * a;
+#pragma unroll
+      for (int ti = 0; ti < 16; ++ti) {
+        const float pr = (ti < cnt) ? expf(sS[0][ti][h] - mx) : 0.f;
+        ls += pr;
+        const __half hp = __float2half_rn(pr);
+        sP[h][ti] = *reinterpret_cast<const uint16_t*>(&hp);
+      }
+      sM[h] = mx;
+      sL[h] = ls;
+      sAlpha[h] = a;
+    }
+    __syncthreads();
+
+    // 3) PV: 기존 acc 스케일 + 워프 w의 64출력차원(4×16) mma 4회 직누적
+    const float a0_s = sAlpha[2 * t];
+    const float a1_s = sAlpha[2 * t + 1];
+    const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[g][2 * t]);
+    const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sP[g][2 * t + 8]);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      acc[r][0] *= a0_s;
+      acc[r][1] *= a1_s;
+      acc[r][2] *= a0_s;
+      acc[r][3] *= a1_s;
+      const int db = warp * 64 + r * 16;
+      const uint32_t va0 = *reinterpret_cast<const uint32_t*>(&sVT[db + g][2 * t]);
+      const uint32_t va1 = *reinterpret_cast<const uint32_t*>(&sVT[db + g + 8][2 * t]);
+      const uint32_t va2 = *reinterpret_cast<const uint32_t*>(&sVT[db + g][2 * t + 8]);
+      const uint32_t va3 = *reinterpret_cast<const uint32_t*>(&sVT[db + g + 8][2 * t + 8]);
+      q4q_mma16(acc[r], va0, va1, va2, va3, pb0, pb1);
+    }
+    __syncthreads();
+  }
+
+  // 부분 결과 기록(part_ml / part_acc) — 기존 qwen4_attn_qsa_gqa_merge_f32와 100% 동일 레이아웃
+  if (tid < 8) {
+    const size_t slot = ((size_t)row * 16 + (kh * 8 + tid)) * Q4Q_SPLIT + sp;
+    part_ml[slot * 2] = sM[tid];
+    part_ml[slot * 2 + 1] = sL[tid];
+  }
+  const int h0 = kh * 8 + 2 * t;
+  const int h1 = h0 + 1;
+  const size_t s0 = ((size_t)row * 16 + h0) * Q4Q_SPLIT + sp;
+  const size_t s1 = ((size_t)row * 16 + h1) * Q4Q_SPLIT + sp;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int db = warp * 64 + r * 16;
+    part_acc[s0 * 256 + db + g] = acc[r][0];
+    part_acc[s1 * 256 + db + g] = acc[r][1];
+    part_acc[s0 * 256 + db + g + 8] = acc[r][2];
+    part_acc[s1 * 256 + db + g + 8] = acc[r][3];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_i8_tc_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
+                              const float* __restrict__ ks, const int8_t* __restrict__ vq,
+                              const float* __restrict__ vs, const int* __restrict__ meta,
+                              const int* __restrict__ sel, float* __restrict__ part_ml,
+                              float* __restrict__ part_acc) {
+  q4q_gqa_tc_body<false>(q_in, kq, ks, vq, vs, meta, sel, part_ml, part_acc);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_f16_tc_part(const float* __restrict__ q_in, const __half* __restrict__ kq,
+                               const __half* __restrict__ vq, const int* __restrict__ meta,
+                               const int* __restrict__ sel, float* __restrict__ part_ml,
+                               float* __restrict__ part_acc) {
+  q4q_gqa_tc_body<true>(q_in, kq, nullptr, vq, nullptr, meta, sel, part_ml, part_acc);
+}
