@@ -343,6 +343,260 @@ fn sample_from_probs(probs: &[f64], rng: &mut SamplerRng) -> u32 {
         .unwrap_or(0) as u32
 }
 
+/// GPU 상위-K 후보 로짓에서 재구성한 필터링 확률 분포(점수 내림차순).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseDist {
+    /// 후보 토큰 ID(점수 내림차순, 동점은 작은 ID 우선).
+    pub ids: Vec<u32>,
+    /// 후보별 정규화 확률(합계 1).
+    pub probs: Vec<f64>,
+}
+
+impl SparseDist {
+    /// 토큰의 확률(후보에 없으면 0).
+    pub fn prob(&self, token: u32) -> f64 {
+        self.ids
+            .iter()
+            .position(|&id| id == token)
+            .map(|i| self.probs[i])
+            .unwrap_or(0.0)
+    }
+}
+
+/// 희소 필터링이 전체 로짓 폴백을 요구하는 경우.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparseDistError {
+    /// 후보 목록만으로는 필터링된 지지집합을 정확히 담을 수 없다.
+    NeedFullLogits,
+}
+
+/// 후보 `(token_id, logit)` 목록으로부터 [`filtered_probs`]와 같은 의미의
+/// Temperature/Top-K/Top-P/Min-P 필터링 분포를 만든다.
+///
+/// * `top_k > 0`이면 후보가 상위 `top_k`를 포함하기만 하면 정확하다.
+/// * `top_k == 0`이면 `min_p`/`top_p`가 후보 밖 꼬리를 잘라내는지 검증한다.
+///   `min_p`만 활성일 때는 마지막 후보 점수가 임계값 미만이어야 하고,
+///   `top_p`만 활성일 때는 `full_total_weight`(전체 어휘의 가중치 합)가 필요하며
+///   누적 질량이 후보 안에서 `top_p`에 도달해야 한다.
+pub fn filtered_probs_sparse(
+    candidates: &[(u32, f32)],
+    config: &SamplerConfig,
+    full_total_weight: Option<f64>,
+) -> Result<SparseDist, SparseDistError> {
+    if candidates.is_empty() {
+        return Ok(SparseDist { ids: Vec::new(), probs: Vec::new() });
+    }
+    let temperature = config.temperature as f64;
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(SparseDistError::NeedFullLogits);
+    }
+    let mut cands: Vec<(u32, f64)> = candidates
+        .iter()
+        .map(|&(id, raw)| {
+            let v = if raw.is_nan() { f64::NEG_INFINITY } else { raw as f64 };
+            (id, v / temperature)
+        })
+        .collect();
+    cands.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let apply_top_p = config.top_p.is_finite() && config.top_p > 0.0 && config.top_p < 1.0;
+    let min_p = config.min_p as f64;
+    let apply_min_p = min_p.is_finite() && min_p > 0.0;
+
+    let k = if config.top_k == 0 {
+        cands.len()
+    } else {
+        let tk = config.top_k as usize;
+        if tk > cands.len() {
+            return Err(SparseDistError::NeedFullLogits);
+        }
+        tk
+    };
+    let cands = &cands[..k];
+    let max_score = cands[0].1;
+    if max_score == f64::NEG_INFINITY {
+        return Ok(SparseDist { ids: Vec::new(), probs: Vec::new() });
+    }
+    let weight = |score: f64| -> f64 {
+        if max_score == f64::INFINITY {
+            if score == f64::INFINITY { 1.0 } else { 0.0 }
+        } else {
+            (score - max_score).exp()
+        }
+    };
+    let mut weights: Vec<f64> = cands.iter().map(|&(_, s)| weight(s)).collect();
+    let top1_w = weights[0];
+
+    if config.top_k == 0 {
+        if !apply_top_p && !apply_min_p {
+            return Err(SparseDistError::NeedFullLogits);
+        }
+        if apply_min_p {
+            // 후보 밖 꼬리는 모두 마지막 후보 이하 점수다. 마지막 후보가 min_p
+            // 임계값 미만이면 min_p 필터가 후보 밖 토큰을 전부 제거한다.
+            let threshold_score = max_score + min_p.ln();
+            if !(cands[k - 1].1 < threshold_score - 1e-4) {
+                return Err(SparseDistError::NeedFullLogits);
+            }
+        } else if apply_top_p && full_total_weight.is_none() {
+            return Err(SparseDistError::NeedFullLogits);
+        }
+    }
+
+    let mut keep = k;
+    if apply_min_p {
+        let threshold = top1_w * min_p;
+        let mut cut = 1usize;
+        for j in 1..k {
+            if weights[j] < threshold {
+                break;
+            }
+            cut += 1;
+        }
+        keep = cut;
+    }
+    if apply_top_p {
+        let kept_sum = if config.top_k == 0 && !apply_min_p {
+            let total = full_total_weight.ok_or(SparseDistError::NeedFullLogits)?;
+            if !(total.is_finite() && total > 0.0) {
+                return Err(SparseDistError::NeedFullLogits);
+            }
+            let cand_sum: f64 = weights[..keep].iter().sum();
+            if total + 1e-6 * total.max(1.0) < cand_sum {
+                return Err(SparseDistError::NeedFullLogits);
+            }
+            total
+        } else {
+            weights[..keep].iter().sum()
+        };
+        if keep == 0 || !(kept_sum > 0.0 && kept_sum.is_finite()) {
+            return Err(SparseDistError::NeedFullLogits);
+        }
+        let threshold = config.top_p as f64;
+        let mut cumulative = 0.0;
+        let mut found = None;
+        for pos in 0..keep {
+            cumulative += weights[pos];
+            if cumulative / kept_sum >= threshold {
+                found = Some(pos + 1);
+                break;
+            }
+        }
+        keep = found.ok_or(SparseDistError::NeedFullLogits)?;
+    }
+    let included_sum: f64 = weights[..keep].iter().sum();
+    if !(included_sum > 0.0 && included_sum.is_finite()) {
+        return Err(SparseDistError::NeedFullLogits);
+    }
+    let mut ids = Vec::with_capacity(keep);
+    let mut probs = Vec::with_capacity(keep);
+    for i in 0..keep {
+        weights[i] /= included_sum;
+        ids.push(cands[i].0);
+        probs.push(weights[i]);
+    }
+    Ok(SparseDist { ids, probs })
+}
+
+/// [`SparseDist`]에서 하나의 토큰을 샘플링한다(빈 분포면 0).
+pub fn sample_sparse(dist: &SparseDist, rng: &mut SamplerRng) -> u32 {
+    if dist.ids.is_empty() {
+        return 0;
+    }
+    let r = rng.next_f64();
+    let mut cumulative = 0.0;
+    for (i, &p) in dist.probs.iter().enumerate() {
+        if p <= 0.0 {
+            continue;
+        }
+        cumulative += p;
+        if r < cumulative {
+            return dist.ids[i];
+        }
+    }
+    dist.probs
+        .iter()
+        .rposition(|&p| p > 0.0)
+        .map(|i| dist.ids[i])
+        .unwrap_or(0)
+}
+
+/// 희소 분포 기반 단일 위치 거절 샘플링 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparseRejection {
+    Accepted,
+    Rejected { token: u32 },
+}
+
+/// 타깃 `p`와 드래프트 `q`에 대해 `token`을 `min(1, p(token)/q(token))`로 수락하고,
+/// 거절 시 `norm(max(0, p-q))`에서 보정 토큰을 뽑는다.
+pub fn rejection_verify_step(
+    p: &SparseDist,
+    q: &SparseDist,
+    token: u32,
+    rng: &mut SamplerRng,
+) -> SparseRejection {
+    let p_tok = p.prob(token);
+    let q_tok = q.prob(token);
+    let accept_prob = if q_tok > 0.0 { (p_tok / q_tok).min(1.0) } else { 0.0 };
+    if accept_prob >= 1.0 {
+        return SparseRejection::Accepted;
+    }
+    if accept_prob > 0.0 && rng.next_f64() < accept_prob {
+        return SparseRejection::Accepted;
+    }
+    // q 확률 조회를 이진 탐색으로 O(K log K)에 처리한다.
+    let mut q_sorted: Vec<(u32, f64)> = q.ids.iter().copied().zip(q.probs.iter().copied()).collect();
+    q_sorted.sort_unstable_by_key(|x| x.0);
+    let q_prob = |id: u32| -> f64 {
+        q_sorted
+            .binary_search_by_key(&id, |x| x.0)
+            .map(|i| q_sorted[i].1)
+            .unwrap_or(0.0)
+    };
+    let mut resid = Vec::with_capacity(p.ids.len());
+    let mut sum = 0.0;
+    for (&id, &p_prob) in p.ids.iter().zip(p.probs.iter()) {
+        let diff = (p_prob - q_prob(id)).max(0.0);
+        resid.push(diff);
+        sum += diff;
+    }
+    let token = if sum > 0.0 && sum.is_finite() {
+        let r = rng.next_f64();
+        let mut cumulative = 0.0;
+        let mut last = 0u32;
+        let mut any = false;
+        for (i, &w) in resid.iter().enumerate() {
+            if w <= 0.0 {
+                continue;
+            }
+            last = p.ids[i];
+            any = true;
+            cumulative += w / sum;
+            if r < cumulative {
+                return SparseRejection::Rejected { token: p.ids[i] };
+            }
+        }
+        if any { last } else { 0 }
+    } else {
+        // 수치 폴백: 원래 p 분포에서 샘플링.
+        let r = rng.next_f64();
+        let mut cumulative = 0.0;
+        let mut out = p.ids.first().copied().unwrap_or(0);
+        for (i, &p_prob) in p.probs.iter().enumerate() {
+            cumulative += p_prob;
+            if r < cumulative {
+                out = p.ids[i];
+                break;
+            }
+        }
+        out
+    };
+    SparseRejection::Rejected { token }
+}
+
 /// 투기적 검증 결과.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VerifyResult {
@@ -1093,4 +1347,71 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn sparse_filter_matches_dense_filtered_probs() {
+        let logits: Vec<f32> = (0..32).map(|i| ((i * 37) % 19) as f32 * 0.31 - 2.0).collect();
+        let cands: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let configs = [
+            SamplerConfig { temperature: 0.8, top_k: 8, top_p: 0.9, min_p: 0.0, seed: 1 },
+            SamplerConfig { temperature: 1.3, top_k: 16, top_p: 0.0, min_p: 0.05, seed: 2 },
+            SamplerConfig { temperature: 0.5, top_k: 0, top_p: 0.85, min_p: 0.02, seed: 3 },
+        ];
+        for cfg in configs {
+            let dense = filtered_probs(&logits, &cfg);
+            let sparse = filtered_probs_sparse(&cands, &cfg, None).expect("희소 필터");
+            let mut dense_sorted: Vec<(u32, f64)> = dense
+                .iter()
+                .enumerate()
+                .filter(|&(_, &p)| p > 0.0)
+                .map(|(i, &p)| (i as u32, p))
+                .collect();
+            dense_sorted.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            assert_eq!(sparse.ids, dense_sorted.iter().map(|x| x.0).collect::<Vec<_>>());
+            for (a, b) in sparse.probs.iter().zip(dense_sorted.iter()) {
+                assert!((a - b.1).abs() < 1e-10);
+            }
+        }
+        // top_k=0 + top_p만 활성: 전체 가중치 합을 제공해야 정확하다.
+        let cfg = SamplerConfig { temperature: 0.9, top_k: 0, top_p: 0.9, min_p: 0.0, seed: 4 };
+        let max_score = logits.iter().map(|&v| v as f64 / cfg.temperature as f64).fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = logits.iter().map(|&v| ((v as f64 / cfg.temperature as f64) - max_score).exp()).sum();
+        let sparse = filtered_probs_sparse(&cands, &cfg, Some(total)).expect("전체 합");
+        let dense = filtered_probs(&logits, &cfg);
+        for (i, &p) in dense.iter().enumerate() {
+            let got = sparse.prob(i as u32);
+            assert!((got - p).abs() < 1e-10, "i={i} got={got} dense={p}");
+        }
+    }
+
+    #[test]
+    fn rejection_sampling_is_lossless_monte_carlo_100k() {
+        let n = 8usize;
+        let p_logits: Vec<f32> = vec![0.4, 1.7, -0.3, 0.9, 2.4, -1.2, 0.1, 1.1];
+        let q_logits: Vec<f32> = vec![1.2, 0.5, 0.8, -0.4, 1.8, 0.3, -0.7, 0.6];
+        let p_c: Vec<(u32, f32)> = p_logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let q_c: Vec<(u32, f32)> = q_logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let cfg = SamplerConfig { temperature: 0.8, top_k: n as u32, top_p: 0.92, min_p: 0.02, seed: 7 };
+        let p = filtered_probs_sparse(&p_c, &cfg, None).expect("p");
+        let q = filtered_probs_sparse(&q_c, &cfg, None).expect("q");
+        let dense_p = filtered_probs(&p_logits, &cfg);
+
+        let trials = 100_000usize;
+        let mut rng = SamplerRng::from_seed(20261225);
+        let mut counts = vec![0usize; n];
+        for _ in 0..trials {
+            let draft = sample_sparse(&q, &mut rng);
+            let out = match rejection_verify_step(&p, &q, draft, &mut rng) {
+                SparseRejection::Accepted => draft,
+                SparseRejection::Rejected { token } => token,
+            };
+            counts[out as usize] += 1;
+        }
+        let mut l1 = 0.0f64;
+        for i in 0..n {
+            let empirical = counts[i] as f64 / trials as f64;
+            l1 += (empirical - dense_p[i]).abs();
+        }
+        assert!(l1 < 0.005, "Monte Carlo L1={l1}");
+    }
+
 }

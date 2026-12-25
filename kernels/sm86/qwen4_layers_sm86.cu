@@ -1365,3 +1365,211 @@ qwen4_argmax_final_f32(const float* __restrict__ pv, const int* __restrict__ pi,
     next_tok[0] = ci;
   }
 }
+
+// ───────────────────────────── Phase Q1: GPU Top-K 로짓 추출 + 페널티 ─────────────────────────────
+
+// 반복/존재 페널티를 로짓에 in-place 적용한다(요청당 페널티 활성 시에만 호출).
+// grid = ceil(n_ids/256), block = 256. logits: [rows][vocab].
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_penalty_repeat_f32(float* __restrict__ logits, int rows, int vocab, const int* __restrict__ ids,
+                         int n_ids, float repeat_penalty) {
+  const int li = blockIdx.x * 256 + threadIdx.x;
+  if (li >= n_ids) return;
+  const int tok = ids[li];
+  if (tok < 0 || tok >= vocab) return;
+  for (int r = 0; r < rows; ++r) {
+    float* p = logits + (size_t)r * vocab + tok;
+    const float v = *p;
+    *p = (v > 0.f) ? (v / repeat_penalty) : (v * repeat_penalty);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_penalty_presence_f32(float* __restrict__ logits, int rows, int vocab, const int* __restrict__ ids,
+                           int n_ids, float presence_penalty) {
+  const int li = blockIdx.x * 256 + threadIdx.x;
+  if (li >= n_ids) return;
+  const int tok = ids[li];
+  if (tok < 0 || tok >= vocab) return;
+  for (int r = 0; r < rows; ++r) logits[(size_t)r * vocab + tok] -= presence_penalty;
+}
+
+// 행별 추가(창 접두) 토큰 페널티. extra_rep/gen: [rows][8], *_n: [rows]. grid = rows, block = 32.
+extern "C" __global__ void __launch_bounds__(32)
+qwen4_penalty_extra_f32(float* __restrict__ logits, int rows, int vocab, const int* __restrict__ extra_rep,
+                        const int* __restrict__ extra_rep_n, const int* __restrict__ extra_gen,
+                        const int* __restrict__ extra_gen_n, float repeat_penalty, float presence_penalty) {
+  const int r = blockIdx.x;
+  if (r >= rows || threadIdx.x != 0) return;
+  float* row = logits + (size_t)r * vocab;
+  const int nr = extra_rep_n[r];
+  for (int i = 0; i < nr; ++i) {
+    const int tok = extra_rep[r * 8 + i];
+    if (tok < 0 || tok >= vocab) continue;
+    const float v = row[tok];
+    row[tok] = (v > 0.f) ? (v / repeat_penalty) : (v * repeat_penalty);
+  }
+  const int ng = extra_gen_n[r];
+  for (int i = 0; i < ng; ++i) {
+    const int tok = extra_gen[r * 8 + i];
+    if (tok < 0 || tok >= vocab) continue;
+    row[tok] -= presence_penalty;
+  }
+}
+
+__device__ __forceinline__ unsigned int q4t_key(float v) {
+  if (v != v) return 0x007FFFFFu;  // NaN은 -inf과 동일 취급
+  if (v == 0.f) v = 0.f;            // -0/+0 정규화
+  const unsigned int b = __float_as_uint(v);
+  return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+
+// 행별 상위 K개 로짓 + (max_logit, logsumexp(logit*inv_temp)) 추출. grid = rows, block = 512.
+// out_val/out_idx: [rows][K] (비정렬), out_stats: [rows][2] = (max_logit, lse_scaled).
+extern "C" __global__ void __launch_bounds__(512)
+qwen4_topk_logits_f32(const float* __restrict__ logits, int rows, int vocab, int K, float inv_temp,
+                      float* __restrict__ out_val, int* __restrict__ out_idx, float* __restrict__ out_stats) {
+  __shared__ unsigned int hist[2048];
+  __shared__ float red_f[32];
+  __shared__ double red_d[32];
+  __shared__ int red_i[32];
+  __shared__ float s_max_raw;
+  __shared__ unsigned int s_prefix;
+  __shared__ unsigned int s_mask;
+  __shared__ int s_remaining;
+  __shared__ int s_count_equal;
+  __shared__ unsigned int s_out_cnt;
+  __shared__ int s_last_id;
+
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  const int lane = tid & 31, warp = tid >> 5;
+  const float* lg = logits + (size_t)row * vocab;
+
+  for (int b = tid; b < 2048; b += nt) hist[b] = 0u;
+  __syncthreads();
+
+  float lmax = -INFINITY;
+  for (int i = tid; i < vocab; i += nt) {
+    const float v = lg[i];
+    if (v > lmax) lmax = v;
+    atomicAdd(&hist[q4t_key(v) >> 21], 1u);
+  }
+  for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
+  if (lane == 0) red_f[warp] = lmax;
+  __syncthreads();
+  if (tid == 0) {
+    float m = red_f[0];
+    for (int w = 1; w < (nt >> 5); ++w) m = fmaxf(m, red_f[w]);
+    s_max_raw = m;
+    out_stats[row * 2] = m;
+  }
+  __syncthreads();
+
+  unsigned int prefix = 0u, mask = 0u;
+  int remaining = K;
+  for (int pass = 0; pass < 3; ++pass) {
+    const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+    const int nbits = (pass == 2) ? 10 : 11;
+    const int nbins = 1 << nbits;
+    if (pass > 0) {
+      for (int b = tid; b < nbins; b += nt) hist[b] = 0u;
+      __syncthreads();
+      double lsum = 0.0;
+      const float max_scaled = s_max_raw * inv_temp;
+      for (int i = tid; i < vocab; i += nt) {
+        const float v = lg[i];
+        if (pass == 1) {
+          const float sc = (v == v) ? (v * inv_temp) : -INFINITY;
+          lsum += (double)expf(sc - max_scaled);
+        }
+        const unsigned int key = q4t_key(v);
+        if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & (nbins - 1)], 1u);
+      }
+      if (pass == 1) {
+        for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+        if (lane == 0) red_d[warp] = lsum;
+        __syncthreads();
+        if (tid == 0) {
+          double tot = 0.0;
+          for (int w = 0; w < (nt >> 5); ++w) tot += red_d[w];
+          out_stats[row * 2 + 1] = (tot > 0.0) ? (max_scaled + logf((float)tot)) : -INFINITY;
+        }
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned int cum = 0u;
+      int chosen = 0;
+      for (int b = nbins - 1; b >= 0; --b) {
+        const unsigned int c = hist[b];
+        if (cum + c >= (unsigned int)remaining) { chosen = b; break; }
+        cum += c;
+      }
+      s_prefix = prefix | ((unsigned int)chosen << shift);
+      s_mask = mask | (((1u << nbits) - 1u) << shift);
+      s_remaining = remaining - (int)cum;
+      if (pass == 2) s_count_equal = (int)hist[chosen];
+    }
+    __syncthreads();
+    prefix = s_prefix;
+    mask = s_mask;
+    remaining = s_remaining;
+    __syncthreads();
+  }
+
+  if (tid == 0) s_out_cnt = 0u;
+  __syncthreads();
+  for (int i = tid; i < vocab; i += nt) {
+    const float v = lg[i];
+    if (q4t_key(v) > prefix) {
+      const unsigned int pos = atomicAdd(&s_out_cnt, 1u);
+      if (pos < (unsigned int)K) {
+        out_val[(size_t)row * K + pos] = v;
+        out_idx[(size_t)row * K + pos] = i;
+      }
+    }
+  }
+  __syncthreads();
+  if (s_count_equal == remaining) {
+    for (int i = tid; i < vocab; i += nt) {
+      const float v = lg[i];
+      if (q4t_key(v) == prefix) {
+        const unsigned int pos = atomicAdd(&s_out_cnt, 1u);
+        if (pos < (unsigned int)K) {
+          out_val[(size_t)row * K + pos] = v;
+          out_idx[(size_t)row * K + pos] = i;
+        }
+      }
+    }
+  } else {
+    int last = -1;
+    const int base = (int)s_out_cnt;
+    for (int rep = 0; rep < remaining; ++rep) {
+      int best = 0x7fffffff;
+      for (int i = tid; i < vocab; i += nt) {
+        if (i > last && q4t_key(lg[i]) == prefix && i < best) best = i;
+      }
+      for (int o = 16; o > 0; o >>= 1) {
+        const int ov = __shfl_xor_sync(0xffffffffu, best, o);
+        if (ov < best) best = ov;
+      }
+      if (lane == 0) red_i[warp] = best;
+      __syncthreads();
+      if (tid == 0) {
+        int m = red_i[0];
+        for (int w = 1; w < (nt >> 5); ++w) if (red_i[w] < m) m = red_i[w];
+        s_last_id = m;
+        const int pos = base + rep;
+        if (m >= 0 && m < vocab && pos < K) {
+          out_val[(size_t)row * K + pos] = lg[m];
+          out_idx[(size_t)row * K + pos] = m;
+        }
+      }
+      __syncthreads();
+      last = s_last_id;
+    }
+  }
+}

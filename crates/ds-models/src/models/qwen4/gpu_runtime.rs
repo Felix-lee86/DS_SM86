@@ -20,7 +20,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ds_core::{CommittedWindow, Sampler as CoreSampler, SamplerConfig};
+use ds_core::{
+    filtered_probs_sparse, rejection_verify_step, sample_sparse, CommittedWindow, Sampler as CoreSampler,
+    SamplerConfig, SparseDist, SparseRejection, SparseDistError,
+};
 
 use ds_cuda::driver::{CudaDriver, CUcontext};
 use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
@@ -39,12 +42,12 @@ pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
 pub const QWEN4_CHUNK_PREFILL_M: usize = 2048;
 /// 적응형 Spec 슬라이딩 윈도 라운드 수.
 const ADAPT_WINDOW: usize = 6;
-/// AR 전환 임계(최근 6라운드 평균 수락 초안 토큰).
-const ADAPT_DOWN_AVG: f64 = 0.9;
+/// AR 전환 임계(최근 윈도 평균 수락 초안 토큰, 손익분기 0.75 아래 안전 임계).
+const ADAPT_DOWN_AVG: f64 = 0.65;
 /// Spec 복귀 임계(프로브 평균 수락 초안 토큰).
-const ADAPT_UP_AVG: f64 = 1.2;
+const ADAPT_UP_AVG: f64 = 1.0;
 /// AR 구간 Spec 프로브 주기(토큰).
-const ADAPT_PROBE_INTERVAL: usize = 40;
+const ADAPT_PROBE_INTERVAL: usize = 24;
 /// 프로브 최대 라운드 수.
 const ADAPT_PROBE_MAX_ROUNDS: usize = 2;
 /// 검증창 크기(= DFlash2 블록 크기 8).
@@ -61,6 +64,29 @@ pub fn qwen4_spec_decode_enabled_from(raw: Option<&str>) -> bool {
 /// `DS_ADAPTIVE_SPEC` 해석(Qwen4 기본 ON, `0`/`false`/`off`/`no`면 OFF).
 pub fn qwen4_adaptive_spec_enabled_from(raw: Option<&str>) -> bool {
     qwen4_spec_decode_enabled_from(raw)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("on") | Some("yes")
+    )
 }
 
 /// 요청의 반복/존재 페널티(메타 점수가 아닌 Qwen4 샘플링 전용).
@@ -118,8 +144,12 @@ struct ReqState {
     penalties: Qwen4Penalties,
     /// 프롬프트+컨텍스트 토큰 등장 횟수(repeat_penalty).
     counts: HashMap<u32, u32>,
+    /// counts 키 목록(GPU 페널티 커널 입력, 중복 없음).
+    counts_keys: Vec<u32>,
     /// 생성 토큰 등장 집합(presence_penalty).
     gen_seen: HashMap<u32, u32>,
+    /// gen_seen 키 목록(GPU 페널티 커널 입력, 중복 없음).
+    gen_keys: Vec<u32>,
     /// AR 구간에서 드래프터 컨텍스트에 아직 커밋하지 않은 타깃 탭 행 수.
     ctx_pending: usize,
     /// 배치의 첫 탭에 대응하는 위치.
@@ -135,12 +165,39 @@ struct ReqState {
     probe_accepted: Vec<u32>,
     /// 코드 펜스/JSON 패턴 감지로 프로브 조기 트리거.
     probe_hint: bool,
+    /// 진단 로그용 라운드/토큰 카운터(요청 1건).
+    log_rounds: u64,
+    log_spec_rounds: u64,
+    log_ar_rounds: u64,
+    log_tokens: u64,
+    log_acc: u64,
+    log_prop: u64,
 }
 
 impl ReqState {
     fn note_context_token(&mut self, token: u32) {
+        if !self.counts.contains_key(&token) {
+            self.counts_keys.push(token);
+        }
         *self.counts.entry(token).or_insert(0) += 1;
+        if !self.gen_seen.contains_key(&token) {
+            self.gen_keys.push(token);
+        }
         *self.gen_seen.entry(token).or_insert(0) += 1;
+    }
+
+    fn note_ar_round(&mut self) {
+        self.log_rounds += 1;
+        self.log_ar_rounds += 1;
+        self.log_tokens += 1;
+    }
+
+    fn note_spec_round(&mut self, acc: u32, tokens: usize) {
+        self.log_rounds += 1;
+        self.log_spec_rounds += 1;
+        self.log_acc += u64::from(acc);
+        self.log_prop += (VERIFY_M - 1) as u64;
+        self.log_tokens += tokens as u64;
     }
 
     fn apply_penalties(&self, logits: &mut [f32]) {
@@ -184,6 +241,12 @@ pub struct Qwen4GpuRuntime {
     ko_gate_loaded: bool,
     qsa_budget: u32,
     model_dir: PathBuf,
+    adapt_window: usize,
+    adapt_down_avg: f64,
+    adapt_up_avg: f64,
+    adapt_probe_interval: usize,
+    adapt_probe_max: usize,
+    spec_log: bool,
     req: Option<ReqState>,
 }
 
@@ -259,6 +322,12 @@ impl Qwen4GpuRuntime {
         )));
         let adaptive_env = std::env::var("DS_ADAPTIVE_SPEC").ok();
         let adaptive_spec = qwen4_adaptive_spec_enabled_from(adaptive_env.as_deref());
+        let adapt_window = env_usize("DS_ADAPT_WINDOW", ADAPT_WINDOW);
+        let adapt_down_avg = env_f64("DS_ADAPT_DOWN_AVG", ADAPT_DOWN_AVG);
+        let adapt_up_avg = env_f64("DS_ADAPT_UP_AVG", ADAPT_UP_AVG);
+        let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
+        let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
+        let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
         let qsa_budget = ds_cuda::qwen4_qsa::QSA_TOPK as u32 * 4;
         eprintln!(
             "[qwen4] 적재 완료 {:.1}s dir={} ctx={} spec={} adaptive={} ko_alpha={} qsa={} vram_weights={} MiB",
@@ -285,6 +354,12 @@ impl Qwen4GpuRuntime {
             ko_gate_loaded,
             qsa_budget,
             model_dir: dir,
+            adapt_window,
+            adapt_down_avg,
+            adapt_up_avg,
+            adapt_probe_interval,
+            adapt_probe_max,
+            spec_log,
             req: None,
         };
         Ok(rt)
@@ -391,7 +466,11 @@ impl Qwen4GpuRuntime {
         };
         let prefill_s = t0.elapsed().as_secs_f64();
         let mut counts: HashMap<u32, u32> = HashMap::new();
+        let mut counts_keys: Vec<u32> = Vec::new();
         for &t in prompt {
+            if !counts.contains_key(&t) {
+                counts_keys.push(t);
+            }
             *counts.entry(t).or_insert(0) += 1;
         }
         let root = if sampling {
@@ -406,7 +485,9 @@ impl Qwen4GpuRuntime {
                 sampling: true,
                 penalties: pen,
                 counts: counts.clone(),
+                counts_keys: counts_keys.clone(),
                 gen_seen: HashMap::new(),
+                gen_keys: Vec::new(),
                 ctx_pending: 0,
                 ctx_sync_pos: prompt.len(),
                 mode: SpecMode::Spec,
@@ -415,6 +496,12 @@ impl Qwen4GpuRuntime {
                 probe_left: 0,
                 probe_accepted: Vec::new(),
                 probe_hint: false,
+                log_rounds: 0,
+                log_spec_rounds: 0,
+                log_ar_rounds: 0,
+                log_tokens: 0,
+                log_acc: 0,
+                log_prop: 0,
             };
             tmp.apply_penalties(&mut logits);
             sampler.sample(&mut logits)
@@ -430,7 +517,9 @@ impl Qwen4GpuRuntime {
             sampling,
             penalties: pen,
             counts,
+            counts_keys,
             gen_seen: HashMap::new(),
+            gen_keys: Vec::new(),
             ctx_pending: 0,
             ctx_sync_pos: prompt.len(),
             mode: SpecMode::Spec,
@@ -439,6 +528,12 @@ impl Qwen4GpuRuntime {
             probe_left: 0,
             probe_accepted: Vec::new(),
             probe_hint: false,
+            log_rounds: 0,
+            log_spec_rounds: 0,
+            log_ar_rounds: 0,
+            log_tokens: 0,
+            log_acc: 0,
+            log_prop: 0,
         });
         Ok(prefill_s)
     }
@@ -460,21 +555,26 @@ impl Qwen4GpuRuntime {
         let Some(dr) = self.drafter else {
             return self.ar_round(st, sampler);
         };
-        if !greedy {
-            // T>0/페널티 경로는 정확하고 안전한 AR M=1 샘플링만 사용한다.
+        // 탐욕 + 페널티(T=0 페널티 활성)는 기존 호스트 AR 경로를 유지한다.
+        if greedy && st.sampling {
             return self.ar_round(st, sampler);
         }
+        // greedy(T=0)와 T>0 샘플링 모두 DFlash2 Spec + 적응형 게이트를 사용한다.
+        let stochastic = !greedy;
         if !self.adaptive_spec {
             if st.committed + VERIFY_M <= self.ctx {
-                let (w, _acc) = self.spec_round(st, dr)?;
-                return Ok(w);
+                if let Some((w, _acc)) = self.try_spec_round(st, dr, sampler, stochastic)? {
+                    return Ok(w);
+                }
             }
             return self.ar_round(st, sampler);
         }
-        // 적응형 Spec: 최근 6라운드 평균 수락 < 0.9 → AR 전환.
-        if st.mode == SpecMode::Spec && st.history.len() == ADAPT_WINDOW {
-            let sum: u32 = st.history.iter().sum();
-            if (sum as f64) / (ADAPT_WINDOW as f64) < ADAPT_DOWN_AVG {
+        // 적응형 Spec: 최근 윈도 평균 수락 < 하향 임계 → AR 전환.
+        if st.mode == SpecMode::Spec && st.history.len() >= self.adapt_window {
+            let n = self.adapt_window.min(st.history.len());
+            let sum: u32 = st.history.iter().rev().take(n).sum();
+            let avg = (sum as f64) / (n as f64);
+            if avg < self.adapt_down_avg {
                 st.mode = SpecMode::Ar;
                 st.history.clear();
                 st.ar_tokens = 0;
@@ -484,46 +584,65 @@ impl Qwen4GpuRuntime {
         }
         if st.mode == SpecMode::Ar {
             if st.probe_left == 0
-                && (st.ar_tokens >= ADAPT_PROBE_INTERVAL || st.probe_hint)
+                && (st.ar_tokens >= self.adapt_probe_interval || st.probe_hint)
                 && st.committed + VERIFY_M <= self.ctx
             {
                 self.flush_ctx(st, dr)?;
-                st.probe_left = ADAPT_PROBE_MAX_ROUNDS;
+                st.probe_left = self.adapt_probe_max;
                 st.probe_accepted.clear();
                 st.ar_tokens = 0;
                 st.probe_hint = false;
             }
             if st.probe_left > 0 && st.committed + VERIFY_M <= self.ctx {
-                let (w, acc) = self.spec_round(st, dr)?;
-                st.probe_accepted.push(acc);
-                st.probe_left -= 1;
-                let avg = st.probe_accepted.iter().sum::<u32>() as f64
-                    / st.probe_accepted.len() as f64;
-                if avg >= ADAPT_UP_AVG {
-                    st.mode = SpecMode::Spec;
-                    st.history.clear();
-                    st.probe_left = 0;
-                    st.probe_accepted.clear();
-                    st.ar_tokens = 0;
-                } else if st.probe_left == 0 {
-                    st.probe_accepted.clear();
-                    st.ar_tokens = 0;
+                if let Some((w, acc)) = self.try_spec_round(st, dr, sampler, stochastic)? {
+                    st.probe_accepted.push(acc);
+                    st.probe_left -= 1;
+                    let avg = st.probe_accepted.iter().sum::<u32>() as f64
+                        / st.probe_accepted.len() as f64;
+                    if avg >= self.adapt_up_avg {
+                        st.mode = SpecMode::Spec;
+                        st.history.clear();
+                        st.probe_left = 0;
+                        st.probe_accepted.clear();
+                        st.ar_tokens = 0;
+                    } else if st.probe_left == 0 {
+                        st.probe_accepted.clear();
+                        st.ar_tokens = 0;
+                    }
+                    return Ok(w);
                 }
-                return Ok(w);
+                st.probe_left = 0;
+                st.probe_accepted.clear();
+                st.ar_tokens = 0;
             }
             st.ar_tokens += 1;
             return self.ar_round(st, sampler);
         }
         // Spec 모드
         if st.committed + VERIFY_M <= self.ctx {
-            let (w, acc) = self.spec_round(st, dr)?;
-            st.history.push_back(acc);
-            while st.history.len() > ADAPT_WINDOW {
-                st.history.pop_front();
+            if let Some((w, acc)) = self.try_spec_round(st, dr, sampler, stochastic)? {
+                st.history.push_back(acc);
+                while st.history.len() > self.adapt_window {
+                    st.history.pop_front();
+                }
+                return Ok(w);
             }
-            return Ok(w);
         }
         self.ar_round(st, sampler)
+    }
+
+    fn try_spec_round(
+        &self,
+        st: &mut ReqState,
+        dr: &'static Qwen4Drafter<'static, 'static>,
+        sampler: &mut CoreSampler,
+        stochastic: bool,
+    ) -> Result<Option<(CommittedWindow, u32)>, String> {
+        if stochastic {
+            self.stochastic_spec_round(st, dr, sampler)
+        } else {
+            self.spec_round(st, dr).map(Some)
+        }
     }
 
     /// AR M=1 한 토큰(탐욕 또는 호스트 샘플링).
@@ -557,18 +676,18 @@ impl Qwen4GpuRuntime {
         st.seq.push(next);
         st.committed = pos + 1;
         st.root = next;
-        if !st.sampling {
-            if let Some(dr) = self.drafter {
-                let row = st.ctx_pending;
-                if row == 0 {
-                    st.ctx_sync_pos = pos;
-                }
-                dr.stage_tap_row0(row)
-                    .map_err(|e| format!("Qwen4 드래프터 탭 스테이징 실패: {e}"))?;
-                st.ctx_pending += 1;
-                if st.ctx_pending == VERIFY_M {
-                    self.flush_ctx(st, dr)?;
-                }
+        st.note_ar_round();
+        // T>0 AR 구간/폴백에서도 드래프터 컨텍스트 탭을 유지한다(AR↔Spec 전환 정합성).
+        if let Some(dr) = self.drafter {
+            let row = st.ctx_pending;
+            if row == 0 {
+                st.ctx_sync_pos = pos;
+            }
+            dr.stage_tap_row0(row)
+                .map_err(|e| format!("Qwen4 드래프터 탭 스테이징 실패: {e}"))?;
+            st.ctx_pending += 1;
+            if st.ctx_pending == VERIFY_M {
+                self.flush_ctx(st, dr)?;
             }
         }
         Ok(CommittedWindow {
@@ -631,6 +750,7 @@ impl Qwen4GpuRuntime {
         st.ctx_pending = 0;
         st.ctx_sync_pos = pos + k;
         let accepted = (k - 1) as u32;
+        st.note_spec_round(accepted, k);
         Ok((
             CommittedWindow {
                 tokens: window[..k].to_vec(),
@@ -639,6 +759,168 @@ impl Qwen4GpuRuntime {
             },
             accepted,
         ))
+    }
+
+    /// T>0 무손실 Leviathan 거부 샘플링 투기적 라운드.
+    /// 전제조건 미충족(또는 희소 후보가 필터 지지집합을 못 담으면) `Ok(None)`을 반환해
+    /// 호출자가 정확한 AR 호스트 샘플링으로 폴백한다.
+    fn stochastic_spec_round(
+        &self,
+        st: &mut ReqState,
+        dr: &'static Qwen4Drafter<'static, 'static>,
+        sampler: &mut CoreSampler,
+    ) -> Result<Option<(CommittedWindow, u32)>, String> {
+        let cfg = sampler.config;
+        let Some(k_top) = topk_k_for(&cfg) else {
+            return Ok(None);
+        };
+        let pos = st.committed;
+        if pos + VERIFY_M > self.ctx {
+            return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
+        }
+        let inv_t = 1.0f32 / cfg.temperature;
+        self.flush_ctx(st, dr)?;
+        let root = st.root;
+        dr.upload_round(root, pos, 0, 0)
+            .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+        dr.draft_run(true)
+            .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        let draft_rows = dr
+            .draft_topk(k_top, inv_t)
+            .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
+        if draft_rows.len() != (VERIFY_M - 1) {
+            return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
+        }
+        let mut draft_q: Vec<SparseDist> = Vec::with_capacity(VERIFY_M - 1);
+        let mut drafts = [0u32; VERIFY_M - 1];
+        for i in 0..(VERIFY_M - 1) {
+            let q = match sparse_from_topk(&draft_rows[i], &cfg) {
+                Ok(d) if !d.ids.is_empty() => d,
+                _ => return Ok(None),
+            };
+            drafts[i] = sample_sparse(&q, &mut sampler.rng);
+            draft_q.push(q);
+        }
+        let mut window = [0u32; VERIFY_M];
+        window[0] = root;
+        window[1..].copy_from_slice(&drafts);
+        st.seq.truncate(pos);
+        st.seq.extend_from_slice(&window);
+        self.exec
+            .verify_graph(&st.seq, pos, VERIFY_M)
+            .map_err(|e| format!("Qwen4 검증창 실행 실패: {e}"))?;
+
+        if st.penalties.active() {
+            let rows = VERIFY_M;
+            let mut extra_rep = vec![0u32; rows * 8];
+            let mut extra_rep_n = vec![0i32; rows];
+            let mut extra_gen = vec![0u32; rows * 8];
+            let mut extra_gen_n = vec![0i32; rows];
+            for r in 0..rows {
+                let mut nr = 0usize;
+                let mut ng = 0usize;
+                for j in 0..=r {
+                    let tok = window[j];
+                    if !st.counts.contains_key(&tok) && !extra_rep[r * 8..r * 8 + nr].contains(&tok) {
+                        if nr < 8 {
+                            extra_rep[r * 8 + nr] = tok;
+                            nr += 1;
+                        }
+                    }
+                    if !st.gen_seen.contains_key(&tok) && !extra_gen[r * 8..r * 8 + ng].contains(&tok) {
+                        if ng < 8 {
+                            extra_gen[r * 8 + ng] = tok;
+                            ng += 1;
+                        }
+                    }
+                }
+                extra_rep_n[r] = nr as i32;
+                extra_gen_n[r] = ng as i32;
+            }
+            self.exec
+                .apply_verify_penalties(
+                    rows,
+                    &st.counts_keys,
+                    &st.gen_keys,
+                    &extra_rep,
+                    &extra_rep_n,
+                    &extra_gen,
+                    &extra_gen_n,
+                    st.penalties.repeat_penalty,
+                    st.penalties.presence_penalty,
+                )
+                .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
+        }
+        let target_rows = self
+            .exec
+            .extract_verify_topk(VERIFY_M, k_top, inv_t)
+            .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?;
+
+        let mut accepted = 0usize;
+        let mut correction: Option<u32> = None;
+        for i in 0..(VERIFY_M - 1) {
+            let p = match sparse_from_topk(&target_rows[i], &cfg) {
+                Ok(d) if !d.ids.is_empty() => d,
+                _ => {
+                    st.seq.truncate(pos);
+                    st.seq.push(root);
+                    return Ok(None);
+                }
+            };
+            match rejection_verify_step(&p, &draft_q[i], drafts[i], &mut sampler.rng) {
+                SparseRejection::Accepted => accepted += 1,
+                SparseRejection::Rejected { token } => {
+                    correction = Some(token);
+                    break;
+                }
+            }
+        }
+        let (k, bonus) = if let Some(tok) = correction {
+            (accepted + 1, tok)
+        } else {
+            let p7 = match sparse_from_topk(&target_rows[VERIFY_M - 1], &cfg) {
+                Ok(d) if !d.ids.is_empty() => d,
+                _ => {
+                    st.seq.truncate(pos);
+                    st.seq.push(root);
+                    return Ok(None);
+                }
+            };
+            let b = sample_sparse(&p7, &mut sampler.rng);
+            (VERIFY_M, b)
+        };
+        if !(1..=VERIFY_M).contains(&k) {
+            return Err(format!("검증 수락 길이 오류: {k}"));
+        }
+        self.exec
+            .commit_accepted(k)
+            .map_err(|e| format!("Qwen4 GDN 수락 커밋 실패: {e}"))?;
+        dr.stage_taps_from_exec()
+            .map_err(|e| format!("Qwen4 드래프터 수락 탭 복사 실패: {e}"))?;
+        dr.upload_round(bonus, pos + k, pos, k)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
+        dr.ctx_run(true)
+            .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
+        st.seq.truncate(pos);
+        st.seq.extend_from_slice(&window[..k]);
+        st.seq.push(bonus);
+        for j in 0..k {
+            st.note_context_token(window[j]);
+        }
+        st.committed = pos + k;
+        st.root = bonus;
+        st.ctx_pending = 0;
+        st.ctx_sync_pos = pos + k;
+        let acc = (k - 1) as u32;
+        st.note_spec_round(acc, k);
+        Ok(Some((
+            CommittedWindow {
+                tokens: window[..k].to_vec(),
+                accepted_draft_tokens: acc,
+                proposed_draft_tokens: (VERIFY_M - 1) as u32,
+            },
+            acc,
+        )))
     }
 
     /// AR 중 누적된 타깃 탭 행을 드래프터 컨텍스트에 반영한다.
@@ -681,6 +963,26 @@ impl Qwen4GpuRuntime {
 
     /// 요청 종료/취소 시 스트림을 동기화하고 KV/GDN/PLE/QSA/드래프터 상태를 초기화한다.
     pub fn end_request(&mut self) {
+        if self.spec_log {
+            if let Some(st) = &self.req {
+                let avg = if st.log_spec_rounds > 0 {
+                    st.log_acc as f64 / st.log_spec_rounds as f64
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[qwen4-spec] tokens={} rounds={} spec={} ar={} acc={} prop={} avg_acc={:.3} committed={}",
+                    st.log_tokens,
+                    st.log_rounds,
+                    st.log_spec_rounds,
+                    st.log_ar_rounds,
+                    st.log_acc,
+                    st.log_prop,
+                    avg,
+                    st.committed
+                );
+            }
+        }
         self.req = None;
         let _ = self.bind_ctx();
         if let Err(e) = self.exec.synchronize() {
@@ -699,6 +1001,39 @@ impl Qwen4GpuRuntime {
 
 /// `VOCAB` 재노출(샘플링 경로 검증용).
 const VOCAB: usize = 248_320;
+
+/// T>0 고속 경로에서 GPU가 추출할 상위 K. 조건 미충족이면 None(정확 AR 폴백).
+fn topk_k_for(cfg: &SamplerConfig) -> Option<usize> {
+    if cfg.is_greedy() {
+        return None;
+    }
+    if cfg.top_k > 0 {
+        if cfg.top_k > 128 {
+            return None;
+        }
+        Some(((cfg.top_k as usize).max(64)).min(128))
+    } else {
+        let apply_top_p = cfg.top_p.is_finite() && cfg.top_p > 0.0 && cfg.top_p < 1.0;
+        let apply_min_p = cfg.min_p.is_finite() && cfg.min_p > 0.0;
+        if apply_top_p || apply_min_p { Some(256) } else { None }
+    }
+}
+
+/// GPU 상위-K 추출 결과를 ds-core 희소 필터로 변환한다.
+fn sparse_from_topk(
+    row: &ds_cuda::qwen4_sampling::TopkRow,
+    cfg: &SamplerConfig,
+) -> Result<SparseDist, SparseDistError> {
+    let temp = cfg.temperature as f64;
+    let total = if row.lse_scaled.is_finite() && row.max_logit.is_finite() && temp > 0.0 {
+        let max_scaled = row.max_logit as f64 / temp;
+        let t = ((row.lse_scaled as f64) - max_scaled).exp();
+        if t.is_finite() && t > 0.0 { Some(t) } else { None }
+    } else {
+        None
+    };
+    filtered_probs_sparse(&row.cands, cfg, total)
+}
 
 /// 런타임 ctx 결정: `DS_QWEN4_CTX` 우선, 없으면 요청 상한과 262,144 중 작은 값.
 pub fn qwen4_ctx_from(requested_max_context: usize) -> usize {

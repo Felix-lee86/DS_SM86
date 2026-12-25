@@ -81,7 +81,7 @@ pub(crate) struct Bufs8 {
     ple_gated: u64,
     hfin: u64,
     hrot: u64,
-    logits: u64,
+    pub(crate) logits: u64,
     part_val: u64,
     part_idx: u64,
     next_tok: u64,
@@ -93,7 +93,7 @@ pub(crate) struct Bufs8 {
 }
 
 pub(crate) struct VerifyState<'d> {
-    b: Bufs8,
+    pub(crate) b: Bufs8,
     graphs: RefCell<HashMap<usize, CudaGraphExec<'d>>>,
     pinned: RefCell<Vec<PinnedBuf<'d>>>,
     pin_events: Vec<CudaEvent<'d>>,

@@ -37,8 +37,9 @@ pub use lego_kv::{
 };
 pub use meta::PackHeader;
 pub use sampler::{
-    filtered_probs_f32, sample_logits, Sampler, SamplerConfig, SamplerRng, SpeculativeVerifier,
-    VerifyResult,
+    filtered_probs_f32, filtered_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
+    SparseRejection, Sampler, SamplerConfig, SamplerRng, SparseDist, SparseDistError,
+    SpeculativeVerifier, VerifyResult,
 };
 pub use chat_template::{
     eot_is_invalid_turn_end, last_message_recipient, ChannelDelta, MuseGlimmerOutputParser,

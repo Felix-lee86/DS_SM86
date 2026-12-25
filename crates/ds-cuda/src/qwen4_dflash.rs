@@ -587,6 +587,11 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         Ok(Drafts(d))
     }
 
+    /// T>0 드래프트 분포용: 방금 `draft_run`이 계산한 7행 로짓에서 상위 `k` 후보·통계를 추출한다.
+    pub fn draft_topk(&self, k: usize, inv_temp: f32) -> Result<Vec<crate::qwen4_sampling::TopkRow>, String> {
+        self.ex.extract_topk_from(self.b.logits, 7, k, inv_temp)
+    }
+
     /// 프리필 청크: 스테이징 행 `rows`개(위치 `pos0..`)를 컨텍스트로 기록한다(그래프 한 번 + 동기화).
     pub fn ctx_prefill(&self, pos0: usize, rows: usize, use_graph: bool) -> Result<(), String> {
         self.upload_meta(0, pos0, rows, 0)?;
