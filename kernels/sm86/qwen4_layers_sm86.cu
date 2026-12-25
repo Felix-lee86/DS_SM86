@@ -417,7 +417,7 @@ qwen4_hc_down_reduce_mid_f32(const float* __restrict__ part, const __half* __res
   acc.y *= __half2float(__ldg(s_row + col + 1));
   acc.z *= __half2float(__ldg(s_row + col + 2));
   acc.w *= __half2float(__ldg(s_row + col + 3));
-  float4 v = q4c_h128_out(acc, osign, col, lane);
+  float4 v = q4c_h128_out(acc, osign, warp * 128, lane);
   sm[col + 0] = q4c_silu(v.x / 4.0f);
   sm[col + 1] = q4c_silu(v.y / 4.0f);
   sm[col + 2] = q4c_silu(v.z / 4.0f);
