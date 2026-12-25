@@ -899,3 +899,399 @@ qwen4_attn_qsa_gqa_f16_tc_part(const float* __restrict__ q_in, const __half* __r
                                float* __restrict__ part_acc) {
   q4q_gqa_tc_body<true>(q_in, kq, nullptr, vq, nullptr, meta, sel, part_ml, part_acc);
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase B: M≤16 트리 검증창 QSA 인덱서 + GQA-8Q Tensor Core 어텐션 + 커밋
+// (과거 0..pos-1 정규 KV/QSA + 현재 트리 조상 anc_mask[row] 임시 16행 KV 동시 Attend, 롤백 오염 0%)
+// ═════════════════════════════════════════════════════════════════════════════
+
+// 1) 트리 QSA prep: qidx[row][4][128](RoPE pos0+depth[row]), 원시 키는 tmp_idxk[row][128]에 저장(정규 idxk 무오염).
+// grid = (5, M), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_qsa_prep_tree_f32(const float* __restrict__ idx_proj, const uint16_t* __restrict__ q_norm,
+                        const int* __restrict__ tmeta, float* __restrict__ qidx, float* __restrict__ tmp_idxk) {
+  __shared__ float sx[128];
+  __shared__ float red[4];
+  const int b = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
+  const int pos = tmeta[0] + tmeta[18 + row];
+  idx_proj += (size_t)row * 640;
+  if (b < 4) {
+    const float x = idx_proj[b * 128 + t];
+    const float ss = q4c_block_sum<128>(x * x, red);
+    const float inv = 1.0f / sqrtf(ss / 128.0f + Q4Q_EPS);
+    sx[t] = x * inv * (1.0f + q4c_bf16(q_norm, t));
+    __syncthreads();
+    q4q_rope64(sx, pos, t);
+    __syncthreads();
+    qidx[((size_t)row * 4 + b) * 128 + t] = sx[t];
+  } else {
+    tmp_idxk[(size_t)row * 128 + t] = idx_proj[512 + t];
+  }
+}
+
+// 2) 트리 QSA 점수(FP16): 과거 완전 블록 nvis = pos0 >> 2에 대해 점수 산출(pos0 + depth + 1 > 2051일 때만).
+// grid = (min(128, ceil(max_blocks/64)), M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_qsa_score_tree_f16(const float* __restrict__ qidx, const __half* __restrict__ blkk,
+                         const int* __restrict__ tmeta, uint16_t* __restrict__ scores, int stride) {
+  __shared__ float sq[512];
+  const int row = blockIdx.y;
+  const int pos0 = tmeta[0];
+  const int p = pos0 + tmeta[18 + row];
+  if (p + 1 <= Q4Q_DENSE_MAX) return;
+  const int nvis = pos0 >> 2;
+  if ((int)blockIdx.x * 64 >= nvis) return;
+  for (int i = threadIdx.x; i < 512; i += 256) sq[i] = qidx[(size_t)row * 512 + i];
+  __syncthreads();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float4 qv[4];
+#pragma unroll
+  for (int h = 0; h < 4; ++h) qv[h] = *reinterpret_cast<const float4*>(&sq[h * 128 + lane * 4]);
+  const float scale = 1.0f / sqrtf(128.0f);
+  const int step = (int)gridDim.x * 64;
+  for (int base = (int)blockIdx.x * 64; base < nvis; base += step) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int b = base + warp + 8 * i;
+      if (b >= nvis) break;
+      const uint2 kh2 = __ldg(reinterpret_cast<const uint2*>(blkk + (size_t)b * 128 + lane * 4));
+      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.x));
+      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.y));
+      float d[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) d[h] = fmaf(qv[h].w, k1.y, fmaf(qv[h].z, k1.x, fmaf(qv[h].y, k0.y, qv[h].x * k0.x)));
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) d[h] += __shfl_xor_sync(0xffffffffu, d[h], o);
+      }
+      if (lane == 0) {
+        const float s = (fmaxf(d[0], 0.f) + fmaxf(d[1], 0.f) + fmaxf(d[2], 0.f) + fmaxf(d[3], 0.f)) * scale;
+        const __half hval = __float2half_rn(s);
+        scores[(size_t)row * stride + b] = *reinterpret_cast<const uint16_t*>(&hval);
+      }
+    }
+  }
+}
+
+// 3) 트리 QSA Top-512 선택(FP16, 과거 nvis = pos0 >> 2 블록 중 상위 min(512, nvis)). grid = M, block = 1024.
+extern "C" __global__ void __launch_bounds__(1024)
+qwen4_qsa_select_tree_f16(const uint16_t* __restrict__ scores, const int* __restrict__ tmeta,
+                          int* __restrict__ sel, int stride) {
+  __shared__ int hist[4][256];
+  __shared__ uint32_t s_want, s_mask;
+  __shared__ int s_krem;
+  __shared__ int s_scan[32];
+  const int row = blockIdx.x, t = threadIdx.x, bank = (t >> 5) & 3;
+  const int pos0 = tmeta[0];
+  const int p = pos0 + tmeta[18 + row];
+  if (p + 1 <= Q4Q_DENSE_MAX) return;
+  const int nvis = pos0 >> 2;
+  int* out = sel + (size_t)row * Q4Q_TOPK;
+  if (nvis <= Q4Q_TOPK) {
+    if (t < nvis) out[t] = t;
+    return;
+  }
+  const uint16_t* sc = scores + (size_t)row * stride;
+  if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
+  __syncthreads();
+  for (int shift = 8; shift >= 0; shift -= 8) {
+    hist[t >> 8][t & 255] = 0;
+    __syncthreads();
+    const uint32_t want = s_want, mask = s_mask;
+    for (int i = t; i < nvis; i += 1024) {
+      const uint32_t k = q4q_okey16(__ldg(sc + i));
+      if ((k & mask) == want) {
+        const uint32_t b = (k >> shift) & 255u;
+        if (shift == 0 || b != 0u) atomicAdd(&hist[bank][b], 1);
+      }
+    }
+    __syncthreads();
+    if (t < 256) hist[0][t] += hist[1][t] + hist[2][t] + hist[3][t];
+    __syncthreads();
+    if (t == 0) {
+      if (shift == 8) {
+        int nz = 0;
+        for (int i = 1; i < 256; ++i) nz += hist[0][i];
+        hist[0][0] = nvis - nz;
+      }
+      int cum = 0, d = 255;
+      const int krem = s_krem;
+      for (; d > 0; --d) {
+        if (cum + hist[0][d] >= krem) break;
+        cum += hist[0][d];
+      }
+      s_krem = krem - cum;
+      s_want = want | ((uint32_t)d << shift);
+      s_mask = mask | (0xFFu << shift);
+    }
+    __syncthreads();
+  }
+  const uint32_t T = s_want;
+  const int r = s_krem;
+  const int S = (nvis + 1023) / 1024;
+  const int lo = t * S, hi = min(nvis, lo + S);
+  int gtc = 0, eqc = 0;
+  for (int i = lo; i < hi; ++i) {
+    const uint32_t k = q4q_okey16(__ldg(sc + i));
+    gtc += (k > T);
+    eqc += (k == T);
+  }
+  const int gt_pre = q4q_excl_scan(gtc, s_scan);
+  const int eq_pre = q4q_excl_scan(eqc, s_scan);
+  int w = gt_pre + min(eq_pre, r);
+  int rank = eq_pre;
+  for (int i = lo; i < hi; ++i) {
+    const uint32_t k = q4q_okey16(__ldg(sc + i));
+    if (k > T) out[w++] = i;
+    else if (k == T) { if (rank < r) out[w++] = i; ++rank; }
+  }
+}
+
+// 4) 트리 GQA-8Q Tensor Core Split-KV 어텐션: 과거(정규 KV / QSA sel) + 트리 조상(tmp KV, anc_mask[row]).
+// grid = (2, M, Q4Q_SPLIT), block = 128. merge는 기존 qwen4_attn_qsa_gqa_merge_f32 (grid=(16, M)) 그대로 재사용.
+template <bool FP16_KV>
+__device__ __forceinline__ void q4q_gqa_tc_tree_body(const float* __restrict__ q_in,
+                                                     const void* __restrict__ kq_v, const float* __restrict__ ks,
+                                                     const void* __restrict__ vq_v, const float* __restrict__ vs,
+                                                     const void* __restrict__ tkq_v, const float* __restrict__ tks,
+                                                     const void* __restrict__ tvq_v, const float* __restrict__ tvs,
+                                                     const int* __restrict__ tmeta, const int* __restrict__ sel,
+                                                     float* __restrict__ part_ml, float* __restrict__ part_acc) {
+  __shared__ __align__(16) uint16_t sQ[8][264];
+  __shared__ __align__(16) uint16_t sK[16][264];
+  __shared__ __align__(16) uint16_t sVT[256][20];
+  __shared__ __align__(16) uint16_t sP[8][20];
+  __shared__ float sS[4][16][8];
+  __shared__ float sM[8], sL[8], sAlpha[8];
+  __shared__ int s_anc[16];
+  const int kh = blockIdx.x, row = blockIdx.y, sp = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  const int pos0 = tmeta[0];
+  const int dep = tmeta[18 + row];
+  const unsigned int amask = (unsigned int)tmeta[34 + row];
+  const int n_anc = __popc(amask);
+  if (tid < 16 && ((amask >> tid) & 1u)) {
+    s_anc[__popc(amask & ((1u << tid) - 1u))] = tid;
+  }
+  const bool sparse = (pos0 + dep + 1) > Q4Q_DENSE_MAX;
+  const int nb_past = pos0 >> 2;
+  const int n_sel_blk = min(Q4Q_TOPK, nb_past);
+  const int n_past_sel = sparse ? (n_sel_blk * 4 + (pos0 - nb_past * 4)) : pos0;
+  const int nk = n_past_sel + n_anc;
+  sel += (size_t)row * Q4Q_TOPK;
+
+  const float* qbase = q_in + (size_t)row * 4096 + (size_t)(kh * 8) * 256;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = tid + i * 128;
+    const int h = idx >> 6, d4 = (idx & 63) * 4;
+    const float4 qv = __ldg(reinterpret_cast<const float4*>(qbase + h * 256 + d4));
+    const __half2 h0 = __floats2half2_rn(qv.x, qv.y);
+    const __half2 h1 = __floats2half2_rn(qv.z, qv.w);
+    *reinterpret_cast<uint2*>(&sQ[h][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+  }
+  if (tid < 8) { sM[tid] = -INFINITY; sL[tid] = 0.f; }
+  __syncthreads();
+
+  float acc[4][4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) { acc[r][0] = 0.f; acc[r][1] = 0.f; acc[r][2] = 0.f; acc[r][3] = 0.f; }
+
+  const int8_t* kq8 = reinterpret_cast<const int8_t*>(kq_v);
+  const int8_t* vq8 = reinterpret_cast<const int8_t*>(vq_v);
+  const __half* kq16 = reinterpret_cast<const __half*>(kq_v);
+  const __half* vq16 = reinterpret_cast<const __half*>(vq_v);
+  const int8_t* tkq8 = reinterpret_cast<const int8_t*>(tkq_v);
+  const int8_t* tvq8 = reinterpret_cast<const int8_t*>(tvq_v);
+  const __half* tkq16 = reinterpret_cast<const __half*>(tkq_v);
+  const __half* tvq16 = reinterpret_cast<const __half*>(tvq_v);
+
+  for (int j0 = sp * 16; j0 < nk; j0 += Q4Q_SPLIT * 16) {
+    const int cnt = min(16, nk - j0);
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * 128;
+      const int ti = idx >> 5;
+      const int l = idx & 31;
+      const int d0 = l * 8;
+      if (ti < cnt) {
+        const int j = j0 + ti;
+        const bool is_tree = (j >= n_past_sel);
+        const int tk = is_tree
+                           ? s_anc[j - n_past_sel]
+                           : (sparse
+                                  ? ((j < n_sel_blk * 4) ? ((__ldg(sel + (j >> 2)) << 2) + (j & 3)) : (nb_past * 4 + (j - n_sel_blk * 4)))
+                                  : j);
+        const size_t tk_h = (size_t)tk * 2 + kh;
+        const size_t row_off = tk_h * 256 + d0;
+        if constexpr (FP16_KV) {
+          const uint4 kb = __ldg(reinterpret_cast<const uint4*>((is_tree ? tkq16 : kq16) + row_off));
+          const uint4 vb = __ldg(reinterpret_cast<const uint4*>((is_tree ? tvq16 : vq16) + row_off));
+          *reinterpret_cast<uint4*>(&sK[ti][d0]) = kb;
+          const uint16_t* vh = reinterpret_cast<const uint16_t*>(&vb);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = vh[q];
+        } else {
+          const uint2 kb = __ldg(reinterpret_cast<const uint2*>((is_tree ? tkq8 : kq8) + row_off));
+          const uint2 vb = __ldg(reinterpret_cast<const uint2*>((is_tree ? tvq8 : vq8) + row_off));
+          const float ksc = __ldg((is_tree ? tks : ks) + tk_h * 8 + (l >> 2));
+          const float vsc = __ldg((is_tree ? tvs : vs) + tk_h * 8 + (l >> 2));
+          __half2 kh2[4];
+          uint16_t vh[8];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const uint32_t wk = q < 2 ? kb.x : kb.y;
+            const uint32_t wv = q < 2 ? vb.x : vb.y;
+            const int sh = (q & 1) * 16;
+            const float k0 = (float)(int8_t)((wk >> sh) & 0xFFu) * ksc;
+            const float k1 = (float)(int8_t)((wk >> (sh + 8)) & 0xFFu) * ksc;
+            kh2[q] = __floats2half2_rn(k0, k1);
+            const float v0 = (float)(int8_t)((wv >> sh) & 0xFFu) * vsc;
+            const float v1 = (float)(int8_t)((wv >> (sh + 8)) & 0xFFu) * vsc;
+            const __half2 h2 = __floats2half2_rn(v0, v1);
+            const uint32_t u = *reinterpret_cast<const uint32_t*>(&h2);
+            vh[2 * q] = (uint16_t)(u & 0xFFFFu);
+            vh[2 * q + 1] = (uint16_t)(u >> 16);
+          }
+          *reinterpret_cast<uint4*>(&sK[ti][d0]) = *reinterpret_cast<const uint4*>(kh2);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = vh[q];
+        }
+      } else {
+        *reinterpret_cast<uint4*>(&sK[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = 0u;
+      }
+    }
+    __syncthreads();
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k16 = 0; k16 < 4; ++k16) {
+      const int d0 = warp * 64 + k16 * 16;
+      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sK[g][d0 + 2 * t]);
+      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sK[g + 8][d0 + 2 * t]);
+      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sK[g][d0 + 2 * t + 8]);
+      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sK[g + 8][d0 + 2 * t + 8]);
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sQ[g][d0 + 2 * t]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sQ[g][d0 + 2 * t + 8]);
+      q4q_mma16(sc, a0, a1, a2, a3, b0, b1);
+    }
+    sS[warp][g][2 * t] = sc[0]; sS[warp][g][2 * t + 1] = sc[1];
+    sS[warp][g + 8][2 * t] = sc[2]; sS[warp][g + 8][2 * t + 1] = sc[3];
+    __syncthreads();
+    if (tid < 8) {
+      const int h = tid;
+      float mx = sM[h];
+#pragma unroll
+      for (int ti = 0; ti < 16; ++ti) {
+        const float v = (ti < cnt) ? (sS[0][ti][h] + sS[1][ti][h] + sS[2][ti][h] + sS[3][ti][h]) * 0.0625f : -INFINITY;
+        sS[0][ti][h] = v;
+        mx = fmaxf(mx, v);
+      }
+      const float a = (sM[h] == -INFINITY) ? 0.f : expf(sM[h] - mx);
+      float ls = sL[h] * a;
+#pragma unroll
+      for (int ti = 0; ti < 16; ++ti) {
+        const float pr = (ti < cnt) ? expf(sS[0][ti][h] - mx) : 0.f;
+        ls += pr;
+        const __half hp = __float2half_rn(pr);
+        sP[h][ti] = *reinterpret_cast<const uint16_t*>(&hp);
+      }
+      sM[h] = mx; sL[h] = ls; sAlpha[h] = a;
+    }
+    __syncthreads();
+    const float a0_s = sAlpha[2 * t], a1_s = sAlpha[2 * t + 1];
+    const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[g][2 * t]);
+    const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sP[g][2 * t + 8]);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      acc[r][0] *= a0_s; acc[r][1] *= a1_s; acc[r][2] *= a0_s; acc[r][3] *= a1_s;
+      const int db = warp * 64 + r * 16;
+      const uint32_t va0 = *reinterpret_cast<const uint32_t*>(&sVT[db + g][2 * t]);
+      const uint32_t va1 = *reinterpret_cast<const uint32_t*>(&sVT[db + g + 8][2 * t]);
+      const uint32_t va2 = *reinterpret_cast<const uint32_t*>(&sVT[db + g][2 * t + 8]);
+      const uint32_t va3 = *reinterpret_cast<const uint32_t*>(&sVT[db + g + 8][2 * t + 8]);
+      q4q_mma16(acc[r], va0, va1, va2, va3, pb0, pb1);
+    }
+    __syncthreads();
+  }
+  if (tid < 8) {
+    const size_t slot = ((size_t)row * 16 + (kh * 8 + tid)) * Q4Q_SPLIT + sp;
+    part_ml[slot * 2] = sM[tid];
+    part_ml[slot * 2 + 1] = sL[tid];
+  }
+  const int h0 = kh * 8 + 2 * t, h1 = h0 + 1;
+  const size_t s0 = ((size_t)row * 16 + h0) * Q4Q_SPLIT + sp;
+  const size_t s1 = ((size_t)row * 16 + h1) * Q4Q_SPLIT + sp;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int db = warp * 64 + r * 16;
+    part_acc[s0 * 256 + db + g] = acc[r][0];
+    part_acc[s1 * 256 + db + g] = acc[r][1];
+    part_acc[s0 * 256 + db + g + 8] = acc[r][2];
+    part_acc[s1 * 256 + db + g + 8] = acc[r][3];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_i8_tc_tree_part(const float* __restrict__ q_in,
+                                   const int8_t* __restrict__ kq, const float* __restrict__ ks,
+                                   const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                                   const int8_t* __restrict__ tkq, const float* __restrict__ tks,
+                                   const int8_t* __restrict__ tvq, const float* __restrict__ tvs,
+                                   const int* __restrict__ tmeta, const int* __restrict__ sel,
+                                   float* __restrict__ part_ml, float* __restrict__ part_acc) {
+  q4q_gqa_tc_tree_body<false>(q_in, kq, ks, vq, vs, tkq, tks, tvq, tvs, tmeta, sel, part_ml, part_acc);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_f16_tc_tree_part(const float* __restrict__ q_in,
+                                    const __half* __restrict__ kq, const __half* __restrict__ vq,
+                                    const __half* __restrict__ tkq, const __half* __restrict__ tvq,
+                                    const int* __restrict__ tmeta, const int* __restrict__ sel,
+                                    float* __restrict__ part_ml, float* __restrict__ part_acc) {
+  q4q_gqa_tc_tree_body<true>(q_in, kq, nullptr, vq, nullptr, tkq, nullptr, tvq, nullptr, tmeta, sel, part_ml, part_acc);
+}
+
+// 5) 트리 QSA 커밋: 수락 경로 path[0..kacc]의 tmp_idxk → 정규 idxk 복사 + 완성된 4토큰 블록 blkk 갱신.
+// grid = n_attn, block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_qsa_commit_tree_f32(const float* __restrict__ tmp_idxk_all, float* __restrict__ idxk_all,
+                          const uint64_t* __restrict__ k_norm_ptrs, __half* __restrict__ blkk_all,
+                          const int* __restrict__ pmeta, int max_blocks) {
+  __shared__ float sx[128];
+  __shared__ float red[4];
+  const int ai = blockIdx.x, t = threadIdx.x;
+  const int pos0 = pmeta[0];
+  const int kacc = pmeta[1];
+  const float* tmp = tmp_idxk_all + (size_t)ai * 16 * 128;
+  float* idxk = idxk_all + (size_t)ai * Q4Q_IKC_RING * 128;
+  const uint16_t* k_norm = reinterpret_cast<const uint16_t*>(k_norm_ptrs[ai]);
+  __half* blkk = blkk_all + (size_t)ai * max_blocks * 128;
+  for (int d = 0; d < kacc; ++d) {
+    const int pos = pos0 + d;
+    const int node = pmeta[2 + d];
+    idxk[(size_t)(pos & Q4Q_IKC_MASK) * 128 + t] = tmp[(size_t)node * 128 + t];
+  }
+  __syncthreads();
+  for (int d = 0; d < kacc; ++d) {
+    const int pos = pos0 + d;
+    if ((pos & 3) == 3) {
+      const int b = pos >> 2;
+      float m = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) m += idxk[(size_t)((4 * b + j) & Q4Q_IKC_MASK) * 128 + t];
+      m /= 4.0f;
+      const float ss = q4c_block_sum<128>(m * m, red);
+      const float inv = 1.0f / sqrtf(ss / 128.0f + Q4Q_EPS);
+      sx[t] = m * inv * (1.0f + q4c_bf16(k_norm, t));
+      __syncthreads();
+      q4q_rope64(sx, 4 * b, t);
+      __syncthreads();
+      blkk[(size_t)b * 128 + t] = __float2half(sx[t]);
+      __syncthreads();
+    }
+  }
+}

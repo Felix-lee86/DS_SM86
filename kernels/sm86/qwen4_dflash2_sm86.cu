@@ -745,3 +745,126 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_dflash2_gemv_tc_kw2(cons
 extern "C" __global__ void __launch_bounds__(128) qwen4_dflash2_gemv_tc_kw4(const __grid_constant__ Q4DMats P) {
   q4d_gemv_tc_body<4>(P);
 }
+
+// ───────────────────────────── Phase B: Best-First 16노드 확률-최적 트리 생성 ─────────────────────────────
+// `draft_run`이 이미 계산한 `cval[7][16]`, `cidx[7][16]`, `hp[7][256]` + `pred/succ` 코드북으로
+// 추가 드래프트 호출 0회(0.00 ms)에 16노드 Best-First 트리를 구축한다(Basalt DDTree 원리, edge_scale=0.6).
+// 출력 `out_tree[64]`: [0..16)=tok, [16..32)=parent(-1 for root), [32..48)=depth(0..7), [48..64)=anc_mask(u32).
+// grid = 1, block = 512 (16워프: 워프 k가 후보 k의 pred·hp·succ 전이 내적을 병렬 계산).
+extern "C" __global__ void __launch_bounds__(512)
+qwen4_dflash2_build_tree16_f32(const float* __restrict__ cval, const int* __restrict__ cidx,
+                               const float* __restrict__ hp, const uint16_t* __restrict__ pred,
+                               const uint16_t* __restrict__ succ, const int* __restrict__ meta,
+                               float edge_scale, int* __restrict__ out_tree) {
+  __shared__ float s_sc[Q4D_TOPK];
+  __shared__ int s_tok[16], s_par[16], s_dep[16];
+  __shared__ unsigned int s_anc[16];
+  __shared__ float s_lp[16];
+  __shared__ int p_par[128], p_tok[128], p_dep[128];
+  __shared__ float p_lp[128];
+  __shared__ int s_pcnt, s_cur_tok, s_cur_dep;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  if (tid == 0) {
+    s_tok[0] = meta[3];
+    s_par[0] = -1;
+    s_dep[0] = 0;
+    s_anc[0] = 1u;
+    s_lp[0] = 0.0f;
+    s_pcnt = 0;
+    s_cur_tok = meta[3];
+    s_cur_dep = 0;
+  }
+  __syncthreads();
+  for (int step = 0; step < 16; ++step) {
+    if (step > 0) {
+      if (tid == 0) {
+        int best = -1;
+        float blp = -INFINITY;
+        const int n = s_pcnt;
+        for (int i = 0; i < n; ++i) {
+          if (p_lp[i] > blp) {
+            blp = p_lp[i];
+            best = i;
+          }
+        }
+        if (best >= 0) {
+          const int par = p_par[best];
+          const int tok = p_tok[best];
+          const int dep = p_dep[best];
+          s_tok[step] = tok;
+          s_par[step] = par;
+          s_dep[step] = dep;
+          s_anc[step] = s_anc[par] | (1u << step);
+          s_lp[step] = blp;
+          p_lp[best] = -INFINITY;
+          s_cur_tok = tok;
+          s_cur_dep = dep;
+        } else {
+          // 폴백: 풀 고갈 시 루트 1등 후보 반복(실제 자연어에서는 발생하지 않음)
+          s_tok[step] = cidx[0];
+          s_par[step] = 0;
+          s_dep[step] = 1;
+          s_anc[step] = 1u | (1u << step);
+          s_lp[step] = -100.0f;
+          s_cur_tok = s_tok[step];
+          s_cur_dep = 7;
+        }
+      }
+      __syncthreads();
+    }
+    if (step == 15) break;
+    const int dep = s_cur_dep;
+    if (dep >= 7) continue;
+    const int prev = s_cur_tok;
+    const int cand = cidx[dep * Q4D_TOPK + warp];
+    const uint16_t* pr = pred + (size_t)prev * Q4D_RANK;
+    const uint16_t* sr = succ + (size_t)cand * Q4D_RANK;
+    float v = 0.f;
+    for (int i = lane; i < Q4D_RANK; i += 32) {
+      const float ph = __fmul_rn(q4c_bf16(pr, i), hp[dep * Q4D_RANK + i]);
+      v = __fmaf_rn(ph, q4c_bf16(sr, i), v);
+    }
+    v = q4c_warp_sum(v);
+    if (lane == 0) s_sc[warp] = (cval[dep * Q4D_TOPK + warp] + v) * edge_scale;
+    __syncthreads();
+    if (tid == 0) {
+      float mx = s_sc[0];
+      for (int k = 1; k < Q4D_TOPK; ++k) mx = fmaxf(mx, s_sc[k]);
+      float sum = 0.f;
+      for (int k = 0; k < Q4D_TOPK; ++k) sum += expf(s_sc[k] - mx);
+      const float lse = mx + logf(fmaxf(sum, 1e-30f));
+      const float base_lp = s_lp[step];
+      const int k_exp = (dep == 0) ? 6 : 4;
+      unsigned int used = 0u;
+      for (int r = 0; r < k_exp; ++r) {
+        int bk = -1;
+        float bs = -INFINITY;
+        for (int k = 0; k < Q4D_TOPK; ++k) {
+          if (!((used >> k) & 1u) && s_sc[k] > bs) {
+            bs = s_sc[k];
+            bk = k;
+          }
+        }
+        if (bk < 0) break;
+        used |= (1u << bk);
+        const float lp = bs - lse;
+        if (r > 0 && lp < -8.0f) break;  // 확률 < 3e-4 가지치기
+        const int idx = s_pcnt;
+        if (idx < 128) {
+          p_par[idx] = step;
+          p_tok[idx] = cidx[dep * Q4D_TOPK + bk];
+          p_dep[idx] = dep + 1;
+          p_lp[idx] = base_lp + lp;
+          s_pcnt = idx + 1;
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (tid < 16) {
+    out_tree[tid] = s_tok[tid];
+    out_tree[16 + tid] = s_par[tid];
+    out_tree[32 + tid] = s_dep[tid];
+    out_tree[48 + tid] = (int)s_anc[tid];
+  }
+}
