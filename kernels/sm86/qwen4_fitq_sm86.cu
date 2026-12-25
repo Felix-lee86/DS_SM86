@@ -82,13 +82,12 @@ __device__ __forceinline__ uint32_t q4_tc_u8pair_f16(uint32_t w, uint32_t sel) {
 }
 
 // M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부:
-//  - Q4_TC_LO     = 1 (Dense/HC/BF16/lm_head: hi+lo 2× mma로 라우터·HC·로짓 정밀도 100% 보존)
-//  - Q4_TC_LO_MOE = 0 (3.20 bpw MoE 전문가만 hi-only: 실측 cos 0.9999999873, Top-10 8/8, 롤백 16/16 PASS)
+//  - Q4_TC_LO / Q4_TC_LO_MOE = 1 기본 (전부 hi+lo 2× mma: 40층 MoE 라우팅·AR==Spec 100% 무손실 보장).
 #ifndef Q4_TC_LO
 #define Q4_TC_LO 1
 #endif
 #ifndef Q4_TC_LO_MOE
-#define Q4_TC_LO_MOE 0
+#define Q4_TC_LO_MOE 1
 #endif
 
 // f32 4개 → f16 hi(2 regs)만 변환(3.2 bpw / plain8 / BF16 가중치 정밀도 대비 FP16 활성 10비트 가수 충분).
