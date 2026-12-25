@@ -2865,26 +2865,19 @@ __device__ __forceinline__ void q4p_scan_body(const float* __restrict__ x_rot, c
   __syncthreads();
   if (tid < M) {
     const int m = tid;
-    float vals[32];
-    int idxs[32];
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-#pragma unroll
-      for (int gg = 0; gg < 8; ++gg) {
-        vals[w * 8 + gg] = s_bv[w][m][gg];
-        idxs[w * 8 + gg] = s_bi[w][m][gg];
-      }
-    }
     for (int k = 0; k < Q4P_SEEDS_PER_CTA; ++k) {
-      int best = 0;
-      float bv = vals[0];
-      for (int i = 1; i < 32; ++i) {
-        if (vals[i] > bv) { bv = vals[i]; best = i; }
+      int bw = 0, bg = 0;
+      float bv = -INFINITY;
+      for (int w = 0; w < 4; ++w) {
+        for (int gg = 0; gg < 8; ++gg) {
+          const float v = s_bv[w][m][gg];
+          if (v > bv) { bv = v; bw = w; bg = gg; }
+        }
       }
       const size_t o = (size_t)m * (Q4P_CTAS * Q4P_SEEDS_PER_CTA) + (size_t)blockIdx.x * Q4P_SEEDS_PER_CTA + k;
       seed_val[o] = bv;
-      seed_idx[o] = idxs[best];
-      vals[best] = -INFINITY;
+      seed_idx[o] = s_bi[bw][m][bg];
+      s_bv[bw][m][bg] = -INFINITY;
     }
   }
 }
@@ -3109,7 +3102,6 @@ qwen4_pruned_surv_topk_f32(const float* __restrict__ surv_val, const int* __rest
                            float* __restrict__ out_val, int* __restrict__ out_idx, float* __restrict__ out_stats) {
   __shared__ float wv[8];
   __shared__ int wi[8], wp[8];
-  __shared__ int s_best_pos;
   __shared__ float s_max;
   const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const int cnt = min(surv_cnt[m], Q4P_MAX_SURV);
@@ -3144,7 +3136,6 @@ qwen4_pruned_surv_topk_f32(const float* __restrict__ surv_val, const int* __rest
         if (wv[w] > cv || (wv[w] == cv && wi[w] < ci)) { cv = wv[w]; ci = wi[w]; cp = wp[w]; }
       }
       picked[r] = cp;
-      s_best_pos = cp;
       if (r == 0) s_max = cv;
       out_val[(size_t)m * K + r] = cv;
       out_idx[(size_t)m * K + r] = ci;
