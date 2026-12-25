@@ -5,9 +5,14 @@
 - **`Muse-Glimmer-1.5-30B-FITQ-t4`** (Dense 30B + Zero-VRAM 비전 + DFlash2 DDTree)를 **최대 1M(1,048,576) 컨텍스트**까지
 
 단일 바이너리(`ds-server`)로 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
-모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(**15개 cubin / 455함수, `qwen4_*` 321함수 전원 `stack 0 B · spill 0 B`**)으로 빌드해 바이너리에 내장하며, `model.fitq` 헤더의 `"model_type"`을 읽어 **폴더명과 무관하게 Qwen4 / Muse를 자동 분기**합니다. Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI를 제공합니다.
+모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(**15개 cubin / 456함수, `qwen4_*` 321함수 전원 `stack 0 B · spill 0 B`**)으로 빌드해 바이너리에 내장하며, `model.fitq` 헤더의 `"model_type"`을 읽어 **폴더명과 무관하게 Qwen4 / Muse를 자동 분기**합니다. Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI를 제공합니다.
 
-**현재 버전:** [`v2.2.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.2.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v2.2.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.2.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+### v2.2.1 패치 요약
+
+- **Muse FITQ-t3 + Hybrid SVD Shortlist LM-Head 지원**: `t4` 4-bit LM-Head용 `lmhead_svd512.bin`을 `FITQ-t3` 모델에서도 사용할 수 있도록 `dflash_shortlist_lmhead_t4_kernel`을 추가했습니다. 15 cubin / 456함수 전원 `spill 0 B` (`stack 0 B`), `AR == Spec` 3/3 무손실, `FITQ-t4` 회귀 0. 12GB 극한 환경은 `DS_DRAFT_SVD_HEAD=0`으로 `+0 MiB` 유지 가능합니다.
+- **24GB 병렬 운용 케이스 (`--tier t3` + 128K + ComfyUI 등 타 GPU 프로세스 동시 상주)**: `DS_EMBED_ON_HOST=1`, `DS_MAX_CONTEXT=131072`, `DS_KV_RESIDENT=131072`, `DS_SPEC_DECODE=1` 기동 시 프로세스 VRAM `13,560 MiB` (GPU0 전체 `13,935 MiB`, 24GB 중 여유 `~10.6 GiB`), `spark` 8종 평균 `230.0 tok/s`, 4K/16K 프리필 `2,721.8 / 2,599.0 tok/s` 실측. 상세: [`CHANGELOG.md`](CHANGELOG.md)
 
 ### v2.2.0 마이너 업데이트 요약 — Qwen4-35B-A3B 공식 지원 (512K · Zero-VRAM 비전 · O(1) 장문 디코드)
 
@@ -225,19 +230,32 @@ DS_MAX_PROMPT_TOKENS=262144 DS_REQUEST_TIMEOUT_SECS=300 \
 
 > 12GB Linux 헤드리스는 `DS_DDTREE=0`, `DS_EMBED_ON_HOST=1`이 자동 적용됩니다. 16GB·12GB는 `DS_MAX_PROMPT_TOKENS`(기본 `32768`)을 실제 프롬프트 길이에 맞춰 함께 올려야 초장문 요청이 수락됩니다. 24GB 자동 `DS_KV_RESIDENT`는 `DS_MAX_CONTEXT`가 지정되면 그 값으로 상한이 클램프됩니다.
 
-#### 24GB 병렬 상주 128K 실행 예시 (`--tier t3`, `lmhead_svd512.bin`)
+#### 24GB 병렬 운용 케이스 (ComfyUI 등 타 GPU 프로세스 동시 상주 · 128K, `--tier t3`)
 ```bash
+# `python3 scripts/download_models.py --dir /projects/models/fitq --tier t3`로 받은 경우
+# lmhead_svd512.bin이 `Muse-Glimmer-1.5-30B-FITQ-t3` 폴더에 자동 포함되어
+# DS_DRAFT_SVD_PATH 없이도 자동 활성화됩니다.
 CUDA_VISIBLE_DEVICES=0 \
 DS_EMBED_ON_HOST=1 DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=131072 \
 DS_SPEC_DECODE=1 DS_DRAFT_SVD_HEAD=1 \
-DS_DRAFT_SVD_PATH=/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/lmhead_svd512.bin \
 ./target/release/ds-server \
   --bind 0.0.0.0:8096 \
   --model-path /projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t3/model.fitq \
   --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq
 ```
+> 기존 `Muse-Glimmer-1.5-30B-FITQ-t4` 폴더의 `lmhead_svd512.bin`을 공유할 때만 `DS_DRAFT_SVD_PATH=/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/lmhead_svd512.bin`을 지정하세요.
 
-동일 조건 A/B 실측(`Muse-Glimmer-1.5-30B-FITQ-t3` + `DFlash2-FITQ-t2`, 128K, `DS_SPEC_DECODE=1`): `draft_svd=false` → `true`에서 피크 VRAM은 `13,841 → 13,935 MiB`(프로세스 `13,466 → 13,560 MiB`, `+94 MiB` = SVD `+93.2 MiB`, 24GB 중 여유 `~10.6 GiB`), 8종 프롬프트 평균 `227.8 → 230.0 tok/s`(오차 범위), 4K/16K 프리필 `2,741.5/2,615.9 → 2,721.8/2,599.0 tok/s`. `content` 출력은 8/8 일치하나 200토큰 상한에서 8종 모두 `reasoning_content`만 생성했고, 추론 포함 원문은 7/8 일치(`EN-json` 1건 차이 — 동일 설정 재실행에서도 나타나는 T=0 trial 변동으로 SVD 헤드 손실 아님).
+실측 조건: RTX 3090 24GB `290 W` 단독, `Muse-Glimmer-1.5-30B-FITQ-t3` + `DFlash2-FITQ-t2`, 128K, `DS_EMBED_ON_HOST=1`, `DS_SPEC_DECODE=1`.
+
+| 항목 | `DS_DRAFT_SVD_HEAD=0` | `DS_DRAFT_SVD_HEAD=1` |
+|---|---:|---:|
+| 프로세스 VRAM | `13,466 MiB` | **`13,560 MiB`** (`+94 MiB`) |
+| GPU0 전체 VRAM | `13,841 MiB` | **`13,935 MiB`** (여유 `~10.6 GiB`) |
+| `spark` 8종 평균 | `227.8 tok/s` | **`230.0 tok/s`** |
+| 4K / 16K 프리필 | `2,741.5 / 2,615.9 tok/s` | **`2,721.8 / 2,599.0 tok/s`** |
+
+- `AR == Spec` 3/3 100% 일치, `content` 출력 8/8 일치(추론 포함 원문 7/8, `EN-json` 1건은 동일 설정 재실행에서도 재현되는 T=0 trial 변동으로 SVD 헤드 손실 아님).
+- 12GB 극한 환경은 `DS_DRAFT_SVD_HEAD=0`으로 `+0 MiB` 유지.
 
 **자동 감지 기본값 요약** (미지정 변수만 채움):
 

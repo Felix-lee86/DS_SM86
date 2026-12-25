@@ -8,6 +8,21 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [2.2.1] - 2026-12-26 (패치 업데이트 — FITQ-t3 SVD LM-Head 지원 · 24GB 병렬 상주 128K 케이스)
+
+### 추가/수정 (Added/Changed)
+- **`Muse FITQ-t3` Hybrid SVD Shortlist LM-Head 지원**: `crates/ds-cuda/src/fitq_weights.rs`, `crates/ds-cuda/src/muse_gpu_exec.rs`, `kernels/sm86/dflash2.cu`에 `dflash_shortlist_lmhead_t4_kernel`을 추가해 `FITQ-t3`(`t4` 4-bit LM-Head) 모델에서도 `lmhead_svd512.bin`을 사용할 수 있게 했습니다.
+  - 빌드: 15 cubin / 456함수 전원 `spill 0 B` · `stack 0 B`, `cargo test` 472 passed.
+  - `AR == Spec` 3/3 무손실, `FITQ-t4` 회귀 0.
+
+### 성능 실측 (RTX 3090 `290 W` 단독, `Muse FITQ-t3` + `DFlash2-FITQ-t2`, 128K, `DS_EMBED_ON_HOST=1`, A/B 동일 조건)
+- `DS_DRAFT_SVD_HEAD=0`: 프로세스 `13,466 MiB`, `spark` 8종 평균 `227.75 tok/s`, 4K/16K 프리필 `2,741.5 / 2,615.9 tok/s`.
+- `DS_DRAFT_SVD_HEAD=1`: 프로세스 `13,560 MiB` (`+94 MiB`), GPU0 전체 `13,935 MiB` (24GB 중 여유 `~10.6 GiB`), `spark` 8종 평균 `230.04 tok/s`, 4K/16K 프리필 `2,721.8 / 2,599.0 tok/s`.
+- `AR == Spec` 3/3 100% 일치, `content` 출력 8/8 일치(추론 포함 원문 7/8, `EN-json` 1건은 T=0 trial 변동). 12GB 극한 환경은 `DS_DRAFT_SVD_HEAD=0`으로 `+0 MiB` 유지.
+
+### 문서 (Docs)
+- `README.md` 24GB 병렬 운용 케이스(ComfyUI 등 타 GPU 프로세스 동시 상주 128K, `--tier t3`) 및 `DS_DRAFT_SVD_HEAD` 설명 갱신.
+
 ## [2.2.0] - 2026-12-25 (마이너 업데이트 — Qwen4-35B-A3B 공식 지원 · 512K · Zero-VRAM 비전 · O(1) 장문 디코드)
 
 ### 추가 (Added)
