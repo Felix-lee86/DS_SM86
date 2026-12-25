@@ -785,6 +785,9 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
         dr.draft_run(true)
             .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        if self.spec_log && st.log_rounds < 2 {
+            self.exec.synchronize()?;
+        }
         let _t_topk = Instant::now();
         let draft_rows = dr
             .draft_topk(k_top, inv_t)
@@ -857,6 +860,9 @@ impl Qwen4GpuRuntime {
                     st.penalties.presence_penalty,
                 )
                 .map_err(|e| format!("Qwen4 GPU 페널티 적용 실패: {e}"))?;
+        }
+        if self.spec_log && st.log_rounds < 2 {
+            self.exec.synchronize()?;
         }
         let _t_topk2 = Instant::now();
         let target_rows = self
