@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ds_core::{
-    filtered_probs_sparse, rejection_verify_step, sample_sparse, CommittedWindow, Sampler as CoreSampler,
-    SamplerConfig, SparseDist, SparseRejection, SparseDistError,
+    filtered_probs_sparse, proposal_probs_sparse, rejection_verify_step, sample_sparse, CommittedWindow,
+    Sampler as CoreSampler, SamplerConfig, SparseDist, SparseDistError, SparseRejection,
 };
 
 use ds_cuda::driver::{CudaDriver, CUcontext};
@@ -794,7 +794,7 @@ impl Qwen4GpuRuntime {
         let mut draft_q: Vec<SparseDist> = Vec::with_capacity(VERIFY_M - 1);
         let mut drafts = [0u32; VERIFY_M - 1];
         for i in 0..(VERIFY_M - 1) {
-            let q = match sparse_from_topk(&draft_rows[i], &cfg) {
+            let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
                 Ok(d) if !d.ids.is_empty() => d,
                 other => {
                     if self.spec_log {
@@ -1054,6 +1054,13 @@ fn debug_topk_row(row: &ds_cuda::qwen4_sampling::TopkRow, cfg: &SamplerConfig) -
         &vals[..vals.len().min(4)],
         uniq
     )
+}
+
+fn sparse_from_topk_proposal(
+    row: &ds_cuda::qwen4_sampling::TopkRow,
+    cfg: &SamplerConfig,
+) -> Result<SparseDist, SparseDistError> {
+    proposal_probs_sparse(&row.cands, cfg)
 }
 
 fn sparse_from_topk(

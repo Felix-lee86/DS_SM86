@@ -37,7 +37,7 @@ pub use lego_kv::{
 };
 pub use meta::PackHeader;
 pub use sampler::{
-    filtered_probs_f32, filtered_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
+    filtered_probs_f32, filtered_probs_sparse, proposal_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
     SparseRejection, Sampler, SamplerConfig, SamplerRng, SparseDist, SparseDistError,
     SpeculativeVerifier, VerifyResult,
 };

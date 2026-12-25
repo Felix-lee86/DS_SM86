@@ -464,7 +464,7 @@ pub fn filtered_probs_sparse(
                 return Err(SparseDistError::NeedFullLogits);
             }
             let cand_sum: f64 = weights[..keep].iter().sum();
-            if total + 1e-6 * total.max(1.0) < cand_sum {
+            if total + 1e-4 * total.max(1.0) < cand_sum {
                 return Err(SparseDistError::NeedFullLogits);
             }
             total
@@ -479,12 +479,105 @@ pub fn filtered_probs_sparse(
         let mut found = None;
         for pos in 0..keep {
             cumulative += weights[pos];
-            if cumulative / kept_sum >= threshold {
+            let ratio = cumulative / kept_sum;
+            if ratio >= threshold {
+                // total_weight가 근사치(f32 LSE)일 때 경계선 뒤집힘을 막는다.
+                if config.top_k == 0 && !apply_min_p && ratio < threshold + 1e-4 {
+                    return Err(SparseDistError::NeedFullLogits);
+                }
                 found = Some(pos + 1);
                 break;
             }
         }
         keep = found.ok_or(SparseDistError::NeedFullLogits)?;
+    }
+    let included_sum: f64 = weights[..keep].iter().sum();
+    if !(included_sum > 0.0 && included_sum.is_finite()) {
+        return Err(SparseDistError::NeedFullLogits);
+    }
+    let mut ids = Vec::with_capacity(keep);
+    let mut probs = Vec::with_capacity(keep);
+    for i in 0..keep {
+        weights[i] /= included_sum;
+        ids.push(cands[i].0);
+        probs.push(weights[i]);
+    }
+    Ok(SparseDist { ids, probs })
+}
+
+/// 드래프트 제안 분포 `q`용 희소 필터: 후보 밖 꼬리가 필터로 잘리지 않아도
+/// 후보 집합 위에서 재정규화한 **유효한 제안 분포**를 만든다.
+///
+/// 거절 샘플링은 어떤 제안 분포 `q`에도 무손실이므로, 초안 쪽은 전체 어휘
+/// 가중치 합 없이도 후보 밖 질량을 잘라낼 수 있다. 타깃 분포 `p`에는
+/// [`filtered_probs_sparse`]를 사용해야 한다.
+pub fn proposal_probs_sparse(
+    candidates: &[(u32, f32)],
+    config: &SamplerConfig,
+) -> Result<SparseDist, SparseDistError> {
+    if candidates.is_empty() {
+        return Ok(SparseDist { ids: Vec::new(), probs: Vec::new() });
+    }
+    let temperature = config.temperature as f64;
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(SparseDistError::NeedFullLogits);
+    }
+    let mut cands: Vec<(u32, f64)> = candidates
+        .iter()
+        .map(|&(id, raw)| {
+            let v = if raw.is_nan() { f64::NEG_INFINITY } else { raw as f64 };
+            (id, v / temperature)
+        })
+        .collect();
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let apply_top_p = config.top_p.is_finite() && config.top_p > 0.0 && config.top_p < 1.0;
+    let min_p = config.min_p as f64;
+    let apply_min_p = min_p.is_finite() && min_p > 0.0;
+    let k = if config.top_k == 0 {
+        cands.len()
+    } else {
+        let tk = config.top_k as usize;
+        if tk > cands.len() {
+            return Err(SparseDistError::NeedFullLogits);
+        }
+        tk
+    };
+    let cands = &cands[..k];
+    let max_score = cands[0].1;
+    if max_score == f64::NEG_INFINITY {
+        return Ok(SparseDist { ids: Vec::new(), probs: Vec::new() });
+    }
+    let mut weights: Vec<f64> = cands
+        .iter()
+        .map(|&(_, s)| if max_score == f64::INFINITY { if s == f64::INFINITY { 1.0 } else { 0.0 } } else { (s - max_score).exp() })
+        .collect();
+    let mut keep = k;
+    if apply_min_p {
+        let threshold = weights[0] * min_p;
+        let mut cut = 1usize;
+        for j in 1..k {
+            if weights[j] < threshold {
+                break;
+            }
+            cut += 1;
+        }
+        keep = cut;
+    }
+    if apply_top_p {
+        let kept_sum: f64 = weights[..keep].iter().sum();
+        if keep > 0 && kept_sum > 0.0 && kept_sum.is_finite() {
+            let threshold = config.top_p as f64;
+            let mut cumulative = 0.0;
+            let mut cut = keep;
+            for pos in 0..keep {
+                cumulative += weights[pos];
+                if cumulative / kept_sum >= threshold {
+                    cut = pos + 1;
+                    break;
+                }
+            }
+            keep = cut;
+        }
     }
     let included_sum: f64 = weights[..keep].iter().sum();
     if !(included_sum > 0.0 && included_sum.is_finite()) {
