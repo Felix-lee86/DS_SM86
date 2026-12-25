@@ -647,6 +647,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         &self,
         u_rand: &[f64; 7],
         inv_temp: f32,
+        trans_beta: f32,
         top_k: u32,
         top_p: f32,
         min_p: f32,
@@ -667,7 +668,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         let (cv, ci, hp, pr, su, meta, ur) = (b.cval, b.cidx, b.hp, self.pred, self.succ, self.meta(), b.cond_u);
         let (od, oc, op) = (b.cond_out, b.cond_out + OFF_CIDX as u64, b.cond_out + OFF_PROBS as u64);
         let tk = top_k as i32;
-        let mut p = kargs![cv, ci, hp, pr, su, meta, ur, inv_temp, tk, top_p, min_p, od, oc, op];
+        let mut p = kargs![cv, ci, hp, pr, su, meta, ur, inv_temp, trans_beta, tk, top_p, min_p, od, oc, op];
         unsafe { self.km.launch("qwen4_dflash2_sample_cond_f32", [1, 1, 1], 512, 0, st, &mut p)? };
         let mut pin_out = self.pin_cond_out.borrow_mut();
         self.drv

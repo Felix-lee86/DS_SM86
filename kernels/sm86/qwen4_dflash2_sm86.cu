@@ -448,8 +448,8 @@ extern "C" __global__ void __launch_bounds__(512)
 qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restrict__ cidx,
                               const float* __restrict__ hp, const uint16_t* __restrict__ pred,
                               const uint16_t* __restrict__ succ, const int* __restrict__ meta,
-                              const double* __restrict__ u_rand, float inv_temp, int top_k, float top_p,
-                              float min_p, int* __restrict__ out_drafts, int* __restrict__ out_cidx,
+                              const double* __restrict__ u_rand, float inv_temp, float trans_beta, int top_k,
+                              float top_p, float min_p, int* __restrict__ out_drafts, int* __restrict__ out_cidx,
                               double* __restrict__ out_probs) {
   __shared__ float score[Q4D_TOPK];
   __shared__ double sc_s[Q4D_TOPK];
@@ -459,7 +459,6 @@ qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restr
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   if (threadIdx.x == 0) prev_s = meta[3];
   __syncthreads();
-  const double inv_t = (double)inv_temp;
   const bool apply_min_p = isfinite(min_p) && min_p > 0.f;
   const bool apply_top_p = isfinite(top_p) && top_p > 0.f && top_p < 1.f;
   for (int p = 0; p < 7; ++p) {
@@ -473,12 +472,13 @@ qwen4_dflash2_sample_cond_f32(const float* __restrict__ cval, const int* __restr
       v = __fmaf_rn(ph, q4c_bf16(sr, i), v);
     }
     v = q4c_warp_sum(v);
-    if (lane == 0) score[warp] = cval[p * Q4D_TOPK + warp] + v;
+    // 온도 1/T는 로짓(cval)에만 적용하고, 전이 log-odds 보정(v)은 trans_beta로 분리해 고확신 구간 과증폭을 막는다.
+    if (lane == 0) score[warp] = cval[p * Q4D_TOPK + warp] * inv_temp + v * trans_beta;
     __syncthreads();
     if (threadIdx.x == 0) {
       for (int k = 0; k < Q4D_TOPK; ++k) {
         const float raw = score[k];
-        sc_s[k] = isnan(raw) ? -INFINITY : ((double)raw * inv_t);
+        sc_s[k] = isnan(raw) ? -INFINITY : (double)raw;
         ord_s[k] = k;
       }
       // 삽입 정렬(내림차순, 동점은 작은 토큰 ID 우선)

@@ -181,6 +181,8 @@ struct ReqState {
     ctx_sync_pos: usize,
     /// 직전 Spec 라운드 종료 시 다음 라운드의 `draft_run`을 비동기 프리페치했는지 여부.
     prefetched_draft: bool,
+    /// Suffix 매칭 오발 시 짧은 쿨다운(라운드 수).
+    suffix_cooldown: usize,
     mode: SpecMode,
     /// Spec 모드 최근 6라운드 수락 초안 토큰(0..7).
     history: VecDeque<u32>,
@@ -281,6 +283,8 @@ pub struct Qwen4GpuRuntime {
     adapt_probe_max: usize,
     spec_log: bool,
     cond_sample: bool,
+    cond_beta: f32,
+    use_suffix: bool,
     use_tree: bool,
     tree_edge_scale: f32,
     prefix_cache: Option<PrefixCacheSlot>,
@@ -400,6 +404,10 @@ impl Qwen4GpuRuntime {
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
         let cond_sample = env_flag("Q4D_COND_SAMPLE");
+        let cond_beta = env_f64("Q4D_COND_BETA", 0.6) as f32;
+        let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        });
         let use_tree = env_flag("DS_QWEN4_TREE");
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
@@ -465,6 +473,8 @@ impl Qwen4GpuRuntime {
             adapt_probe_max,
             spec_log,
             cond_sample,
+            cond_beta,
+            use_suffix,
             use_tree,
             tree_edge_scale,
             prefix_cache,
@@ -715,6 +725,7 @@ impl Qwen4GpuRuntime {
                     ctx_pending: 0,
                     ctx_sync_pos: prompt.len(),
                     prefetched_draft: false,
+                    suffix_cooldown: 0,
                     mode: SpecMode::Spec,
                     history: VecDeque::new(),
                     ar_tokens: 0,
@@ -749,6 +760,7 @@ impl Qwen4GpuRuntime {
             ctx_pending: 0,
             ctx_sync_pos: prompt.len(),
             prefetched_draft: false,
+            suffix_cooldown: 0,
             mode: SpecMode::Spec,
             history: VecDeque::new(),
             ar_tokens: 0,
@@ -1180,7 +1192,7 @@ impl Qwen4GpuRuntime {
         })
     }
 
-    /// M=8 검증창 투기적 디코드 1라운드(탐욕 전용, 무손실).
+    /// M=8 검증창 투기적 디코드 1라운드(탐욕 전용, 무손실 + Suffix 하이브리드).
     fn spec_round(
         &self,
         st: &mut ReqState,
@@ -1191,21 +1203,33 @@ impl Qwen4GpuRuntime {
             return Err(format!("검증창 위치 {} + {} > ctx {}", pos, VERIFY_M, self.ctx));
         }
         let root = st.root;
-        if !st.prefetched_draft {
-            self.flush_ctx(st, dr)?;
-            dr.upload_round(root, pos, 0, 0)
-                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
-            dr.draft_run(true)
-                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        // Suffix 매칭(≥4-gram, 쿨다운 0): 드래프터 실행 생략(-2.0 ms/rnd)
+        let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
+            suffix_draft_m8(&st.seq[..=pos], 4)
         } else {
+            None
+        };
+        let used_suffix = suffix_drafts.is_some();
+        let draft_toks = if let Some(sd) = suffix_drafts {
             st.prefetched_draft = false;
-        }
-        let drafts = dr
-            .read_drafts()
-            .map_err(|e| format!("Qwen4 드래프트 읽기 실패: {e}"))?;
+            sd
+        } else {
+            if !st.prefetched_draft {
+                self.flush_ctx(st, dr)?;
+                dr.upload_round(root, pos, 0, 0)
+                    .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+                dr.draft_run(true)
+                    .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+            } else {
+                st.prefetched_draft = false;
+            }
+            dr.read_drafts()
+                .map_err(|e| format!("Qwen4 드래프트 읽기 실패: {e}"))?
+                .0
+        };
         let mut window = [0u32; VERIFY_M];
         window[0] = root;
-        window[1..].copy_from_slice(&drafts.0);
+        window[1..].copy_from_slice(&draft_toks);
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window);
         self.exec
@@ -1229,11 +1253,6 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
-        if pos + k + VERIFY_M <= self.ctx {
-            dr.draft_run(true)
-                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
-            st.prefetched_draft = true;
-        }
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -1242,6 +1261,19 @@ impl Qwen4GpuRuntime {
         st.ctx_pending = 0;
         st.ctx_sync_pos = pos + k;
         let accepted = (k - 1) as u32;
+        if used_suffix && accepted < 2 {
+            st.suffix_cooldown = 2;
+        } else if st.suffix_cooldown > 0 {
+            st.suffix_cooldown -= 1;
+        }
+        let next_is_suffix = self.use_suffix
+            && st.suffix_cooldown == 0
+            && suffix_draft_m8(&st.seq[..=pos + k], 4).is_some();
+        if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
         st.note_spec_round(accepted, k);
         Ok((
             CommittedWindow {
@@ -1253,7 +1285,7 @@ impl Qwen4GpuRuntime {
         ))
     }
 
-    /// T>0 무손실 Leviathan 거부 샘플링 투기적 라운드.
+    /// T>0 무손실 Leviathan 거부 샘플링 + Suffix 직접 샘플링 하이브리드 투기적 라운드.
     /// 전제조건 미충족(또는 희소 후보가 필터 지지집합을 못 담으면) `Ok(None)`을 반환해
     /// 호출자가 정확한 AR 호스트 샘플링으로 폴백한다.
     fn stochastic_spec_round(
@@ -1273,46 +1305,58 @@ impl Qwen4GpuRuntime {
         }
         let inv_t = 1.0f32 / cfg.temperature;
         let root = st.root;
-        if !st.prefetched_draft {
-            self.flush_ctx(st, dr)?;
-            dr.upload_round(root, pos, 0, 0)
-                .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
-            dr.draft_run(true)
-                .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+        // T>0 Suffix 매칭(≥5-gram): 타깃과 독립인 결정론적 제안 → 타깃 직접 샘플링(y ~ p, y == s_i)으로 100% 수학적 무손실!
+        let suffix_drafts = if self.use_suffix && st.suffix_cooldown == 0 {
+            suffix_draft_m8(&st.seq[..=pos], 5)
         } else {
-            st.prefetched_draft = false;
-        }
+            None
+        };
+        let used_suffix = suffix_drafts.is_some();
         let mut draft_q: Vec<SparseDist> = Vec::with_capacity(VERIFY_M - 1);
         let mut drafts = [0u32; VERIFY_M - 1];
-        if self.cond_sample {
-            let mut u_rand = [0.0f64; VERIFY_M - 1];
-            for u in &mut u_rand {
-                *u = sampler.rng.next_f64();
-            }
-            let (sampled, dists) = dr
-                .sample_cond_drafts(&u_rand, inv_t, cfg.top_k, cfg.top_p, cfg.min_p)
-                .map_err(|e| format!("Qwen4 조건부 드래프트 샘플링 실패: {e}"))?;
-            for (i, (ids, probs)) in dists.into_iter().enumerate() {
-                if ids.is_empty() {
-                    return Ok(None);
-                }
-                drafts[i] = sampled[i];
-                draft_q.push(SparseDist { ids, probs });
-            }
+        if let Some(sd) = suffix_drafts {
+            st.prefetched_draft = false;
+            drafts = sd;
         } else {
-            let draft_rows = dr
-                .draft_topk(k_top, inv_t)
-                .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
-            if draft_rows.len() != (VERIFY_M - 1) {
-                return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
+            if !st.prefetched_draft {
+                self.flush_ctx(st, dr)?;
+                dr.upload_round(root, pos, 0, 0)
+                    .map_err(|e| format!("Qwen4 드래프트 입력 실패: {e}"))?;
+                dr.draft_run(true)
+                    .map_err(|e| format!("Qwen4 드래프트 실행 실패: {e}"))?;
+            } else {
+                st.prefetched_draft = false;
             }
-            for i in 0..(VERIFY_M - 1) {
-                let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
-                    Ok(d) if !d.ids.is_empty() => d,
-                    _ => return Ok(None),
-                };
-                drafts[i] = sample_sparse(&q, &mut sampler.rng);
-                draft_q.push(q);
+            if self.cond_sample {
+                let mut u_rand = [0.0f64; VERIFY_M - 1];
+                for u in &mut u_rand {
+                    *u = sampler.rng.next_f64();
+                }
+                let (sampled, dists) = dr
+                    .sample_cond_drafts(&u_rand, inv_t, self.cond_beta, cfg.top_k, cfg.top_p, cfg.min_p)
+                    .map_err(|e| format!("Qwen4 조건부 드래프트 샘플링 실패: {e}"))?;
+                for (i, (ids, probs)) in dists.into_iter().enumerate() {
+                    if ids.is_empty() {
+                        return Ok(None);
+                    }
+                    drafts[i] = sampled[i];
+                    draft_q.push(SparseDist { ids, probs });
+                }
+            } else {
+                let draft_rows = dr
+                    .draft_topk(k_top, inv_t)
+                    .map_err(|e| format!("Qwen4 드래프트 로짓 추출 실패: {e}"))?;
+                if draft_rows.len() != (VERIFY_M - 1) {
+                    return Err(format!("드래프트 행 수 {} != {}", draft_rows.len(), VERIFY_M - 1));
+                }
+                for i in 0..(VERIFY_M - 1) {
+                    let q = match sparse_from_topk_proposal(&draft_rows[i], &cfg) {
+                        Ok(d) if !d.ids.is_empty() => d,
+                        _ => return Ok(None),
+                    };
+                    drafts[i] = sample_sparse(&q, &mut sampler.rng);
+                    draft_q.push(q);
+                }
             }
         }
         let mut window = [0u32; VERIFY_M];
@@ -1381,11 +1425,21 @@ impl Qwen4GpuRuntime {
                     return Ok(None);
                 }
             };
-            match rejection_verify_step(&p, &draft_q[i], drafts[i], &mut sampler.rng) {
-                SparseRejection::Accepted => accepted += 1,
-                SparseRejection::Rejected { token } => {
-                    correction = Some(token);
+            if used_suffix {
+                let y = sample_sparse(&p, &mut sampler.rng);
+                if y == drafts[i] {
+                    accepted += 1;
+                } else {
+                    correction = Some(y);
                     break;
+                }
+            } else {
+                match rejection_verify_step(&p, &draft_q[i], drafts[i], &mut sampler.rng) {
+                    SparseRejection::Accepted => accepted += 1,
+                    SparseRejection::Rejected { token } => {
+                        correction = Some(token);
+                        break;
+                    }
                 }
             }
         }
@@ -1415,11 +1469,6 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 메타 실패: {e}"))?;
         dr.ctx_run(true)
             .map_err(|e| format!("Qwen4 드래프터 컨텍스트 실행 실패: {e}"))?;
-        if pos + k + VERIFY_M <= self.ctx {
-            dr.draft_run(true)
-                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
-            st.prefetched_draft = true;
-        }
         st.seq.truncate(pos);
         st.seq.extend_from_slice(&window[..k]);
         st.seq.push(bonus);
@@ -1431,6 +1480,19 @@ impl Qwen4GpuRuntime {
         st.ctx_pending = 0;
         st.ctx_sync_pos = pos + k;
         let acc = (k - 1) as u32;
+        if used_suffix && acc < 2 {
+            st.suffix_cooldown = 2;
+        } else if st.suffix_cooldown > 0 {
+            st.suffix_cooldown -= 1;
+        }
+        let next_is_suffix = self.use_suffix
+            && st.suffix_cooldown == 0
+            && suffix_draft_m8(&st.seq[..=pos + k], 5).is_some();
+        if !next_is_suffix && pos + k + VERIFY_M <= self.ctx {
+            dr.draft_run(true)
+                .map_err(|e| format!("Qwen4 다음 라운드 드래프트 프리페치 실패: {e}"))?;
+            st.prefetched_draft = true;
+        }
         st.note_spec_round(acc, k);
         Ok(Some((
             CommittedWindow {
@@ -1616,6 +1678,55 @@ mod auto_ctx_tests {
         // 요청 상한이 더 작으면 요청 상한 준수
         assert_eq!(select_qwen4_auto_ctx(Some(23_788), 65_536, false), 65_536);
     }
+
+    #[test]
+    fn suffix_draft_m8_matches_recent_longest_suffix() {
+        let seq = [10, 20, 30, 40, 50, 1, 2, 3, 4, 5, 6, 7, 99, 10, 20, 30, 40, 50];
+        assert_eq!(suffix_draft_m8(&seq, 4), Some([1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(suffix_draft_m8(&seq, 6), None);
+    }
+}
+
+/// 최근 컨텍스트(최대 32,768토큰)에서 `seq` 꼬리와 `min_match`개 이상 연속 일치하는
+/// 가장 최근/최장 과거 위치를 찾아 후속 7토큰 초안을 반환한다(CPU ~2 µs, 드래프터 0 ms).
+fn suffix_draft_m8(seq: &[u32], min_match: usize) -> Option<[u32; VERIFY_M - 1]> {
+    let n = seq.len();
+    let k = VERIFY_M - 1;
+    if n < min_match + k + 1 {
+        return None;
+    }
+    let last = seq[n - 1];
+    let prev1 = seq[n - 2];
+    let prev2 = seq[n - 3];
+    let start_min = n.saturating_sub(32_768).max(min_match - 1);
+    let end_max = n - k - 1; // 후속 k개(idx+1..=idx+k)가 유효해야 한다
+    let mut best_len = min_match - 1;
+    let mut best_idx: Option<usize> = None;
+    let mut i = end_max;
+    while i >= start_min {
+        if seq[i] == last && seq[i - 1] == prev1 && seq[i - 2] == prev2 {
+            let max_l = (i + 1).min(16).min(n - 1);
+            let mut l = 3usize;
+            while l < max_l && seq[i - l] == seq[n - 1 - l] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+                best_idx = Some(i);
+                if l >= 12 {
+                    break;
+                }
+            }
+        }
+        if i == start_min {
+            break;
+        }
+        i -= 1;
+    }
+    let idx = best_idx?;
+    let mut out = [0u32; VERIFY_M - 1];
+    out.copy_from_slice(&seq[idx + 1..idx + 1 + k]);
+    Some(out)
 }
 
 fn normalize_model_dir(path: &Path) -> Result<PathBuf, String> {
