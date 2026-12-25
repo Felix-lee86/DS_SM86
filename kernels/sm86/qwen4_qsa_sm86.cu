@@ -229,10 +229,11 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
   __shared__ uint32_t s_want, s_mask;
   __shared__ int s_krem;
   __shared__ int s_scan[32];
-  const int row = blockIdx.x, t = threadIdx.x;
+  const int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
   const int p = meta[0] + row;
   if (p + 1 <= Q4Q_DENSE_MAX) return;
   const int nvis = (p + 1) >> 2;
+  const int nvis_p = (nvis + 1023) & ~1023;
   const uint16_t* sc = scores + (size_t)row * stride;
   int* out = sel + (size_t)row * Q4Q_TOPK;
   if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
@@ -241,9 +242,15 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
     if (t < 256) hist[t] = 0;
     __syncthreads();
     const uint32_t want = s_want, mask = s_mask;
-    for (int i = t; i < nvis; i += 1024) {
-      const uint32_t k = q4q_okey16(__ldg(sc + i));
-      if ((k & mask) == want) atomicAdd(&hist[(k >> shift) & 255u], 1);
+    for (int i = t; i < nvis_p; i += 1024) {
+      const uint32_t k = (i < nvis) ? q4q_okey16(__ldg(sc + i)) : 0u;
+      const bool hit = (i < nvis) && ((k & mask) == want);
+      const uint32_t b = (k >> shift) & 255u;
+      const uint32_t active = __ballot_sync(0xffffffffu, hit);
+      if (hit) {
+        const uint32_t same = __match_any_sync(active, b);
+        if (__ffs(same) - 1 == lane) atomicAdd(&hist[b], __popc(same));
+      }
     }
     __syncthreads();
     if (t == 0) {
