@@ -46,16 +46,16 @@ pub const QWEN4_AUTO_256K_FREE_MIB: u64 = 20_000;
 pub const QWEN4_AUTO_64K_FREE_MIB: u64 = 17_500;
 /// 116 MiB GPU Prefix 스냅샷 캐시를 자동 활성화할 최소 가용 VRAM(MiB).
 pub const QWEN4_PREFIX_CACHE_MIN_FREE_MIB: u64 = 16_000;
-/// 이 길이 이하 프롬프트는 M=8 창 프리필, 초과는 M=2048 청크 프리필을 사용한다.
-pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
+/// 이 길이 이하 프롬프트는 M=8 창 프리필, 초과는 ChunkPrefill(cuBLAS GEMM)을 사용한다.
+pub const QWEN4_SHORT_PREFILL_MAX: usize = 16;
 /// 청크 프리필 청크 크기.
 pub const QWEN4_CHUNK_PREFILL_M: usize = 2048;
 /// 적응형 Spec 슬라이딩 윈도 라운드 수.
 const ADAPT_WINDOW: usize = 24;
-/// AR 전환 임계(최근 윈도 평균 수락 초안 토큰, 손익분기 0.75 아래 안전 임계).
-const ADAPT_DOWN_AVG: f64 = 0.65;
+/// AR 전환 임계(최근 윈도 평균 수락 초안 토큰; AR 7.3ms vs Spec 12.0ms에서 T=0/T>0 분산 고려 안전 임계).
+const ADAPT_DOWN_AVG: f64 = 0.35;
 /// Spec 복귀 임계(프로브 평균 수락 초안 토큰).
-const ADAPT_UP_AVG: f64 = 0.8;
+const ADAPT_UP_AVG: f64 = 0.55;
 /// AR 구간 Spec 프로브 주기(토큰).
 const ADAPT_PROBE_INTERVAL: usize = 16;
 /// 프로브 최대 라운드 수.
@@ -576,6 +576,8 @@ impl Qwen4GpuRuntime {
             },
         };
         let sampling = !config.is_greedy() || pen.active();
+        // GPU Top-K로 샘플링할 때는 호스트로 4~8 MB 로짓 D2H 복사가 불필요하므로 want_logits=false로 생략한다.
+        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
         let t0 = Instant::now();
         let last_win_rows: usize;
         let mut cached_toks: usize = 0;
@@ -593,7 +595,19 @@ impl Qwen4GpuRuntime {
                     .map_err(|e| format!("Qwen4 Prefix 복원 실패: {e}"))?;
                 let rem = prompt.len() - sp;
                 let chk2 = (prompt.len() - 1) & !3;
-                if rem >= 16 && chk2 > sp {
+                if rem >= 16 && prompt.len() % 4 == 0 {
+                    // 4-정렬 프롬프트: 풀 청크 1방 + 스냅샷 갱신(꼬리 M=4 창 프리필 생략: -10 ms TTFT!)
+                    last_win_rows = 1;
+                    let r = cp
+                        .prefill_from(prompt, sp, self.drafter, need_host_logits, true)
+                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 청크 프리필 실패: {e}"))?;
+                    self.exec
+                        .save_prefix_state(&pc.buf, self.drafter)
+                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}"))?;
+                    pc.tokens.clear();
+                    pc.tokens.extend_from_slice(prompt);
+                    r
+                } else if rem >= 16 && chk2 > sp {
                     // 다회차 대화 슬라이딩 전진: sp..chk2를 먼저 전진 후 스냅샷 갱신 → 100턴 연속 O(1) HIT 유지!
                     if chk2 - sp <= QWEN4_SHORT_PREFILL_MAX {
                         self.exec
@@ -610,21 +624,33 @@ impl Qwen4GpuRuntime {
                     pc.tokens.extend_from_slice(&prompt[..chk2]);
                     last_win_rows = prompt.len() - chk2;
                     self.exec
-                        .prefill_windows_from(prompt, chk2, self.drafter, sampling)
+                        .prefill_windows_from(prompt, chk2, self.drafter, need_host_logits)
                         .map_err(|e| format!("Qwen4 Prefix 슬라이딩 꼬리 마무리 실패: {e}"))?
                 } else if rem <= QWEN4_SHORT_PREFILL_MAX {
                     let r = rem % VERIFY_M;
                     last_win_rows = if r == 0 { VERIFY_M } else { r };
                     self.exec
-                        .prefill_windows_from(prompt, sp, self.drafter, sampling)
+                        .prefill_windows_from(prompt, sp, self.drafter, need_host_logits)
                         .map_err(|e| format!("Qwen4 Prefix 꼬리 창 프리필 실패: {e}"))?
                 } else {
                     last_win_rows = 1;
-                    cp.prefill_from(prompt, sp, self.drafter, sampling, true)
+                    cp.prefill_from(prompt, sp, self.drafter, need_host_logits, true)
                         .map_err(|e| format!("Qwen4 Prefix 꼬리 청크 프리필 실패: {e}"))?
                 }
+            } else if prompt.len() >= 256 && prompt.len() % 4 == 0 {
+                // Prefix MISS(4-정렬 긴 프롬프트): 풀 청크 1방 + 스냅샷 저장(꼬리 M=4 창 프리필 -10 ms 생략!)
+                last_win_rows = 1;
+                let r = cp
+                    .prefill_from(prompt, 0, self.drafter, need_host_logits, true)
+                    .map_err(|e| format!("Qwen4 Prefix 풀 청크 프리필 실패: {e}"))?;
+                self.exec
+                    .save_prefix_state(&pc.buf, self.drafter)
+                    .map_err(|e| format!("Qwen4 Prefix 저장 실패: {e}"))?;
+                pc.tokens.clear();
+                pc.tokens.extend_from_slice(prompt);
+                r
             } else if prompt.len() >= 256 {
-                // Prefix MISS(긴 프롬프트): 4-정렬 체크포인트 chk까지 청크 프리필 → 116 MiB 스냅샷 저장 → 꼬리 1~4토큰 마무리
+                // Prefix MISS(비정렬 긴 프롬프트): 4-정렬 체크포인트 chk까지 청크 프리필 → 116 MiB 스냅샷 저장 → 꼬리 1~3토큰 마무리
                 let chk = (prompt.len() - 1) & !3;
                 cp.prefill_from(&prompt[..chk], 0, self.drafter, false, false)
                     .map_err(|e| format!("Qwen4 Prefix 체크포인트 프리필 실패: {e}"))?;
@@ -636,7 +662,7 @@ impl Qwen4GpuRuntime {
                 let rem = prompt.len() - chk;
                 last_win_rows = rem;
                 self.exec
-                    .prefill_windows_from(prompt, chk, self.drafter, sampling)
+                    .prefill_windows_from(prompt, chk, self.drafter, need_host_logits)
                     .map_err(|e| format!("Qwen4 Prefix 체크포인트 꼬리 마무리 실패: {e}"))?
             } else {
                 pc.tokens.clear();
@@ -644,11 +670,11 @@ impl Qwen4GpuRuntime {
                     let r = prompt.len() % VERIFY_M;
                     last_win_rows = if r == 0 { VERIFY_M } else { r };
                     self.exec
-                        .prefill_windows(prompt, self.drafter, sampling)
+                        .prefill_windows(prompt, self.drafter, need_host_logits)
                         .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
                 } else {
                     last_win_rows = 1;
-                    cp.prefill(prompt, self.drafter, sampling)
+                    cp.prefill(prompt, self.drafter, need_host_logits)
                         .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
                 }
             }
@@ -656,12 +682,12 @@ impl Qwen4GpuRuntime {
             let r = prompt.len() % VERIFY_M;
             last_win_rows = if r == 0 { VERIFY_M } else { r };
             self.exec
-                .prefill_windows(prompt, self.drafter, sampling)
+                .prefill_windows(prompt, self.drafter, need_host_logits)
                 .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
         } else {
             last_win_rows = 1;
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
-            cp.prefill(prompt, self.drafter, sampling)
+            cp.prefill(prompt, self.drafter, need_host_logits)
                 .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
         };
         let prefill_s = t0.elapsed().as_secs_f64();
