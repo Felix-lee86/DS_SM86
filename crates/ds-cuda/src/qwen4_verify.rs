@@ -568,17 +568,20 @@ impl<'d> Qwen4Exec<'d> {
         {
             let mut ps = vs.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
-            buf[..INBUF8_BYTES].fill(0);
+            let mut emb = [0f32; D];
+            let mut ple = [0f32; PLE_DIM];
             for i in 0..m {
-                let (emb, ple) = self.token_inputs(tokens, pos + i)?;
-                for (j, x) in emb.iter().enumerate() {
-                    let o = (i * D + j) * 4;
-                    buf[o..o + 4].copy_from_slice(&x.to_le_bytes());
-                }
-                for (j, x) in ple.iter().enumerate() {
-                    let o = OFF8_PLE as usize + (i * PLE_DIM + j) * 4;
-                    buf[o..o + 4].copy_from_slice(&x.to_le_bytes());
-                }
+                self.token_inputs_into(tokens, pos + i, &mut emb, &mut ple)?;
+                let eo = i * D * 4;
+                crate::qwen4_gpu_exec::copy_f32_le(&emb, &mut buf[eo..eo + D * 4]);
+                let po = OFF8_PLE as usize + i * PLE_DIM * 4;
+                crate::qwen4_gpu_exec::copy_f32_le(&ple, &mut buf[po..po + PLE_DIM * 4]);
+            }
+            if m < MM {
+                buf[m * D * 4..MM * D * 4].fill(0);
+                let po0 = OFF8_PLE as usize + m * PLE_DIM * 4;
+                let po1 = OFF8_PLE as usize + MM * PLE_DIM * 4;
+                buf[po0..po1].fill(0);
             }
             let mo = OFF8_META as usize;
             buf[mo..mo + 4].copy_from_slice(&(pos as i32).to_le_bytes());

@@ -81,6 +81,19 @@ __device__ __forceinline__ uint32_t q4_tc_u8pair_f16(uint32_t w, uint32_t sel) {
   return q4_tc_pair_f16(w, sel, *reinterpret_cast<const uint32_t*>(&s));
 }
 
+// M≤8 검증창 Tensor Core 활성 hi+lo 분할 여부(0 = hi-only 단일 FP16 mma, 1 = hi+lo 2× mma).
+#ifndef Q4_TC_LO
+#define Q4_TC_LO 0
+#endif
+
+// f32 4개 → f16 hi(2 regs)만 변환(3.2 bpw / plain8 / BF16 가중치 정밀도 대비 FP16 활성 10비트 가수 충분).
+__device__ __forceinline__ void q4_tc_h4(float4 v, uint32_t& bh0, uint32_t& bh1) {
+  __half2 a = __floats2half2_rn(v.x, v.y);
+  __half2 b = __floats2half2_rn(v.z, v.w);
+  bh0 = *reinterpret_cast<const uint32_t*>(&a);
+  bh1 = *reinterpret_cast<const uint32_t*>(&b);
+}
+
 // f32 4개 → f16 hi(2 regs) + lo(2 regs) (x = hi + lo, ~22비트 정밀도).
 __device__ __forceinline__ void q4_tc_hl4(float4 v, uint32_t& bh0, uint32_t& bh1, uint32_t& bl0, uint32_t& bl1) {
   __half2 a = __floats2half2_rn(v.x, v.y);
@@ -494,10 +507,16 @@ __device__ __forceinline__ void q4_gemv_tier_tc_m8(const float* __restrict__ x, 
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = q4_ldx4(x + (size_t)g * K + (size_t)j * 16 + 4 * t);
     xs += (xv.x + xv.y) + (xv.z + xv.w);
+#if Q4_TC_LO
     uint32_t bh0, bh1, bl0, bl1;
     q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
     q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
     q4_tc_mma(acc, a0, a1, a2, a3, bl0, bl1);
+#else
+    uint32_t bh0, bh1;
+    q4_tc_h4(xv, bh0, bh1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
+#endif
   }
   xs += __shfl_xor_sync(0xffffffffu, xs, 1);
   xs += __shfl_xor_sync(0xffffffffu, xs, 2);
@@ -814,7 +833,9 @@ __device__ __forceinline__ void q4_gemv_plain8_tc_body(const float* __restrict__
   constexpr int GR = NC < 4 ? NC : 4;
   constexpr int GPI = NC / GR;
   __shared__ __align__(16) __half xh[8][XS];
+#if Q4_TC_LO
   __shared__ __align__(16) __half xl[8][XS];
+#endif
   __shared__ float red[NW][32][4];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
@@ -850,10 +871,16 @@ __device__ __forceinline__ void q4_gemv_plain8_tc_body(const float* __restrict__
       const int j = cl - kk * SS;
       float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
       if (token < M) v = __ldg(reinterpret_cast<const float4*>(x + (size_t)token * K + kbase + (size_t)kk * Kp + (size_t)it * SS + j));
+#if Q4_TC_LO
       uint32_t h0, h1, l0, l1;
       q4_tc_hl4(v, h0, h1, l0, l1);
       *reinterpret_cast<uint2*>(&xh[token][cl]) = make_uint2(h0, h1);
       *reinterpret_cast<uint2*>(&xl[token][cl]) = make_uint2(l0, l1);
+#else
+      uint32_t h0, h1;
+      q4_tc_h4(v, h0, h1);
+      *reinterpret_cast<uint2*>(&xh[token][cl]) = make_uint2(h0, h1);
+#endif
     }
     __syncthreads();
 #pragma unroll 1
@@ -884,13 +911,15 @@ __device__ __forceinline__ void q4_gemv_plain8_tc_body(const float* __restrict__
           for (int s = 0; s < 4; ++s) {
             const int col = colbase + 4 * s;
             const uint2 bh = *reinterpret_cast<const uint2*>(&xh[g][col]);
-            const uint2 bl = *reinterpret_cast<const uint2*>(&xl[g][col]);
             const uint32_t a0 = q4_tc_u8pair_f16(wav[s], 0x5140u);
             const uint32_t a1 = q4_tc_u8pair_f16(wbv[s], 0x5140u);
             const uint32_t a2 = q4_tc_u8pair_f16(wav[s], 0x5342u);
             const uint32_t a3 = q4_tc_u8pair_f16(wbv[s], 0x5342u);
             q4_tc_mma(acc, a0, a1, a2, a3, bh.x, bh.y);
+#if Q4_TC_LO
+            const uint2 bl = *reinterpret_cast<const uint2*>(&xl[g][col]);
             q4_tc_mma(acc, a0, a1, a2, a3, bl.x, bl.y);
+#endif
           }
         }
       }
@@ -991,12 +1020,18 @@ __device__ __forceinline__ void q4_gemv_bf16_tc_body(const float* __restrict__ x
     const uint2 wb = __ldg(reinterpret_cast<const uint2*>(wB + col));
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = __ldg(reinterpret_cast<const float4*>(x + (size_t)g * K + col));
-    uint32_t bh0, bh1, bl0, bl1;
-    q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
     const uint32_t a0 = q4_tc_bf16x2_f16x2(wa.x), a1 = q4_tc_bf16x2_f16x2(wb.x);
     const uint32_t a2 = q4_tc_bf16x2_f16x2(wa.y), a3 = q4_tc_bf16x2_f16x2(wb.y);
+#if Q4_TC_LO
+    uint32_t bh0, bh1, bl0, bl1;
+    q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
     q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
     q4_tc_mma(acc, a0, a1, a2, a3, bl0, bl1);
+#else
+    uint32_t bh0, bh1;
+    q4_tc_h4(xv, bh0, bh1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
+#endif
   }
   if (NW > 1) {
     if (warp > 0) {
@@ -1057,16 +1092,23 @@ qwen4_shared_gu_swiglu_tc_bf16_m(const float* __restrict__ x, const uint16_t* __
     const uint2 wub = __ldg(reinterpret_cast<const uint2*>(wu + col0 + 8 * 2048 + col));
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = __ldg(reinterpret_cast<const float4*>(x + (size_t)g * 2048 + col));
-    uint32_t bh0, bh1, bl0, bl1;
-    q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
     const uint32_t ga0 = q4_tc_bf16x2_f16x2(wga.x), ga1 = q4_tc_bf16x2_f16x2(wgb.x);
     const uint32_t ga2 = q4_tc_bf16x2_f16x2(wga.y), ga3 = q4_tc_bf16x2_f16x2(wgb.y);
     const uint32_t ua0 = q4_tc_bf16x2_f16x2(wua.x), ua1 = q4_tc_bf16x2_f16x2(wub.x);
     const uint32_t ua2 = q4_tc_bf16x2_f16x2(wua.y), ua3 = q4_tc_bf16x2_f16x2(wub.y);
+#if Q4_TC_LO
+    uint32_t bh0, bh1, bl0, bl1;
+    q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
     q4_tc_mma(ag, ga0, ga1, ga2, ga3, bh0, bh1);
     q4_tc_mma(ag, ga0, ga1, ga2, ga3, bl0, bl1);
     q4_tc_mma(au, ua0, ua1, ua2, ua3, bh0, bh1);
     q4_tc_mma(au, ua0, ua1, ua2, ua3, bl0, bl1);
+#else
+    uint32_t bh0, bh1;
+    q4_tc_h4(xv, bh0, bh1);
+    q4_tc_mma(ag, ga0, ga1, ga2, ga3, bh0, bh1);
+    q4_tc_mma(au, ua0, ua1, ua2, ua3, bh0, bh1);
+#endif
   }
   if (warp > 0) {
 #pragma unroll
@@ -1748,8 +1790,13 @@ __device__ __forceinline__ void q4_moe_tc_run(const float* __restrict__ x, const
     float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
     if (active_g) xv = __ldg(reinterpret_cast<const float4*>(xg + (size_t)j * 16 + 4 * t));
     xs += (xv.x + xv.y) + (xv.z + xv.w);
+#if Q4_TC_LO
     uint32_t bh0, bh1, bl0, bl1;
     q4_tc_hl4(xv, bh0, bh1, bl0, bl1);
+#else
+    uint32_t bh0, bh1;
+    q4_tc_h4(xv, bh0, bh1);
+#endif
 #pragma unroll
     for (int r = 0; r < TILES; ++r) {
       const uint32_t* tile = streams + ((size_t)(tile0 + r) * tc + j) * TR::W;
@@ -1760,7 +1807,9 @@ __device__ __forceinline__ void q4_moe_tc_run(const float* __restrict__ x, const
       const uint32_t a2 = q4_tc_pair_f16(ra, 0x5342u, sub2);
       const uint32_t a3 = q4_tc_pair_f16(rb, 0x5342u, sub2);
       q4_tc_mma(acc[r], a0, a1, a2, a3, bh0, bh1);
+#if Q4_TC_LO
       q4_tc_mma(acc[r], a0, a1, a2, a3, bl0, bl1);
+#endif
     }
   }
   xs += __shfl_xor_sync(0xffffffffu, xs, 1);

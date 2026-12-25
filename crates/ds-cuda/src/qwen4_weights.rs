@@ -304,9 +304,66 @@ pub struct HostTable {
     u8_abs: u64,
 }
 
+/// 읽기 전용 파일 메모리 매핑(Unix mmap, 외부 크레이트 0). 실패 시 포지셔널 I/O로 폴백한다.
+struct RoMmap {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: 읽기 전용 불변 매핑이므로 스레드 간 공유 안전.
+unsafe impl Send for RoMmap {}
+unsafe impl Sync for RoMmap {}
+
+impl RoMmap {
+    #[cfg(unix)]
+    fn map(file: &File) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        }
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr.is_null() || ptr as usize == usize::MAX {
+            return None;
+        }
+        Some(Self { ptr: ptr as *const u8, len })
+    }
+
+    #[cfg(not(unix))]
+    fn map(_file: &File) -> Option<Self> {
+        None
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: map에서 유효한 [ptr, ptr+len) 읽기 전용 매핑을 확보했고 Drop 전까지 유지된다.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RoMmap {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut u8, len: usize) -> i32;
+        }
+        unsafe {
+            let _ = munmap(self.ptr as *mut u8, self.len);
+        }
+    }
+}
+
 /// `embed_tokens` + PLE `ngram_embedding.shard_*` 호스트 상주 조회기.
 pub struct Qwen4HostTables {
     file: File,
+    mmap: Option<RoMmap>,
+    embed: Option<HostTable>,
+    ple_shards: Vec<HostTable>,
     pub tables: HashMap<String, HostTable>,
 }
 
@@ -346,29 +403,89 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Resu
 }
 
 impl Qwen4HostTables {
+    fn new(file: File, tables: HashMap<String, HostTable>, ple_layer: usize) -> Self {
+        let mmap = RoMmap::map(&file);
+        let embed = tables.get(EMBED_NAME).cloned();
+        let mut ple_shards = Vec::new();
+        for s in 0.. {
+            let name = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+            match tables.get(&name) {
+                Some(t) => ple_shards.push(t.clone()),
+                None => break,
+            }
+        }
+        Self { file, mmap, embed, ple_shards, tables }
+    }
+
     /// 테이블 이름 목록과 총 바이트(`scale + u8`).
     pub fn total_bytes(&self) -> u64 {
         self.tables.values().map(|t| (t.rows * 2 + t.rows * t.d) as u64).sum()
     }
 
-    /// `int8row` 테이블에서 행들을 원본 기저 fp32로 복원한다(행당 시크 읽기 2회, 토큰당 2 KiB).
+    /// 테이블 `t`의 단일 행 `row`를 0-alloc으로 `dst[..t.d]`에 역양자화한다(mmap 시 syscall 0회).
+    #[inline]
+    pub fn decode_row_into(&self, t: &HostTable, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        if row >= t.rows {
+            return Err(format!("호스트 테이블 행 범위 초과: {row} >= {}", t.rows));
+        }
+        if dst.len() < t.d {
+            return Err(format!("출력 버퍼 부족: {} < {}", dst.len(), t.d));
+        }
+        let s_off = t.scale_abs + 2 * row as u64;
+        let u_off = t.u8_abs + (row * t.d) as u64;
+        if let Some(ref m) = self.mmap {
+            let bytes = m.as_slice();
+            let si = s_off as usize;
+            let ui = u_off as usize;
+            if si + 2 > bytes.len() || ui + t.d > bytes.len() {
+                return Err("호스트 테이블 mmap 오프셋 범위 초과".into());
+            }
+            let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes([bytes[si], bytes[si + 1]]));
+            decode_int8row_row(&bytes[ui..ui + t.d], scale, &mut dst[..t.d]);
+            return Ok(());
+        }
+        let mut sb = [0u8; 2];
+        read_exact_at(&self.file, &mut sb, s_off).map_err(|e| e.to_string())?;
+        let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes(sb));
+        if t.d <= 2048 {
+            let mut q = [0u8; 2048];
+            read_exact_at(&self.file, &mut q[..t.d], u_off).map_err(|e| e.to_string())?;
+            decode_int8row_row(&q[..t.d], scale, &mut dst[..t.d]);
+        } else {
+            let mut q = vec![0u8; t.d];
+            read_exact_at(&self.file, &mut q, u_off).map_err(|e| e.to_string())?;
+            decode_int8row_row(&q, scale, &mut dst[..t.d]);
+        }
+        Ok(())
+    }
+
+    /// `embed_tokens.weight[token]`(2048값)을 0-alloc으로 `dst`에 기록한다.
+    #[inline]
+    pub fn embed_into(&self, token: usize, dst: &mut [f32]) -> Result<(), String> {
+        let t = self.embed.as_ref().ok_or_else(|| format!("호스트 테이블 {EMBED_NAME:?} 없음"))?;
+        self.decode_row_into(t, token, dst)
+    }
+
+    /// 캐시된 PLE 샤드 `shard`의 행 `row`를 0-alloc으로 `dst`에 기록하고 열 수(`t.d`)를 반환한다.
+    #[inline]
+    pub fn ple_shard_into(&self, shard: usize, row: usize, dst: &mut [f32]) -> Result<usize, String> {
+        let t = self
+            .ple_shards
+            .get(shard)
+            .ok_or_else(|| format!("PLE 호스트 샤드 shard_{shard} 없음"))?;
+        self.decode_row_into(t, row, dst)?;
+        Ok(t.d)
+    }
+
+    /// `int8row` 테이블에서 행들을 원본 기저 fp32로 복원한다(mmap 시 syscall 0회).
     pub fn int8row_rows(&self, name: &str, rows: &[usize]) -> Result<(usize, Vec<f32>), String> {
         let t = self
             .tables
             .get(name)
             .ok_or_else(|| format!("호스트 테이블 {name:?} 없음"))?;
         let mut out = vec![0f32; rows.len() * t.d];
-        let mut q = vec![0u8; t.d];
-        let f = &self.file;
         for (i, &r) in rows.iter().enumerate() {
-            if r >= t.rows {
-                return Err(format!("{name}: 행 {r} >= {}", t.rows));
-            }
-            let mut sb = [0u8; 2];
-            read_exact_at(f, &mut sb, t.scale_abs + 2 * r as u64).map_err(|e| e.to_string())?;
-            let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes(sb));
-            read_exact_at(f, &mut q, t.u8_abs + (r * t.d) as u64).map_err(|e| e.to_string())?;
-            decode_int8row_row(&q, scale, &mut out[i * t.d..(i + 1) * t.d]);
+            self.decode_row_into(t, r, &mut out[i * t.d..(i + 1) * t.d])?;
         }
         Ok((t.d, out))
     }
@@ -872,7 +989,8 @@ impl<'d> Qwen4Weights<'d> {
         unclaimed.sort();
         stats.unclaimed = unclaimed;
 
-        let host = Qwen4HostTables { file, tables: host_tables };
+        let ple_layer = ple.as_ref().map(|p| p.layer).unwrap_or(1);
+        let host = Qwen4HostTables::new(file, host_tables, ple_layer);
         stats.host_table_bytes = host.total_bytes();
         stats.seconds = t0.elapsed().as_secs_f64();
         Ok(Self {

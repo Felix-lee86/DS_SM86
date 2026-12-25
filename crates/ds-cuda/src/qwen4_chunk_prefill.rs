@@ -13,7 +13,7 @@ use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, token_inputs_at, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB,
+    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB,
     WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
@@ -1307,16 +1307,14 @@ fn fill_inputs(
             let b0 = base;
             base += cnt;
             handles.push(sc.spawn(move || -> Result<(), String> {
+                let mut emb = [0f32; D];
+                let mut ple = [0f32; D];
                 for j in 0..cnt {
                     let i = b0 + j;
-                    let (emb, ple) = token_inputs_at(host, ph, shards, tokens, pos0 + i)?;
+                    crate::qwen4_gpu_exec::token_inputs_into(host, ph, shards, tokens, pos0 + i, &mut emb, &mut ple)?;
                     let eo = j * row_bytes;
-                    for (dst, x) in ep[eo..eo + row_bytes].chunks_exact_mut(4).zip(emb.iter()) {
-                        dst.copy_from_slice(&x.to_le_bytes());
-                    }
-                    for (dst, x) in pp[eo..eo + row_bytes].chunks_exact_mut(4).zip(ple.iter()) {
-                        dst.copy_from_slice(&x.to_le_bytes());
-                    }
+                    crate::qwen4_gpu_exec::copy_f32_le(&emb, &mut ep[eo..eo + row_bytes]);
+                    crate::qwen4_gpu_exec::copy_f32_le(&ple, &mut pp[eo..eo + row_bytes]);
                 }
                 Ok(())
             }));

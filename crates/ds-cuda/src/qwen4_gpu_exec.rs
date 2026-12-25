@@ -265,7 +265,47 @@ pub(crate) fn zero_fill(drv: &CudaDriver, st: &CudaStream<'_>, ptr: u64, bytes: 
     Ok(())
 }
 
+/// f32 슬라이스를 리틀엔디언 바이트 슬라이스에 고속 복사한다(리틀엔디언 호스트는 memcpy 1회).
+#[inline]
+pub(crate) fn copy_f32_le(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() * 4, dst.len());
+    #[cfg(target_endian = "little")]
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst.as_mut_ptr(), dst.len());
+    }
+    #[cfg(not(target_endian = "little"))]
+    for (c, x) in dst.chunks_exact_mut(4).zip(src.iter()) {
+        c.copy_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// 위치 `pos`의 토큰 임베딩(`D`)·PLE n-gram 임베딩(`PLE_DIM`)을 0-alloc으로 `emb_dst`/`ple_dst`에 기록한다.
+#[inline]
+pub(crate) fn token_inputs_into(
+    host: &crate::qwen4_weights::Qwen4HostTables,
+    ple_hash: &PleHash,
+    ple_rows_per_shard: usize,
+    tokens: &[u32],
+    pos: usize,
+    emb_dst: &mut [f32; D],
+    ple_dst: &mut [f32; PLE_DIM],
+) -> Result<(), String> {
+    host.embed_into(tokens[pos] as usize, emb_dst)?;
+    let rows = qwen4_ple_rows(ple_hash, tokens, pos);
+    let mut off = 0usize;
+    for r in rows {
+        let (shard, lo) = (r / ple_rows_per_shard, r % ple_rows_per_shard);
+        let d = host.ple_shard_into(shard, lo, &mut ple_dst[off..])?;
+        off += d;
+    }
+    if off != PLE_DIM {
+        return Err(format!("입력 PLE 길이 오류 {off} != {PLE_DIM}"));
+    }
+    Ok(())
+}
+
 /// 위치 `pos`의 토큰 임베딩·PLE n-gram 임베딩을 조회한다(공유 참조 전용 → 스레드 병렬 호출 안전).
+#[allow(dead_code)]
 pub(crate) fn token_inputs_at(
     host: &crate::qwen4_weights::Qwen4HostTables,
     ple_hash: &PleHash,
@@ -273,19 +313,10 @@ pub(crate) fn token_inputs_at(
     tokens: &[u32],
     pos: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let emb = host.embed_row(tokens[pos] as usize)?;
-    let rows = qwen4_ple_rows(ple_hash, tokens, pos);
-    let mut ple = Vec::with_capacity(PLE_DIM);
-    for r in rows {
-        let (shard, lo) = (r / ple_rows_per_shard, r % ple_rows_per_shard);
-        let name = format!("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight");
-        let (_, v) = host.int8row_rows(&name, &[lo])?;
-        ple.extend_from_slice(&v);
-    }
-    if emb.len() != D || ple.len() != PLE_DIM {
-        return Err(format!("입력 길이 오류 emb {} ple {}", emb.len(), ple.len()));
-    }
-    Ok((emb, ple))
+    let mut emb = [0f32; D];
+    let mut ple = [0f32; PLE_DIM];
+    token_inputs_into(host, ple_hash, ple_rows_per_shard, tokens, pos, &mut emb, &mut ple)?;
+    Ok((emb.to_vec(), ple.to_vec()))
 }
 
 impl<'d> Qwen4Exec<'d> {
@@ -466,26 +497,34 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 호스트 입력 ─────────────────────────────
 
-    /// 위치 `pos`(= `tokens.len()-1` 또는 임의 위치)의 임베딩 행·PLE n-gram 임베딩을 만든다.
-    pub(crate) fn token_inputs(&self, tokens: &[u32], pos: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
-        token_inputs_at(&self.w.host, &self.ple_hash, self.ple_rows_per_shard, tokens, pos)
+    /// 위치 `pos`(= `tokens.len()-1` 또는 임의 위치)의 임베딩 행·PLE n-gram 임베딩을 0-alloc으로 채운다.
+    #[inline]
+    pub(crate) fn token_inputs_into(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        emb_dst: &mut [f32; D],
+        ple_dst: &mut [f32; PLE_DIM],
+    ) -> Result<(), String> {
+        token_inputs_into(&self.w.host, &self.ple_hash, self.ple_rows_per_shard, tokens, pos, emb_dst, ple_dst)
     }
 
     /// 토큰 1개의 입력을 핀드 버퍼(링)에 쓰고 디바이스 `inbuf`로 비동기 복사한다.
     fn upload_inputs(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
-        let t0 = Instant::now();
-        let (emb, ple) = self.token_inputs(tokens, pos)?;
         let ring = self.pin_ring.get();
         self.pin_ring.set((ring + 1) % PIN_RING);
         if self.pin_used[ring].get() {
             self.pin_events[ring].synchronize().map_err(|e| e.to_string())?;
         }
+        let t0 = Instant::now();
         {
+            let mut emb = [0f32; D];
+            let mut ple = [0f32; PLE_DIM];
+            self.token_inputs_into(tokens, pos, &mut emb, &mut ple)?;
             let mut ps = self.pinned.borrow_mut();
             let s = ps[ring].as_mut_slice();
-            for (i, v) in emb.iter().chain(ple.iter()).enumerate() {
-                s[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
+            copy_f32_le(&emb, &mut s[..D * 4]);
+            copy_f32_le(&ple, &mut s[D * 4..(D + PLE_DIM) * 4]);
             let m = (D + PLE_DIM) * 4;
             s[m..m + 4].copy_from_slice(&(pos as i32).to_le_bytes());
             s[m + 4..m + 8].copy_from_slice(&((pos + 1) as i32).to_le_bytes());
