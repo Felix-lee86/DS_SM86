@@ -33,7 +33,7 @@ pub(crate) struct QsaState<'d> {
     sel: u64,
     /// `[na][QSA_IKC_RING][128]` 원시 인덱서 키 링(직전 4토큰 블록 평균 전용).
     idxk: u64,
-    /// `[na][ctx/4 + 1][128]` 블록 키.
+    /// `[na][ctx/4 + 1][128]` 블록 키(FP16, 256K에서 160 MiB).
     blkk: u64,
     stride: usize,
 }
@@ -64,7 +64,7 @@ impl<'d> QsaState<'d> {
             scores: dev_alloc(drv, keep, MM * stride * 4)?,
             sel: dev_alloc(drv, keep, MM * QSA_TOPK * 4)?,
             idxk: dev_alloc(drv, keep, na * QSA_IKC_RING * 128 * 4)?,
-            blkk: dev_alloc(drv, keep, na * stride * 128 * 4)?,
+            blkk: dev_alloc(drv, keep, na * stride * 128 * 2)?,
             stride,
         })
     }
@@ -103,8 +103,8 @@ impl<'d> Qwen4Exec<'d> {
         );
         let mut p = kargs![ip, qn, meta, qi, ik];
         unsafe { qs.k.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, &self.stream, &mut p)? };
-        // 3) 4번째 토큰에서 블록 키 완성
-        let (kn, bk) = (a.index_k_layernorm.ptr, qs.blkk + (ai * qs.stride * 128 * 4) as u64);
+        // 3) 4번째 토큰에서 블록 키 완성(FP16)
+        let (kn, bk) = (a.index_k_layernorm.ptr, qs.blkk + (ai * qs.stride * 128 * 2) as u64);
         let mut p = kargs![ik, kn, meta, bk];
         unsafe { qs.k.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
         // 4) 점수 + 5) 선택

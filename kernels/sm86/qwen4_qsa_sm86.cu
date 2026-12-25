@@ -61,10 +61,10 @@ qwen4_qsa_prep_f32(const float* __restrict__ idx_proj, const uint16_t* __restric
   }
 }
 
-// 4번째 토큰(pos & 3 == 3)이 도착한 행에서만 블록 b = pos>>2의 키를 완성한다. grid = M, block = 128.
+// 4번째 토큰(pos & 3 == 3)이 도착한 행에서만 블록 b = pos>>2의 키를 완성한다(FP16 저장: 256K에서 320→160 MB, 대역폭 2×). grid = M, block = 128.
 extern "C" __global__ void __launch_bounds__(128)
 qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restrict__ k_norm,
-                       const int* __restrict__ meta, float* __restrict__ blkk) {
+                       const int* __restrict__ meta, __half* __restrict__ blkk) {
   __shared__ float sx[128];
   __shared__ float red[4];
   const int row = blockIdx.x, t = threadIdx.x;
@@ -81,12 +81,12 @@ qwen4_qsa_blockkey_f32(const float* __restrict__ idxk, const uint16_t* __restric
   __syncthreads();
   q4q_rope64(sx, 4 * b, t);
   __syncthreads();
-  blkk[(size_t)b * 128 + t] = sx[t];
+  blkk[(size_t)b * 128 + t] = __float2half(sx[t]);
 }
 
-// 블록 점수. CTA 하나 = 블록 64개(워프 8개 × 8행). grid = (ceil(max_blocks/64), M), block = 256.
+// 블록 점수(FP16 blkk). CTA 하나 = 블록 64개(워프 8개 × 8행). grid = (ceil(max_blocks/64), M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
-qwen4_qsa_score_f32(const float* __restrict__ qidx, const float* __restrict__ blkk, const int* __restrict__ meta,
+qwen4_qsa_score_f32(const float* __restrict__ qidx, const __half* __restrict__ blkk, const int* __restrict__ meta,
                     float* __restrict__ scores, int stride) {
   __shared__ float sq[512];
   const int row = blockIdx.y;
@@ -106,10 +106,12 @@ qwen4_qsa_score_f32(const float* __restrict__ qidx, const float* __restrict__ bl
   for (int i = 0; i < 8; ++i) {
     const int b = base + warp + 8 * i;
     if (b >= nvis) break;
-    const float4 k = __ldg(reinterpret_cast<const float4*>(blkk + (size_t)b * 128 + lane * 4));
+    const uint2 kh2 = __ldg(reinterpret_cast<const uint2*>(blkk + (size_t)b * 128 + lane * 4));
+    const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.x));
+    const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh2.y));
     float d[4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) d[h] = fmaf(qv[h].w, k.w, fmaf(qv[h].z, k.z, fmaf(qv[h].y, k.y, qv[h].x * k.x)));
+    for (int h = 0; h < 4; ++h) d[h] = fmaf(qv[h].w, k1.y, fmaf(qv[h].z, k1.x, fmaf(qv[h].y, k0.y, qv[h].x * k0.x)));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
 #pragma unroll
@@ -210,6 +212,70 @@ qwen4_qsa_select_f32(const float* __restrict__ scores, const int* __restrict__ m
   rank = eq_pre;
   for (int i = lo; i < hi; ++i) {
     const uint32_t k = q4q_okey(sc[i]);
+    if (k > T) out[w++] = i;
+    else if (k == T) { if (rank < r) out[w++] = i; ++rank; }
+  }
+}
+
+// 음수가 아닌 FP16 점수(`uint16_t`, 부호 0이면 단조 증가)용 2패스 radix select.
+// 4패스×4B → 2패스×2B로 256K 선택 트래픽 3배 감소, 동점 낮은 인덱스 우선·오름차순 결정적 출력 동일. grid = M, block = 1024.
+__device__ __forceinline__ uint32_t q4q_okey16(uint16_t u) {
+  return (u & 0x8000u) ? 0u : (uint32_t)u;
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict__ meta, int* __restrict__ sel, int stride) {
+  __shared__ int hist[256];
+  __shared__ uint32_t s_want, s_mask;
+  __shared__ int s_krem;
+  __shared__ int s_scan[32];
+  const int row = blockIdx.x, t = threadIdx.x;
+  const int p = meta[0] + row;
+  if (p + 1 <= Q4Q_DENSE_MAX) return;
+  const int nvis = (p + 1) >> 2;
+  const uint16_t* sc = scores + (size_t)row * stride;
+  int* out = sel + (size_t)row * Q4Q_TOPK;
+  if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
+  __syncthreads();
+  for (int shift = 8; shift >= 0; shift -= 8) {
+    if (t < 256) hist[t] = 0;
+    __syncthreads();
+    const uint32_t want = s_want, mask = s_mask;
+    for (int i = t; i < nvis; i += 1024) {
+      const uint32_t k = q4q_okey16(__ldg(sc + i));
+      if ((k & mask) == want) atomicAdd(&hist[(k >> shift) & 255u], 1);
+    }
+    __syncthreads();
+    if (t == 0) {
+      int cum = 0, d = 255;
+      const int krem = s_krem;
+      for (; d > 0; --d) {
+        if (cum + hist[d] >= krem) break;
+        cum += hist[d];
+      }
+      s_krem = krem - cum;
+      s_want = want | ((uint32_t)d << shift);
+      s_mask = mask | (0xFFu << shift);
+    }
+    __syncthreads();
+  }
+  const uint32_t T = s_want;
+  const int r = s_krem;
+  const int S = (nvis + 1023) / 1024;
+  const int lo = t * S, hi = min(nvis, lo + S);
+  int eqc = 0;
+  for (int i = lo; i < hi; ++i) eqc += (q4q_okey16(__ldg(sc + i)) == T);
+  const int eq_pre = q4q_excl_scan(eqc, s_scan);
+  int rank = eq_pre, selc = 0;
+  for (int i = lo; i < hi; ++i) {
+    const uint32_t k = q4q_okey16(__ldg(sc + i));
+    if (k > T) ++selc;
+    else if (k == T) { if (rank < r) ++selc; ++rank; }
+  }
+  int w = q4q_excl_scan(selc, s_scan);
+  rank = eq_pre;
+  for (int i = lo; i < hi; ++i) {
+    const uint32_t k = q4q_okey16(__ldg(sc + i));
     if (k > T) out[w++] = i;
     else if (k == T) { if (rank < r) out[w++] = i; ++rank; }
   }

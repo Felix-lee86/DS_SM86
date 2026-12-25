@@ -24,7 +24,7 @@ use crate::qwen4_weights::{ExpertSet, GpuExact, GpuLinear, LinearKind, Qwen4Laye
 /// 커널 cubin 이름(`kernels/sm86/qwen4_prefill_sm86.cu`).
 pub const QWEN4_PREFILL_STEM: &str = "qwen4_prefill_sm86";
 const PF_TB: usize = 64;
-const QSA_QB: usize = 64;
+const QSA_QB: usize = 128;
 const PLE_SUB: usize = 16;
 const TAP_ROW: usize = 5 * D;
 const NEXP: usize = 256;
@@ -225,7 +225,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         };
         let f = |n: usize| n * 4 * m;
         let stride = ex.cfg.max_ctx / 4 + 1;
-        let meta_n = 2 + m / QSA_QB + 2 + m / PLE_SUB + 2;
+        let meta_n = 2 + m.div_ceil(QSA_QB) + 2 + m.div_ceil(PLE_SUB) + 2;
         let inbuf = a(2 * m * D * 4 + meta_n * 4)?;
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
         // 수명이 겹치지 않는 버퍼 별칭: y_dn ← [qkv|cvb](GDN 전용, MoE 때는 죽어 있음), y_gu ← gate_rot(HC 믹스 후 죽음).
@@ -508,9 +508,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 
     /// 좁고 긴 형상(N ≤ 512, K ≥ 4096: HC down)은 split-K로 병렬도를 확보한다. 분할 수(1 = 미사용).
-    fn splitk(l: &GpuLinear) -> usize {
+    /// M ≥ 4096이면 이미 그리드가 2배 넓으므로 splits를 절반(4)으로 줄여 wbuf 32 MiB 안에 수용한다.
+    fn splitk(l: &GpuLinear, m: usize) -> usize {
         if l.n <= 512 && l.k >= 4096 && l.k % 1024 == 0 {
-            l.k / 1024
+            if m >= 4096 { (l.k / 2048).max(2) } else { l.k / 1024 }
         } else {
             1
         }
@@ -518,7 +519,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
 
     /// INT8 dense GEMM. `defer`이고 cuBLAS 경로면 y에 s32 누산만 남기고 `Some((unit, corr))`을 돌려준다(소비 커널이 에필로그 융합).
     fn gemm_lin_defer(&self, l: &GpuLinear, xh: u64, xl: u64, sumx: u64, sx: u64, y: u64, m: usize) -> Result<Option<(f32, f32)>, String> {
-        if sx != 0 && self.dcublas_ok(l, m) && Self::splitk(l) == 1 {
+        if sx != 0 && self.dcublas_ok(l, m) && Self::splitk(l, m) == 1 {
             return self.gemm_lin_i8_cublas(l, xh, sumx, sx, y, m, true);
         }
         self.gemm_lin(l, xh, xl, sumx, sx, y, m)?;
@@ -546,7 +547,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             }
         };
         let (sr, ni) = (l.s_row, n as i32);
-        let splits = Self::splitk(l);
+        let splits = Self::splitk(l, m);
         if splits > 1 {
             // 부분합 [splits][m][n] s32는 언팩 가중치 뒤 wbuf 여유 공간(32 MiB 중 N·K 이후)에 둔다.
             let cpart = w8 + ((n * k + 255) & !255usize) as u64;
@@ -636,7 +637,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
         let sx1;
         // up GEMM 에필로그를 mix_out에 융합하는 경로면 xn f32를 쓰지 않는다(mix_out이 res·inv로 재계산; 디버그 중단 시에만 기록).
-        let fuse_up = self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 && self.dcublas_ok(&hc.up, m) && Self::splitk(&hc.up) == 1;
+        let fuse_up = self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 && self.dcublas_ok(&hc.up, m) && Self::splitk(&hc.up, m) == 1;
         if self.hc_fuse && self.i8 && self.i8_mask & 4 != 0 {
             let (xq, sx, sq, inv) = (b.xh_big, b.sx_big, b.sumx_big, b.hc_inv);
             let xr_dbg = if self.stop.get().is_some() { b.xr } else { 0 };
@@ -774,12 +775,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             );
             let mut p = kargs![ip, iqn, meta, qi, ik];
             unsafe { self.qk.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, st, &mut p)? };
-            let (ikn, bk) = (a.index_k_layernorm.ptr, qs.blkk_ptr() + (ai * qs.stride() * 128 * 4) as u64);
+            let (ikn, bk) = (a.index_k_layernorm.ptr, qs.blkk_ptr() + (ai * qs.stride() * 128 * 2) as u64);
             let mut p = kargs![ik, ikn, meta, bk];
             unsafe { self.qk.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, st, &mut p)? };
             if pos0 + m > QSA_DENSE_MAX {
                 let stride = qs.stride() as i32;
-                let gx = (ctx / 4).div_ceil(64) as u32;
+                let gx = ((pos0 + m) / 4).div_ceil(64).max(1) as u32;
                 let nsb = m.div_ceil(QSA_QB);
                 for sb in 0..nsb {
                     let r0 = sb * QSA_QB;
@@ -787,17 +788,19 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     let qsb = b.qidx + (r0 * 512 * 4) as u64;
                     let msb = b.meta + (4 * (1 + sb)) as u64;
                     let sc = b.scores;
+                    let ssb = b.sel + (r0 * 512 * 4) as u64;
                     if self.score_tc {
                         let rws = rows as i32;
                         let mut p = kargs![qsb, bk, msb, sc, stride, rws];
-                        unsafe { self.pf.launch("pf_qsa_score_tc", [gx, rows.div_ceil(16) as u32, 1], 128, 0, st, &mut p)? };
+                        unsafe { self.pf.launch("pf_qsa_score_tc_f16", [gx, rows.div_ceil(128) as u32, 1], 128, 0, st, &mut p)? };
+                        let mut p = kargs![sc, msb, ssb, stride];
+                        unsafe { self.qk.launch("qwen4_qsa_select_f16", [rows as u32, 1, 1], 1024, 0, st, &mut p)? };
                     } else {
                         let mut p = kargs![qsb, bk, msb, sc, stride];
                         unsafe { self.qk.launch("qwen4_qsa_score_f32", [gx, rows as u32, 1], 256, 0, st, &mut p)? };
+                        let mut p = kargs![sc, msb, ssb, stride];
+                        unsafe { self.qk.launch("qwen4_qsa_select_f32", [rows as u32, 1, 1], 1024, 0, st, &mut p)? };
                     }
-                    let ssb = b.sel + (r0 * 512 * 4) as u64;
-                    let mut p = kargs![sc, msb, ssb, stride];
-                    unsafe { self.qk.launch("qwen4_qsa_select_f32", [rows as u32, 1, 1], 1024, 0, st, &mut p)? };
                 }
             }
         }
@@ -927,7 +930,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (ko, vo) = (p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.b.ple_hist);
         let nsb = m.div_ceil(PLE_SUB);
-        let meta_base = b.meta + (4 * (2 + self.m / QSA_QB + 1)) as u64;
+        let meta_base = b.meta + (4 * (2 + self.m.div_ceil(QSA_QB) + 1)) as u64;
         for sb in 0..nsb {
             let r0 = sb * PLE_SUB;
             let rows = (m - r0).min(PLE_SUB);
@@ -1026,7 +1029,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
 
     /// 링 슬롯 `ring`의 채워진 입력을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
     fn h2d_ring(&self, ring: usize) -> Result<(), String> {
-        let meta_n = 2 + self.m / QSA_QB + 2 + self.m / PLE_SUB + 2;
+        let meta_n = 2 + self.m.div_ceil(QSA_QB) + 2 + self.m.div_ceil(PLE_SUB) + 2;
         let bytes = 2 * self.m * D * 4 + meta_n * 4;
         let ps = self.pinned.borrow();
         self.ex.drv.memcpy_h2d_async_at(self.b.inbuf, &ps[ring].as_slice()[..bytes], &self.ex.stream).map_err(s)?;
@@ -1271,7 +1274,7 @@ fn fill_inputs(
     for sb in 0..m.div_ceil(QSA_QB) {
         put(1 + sb, pos0 + sb * QSA_QB);
     }
-    let ple_base = 2 + cap_m / QSA_QB + 1;
+    let ple_base = 2 + cap_m.div_ceil(QSA_QB) + 1;
     for sb in 0..m.div_ceil(PLE_SUB) {
         put(ple_base + sb, pos0 + sb * PLE_SUB);
     }
