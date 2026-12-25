@@ -181,6 +181,8 @@ pub struct ChunkPrefill<'e, 'd> {
     stop: Cell<Option<(usize, u32)>>,
     /// MoE 중간 출력(`y_gu`/`y_dn`) FP16 직결(`PF_MOE_F16=0`으로 FP32 폴백).
     moe_f16: bool,
+    /// HC up Plain8 GEMM + mix_out 단일 커널 융합(`PF_HC_UP_FUSE=0`으로 cuBLAS 폴백).
+    hc_up_fuse: bool,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -359,6 +361,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
             moe_f16: std::env::var("PF_MOE_F16").map(|v| v != "0").unwrap_or(true),
+            hc_up_fuse: std::env::var("PF_HC_UP_FUSE").map(|v| v != "0").unwrap_or(true),
         })
     }
 
@@ -693,27 +696,46 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", [1, m as u32, 1], 64, 0, st, &mut p)? };
             self.act(b.lo2, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 256, m, 2, 4)?
         };
-        let du = self.gemm_lin_defer(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
-        let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
         let mut fused_out = false;
-        if let Some((unit, corr)) = du {
-            if !fuse_up {
-                return Err("HC up 에필로그 융합 조건 불일치".into());
-            }
-            let (sq, sr, inv) = (b.sumx_big, hc.up.s_row, b.hc_inv);
-            if fast_512 && want_rot_i8 && rot_sign != 0 {
-                let (xhb, xqr, sxr, sqr) = (b.xh_blk, b.xh_rot, b.sx_rot, b.sumx_rot);
-                let bi_out = if want_blk_f32 { bi } else { 0 };
-                let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi_out, xhb, xqr, sxr, sqr, tap];
-                unsafe { self.pf.launch("pf_hc_mix_out_i8_512", [1, m as u32, 1], 512, 0, st, &mut p)? };
+        let use_up_mix = fast_512
+            && self.hc_up_fuse
+            && matches!(hc.up.kind, LinearKind::Plain8)
+            && hc.up.n == WIDE
+            && hc.up.k == 256;
+        if use_up_mix {
+            let (xq, wu8, sr, uo, inv, bi, xhb) = (b.xh_big, hc.up.data, hc.up.s_row, hc.up.out_signs, b.hc_inv, b.blk_in, b.xh_blk);
+            let xhb_out = if want_rot_i8 && rot_sign != 0 { xhb } else { 0 };
+            let mi = m as i32;
+            let mut p = kargs![xq, sx2, wu8, sr, uo, res, inv, hcn, bi, xhb_out, tap, mi];
+            unsafe { self.pf.launch("pf_hc_up_mix_i8", [16, m.div_ceil(32) as u32, 1], 128, 0, st, &mut p)? };
+            if want_rot_i8 && rot_sign != 0 {
+                let (xqr, sxr, sqr) = (b.xh_rot, b.sx_rot, b.sumx_rot);
+                let mut p = kargs![bi, rot_sign, xqr, sxr, sqr];
+                unsafe { self.pf.launch("pf_rot_in2048_i8_2k", [1, m as u32, 1], 256, 0, st, &mut p)? };
                 fused_out = true;
-            } else {
-                let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi, xo, tap];
-                unsafe { self.pf.launch("pf_hc_mix_out_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
             }
         } else {
-            let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
-            unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            let du = self.gemm_lin_defer(&hc.up, b.xh_big, xl_big, b.sumx_big, sx2, b.gate_rot, m)?;
+            let (gr, uo, xn2, bi, xo) = (b.gate_rot, hc.up.out_signs, b.xn, b.blk_in, b.xrot);
+            if let Some((unit, corr)) = du {
+                if !fuse_up {
+                    return Err("HC up 에필로그 융합 조건 불일치".into());
+                }
+                let (sq, sr, inv) = (b.sumx_big, hc.up.s_row, b.hc_inv);
+                if fast_512 && want_rot_i8 && rot_sign != 0 {
+                    let (xhb, xqr, sxr, sqr) = (b.xh_blk, b.xh_rot, b.sx_rot, b.sumx_rot);
+                    let bi_out = if want_blk_f32 { bi } else { 0 };
+                    let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi_out, xhb, xqr, sxr, sqr, tap];
+                    unsafe { self.pf.launch("pf_hc_mix_out_i8_512", [1, m as u32, 1], 512, 0, st, &mut p)? };
+                    fused_out = true;
+                } else {
+                    let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi, xo, tap];
+                    unsafe { self.pf.launch("pf_hc_mix_out_i8", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+                }
+            } else {
+                let mut p = kargs![gr, uo, xn2, rot_sign, bi, xo, tap];
+                unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, st, &mut p)? };
+            }
         }
         self.tick("hc")?;
         Ok(fused_out)

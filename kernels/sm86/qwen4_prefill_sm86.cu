@@ -2788,7 +2788,7 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
       inj_out[t] = a;
     }
   }
-  // RHT 8192: 각 워프가 256-블록 2개 처리 후 256스레드가 32-point WHT
+  // RHT 8192: 각 워프가 256-블록 2개 처리 후 512스레드 전원 참여 H_32 = H_2 ⊗ H_16 (유휴 0, 레지스터 32→16)
   q4c_sign_in8(xn0, sign_bits, e0);
   q4c_wht256(xn0, lane);
   q4c_st8(sm + e0, xn0);
@@ -2796,14 +2796,16 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
   q4c_wht256(xn1, lane);
   q4c_st8(sm + e1, xn1);
   __syncthreads();
-  if (t < 256) {
-    float c[32];
+  {
+    const int h2 = t >> 8, col = t & 255;
+    const int mbase = h2 * 16;
+    float c[16];
 #pragma unroll
-    for (int m = 0; m < 32; ++m) c[m] = sm[m * 256 + t];
+    for (int m = 0; m < 16; ++m) c[m] = sm[(mbase + m) * 256 + col];
 #pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
+    for (int h = 1; h < 16; h <<= 1) {
 #pragma unroll
-      for (int i = 0; i < 32; ++i) {
+      for (int i = 0; i < 16; ++i) {
         if (!(i & h)) {
           const float a = c[i], b = c[i + h];
           c[i] = a + b;
@@ -2812,15 +2814,19 @@ pf_hc_norm_rht_i8_512(float* __restrict__ res, const float* __restrict__ pend_bl
       }
     }
 #pragma unroll
-    for (int m = 0; m < 32; ++m) sm[m * 256 + t] = c[m];
+    for (int m = 0; m < 16; ++m) sm[(mbase + m) * 256 + col] = c[m];
   }
   __syncthreads();
   const float sc = 1.0f / sqrtf(8192.0f);
+  const int lo0 = e0 & 4095, lo1 = e1 & 4095;
+  const bool hi_half = (warp >= 8);
   float o0[8], o1[8], am = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    o0[i] = sm[e0 + i] * sc;
-    o1[i] = sm[e1 + i] * sc;
+    const float a0 = sm[lo0 + i], b0 = sm[lo0 + 4096 + i];
+    const float a1 = sm[lo1 + i], b1 = sm[lo1 + 4096 + i];
+    o0[i] = (hi_half ? (a0 - b0) : (a0 + b0)) * sc;
+    o1[i] = (hi_half ? (a1 - b1) : (a1 + b1)) * sc;
     am = fmaxf(am, fmaxf(fabsf(o0[i]), fabsf(o1[i])));
   }
   am = q4c_warp_max(am);
@@ -2999,6 +3005,202 @@ pf_hc_mix_out_i8_512(const int* __restrict__ gate_acc, const uint32_t* __restric
     for (int w = 0; w < 8; ++w) total += red[w];
     sx_rot[r] = am / 127.0f;
     sq_rot[r] = total;
+  }
+}
+
+// 3b) pf_hc_up_mix_i8: hc.up (Plain8 [8192,256] INT8 TC GEMM) + H128_out + sigmoid + res 믹스 단일 커널 완전 융합!
+//     기존 cuBLAS hc.up + pf_hc_mix_out의 gate_rot INT32 134.2 MB 쓰기+읽기(268 MB × 80블록 = 21.5 GB/청크) + pf_unpack_s8_p8 완전 제거!
+//     CTA = 32토큰 × 128출력차원(c = blockIdx.x, 0..15), 4워프(128스레드), SMEM 24.1 KiB(sW 16 KiB ≡ sOut 16 KiB 별칭).
+//     grid = (16, ceil(M/32), 1), block = 128.
+extern "C" __global__ void __launch_bounds__(128, 3)
+pf_hc_up_mix_i8(const int8_t* __restrict__ xq, const float* __restrict__ sx,
+                const uint8_t* __restrict__ w_u8, const __half* __restrict__ sr,
+                const uint32_t* __restrict__ osign, const float* __restrict__ res,
+                const float* __restrict__ inv, const uint16_t* __restrict__ hc_norm,
+                float* __restrict__ blk_in, uint16_t* __restrict__ xh_blk,
+                float* __restrict__ tap, int M) {
+  __shared__ __align__(16) uint8_t sX[2 * 4096];  // 2×(32행 × 128 B) = 8 KiB
+  __shared__ __align__(16) uint8_t sW[16384];     // 4워프 × 2타일 × 16행 × 128 B = 16 KiB (sOut[32][128] f32와 별칭)
+  __shared__ float sSx[32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int c = blockIdx.x;
+  const int m0 = (int)blockIdx.y * 32;
+  const int cnt = min(32, M - m0);
+  if (cnt <= 0) return;
+  // 1) 입력 xq [32][256] INT8 및 sx [32]를 CTA 시작 시 단 1회 SMEM 적재
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = tid + 128 * i;  // 0..511 (32행 × 16개 16B 조각)
+    const int r = idx >> 4, pa = idx & 15, kc = pa >> 3, p = pa & 7;
+    const int rm = m0 + min(r, cnt - 1);
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(xq + (size_t)rm * 256 + pa * 16));
+    *reinterpret_cast<uint4*>(&sX[kc * 4096 + r * 128 + ((p ^ (2 * (r & 3))) << 4)]) = v;
+  }
+  if (tid < 32) sSx[tid] = __ldg(sx + m0 + min(tid, cnt - 1));
+  __syncthreads();
+
+  float4 sum[8];
+#pragma unroll
+  for (int loc = 0; loc < 8; ++loc) sum[loc] = make_float4(0.f, 0.f, 0.f, 0.f);
+  float* sOut = reinterpret_cast<float*>(sW);
+
+#pragma unroll 1
+  for (int s = 0; s < 4; ++s) {
+    const int blk_idx = s * 16 + c;
+    const int row_base = blk_idx * 128 + warp * 32;
+    int acc[2][4][4];
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        acc[rr][nt][0] = 0; acc[rr][nt][1] = 0; acc[rr][nt][2] = 0; acc[rr][nt][3] = 0;
+      }
+    }
+    // K = 256 = 2 청크 × 128 B
+#pragma unroll
+    for (int kc = 0; kc < 2; ++kc) {
+      uint8_t* sw_w = sW + warp * 4096;
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        uint8_t* dst = sw_w + rr * 2048;
+        const uint8_t* wb = w_u8 + (size_t)(row_base + rr * 16) * 256 + kc * 128;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int idx = lane + 32 * i, r = idx >> 3, p = idx & 7;
+          const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wb + (size_t)r * 256 + p * 16));
+          *reinterpret_cast<uint4*>(dst + r * 128 + ((p ^ (r & 7)) << 4)) = wv;
+        }
+      }
+      __syncwarp();
+      const uint8_t* sx_c = sX + kc * 4096;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const int pa = (2 * ks) ^ g, pb = (2 * ks + 1) ^ g;
+        uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+          const uint8_t* swr = sw_w + rr * 2048;
+          a0[rr] = *reinterpret_cast<const uint32_t*>(swr + g * 128 + (pa << 4) + 4 * t) ^ 0x80808080u;
+          a1[rr] = *reinterpret_cast<const uint32_t*>(swr + (g + 8) * 128 + (pa << 4) + 4 * t) ^ 0x80808080u;
+          a2[rr] = *reinterpret_cast<const uint32_t*>(swr + g * 128 + (pb << 4) + 4 * t) ^ 0x80808080u;
+          a3[rr] = *reinterpret_cast<const uint32_t*>(swr + (g + 8) * 128 + (pb << 4) + 4 * t) ^ 0x80808080u;
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const int rt = nt * 8 + g, px = (2 * ks + (t >> 1)) ^ (2 * (rt & 3));
+          const uint2 b = *reinterpret_cast<const uint2*>(sx_c + rt * 128 + (px << 4) + 8 * (t & 1));
+          pf_mma_s8(acc[0][nt], a0[0], a1[0], a2[0], a3[0], b.x, b.y);
+          pf_mma_s8(acc[1][nt], a0[1], a1[1], a2[1], a3[1], b.x, b.y);
+        }
+      }
+    }
+    __syncthreads();
+    // 에필로그 → sOut[32][128] (sW 재사용)
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+      const int rl = warp * 32 + rr * 16 + g;
+      const float sa = __half2float(__ldg(sr + blk_idx * 128 + rl));
+      const float sb = __half2float(__ldg(sr + blk_idx * 128 + rl + 8));
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+          const int ti = nt * 8 + 2 * t + cc;
+          const float xs = sSx[ti];
+          sOut[ti * 128 + rl] = (float)acc[rr][nt][cc] * (xs * sa);
+          sOut[ti * 128 + rl + 8] = (float)acc[rr][nt][2 + cc] * (xs * sb);
+        }
+      }
+    }
+    __syncthreads();
+    // 4워프가 32토큰을 8토큰씩 분담해 H128_out + sigmoid + res 믹스 누적
+    const int e = s * 2048 + c * 128 + lane * 4;
+    float hnw[4];
+    hnw[0] = 1.0f + q4c_bf16(hc_norm, e);
+    hnw[1] = 1.0f + q4c_bf16(hc_norm, e + 1);
+    hnw[2] = 1.0f + q4c_bf16(hc_norm, e + 2);
+    hnw[3] = 1.0f + q4c_bf16(hc_norm, e + 3);
+#pragma unroll
+    for (int loc = 0; loc < 8; ++loc) {
+      const int ti = warp + 4 * loc;
+      if (ti < cnt) {
+        float4 v = *reinterpret_cast<const float4*>(&sOut[ti * 128 + lane * 4]);
+        v = q4c_h128_out(v, osign, blk_idx * 128, lane);
+        const size_t r = (size_t)(m0 + ti);
+        const float4 x = q4c_ld4(res + r * 8192 + e);
+        const float iv = __ldg(inv + r * 4 + s);
+        sum[loc].x = fmaf(q4c_sigmoid(v.x), x.x * iv * hnw[0], sum[loc].x);
+        sum[loc].y = fmaf(q4c_sigmoid(v.y), x.y * iv * hnw[1], sum[loc].y);
+        sum[loc].z = fmaf(q4c_sigmoid(v.z), x.z * iv * hnw[2], sum[loc].z);
+        sum[loc].w = fmaf(q4c_sigmoid(v.w), x.w * iv * hnw[3], sum[loc].w);
+      }
+    }
+    if (s < 3) __syncthreads();
+  }
+
+  const int out_e = c * 128 + lane * 4;
+#pragma unroll
+  for (int loc = 0; loc < 8; ++loc) {
+    const int ti = warp + 4 * loc;
+    if (ti < cnt) {
+      const size_t r = (size_t)(m0 + ti);
+      float4 v = make_float4(sum[loc].x * 0.25f, sum[loc].y * 0.25f, sum[loc].z * 0.25f, sum[loc].w * 0.25f);
+      if (blk_in != nullptr) *reinterpret_cast<float4*>(blk_in + r * 2048 + out_e) = v;
+      if (xh_blk != nullptr) {
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(xh_blk + r * 2048 + out_e) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+      }
+      if (tap != nullptr) *reinterpret_cast<float4*>(tap + r * 10240 + out_e) = v;
+    }
+  }
+}
+
+// 3c) pf_rot_in2048_i8_2k: blk_in [M][2048] f32 → WHT2048 + INT8 양자화 직출력 (pf_hc_up_mix_i8 후속, 8워프 SMEM 8 KiB → 6 CTA/SM).
+//     grid = (1, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+pf_rot_in2048_i8_2k(const float* __restrict__ x, const uint32_t* __restrict__ sign_bits,
+                    int8_t* __restrict__ xq_out, float* __restrict__ sx_out, float* __restrict__ sq_out) {
+  __shared__ float sm[2048];
+  __shared__ float red[8];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const size_t r = blockIdx.y;
+  x += r * 2048;
+  xq_out += r * 2048;
+  const int b = warp * 256 + lane * 8;
+  float v[8];
+  q4c_ld8(x + b, v);
+  q4c_sign_in8(v, sign_bits, b);
+  q4c_wht_block<8>(v, warp, lane, sm, 1);
+  const float sc = 1.0f / sqrtf(2048.0f);
+  float am = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { v[i] *= sc; am = fmaxf(am, fabsf(v[i])); }
+  am = q4c_warp_max(am);
+  if (lane == 0) red[warp] = am;
+  __syncthreads();
+  am = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) am = fmaxf(am, red[w]);
+  __syncthreads();
+  const float invq = am > 0.f ? 127.0f / am : 0.f;
+  int qi[8], qs = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { qi[i] = __float2int_rn(v[i] * invq); qs += qi[i]; }
+  const uint32_t w0 = (uint32_t)(qi[0] & 255) | ((uint32_t)(qi[1] & 255) << 8) | ((uint32_t)(qi[2] & 255) << 16) | ((uint32_t)(qi[3] & 255) << 24);
+  const uint32_t w1 = (uint32_t)(qi[4] & 255) | ((uint32_t)(qi[5] & 255) << 8) | ((uint32_t)(qi[6] & 255) << 16) | ((uint32_t)(qi[7] & 255) << 24);
+  *reinterpret_cast<uint32_t*>(xq_out + (b & ~31) + pf_i8_pos(b & 31)) = w0;
+  *reinterpret_cast<uint32_t*>(xq_out + (b & ~31) + pf_i8_pos((b + 4) & 31)) = w1;
+  const float ws = q4c_warp_sum((float)qs);
+  if (lane == 0) red[warp] = ws;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total += red[w];
+    sx_out[r] = am / 127.0f;
+    sq_out[r] = total;
   }
 }
 
