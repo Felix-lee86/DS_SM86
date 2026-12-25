@@ -230,6 +230,19 @@ impl<'d> Qwen4Exec<'d> {
                 if nw != 8 && nw != 16 {
                     return Err(format!("M행 packed GEMV는 NW 8/16만 지원(N={}, K={}, NW={nw})", l.n, l.k));
                 }
+                if let Some(&s8_ptr) = self.s8_cache.borrow().get(&l.data) {
+                    let name = self.nm(format!("qwen4_fitq_gemv_s8_tc_w{nw}_m8"));
+                    let corr = match tier.code() {
+                        "t2" | "t2p5" | "t3" => 2.0f32 - (32347.0f32 / 256.0 - 126.0),
+                        "t3p5" => 0.0f32,
+                        _ => -0.5f32,
+                    };
+                    let (n, k, mi, unit, s_row) = (l.n as i32, l.k as i32, m as i32, l.unit, l.s_row);
+                    let mut p = kargs![x, s8_ptr, s_row, y, n, k, mi, unit, corr];
+                    return unsafe {
+                        self.fit.launch(name, [(l.n / 16) as u32, 1, 1], (nw * 32) as u32, 0, &self.stream, &mut p)
+                    };
+                }
                 let name = self.nm(format!("qwen4_fitq_gemv_{}_w{nw}_m8", tier.code()));
                 let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
                 let (data, s_row) = (l.data, l.s_row);

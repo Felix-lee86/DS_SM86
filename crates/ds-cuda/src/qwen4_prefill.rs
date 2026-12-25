@@ -35,16 +35,30 @@ impl<'d> Qwen4Exec<'d> {
         dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
     ) -> Result<PrefillOut, String> {
+        self.prefill_windows_from(tokens, 0, dr, want_logits)
+    }
+
+    /// `start_pos == 0`이면 `reset()` 후 전체, `> 0`이면 기존 상태(Prefix 캐시 복원 직후)에서 `start_pos..`만 이어 창 프리필한다.
+    pub fn prefill_windows_from(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
-        if p == 0 || p > self.cfg.max_ctx {
-            return Err(format!("프롬프트 길이 {p}가 범위(1..={}) 밖", self.cfg.max_ctx));
+        if p == 0 || start_pos >= p || p > self.cfg.max_ctx {
+            return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", self.cfg.max_ctx));
         }
-        self.reset()?;
+        if start_pos == 0 {
+            self.reset()?;
+        }
         let t0 = Instant::now();
-        let nwin = p.div_ceil(MM);
+        let rem = p - start_pos;
+        let nwin = rem.div_ceil(MM);
         let drafter_from = p.saturating_sub(DRAFTER_WINDOW + MM);
         for w in 0..nwin {
-            let pos = w * MM;
+            let pos = start_pos + w * MM;
             let m = (p - pos).min(MM);
             if w + 1 == nwin {
                 self.verify_graph(tokens, pos, m)?;
@@ -59,7 +73,7 @@ impl<'d> Qwen4Exec<'d> {
             }
             self.commit_window_all()?;
         }
-        let m_last = p - (nwin - 1) * MM;
+        let m_last = p - (start_pos + (nwin - 1) * MM);
         let next = *self.read_verify_tokens(m_last)?.last().ok_or("빈 검증 토큰")?;
         let last_logits = if want_logits {
             let all = self.read_verify_logits(m_last)?;

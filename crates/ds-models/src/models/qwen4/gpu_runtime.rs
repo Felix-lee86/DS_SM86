@@ -29,7 +29,7 @@ use ds_cuda::driver::{CudaDriver, CUcontext};
 use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{Qwen4Drafter, SpecStats};
 use ds_cuda::qwen4_dflash_ref::DF_BLOCK;
-use ds_cuda::qwen4_gpu_exec::{ExecConfig, Qwen4Exec};
+use ds_cuda::qwen4_gpu_exec::{ExecConfig, PrefixStateBuf, Qwen4Exec};
 use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
@@ -234,6 +234,11 @@ impl ReqState {
     }
 }
 
+struct PrefixCacheSlot {
+    buf: PrefixStateBuf<'static>,
+    tokens: Vec<u32>,
+}
+
 /// Qwen4 GPU 실행기·가중치·드래프터·청크 프리필을 소유하는 서빙 런타임.
 ///
 /// CUDA 자원은 프로세스 수명 동안 유지하도록 `Box::leak`로 'static 참조를 만든다
@@ -259,6 +264,7 @@ pub struct Qwen4GpuRuntime {
     adapt_probe_interval: usize,
     adapt_probe_max: usize,
     spec_log: bool,
+    prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
 }
 
@@ -344,6 +350,18 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
+        let prefix_cache = if env_flag("DS_PREFIX_CACHE") {
+            let buf = exec
+                .alloc_prefix_buf(drafter)
+                .map_err(|e| format!("Qwen4 GPU Prefix 캐시 할당 실패: {e}"))?;
+            eprintln!(
+                "[qwen4] DS_PREFIX_CACHE=1: O(1) GPU Prefix 스냅샷 슬롯 {:.1} MiB 할당",
+                buf.total_bytes as f64 / 1_048_576.0
+            );
+            Some(PrefixCacheSlot { buf, tokens: Vec::new() })
+        } else {
+            None
+        };
         let qsa_budget = ds_cuda::qwen4_qsa::QSA_TOPK as u32 * 4;
         eprintln!(
             "[qwen4] 적재 완료 {:.1}s dir={} ctx={} kv={} chunk={} spec={} adaptive={} ko_alpha={} qsa={} vram_weights={} MiB",
@@ -379,6 +397,7 @@ impl Qwen4GpuRuntime {
             adapt_probe_interval,
             adapt_probe_max,
             spec_log,
+            prefix_cache,
             req: None,
         };
         Ok(rt)
@@ -475,11 +494,67 @@ impl Qwen4GpuRuntime {
         };
         let sampling = !config.is_greedy() || pen.active();
         let t0 = Instant::now();
-        let out = if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
+        let mut last_win_rows: usize = 1;
+        let out = if let Some(ref mut pc) = self.prefix_cache {
+            let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
+            if !pc.tokens.is_empty()
+                && prompt.len() > pc.tokens.len()
+                && prompt[..pc.tokens.len()] == pc.tokens[..]
+            {
+                // Prefix HIT: KV·QSA blkk는 위치 0..sp-1에 이미 VRAM 상주 → 재귀 상태 116 MiB만 D2D 복원(~0.14 ms)
+                let sp = pc.tokens.len();
+                self.exec
+                    .restore_prefix_state(&pc.buf, self.drafter)
+                    .map_err(|e| format!("Qwen4 Prefix 복원 실패: {e}"))?;
+                let rem = prompt.len() - sp;
+                if rem <= QWEN4_SHORT_PREFILL_MAX {
+                    let r = rem % VERIFY_M;
+                    last_win_rows = if r == 0 { VERIFY_M } else { r };
+                    self.exec
+                        .prefill_windows_from(prompt, sp, self.drafter, sampling)
+                        .map_err(|e| format!("Qwen4 Prefix 꼬리 창 프리필 실패: {e}"))?
+                } else {
+                    last_win_rows = 1;
+                    cp.prefill_from(prompt, sp, self.drafter, sampling, true)
+                        .map_err(|e| format!("Qwen4 Prefix 꼬리 청크 프리필 실패: {e}"))?
+                }
+            } else if prompt.len() >= 256 {
+                // Prefix MISS(긴 프롬프트): 4-정렬 체크포인트 chk까지 청크 프리필 → 116 MiB 스냅샷 저장 → 꼬리 1~4토큰 마무리
+                let chk = (prompt.len() - 1) & !3;
+                cp.prefill_from(&prompt[..chk], 0, self.drafter, false, false)
+                    .map_err(|e| format!("Qwen4 Prefix 체크포인트 프리필 실패: {e}"))?;
+                self.exec
+                    .save_prefix_state(&pc.buf, self.drafter)
+                    .map_err(|e| format!("Qwen4 Prefix 저장 실패: {e}"))?;
+                pc.tokens.clear();
+                pc.tokens.extend_from_slice(&prompt[..chk]);
+                let rem = prompt.len() - chk;
+                last_win_rows = rem;
+                self.exec
+                    .prefill_windows_from(prompt, chk, self.drafter, sampling)
+                    .map_err(|e| format!("Qwen4 Prefix 체크포인트 꼬리 마무리 실패: {e}"))?
+            } else {
+                pc.tokens.clear();
+                if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
+                    let r = prompt.len() % VERIFY_M;
+                    last_win_rows = if r == 0 { VERIFY_M } else { r };
+                    self.exec
+                        .prefill_windows(prompt, self.drafter, sampling)
+                        .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
+                } else {
+                    last_win_rows = 1;
+                    cp.prefill(prompt, self.drafter, sampling)
+                        .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
+                }
+            }
+        } else if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
+            let r = prompt.len() % VERIFY_M;
+            last_win_rows = if r == 0 { VERIFY_M } else { r };
             self.exec
                 .prefill_windows(prompt, self.drafter, sampling)
                 .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
         } else {
+            last_win_rows = 1;
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
             cp.prefill(prompt, self.drafter, sampling)
                 .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
@@ -498,13 +573,7 @@ impl Qwen4GpuRuntime {
             let mut gpu_tok: Option<u32> = None;
             if !cfg.is_greedy() {
                 if let Some(k_top) = topk_k_for(&cfg) {
-                    // 창 프리필(≤64)은 마지막 창의 마지막 행이, 청크 프리필은 row0이 마지막 로짓이다.
-                    let row_count = if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
-                        let r = prompt.len() % VERIFY_M;
-                        if r == 0 { VERIFY_M } else { r }
-                    } else {
-                        1
-                    };
+                    let row_count = last_win_rows;
                     if pen.active() {
                         self.exec
                             .apply_verify_penalties(

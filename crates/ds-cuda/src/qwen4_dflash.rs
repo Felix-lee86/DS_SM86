@@ -591,6 +591,15 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         self.ex.extract_topk_from(self.b.logits, 7, k, inv_temp)
     }
 
+    /// 드래프터 컨텍스트 K/V 링 1개당 바이트 크기 및 `(ring_k, ring_v)` 디바이스 주소(Prefix 스냅샷용).
+    pub fn ring_bytes(&self) -> usize {
+        DF_LAYERS * DF_CAP * 256 * 4
+    }
+
+    pub fn ring_ptrs(&self) -> (u64, u64) {
+        (self.b.ring_k, self.b.ring_v)
+    }
+
     /// 프리필 청크: 스테이징 행 `rows`개(위치 `pos0..`)를 컨텍스트로 기록한다(그래프 한 번 + 동기화).
     pub fn ctx_prefill(&self, pos0: usize, rows: usize, use_graph: bool) -> Result<(), String> {
         self.upload_meta(0, pos0, rows, 0)?;

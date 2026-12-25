@@ -6,7 +6,7 @@
 //! 청크 종료 시 KV·GDN S/링·PLE 히스토리·(요청 시) DFlash2 탭이 `M≤8` 창/`spec_continue`와 호환되는 상태로 남는다.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
@@ -179,6 +179,8 @@ pub struct ChunkPrefill<'e, 'd> {
     wy_from: Cell<usize>,
     /// 디버그: `(층, 단계)` 직후 중단(1 = attn HC, 2 = 토큰믹서, 3 = mlp HC, 4 = MoE).
     stop: Cell<Option<(usize, u32)>>,
+    /// 사전 언팩 s8 가중치 매핑(`l.data` → 상주 `s8` 디바이스 주소, `DS_PREUNPACK_DENSE` 활성 시).
+    pre_s8: HashMap<u64, u64>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -312,6 +314,75 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             pinned.push(drv.mem_host_alloc(in_bytes).map_err(s)?);
             pin_ev.push(drv.event_create(0).map_err(s)?);
         }
+        // 방안 ②-B: `DS_PREUNPACK_DENSE` = 1/all(Dense+HC 1,456 MiB) | dense(Dense만 1,136 MiB) | t56(t5+t6만 800 MiB) | 0(기본 끔)
+        let pre_mode = std::env::var("DS_PREUNPACK_DENSE").unwrap_or_default().trim().to_ascii_lowercase();
+        let mut pre_s8: HashMap<u64, u64> = HashMap::new();
+        if matches!(pre_mode.as_str(), "1" | "all" | "dense" | "t56") && cb.is_some() {
+            let mut list: Vec<&GpuLinear> = Vec::new();
+            let want = |l: &GpuLinear| -> bool {
+                if l.n % 64 != 0 || l.k % 128 != 0 || l.n * l.k > 2 * 8192 * 2048 {
+                    return false;
+                }
+                match pre_mode.as_str() {
+                    "t56" => matches!(l.kind, LinearKind::Packed(t) if matches!(t.code(), "t5" | "t6")),
+                    "dense" => matches!(l.kind, LinearKind::Packed(_)),
+                    _ => true,
+                }
+            };
+            for ly in &ex.w.layers {
+                for l in [&ly.attn_hc.down, &ly.attn_hc.up, &ly.mlp_hc.down, &ly.mlp_hc.up] {
+                    if want(l) { list.push(l); }
+                }
+                match &ly.mixer {
+                    Qwen4Mixer::Gdn(g) => {
+                        for l in [&g.in_proj_qkv, &g.in_proj_z, &g.out_proj] {
+                            if want(l) { list.push(l); }
+                        }
+                    }
+                    Qwen4Mixer::Full(a) => {
+                        for l in [&a.q_proj, &a.o_proj] {
+                            if want(l) { list.push(l); }
+                        }
+                    }
+                }
+            }
+            if let Some(ref pl) = ex.w.ple {
+                for l in [&pl.key_proj, &pl.value_proj] {
+                    if want(l) { list.push(l); }
+                }
+            }
+            let total: usize = list.iter().map(|l| (l.n * l.k + 255) & !255usize).sum();
+            if total > 0 {
+                let slab_base = dev_alloc(drv, &mut keep, total)?;
+                let mut cur = slab_base;
+                let st = &ex.stream;
+                for l in &list {
+                    if pre_s8.contains_key(&l.data) {
+                        continue;
+                    }
+                    let sz = (l.n * l.k + 255) & !255usize;
+                    let dst = cur;
+                    cur += sz as u64;
+                    match l.kind {
+                        LinearKind::Packed(t) => {
+                            let name = ex.nm(format!("pf_unpack_s8_{}", t.code()));
+                            let (data, ki) = (l.data, l.k as i32);
+                            let mut p = kargs![data, dst, ki];
+                            unsafe { pf.launch(name, [(l.n / 16) as u32, (l.k / 32).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                            ex.register_s8_cache(l.data, dst);
+                        }
+                        LinearKind::Plain8 => {
+                            let (data, ng) = (l.data, (l.n * l.k / 32) as i32);
+                            let mut p = kargs![data, dst, ng];
+                            unsafe { pf.launch("pf_unpack_s8_p8", [(l.n * l.k / 32).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+                        }
+                    }
+                    pre_s8.insert(l.data, dst);
+                }
+                st.synchronize().map_err(s)?;
+                eprintln!("[qwen4] DS_PREUNPACK_DENSE={pre_mode}: {}개 텐서 사전 s8 언팩 완료 ({:.1} MiB)", pre_s8.len(), total as f64 / 1_048_576.0);
+            }
+        }
         Ok(Self {
             ex,
             pf,
@@ -347,6 +418,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             wy_f16: std::env::var("PF_WY_F16").map(|v| v != "0").unwrap_or(true),
             dcublas: use_cublas && std::env::var("PF_DCUBLAS").map(|v| v != "0").unwrap_or(true),
             stop: Cell::new(None),
+            pre_s8,
         })
     }
 
@@ -529,32 +601,38 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         Ok(None)
     }
 
-    /// INT8 dense: FITQ/plain8 → s8(교차 배치) 언팩 → cublasGemmEx(INT8, INT32 출력 = y 자리) → 제자리 f32 에필로그.
+    /// INT8 dense: FITQ/plain8 → s8(교차 배치) 언팩(사전 캐시 히트 시 생략) → cublasGemmEx → 제자리 f32 에필로그.
     fn gemm_lin_i8_cublas(&self, l: &GpuLinear, xq: u64, sq: u64, sx: u64, y: u64, m: usize, defer: bool) -> Result<Option<(f32, f32)>, String> {
         let cb = self.cb.as_ref().ok_or("cuBLAS 없음")?;
         let st = &self.ex.stream;
-        let (n, k, w8) = (l.n, l.k, self.b.wbuf);
+        let (n, k) = (l.n, l.k);
+        let cached = self.pre_s8.get(&l.data).copied();
+        let w8 = cached.unwrap_or(self.b.wbuf);
         let (unit, corr) = match l.kind {
             LinearKind::Packed(t) => {
-                let name = self.ex.nm(format!("pf_unpack_s8_{}", t.code()));
-                let (data, ki) = (l.data, k as i32);
-                let mut p = kargs![data, w8, ki];
-                unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 32).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                if cached.is_none() {
+                    let name = self.ex.nm(format!("pf_unpack_s8_{}", t.code()));
+                    let (data, ki) = (l.data, k as i32);
+                    let mut p = kargs![data, w8, ki];
+                    unsafe { self.pf.launch(name, [(n / 16) as u32, (k / 32).div_ceil(8) as u32, 1], 256, 0, st, &mut p)? };
+                }
                 (l.unit, tier_off(t.code()) - tier_frac(t.code()))
             }
             LinearKind::Plain8 => {
-                let (data, ng) = (l.data, (n * k / 32) as i32);
-                let mut p = kargs![data, w8, ng];
-                unsafe { self.pf.launch("pf_unpack_s8_p8", [(n * k / 32).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+                if cached.is_none() {
+                    let (data, ng) = (l.data, (n * k / 32) as i32);
+                    let mut p = kargs![data, w8, ng];
+                    unsafe { self.pf.launch("pf_unpack_s8_p8", [(n * k / 32).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+                }
                 (1.0f32, 0.0f32)
             }
         };
         let (sr, ni) = (l.s_row, n as i32);
         let splits = Self::splitk(l, m);
         if splits > 1 {
-            // 부분합 [splits][m][n] s32는 언팩 가중치 뒤 wbuf 여유 공간(32 MiB 중 N·K 이후)에 둔다.
-            let cpart = w8 + ((n * k + 255) & !255usize) as u64;
-            if (n * k + 255) / 256 * 256 + splits * m * n * 4 > 2 * 8192 * 2048 {
+            let used = if cached.is_some() { 0usize } else { (n * k + 255) & !255usize };
+            let cpart = self.b.wbuf + used as u64;
+            if used + splits * m * n * 4 > 2 * 8192 * 2048 {
                 return Err(format!("split-K 스크래치 부족 N={n} K={k} M={m}"));
             }
             unsafe { cb.gemm_i8_nt_splitk(m, n, k, splits, xq, w8, cpart, st.handle())? };
@@ -1162,22 +1240,35 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     // ───────────────────────────── 공개 API ─────────────────────────────
 
     /// 청크 프리필. `reset()` 후 `tokens` 전체를 처리하고 마지막 토큰의 출력을 돌려준다(이후 `spec_continue`/`step_graph` 가능).
-    /// `dr`가 있으면 호출 전 `ex.set_taps(true)`와 `new(.., with_taps = true)`가 필요하다.
     pub fn prefill(&self, tokens: &[u32], dr: Option<&Qwen4Drafter<'_, '_>>, want_logits: bool) -> Result<PrefillOut, String> {
+        self.prefill_from(tokens, 0, dr, want_logits, true)
+    }
+
+    /// `start_pos == 0`이면 `reset()`, `> 0`이면 기존 상태(Prefix 복원 직후)에서 `start_pos..`만 청크 프리필한다.
+    /// `run_head == false`면 마지막 토큰 head(lm_head)를 생략하고 상태만 `tokens.len()`까지 전진시킨다(체크포인트 저장용).
+    pub fn prefill_from(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        run_head: bool,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
         let ex = self.ex;
-        if p == 0 || p > ex.cfg.max_ctx {
-            return Err(format!("프롬프트 길이 {p}가 범위(1..={}) 밖", ex.cfg.max_ctx));
+        if p == 0 || start_pos >= p || p > ex.cfg.max_ctx {
+            return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", ex.cfg.max_ctx));
         }
-        ex.reset()?;
+        if start_pos == 0 {
+            ex.reset()?;
+        }
         self.prof_acc.borrow_mut().clear();
         self.host_s.set(0.0);
         let t0 = Instant::now();
         self.prof_last.set(t0);
         let drafter_from = p.saturating_sub(2048 + 8);
-        let nch = p.div_ceil(self.m);
-        // 호스트 입력(임베딩+PLE)은 생산 스레드가 핀드 링 3슬롯에 미리 채운다(최대 2청크 앞서). 메인은 완성 신호를 받아 H2D만 한다.
-        // 슬롯 재사용 허가: 메인이 청크 c의 H2D를 쌓은 뒤 청크 c−1 H2D 이벤트가 끝났음을 확인하고 허가 1개를 보낸다(→ 청크 c+2 생산).
+        let rem = p - start_pos;
+        let nch = rem.div_ceil(self.m);
         let bufs: Vec<SendBuf> = {
             let mut ps = self.pinned.borrow_mut();
             ps.iter_mut()
@@ -1198,7 +1289,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     if c >= 3 && rx_free.recv().is_err() {
                         break;
                     }
-                    let (pos0, m) = (c * cap_m, (p - c * cap_m).min(cap_m));
+                    let pos0 = start_pos + c * cap_m;
+                    let m = (p - pos0).min(cap_m);
                     let t = Instant::now();
                     // SAFETY: 슬롯 c%3은 허가 규약상 지금 이 스레드만 접근한다.
                     let r = fill_inputs(unsafe { bufs[c % 3].slice() }, cap_m, threads, host, ph, shards, tokens, pos0, m);
@@ -1213,12 +1305,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let run = (|| -> Result<usize, String> {
                 let mut m_last = 0usize;
                 for c in 0..nch {
-                    let pos0 = c * self.m;
+                    let pos0 = start_pos + c * self.m;
                     let m = (p - pos0).min(self.m);
                     m_last = m;
                     rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
                     let ring = c % 3;
-                    // 슬롯 c%3의 이전 사용(청크 c−3) H2D는 허가 규약상 이미 완료 확인됨.
                     self.h2d_ring(ring)?;
                     if c >= 1 {
                         self.pin_ev[(c - 1) % 3].synchronize().map_err(s)?;
@@ -1229,7 +1320,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     self.taps_on.set(need_taps && self.b.taps != 0);
                     self.enqueue_chunk(pos0, m)?;
                     if let (Some(dr), true) = (dr, self.taps_on.get()) {
-                        // 청크 탭을 8행 창 단위로 드래프터 컨텍스트에 적재(드래프터 윈도 구간만).
                         let mut r = 0usize;
                         while r < m {
                             let rows = (m - r).min(8);
@@ -1251,7 +1341,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             run.map(|ml| (ml, total))
         })?;
         self.host_s.set(host_secs);
-        // 마지막 토큰: 마지막 청크의 잔차·대기 블록 행을 검증창 head 경로로 넘긴다.
+        if !run_head {
+            ex.synchronize()?;
+            return Ok(PrefillOut { next: 0, last_logits: Vec::new(), seconds: t0.elapsed().as_secs_f64(), windows: nch });
+        }
         let b = &self.b;
         let last = m_last - 1;
         ex.head_last_row(

@@ -241,8 +241,20 @@ pub struct Qwen4Exec<'d> {
     pub(crate) smp: crate::qwen4_sampling::SamplingScratch,
     /// QSA 인덱서 상태(`max_ctx > 2051`일 때만).
     pub(crate) qsa: Option<crate::qwen4_qsa::QsaState<'d>>,
+    /// 사전 언팩 s8 가중치 매핑(`l.data` → `s8` 디바이스 주소, 방안 ②-B).
+    pub(crate) s8_cache: RefCell<HashMap<u64, u64>>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).
     pub host_prep_s: Cell<f64>,
+}
+
+/// O(1) GPU Prefix 스냅샷 버퍼(방안 ③: GDN S 60M + GDN ring 15M + PLE hist 1M + 선택 드래프터 링 40M = 116 MiB).
+pub struct PrefixStateBuf<'d> {
+    gdn_s: DeviceBuf<'d>,
+    gdn_ring: DeviceBuf<'d>,
+    ple_hist: DeviceBuf<'d>,
+    dr_rk: Option<DeviceBuf<'d>>,
+    dr_rv: Option<DeviceBuf<'d>>,
+    pub total_bytes: usize,
 }
 
 pub(crate) fn dev_alloc<'d>(drv: &'d CudaDriver, keep: &mut Vec<DeviceBuf<'d>>, bytes: usize) -> Result<u64, String> {
@@ -463,10 +475,66 @@ impl<'d> Qwen4Exec<'d> {
             v8,
             smp,
             qsa,
+            s8_cache: RefCell::new(HashMap::new()),
             host_prep_s: Cell::new(0.0),
         };
         ex.reset()?;
         Ok(ex)
+    }
+
+    /// 사전 언팩 s8 가중치 포인터를 등록한다(방안 ②-B: 프리필과 M≤8 검증창 공유).
+    pub(crate) fn register_s8_cache(&self, src_data: u64, s8_ptr: u64) {
+        self.s8_cache.borrow_mut().insert(src_data, s8_ptr);
+        self.v8.clear_graphs();
+    }
+
+    /// O(1) GPU Prefix 스냅샷 슬롯 1개를 VRAM에 할당한다(약 76 MiB, 드래프터 포함 시 116 MiB).
+    pub fn alloc_prefix_buf(&self, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<PrefixStateBuf<'d>, String> {
+        let ng = self.gdn_index.iter().flatten().count();
+        let sz_s = ng * 32 * 16384 * 4;
+        let sz_r = ng * GDN_RING_SLOTS * WIDE * 4;
+        let sz_p = PLE_HIST_SLOTS * WIDE * 4;
+        let gdn_s = self.drv.mem_alloc(sz_s).map_err(|e| format!("prefix gdn_s 할당 실패: {e}"))?;
+        let gdn_ring = self.drv.mem_alloc(sz_r).map_err(|e| format!("prefix gdn_ring 할당 실패: {e}"))?;
+        let ple_hist = self.drv.mem_alloc(sz_p).map_err(|e| format!("prefix ple_hist 할당 실패: {e}"))?;
+        let (dr_rk, dr_rv, dr_b) = if let Some(d) = dr {
+            let rb = d.ring_bytes();
+            let rk = self.drv.mem_alloc(rb).map_err(|e| format!("prefix dr_rk 할당 실패: {e}"))?;
+            let rv = self.drv.mem_alloc(rb).map_err(|e| format!("prefix dr_rv 할당 실패: {e}"))?;
+            (Some(rk), Some(rv), rb * 2)
+        } else {
+            (None, None, 0)
+        };
+        Ok(PrefixStateBuf { gdn_s, gdn_ring, ple_hist, dr_rk, dr_rv, total_bytes: sz_s + sz_r + sz_p + dr_b })
+    }
+
+    /// 현재 시점의 재귀 상태(GDN S/ring + PLE hist + 드래프터 링)를 GPU D2D로 스냅샷에 저장한다(~0.14 ms).
+    pub fn save_prefix_state(&self, dst: &PrefixStateBuf<'d>, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<(), String> {
+        let st = &self.stream;
+        self.drv.memcpy_dtod_async_at(dst.gdn_s.as_raw(), self.b.gdn_s, dst.gdn_s.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(dst.gdn_ring.as_raw(), self.b.gdn_ring, dst.gdn_ring.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(dst.ple_hist.as_raw(), self.b.ple_hist, dst.ple_hist.len(), st).map_err(|e| e.to_string())?;
+        if let (Some(d), Some(rk), Some(rv)) = (dr, &dst.dr_rk, &dst.dr_rv) {
+            let (sk, sv) = d.ring_ptrs();
+            self.drv.memcpy_dtod_async_at(rk.as_raw(), sk, rk.len(), st).map_err(|e| e.to_string())?;
+            self.drv.memcpy_dtod_async_at(rv.as_raw(), sv, rv.len(), st).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 저장된 스냅샷을 GPU D2D로 복원한다(KV·QSA blkk는 위치 0..chk-1에 이미 상주, ~0.14 ms).
+    pub fn restore_prefix_state(&self, src: &PrefixStateBuf<'d>, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<(), String> {
+        let st = &self.stream;
+        self.drv.memcpy_dtod_async_at(self.b.gdn_s, src.gdn_s.as_raw(), src.gdn_s.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(self.b.gdn_ring, src.gdn_ring.as_raw(), src.gdn_ring.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(self.b.ple_hist, src.ple_hist.as_raw(), src.ple_hist.len(), st).map_err(|e| e.to_string())?;
+        if let (Some(d), Some(rk), Some(rv)) = (dr, &src.dr_rk, &src.dr_rv) {
+            let (dk, dv) = d.ring_ptrs();
+            self.drv.memcpy_dtod_async_at(dk, rk.as_raw(), rk.len(), st).map_err(|e| e.to_string())?;
+            self.drv.memcpy_dtod_async_at(dv, rv.as_raw(), rv.len(), st).map_err(|e| e.to_string())?;
+        }
+        self.reset_verify()?;
+        Ok(())
     }
 
     /// 총 상태/스크래치 VRAM(가중치 제외) 바이트.

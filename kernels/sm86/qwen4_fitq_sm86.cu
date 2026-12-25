@@ -579,6 +579,100 @@ Q4_TIER_KERNELS_M8(4, t4)
 Q4_TIER_KERNELS_M8(5, t5)
 Q4_TIER_KERNELS_M8(6, t6)
 
+// 사전 언팩 s8 교차 배치(`pf_unpack_s8_*` 출력) M≤8 Tensor Core GEMV(비트스트림 디코드 ALU 0, 100% 무손실).
+// s8 레이아웃: 행 r, 32-열 그룹 jj, 레인 t=lane&3 → uint2(a0, a1) = 타일 2*jj(열 4t..4t+3) | 타일 2*jj+1(열 16+4t..+3).
+template <int NW>
+__device__ __forceinline__ void q4_gemv_s8_tc_m8(const float* __restrict__ x, const int8_t* __restrict__ s8,
+                                                 const __half* __restrict__ s_row, float* __restrict__ y, int N, int K,
+                                                 int M, float unit, float corr) {
+  __shared__ float red[NW][32][4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  const int blk = blockIdx.x;
+  const int ng = K >> 5;  // 32-열 그룹 수
+  const int8_t* pA = s8 + (size_t)(blk * 16 + g) * K + 8 * t;
+  const int8_t* pB = s8 + (size_t)(blk * 16 + g + 8) * K + 8 * t;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float xs = 0.f;
+  const bool active_g = g < M;
+  for (int jj = warp; jj < ng; jj += NW) {
+    const uint2 wa = __ldg(reinterpret_cast<const uint2*>(pA + (size_t)jj * 32));
+    const uint2 wb = __ldg(reinterpret_cast<const uint2*>(pB + (size_t)jj * 32));
+    const float* xbase = x + (size_t)g * K + (size_t)jj * 32 + 4 * t;
+    float4 xv0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 xv1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (active_g) {
+      xv0 = q4_ldx4(xbase);
+      xv1 = q4_ldx4(xbase + 16);
+    }
+    xs += ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+    const uint32_t ua0 = wa.x ^ 0x80808080u, ub0 = wb.x ^ 0x80808080u;
+    const uint32_t a0 = q4_tc_u8pair_f16(ua0, 0x5140u), a1 = q4_tc_u8pair_f16(ub0, 0x5140u);
+    const uint32_t a2 = q4_tc_u8pair_f16(ua0, 0x5342u), a3 = q4_tc_u8pair_f16(ub0, 0x5342u);
+    uint32_t bh0, bh1, bl0, bl1;
+    q4_tc_hl4(xv0, bh0, bh1, bl0, bl1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bh0, bh1);
+    q4_tc_mma(acc, a0, a1, a2, a3, bl0, bl1);
+    const uint32_t ua1 = wa.y ^ 0x80808080u, ub1 = wb.y ^ 0x80808080u;
+    const uint32_t c0 = q4_tc_u8pair_f16(ua1, 0x5140u), c1 = q4_tc_u8pair_f16(ub1, 0x5140u);
+    const uint32_t c2 = q4_tc_u8pair_f16(ua1, 0x5342u), c3 = q4_tc_u8pair_f16(ub1, 0x5342u);
+    q4_tc_hl4(xv1, bh0, bh1, bl0, bl1);
+    q4_tc_mma(acc, c0, c1, c2, c3, bh0, bh1);
+    q4_tc_mma(acc, c0, c1, c2, c3, bl0, bl1);
+  }
+  xs += __shfl_xor_sync(0xffffffffu, xs, 1);
+  xs += __shfl_xor_sync(0xffffffffu, xs, 2);
+  const int n0 = 2 * t, n1 = n0 + 1;
+  const float xs0 = __shfl_sync(0xffffffffu, xs, n0 * 4);
+  const float xs1 = __shfl_sync(0xffffffffu, xs, n1 * 4);
+  acc[0] = fmaf(corr, xs0, acc[0]);
+  acc[1] = fmaf(corr, xs1, acc[1]);
+  acc[2] = fmaf(corr, xs0, acc[2]);
+  acc[3] = fmaf(corr, xs1, acc[3]);
+  if (NW > 1) {
+    if (warp > 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) red[warp][lane][i] = acc[i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+      for (int w = 1; w < NW; ++w) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] += red[w][lane][i];
+      }
+    }
+  }
+  if (warp == 0) {
+    const int ra_ = blk * 16 + g, rb_ = ra_ + 8;
+    if (ra_ < N) {
+      const float sa_ = unit * __half2float(__ldg(s_row + ra_));
+      const float sb_ = unit * __half2float(__ldg(s_row + rb_));
+      if (n0 < M) {
+        y[(size_t)n0 * N + ra_] = acc[0] * sa_;
+        y[(size_t)n0 * N + rb_] = acc[2] * sb_;
+      }
+      if (n1 < M) {
+        y[(size_t)n1 * N + ra_] = acc[1] * sa_;
+        y[(size_t)n1 * N + rb_] = acc[3] * sb_;
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_fitq_gemv_s8_tc_w8_m8(const float* __restrict__ x, const int8_t* __restrict__ s8,
+                            const __half* __restrict__ sr, float* __restrict__ y, int N, int K, int M, float unit,
+                            float corr) {
+  q4_gemv_s8_tc_m8<8>(x, s8, sr, y, N, K, M, unit, corr);
+}
+extern "C" __global__ void __launch_bounds__(512)
+qwen4_fitq_gemv_s8_tc_w16_m8(const float* __restrict__ x, const int8_t* __restrict__ s8,
+                             const __half* __restrict__ sr, float* __restrict__ y, int N, int K, int M, float unit,
+                             float corr) {
+  q4_gemv_s8_tc_m8<16>(x, s8, sr, y, N, K, M, unit, corr);
+}
+
 // ───────────────────────────── plain8 / BF16 GEMV (행당 WPR 워프) ─────────────────────────────
 
 // WPR: 행당 워프 수(1,2,4,8). 블록 = 8 워프 = 8/WPR 행. K%16==0 (plain8), K%8==0 (bf16).
