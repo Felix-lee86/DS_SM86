@@ -21,6 +21,21 @@
 #include <math.h>
 #include <stdint.h>
 
+// FITQ t4 디코더(fitq_sm86.cu와 동일 상수·수식). dflash2.cubin은 별도 컴파일 단위다.
+static __device__ __constant__ uint32_t FITQ_K0[4] = {
+    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+static __device__ __constant__ uint32_t FITQ_K1[4] = {
+    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+
+__device__ __forceinline__ uint32_t fitq_dec_t4_chunk(uint32_t x, uint32_t wf, int c) {
+    const uint32_t A = x * FITQ_K0[c];
+    const uint32_t B = x * FITQ_K1[c];
+    const uint32_t coarse =
+        (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+    const uint32_t fine = (wf >> (2 * c)) & 0x03030303u;
+    return coarse + (fine << 2);
+}
+
 __device__ __forceinline__ float dflash_warp_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1238,6 +1253,76 @@ extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_lmhead_kernel
     if (lane == 0) {
         const float sr = __half2float(__ushort_as_half(lm_srow[tok]));
         const float logit = (amax[row] / 127.0f) * sr * static_cast<float>(acc);
+        cand_logits[static_cast<int64_t>(row) * n_cand + cidx] = logit;
+    }
+}
+
+// Stage 2A-T4: 후보 토큰만 원본 t4 lm_head([N/16, K/16, 32 u32] 타일)와 __dp4a 정확 내적.
+// 그리드: [rows, n_cand / 8, 1], 블록: 256 (8워프, 워프당 후보 1개).
+// t4 에필로그와 동일하게 (256*acc - 7296*sum_a)*scale*s_row를 적용한다.
+extern "C" __global__ void __launch_bounds__(256) dflash_shortlist_lmhead_t4_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ amax,
+    const int32_t* __restrict__ sum_a,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row,
+    const int32_t* __restrict__ cand_ids,
+    float* __restrict__ cand_logits,
+    int32_t rows,
+    int32_t k,
+    int32_t vocab,
+    int32_t n_cand,
+    float unit
+) {
+    __shared__ uint4 s_a[416];  // 416 * 16 = 6656 B
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int32_t cidx = static_cast<int32_t>(blockIdx.y) * 8 + warp;
+    if (row >= rows || k != 6656) return;
+    const uint4* a4 = reinterpret_cast<const uint4*>(a_i8 + static_cast<int64_t>(row) * 6656);
+    for (int i = tid; i < 416; i += 256) s_a[i] = a4[i];
+    __syncthreads();
+    if (cidx >= n_cand) return;
+    const int32_t tok = cand_ids[static_cast<int64_t>(row) * n_cand + cidx];
+    if (tok < 0 || tok >= vocab) {
+        if (lane == 0) cand_logits[static_cast<int64_t>(row) * n_cand + cidx] = -INFINITY;
+        return;
+    }
+    const int nb = tok >> 4;
+    const int r = tok & 15;
+    const int r_prev = (r + 15) & 15;
+    const int Ktiles = k >> 4;
+    const uint32_t* base = streams + static_cast<size_t>(nb) * Ktiles * 32;
+    int32_t acc = 0;
+    for (int kb = lane; kb < Ktiles; kb += 32) {
+        const uint32_t* tile = base + static_cast<size_t>(kb) * 32;
+        const uint32_t wcur = __ldg(tile + r);
+        const uint32_t wprev = __ldg(tile + r_prev);
+        const uint32_t wf = __ldg(tile + 16 + r);
+        const uint32_t x0 = (wprev << 8) | (wcur >> 24);
+        const uint32_t x1 = (wprev << 16) | (wcur >> 16);
+        const uint32_t x2 = (wprev << 24) | (wcur >> 8);
+        uint4 wv;
+        wv.x = fitq_dec_t4_chunk(x0, wf, 0);
+        wv.y = fitq_dec_t4_chunk(x1, wf, 1);
+        wv.z = fitq_dec_t4_chunk(x2, wf, 2);
+        wv.w = fitq_dec_t4_chunk(wcur, wf, 3);
+        const uint4 av = s_a[kb];
+        acc = __dp4a(static_cast<int>(av.x), static_cast<int>(wv.x), acc);
+        acc = __dp4a(static_cast<int>(av.y), static_cast<int>(wv.y), acc);
+        acc = __dp4a(static_cast<int>(av.z), static_cast<int>(wv.z), acc);
+        acc = __dp4a(static_cast<int>(av.w), static_cast<int>(wv.w), acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) {
+        const float sr = __half2float(__ushort_as_half(s_row[tok]));
+        // fitq_packed_t4_mma_lmhead_kernel 에필로그와 동일한 연산 순서·상수.
+        const float sc = (amax[row] / 127.0f) * unit / 256.0f;
+        const float logit =
+            (256.0f * static_cast<float>(acc) - 7296.0f * static_cast<float>(sum_a[row])) *
+            sc * sr;
         cand_logits[static_cast<int64_t>(row) * n_cand + cidx] = logit;
     }
 }

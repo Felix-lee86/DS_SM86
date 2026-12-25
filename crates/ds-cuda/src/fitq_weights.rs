@@ -590,8 +590,8 @@ impl<'a> FitqVramWeights<'a> {
         if !lm_head_mode_ok(lm_head.mode) || lm_head.rot_out != 1 {
             return Err("FITQ LM-head plain8|t4 / rot_out=1 계약 위반".into());
         }
-        // SVD 드래프터 헤드는 plain8 LM-head를 전제로 한다(t4 헤드면 자동 스킵).
-        let lm_svd = if lm_head.mode == FITQ_MODE_PLAIN8 {
+        // SVD 드래프터 헤드는 plain8·t4 LM-head 모두 사용한다(t3 폴더의 t4 헤드 포함).
+        let lm_svd = if lm_head_mode_ok(lm_head.mode) {
             load_lm_head_svd(
                 driver,
                 context,
@@ -894,7 +894,19 @@ fn low_sm_cap(n: u32, splits: u32) -> u32 {
 
 #[cfg(test)]
 mod low_sm_tests {
-    use super::{lm_head_svd_missing_message, low_sm_cap_for};
+    use super::{
+        lm_head_mode_ok, lm_head_svd_missing_message, low_sm_cap_for, FITQ_MODE_PLAIN8,
+        FITQ_MODE_T2, FITQ_MODE_T3, FITQ_MODE_T4,
+    };
+
+    #[test]
+    fn lm_head_mode_accepts_plain8_and_t4_for_svd_head() {
+        // FITQ-t3(저-VRAM) 본체의 t4 LM-head도 SVD 드래프터 헤드를 적재한다.
+        assert!(lm_head_mode_ok(FITQ_MODE_PLAIN8));
+        assert!(lm_head_mode_ok(FITQ_MODE_T4));
+        assert!(!lm_head_mode_ok(FITQ_MODE_T2));
+        assert!(!lm_head_mode_ok(FITQ_MODE_T3));
+    }
 
     #[test]
     fn low_sm_caps_splitws() {

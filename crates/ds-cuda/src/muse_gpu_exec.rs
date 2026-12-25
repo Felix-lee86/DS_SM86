@@ -237,6 +237,18 @@ fn fitq_c256_eff(mode: u8) -> i32 {
     }
 }
 
+/// LM-head `row` 시작의 streams 바이트 오프셋.
+/// plain8은 행당 K바이트, t4는 `[N/16, K/16, 32 u32]` 타일이라 행당 K/2바이트다.
+/// Special-Exact 구간은 `row % 128 == 0`(16×16 타일 8개)이 보장된다.
+fn fitq_lm_head_row_byte_offset(mode: u8, row: u32, k: u32) -> u64 {
+    let dense = row as u64 * k as u64;
+    if mode == FITQ_MODE_T4 {
+        dense / 2
+    } else {
+        dense
+    }
+}
+
 fn fitq_cublas_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
@@ -2806,6 +2818,7 @@ impl<'a> MuseModules<'a> {
             "dflash_f32_to_i8_row_kernel",
             "dflash_shortlist_screen_kernel",
             "dflash_shortlist_lmhead_kernel",
+            "dflash_shortlist_lmhead_t4_kernel",
             "dflash_shortlist_topk_kernel",
             "dflash_selector_path_kernel",
             "dflash_selector_path_from_compat_kernel",
@@ -9668,7 +9681,11 @@ impl<'a> DflashGpuState<'a> {
             // Special-Exact: 끝 특수 제어 토큰 구간(spec_start..vocab) 원본 lm_head 정확 GEMM -> spec_logits
             if use_spec {
                 let mut spec_head = target_fitq.lm_head;
-                spec_head.streams += svd.spec_start as u64 * target_fitq.lm_head.k as u64;
+                spec_head.streams += fitq_lm_head_row_byte_offset(
+                    target_fitq.lm_head.mode,
+                    svd.spec_start,
+                    target_fitq.lm_head.k,
+                );
                 spec_head.s_row += svd.spec_start as u64 * 2;
                 spec_head.n = spec_padded;
                 spec_head.splitws = 5;
@@ -9731,28 +9748,51 @@ impl<'a> DflashGpuState<'a> {
                     6,
                 )?;
             }
-            // Stage 2A: dst(act_i8/amax)와 원본 plain8 lm_head로 Tail 후보만 __dp4a 정확 재계산
+            // Stage 2A: dst(act_i8/amax/sum_a)와 원본 lm_head로 Tail 후보만 정확 재계산.
+            // plain8은 기존 커널 무수정, t4는 타일 레이아웃 전용 커널을 사용한다.
             {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, dst[0]);
                 set_ptr(&mut w, 1, dst[1]);
-                set_ptr(&mut w, 2, target_fitq.lm_head.streams);
-                set_ptr(&mut w, 3, target_fitq.lm_head.s_row);
-                set_ptr(&mut w, 4, cand_ids);
-                set_ptr(&mut w, 5, cand_logits);
-                set_i32(&mut w, 6, rh as i32);
-                set_i32(&mut w, 7, target_fitq.lm_head.k as i32);
-                set_i32(&mut w, 8, shape.vocab_size as i32);
-                set_i32(&mut w, 9, n_cand);
-                session.launch_symbol(
-                    &session.modules.dflash,
-                    "dflash_shortlist_lmhead_kernel",
-                    [rh as u32, (n_cand as u32).div_ceil(8), 1],
-                    [256, 1, 1],
-                    0,
-                    &mut w,
-                    10,
-                )?;
+                if target_fitq.lm_head.mode == FITQ_MODE_T4 {
+                    set_ptr(&mut w, 2, dst[2]);
+                    set_ptr(&mut w, 3, target_fitq.lm_head.streams);
+                    set_ptr(&mut w, 4, target_fitq.lm_head.s_row);
+                    set_ptr(&mut w, 5, cand_ids);
+                    set_ptr(&mut w, 6, cand_logits);
+                    set_i32(&mut w, 7, rh as i32);
+                    set_i32(&mut w, 8, target_fitq.lm_head.k as i32);
+                    set_i32(&mut w, 9, shape.vocab_size as i32);
+                    set_i32(&mut w, 10, n_cand);
+                    set_f32(&mut w, 11, target_fitq.lm_head.unit);
+                    session.launch_symbol(
+                        &session.modules.dflash,
+                        "dflash_shortlist_lmhead_t4_kernel",
+                        [rh as u32, (n_cand as u32).div_ceil(8), 1],
+                        [256, 1, 1],
+                        0,
+                        &mut w,
+                        12,
+                    )?;
+                } else {
+                    set_ptr(&mut w, 2, target_fitq.lm_head.streams);
+                    set_ptr(&mut w, 3, target_fitq.lm_head.s_row);
+                    set_ptr(&mut w, 4, cand_ids);
+                    set_ptr(&mut w, 5, cand_logits);
+                    set_i32(&mut w, 6, rh as i32);
+                    set_i32(&mut w, 7, target_fitq.lm_head.k as i32);
+                    set_i32(&mut w, 8, shape.vocab_size as i32);
+                    set_i32(&mut w, 9, n_cand);
+                    session.launch_symbol(
+                        &session.modules.dflash,
+                        "dflash_shortlist_lmhead_kernel",
+                        [rh as u32, (n_cand as u32).div_ceil(8), 1],
+                        [256, 1, 1],
+                        0,
+                        &mut w,
+                        10,
+                    )?;
+                }
             }
             // Stage 2B: Core + Special 정확 partial + Tail 후보 정확 로짓 합쳐 Top-16 및 log_softmax 추출
             {
@@ -9968,6 +10008,27 @@ mod tests {
             .status()
             .expect("격리된 테스트 실행 실패");
         assert!(status.success(), "프리필 설정과 독립 동작 검증 실패");
+    }
+
+    #[test]
+    fn fitq_lm_head_special_offset_matches_tile_layout_for_t4() {
+        const K: u32 = 6656;
+        const SPEC_START: u32 = 199_936; // 128 배수(16행 타일 8개 경계)
+        assert_eq!(SPEC_START % 128, 0);
+        assert_eq!(
+            fitq_lm_head_row_byte_offset(
+                crate::fitq_weights::FITQ_MODE_PLAIN8,
+                SPEC_START,
+                K,
+            ),
+            SPEC_START as u64 * K as u64
+        );
+        let expect_t4 = (SPEC_START as u64 / 16) * (K as u64 / 16) * 128;
+        assert_eq!(fitq_lm_head_row_byte_offset(FITQ_MODE_T4, SPEC_START, K), expect_t4);
+        assert_eq!(expect_t4, SPEC_START as u64 * K as u64 / 2);
+        let cu = include_str!("../../../kernels/sm86/dflash2.cu");
+        assert!(cu.contains("dflash_shortlist_lmhead_t4_kernel("));
+        assert!(cu.contains("7296.0f * static_cast<float>(sum_a[row])"));
     }
 
     #[test]
