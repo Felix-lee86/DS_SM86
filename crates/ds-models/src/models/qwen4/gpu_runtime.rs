@@ -864,7 +864,7 @@ impl Qwen4GpuRuntime {
             .extract_verify_topk(VERIFY_M, k_top, inv_t)
             .map_err(|e| format!("Qwen4 타깃 로짓 추출 실패: {e}"))?;
         if self.spec_log && st.log_rounds < 2 {
-            eprintln!("[qwen4-topk-timing] k={} draft_ms={:.2} target_ms={:.2} draft_pool={} draft_radix={} target_pool={} target_radix={} {}", k_top, draft_topk_ms, _t_topk2.elapsed().as_secs_f64()*1000.0, draft_rows[0].pool_count, draft_rows[0].used_radix, target_rows[0].pool_count, target_rows[0].used_radix, debug_topk_row(&target_rows[0], &cfg));
+            eprintln!("[qwen4-topk-timing] k={} draft_ms={:.2} target_ms={:.2} {}", k_top, draft_topk_ms, _t_topk2.elapsed().as_secs_f64()*1000.0, debug_topk_row(&target_rows[0], &cfg));
         }
 
         let mut accepted = 0usize;
