@@ -49,10 +49,17 @@ impl CublasF16 {
         let mut last = String::from("cuBLAS 후보 경로 없음");
         for cand in cublas_library_candidates() {
             match Self::load_from(&cand) {
-                Ok(c) => return Ok(c),
+                Ok(c) => {
+                    eprintln!("[qwen4-cublas] 활성: {cand}");
+                    return Ok(c);
+                }
                 Err(e) => last = e,
             }
         }
+        eprintln!(
+            "[qwen4-cublas] 경고: libcublas 로드 실패({last}) — 수제 프리필 폴백(속도 저하 가능). \
+             라이브러리 경로를 DS_CUBLAS_PATH로 직접 지정할 수 있습니다."
+        );
         Err(last)
     }
 

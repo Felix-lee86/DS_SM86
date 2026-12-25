@@ -178,6 +178,12 @@ struct ServerInner {
     /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 로드 여부.
     cublas_available: bool,
     draft_svd_loaded: bool,
+    /// 투기적 디코드(DFlash2 드래프터) 실제 활성 여부(Muse·Qwen4 공통).
+    spec_decode_active: bool,
+    /// GPU Prefix 캐시 활성 여부(Muse·Qwen4 공통).
+    prefix_cache_active: bool,
+    /// KV 캐시 정밀도 라벨(`"fp16"`/`"int8"`).
+    kv_dtype: &'static str,
     /// GPU 초기화/가중치 적재 실패 원문.
     gpu_error: Option<String>,
     /// 실모델(.fitq) 경로가 지정됐는데 GPU 적재에 실패한 상태(가짜 정상 서버 방지).
@@ -246,6 +252,9 @@ impl AppState {
         let vram_weights_bytes = engine.vram_weights_bytes();
         let cublas_available = engine.cublas_available();
         let draft_svd_loaded = engine.draft_svd_loaded();
+        let spec_decode_active = engine.spec_decode_active();
+        let prefix_cache_active = engine.prefix_cache_active();
+        let kv_dtype = engine.kv_dtype_label();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
         let degraded = (is_fitq_model_path(cfg.model_path.as_deref())
             || model_kind == ModelKind::Qwen4 && cfg.model_path.is_some())
@@ -268,6 +277,9 @@ impl AppState {
                 vram_weights_bytes,
                 cublas_available,
                 draft_svd_loaded,
+                spec_decode_active,
+                prefix_cache_active,
+                kv_dtype,
                 gpu_error,
                 degraded,
                 vision_max_tokens,
@@ -853,12 +865,9 @@ fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
     (reasoning, content)
 }
 
-/// `--model-path`가 실모델(`.fitq`)을 가리키는지 여부.
+/// `--model-path`가 실모델(`.fitq` 파일 또는 `model.fitq`를 담은 디렉토리)을 가리키는지 여부.
 fn is_fitq_model_path(path: Option<&str>) -> bool {
-    path.map(Path::new)
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    path.and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq")).is_some()
 }
 
 fn backend_label(backend: ExecutionBackend) -> &'static str {
@@ -964,11 +973,12 @@ async fn health(State(state): State<AppState>) -> Response {
         "model": state.model_id(),
         "model_kind": state.inner.model_kind.arch_id(),
         "ctx": state.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(state.inner.cfg.max_context),
-        "spec_decode": state.inner.qwen4_info.as_ref().is_some_and(|i| i.spec_decode),
+        "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
         "qsa_budget": state.inner.qwen4_info.as_ref().map(|i| i.qsa_budget).unwrap_or(0),
-        "kv_dtype": state.inner.qwen4_info.as_ref().map(|i| i.kv_dtype).unwrap_or("int8"),
+        "kv_dtype": state.inner.kv_dtype,
+        "prefix_cache": state.inner.prefix_cache_active,
         "version": env!("CARGO_PKG_VERSION"),
         "backend": state.backend_name(),
         "model_path": state.inner.cfg.model_path,
@@ -2045,11 +2055,68 @@ fn parse_lego_flag(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// `.fitq` 파일 경로이거나 `default_name`(`model.fitq`/`drafter.fitq`)을 담은 디렉토리면
+/// 실제 `.fitq` 파일 경로를 돌려준다.
+fn resolve_fitq_file_path(path: &Path, default_name: &str) -> Option<std::path::PathBuf> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let candidate = path.join(default_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `FITQ` 컨테이너 헤더 앞부분(최대 64 KiB)의 `"model_type"` 값으로 모델 아키텍처를 1차 판별한다.
+///
+/// 폴더명·심볼릭 링크 이름이 바뀌어도 `model.fitq` 파일 내용만으로 Qwen4 / Muse를 정확히 분기한다.
+fn detect_model_kind_from_fitq_header(fitq_path: &Path) -> Option<ModelKind> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(fitq_path).ok()?;
+    let mut prefix = [0u8; 16];
+    f.read_exact(&mut prefix).ok()?;
+    if &prefix[0..4] != b"FITQ" {
+        return None;
+    }
+    let header_len = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
+    let read_len = header_len.min(65_536) as usize;
+    let mut buf = vec![0u8; read_len];
+    f.read_exact(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let idx = text.find("\"model_type\"")?;
+    let after = text[idx + "\"model_type\"".len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    let mt = after[..end].to_ascii_lowercase();
+    if mt.starts_with("qwen4") {
+        Some(ModelKind::Qwen4)
+    } else if mt.starts_with("muse") {
+        Some(ModelKind::Muse)
+    } else {
+        None
+    }
+}
+
 fn detect_model_kind(model_path: Option<&str>) -> ModelKind {
     let Some(raw) = model_path.filter(|s| !s.trim().is_empty()) else {
         return ModelKind::Muse;
     };
     let path = Path::new(raw);
+    // 1차(정본): 실제 FITQ 헤더의 `"model_type"` 필드로 폴더명 무관 정확 분기.
+    if let Some(fitq_path) = resolve_fitq_file_path(path, "model.fitq") {
+        if let Some(kind) = detect_model_kind_from_fitq_header(&fitq_path) {
+            return kind;
+        }
+    }
+    // 2차 폴백: config.json / meta.toml / 경로명.
     let dir = if path.is_file() {
         path.parent().unwrap_or(path)
     } else {
@@ -2144,20 +2211,16 @@ fn load_engine(
     let fitq_target_path = cfg
         .model_path
         .as_deref()
-        .map(Path::new)
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("fitq"))
-                .unwrap_or(false)
-        });
+        .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"));
     let tokenizer = load_tokenizer(cfg)?;
-    if let Some(msg) = far_prefill_warning(
-        cfg.kv_resident,
-        env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
-        std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
-    ) {
-        eprintln!("{msg}");
+    if kind == ModelKind::Muse {
+        if let Some(msg) = far_prefill_warning(
+            cfg.kv_resident,
+            env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
+            std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
+        ) {
+            eprintln!("{msg}");
+        }
     }
     let pack = PackHeader {
         magic: *b"FITQFILE",
@@ -2214,7 +2277,7 @@ fn load_engine(
                 .unwrap_or("모델 종류가 CUDA 경로를 지원하지 않음")
         ));
     }
-    if let Some(target_path) = fitq_target_path {
+    if let Some(target_path) = fitq_target_path.as_deref() {
         if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
             let target = ds_core::FitqFile::open(target_path)
                 .map_err(|e| format!("FITQ 타깃 열기 실패({}): {e}", target_path.display()))?;
@@ -2224,10 +2287,14 @@ fn load_engine(
                 .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
                 .filter(|s| !s.trim().is_empty());
             let drafter = match drafter_path {
-                Some(dp) => Some(
-                    ds_core::FitqFile::open(&dp)
-                        .map_err(|e| format!("FITQ 드래프터 열기 실패({dp}): {e}"))?,
-                ),
+                Some(dp) => {
+                    let resolved = resolve_fitq_file_path(Path::new(&dp), "drafter.fitq")
+                        .unwrap_or_else(|| std::path::PathBuf::from(&dp));
+                    Some(
+                        ds_core::FitqFile::open(&resolved)
+                            .map_err(|e| format!("FITQ 드래프터 열기 실패({}): {e}", resolved.display()))?,
+                    )
+                }
                 None => None,
             };
             match engine.load_muse_fitq_weights(target, drafter) {
@@ -2294,9 +2361,9 @@ async fn main() {
         println!("{USAGE}");
         return;
     }
-    // GPU 자동 감지 → 미지정 환경변수만 등급별 기본값으로 채운다(24GB+는 가용 VRAM에 따라 512K/256K 자동, 사용자 값 우선).
-    let _ = ds_cuda::gpu_profile::apply_from_env();
-    let cfg = match resolve_config(&cli) {
+    // 모델 종류를 먼저 확정한다(FITQ 헤더 기반). Muse 전용 gpu_profile은 Muse일 때만 적용해
+    // Qwen4 기동 시 Muse 전용 환경변수(DS_KV_RESIDENT/DS_DDTREE 등) 주입과 로그 혼선을 막는다.
+    let preview_cfg = match resolve_config(&cli) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -2311,7 +2378,19 @@ async fn main() {
                 std::process::exit(2);
             }
         },
-        None => detect_model_kind(cfg.model_path.as_deref()),
+        None => detect_model_kind(preview_cfg.model_path.as_deref()),
+    };
+    let cfg = if kind == ModelKind::Muse {
+        let _ = ds_cuda::gpu_profile::apply_from_env();
+        match resolve_config(&cli) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        preview_cfg
     };
     let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
     let drafter_override = cli
@@ -3480,5 +3559,56 @@ mod tests {
         assert!(far_prefill_warning(131_072, 131_072, Some("0")).is_none());
         assert!(far_prefill_warning(32_768, 131_072, Some("64")).is_none());
         assert!(far_prefill_warning(32_768, 131_072, None).is_none());
+    }
+
+    fn write_fake_fitq(path: &Path, header_json: &str) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"FITQ");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header_json.as_bytes());
+        std::fs::write(path, bytes).expect("가짜 FITQ 작성");
+    }
+
+    #[test]
+    fn detect_model_kind_reads_fitq_header_regardless_of_dir_name() {
+        let root = std::env::temp_dir().join(format!(
+            "ds_sm86_detect_kind_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let generic_qwen = root.join("my-custom-llm");
+        let misleading_muse = root.join("qwen4-alias-dir");
+        std::fs::create_dir_all(&generic_qwen).unwrap();
+        std::fs::create_dir_all(&misleading_muse).unwrap();
+
+        let q_fitq = generic_qwen.join("model.fitq");
+        write_fake_fitq(&q_fitq, r#"{"format":"FITQ","meta":{"model":{"model_type":"qwen4_moe"}}}"#);
+        let m_fitq = misleading_muse.join("model.fitq");
+        write_fake_fitq(&m_fitq, r#"{"format":"FITQ","meta":{"model":{"model_type":"muse_glimmer"}}}"#);
+
+        // 폴더명에 qwen4가 없어도 헤더에서 Qwen4로 정확 분기
+        assert_eq!(detect_model_kind(generic_qwen.to_str()), ModelKind::Qwen4);
+        assert_eq!(detect_model_kind(q_fitq.to_str()), ModelKind::Qwen4);
+        // 폴더명에 qwen4가 있어도 헤더가 muse_glimmer면 Muse로 정확 분기
+        assert_eq!(detect_model_kind(misleading_muse.to_str()), ModelKind::Muse);
+        assert_eq!(detect_model_kind(m_fitq.to_str()), ModelKind::Muse);
+        // 디렉토리·파일 모두 FITQ 파일 경로 해석
+        assert_eq!(resolve_fitq_file_path(&misleading_muse, "model.fitq"), Some(m_fitq.clone()));
+        assert_eq!(resolve_fitq_file_path(&m_fitq, "model.fitq"), Some(m_fitq));
+        assert!(is_fitq_model_path(misleading_muse.to_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn health_reports_accurate_kv_dtype_and_prefix_cache_for_muse() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        let res = request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
+        let body: Value = serde_json::from_str(res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model_kind"], "Muse");
+        assert_eq!(body["kv_dtype"], "fp16");
+        assert_eq!(body["prefix_cache"], true);
     }
 }

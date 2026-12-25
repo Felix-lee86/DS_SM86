@@ -10,13 +10,14 @@
 //!   모델 출력은 `사고</think>답변[<tool_call>…]` 순서다.
 //! - 도구: `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`.
 //!
-//! 알려진 한계(1차): JSON 객체 키 순서는 `serde_json` 기본(알파벳순)이다. 파이썬 `dict`의
-//! 삽입 순서를 쓰는 HF 렌더링과 도구 스키마 키 순서가 다를 수 있다(의미는 동일).
+//! 요청 원문의 도구 스키마·이전 턴 도구 호출 인자 키 순서는 [`crate::ordered_json::OJson`]으로
+//! 보존한다(`tools_ordered`가 비어 있을 때만 `serde_json::Value`로 폴백).
 
 use serde_json::Value;
 
 use crate::chat_template::{ChannelDelta, OutputChannel, ReasoningEffort};
 use crate::error::{EngineError, Result};
+use crate::ordered_json::OJson;
 use crate::tokenizer::{ChatMessage, Role};
 
 /// `<think>` 토큰 ID.
@@ -114,26 +115,41 @@ fn write_json(value: &Value, out: &mut String) {
 }
 
 /// `# Tools` 블록(`render_tools` 매크로).
-fn render_tools(tools: &[Value]) -> Result<String> {
+///
+/// `ordered`에 요청 원문 키 순서가 담겨 있으면(`OJson::Obj`) 그대로 `py_json()`으로 직렬화하고,
+/// 없거나 `OJson::Null`이면 `Value` 직렬화로 폴백한다.
+fn render_tools_ordered(tools: &[Value], ordered: &[OJson]) -> Result<String> {
     let mut out = String::from(
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
-    for tool in tools {
+    for (idx, tool) in tools.iter().enumerate() {
         let Some(map) = tool.as_object() else {
             return Err(chat_err(format!(
                 "Unexpected tool spec {tool}. Expected a function schema dict."
             )));
         };
+        let ord = ordered.get(idx).filter(|o| matches!(o, OJson::Obj(_)));
         // 래핑 분기는 파이썬 dict 삽입 순서(`type` → `function`)를 문자열로 직접 구성한다.
         let rendered = if map.get("type").and_then(Value::as_str) == Some("function")
             && map.contains_key("function")
         {
-            tojson(tool)
+            match ord {
+                Some(o) => o.py_json(),
+                None => tojson(tool),
+            }
         } else if let Some(function) = map.get("function") {
-            format!("{{\"type\": \"function\", \"function\": {}}}", tojson(function))
+            let fn_json = match ord.and_then(|o| o.get("function")) {
+                Some(o) => o.py_json(),
+                None => tojson(function),
+            };
+            format!("{{\"type\": \"function\", \"function\": {fn_json}}}")
         } else {
-            format!("{{\"type\": \"function\", \"function\": {}}}", tojson(tool))
+            let fn_json = match ord {
+                Some(o) => o.py_json(),
+                None => tojson(tool),
+            };
+            format!("{{\"type\": \"function\", \"function\": {fn_json}}}")
         };
         out.push_str(&rendered);
         out.push('\n');
@@ -152,32 +168,30 @@ fn render_tool_calls(calls: &[Value]) -> Result<String> {
     for call in calls {
         let function = call.get("function").filter(|f| f.is_object()).unwrap_or(call);
         let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-        // 템플릿은 dict만 허용한다. OpenAI 형식(JSON 문자열)은 객체로 풀 수 있을 때만 허용한다.
-        let parsed;
-        let arguments = match function.get("arguments") {
+        // 템플릿은 dict만 허용한다. OpenAI 형식(JSON 문자열)은 OJson으로 파싱해 파라미터 키 순서를 보존한다.
+        let ordered_args: Option<OJson> = match function.get("arguments") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(Value::String(s)) => {
-                parsed = serde_json::from_str::<Value>(s)
-                    .ok()
-                    .filter(Value::is_object)
+                let parsed = OJson::parse(s)
+                    .filter(|v| matches!(v, OJson::Obj(_)))
                     .ok_or_else(|| chat_err("Unexpected argument types. Expected dict."))?;
-                Some(&parsed)
+                Some(parsed)
             }
-            Some(v) if v.is_object() => Some(v),
+            Some(v) if v.is_object() => Some(OJson::from_value(v)),
             Some(_) => return Err(chat_err("Unexpected argument types. Expected dict.")),
         };
         out.push_str("<tool_call>\n<function=");
         out.push_str(name);
         out.push_str(">\n");
-        if let Some(Value::Object(map)) = arguments {
-            for (key, value) in map {
+        if let Some(OJson::Obj(entries)) = ordered_args {
+            for (key, value) in entries {
                 out.push_str("<parameter=");
-                out.push_str(key);
+                out.push_str(&key);
                 out.push_str(">\n");
                 match value {
-                    Value::String(s) => out.push_str(s),
-                    other => out.push_str(&tojson(other)),
+                    OJson::Str(s) => out.push_str(&s),
+                    other => out.push_str(&other.py_json()),
                 }
                 out.push_str("\n</parameter>\n");
             }
@@ -250,8 +264,12 @@ pub fn render_qwen4_chat(
     out.push_str(effort);
     out.push('.');
     if !tools.is_empty() {
+        let ordered = messages
+            .first()
+            .map(|m| m.tools_ordered.as_slice())
+            .unwrap_or(&[]);
         out.push_str("\n\n");
-        out.push_str(&render_tools(tools)?);
+        out.push_str(&render_tools_ordered(tools, ordered)?);
     }
     out.push_str("<|im_end|>\n");
 
@@ -793,5 +811,66 @@ mod tests {
         let text: String = out.iter().map(|d| d.text.as_str()).collect();
         assert_eq!(text, "a <tool_call>깨진</tool_call> b <thi");
         assert!(out.iter().all(|d| d.channel == OutputChannel::Content));
+    }
+
+    #[test]
+    fn 도구_스키마와_이전턴_인자의_원문_키순서를_보존한다() {
+        let body = r#"{
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "description": "파일 읽기",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "경로"},
+                                "limit": {"type": "integer"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let tools = parsed["tools"].as_array().unwrap().clone();
+        let mut user = ChatMessage::user("hi");
+        user.tools = tools.clone();
+        user.tools_ordered = crate::glimmer_tools::ordered_tools_from_body(body, &tools);
+
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls = vec![json!({
+            "id": "call_0",
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "arguments": r#"{"path":"a.txt","limit":5,"opts":{"z":1,"a":2}}"#
+            }
+        })];
+
+        let rendered = render_qwen4_chat(
+            &[user, assistant],
+            &tools,
+            &Qwen4ChatOptions {
+                add_generation_prompt: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 도구 스키마: 알파벳순(function→type, description→name→parameters)이 아니라 요청 원문 순서를 유지한다.
+        let type_pos = rendered.find("\"type\": \"function\"").unwrap();
+        let fn_pos = rendered.find("\"function\": {\"name\": \"read_file\"").unwrap();
+        assert!(type_pos < fn_pos);
+        let p_type = rendered.find("\"parameters\": {\"type\": \"object\"").unwrap();
+        let p_props = rendered.find("\"properties\": {\"path\"").unwrap();
+        let p_req = rendered.find("\"required\": [\"path\"]").unwrap();
+        assert!(p_type < p_props && p_props < p_req);
+        // 이전 턴 도구 호출 인자: path → limit → opts({"z": 1, "a": 2}) 순서 유지.
+        let k_path = rendered.find("<parameter=path>\na.txt\n</parameter>").unwrap();
+        let k_limit = rendered.find("<parameter=limit>\n5\n</parameter>").unwrap();
+        let k_opts = rendered.find("<parameter=opts>\n{\"z\": 1, \"a\": 2}\n</parameter>").unwrap();
+        assert!(k_path < k_limit && k_limit < k_opts);
     }
 }

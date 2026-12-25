@@ -1392,6 +1392,40 @@ impl InferenceEngine {
                 .is_some_and(|runtime| runtime.info().spec_decode)
     }
 
+    /// 투기적 디코드(DFlash2 드래프터) 실제 활성 여부(Muse·Qwen4 공통).
+    pub fn spec_decode_active(&self) -> bool {
+        self.muse_gpu
+            .as_ref()
+            .is_some_and(|state| state.dflash.is_some())
+            || self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|runtime| runtime.spec_decode())
+    }
+
+    /// GPU Prefix 캐시 활성 여부(Muse·Qwen4 공통).
+    pub fn prefix_cache_active(&self) -> bool {
+        match self.kind {
+            ModelKind::Qwen4 => self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|runtime| runtime.info().prefix_cache),
+            ModelKind::Muse => self.prefix_cache_enabled,
+        }
+    }
+
+    /// KV 캐시 정밀도 라벨(`/health`용: Qwen4 `"int8"`/`"fp16"`, Muse `"fp16"`).
+    pub fn kv_dtype_label(&self) -> &'static str {
+        match self.kind {
+            ModelKind::Qwen4 => self
+                .qwen4_gpu
+                .as_deref()
+                .map(|runtime| runtime.info().kv_dtype)
+                .unwrap_or("int8"),
+            ModelKind::Muse => "fp16",
+        }
+    }
+
     /// VRAM 가중치가 실제로 적재되었는지 여부.
     pub fn weights_loaded(&self) -> bool {
         self.muse_gpu
@@ -2065,7 +2099,7 @@ impl InferenceEngine {
         };
         let penalties = self.qwen4_penalties;
         let prefill_started = Instant::now();
-        let prefill_s = {
+        let (prefill_s, cached_toks) = {
             let Self {
                 qwen4_gpu, sampler, ..
             } = self;
@@ -2176,8 +2210,12 @@ impl InferenceEngine {
             }
         }
         let decode_secs = decode_started.elapsed().as_secs_f64();
-        let prefill_toks = prompt_tokens.len();
-        let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
+        let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
+        let prefill_tps = if prefill_toks > 0 {
+            prefill_toks as f64 / prefill_secs.max(1e-9)
+        } else {
+            0.0
+        };
         let decode_tps = if decode_toks > 0 {
             decode_toks as f64 / decode_secs.max(1e-9)
         } else {
@@ -2197,7 +2235,7 @@ impl InferenceEngine {
                 && !cancelled
                 && !abnormal
                 && (decode_toks >= self.max_new_tokens || committed_now >= max_ctx),
-            cached_toks: 0,
+            cached_toks,
             prefill_tps,
             decode_tps,
             cuda_graph_hits: 0,

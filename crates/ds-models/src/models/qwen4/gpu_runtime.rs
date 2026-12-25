@@ -36,8 +36,16 @@ use super::loader::ko_gate_alpha_from;
 
 /// 기본 512K 컨텍스트(INT8 KV + DFlash2 + 116 MiB O(1) GPU Prefix 캐시, 피크 VRAM ~22,493 MiB ≤ 23,000 MiB).
 pub const QWEN4_DEFAULT_CTX: usize = 524_288;
-/// FP16 KV 폴백 시 기본 안전 컨텍스트 상한(256K).
+/// FP16 KV 폴백 및 Windows WDDM/중간 여유 VRAM 시 기본 안전 컨텍스트(256K).
 pub const QWEN4_FP16_DEFAULT_CTX: usize = 262_144;
+/// 512K INT8 / 256K FP16 자동 선택에 필요한 최소 가용 VRAM(MiB).
+pub const QWEN4_AUTO_512K_FREE_MIB: u64 = 22_500;
+/// 256K INT8 자동 선택에 필요한 최소 가용 VRAM(MiB, Windows WDDM 24GB 대응).
+pub const QWEN4_AUTO_256K_FREE_MIB: u64 = 20_000;
+/// 64K INT8 자동 선택에 필요한 최소 가용 VRAM(MiB).
+pub const QWEN4_AUTO_64K_FREE_MIB: u64 = 17_500;
+/// 116 MiB GPU Prefix 스냅샷 캐시를 자동 활성화할 최소 가용 VRAM(MiB).
+pub const QWEN4_PREFIX_CACHE_MIN_FREE_MIB: u64 = 16_000;
 /// 이 길이 이하 프롬프트는 M=8 창 프리필, 초과는 M=2048 청크 프리필을 사용한다.
 pub const QWEN4_SHORT_PREFILL_MAX: usize = 64;
 /// 청크 프리필 청크 크기.
@@ -138,6 +146,7 @@ pub struct Qwen4RuntimeInfo {
     pub ko_gate_loaded: bool,
     pub qsa_budget: u32,
     pub kv_dtype: &'static str,
+    pub prefix_cache: bool,
     pub vram_weights_bytes: u64,
     pub cublas: bool,
 }
@@ -288,12 +297,6 @@ impl Qwen4GpuRuntime {
     ) -> Result<Self, String> {
         let dir = normalize_model_dir(model_path)?;
         let kv_fp16 = qwen4_kv_fp16_from(std::env::var("DS_KV_DTYPE").ok().as_deref());
-        let ctx_env = std::env::var("DS_QWEN4_CTX").ok();
-        let ctx = if kv_fp16 && ctx_env.as_deref().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).is_none() {
-            ctx_request.min(QWEN4_FP16_DEFAULT_CTX).max(1)
-        } else {
-            qwen4_ctx_from(ctx_request)
-        };
         let drv0 = CudaDriver::load().map_err(|e| format!("CUDA 드라이버 로드 실패: {e}"))?;
         drv0.init().map_err(|e| format!("CUDA 초기화 실패: {e}"))?;
         let dev = drv0.device(0).map_err(|e| format!("CUDA 디바이스 조회 실패: {e}"))?;
@@ -302,6 +305,26 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("CUDA Primary Context 획득 실패: {e}"))?;
         drv0.ctx_set_current(cx)
             .map_err(|e| format!("CUDA 컨텍스트 설정 실패: {e}"))?;
+        let free_mib = drv0
+            .mem_get_info()
+            .ok()
+            .map(|(free, _total)| free / (1024 * 1024));
+        let ctx_env = std::env::var("DS_QWEN4_CTX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0);
+        let ctx = match ctx_env {
+            Some(v) => v,
+            None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
+        };
+        if ctx_env.is_none() {
+            if let Some(f) = free_mib {
+                eprintln!(
+                    "[qwen4-vram] 가용 VRAM {f} MiB, kv={} → 자동 ctx={ctx} (DS_QWEN4_CTX로 직접 지정 가능)",
+                    if kv_fp16 { "fp16" } else { "int8" }
+                );
+            }
+        }
         let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
         let cx_addr = cx as usize;
 
@@ -343,12 +366,22 @@ impl Qwen4GpuRuntime {
                 let dr: &'static Qwen4Drafter<'static, 'static> = Box::leak(Box::new(dr));
                 Some(dr)
             }
+            None if spec_enabled => {
+                eprintln!(
+                    "[qwen4-spec] 안내: 드래프터 미지정(--drafter-path / DS_DRAFTER_PATH) — AR M=1 단독 모드로 동작합니다."
+                );
+                None
+            }
             _ => None,
         };
         if drafter.is_some() {
             exec.set_taps(true);
         }
-        let default_chunk_m = if ctx > 300_000 || kv_fp16 { 2048 } else { 4096 };
+        let default_chunk_m = if ctx > 300_000 || kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
+            2048
+        } else {
+            4096
+        };
         let chunk_m = env_usize("DS_QWEN4_CHUNK_M", default_chunk_m);
         let chunk: Option<&'static ChunkPrefill<'static, 'static>> = Some(Box::leak(Box::new(
             ChunkPrefill::new(exec, chunk_m, drafter.is_some())
@@ -362,7 +395,21 @@ impl Qwen4GpuRuntime {
         let adapt_probe_interval = env_usize("DS_ADAPT_PROBE_INTERVAL", ADAPT_PROBE_INTERVAL);
         let adapt_probe_max = env_usize("DS_ADAPT_PROBE_MAX", ADAPT_PROBE_MAX_ROUNDS);
         let spec_log = env_flag("DS_QWEN4_SPEC_LOG");
-        let prefix_cache_on = qwen4_prefix_cache_enabled_from(std::env::var("DS_PREFIX_CACHE").ok().as_deref());
+        let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
+        let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
+        let prefix_cache_on = if prefix_cache_req
+            && prefix_cache_env.is_none()
+            && free_mib.is_some_and(|f| f < QWEN4_PREFIX_CACHE_MIN_FREE_MIB)
+        {
+            eprintln!(
+                "[qwen4] 가용 VRAM 부족({} MiB < {} MiB) — GPU Prefix 캐시 자동 비활성(DS_PREFIX_CACHE=1로 강제 가능)",
+                free_mib.unwrap_or(0),
+                QWEN4_PREFIX_CACHE_MIN_FREE_MIB
+            );
+            false
+        } else {
+            prefix_cache_req
+        };
         let prefix_cache = if prefix_cache_on {
             let buf = exec
                 .alloc_prefix_buf(drafter)
@@ -433,6 +480,7 @@ impl Qwen4GpuRuntime {
             ko_gate_loaded: self.ko_gate_loaded,
             qsa_budget: self.qsa_budget,
             kv_dtype: self.kv_dtype,
+            prefix_cache: self.prefix_cache.is_some(),
             vram_weights_bytes: self.weights_bytes(),
             cublas: self.chunk.is_some_and(|c| c.has_cublas()),
         }
@@ -478,14 +526,14 @@ impl Qwen4GpuRuntime {
         &self.model_dir
     }
 
-    /// 프롬프트를 리셋·프리필하고 첫 토큰을 확정한다. 반환값은 프리필 시간(초).
+    /// 프롬프트를 리셋·프리필하고 첫 토큰을 확정한다. 반환값은 `(프리필 시간(초), 캐시 재사용 토큰 수)`.
     pub fn begin_request(
         &mut self,
         prompt: &[u32],
         config: &SamplerConfig,
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
-    ) -> Result<f64, String> {
+    ) -> Result<(f64, usize), String> {
         self.bind_ctx()?;
         if prompt.is_empty() {
             return Err("빈 프롬프트".into());
@@ -508,6 +556,7 @@ impl Qwen4GpuRuntime {
         let sampling = !config.is_greedy() || pen.active();
         let t0 = Instant::now();
         let last_win_rows: usize;
+        let mut cached_toks: usize = 0;
         let out = if let Some(ref mut pc) = self.prefix_cache {
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
             if !pc.tokens.is_empty()
@@ -516,6 +565,7 @@ impl Qwen4GpuRuntime {
             {
                 // Prefix HIT: KV·QSA blkk는 위치 0..sp-1에 이미 VRAM 상주 → 재귀 상태 116 MiB만 D2D 복원(~0.14 ms)
                 let sp = pc.tokens.len();
+                cached_toks = sp;
                 self.exec
                     .restore_prefix_state(&pc.buf, self.drafter)
                     .map_err(|e| format!("Qwen4 Prefix 복원 실패: {e}"))?;
@@ -702,7 +752,7 @@ impl Qwen4GpuRuntime {
             log_acc: 0,
             log_prop: 0,
         });
-        Ok(prefill_s)
+        Ok((prefill_s, cached_toks))
     }
 
     /// 디코드 1라운드를 실행하고 확정 토큰 창을 돌려준다.
@@ -1264,7 +1314,31 @@ fn sparse_from_topk(
     filtered_probs_sparse(&row.cands, cfg, total)
 }
 
-/// 런타임 ctx 결정: `DS_QWEN4_CTX` 우선, 없으면 요청 상한과 262,144 중 작은 값.
+/// 가용 VRAM(`free_mib`)과 KV dtype에 따른 Qwen4 자동 컨텍스트 결정(`DS_QWEN4_CTX` 미지정 시).
+///
+/// - Linux 헤드리스 24GB(`free >= 22,500 MiB`): INT8 KV `512K`, FP16 KV `256K`
+/// - Windows WDDM / 데스크톱 24GB(`20,000..22,499 MiB`): INT8 KV `256K`, FP16 KV `128K` (OOM 방지)
+/// - 저여유 VRAM: 단계적 안전 하향(`64K` / `32K` / `16K`)
+pub fn select_qwen4_auto_ctx(
+    free_mib: Option<u64>,
+    requested_max_context: usize,
+    kv_fp16: bool,
+) -> usize {
+    let cap = match (kv_fp16, free_mib) {
+        (true, Some(f)) if f >= QWEN4_AUTO_512K_FREE_MIB => QWEN4_FP16_DEFAULT_CTX,
+        (true, Some(f)) if f >= 19_500 => 131_072,
+        (true, Some(_)) => 32_768,
+        (true, None) => QWEN4_FP16_DEFAULT_CTX,
+        (false, Some(f)) if f >= QWEN4_AUTO_512K_FREE_MIB => QWEN4_DEFAULT_CTX,
+        (false, Some(f)) if f >= QWEN4_AUTO_256K_FREE_MIB => QWEN4_FP16_DEFAULT_CTX,
+        (false, Some(f)) if f >= QWEN4_AUTO_64K_FREE_MIB => 65_536,
+        (false, Some(_)) => 16_384,
+        (false, None) => QWEN4_DEFAULT_CTX,
+    };
+    requested_max_context.min(cap).max(1)
+}
+
+/// 런타임 ctx 결정: `DS_QWEN4_CTX` 우선, 없으면 요청 상한과 524,288 중 작은 값.
 pub fn qwen4_ctx_from(requested_max_context: usize) -> usize {
     match std::env::var("DS_QWEN4_CTX")
         .ok()
@@ -1273,6 +1347,26 @@ pub fn qwen4_ctx_from(requested_max_context: usize) -> usize {
     {
         Some(v) => v,
         None => requested_max_context.min(QWEN4_DEFAULT_CTX).max(1),
+    }
+}
+
+#[cfg(test)]
+mod auto_ctx_tests {
+    use super::*;
+
+    #[test]
+    fn auto_ctx_scales_by_free_vram_and_kv_dtype() {
+        // Linux 헤드리스 RTX 3090 (가용 ~23,788 MiB)
+        assert_eq!(select_qwen4_auto_ctx(Some(23_788), 524_288, false), 524_288);
+        assert_eq!(select_qwen4_auto_ctx(Some(23_788), 524_288, true), 262_144);
+        // Windows WDDM / 모니터 연결 RTX 3090 (가용 ~21,500 MiB) → 256K 안전 하향
+        assert_eq!(select_qwen4_auto_ctx(Some(21_500), 524_288, false), 262_144);
+        assert_eq!(select_qwen4_auto_ctx(Some(21_500), 524_288, true), 131_072);
+        // 16~18 GiB 가용
+        assert_eq!(select_qwen4_auto_ctx(Some(18_000), 524_288, false), 65_536);
+        assert_eq!(select_qwen4_auto_ctx(Some(16_000), 524_288, false), 16_384);
+        // 요청 상한이 더 작으면 요청 상한 준수
+        assert_eq!(select_qwen4_auto_ctx(Some(23_788), 65_536, false), 65_536);
     }
 }
 
