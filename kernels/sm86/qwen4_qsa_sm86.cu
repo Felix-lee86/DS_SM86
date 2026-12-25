@@ -225,40 +225,58 @@ __device__ __forceinline__ uint32_t q4q_okey16(uint16_t u) {
 
 extern "C" __global__ void __launch_bounds__(1024)
 qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict__ meta, int* __restrict__ sel, int stride) {
-  __shared__ int hist[256];
+  __shared__ int hist[4][256];
   __shared__ uint32_t s_want, s_mask;
   __shared__ int s_krem;
   __shared__ int s_scan[32];
-  const int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
+  const int row = blockIdx.x, t = threadIdx.x, bank = (t >> 5) & 3;
   const int p = meta[0] + row;
   if (p + 1 <= Q4Q_DENSE_MAX) return;
   const int nvis = (p + 1) >> 2;
-  const int nvis_p = (nvis + 1023) & ~1023;
   const uint16_t* sc = scores + (size_t)row * stride;
   int* out = sel + (size_t)row * Q4Q_TOPK;
   if (t == 0) { s_want = 0; s_mask = 0; s_krem = Q4Q_TOPK; }
   __syncthreads();
+  // stride가 홀수일 수 있으므로 행 시작 주소의 16B 정렬 여부에 따라 8×u16 벡터 로드 분기
+  const bool al16 = (((uintptr_t)sc) & 15u) == 0;
+  const int nvec = al16 ? (nvis >> 3) : 0;
+  const int tail0 = nvec << 3;
   for (int shift = 8; shift >= 0; shift -= 8) {
-    if (t < 256) hist[t] = 0;
+    hist[t >> 8][t & 255] = 0;
     __syncthreads();
     const uint32_t want = s_want, mask = s_mask;
-    for (int i = t; i < nvis_p; i += 1024) {
-      const uint32_t k = (i < nvis) ? q4q_okey16(__ldg(sc + i)) : 0u;
-      const bool hit = (i < nvis) && ((k & mask) == want);
-      const uint32_t b = (k >> shift) & 255u;
-      const uint32_t active = __ballot_sync(0xffffffffu, hit);
-      if (hit) {
-        const uint32_t same = __match_any_sync(active, b);
-        if (__ffs(same) - 1 == lane) atomicAdd(&hist[b], __popc(same));
+    if (al16) {
+      const uint4* sc4 = reinterpret_cast<const uint4*>(sc);
+      for (int vi = t; vi < nvec; vi += 1024) {
+        const uint4 v = __ldg(sc4 + vi);
+        const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t k0 = q4q_okey16((uint16_t)(ws[j] & 0xFFFFu));
+          if ((k0 & mask) == want) atomicAdd(&hist[bank][(k0 >> shift) & 255u], 1);
+          const uint32_t k1 = q4q_okey16((uint16_t)(ws[j] >> 16));
+          if ((k1 & mask) == want) atomicAdd(&hist[bank][(k1 >> shift) & 255u], 1);
+        }
+      }
+      for (int i = tail0 + t; i < nvis; i += 1024) {
+        const uint32_t k = q4q_okey16(__ldg(sc + i));
+        if ((k & mask) == want) atomicAdd(&hist[bank][(k >> shift) & 255u], 1);
+      }
+    } else {
+      for (int i = t; i < nvis; i += 1024) {
+        const uint32_t k = q4q_okey16(__ldg(sc + i));
+        if ((k & mask) == want) atomicAdd(&hist[bank][(k >> shift) & 255u], 1);
       }
     }
+    __syncthreads();
+    if (t < 256) hist[0][t] += hist[1][t] + hist[2][t] + hist[3][t];
     __syncthreads();
     if (t == 0) {
       int cum = 0, d = 255;
       const int krem = s_krem;
       for (; d > 0; --d) {
-        if (cum + hist[d] >= krem) break;
-        cum += hist[d];
+        if (cum + hist[0][d] >= krem) break;
+        cum += hist[0][d];
       }
       s_krem = krem - cum;
       s_want = want | ((uint32_t)d << shift);
@@ -266,21 +284,21 @@ qwen4_qsa_select_f16(const uint16_t* __restrict__ scores, const int* __restrict_
     }
     __syncthreads();
   }
+  // 2회 스캔 통합: 스캔 1에서 gtc·eqc 동시 집계 → 시작 쓰기 위치 w = gt_pre + min(eq_pre, r)
   const uint32_t T = s_want;
   const int r = s_krem;
   const int S = (nvis + 1023) / 1024;
   const int lo = t * S, hi = min(nvis, lo + S);
-  int eqc = 0;
-  for (int i = lo; i < hi; ++i) eqc += (q4q_okey16(__ldg(sc + i)) == T);
-  const int eq_pre = q4q_excl_scan(eqc, s_scan);
-  int rank = eq_pre, selc = 0;
+  int gtc = 0, eqc = 0;
   for (int i = lo; i < hi; ++i) {
     const uint32_t k = q4q_okey16(__ldg(sc + i));
-    if (k > T) ++selc;
-    else if (k == T) { if (rank < r) ++selc; ++rank; }
+    gtc += (k > T);
+    eqc += (k == T);
   }
-  int w = q4q_excl_scan(selc, s_scan);
-  rank = eq_pre;
+  const int gt_pre = q4q_excl_scan(gtc, s_scan);
+  const int eq_pre = q4q_excl_scan(eqc, s_scan);
+  int w = gt_pre + min(eq_pre, r);
+  int rank = eq_pre;
   for (int i = lo; i < hi; ++i) {
     const uint32_t k = q4q_okey16(__ldg(sc + i));
     if (k > T) out[w++] = i;

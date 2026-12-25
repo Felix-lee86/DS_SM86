@@ -56,7 +56,7 @@ impl<'d> QsaState<'d> {
         na: usize,
         ctx: usize,
     ) -> Result<Self, String> {
-        let stride = ctx / QSA_RATIO + 1;
+        let stride = (ctx / QSA_RATIO + 1).next_multiple_of(8);
         Ok(Self {
             k,
             idx_proj: dev_alloc(drv, keep, MM * IDX_PROJ_N * 4)?,

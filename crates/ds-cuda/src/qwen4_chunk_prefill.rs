@@ -224,7 +224,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             dev_alloc(drv, &mut keep, bytes)
         };
         let f = |n: usize| n * 4 * m;
-        let stride = ex.cfg.max_ctx / 4 + 1;
+        let stride = (ex.cfg.max_ctx / 4 + 1).next_multiple_of(8);
         let meta_n = 2 + m.div_ceil(QSA_QB) + 2 + m.div_ceil(PLE_SUB) + 2;
         let inbuf = a(2 * m * D * 4 + meta_n * 4)?;
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
@@ -577,7 +577,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 
     fn gemm_bf(&self, w: &GpuExact, xh: u64, xl: u64, y: u64, m: usize) -> Result<(), String> {
-        if self.cb.is_some() && w.shape[0] >= 256 && m >= 128 {
+        if self.cb.is_some() && w.shape[0] >= 32 && m >= 128 {
             return self.gemm_bf_cublas(w, xh, xl, y, m);
         }
         let xl = self.lo(1, xl);
@@ -630,7 +630,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     // ───────────────────────────── 블록 ─────────────────────────────
 
     /// 반환: `hc_mix`가 `xh_rot(s8)+sx_rot+sumx_rot` 및 `xh_blk(f16)`을 직출력 완료했는지 여부.
-    fn hc_mix(&self, hc: &crate::qwen4_weights::Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize, want_rot_i8: bool) -> Result<bool, String> {
+    fn hc_mix(&self, hc: &crate::qwen4_weights::Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize, want_rot_i8: bool, want_blk_f32: bool) -> Result<bool, String> {
         let b = &self.b;
         let st = &self.ex.stream;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
@@ -688,7 +688,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let (sq, sr, inv) = (b.sumx_big, hc.up.s_row, b.hc_inv);
             if fast_512 && want_rot_i8 && rot_sign != 0 {
                 let (xhb, xqr, sxr, sqr) = (b.xh_blk, b.xh_rot, b.sx_rot, b.sumx_rot);
-                let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi, xhb, xqr, sxr, sqr, tap];
+                let bi_out = if want_blk_f32 { bi } else { 0 };
+                let mut p = kargs![gr, uo, sx2, sq, sr, unit, corr, res, inv, hcn, rot_sign, bi_out, xhb, xqr, sxr, sqr, tap];
                 unsafe { self.pf.launch("pf_hc_mix_out_i8_512", [1, m as u32, 1], 512, 0, st, &mut p)? };
                 fused_out = true;
             } else {
@@ -736,11 +737,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let sst = ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (qkv, cw, meta, cvb, mi) = (b.qkv, g.conv1d.ptr, b.meta, b.cvb, m as i32);
         let mut p = kargs![qkv, ring, cw, meta, cvb, mi];
-        unsafe { self.pf.launch("pf_gdn_conv", [m.div_ceil(64) as u32, 32, 1], 256, 0, st, &mut p)? };
+        unsafe { self.pf.launch("pf_gdn_conv_norm", [m.div_ceil(64) as u32, 32, 1], 256, 0, st, &mut p)? };
         let mut p = kargs![qkv, ring, meta, mi];
         unsafe { self.pf.launch("pf_gdn_ring_commit", [32, 3, 1], 256, 0, st, &mut p)? };
-        let mut p = kargs![cvb];
-        unsafe { self.pf.launch("pf_gdn_norm", [16, m as u32, 1], 128, 0, st, &mut p)? };
         let (aa, ab, al, dtb, o) = (b.ab_a, b.ab_b, g.a_log.ptr, g.dt_bias.ptr, b.attn_out);
         let nch = m.div_ceil(64);
         let ms = self.m;
@@ -760,16 +759,18 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let mut p = kargs![cvb, aa, ab, al, dtb, sst, o, mi];
             unsafe { self.pf.launch("pf_gdn_rec", [32, 1, 1], 256, 0, st, &mut p)? };
         }
-        let (z, nw, gt) = (b.zbuf, g.norm.ptr, b.gated);
-        let mut p = kargs![o, z, nw, gt];
-        unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
-        self.tick("gdn_rec")?;
+        let (z, nw) = (b.zbuf, g.norm.ptr);
         let sx = if self.i8 && self.i8_mask & 2 != 0 && self.stop.get().is_none() {
-            let (gt, sg, xq, sx_, sq) = (b.gated, g.out_proj.sign_in, b.xh_big, b.sx_big, b.sumx_big);
-            let mut p = kargs![gt, sg, xq, sx_, sq];
-            unsafe { self.pf.launch("pf_rot_in2048_i8_4k", [1, m as u32, 1], 256, 0, st, &mut p)? };
+            self.tick("gdn_rec")?;
+            let (sg, xq, sx_, sq) = (g.out_proj.sign_in, b.xh_big, b.sx_big, b.sumx_big);
+            let mut p = kargs![o, z, nw, sg, xq, sx_, sq];
+            unsafe { self.pf.launch("pf_gdn_gate_rot_i8", [1, m as u32, 1], 256, 0, st, &mut p)? };
             sx_
         } else {
+            let gt = b.gated;
+            let mut p = kargs![o, z, nw, gt];
+            unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
+            self.tick("gdn_rec")?;
             self.rot_in2048(b.gated, g.out_proj.sign_in, b.gated_rot, 4096, m)?;
             self.act(b.gated_rot, b.xh_big, b.xl_big, b.sumx_big, b.sx_big, 4096, m, 2, 2)?
         };
@@ -859,7 +860,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         } else {
             let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out];
             if self.attn_tc {
-                unsafe { self.pf.launch("pf_attn_tc2_i8", [2, m as u32, 1], 128, 0, st, &mut p)? };
+                unsafe { self.pf.launch("pf_attn_tc2_i8", [m as u32, 2, 1], 128, 0, st, &mut p)? };
             } else {
                 unsafe { self.qk.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
             }
@@ -1044,7 +1045,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             } else {
                 0
             };
-            let pq_attn = self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign, tap, m, self.i8 && self.i8_mask & 2 != 0)?;
+            let pq_attn = self.hc_mix(&ly.attn_hc, pend.take(), b.inj_a, rot_sign, tap, m, self.i8 && self.i8_mask & 2 != 0, false)?;
             if self.stop.get() == Some((l, 1)) {
                 return Ok(());
             }
@@ -1057,7 +1058,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             }
             pend = Some(Pend { blk: b.mixer_rot, inj: b.inj_a, osign });
             let gu_sign = ly.mlp.gate_up.sign_in[0];
-            let pq_moe = self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign, 0, m, self.i8 && self.i8_mask & 1 != 0)?;
+            let pq_moe = self.hc_mix(&ly.mlp_hc, pend.take(), b.inj_m, gu_sign, 0, m, self.i8 && self.i8_mask & 1 != 0, true)?;
             if self.stop.get() == Some((l, 3)) {
                 return Ok(());
             }
