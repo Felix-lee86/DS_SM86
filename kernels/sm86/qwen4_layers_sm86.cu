@@ -254,62 +254,6 @@ qwen4_hc_mix_out_f32(const float* __restrict__ gate_rot, const uint32_t* __restr
   }
 }
 
-// Q4 고속 M≤8 HC mix_out + RHT(2048): block=256(8워프), SMEM 8 KiB(6 CTA/SM), 4스트림 레지스터 누산(32 KiB SMEM 왕복 제거).
-// 워프당 256원소(128블록 × 2)를 담당해 스트림 s=0..3을 순서 고정으로 누적 → blk_in/tap 직기록 → 자기 워프 SMEM 재정렬 → WHT2048.
-// grid = (1, M), block = 256.
-extern "C" __global__ void __launch_bounds__(256)
-qwen4_hc_mix_out_m8_f32(const float* __restrict__ gate_rot, const uint32_t* __restrict__ osign,
-                        const float* __restrict__ xn, const uint32_t* __restrict__ rot_sign,
-                        float* __restrict__ blk_in, float* __restrict__ xrot, float* __restrict__ tap) {
-  __shared__ float sm[2048];
-  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-  {
-    const size_t r = blockIdx.y;
-    gate_rot += r * 8192;
-    xn += r * 8192;
-    blk_in += r * 2048;
-    if (xrot != nullptr) xrot += r * 2048;
-    if (tap != nullptr) tap += r * 10240;
-  }
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    const int blk = warp * 2 + r;  // 0..15 (각 128원소)
-    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const int c = s * 16 + blk;
-      float4 v = q4c_ld4(gate_rot + c * 128 + lane * 4);
-      v = q4c_h128_out(v, osign, c * 128, lane);
-      const float4 n = q4c_ld4(xn + c * 128 + lane * 4);
-      acc.x += q4c_sigmoid(v.x) * n.x;
-      acc.y += q4c_sigmoid(v.y) * n.y;
-      acc.z += q4c_sigmoid(v.z) * n.z;
-      acc.w += q4c_sigmoid(v.w) * n.w;
-    }
-    acc.x *= 0.25f;
-    acc.y *= 0.25f;
-    acc.z *= 0.25f;
-    acc.w *= 0.25f;
-    const int off = blk * 128 + lane * 4;
-    *reinterpret_cast<float4*>(blk_in + off) = acc;
-    if (tap != nullptr) *reinterpret_cast<float4*>(tap + off) = acc;
-    if (rot_sign != nullptr) *reinterpret_cast<float4*>(&sm[off]) = acc;
-  }
-  if (rot_sign == nullptr) return;
-  __syncwarp();
-  float v[8];
-  const int base = warp * 256 + lane * 8;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] = sm[base + i];
-  __syncthreads();
-  q4c_sign_in8(v, rot_sign, base);
-  q4c_wht_block<8>(v, warp, lane, sm, 1);
-  const float sc = 1.0f / sqrtf(2048.0f);
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] *= sc;
-  q4c_st8(xrot + base, v);
-}
-
 // ───────────────────── Q3 고속 M≤8 HC 커널(512/256스레드, 100% 무손실) ─────────────────────
 
 // M≤8 HC norm + RHT(8192): block=512(16워프), sm[8192](32 KiB, sblk 별칭), 512스레드 전원 참여 32점 WHT + 128B 코얼레싱 직출력.
@@ -550,6 +494,7 @@ qwen4_hc_mix_out_m8_f32(const float* __restrict__ gate_rot, const uint32_t* __re
   const int base = warp * 256 + lane * 8;
 #pragma unroll
   for (int i = 0; i < 8; ++i) v[i] = sm[base + i];
+  __syncthreads();
   q4c_sign_in8(v, rot_sign, base);
   q4c_wht_block<8>(v, warp, lane, sm, 0);
   const float sc = 1.0f / sqrtf(2048.0f);
