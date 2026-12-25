@@ -236,25 +236,14 @@ impl<'d> Qwen4Exec<'d> {
     fn gemv_lin_m_on(&self, st: &crate::driver::CudaStream<'d>, x: u64, l: &GpuLinear, y: u64, m: usize) -> Result<(), String> {
         match l.kind {
             LinearKind::Packed(tier) => {
-                let use_tc = std::env::var("Q4_DENSE_TC").map_or(true, |v| v != "0")
-                    && l.n % 32 == 0
-                    && l.k % 16 == 0
-                    && m <= MM;
-                let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
-                let (data, s_row) = (l.data, l.s_row);
-                let mut p = kargs![x, data, s_row, y, n, k, mi, unit];
-                if use_tc {
-                    let nw = if l.n >= 4096 { 4usize } else { 8 };
-                    let name = self.nm(format!("qwen4_fitq_gemv_tc_{}_w{nw}_m8", tier.code()));
-                    return unsafe {
-                        self.fit.launch(name, [(l.n / 32) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p)
-                    };
-                }
                 let nw = packed_nw(l.n, l.k);
                 if nw != 8 && nw != 16 {
                     return Err(format!("M행 packed GEMV는 NW 8/16만 지원(N={}, K={}, NW={nw})", l.n, l.k));
                 }
                 let name = self.nm(format!("qwen4_fitq_gemv_{}_w{nw}_m8", tier.code()));
+                let (n, k, mi, unit) = (l.n as i32, l.k as i32, m as i32, l.unit);
+                let (data, s_row) = (l.data, l.s_row);
+                let mut p = kargs![x, data, s_row, y, n, k, mi, unit];
                 unsafe { self.fit.launch(name, [(l.n / 16) as u32, 1, 1], (nw * 32) as u32, 0, st, &mut p) }
             }
             LinearKind::Plain8 => {
