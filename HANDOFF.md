@@ -1,25 +1,28 @@
-# HANDOFF — 2026-12-25 (`feat/qwen4-phase2` Phase 2C-2A: Qwen4 6대 축·SpeedBench 실기 + Muse 회귀 0)
+# HANDOFF — 2026-12-25 (Phase 2C-2B 동일 3090 290W 3엔진 비교 완료)
 
 ## 1. 현재 상태
-- **브랜치:** `feat/qwen4-phase2` (`origin/main` v2.1.5 병합 커밋 `f414219` + 2C-2A 리포트).
-- **Muse 회귀 0 (After 6/6 PASS):** 브랜치가 v2.1.3 분기라 누락됐던 v2.1.4/v2.1.5(`5250de7`·`63432c0`·`956077f`·`df4ce5e`)를 `origin/main` 병합으로 복구.
-  - Muse: health/integrity/tokenizer/tools/quality/niah **전부 PASS**, SpeedBench **PASS** (8분야 개별: prose 550.50/code 566.85/json 525.44/random 536.61/literature 506.61/pattern 554.32/math 462.27/reasoning 512.27 tok/s), Hard decode 122.15/prefill 38,331.77 tok/s/TTFT 6,440 ms, 고정12 12/12, AR==Spec 3/3 100% 일치, 피크 VRAM 22,875 MiB.
-- **Qwen4 (After):** health/integrity/tokenizer/tools/niah **PASS**, SpeedBench **PASS** (8분야 개별: prose 107.91/code 155.65/json 136.83/random 88.62/literature 114.23/pattern 153.08/math 100.52/reasoning 165.36 tok/s), Hard decode 79.14/prefill 5,264.17 tok/s/TTFT 26,690 ms, 고정12 12/12, AR==Spec 3/3 100% 일치, 피크 VRAM 22,951 MiB.
-  - 잔여 `quality FAIL`은 엔진 결함이 아닌 모델 문체·스위트 엄격 기준: ko5 `訓民正音` 한자 4자, ko10 512토큰 상한, ko10 마크다운 표 구분선 `--------` 8-gram 반복 오탐.
-- **빌드/테스트:** 로컬 `cargo test --workspace --offline --quiet` PASS(경고 0), 서버 cubin 14/함수 357/spill 0, 서버 release 빌드 경고 0.
-- **금지 파일 diff:** 기존 `.cu` 9개·`cublas_bf16.rs`·`Cargo.toml`·`Cargo.lock` `origin/main` 대비 0줄.
-- 상세: `reports/2026-12-25-qwen4-eval-muse-regression-2c2a.md`.
+- **브랜치:** `feat/qwen4-phase2` (기준 `e4a5d7d`). 코드 변경 없음, 본 라운드 산출물은 `reports/2026-12-25-qwen4-3engine-3090-290w-bench.md` + `HANDOFF.md` 커밋뿐.
+- **실측 범위:** 팀장 지시대로 **돌쇠엔진은 재실측하지 않고** 2C-1(`reports/2026-12-25-qwen4-server-2c1.md`)·2C-2A(`reports/2026-12-25-qwen4-eval-muse-regression-2c2a.md`) 인용. 신규 실측은 **TensorFold(`tensorfold-fitq:2866350-sm86`, int8 KV + bf16 대조)** 와 **Seppia v0.7.0(Heretic-v3 KO-Gate GGUF, kv=fp8 + bf16 대조)** 2엔진.
+- **조건:** RTX 3090 GPU0 290W, `:18096`, TensorFold는 돌쇠엔진과 **동일 NVMe** `/projects/models/fitq/Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw` + DFlash2 8.00bpw 직접 마운트(복사 없음), ctx 266240, VISION=0. Seppia는 lineup 경로의 GGUF, ctx 262144, `--no-vision`, `--embed-host`.
+- **핵심 결과(상세·전 분야 표는 리포트):**
+  - SpeedBench Thinking ON Decode: Seppia가 8분야 전부 TF 상회(Seppia 286~655 vs TF 187~386, 돌쇠 89~165 tok/s). Hard Decode: 돌쇠 79.14 / TF 252.69 / Seppia 254.38. 고정 12문항 3엔진 모두 12/12.
+  - 동일 T=0 256tok: 산문 TF 142.66 · 코드 돌쇠 376.2 · JSON Seppia 281.32 tok/s.
+  - NIAH 3바늘 32K/128K/256K: TF·Seppia 전부 PASS. 장문 프리필(16.3K→137.8K): Seppia 9,024→8,387, TF int8 8,415→7,529 tok/s. Hard TTFT: TF 17.8 s / Seppia 18.4 s vs 돌쇠 26.7 s.
+  - 피크 VRAM(wgp 포함): TF int8 23,319 MiB, Seppia fp8 23,631 MiB (돌쇠 22,951 MiB, 2C-2A). 전력캡 290W 유지.
+- **정리:** 컨테이너/`:18096`/프로세스 0, GPU0 336 MiB·290W, GPU1 10,344 MiB/170W 무접촉. `/projects/tmp-seppia-dflash2`·`/tmp/ds86-3engine`·`/tmp/ds86-eval-suite`·`/tmp/dolsoe_speedbench_*` 삭제. `qwen4-tf-fitq`·`seppia-fitq-poc`·`lineup.sh` 원본 무수정.
 
 ## 2. 확정된 결정
-- Muse 회귀 복구는 `origin/main` v2.1.5 병합으로 처리(개별 cherry-pick 대신).
-- `tokenizer.rs`: Muse `muse_pattern`과 Qwen4 `qwen4_pattern` 공존, Qwen4 검출 시 `muse_pattern=None`.
-- `/health draft_svd`: Muse는 SVD LM-Head 적재, Qwen4는 DFlash2 드래프터 활성(`spec_decode`) 기준.
-- `engine.rs` Qwen4 GPU 완료 경로는 Muse EOM 재시도 루프보다 먼저 분기.
+- SpeedBench `prefill_estimate_tps`는 TTFR 기반이라 SSE 조기 헤더 엔진(TF/Seppia)에서 수백만 tok/s로 왜곡 → TF/Seppia 프리필은 `usage.prompt_tokens/TTFT`로 산출, NIAH는 고유 nonce로 콜드 측정.
+- TF Thinking OFF는 요청 주입 시 prompt_tokens 2049로 SpeedBench 엄격검증(2048) 탈락 → 서버 `--no-thinking` 기동 후 직접 SpeedBench로 실측(7/8 유효, pattern은 단발 14tok로 측정불가). Seppia OFF는 요청 주입으로 7/8 유효(pattern 동일 사유).
+- TF 장문 프리필은 NVMe Unbound v1.2 직접 마운트로 충분(HDD 복사 불필요). Seppia 모델은 운영 lineup대로 HDD `/mnt/data` GGUF 사용(비교 시 체크포인트·저장소 차이 한계 명시).
 
 ## 3. 실패한 시도 (재시도 금지)
-- 없음(이번 라운드 신규 실패 없음). 이전 라운드 실패는 2B-5B HANDOFF 참고.
+- Seppia 기동에 지시 경로 `/projects/scratch/llm-adamant-lab/seppia-test/DFlash2`는 서버에 **존재하지 않음**. FITQ 드래프터 파일은 Seppia 로더가 safetensors만 요구해 실패.
+- 해결: HF `RadixArk/Qwen4-35B-A3B-Dflash2/model.safetensors`(790 MB)를 `/projects/tmp-seppia-dflash2`에 임시 다운로드 후 사용·삭제. 재실행 시 이 경로를 다시 찾지 말 것(필요 시 동일 HF에서 재다운로드).
+- 첫 Seppia 기동 시 `:18096` bind 충돌 1회(이전 엔진 종료 직후) → 포트 FREE 확인 후 재기동 성공.
+- TensorFold에서 `MODEL_FILE=model.fitq` 미지정 시 start.sh 체크포인트 파일명 검사에 걸림(원본 무수정, docker 직접 실행으로 우회).
 
 ## 4. 다음 할 일
-1. 평가 스위트(`feat/dolsoe-eval-suite`) 품질 반복 판정에서 마크다운 표 구분선 오탐 제거 검토.
-2. Qwen4 품질 항목(한자 병기 4자·장문 512토큰 종료)은 모델 특성으로 기록 — 릴리스 판단 시 참고.
-3. v2.2.0 릴리스 준비(버전 범프/CHANGELOG/전체 회귀).
+1. 팀장 보고: `reports/2026-12-25-qwen4-3engine-3090-290w-bench.md` 전달, `feat/qwen4-phase2` 커밋·푸시 완료 확인.
+2. 필요 시 후속: (a) Seppia `kv=int8`/vision 포함 운영 lineup 조건 재측정, (b) Seppia GGUF NVMe 이전 후 공정 재비교, (c) TensorFold `TF_QWEN4_PREFILL_STEP=2048` 등 튜닝값과의 비교(이번엔 start.sh 기본값/무튜닝).
+3. 릴리스/코드 작업 재개 전 2C-2A HANDOFF의 v2.2.0 준비 항목 참고(이번 라운드 코드 변경 0).
