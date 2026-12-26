@@ -438,6 +438,12 @@ impl FitqFile {
         // SAFETY: 읽기 전용 매핑이며 수명은 Mmap 객체가 소유한다.
         let mmap = unsafe { MmapOptions::new().map(&file) }
             .map_err(|e| invalid(format!("FITQ mmap 실패({}): {e}", path.display())))?;
+        // 거대 PLE/전문가 테이블의 무작위 4KB 조회에 커널 기본 순차 readahead(128KB)가
+        // 붙으면 I/O가 ~32배 증폭된다 → MADV_RANDOM으로 끈다.
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
 
         if &mmap[0..4] != MAGIC {
             return Err(invalid("FITQ 매직 불일치(필드: magic)"));

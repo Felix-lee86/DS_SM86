@@ -13,6 +13,7 @@ pub mod error;
 pub mod lego_kv;
 pub mod meta;
 pub mod ordered_json;
+pub mod paths;
 pub mod qwen4_chat;
 pub mod sampler;
 pub mod tokenizer;

@@ -2067,39 +2067,32 @@ impl InferenceEngine {
             }
         } else {
             for (start, end, kind) in segments {
-                let slice = &prompt_tokens[start..end];
-                match kind {
+                // 복원 못 한 나머지는 콜드와 같은 청크·is_final·DFlash 캡처 경로로 계산한다
+                // (레고 복원 스텁은 0을 반환 → 한 덩어리 프리필이면 T=0 수치가 갈라진다).
+                let compute_from = match kind {
                     SegmentKind::Restore => {
-                        // 실제 모델은 try_restore_cache가 KV를 복원한다. 스텁(0 반환)은
-                        // CPU 시뮬레이션에서 나머지 구간을 프리필로 전진시켜 상태를 맞춘다.
-                        let restored = self.restore_cache_tokens(slice, plan.mode)?;
-                        if restored < slice.len() {
-                            let remaining = &slice[restored..];
-                            self.forward_prefill(
-                                remaining,
-                                u32::try_from(start + restored).map_err(|_| {
-                                    EngineError::InvalidConfig("프리필 위치 오버플로".into())
-                                })?,
-                            )?;
-                        }
+                        let restored = self.restore_cache_tokens(&prompt_tokens[start..end], plan.mode)?;
+                        let from = start + restored.min(end - start);
+                        cached_toks = cached_toks.saturating_sub(end - from);
+                        from
                     }
-                    SegmentKind::Compute => {
-                        let prompt_total = prompt_tokens.len();
-                        for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
-                            let chunk_start = start + offset * self.prefill_chunk_tokens;
-                            let is_final = chunk_start + chunk.len() == prompt_total;
-                            let dflash_from = prompt_total.saturating_sub(2048) as u32;
-                            self.forward_prefill_with_meta(
-                                chunk,
-                                u32::try_from(chunk_start).map_err(|_| {
-                                    EngineError::InvalidConfig("프리필 위치 오버플로".into())
-                                })?,
-                                is_final,
-                                dflash_from,
-                            )?;
-                            prefill_toks += chunk.len();
-                        }
-                    }
+                    SegmentKind::Compute => start,
+                };
+                let prompt_total = prompt_tokens.len();
+                let slice = &prompt_tokens[compute_from..end];
+                for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
+                    let chunk_start = compute_from + offset * self.prefill_chunk_tokens;
+                    let is_final = chunk_start + chunk.len() == prompt_total;
+                    let dflash_from = prompt_total.saturating_sub(2048) as u32;
+                    self.forward_prefill_with_meta(
+                        chunk,
+                        u32::try_from(chunk_start).map_err(|_| {
+                            EngineError::InvalidConfig("프리필 위치 오버플로".into())
+                        })?,
+                        is_final,
+                        dflash_from,
+                    )?;
+                    prefill_toks += chunk.len();
                 }
             }
         }
@@ -2567,10 +2560,6 @@ impl InferenceEngine {
             .saturating_sub(self.runtime.committed_kv_len()) as usize
     }
 
-    fn forward_prefill(&mut self, tokens: &[u32], start_pos: u32) -> Result<()> {
-        self.forward_prefill_with_meta(tokens, start_pos, true, 0)
-    }
-
     fn forward_prefill_with_meta(
         &mut self,
         tokens: &[u32],
@@ -3015,7 +3004,7 @@ impl InferenceEngine {
                 let (from, end) = df.ring_range();
                 (from, end, df.layout().ring_cells)
             });
-        plan_prefix_reuse(
+        let lcp = plan_prefix_reuse(
             self.prefix_cache_enabled,
             self.prefix_cache.valid,
             &self.prefix_cache.tokens,
@@ -3023,7 +3012,17 @@ impl InferenceEngine {
             prompt_tokens,
             reuse_cap,
             dflash_ring,
-        )
+        );
+        // 완전 일치 greedy 재요청을 `len-1`까지 재사용하면 마지막 토큰이 단독(M=1)으로
+        // 재계산되어 콜드 일괄 프리필과 수치·DFlash 캡처 행이 달라지고 T=0 출력이
+        // 갈라진다. 전체 재계산으로 콜드와 같은 경로를 태운다(긴 프롬프트의 완전 일치는
+        // RAM KV가 프리필 경계 상태와 첫 argmax를 그대로 복원한다).
+        let exact_repeat = lcp + 1 == prompt_tokens.len()
+            && self.prefix_cache.tokens.get(..prompt_tokens.len()) == Some(prompt_tokens);
+        if exact_repeat && gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax {
+            return 0;
+        }
+        lcp
     }
 
     /// Host RAM KV 캐시에서 새 프롬프트와 가장 긴 안전 LCP를 갖는 슬롯을 탐색한다.
@@ -6933,12 +6932,9 @@ mod tests {
         let second = engine
             .run_completion(&messages, cfg, false)
             .expect("2회차 완료");
-        assert!(
-            second.cached_toks > 0,
-            "Exact 캐시 히트 시 cached_toks가 0보다 커야 함"
-        );
-        assert_eq!(second.cached_toks, first.prefill_toks);
-        assert_eq!(second.prefill_toks, 0);
+        // 레고 복원은 스텁(0 토큰)이라 콜드와 같은 경로로 재계산하고 정직하게 보고한다.
+        assert_eq!(second.cached_toks, 0);
+        assert_eq!(second.prefill_toks, first.prefill_toks);
         assert_eq!(second.decode_toks, 4);
         assert_eq!(second.output, "xxxx");
 
@@ -7092,12 +7088,35 @@ mod tests {
             .expect("1회차 완료");
         assert_eq!(first.prefill_toks, 27);
 
+        // 샘플링 모드: lcp == prompt_len(27)이므로 마지막 1토큰을 남겨 26으로 클램프한다.
+        let sampled = SamplerConfig { temperature: 0.7, ..SamplerConfig::greedy() };
+        let second = engine
+            .run_completion(&msgs, sampled, false)
+            .expect("동일 프롬프트 2회차 완료");
+        assert_eq!(second.cached_toks, 26);
+        assert_eq!(second.prefill_toks, 1);
+        assert_eq!(second.decode_toks, 1);
+    }
+
+    #[test]
+    fn prefix_cache_exact_greedy_repeat_recomputes_like_cold_for_t0_determinism() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_backend(ExecutionBackend::CpuSim)
+                .with_prefix_cache_enabled(true)
+                .with_max_new_tokens(1);
+        let msgs = long_muse_messages(&"h".repeat(24));
+        let first = engine
+            .run_completion(&msgs, SamplerConfig::greedy(), false)
+            .expect("1회차 완료");
+        // 완전 일치 greedy 재요청은 M=1 단독 재계산 대신 콜드와 같은 전체 프리필을 탄다.
         let second = engine
             .run_completion(&msgs, SamplerConfig::greedy(), false)
             .expect("동일 프롬프트 2회차 완료");
-        // lcp == prompt_len(27)이므로 마지막 1토큰을 남겨 26으로 클램프한다.
-        assert_eq!(second.cached_toks, 26);
-        assert_eq!(second.prefill_toks, 1);
+        assert_eq!(second.cached_toks, 0);
+        assert_eq!(second.prefill_toks, first.prefill_toks);
         assert_eq!(second.decode_toks, 1);
     }
 
@@ -7313,9 +7332,10 @@ mod tests {
 
         let cached = engine
             .run_completion(&messages, SamplerConfig::greedy(), false)
-            .expect("캐시 히트 완료");
-        assert!(cached.cached_toks > 0);
-        assert_eq!(cached.prefill_toks, 0);
+            .expect("재요청 완료");
+        // 레고 복원 스텁(0 토큰) → 콜드와 같은 프리필로 재계산.
+        assert_eq!(cached.cached_toks, 0);
+        assert_eq!(cached.prefill_toks, stats.prefill_toks);
     }
 
     #[test]

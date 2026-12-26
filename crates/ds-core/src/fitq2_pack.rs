@@ -1978,6 +1978,12 @@ impl Fitq2Shard {
         // SAFETY: 읽기 전용 매핑이며 수명은 Mmap 객체가 소유한다.
         let mmap = unsafe { MmapOptions::new().map(&file) }
             .map_err(|e| invalid(format!("샤드 mmap 실패({}): {e}", path.display())))?;
+        // 거대 PLE/전문가 테이블의 무작위 4KB 조회에 커널 기본 순차 readahead(128KB)가
+        // 붙으면 I/O가 ~32배 증폭된다 → MADV_RANDOM으로 끈다.
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
         let header_len = u64::from_le_bytes([
             mmap[0], mmap[1], mmap[2], mmap[3], mmap[4], mmap[5], mmap[6], mmap[7],
         ]);

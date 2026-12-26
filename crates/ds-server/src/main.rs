@@ -2124,6 +2124,8 @@ fn resolve_config(cli: &CliArgs) -> Result<EngineConfig, String> {
     if let Some(model_path) = &cli.model_path {
         cfg.model_path = Some(model_path.clone());
     }
+    // CLI·DS_MODEL_PATH·TOML 어느 경로든 `~/…`를 홈으로 확장한다.
+    cfg.model_path = cfg.model_path.as_deref().map(ds_core::paths::expand_tilde);
     if let Some(lego) = &cli.lego_kv {
         let on = parse_lego_flag(lego)?;
         cfg.lego_kv_exact = on;
@@ -2209,7 +2211,7 @@ fn load_tokenizer(cfg: &EngineConfig, tokenizer_override: Option<&str>) -> Resul
             }
             // FITQ 1.0 모델(.fitq 파일 또는 model.fitq 디렉토리)
             if let Some(fitq_file) = resolve_fitq_file_path(path, "model.fitq") {
-                let dir = fitq_file.parent().unwrap_or(path);
+                let dir = ds_core::paths::parent_or_cwd(&fitq_file).unwrap_or(path);
                 if let Some(tok) = load_tokenizer_from_dir(dir)? {
                     return Ok(tok);
                 }
@@ -2423,8 +2425,7 @@ fn load_engine(
                         .filter(|s| !s.trim().is_empty())
                         .map(std::path::PathBuf::from)
                         .or_else(|| {
-                            target_path
-                                .parent()
+                            ds_core::paths::parent_or_cwd(target_path)
                                 .map(|d| d.join("vision.safetensors"))
                                 .filter(|p| p.is_file())
                         });
@@ -2539,12 +2540,14 @@ async fn main() {
         .drafter_path
         .as_deref()
         .map(str::to_string)
-        .or_else(|| std::env::var("DS_DRAFTER_PATH").ok());
+        .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
+        .map(|p| ds_core::paths::expand_tilde(&p));
     let tokenizer_override = cli
         .tokenizer_path
         .as_deref()
         .map(str::to_string)
-        .or_else(|| std::env::var("DS_TOKENIZER_PATH").ok());
+        .or_else(|| std::env::var("DS_TOKENIZER_PATH").ok())
+        .map(|p| ds_core::paths::expand_tilde(&p));
     let (engine, tokenizer) = match load_engine(
         &cfg,
         kind,
@@ -2993,7 +2996,8 @@ mod tests {
     #[tokio::test]
     async fn exact_cache_hit_reflected_in_second_response() {
         let addr = spawn_server().await;
-        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        // greedy 완전 일치 재요청은 T=0 결정론을 위해 전체 재계산하므로 샘플링 모드로 확인한다.
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hello world, this is a longer prompt for the prefix cache reuse test"}],"stream":false,"temperature":0.7}"#;
         let first = request(addr, &post_req("/v1/chat/completions", body)).await;
         assert!(first.contains("\"cached_toks\":0"));
         let second = request(addr, &post_req("/v1/chat/completions", body)).await;

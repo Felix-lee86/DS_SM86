@@ -394,7 +394,7 @@ fn load_lm_head_svd<'a>(
     let candidate = if let Ok(p) = std::env::var("DS_DRAFT_SVD_PATH") {
         std::path::PathBuf::from(p)
     } else {
-        let dir = model_path.parent()?;
+        let dir = ds_core::paths::parent_or_cwd(model_path)?;
         let p512 = dir.join("lmhead_svd512.bin");
         let p384 = dir.join("lmhead_svd384.bin");
         if p512.is_file() {
@@ -870,7 +870,7 @@ impl<'a> FitqVramWeights<'a> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("fitq_manifest.json"))
         {
-            path.parent().map(Path::to_path_buf)
+            ds_core::paths::parent_or_cwd(path).map(Path::to_path_buf)
         } else if path.is_dir() && detect_fitq_format(path) == FitqFormatVersion::V2 {
             Some(path.to_path_buf())
         } else {

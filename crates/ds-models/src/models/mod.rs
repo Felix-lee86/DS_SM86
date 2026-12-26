@@ -104,7 +104,7 @@ pub fn resolve_fitq2_dir(path: &Path) -> Option<PathBuf> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("fitq_manifest.json"))
     {
-        return path.parent().map(Path::to_path_buf);
+        return ds_core::paths::parent_or_cwd(path).map(Path::to_path_buf);
     }
     if path.is_dir() && detect_fitq_format(path) == FitqFormatVersion::V2 {
         return Some(path.to_path_buf());
@@ -268,7 +268,7 @@ pub fn detect_model_kind_and_fitq_version(model_path: Option<&str>) -> (ModelKin
 
     // 3차 폴백: config.json / meta.toml / 경로명
     let dir = if path.is_file() {
-        path.parent().unwrap_or(path)
+        ds_core::paths::parent_or_cwd(path).unwrap_or(path)
     } else {
         path
     };
