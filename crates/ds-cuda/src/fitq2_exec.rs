@@ -21,6 +21,7 @@ pub const SYM_RHT_QUANT_BF16: &str = "fitq2_rht_quant_a8_b128_bf16_kernel";
 pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
 pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
 pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
+pub const SYM_MMA_M16_SPLITK_PARTIAL: &str = "fitq2_mma_m16_splitk_partial_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
 pub const SYM_B128_EPILOGUE_F32: &str = "fitq2_b128_epilogue_f32_kernel";
@@ -213,6 +214,15 @@ pub fn fitq2_gemv_splitk_plan(n: u32, k: u32, m: u32, target_ctas: u32) -> Optio
     let per = nb.div_ceil(s);
     let s = nb.div_ceil(per);
     (s >= 2).then_some(s)
+}
+
+/// 검증창(`2 <= M <= 16`) split-K MMA 분할 수. M=1 split-K와 **같은 S**를 써야
+/// 행·토큰별 부분합이 비트 동일(AR==Spec, POSTMORTEM A1)하므로 `m=1` 계획을 그대로 쓴다.
+pub fn fitq2_m16_splitk_plan(n: u32, k: u32, m: u32, target_ctas: u32) -> Option<u32> {
+    if !(2..=16).contains(&m) {
+        return None;
+    }
+    fitq2_gemv_splitk_plan(n, k, 1, target_ctas)
 }
 
 /// 4) `fitq2_mma_s8_b128_kernel` 런치 설정 계산.
@@ -617,6 +627,72 @@ impl<'d> Fitq2Kernels<'d> {
             shared_mem_bytes: 0,
         };
         self.launch(SYM_GEMV_SPLITK_PARTIAL, cfg1, stream, &mut p1)?;
+        self.splitk_finish(stream, proj, ws, y, m, s)?;
+        Ok(true)
+    }
+
+    /// 검증창 split-K MMA(`2 <= M <= 16`): W 1회 디코드 + 두 토큰 타일 mma 부분합 →
+    /// `fitq2_gemv_splitk_finish_kernel`. 불가하면 `Ok(false)`(호출자가 기존 경로 사용).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_m16_splitk(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+        ws: u64,
+        ws_bytes: usize,
+        target_ctas: u32,
+    ) -> Result<bool, String> {
+        let Some(s) = fitq2_m16_splitk_plan(proj.n, proj.k, m, target_ctas) else {
+            return Ok(false);
+        };
+        let need = s as usize * m as usize * proj.n as usize * 4;
+        if ws == 0 || need > ws_bytes {
+            return Ok(false);
+        }
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
+        {
+            return Err("FITQ2 mma_m16_splitk: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let (mut streams, mut a_i8, mut a_scale, mut a_sum, mut part) =
+            (proj.streams, a_i8, a_scale, a_sum, ws);
+        let (mut n, mut k, mut mm, mut code_id, mut ss) = (proj.n, proj.k, m, proj.code_id, s);
+        let mut p1: [*mut c_void; 10] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut part as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut ss as *mut u32).cast(),
+        ];
+        let cfg1 = Fitq2LaunchConfig {
+            grid: [proj.n / 128, s, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.launch(SYM_MMA_M16_SPLITK_PARTIAL, cfg1, stream, &mut p1)?;
+        self.splitk_finish(stream, proj, ws, y, m, s)?;
+        Ok(true)
+    }
+
+    fn splitk_finish(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        ws: u64,
+        y: u64,
+        m: u32,
+        s: u32,
+    ) -> Result<(), String> {
         let (mut part2, mut s_row, mut out_signs, mut yy) = (ws, proj.s_row, proj.out_signs, y);
         let (mut n2, mut m2, mut s2, mut unit, mut rot_out) = (proj.n, m, s, proj.unit, proj.rot_out);
         let mut p2: [*mut c_void; 9] = [
@@ -635,8 +711,7 @@ impl<'d> Fitq2Kernels<'d> {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        self.launch(SYM_GEMV_SPLITK_FINISH, cfg2, stream, &mut p2)?;
-        Ok(true)
+        self.launch(SYM_GEMV_SPLITK_FINISH, cfg2, stream, &mut p2)
     }
 
     /// 4) `fitq2_mma_s8_b128_kernel` 직접 실행.
@@ -888,6 +963,11 @@ mod tests {
         assert_eq!(fitq2_gemv_splitk_plan(19968, 6656, 1, 164), Some(2)); // gate/up
         assert_eq!(fitq2_gemv_splitk_plan(4096, 6656, 3, 164), None); // M>2
         assert_eq!(fitq2_gemv_splitk_plan(202_112, 6656, 1, 164), None); // 충분한 CTA
+        // 검증창 split-K MMA는 M=1과 같은 S(AR==Spec 비트 동일).
+        assert_eq!(fitq2_m16_splitk_plan(256, 6656, 16, 656), fitq2_gemv_splitk_plan(256, 6656, 1, 656));
+        assert_eq!(fitq2_m16_splitk_plan(6656, 19968, 2, 656), fitq2_gemv_splitk_plan(6656, 19968, 1, 656));
+        assert_eq!(fitq2_m16_splitk_plan(4096, 6656, 1, 656), None);
+        assert_eq!(fitq2_m16_splitk_plan(4096, 6656, 17, 656), None);
         assert!(fitq2_gemv_launch(64, 128, 1, 128).is_err());
         assert!(fitq2_mma_launch(128, 128, 0, 128).is_err());
         assert!(fitq2_mma_launch(128, 128, 4, 64).is_err());

@@ -259,7 +259,8 @@ fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
 }
 
 /// FITQ2 split-K 워크스페이스(S·M·N·4, 부족하면 호출자가 기존 경로로 폴백).
-const FITQ2_SPLITK_WS_BYTES: usize = 1 << 20;
+/// 검증창 M=16: gate/up 5·16·19968·4 ≈ 6.4 MB, down 13·16·6656·4 ≈ 5.5 MB → 16 MiB.
+const FITQ2_SPLITK_WS_BYTES: usize = 16 << 20;
 /// split-K 목표 CTA 수(RTX 3090 82 SM × 8, CTA=128스레드·행당 1스레드). `DS_FITQ2_SPLITK_CTAS`로 A/B.
 fn fitq2_splitk_target_ctas() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -278,6 +279,12 @@ const FITQ2_PF_WBUF_BYTES: usize = MUSE_INTERMEDIATE_SIZE as usize * MUSE_HIDDEN
 fn fitq2_pf_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ2_PF").ok().as_deref() != Some("0"))
+}
+
+/// 검증창 split-K MMA(`DS_FITQ2_M16=0`이면 기존 grid.y=ceil(M/8) MMA, A/B용).
+fn fitq2_m16_splitk_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_M16").ok().as_deref() != Some("0"))
 }
 
 fn fitq2_splitk_enabled() -> bool {
@@ -3350,6 +3357,25 @@ impl<'a> MuseGpuSession<'a> {
         }
         if fitq2_splitk_enabled() {
             if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                // 검증창(M=2..16): W 1회 디코드 split-K MMA, M=1과 같은 S라 AR==Spec 비트 동일.
+                if fitq2_m16_splitk_enabled()
+                    && fitq2
+                        .mma_m16_splitk(
+                            &self.stream,
+                            v2,
+                            a,
+                            a_scale,
+                            a_sum,
+                            out,
+                            rows,
+                            ws.as_raw(),
+                            ws.len(),
+                            fitq2_splitk_target_ctas(),
+                        )
+                        .map_err(MuseExecError::InvalidConfig)?
+                {
+                    return Ok(());
+                }
                 if fitq2
                     .gemv_f32_splitk(
                         &self.stream,

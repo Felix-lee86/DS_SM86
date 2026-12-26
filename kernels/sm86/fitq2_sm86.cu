@@ -319,6 +319,13 @@ FQ2_INLINE void mma(int4& d, uint4 w, int a0, int a1) {
         : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
         : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(a0), "r"(a1));
 }
+FQ2_INLINE void mma_raw(int4& d, uint4 w, int a0, int a1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
+        : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(a0), "r"(a1));
+}
 } // namespace fq2
 
 // W[16,32] × A[8,32]^T. grid(N/(rot_out==1 ? 16 : 128),ceil(M/8)), block(256).
@@ -395,6 +402,68 @@ extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_s8_b128_kernel(
     u32 code_id, float unit, u32 rot_out) {
     __shared__ float tile[8*128];
     FQ2_DISPATCH(code_id, q4_mma_body, streams,rows,out_signs,a,scales,sums,y,N,K,M,unit,rot_out,nullptr,0,tile);
+}
+
+namespace fq2 {
+// 검증창(M=2..16) split-K MMA 부분합 (POSTMORTEM C9·A1).
+// W 타일을 한 번만 디코드해 토큰 0..7·8..15 두 B 타일에 연속 mma → W DRAM 읽기 1회.
+// grid.y는 M이 아니라 K 청크(S)라 저-N 투영도 SM을 채운다. 행·토큰별 부분합은
+// splitk_body(M=1)와 같은 청크·같은 b 순서·같은 accumulate라 같은 S면 비트 동일(AR==Spec).
+template<int C>
+FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const float* scales, const int* sums,
+                                float* part, u32 N, u32 K, u32 M, u32 S) {
+    u32 warp = threadIdx.x >> 5, g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
+    u32 s = blockIdx.y, r = blockIdx.x*128 + warp*16 + g;
+    u32 nb = K/128, per = (nb + S - 1)/S, b0 = s*per, b1 = min(nb, b0 + per);
+    u32 m = t*2;
+    bool hi = M > 8;
+    constexpr float centre = fq2_centre_s8(C);
+    float4 v0 = make_float4(0,0,0,0), v1 = make_float4(0,0,0,0);
+#pragma unroll 1
+    for (u32 b = b0; b < b1; ++b) {
+        int4 d0 = make_int4(0,0,0,0), d1 = make_int4(0,0,0,0);
+#pragma unroll
+        for (u32 j = 0; j < 4; ++j) {
+            u32 k = b*128 + 32*j;
+            uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
+            int x0 = load_a(a,K,g,M,k+4*t), x1 = load_a(a,K,g,M,k+4*t+16);
+            exchange<1>(w.x,w.y); exchange<1>(w.z,w.w);   // mma()와 같은 전치를 1회만
+            exchange<2>(w.x,w.z); exchange<2>(w.y,w.w);
+            mma_raw(d0,w,x0,x1);
+            if (hi) mma_raw(d1,w,load_a(a,K,g+8,M,k+4*t),load_a(a,K,g+8,M,k+4*t+16));
+        }
+        if (m < M) {
+            float sc = scales[size_t(m)*nb+b]; int su = sums[size_t(m)*nb+b];
+            v0.x = accumulate(v0.x,d0.x,sc,centre,su); v0.z = accumulate(v0.z,d0.z,sc,centre,su);
+        }
+        if (m+1 < M) {
+            float sc = scales[size_t(m+1)*nb+b]; int su = sums[size_t(m+1)*nb+b];
+            v0.y = accumulate(v0.y,d0.y,sc,centre,su); v0.w = accumulate(v0.w,d0.w,sc,centre,su);
+        }
+        if (m+8 < M) {
+            float sc = scales[size_t(m+8)*nb+b]; int su = sums[size_t(m+8)*nb+b];
+            v1.x = accumulate(v1.x,d1.x,sc,centre,su); v1.z = accumulate(v1.z,d1.z,sc,centre,su);
+        }
+        if (m+9 < M) {
+            float sc = scales[size_t(m+9)*nb+b]; int su = sums[size_t(m+9)*nb+b];
+            v1.y = accumulate(v1.y,d1.y,sc,centre,su); v1.w = accumulate(v1.w,d1.w,sc,centre,su);
+        }
+    }
+    float* p = part + size_t(s)*N + r;
+    size_t ms = size_t(S)*N;
+    if (m < M)   { p[m*ms] = v0.x;       p[m*ms+8] = v0.z; }
+    if (m+1 < M) { p[(m+1)*ms] = v0.y;   p[(m+1)*ms+8] = v0.w; }
+    if (m+8 < M) { p[(m+8)*ms] = v1.x;   p[(m+8)*ms+8] = v1.z; }
+    if (m+9 < M) { p[(m+9)*ms] = v1.y;   p[(m+9)*ms+8] = v1.w; }
+}
+} // namespace fq2
+
+// grid(N/128, S, 1), block(256), M<=16, N%128==0. part 배치는 split-K GEMV와 같다
+// ([M,S,N]) → fitq2_gemv_splitk_finish_kernel(grid(N/128,M))로 합산·역회전.
+extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_m16_splitk_partial_kernel(
+    const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
+    u32 N, u32 K, u32 M, u32 code_id, u32 S) {
+    FQ2_DISPATCH(code_id, fq2::m16_splitk_body, streams,a,scales,sums,part,N,K,M,S);
 }
 
 
