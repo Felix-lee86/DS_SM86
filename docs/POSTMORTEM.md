@@ -1,0 +1,41 @@
+# 돌쇠엔진 (`DS_SM86`) 영구 오답노트 (`POSTMORTEM.md`)
+
+> **규칙 (필독):** 모든 팀장·워커는 **CUDA 커널 작성·엔진 수정·성능 최적화·벤치 실행 전에 반드시 이 문서를 먼저 읽고**, 이미 겪은 실패·반증된 가설을 절대 되풀이하지 않는다. 새로운 근본 원인이나 반증 가설을 발견하면 본 문서에 1항목씩 누적 기록한다(덮어쓰기 금지).
+
+---
+
+## 1. CUDA 커널 · 메모리 대역폭 · SM86 최적화 오답
+
+| # | 저지른 실수 / 반증된 가설 | 실제 원인 & 1차 실측 결과 | 반드시 지켜야 할 정답 (레퍼런스) |
+|---|---|---|---|
+| **C1** | **FITQ `input_major` 레이아웃에 비연속 스트라이드 GEMV 작성** (`fitq2_gemv_splitk_partial_kernel`) | `input_major`는 `(kb 고정, r/16 연속)`인데 연속 스레드 `t&7`을 `kb`로 쪼개 **240 KB 점프 로드(Coalescing 붕괴)** → 유효 대역폭 `558 GB/s` (3090의 59%)로 추락. 초창기 FITQ 1.0 개발 때도 겪었던 동일 실수 재발. | **반드시 기존 검증 커널 참조:** `kernels/sm86/fitq_sm86.cu` (`fitq_packed_t4_mma_kernel`, `635~800+ GB/s`) 및 `kernels/sm86/fitq2_prefill_sm86.cu` (`__shfl_sync` 16행 타일 공유). 워프 32스레드가 동일 `kb` 인접 타일을 128B 병합 로드 + 셔플 공유. |
+| **C2** | **내부 루프에서 `code_id` 런타임 `switch` 호출** (`load_row`) | 15종 코덱 런타임 분기로 ALU·레지스터 폭증, 루프 언롤 불가 (`3.75bpw` AR `115`, `1.75bpw` AR `70~80` 저비트 역전). | **커널 진입 시 1회만 `FQ2_DISPATCH` + 컴파일타임 `load_row_t<CODE>`** 적용 (`fitq2_sm86.cu`). `3.75bpw` AR `115→142.7`, `1.75bpw` `75→154`로 즉시 해결. |
+| **C3** | **RTX 3090 프리필에 `cuBLAS FP16×FP16→FP32` 1방 도입 시도** (`PF_FQ2_F16=1`) | GeForce RTX 3090 `FP16-acc32` 천장은 **71 TFLOPS** (vs **`INT8 TC 284 TOPS` 4배!**). 실측 `5,586 → 5,165 tok/s` 순손해 + 16K/32K FP16 활성 반올림으로 토큰 분기. | **프리필은 무조건 `INT8 TC` (`mma.m16n8k32.s8`) 경로**만 사용. FP16 cuBLAS 재도입 금지. |
+| **C4** | **`MT=32` 2블록/SM 또는 `MT=64 __launch_bounds__(256,2)` 강제** | `MT=32` (119 regs, 2블록/SM)은 16K `5,943 < 6,086 tok/s`로 오히려 느림(128-K당 MMA 밀도·W 재사용이 지배). `MT=64 (256,2)`는 dense `56 B` / grouped `3,504 B` spill 발생. | `MT=64` + **L2 M-타일 그룹 스위즐(G=8)** 유지. 모든 커널 **`STACK 0 · SPILL 0 · STL 0 · LDL 0`** 절대 엄수. |
+| **C5** | **매 128-K 블록마다 글로벌 `scales`/`sums` 동기 `__ldg` 조회** | 128-K마다 MMA 파이프라인이 300~500 cycle 스톨. | MMA 직전 `scales`/`sums` 선발행 또는 `cp.async` SMEM 더블버퍼 선적재 + 단일 `__syncthreads()`. |
+| **C6** | **기존 융합 커널을 무시하고 비융합·중복 메모리 왕복 방치** | ① FITQ2 `gdn_qkv/z`에 `defer=true`를 넘겨 인라인 H128을 끄고 별도 `rht_out` 2회(200MB 왕복) 실행. ② HC 80회에 `xn`/`gate_rot` 8192 f32 왕복(108GB+). ③ Muse `unpack_s8` 복사 왕복 + 동일 `sign_in` 중복 A8 양자화. | FITQ 1.0 검증 융합 패턴(`qwen4_prefill_sm86.cu` `pf_hc_up_mix_i8`, `fitq_sm86.cu` `fitq_fast_*`)을 먼저 읽고, 동일 `sign_in` A8 공유·인라인 H128·단일 커널 융합 우선 설계. |
+| **C7** | **`exact` BF16 `lm_head`에 Hybrid SVD Shortlist 미연결** | `Muse FITQ2-K6`에서 `draft_svd=false`로 떨어져 매 드래프트 스텝마다 `2.5 GiB` BF16 `lm_head` (`3.02 ms/회`)를 통째로 읽어 `round_ms`가 `79.6 ms` (v1 `27.4 ms`의 3배)로 폭증. | `lm_head` 포맷(`plain8`·`t4`·`exact BF16`)에 무관하게 `lmhead_svd512.bin` (93 MiB) Stage 1 + Stage 2 선택 내적 연결. |
+
+---
+
+## 2. 정확성 · `AR == Spec` · 실모델 스키마 오답
+
+| # | 저지른 실수 | 실제 원인 & 영향 | 반드시 지켜야 할 정답 |
+|---|---|---|---|
+| **A1** | **`M=1` AR과 `M=8/16` Spec 검증창이 서로 다른 GEMM/GEMV 커널 사용** | FP32 누적 순서 1 ULP 차이가 40~52층 누적되어 근접 로짓에서 top-1/2 역전 → `AR ≠ Spec` 분기 (FITQ1 `3.20bpw` `2/4`, FITQ2 초기 `0/3`, Muse `FITQ2-K6` `3/4`). | **AR `M=1`도 검증창과 동일 커널·동일 고정 K-분할 합산 순서(`step_verify_ar_graph` / `M=1..16` 공용 MMA) 사용.** |
+| **A2** | **`M=1` 인플레이스 GDN (`ar_inplace`) 도입** | `AR == Spec` 4/4 전부 깨뜨림(20~60토큰 뒤 분기), 속도 이득도 없음. | 도입 금지 (`f729a1c`에서 제거 완료). |
+| **A3** | **합성 2층 테스트만 믿고 실모델 스키마 미검증** | 실모델 `Muse FITQ2-K6`에서 ① `lm_head`가 `exact` BF16, ② `model.vision_*`의 `role`이 `native`(3.58 GiB VRAM 폭탄), ③ `A8` 스크래치가 `M=256` 고정(426행 초과 시 CUDA 700 OOB 크래시), ④ 24GB 원클릭 OOM 전부 터짐. | **모든 신규 포맷·아키텍처는 반드시 실모델 1종 이상으로 `compute-sanitizer` + 32K+ 프리필 + 6대 축 실기 검증 후에만 완료 인정.** |
+| **A4** | **Phase 0 단위테스트만으로 C99 스펙 0-비트 감사 생략** | `FqCode::delta()` `Fq3p5` 누락(`0` 반환), `decode_fq_ring` 비규격 링(`fq5/112`) 허용 버그가 단위테스트를 통과함. | 코덱/양자화 구현 시 반드시 공식 참조(`check_spec_20.py` C99) 대비 **0-비트 일치 + 부정 테스트** 선행. |
+| **A5** | **FITQ 2.0 `tokenizer.json` 부재 시 가짜 내장 토크나이저로 조용히 폴백** | `Morrowmake` FITQ 2.0 팩은 `tiktoken.model`만 포함 → 가짜 폴백으로 정상 기동된 것처럼 보이나 출력 완전 붕괴. | `tokenizer.json` → `tiktoken.model` 네이티브 로드 → 대형 모델 누락 시 즉시 명시적 에러 반환. |
+
+---
+
+## 3. 호스트 메모리 · I/O · 아키텍처 · 운영 오답
+
+| # | 저지른 실수 | 실제 원인 & 영향 | 반드시 지켜야 할 정답 |
+|---|---|---|---|
+| **H1** | **38 GB 호스트 `mmap` (PLE)에 `Advice::Random` (`MADV_RANDOM`) 누락** | 리눅스 커널 기본 128 KB 순차 readahead가 4 KB 랜덤 조회마다 **32배 읽기 증폭** 유발 → 처음 보는 무작위 본문 프리필이 `6.7K → 1.6~4.2K`로 반토막, 디코드 `round 12 → 33 ms`. | 호스트 대형 `mmap` (`fitq2_pack.rs`, `fitq_pack.rs`)에 반드시 `#[cfg(unix)] mmap.advise(Advice::Random)` 적용 + TLC NVMe(`/projects/scratch/models`) 배치. |
+| **H2** | **새 요청 시작 시점에 Pageable `Vec<u8>`로 직전 32K KV 동기 D2H** | `archive_vram_prefix_to_ram`이 새 2K 요청의 `prefill_secs`에 **226 ms** 패널티 → 2K 콜드 프리필 `3,103 → 2,364 t/s` 급락. | `PinnedBuf` + 별도 CUDA 스트림·CPU 스레드로 **디코드 중 비동기 백그라운드 D2H 오버랩** (`330d1fa`, `3,031~3,137 t/s` 회복). |
+| **H3** | **12GB 모델에 단순 Zero-Copy PCIe MoE 오프로드 적용** (`feat/qwen4-12g-offload`) | 캐시·CPU 연산 없이 12층 전체를 PCIe로 쌩으로 긁어 디코드 `22~48 t/s`, 프리필 `2.4K`로 실사용 불가. | 12GB는 저비트 풀 상주(`1.75bpw` 오프로드 0층, AR `154` / 프리필 `7.1K`), 100B+ 초거대 모델은 **VRAM Hot-Expert 최대집적 + 미스만 CPU SIMD 병렬 오버랩(12 KB H2D) + 내장 투기적 디코더** 구조로 설계. |
+| **H4** | **"VRAM 풀 상주 안 되니 불가능" 식 레거시 단정 / "돌아가니 됐다" 안일한 완료 보고** | 1차 물리 계산·`nsys` 대역폭 효율 검증 없이 성급한 포기 또는 v1보다 느린 미완성 상태 릴리스 시도. | **한계 단정 전 반드시 1차 물리 계산·실측.** **v1 대비 대역폭·속도 하나라도 뒤처지면 절대 완료·릴리스하지 말고 "왜?"를 파고들어 근본 해결.** |
+| **H5** | **외부 사용자 상대경로 엣지케이스·워커 툴 경로·벤치 조건 누락** | ① `--model model.fitq` 빈 `parent()`, `~/...` 틸드 미확장. ② Windows `git archive` CRLF로 Linux `.sh` 실패. ③ 워커 지시에 서버 `cargo`/`nvcc` PATH 누락으로 탐색 7분 낭비. ④ 청크 2048 vs 4096 혼동, `DS_SPEC_DECODE=1` 미지정, 워밍업 전 콜드 페이지폴트 혼입. | ① 빈 `parent()`→`"."`, `~/` 확장. ② 서버 전송 시 `git -c core.autocrlf=false archive`. ③ 모든 워커 지시 최상단에 서버 툴·모델 PATH 고정 블록 명시. ④ 벤치는 동일 청크(`4096`)·`DS_SPEC_DECODE=1`·워밍업 명시. |
