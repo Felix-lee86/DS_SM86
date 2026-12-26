@@ -7,7 +7,8 @@
 //! - [`kv_ref`]: `kv_stage.cu` KV 스트리밍·레고 KV 커널 CPU 참조.
 //! - [`cubin_registry`]: 오프라인 `sm_86.cubin` 바이트 매니페스트·심볼 매핑·ELF 검증.
 //! - [`driver`]: `libloading` 기반 CUDA Driver API 동적 래퍼와 RAII 자원 관리.
-//! - [`fitq_weights`]: FITQ(`.fitq`) 가중치 VRAM 로더.
+//! - [`fitq_weights`]: FITQ 1.0(`.fitq`) 가중치 VRAM 로더.
+//! - [`fitq2_weights`]: FITQ 2.0(`fitq_manifest.json` + sharded safetensors) 공용 GPU 아레나·호스트 테이블 로더.
 //! - [`muse_gpu_exec`]: FITQ Muse-Glimmer 1.5 GPU 커널 디스패치·DFlash2 드래프터.
 //! - [`vision`]: Muse-Glimmer 비전 ViT 제로-VRAM 스트리밍 인코더.
 //! - [`embed_ref`]: BF16 임베딩 룩업 + LM-Head GEMV + 샘플링 CPU 참조.
@@ -23,6 +24,7 @@ pub mod embed_ref;
 pub mod fitq_gpu_exec;
 pub mod fitq_t3_ref;
 pub mod fitq_weights;
+pub mod fitq2_weights;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;
@@ -81,6 +83,11 @@ pub use low_vram::{low_vram_budget_mib, muse_scratch_rows, out2_layout, check_vr
 pub use fitq_weights::{
     FitqDrafterLayer, FitqDrafterWeights, FitqProjBinding, FitqVramWeights,
     FITQ_MODE_PLAIN8, FITQ_MODE_T2, FITQ_MODE_T3, FITQ_MODE_T4,
+};
+pub use fitq2_weights::{
+    plan_gpu_slabs, resolve_a8_block_size, Fitq2ArenaIndex, Fitq2ExpertSet, Fitq2GpuArena,
+    Fitq2HostEncoding, Fitq2HostTable, Fitq2HostTables, Fitq2PartPlacement, Fitq2ProjBinding,
+    Fitq2SlabPlan, Fitq2SlabSummary, FITQ2_GPU_ALIGN,
 };
 pub use embed_ref::{
     argmax_f32_batch_launch, argmax_f32_batch_ref, argmax_f32_batch_strided_ref,

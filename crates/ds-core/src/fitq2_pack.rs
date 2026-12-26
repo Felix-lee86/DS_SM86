@@ -27,6 +27,24 @@ pub const KNOWN_REQUIRED_FEATURES_V2: &[&str] = &[];
 /// `plain8`의 비부호 코드 중심값(`u - 128`).
 pub const PLAIN8_CENTRE: f32 = 128.0;
 
+/// SM86 CUDA 커널(`fitq2_sm86`)과 공유하는 코드 ID ABI 상수(`0..=15`).
+pub const FQ2_CODE_FQ0P5: u32 = 0;
+pub const FQ2_CODE_FQ0P75: u32 = 1;
+pub const FQ2_CODE_FQ1: u32 = 2;
+pub const FQ2_CODE_FQ1P25: u32 = 3;
+pub const FQ2_CODE_FQ1P5: u32 = 4;
+pub const FQ2_CODE_FQ1P75: u32 = 5;
+pub const FQ2_CODE_FQ2: u32 = 6;
+pub const FQ2_CODE_FQ2P5: u32 = 7;
+pub const FQ2_CODE_FQ3: u32 = 8;
+pub const FQ2_CODE_FQ3P5: u32 = 9;
+pub const FQ2_CODE_FQ4: u32 = 10;
+pub const FQ2_CODE_FQ4P5: u32 = 11;
+pub const FQ2_CODE_FQ5: u32 = 12;
+pub const FQ2_CODE_FQ5P5: u32 = 13;
+pub const FQ2_CODE_FQ6: u32 = 14;
+pub const FQ2_CODE_PLAIN8: u32 = 15;
+
 fn invalid(msg: impl Into<String>) -> EngineError {
     EngineError::InvalidPack(msg.into())
 }
@@ -323,9 +341,70 @@ impl FqCode {
     pub fn delta(self) -> u32 {
         match self {
             Self::Fq3 => 8,
-            Self::Fq4 | Self::Fq4p5 | Self::Fq5p5 | Self::Fq6 => 4,
+            Self::Fq3p5 | Self::Fq4 | Self::Fq4p5 | Self::Fq5p5 | Self::Fq6 => 4,
             Self::Fq5 => 7,
             _ => 0,
+        }
+    }
+
+    /// SM86 CUDA 커널과 공유하는 코드 ID (`0..=14`, `15`는 `plain8`).
+    pub fn code_id(&self) -> u32 {
+        match self {
+            Self::Fq0p5 => FQ2_CODE_FQ0P5,
+            Self::Fq0p75 => FQ2_CODE_FQ0P75,
+            Self::Fq1 => FQ2_CODE_FQ1,
+            Self::Fq1p25 => FQ2_CODE_FQ1P25,
+            Self::Fq1p5 => FQ2_CODE_FQ1P5,
+            Self::Fq1p75 => FQ2_CODE_FQ1P75,
+            Self::Fq2 => FQ2_CODE_FQ2,
+            Self::Fq2p5 => FQ2_CODE_FQ2P5,
+            Self::Fq3 => FQ2_CODE_FQ3,
+            Self::Fq3p5 => FQ2_CODE_FQ3P5,
+            Self::Fq4 => FQ2_CODE_FQ4,
+            Self::Fq4p5 => FQ2_CODE_FQ4P5,
+            Self::Fq5 => FQ2_CODE_FQ5,
+            Self::Fq5p5 => FQ2_CODE_FQ5P5,
+            Self::Fq6 => FQ2_CODE_FQ6,
+        }
+    }
+
+    /// 공유 코드 ID(`0..=14`) → `FqCode` (`15=plain8` 및 범위 초과는 `None`).
+    pub fn from_code_id(id: u32) -> Option<Self> {
+        Self::ALL.get(id as usize).copied()
+    }
+
+    /// signed-`i8` 텐서코어 경로에서 `q ^ 0x80` 변환이 필요한지 여부 (`fq5`, `fq5p5`, `fq6`).
+    pub fn needs_xor80(&self) -> bool {
+        self.code_id() >= FQ2_CODE_FQ5
+    }
+
+    /// signed-`i8` factored-centre epilogue용 실효 중심값 (`centre` 또는 `centre - 128.0`).
+    pub fn centre_s8(&self) -> f32 {
+        if self.needs_xor80() {
+            self.centre() - 128.0
+        } else {
+            self.centre()
+        }
+    }
+
+    /// 스펙 표의 정보용 기본 `unit` FP32 비트(디코더는 항상 manifest의 `unit` 사용).
+    pub fn default_unit_bits(self) -> u32 {
+        match self {
+            Self::Fq0p5 => 0x3F40_BFF2,
+            Self::Fq0p75 => 0x3FA4_3882,
+            Self::Fq1 => 0x3E56_958A,
+            Self::Fq1p25 => 0x3E18_AD25,
+            Self::Fq1p5 => 0x3E19_EED5,
+            Self::Fq1p75 => 0x3E24_ED9B,
+            Self::Fq2 => 0x3E00_4030,
+            Self::Fq2p5 => 0x3E05_617A,
+            Self::Fq3 => 0x3E18_A01C,
+            Self::Fq3p5 => 0x3E14_F4B8,
+            Self::Fq4 => 0x3DF6_2ACF,
+            Self::Fq4p5 => 0x3DFC_E181,
+            Self::Fq5 => 0x3D07_3D59,
+            Self::Fq5p5 => 0x3D1D_DC2B,
+            Self::Fq6 => 0x3D11_6618,
         }
     }
 
@@ -408,7 +487,7 @@ impl FqCode {
 
     /// 부호 있는 `i8` 오프셋(`q ^ 0x80`)이 필요한 코드인지 여부.
     pub fn needs_signed_offset(self) -> bool {
-        self.q_max() > 127
+        self.needs_xor80()
     }
 }
 
@@ -525,9 +604,21 @@ fn extract_fine_word(fine_words: &[u32], t: usize, f_bits: usize) -> Result<u32>
 /// 링은 `V=4/8/16`의 정수배이고 `n_steps % 4 == 0`이어야 하며,
 /// 모든 coarse/fine 패드 비트가 0인지 검증한다.
 pub fn decode_fq_ring(code: FqCode, words: &[u32], n_values: usize) -> Result<Vec<u8>> {
-    if n_values == 0 || n_values % code.v() != 0 {
+    if n_values == 0 || n_values > 256 || n_values % 32 != 0 {
         return Err(invalid(format!(
-            "{}: 링 값 개수 {n_values}가 V={}의 양의 배수가 아님",
+            "{}: 링 값 개수 {n_values}는 32의 양의 배수(<=256)여야 함",
+            code.name()
+        )));
+    }
+    if code.v() == 16 && n_values % 64 != 0 {
+        return Err(invalid(format!(
+            "{}: V=16 링 값 개수 {n_values}는 64의 배수여야 함",
+            code.name()
+        )));
+    }
+    if n_values % code.v() != 0 {
+        return Err(invalid(format!(
+            "{}: 링 값 개수 {n_values}가 V={}의 배수가 아님",
             code.name(),
             code.v()
         )));
@@ -1003,6 +1094,9 @@ pub struct Fitq2TensorRecord {
     pub storage: Fitq2Storage,
 }
 
+/// 텐서 메타데이터 별칭(`Fitq2GpuArena` 등 공용 로더 계약용).
+pub type Fitq2TensorMeta = Fitq2TensorRecord;
+
 /// `fitq_manifest.json` 파싱 결과.
 #[derive(Debug, Clone)]
 pub struct Fitq2Manifest {
@@ -1017,6 +1111,8 @@ pub struct Fitq2Manifest {
     pub tensor_sha256: BTreeMap<String, String>,
     pub weights_sha256: String,
     pub signature: String,
+    model_type: Option<String>,
+    config_sha256: Option<String>,
     raw_tensors: Map<String, Value>,
 }
 
@@ -1648,6 +1744,20 @@ impl Fitq2Manifest {
             return Err(invalid("meta.signature hex64 형식 오류"));
         }
 
+        let model_obj = meta.get("model").and_then(Value::as_object);
+        let model_type = model_obj
+            .and_then(|m| m.get("model_type"))
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("model_type").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let config_sha256 = model_obj
+            .and_then(|m| m.get("config_sha256"))
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("config_sha256").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         Ok(Self {
             snapshot,
             names,
@@ -1659,8 +1769,20 @@ impl Fitq2Manifest {
             tensor_sha256,
             weights_sha256,
             signature,
+            model_type,
+            config_sha256,
             raw_tensors: tensors_val.clone(),
         })
+    }
+
+    /// 체크포인트 모델 타입(`meta.model.model_type` 우선, `meta.model_type` 폴백).
+    pub fn model_type(&self) -> Option<&str> {
+        self.model_type.as_deref()
+    }
+
+    /// 체크포인트 설정 해시(`meta.model.config_sha256` 우선, `meta.config_sha256` 폴백).
+    pub fn config_sha256(&self) -> Option<&str> {
+        self.config_sha256.as_deref()
     }
 
     /// 규범 float-free 알고리즘으로 `meta.weights_sha256`을 다시 계산한다.
@@ -2107,6 +2229,11 @@ impl Fitq2Pack {
     /// 파싱된 manifest.
     pub fn manifest(&self) -> &Fitq2Manifest {
         &self.manifest
+    }
+
+    /// 텐서 메타데이터 조회.
+    pub fn tensor(&self, name: &str) -> Option<&Fitq2TensorMeta> {
+        self.manifest.tensors.get(name)
     }
 
     /// 텐서 파트 바이트를 mmap에서 복사 없이 슬라이스로 반환한다.
@@ -2789,5 +2916,250 @@ mod tests {
         })
         .unwrap();
         assert!(Fitq2Pack::open(&d_feat).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // check_spec_20.py C99 참조 디코더 0-비트(0 ULP) 교차 검증
+    // -----------------------------------------------------------------------
+
+    fn deterministic_words_v2(code: FqCode, ring_vals: usize) -> Vec<u32> {
+        let n_steps = ring_vals / code.v();
+        let wc = code.coarse_words(n_steps);
+        let wf = code.fine_words(n_steps);
+        let total = wc + wf;
+        let mut words = Vec::with_capacity(total);
+        for i in 0..total {
+            let tag = format!("fitq20-golden:{}:{}:{}", code.name(), ring_vals, i);
+            let mut h = Sha256::new();
+            h.update(tag.as_bytes());
+            let digest = h.finalize();
+            words.push(u32::from_le_bytes([
+                digest[0], digest[1], digest[2], digest[3],
+            ]));
+        }
+        let cpad = 32 * wc - n_steps * code.ks_c();
+        if cpad > 0 {
+            words[wc - 1] &= !((1u32 << cpad) - 1);
+        }
+        if code.f_bits() == 1 && (n_steps % 8) == 4 {
+            words[wc + wf - 1] &= 0x0F0F_0F0F;
+        } else if code.f_bits() == 3 && (n_steps % 8) == 4 {
+            words[wc + wf - 2] &= 0x3F3F_3F3F;
+            words[wc + wf - 1] &= 0x3F3F_3F3F;
+        }
+        words
+    }
+
+    fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        let bytes = hex.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let nibble = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => panic!("잘못된 hex 문자: {b}"),
+            }
+        };
+        for pair in bytes.chunks_exact(2) {
+            out.push((nibble(pair[0]) << 4) | nibble(pair[1]));
+        }
+        out
+    }
+
+    // C99 참조 디코더(check_spec_20.py)에서 추출한 19개 벡터(15 full tiles + 4 short rings) 골든 값
+    // 각 항목: (code_name, ring_vals, q_hex, w8_u32_bits)
+    const C99_GOLDEN_VECTORS: [(&str, usize, &str, [u32; 8]); 19] = [
+        ("fq0p5", 256, "01000001000101000000030101030200000000030302020301020203020101000200030102000202000303020303020303010302020002020101000300030301020002030200030102030101030000000201010302030300020302030201020301020003000300000303010003000200010302030202010002020100010101030201010000030000010001010002010002010002030101010203030101030001000000020002030000030201020000020302020200020300000102030001000202030100030100020001010102010303000000000003030303010200010102020001020303010102010301000102000002030101030000020201000003030201", [0xBD540657, 0xBE1F04C2, 0xBE1F04C2, 0xBD540657, 0xBE1F04C2, 0xBD540657, 0xBD540657, 0xBE1F04C2]),
+        ("fq0p75", 256, "01010100010001010001010101000101020201000102020101010001020002000001010100010100020002020101010101010101000102020102000200000101020102010201010001000101020101010100010001020100020101020001000001010101020201020200010000010101010000010100010002000200010200010200010101010100010001020101010101000100010101000101020201010101010101010201010002020102010101010100010000000002010200020001020101010002020002020201010000020102010200020102020101000200010100000002010002010102010102000201010001010000010200010101020001010201", [0x00000000, 0x00000000, 0x00000000, 0xBE34A48F, 0x00000000, 0xBE34A48F, 0x00000000, 0x00000000]),
+        ("fq1", 256, "060402060a090f020a0b0104080d0108060a0b0d01080401040805000c00080e02030a05050e0f0b0d010e0c07090309020e0a000d05060e0406090403040c0301000a060f0e0d0503000f060701020206040905050e080a02070409030206090b020b02000b0404010605040509000501070f0c080f0f0e0407020003000e0a0b000e03020508070e08080c04000e060d0f0e0f06040d090601000b0d030e090b040c00010508080d04060b0009020e0108040a0b0302040200060309080009060f00080f040f04060d07090a09070c070107050608010a0a020b030e0402050403080a00060e020c0f00010808070e090a080a070b030c030c08020a0e0100", [0xBD31082C, 0xBDCE8989, 0xBE22477E, 0xBD31082C, 0x3D9386CF, 0x3D31082C, 0x3E5D4A36, 0xBE22477E]),
+        ("fq1p25", 256, "0813040d080e050f0817120e18150f161b070614160c1310170b1b1a0c070e0d160e0e150c080f11110c0d0d160d08081211010e0f130d0f1307110e150e1712120d1009100a0710021813150a16120e0b020e0a191411111114060d141013100f130a0c0f011a1c111a131308110d0f15130c0c09080d130709140e1d1612121110120f1a0712130d0e1011031b16110e19181d1b160d06100e0e0e11060c10070f160d0d1405130d0f0410050b071b110c0c10190406070f0e11090d160e0c0b0d0e100c0a090e0c11030a0f13150b100a131a06170c1b10060f090b061711080f190d1413090d0d0f1a0d1207110a0e0c0c0919110f131904120f040f0b0e", [0xBE12F373, 0x3DA7F1A9, 0xBE66EC48, 0xBD27F1A9, 0xBE12F373, 0xBCA7F1A9, 0xBE51EE13, 0x00000000]),
+        ("fq1p5", 256, "0a0e000f160e141614191a0b18160611131205160d171712100711100b010b13191a15120b15110a11071b0a16110b1113050c03110a100d150f01120b0c18111211101a0c111d12150f19110d181a1700090b0f000d09130f000d140d160b0a1016180c1210090b0d11080b131510110c060b1711120c0b0a080e180d1810130c0a140f0c0509130d0e15160411130e1912140c180b02080c0a10190e0614150f001b05030b0e0d010a0e0b050d0d0f070f1313141409150f04090d12130a090d0d0b08111401130e0907060a1a0b0f04090c0b0913191811170811090706121c18151c100c0212061604060e0e10070705130d0f12170f140d0d091010161a", [0xBDD3A865, 0xBCA95384, 0xBE9EBE4C, 0x00000000, 0x3E142913, 0xBCA95384, 0x3DD3A865, 0x3E142913]),
+        ("fq1p75", 256, "0f0b0e150c0a0d020812100c0c0718010f040e07131510080a0c0c0a120e090505180d0c0c10060c0b03121d1c080918040c1308120f160b0c0816081a040100031117070d080a060a0b1c13130e050d07000e110c1414110d1007191315090e100904130d09170a07110f070b0b170c0e03130f0f10121214010d180f091115161617110f0f040f1411140210091410110e030b0f0a1116121d19160e1114150a0d1a0a10090407111909070e1a0e181117090c0f06100a140a03110f0e0b0908111209070c0e0a16040c09040a1b1005100f1816081d1b0e13140d07090e10060d150f160a15090c0e0c161b1a0d1c090f051216141208030506150a07110b", [0x00000000, 0xBDB56BC4, 0xBCB56BC4, 0x3E0810D3, 0xBD8810D3, 0xBDE2C6B6, 0xBD356BC4, 0xBE936790]),
+        ("fq2", 256, "0f1b1d0b181a270b0118191b0811220a1318201d0d181a1622110e0e23161e210f06150f1a0a0d13181f12211b161c0910171f091313101418171212061c201b210c1f132418201222121b0c04171517251d191a180d1021181a0129141812131f0717160c19141b181b181e0e1a19111b16251e1f261a1717140d1a161707181c1a1c1a0e2214141a1e191b11141a09240f0f0f22171a1e2114271c1f1d14171b141f0d1115151710142618170f180a0f151f202020200c07151c140a10192111161912121f1f2304101b0f140c05160f1012240e1f061d1e0e23261a1e210e231121101916191c161a25191d1814101a1e0c1c1312192921121a0d1c191918", [0xBE044232, 0x3D9EB5D5, 0x3DE53F89, 0xBE4ACBE6, 0x3CD39D1C, 0x3D76E1F6, 0x3E917C04, 0xBE4ACBE6]),
+        ("fq2p5", 256, "091f1514021b150e21151e11191a051b1514181f1a08260e1d0e140c151e261110161a1c1c0c03161025120f1f1e0e161c1917250f17111b111f1417111a2212201e131519181716161e1d0f18231909211c1d19211714160c101c101b1f181c1f1f0f010c0f0d2010151a0d0a2317100823101e23071c201217131d1a13211c111225181c0f0f0d10171d1711122015251913220c1c1f10131526191b1c181817231b1a1f0f1412071915171a111e1b15211115210e1611140e1a041416151e1717221b171c140b1f181104161a1d13180e0e1d150e110d211e021b1a0f081b16140f17171413211c0f0a1b1a110e1a101f0d250c10151f0919211920191f1f", [0xBE77968B, 0x3E1BE387, 0xBCDC140A, 0xBD376607, 0xBEBBFBC8, 0x3DA50F07, 0xBCDC140A, 0xBE1BE387]),
+        ("fq3", 256, "1c0f130b1b20181d0e08111b250f1d161012150f190c220f0a0a1b0d1311040612121c0c170c140c1020120b1507040e1c0a0f0f140a1c0f140d1917171210191a160d14141d14090f020918180e170a170f091218111e1b1a051f0b02140e151404150a180d0d1314110a110a1a13161f1012100e231916081806221c1a121c15160f1a181a0e151713111a1020131501150e18120d160e120d24130c1a1f151d0f221702160811110f120a130b020d0d171a0e13121508160f15140a190c0d12241015180316070f190f0a21130b131a0a0c241113140d111a0a1913101b0b1114110b0a110e191609100f0d091b101b14121a0e1b1c06110c16190d1a0e11", [0x3E3CDFBD, 0xBDA7E352, 0x00000000, 0xBE27E352, 0x3E27E352, 0x3E8868B3, 0x3DD1DC27, 0x3E51DC27]),
+        ("fq3p5", 256, "15170c0d0813081d14130d131f1920181d12121c220b1a2314271305131516151e0c0f1b150e0a21191a1c101f10290f0a1014110e0e0d141219190408141515200e12151623131d1913140c060a19192a1a0f08131710140e1c121823040b121210191a181604210f1f0f1510110e1318160e1103141f170e1a180a060e191608181516070d0f160e211a1f1b19160f161f1c17100d071c162111110c1119180d1815131a1713150619160722180c10170d1e11191813280c21170e1f1315121e1e0e17160e291f151e1f0d1d1b1d0918211e231c11161b050b111c2a1012141021181514151a1b10130e100712180a1b1e1c1d191b0f26180b101411191012", [0x00000000, 0x3D23D9FE, 0xBE38553E, 0xBE23D9FE, 0xBE85211E, 0xBD23D9FE, 0xBE85211E, 0x3E23D9FE]),
+        ("fq4", 256, "2e210b07201a25101c1829231e220d151e1627281c1b202816121f101b14150b0d1512222418351816182612212219261f1d1813111b162922231c2e23201014202d12251f1d14140c201d1d1b101e1824182626131d0f1a31202722212a0810091a152a081e1b1b182d29261c2a151327241622231e1f1b2319231823261e211d171c1f1e290d0b19161e150f26182d1b2231151c282b241913121c2b26092514171d250d151e1c1d120b1e121710202b272c2b1e161c23111c181b1705261e08161f1f2318271c28201a2e1b291e0c1322170d162c1c28171d1a1d2d1d160e2422112d231e1a133225081b0e1323231d122f19190d2c201e1e292224241c25", [0x3E9415C1, 0x3D9850E3, 0xBE9415C1, 0xBEB5EED7, 0x3D6CEF9B, 0xBD293D6E, 0x3E0FDA9E, 0xBE538CCB]),
+        ("fq4p5", 256, "2a19221619191e1a261a17131b162418142e140e151a0d19202824221d191d0e121f2a191a1b1a1c1e1d2b211728221b162a12200d1c202318281821181618321f2e06140a0b24191f1730191f2c271e271c1d1c2d22211b280e202519122124271a231b180a1115241520182319270d2830170c27261e201625261827261d2a2315102512191b291f25171d23201722241b1a2c2d221717121d29221f1d2b2d2f2819222d0b1811201b11101825181321131c2629250e16202a0e291d2f0e08122427170b101a15131c1c2a27282724111f2426211b222221141f24110e1d2119281e22170b16281210151e25190b262018121f30141d1e25172f2011241925", [0x3E6AB47F, 0xBD7365D9, 0x3DBF3DBD, 0xBDE20325, 0xBD7365D9, 0xBD7365D9, 0x3CD0A071, 0xBD2DDB09]),
+        ("fq5", 256, "8c51273c758f594bbe916f71b396b2a2719f976a607b46676e73467f9b69656c52805c17a76a7fc69dae89617641793f6d677d9e84407642847a758b793f8e848f98b96e6da8918da5b7b26d747e34924c8964b29a5357a97a99764894407526816e6e78a4a54c438d6b6b7490897593ce7ab3a9762c7183604e525985897c4c75343086523e859941a729557c729baa702f969a623079a0284c8495772c518064709e5a8b7d5f9955a0917ec685718b6faaa67c447b52944478686c42285f538f63853c7956806d5c3476695c6359607f844b65a9557887a5b0908996755554777a5184738b52996e9075505d6b7b7d9a59724682665a7462716077827f628f", [0x3DED178D, 0xBE1BBCA5, 0xBEAF7E9C, 0xBE7D5CEF, 0x3C39F45A, 0x3E047E1A, 0xBDED178D, 0xBE37A14D]),
+        ("fq5p5", 256, "85606147547f5d7757374c8363a255886a626e4e83346f704b5c596a6d81664291344e82527e754d7f6952676a548a5f919d772a938567172c4a61649327835e1c3f405e7f4b5e3d6d2c635878544c973c619a6c7d61716b4250507c3f565e623f66255944704e48ba3f8c74746b254d634b9070573661487d58b85b373f3f5f8a3660416e4a826d4d5c7e7d7e6c246974474b615393518372757f5f62786a397fb76e41304b77749c696a8377496e716b726b3c9d562a577b4f6c576c669f40448a798a3b465074615d833076558854627367ac7f487452637176366978645d31a761537b5363665b526d6c745b49296a726f4d7a7e77764e73783144445877", [0x3E40A37A, 0xBC023C0A, 0xBB2DA563, 0xBE0FCCF6, 0xBD92838B, 0x3E201477, 0xBCC35A0F, 0x3DE9563D]),
+        ("fq6", 256, "68a65d41425e608d8495576f8d6491b950ba9c9b4f8994a85f8c369ea5af60a650955f858c507d377575816230a88f487225b756727fb39a835b5e6c795a744a89a765649a9f74a24c8a8a987067848b3f6a95666d7f42a081294f6c674f5446505c7a536040818a9ea16a6577887d7191a87d5aa563ae5a887da7528f68439f6794977493625d964f634572518970966462b9b48a789e365187636d509fa969372d89b46858574c7c367b8a7a69556fb0675aa9848fa95e8c48435b93b5718c5c4f58b83c558975865f7fb97e84a8408e9e695b766e817f866394743a6998892e7a2d8f287480b262485a82832f82783ca98f4a826575329161967570c38e56", [0xBD9FF04E, 0x3E65E96F, 0xBE06F2C1, 0xBE897283, 0xBE86F2C1, 0xBE01F33F, 0xBDEFE875, 0x3DD1EB67]),
+        ("fq0p5", 64, "02020302020002010302010201020203030301010300010301000302030300000302000102000100020001010103030201020201010000010000010203020300", [0x3D540657, 0x3D540657, 0x3E1F04C2, 0x3D540657, 0x3D540657, 0xBE1F04C2, 0x3D540657, 0xBD540657]),
+        ("fq0p75", 192, "020101020101000201010201020201010000010100020201010101010201010201000001000102020202010102010100010101010101020201010100010101000002000102020101010201020100000002000201010102020102010001000202010002000201010101000102020201020101010201010202010001020100010100000100010001000001010200000002010200000101010002000201000202000101000001010201000101020201000100000201010101000000020001020201", [0x3E34A48F, 0x00000000, 0x00000000, 0x3E34A48F, 0x00000000, 0x00000000, 0xBE34A48F, 0x3E34A48F]),
+        ("fq1", 160, "0a0204010b020e02020d010008020d09090e06010d0c0f0e0f00020200010100010d03080e020906060c0700090a0e0c0d040f09090a01060f080509070e030f040407000502010a020a0c0300070a0102010f030d0b0c080201050e0c030f0d030b02010703070b0e000a0c0905040407040d0a0a050906090b0704040a01070109040f0a0607050c06080f060006040f0c08060c0904030a0303040a060f02", [0x3D9386CF, 0xBE22477E, 0xBDCE8989, 0xBE3FC8DA, 0x3DCE8989, 0xBE22477E, 0x3E3FC8DA, 0xBE22477E]),
+        ("fq5p5", 128, "657036614f704d2c2a4774573f29695f1d7d245f306f63204e62554c844b7563a19356608951428e5e45847a2f4f6642466f718d9356846d5b926a84883974657670636f307761787a4164a2462c61567269785639673b5a80826b6963853e5b51432a9a5856815b4e817e8d6e5c5681234922937e4371665e7b514c4b817f55", [0x3C97F0B7, 0x3D9D5DE2, 0xBE6C0CD2, 0xBB2DA563, 0xBDC8C73A, 0x3D9D5DE2, 0xBDDE7BE6, 0xBE912841]),
+    ];
+
+    const C99_A8_BLK0_X_BITS: [u32; 128] = [
+        0x42FE0000, 0x3F000000, 0x3FC00000, 0x40200000, 0xBF000000, 0xBFC00000, 0xC0200000, 0xC2FE0000,
+        0xC1F6B13A, 0xC1E31234, 0x417A6B68, 0x4213076E, 0x4080713E, 0xC20A7082, 0xC1B43D7D, 0x41B4736D,
+        0x420A63F7, 0xC0817EAD, 0xC2130CE8, 0xC179F069, 0x41E33E0F, 0x41F68B31, 0xC13EAF29, 0xC214C698,
+        0xC0FF6397, 0x4203B25A, 0x41CCC319, 0xC199D89D, 0xC20F88E3, 0x3D0782EC, 0x420F9B03, 0x4199647E,
+        0xC1CD2578, 0xC203929C, 0x4100BA79, 0x4214CA40, 0x413DAE4E, 0xC1F6D736, 0xC1E2E64D, 0x417AE65A,
+        0x421301EC, 0x407EC792, 0xC20A7D05, 0xC1B40783, 0x41B4A954, 0x420A5766, 0xC0828C14, 0xC213125B,
+        0xC179755E, 0x41E369DE, 0x41F6651B, 0xC13F2F87, 0xC214C4B9, 0xC0FE5AD6, 0x4203C230, 0x41CC91DA,
+        0xC19A12A0, 0xC20F7FC8, 0x3D8782E8, 0x420FA408, 0x41992A63, 0xC1CD5698, 0xC20382B2, 0x41013EC6,
+        0x4214CC08, 0x413D2DD2, 0xC1F6FD25, 0xC1E2BA5B, 0x417B613E, 0x4212FC63, 0x407CAC9A, 0xC20A8981,
+        0xC1B3D180, 0x41B4DF32, 0x420A4ACD, 0xC0839976, 0xC21317C6, 0xC178FA45, 0x41E395A2, 0x41F63EF9,
+        0xC13FAFDC, 0xC214C2D2, 0xC0FD5208, 0x4203D1FE, 0x41CC608F, 0xC19A4C9B, 0xC20F76A5, 0x3DCB4454,
+        0x420FAD05, 0x4198F040, 0xC1CD87AD, 0xC20372C2, 0x4101C30C, 0x4214CDC9, 0x413CAD4C, 0xC1F72308,
+        0xC1E28E5D, 0x417BDC16, 0x4212F6D2, 0x407A9196, 0xC20A95F6, 0xC1B39B73, 0x41B51506, 0x420A3E2D,
+        0xC084A6D0, 0xC2131D29, 0xC1787F20, 0x41E3C15A, 0x41F618CA, 0xC1403027, 0xC214C0E3, 0xC0FC492C,
+        0x4203E1C5, 0x41CC2F3B, 0xC19A868E, 0xC20F6D7B, 0x3E0782DA, 0x420FB5FB, 0x4198B616, 0xC1CDB8B8,
+        0xC20362CB, 0x4102474B, 0x4214CF82, 0x413C2CBD, 0xC1F748DE, 0xC1E26253, 0x417C56E1, 0x4212F139,
+    ];
+    const C99_A8_EXPECTED: [i8; 256] = [
+        127, 0, 2, 2, 0, -2, -2, -127, -31, -28, 16, 37, 4, -35, -23, 23,
+        35, -4, -37, -16, 28, 31, -12, -37, -8, 33, 26, -19, -36, 0, 36, 19,
+        -26, -33, 8, 37, 12, -31, -28, 16, 37, 4, -35, -23, 23, 35, -4, -37,
+        -16, 28, 31, -12, -37, -8, 33, 26, -19, -36, 0, 36, 19, -26, -33, 8,
+        37, 12, -31, -28, 16, 37, 4, -35, -22, 23, 35, -4, -37, -16, 28, 31,
+        -12, -37, -8, 33, 26, -19, -36, 0, 36, 19, -26, -33, 8, 37, 12, -31,
+        -28, 16, 37, 4, -35, -22, 23, 35, -4, -37, -16, 28, 31, -12, -37, -8,
+        33, 26, -19, -36, 0, 36, 19, -26, -33, 8, 37, 12, -31, -28, 16, 37,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const C99_A8_SCALES_U32: [u32; 2] = [0x3F800000, 0x2EAD26C5];
+
+    #[test]
+    fn c99_golden_19_vectors_and_pad_refusals_zero_bit() {
+        for &(cname, rvals, q_hex, w8_ref) in &C99_GOLDEN_VECTORS {
+            let code = FqCode::from_name(cname).expect("유효한 FITQ 2.0 코드");
+            let words = deterministic_words_v2(code, rvals);
+            let q = decode_fq_ring(code, &words, rvals)
+                .unwrap_or_else(|e| panic!("{cname}/{rvals} 디코드 실패: {e}"));
+            let q_ref = decode_hex_bytes(q_hex);
+            assert_eq!(
+                q, q_ref,
+                "C99 0-비트 불일치: {cname}/{rvals}"
+            );
+
+            // 첫 8개 역양자화 FP32 값 0-ULP 비트 일치 검증
+            let u = f32::from_bits(code.default_unit_bits());
+            let sr = 0.1375f32;
+            for i in 0..8 {
+                let wf = dequant_fq_value(code, q[i], u, sr);
+                assert_eq!(
+                    wf.to_bits(),
+                    w8_ref[i],
+                    "C99 0-ULP 불일치: {cname}/{rvals} w[{i}]"
+                );
+            }
+
+            // signed-i8 factored-centre 정확 등가 검증 (check_spec_20.py 동일 수식)
+            let mut dot_u = 0i64;
+            let mut dot_s = 0i64;
+            let mut sum_a = 0i64;
+            for i in 0..rvals {
+                let mut av = ((i as i32 * 7 - 31) % 61) as i8;
+                if av == 0 {
+                    av = 1;
+                }
+                sum_a += av as i64;
+                dot_u += q[i] as i64 * av as i64;
+                let qs8 = signed_i8_q(code, q[i]);
+                dot_s += qs8 as i64 * av as i64;
+            }
+            let exact_u = (dot_u as f64) - (code.centre() as f64) * (sum_a as f64);
+            let exact_s = (dot_s as f64) - (code.centre_s8() as f64) * (sum_a as f64);
+            assert!(
+                (exact_u - exact_s).abs() <= 1e-9,
+                "{cname}/{rvals} signed-i8 factored-centre 불일치"
+            );
+        }
+
+        // Planted 1-bit corruption (fq5p5 word 0 bit 0 플립) → 반드시 불일치 감지
+        {
+            let (cname, rvals, q_hex, _) = C99_GOLDEN_VECTORS[13];
+            assert_eq!(cname, "fq5p5");
+            let code = FqCode::Fq5p5;
+            let mut words = deterministic_words_v2(code, rvals);
+            words[0] ^= 1;
+            let q = decode_fq_ring(code, &words, rvals).unwrap();
+            assert_ne!(q, decode_hex_bytes(q_hex));
+        }
+
+        // check_spec_20.py pad-bit & V=16 width 거부 케이스 전수 검증
+        assert!(decode_fq_ring(FqCode::Fq0p5, &[0u32; 1], 32).is_err());
+        assert!(decode_fq_ring(FqCode::Fq0p5, &[0u32; 3], 96).is_err());
+        {
+            let mut b = [0u32; 8];
+            b[7] = 1; // fq2p5/96: n_steps=24, coarse_bits=240, wc=8, cpad=16
+            assert!(decode_fq_ring(FqCode::Fq2p5, &b, 96).is_err());
+        }
+        {
+            let mut b = [0u32; 6];
+            b[5] = 1; // fq1p75/96: n_steps=24, coarse_bits=168, wc=6, cpad=24
+            assert!(decode_fq_ring(FqCode::Fq1p75, &b, 96).is_err());
+        }
+        assert!(decode_fq_ring(FqCode::Fq5, &[0u32; 18], 112).is_err());
+        // half-group fine pad 거부 (fq3/16 → n_steps=4, 16은 32 배수 아님; fq3/48 → 48%32!=0; fq3/160 → n_steps=40%8==0; fq3/144 → 144%32!=0; fq3/112 → 112%32!=0; fq3/80 → 80%32!=0)
+        // n_steps % 8 == 4인 유효 32배수 링: ring_vals=16*4=64(V=4 -> n_steps=16%8==0), ring_vals=48(X), ring_vals=80(X)...
+        // V=4에서 ring_vals % 32 == 0이면 n_steps = ring_vals / 4는 항상 8의 배수; V=8은 f_bits=0.
+        // 그러나 fine half-group 방어 경로도 직접 단위 검증.
+        assert!(validate_ring_pad(FqCode::Fq3, &[0, 0, 0x1000_0000], 4).is_err());
+        assert!(validate_ring_pad(FqCode::Fq5, &[0, 0, 0x4000_0000, 0], 4).is_err());
+    }
+
+    #[test]
+    fn c99_golden_a8_block128_zero_ulp() {
+        let mut x = [0.0f32; 256];
+        for i in 0..128 {
+            x[i] = f32::from_bits(C99_A8_BLK0_X_BITS[i]);
+        }
+        // Block 1은 전체 0.0f32 (1e-8 zero floor 검증)
+        let res = quantize_a8_blocks(&x, 128).unwrap();
+        assert_eq!(res.a.as_slice(), C99_A8_EXPECTED.as_slice());
+        assert_eq!(res.scale.len(), 2);
+        assert_eq!(res.scale[0].to_bits(), C99_A8_SCALES_U32[0]);
+        assert_eq!(res.scale[1].to_bits(), C99_A8_SCALES_U32[1]);
+        let expected_sum0: i32 = C99_A8_EXPECTED[..128].iter().map(|&v| v as i32).sum();
+        assert_eq!(res.sum_a, vec![expected_sum0, 0]);
+    }
+
+    #[test]
+    fn abi_code_id_xor80_centre_s8_and_manifest_model_meta() {
+        for (i, &code) in FqCode::ALL.iter().enumerate() {
+            assert_eq!(code.code_id(), i as u32);
+            assert_eq!(FqCode::from_code_id(i as u32), Some(code));
+            let expected_xor = i >= 12;
+            assert_eq!(code.needs_xor80(), expected_xor);
+            assert_eq!(code.needs_signed_offset(), expected_xor);
+            let expected_c = if expected_xor {
+                code.centre() - 128.0
+            } else {
+                code.centre()
+            };
+            assert_eq!(code.centre_s8(), expected_c);
+            assert_eq!(factored_centre(code), expected_c);
+        }
+        assert_eq!(FqCode::from_code_id(FQ2_CODE_PLAIN8), None);
+        assert_eq!(FqCode::from_code_id(99), None);
+
+        // model_type / config_sha256 헬퍼 검증
+        let dir = temp_dir("model_meta");
+        build_checkpoint(&dir, "2.0", |v| {
+            v["meta"]["model"] = json!({
+                "model_type": "qwen3_next",
+                "config_sha256": "ab".repeat(32)
+            });
+        })
+        .unwrap();
+        let pack = Fitq2Pack::open(&dir).unwrap();
+        assert_eq!(pack.manifest().model_type(), Some("qwen3_next"));
+        assert_eq!(
+            pack.manifest().config_sha256(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert!(pack.tensor("model.layers.0.self_attn.q_proj.weight").is_some());
     }
 }
