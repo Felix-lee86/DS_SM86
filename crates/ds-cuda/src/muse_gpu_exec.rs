@@ -281,10 +281,12 @@ fn fitq2_pf_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ2_PF").ok().as_deref() != Some("0"))
 }
 
-/// 프리필 Dense 패킹 직독(`DS_FITQ2_PF_PACKED=0`이면 언팩+Dense 기존 경로, A/B용).
+/// 프리필 Dense 패킹 직독(`DS_FITQ2_PF_PACKED=1`일 때만, 기본은 언팩+Dense 기존 경로).
+/// 2026-12-27 실측: 현 구현은 W 디코드가 MMA 앞에서 전역 로드 지연에 막혀 2K/16K 1,593/1,743 → 1,215/1,282 tok/s로
+/// 오히려 느리다. 로드·디코드 분리(원시 워드 선적재 → MMA 뒤 디코드) 전까지 옵트인으로 둔다.
 fn fitq2_pf_packed_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FITQ2_PF_PACKED").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_PF_PACKED").ok().as_deref() == Some("1"))
 }
 
 /// 검증창 split-K MMA(`DS_FITQ2_M16=0`이면 기존 grid.y=ceil(M/8) MMA, A/B용).
