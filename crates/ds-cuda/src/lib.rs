@@ -85,6 +85,7 @@ pub use arena::{
 pub use fitq_gpu_exec::{FITQ_LOGIT_SCALE, FITQ_LOGIT_SOFTCAP, fitq_drafter_scratch_offsets};
 pub use low_vram::{low_vram_budget_mib, muse_scratch_rows, out2_layout, check_vram_budget, ddtree_default_off, weight_i8_n_split};
 pub use fitq_weights::{
+    fitq2_pack_has_exact_bf16_head, is_muse_vision_tensor, muse_v2_head_is_exact_bf16,
     FitqDrafterLayer, FitqDrafterWeights, FitqProjBinding, FitqVramWeights,
     FITQ_MODE_PLAIN8, FITQ_MODE_T2, FITQ_MODE_T3, FITQ_MODE_T4,
 };

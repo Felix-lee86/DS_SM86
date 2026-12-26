@@ -2322,20 +2322,31 @@ fn load_engine(
                 .map(str::to_string)
                 .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
                 .filter(|s| !s.trim().is_empty());
+            let mut drafter_v1 = None;
             let drafter = match drafter_path {
                 Some(dp) => {
                     let dp_path = Path::new(&dp);
-                    let resolved = ds_models::models::resolve_fitq2_dir(dp_path)
-                        .unwrap_or_else(|| dp_path.to_path_buf());
-                    Some(Arc::new(
-                        ds_core::fitq2_pack::Fitq2Pack::open(&resolved).map_err(|e| {
-                            format!("FITQ2 드래프터 열기 실패({}): {e}", resolved.display())
-                        })?,
-                    ))
+                    match ds_models::models::resolve_fitq2_dir(dp_path) {
+                        Some(resolved) => Some(Arc::new(
+                            ds_core::fitq2_pack::Fitq2Pack::open(&resolved).map_err(|e| {
+                                format!("FITQ2 드래프터 열기 실패({}): {e}", resolved.display())
+                            })?,
+                        )),
+                        None => {
+                            // 크로스 페어링: FITQ 1.0 DFlash2 드래프터(`drafter.fitq`)를 FITQ 2.0 본체에 연결.
+                            let f1 = ds_models::models::resolve_fitq1_file(dp_path, "drafter.fitq")
+                                .ok_or_else(|| format!("드래프터 경로 형식 인식 실패: {dp}"))?;
+                            drafter_v1 = Some(ds_core::FitqFile::open(&f1).map_err(|e| {
+                                format!("FITQ1 드래프터 열기 실패({}): {e}", f1.display())
+                            })?);
+                            eprintln!("FITQ2 본체 + FITQ1 드래프터 크로스 페어링: {}", f1.display());
+                            None
+                        }
+                    }
                 }
                 None => None,
             };
-            match engine.load_muse_fitq2_weights(target, drafter) {
+            match engine.load_muse_fitq2_weights(target, drafter, drafter_v1) {
                 Ok(()) => {
                     eprintln!(
                         "FITQ2 가중치 VRAM 업로드 완료(fitq_manifest.json): {} B",
@@ -2351,7 +2362,8 @@ fn load_engine(
                         .or_else(|| {
                             let p = v2_dir.join("vision.safetensors");
                             p.is_file().then_some(p)
-                        });
+                        })
+                        .or_else(|| ds_models::models::fitq2_vision_shard(v2_dir));
                     if let Some(vp) = vision_path {
                         match engine.load_vision(&vp) {
                             Ok(()) => eprintln!(

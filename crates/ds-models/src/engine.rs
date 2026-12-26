@@ -583,6 +583,7 @@ impl MuseGpuState {
         &mut self,
         target: std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>,
         drafter: Option<std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>>,
+        drafter_v1: Option<FitqFile>,
         memory: MusePlan,
         meta: &MuseMeta,
     ) -> std::result::Result<u64, String> {
@@ -614,8 +615,12 @@ impl MuseGpuState {
         let driver: &'static CudaDriver =
             unsafe { &*(self.executor.driver() as *const CudaDriver) };
         let low_vram = ds_cuda::low_vram_budget_mib();
+        // exact BF16 head(2.5 GiB) 체크포인트는 임베딩(2.5 GiB)까지 올리면 24 GB에서 KV 여유가 없으므로
+        // 임베딩을 호스트 mmap(+0 MiB VRAM)으로 자동 전환한다(`DS_EMBED_ON_HOST=0`으로 강제 VRAM).
+        let embed_env = std::env::var("DS_EMBED_ON_HOST").ok();
         let embed_on_host = low_vram.is_some()
-            || std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+            || embed_env.as_deref() == Some("1")
+            || (embed_env.as_deref() != Some("0") && ds_cuda::fitq2_pack_has_exact_bf16_head(&target));
 
         let fitq = FitqVramWeights::load_v2(driver, context, target, embed_on_host)
             .map_err(|err| format!("FITQ2 타깃 VRAM 적재 실패: {err}"))?;
@@ -633,7 +638,23 @@ impl MuseGpuState {
                     None
                 }
             },
-            None => None,
+            // 크로스 페어링: FITQ 2.0 본체 + FITQ 1.0 DFlash2 드래프터(히든/로짓 FP32 인터페이스 동일).
+            None => match drafter_v1 {
+                Some(df) => match ds_cuda::FitqDrafterWeights::load(
+                    driver,
+                    context,
+                    df,
+                    ddtree_enabled(),
+                    low_vram.is_some(),
+                ) {
+                    Ok(w) => Some(w),
+                    Err(err) => {
+                        eprintln!("[dflash-fallback] FITQ1 드래프터(FITQ2 본체 페어링) 적재 실패, 폴백: {err}");
+                        None
+                    }
+                },
+                None => None,
+            },
         };
 
         let config = muse_arena_config(0, &memory)?;
@@ -692,7 +713,7 @@ impl MuseGpuState {
         *self.executor.arena_mut() = arena;
         let head = fitq.lm_head;
         self.session
-            .configure_fitq(head)
+            .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
             .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
         let fitq_vram = fitq.vram_bytes;
         let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
@@ -1361,6 +1382,7 @@ impl InferenceEngine {
         &mut self,
         target: std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>,
         drafter: Option<std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>>,
+        drafter_v1: Option<FitqFile>,
     ) -> Result<()> {
         if self.kind != ModelKind::Muse {
             return Err(EngineError::InvalidConfig(
@@ -1384,7 +1406,7 @@ impl InferenceEngine {
             .muse_gpu
             .as_mut()
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-        gpu.load_fitq2_weights(target, drafter, memory, &meta)
+        gpu.load_fitq2_weights(target, drafter, drafter_v1, memory, &meta)
             .map_err(EngineError::Gpu)?;
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();

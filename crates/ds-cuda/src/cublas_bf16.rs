@@ -378,9 +378,28 @@ impl CublasBf16 {
         out_f32: bool,
         stream: *mut c_void,
     ) -> Result<(), CublasBf16Error> {
-        if m == 0 || n == 0 || k == 0 {
+        self.gemm_bf16_row_nt_ldc(m, n, k, a_bf16, w_bf16, c, n, out_f32, stream)
+    }
+
+    /// [`Self::gemm_bf16_row_nt`]와 같되 C의 행 stride(`ldc >= n`, 원소 단위)를 지정한다.
+    /// Muse exact BF16 LM-head(실 vocab 202,048행 → 로짓 stride 202,112)용.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_bf16_row_nt_ldc(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_bf16: *const u8,
+        w_bf16: *const u8,
+        c: *mut u8,
+        ldc: usize,
+        out_f32: bool,
+        stream: *mut c_void,
+    ) -> Result<(), CublasBf16Error> {
+        if m == 0 || n == 0 || k == 0 || ldc < n {
             return Err(CublasBf16Error::InvalidArgument("bf16 gemm 차원"));
         }
+        let ldc32 = i32::try_from(ldc).map_err(|_| CublasBf16Error::InvalidArgument("ldc"))?;
         let m32 = i32::try_from(n).map_err(|_| CublasBf16Error::InvalidArgument("n"))?;
         let n32 = i32::try_from(m).map_err(|_| CublasBf16Error::InvalidArgument("m"))?;
         let k32 = i32::try_from(k).map_err(|_| CublasBf16Error::InvalidArgument("k"))?;
@@ -419,7 +438,7 @@ impl CublasBf16 {
             &beta as *const f32 as *const c_void,
             c as *mut c_void,
             if out_f32 { CUDA_R_32F } else { CUDA_R_16BF },
-            m32,
+            ldc32,
             CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT,
         );

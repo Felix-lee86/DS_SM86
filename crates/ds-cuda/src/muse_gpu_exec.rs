@@ -3038,6 +3038,9 @@ pub struct FitqLmState<'a> {
     block_max_v: DeviceBuf<'a>,
     block_max_i: DeviceBuf<'a>,
     nblocks: u32,
+    /// FITQ 2.0 exact BF16 LM-head 주소(0이면 양자화 head)와 실제 행 수(논리 vocab).
+    bf16_w: u64,
+    bf16_rows: u32,
 }
 
 /// 52층 DDTree KV 커밋 일괄 런치용 디바이스 디스크립터(`kv_stage.cu` `KvCommitLayerDesc`와 동일 레이아웃).
@@ -3169,9 +3172,24 @@ impl<'a> MuseGpuSession<'a> {
 
     /// FITQ 모드 활성화 및 LM-head 바인딩/스크래치 선할당(FITQ 1.0 / 2.0 자동 분기).
     pub fn configure_fitq(&mut self, head: FitqProjBinding) -> Result<(), MuseExecError> {
+        self.configure_fitq_with_bf16_head(head, 0, 0)
+    }
+
+    /// FITQ 세션 설정. `bf16_w != 0`이면 FITQ 2.0 본체 + exact BF16 LM-head(cuBLAS)로 구성한다.
+    pub fn configure_fitq_with_bf16_head(
+        &mut self,
+        head: FitqProjBinding,
+        bf16_w: u64,
+        bf16_rows: u32,
+    ) -> Result<(), MuseExecError> {
         let max_rows = MAX_STEP_ROWS.max(MUSE_LEGACY_PREFILL_ROWS as usize);
         let a_len = max_rows * MUSE_HIDDEN_SIZE as usize + 256;
-        let is_v2 = head.is_fitq2();
+        let is_v2 = head.is_fitq2() || bf16_w != 0;
+        if bf16_w != 0 && self.cublas_bf16.is_none() {
+            return Err(MuseExecError::InvalidConfig(
+                "exact BF16 LM-head에는 cuBLAS BF16이 필요".into(),
+            ));
+        }
         let scalar_len = if is_v2 {
             max_rows * (MUSE_HIDDEN_SIZE as usize / 128) * 4 + 256
         } else {
@@ -3189,6 +3207,8 @@ impl<'a> MuseGpuSession<'a> {
             block_max_v: self.driver.mem_alloc(bmax_bytes)?,
             block_max_i: self.driver.mem_alloc(bmax_bytes)?,
             nblocks,
+            bf16_w,
+            bf16_rows,
         });
         self.fitq_embed_tmp = Some(self.driver.mem_alloc(embed_len)?);
         let ones = self.driver.mem_alloc(MUSE_HIDDEN_SIZE as usize * 2)?;
@@ -4098,6 +4118,38 @@ impl<'a> MuseGpuSession<'a> {
         Ok(())
     }
 
+    /// exact BF16 LM-head: `out[rows, ldc=MUSE_VOCAB_SIZE] = x_bf16[rows, K] @ W[n_rows, K]^T` (cuBLAS, FP32 누산).
+    /// 패딩 열(`n_rows..MUSE_VOCAB_SIZE`)은 쓰지 않는다(argmax/top-k는 실 vocab만 스캔).
+    pub fn lm_head_bf16_gemm(
+        &self,
+        w_bf16: u64,
+        n_rows: u32,
+        x_bf16: u64,
+        out_f32: u64,
+        rows: u32,
+        hidden_dim: u32,
+    ) -> Result<(), MuseExecError> {
+        let cublas = self.cublas_bf16.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("cuBLAS BF16 미가용: exact LM-head 불가".into())
+        })?;
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        // SAFETY: 포인터는 적재된 VRAM 텐서/스크래치이며 크기는 호출자가 보장한다.
+        unsafe {
+            cublas.gemm_bf16_row_nt_ldc(
+                rows as usize,
+                n_rows as usize,
+                hidden_dim as usize,
+                x_bf16 as *const u8,
+                w_bf16 as *const u8,
+                out_f32 as *mut u8,
+                MUSE_VOCAB_SIZE as usize,
+                true,
+                self.stream.handle(),
+            )
+        }
+        .map_err(|e| MuseExecError::InvalidConfig(format!("BF16 LM-head GEMM 실패: {e}")))
+    }
+
     /// FITQ 최종 norm → FHT quant → plain8 LM-head + 에필로그 softcap(+선택적 block_argmax).
     #[allow(clippy::too_many_arguments)]
     fn fitq_enqueue_final_lm_head_inner(
@@ -4131,6 +4183,26 @@ impl<'a> MuseGpuSession<'a> {
             &mut norm_words,
             7,
         )?;
+        if fitq.bf16_w != 0 {
+            self.lm_head_bf16_gemm(fitq.bf16_w, fitq.bf16_rows, norm_out, out_logits_ptr, rows, hidden_dim)?;
+            let total = rows
+                .checked_mul(fitq.head.n)
+                .ok_or_else(|| MuseExecError::InvalidConfig("BF16 로짓 원소 수 오버플로".into()))?;
+            let mut lw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut lw, 0, out_logits_ptr);
+            set_i32(&mut lw, 1, total as i32);
+            set_f32(&mut lw, 2, crate::fitq_gpu_exec::FITQ_LOGIT_SCALE);
+            set_f32(&mut lw, 3, crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP);
+            return self.launch_symbol(
+                &self.modules.rmsnorm,
+                "fitq_logit_scale_softcap_kernel",
+                [total.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                &mut lw,
+                4,
+            );
+        }
         if let Some(v2_head) = fitq.head.v2 {
             let (fitq2, _, _) = self.fitq2_ctx()?;
             fitq2
@@ -4317,7 +4389,11 @@ impl<'a> MuseGpuSession<'a> {
         let fitq = self.fitq_lm.as_ref().ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ LM-head 미설정".into())
         })?;
-        if fitq.head.is_fitq2() || (hidden_dim & 127) != 0 || fitq.head.rot_out != 1 {
+        if fitq.bf16_w != 0
+            || fitq.head.is_fitq2()
+            || (hidden_dim & 127) != 0
+            || fitq.head.rot_out != 1
+        {
             self.fitq_enqueue_final_lm_head(
                 hidden_in, output_norm_weight, norm_out, logits_dev, rows, hidden_dim, eps, fitq,
             )?;
@@ -4359,7 +4435,8 @@ impl<'a> MuseGpuSession<'a> {
         scan_vocab: u32,
     ) -> Result<(), MuseExecError> {
         if let Some(fitq) = &self.fitq_lm {
-            if !fitq.head.is_fitq2()
+            if fitq.bf16_w == 0
+                && !fitq.head.is_fitq2()
                 && (fitq.head.k & 127) == 0
                 && fitq.head.rot_out == 1
                 && scan_vocab == fitq.head.n.min(202_048)
@@ -10158,7 +10235,18 @@ impl<'a> DflashGpuState<'a> {
             }
         } else {
             // 모델 LM-head raw logits [rh, MUSE_VOCAB_SIZE] (FITQ plain8 전체 폴백)
-            self.fitq_linear_from_bf16(session, &target_fitq.lm_head, ptr(layout.normed_bf16), ptr(layout.hraw), rh)?;
+            if target_fitq.lm_head_bf16 != 0 {
+                session.lm_head_bf16_gemm(
+                    target_fitq.lm_head_bf16,
+                    target_fitq.lm_head_bf16_rows,
+                    ptr(layout.normed_bf16),
+                    ptr(layout.hraw),
+                    rh as u32,
+                    target_fitq.lm_head.k,
+                )?;
+            } else {
+                self.fitq_linear_from_bf16(session, &target_fitq.lm_head, ptr(layout.normed_bf16), ptr(layout.hraw), rh)?;
+            }
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.hraw));
             set_i32(&mut w, 1, rh as i32);

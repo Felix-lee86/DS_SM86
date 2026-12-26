@@ -540,6 +540,10 @@ pub struct FitqVramWeights<'a> {
     pub embedding_ptr: Option<u64>,
     pub output_norm_ptr: u64,
     pub lm_head: FitqProjBinding,
+    /// FITQ 2.0 `exact` BF16 LM-head 디바이스 주소(`[202048, 6656]` row-major). 0이면 양자화 head.
+    pub lm_head_bf16: u64,
+    /// `lm_head_bf16`의 실제 행 수(논리 vocab, 202,048). 로짓 행 stride는 `lm_head.n`(202,112).
+    pub lm_head_bf16_rows: u32,
     pub lm_svd: Option<FitqLmHeadSvd<'a>>,
     pub vram_bytes: u64,
     pub model_type: String,
@@ -663,6 +667,8 @@ impl<'a> FitqVramWeights<'a> {
             embedding_ptr,
             output_norm_ptr,
             lm_head,
+            lm_head_bf16: 0,
+            lm_head_bf16_rows: 0,
             lm_svd,
             vram_bytes: total_vram,
             model_type,
@@ -689,7 +695,7 @@ impl<'a> FitqVramWeights<'a> {
         let layer_prefix = names.layers.clone();
 
         let arena = Fitq2GpuArena::load(driver, context, &pack, |tname, meta| {
-            if meta.role == "vision" {
+            if meta.role == "vision" || is_muse_vision_tensor(tname) {
                 return false;
             }
             if embed_on_host && tname == embedding_name {
@@ -729,25 +735,47 @@ impl<'a> FitqVramWeights<'a> {
                 )
             })?;
 
-        let mut head_v2 = arena.proj_binding(&head_name)?;
-        if head_v2.rot_out != 1 {
-            return Err(format!(
-                "FITQ2 Muse LM-head는 rot_out=1만 지원(실제 {})",
-                head_v2.rot_out
-            ));
-        }
-
         let mut extra_bufs = Vec::new();
         let mut extra_vram = 0u64;
-        // 정식 Muse vocab(202,048)은 M>1 배치 로짓 stride(MUSE_VOCAB_SIZE=202,112)와 일치하도록 64행 제로 패딩.
-        if head_v2.n == MUSE_LOGICAL_VOCAB_SIZE as u32 && head_v2.n < MUSE_VOCAB_SIZE as u32 {
-            let (padded_head, bufs, bytes) =
-                pad_v2_lm_head(driver, context, &pack, &head_name, head_v2, MUSE_VOCAB_SIZE as u32)?;
-            head_v2 = padded_head;
-            extra_bufs.extend(bufs);
-            extra_vram += bytes;
-        }
-        let lm_head = FitqProjBinding::from_v2(head_v2);
+        let head_meta = pack
+            .tensor(&head_name)
+            .ok_or_else(|| format!("FITQ2 LM-head 텐서 누락: {head_name}"))?;
+        let (lm_head, lm_head_bf16, lm_head_bf16_rows) = if muse_v2_head_is_exact_bf16(&head_meta.storage, &head_meta.shape) {
+            // exact BF16 head: cuBLAS BF16 GEMM(FP32 누산)으로 실행, 로짓 stride는 MUSE_VOCAB_SIZE(ldc) 유지.
+            let ptr = arena.exact_ptr(&head_name)?;
+            let k = u32::try_from(head_meta.shape[1]).map_err(|_| "FITQ2 LM-head K u32 초과".to_string())?;
+            let rows = head_meta.shape[0] as u32;
+            let binding = FitqProjBinding {
+                streams: ptr,
+                s_row: ptr,
+                sign_in: ptr,
+                n: MUSE_VOCAB_SIZE as u32,
+                k,
+                rot_in: 1,
+                rot_out: 1,
+                ..FitqProjBinding::default()
+            };
+            (binding, ptr, rows)
+        } else {
+            let mut head_v2 = arena.proj_binding(&head_name)?;
+            if head_v2.rot_out != 1 {
+                return Err(format!(
+                    "FITQ2 Muse LM-head는 rot_out=1만 지원(실제 {})",
+                    head_v2.rot_out
+                ));
+            }
+
+            // 정식 Muse vocab(202,048)은 M>1 배치 로짓 stride(MUSE_VOCAB_SIZE=202,112)와 일치하도록 64행 제로 패딩.
+            if head_v2.n == MUSE_LOGICAL_VOCAB_SIZE as u32 && head_v2.n < MUSE_VOCAB_SIZE as u32 {
+                let (padded_head, bufs, bytes) =
+                    pad_v2_lm_head(driver, context, &pack, &head_name, head_v2, MUSE_VOCAB_SIZE as u32)?;
+                head_v2 = padded_head;
+                extra_bufs.extend(bufs);
+                extra_vram += bytes;
+            }
+            let lm_head = FitqProjBinding::from_v2(head_v2);
+            (lm_head, 0, 0)
+        };
 
         // 레이어 수 자동 탐색(정식 52층 또는 합성 미니 테스트 체크포인트).
         let mut num_layers = 0u32;
@@ -820,6 +848,8 @@ impl<'a> FitqVramWeights<'a> {
             embedding_ptr,
             output_norm_ptr,
             lm_head,
+            lm_head_bf16,
+            lm_head_bf16_rows,
             lm_svd: None,
             vram_bytes: total_vram,
             model_type,
@@ -910,6 +940,31 @@ impl<'a> FitqVramWeights<'a> {
         }
         true
     }
+}
+
+/// Muse 비전 타워/어댑터/프로젝션 텐서 여부(FITQ 2.0에서 role이 `native`여도 텍스트 VRAM 상주 제외).
+pub fn is_muse_vision_tensor(name: &str) -> bool {
+    let n = name.strip_prefix("model.").unwrap_or(name);
+    n.starts_with("vision_tower.")
+        || n.starts_with("vision_adapter.")
+        || n.starts_with("vision_projection.")
+        || n.starts_with("vision_model.")
+        || n.starts_with("multi_modal_projector.")
+}
+
+/// FITQ 2.0 팩의 `meta.names.head` 텐서가 exact BF16 LM-head인지 판정한다.
+pub fn fitq2_pack_has_exact_bf16_head(pack: &Fitq2Pack) -> bool {
+    pack.tensor(&pack.manifest().names.head)
+        .is_some_and(|m| muse_v2_head_is_exact_bf16(&m.storage, &m.shape))
+}
+
+/// FITQ 2.0 Muse LM-head가 `exact` BF16 `[vocab, hidden]` 행렬인지 판정한다.
+pub fn muse_v2_head_is_exact_bf16(storage: &Fitq2Storage, shape: &[u64]) -> bool {
+    matches!(storage, Fitq2Storage::Exact { dtype } if dtype == "BF16")
+        && shape.len() == 2
+        && shape[0] >= 1
+        && shape[0] <= MUSE_VOCAB_SIZE
+        && shape[1] % 8 == 0
 }
 
 /// FITQ 2.0 LM-head의 행 수를 `target_n`(예: `202,048 → 202,112`)으로 제로 패딩 업로드한다.
@@ -2285,5 +2340,52 @@ mod fitq2_muse_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ddir);
+    }
+}
+
+#[cfg(test)]
+mod muse_fitq2_k6_tests {
+    use super::{is_muse_vision_tensor, muse_v2_head_is_exact_bf16};
+    use crate::muse_gpu_exec::{MUSE_LOGICAL_VOCAB_SIZE, MUSE_VOCAB_SIZE};
+    use ds_core::fitq2_pack::{FqCode, Fitq2Storage};
+
+    #[test]
+    fn exact_bf16_lm_head_detected_only_for_bf16_vocab_matrix() {
+        let bf16 = Fitq2Storage::Exact { dtype: "BF16".into() };
+        assert!(muse_v2_head_is_exact_bf16(&bf16, &[MUSE_LOGICAL_VOCAB_SIZE, 6656]));
+        assert!(muse_v2_head_is_exact_bf16(&bf16, &[MUSE_VOCAB_SIZE, 6656]));
+        assert!(!muse_v2_head_is_exact_bf16(&bf16, &[MUSE_VOCAB_SIZE + 1, 6656]));
+        assert!(!muse_v2_head_is_exact_bf16(&bf16, &[6656]));
+        let f32x = Fitq2Storage::Exact { dtype: "F32".into() };
+        assert!(!muse_v2_head_is_exact_bf16(&f32x, &[MUSE_LOGICAL_VOCAB_SIZE, 6656]));
+        let packed = Fitq2Storage::Packed {
+            code: FqCode::from_name("fq6").unwrap(),
+            effort: "default".into(),
+            rot_in: 128,
+            rot_out: 1,
+            sign_in: None,
+            tile_order: "input_major".into(),
+            unit: 1.0,
+        };
+        assert!(!muse_v2_head_is_exact_bf16(&packed, &[MUSE_LOGICAL_VOCAB_SIZE, 6656]));
+    }
+
+    #[test]
+    fn muse_language_model_namespace_vision_tensors_excluded_from_text_vram() {
+        for name in [
+            "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
+            "model.vision_adapter.fc1.weight",
+            "model.vision_projection.weight",
+        ] {
+            assert!(is_muse_vision_tensor(name), "{name}");
+        }
+        for name in [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.norm.weight",
+            "lm_head.weight",
+        ] {
+            assert!(!is_muse_vision_tensor(name), "{name}");
+        }
     }
 }

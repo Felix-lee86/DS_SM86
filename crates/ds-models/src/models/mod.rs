@@ -123,6 +123,27 @@ pub fn detect_fitq_version(path: &Path) -> u32 {
     1
 }
 
+/// FITQ 2.0 디렉토리에서 비전 텐서만 담은 샤드를 찾는다(FITQ 1.0 `vision.safetensors`와 같은 키 집합).
+/// 텍스트 본체는 이 샤드를 VRAM에 올리지 않고, 비전 인코더가 온디맨드로 읽는다.
+pub fn fitq2_vision_shard(dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read(dir.join("fitq_manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let shards = v.get("meta")?.get("shards")?.as_array()?;
+    let tensors = v.get("tensors")?.as_object()?;
+    shards.iter().enumerate().find_map(|(i, sh)| {
+        let mut in_shard = tensors
+            .iter()
+            .filter(|(_, t)| t.get("shard").and_then(serde_json::Value::as_u64) == Some(i as u64))
+            .peekable();
+        in_shard.peek()?;
+        if !in_shard.all(|(name, _)| ds_cuda::is_muse_vision_tensor(name)) {
+            return None;
+        }
+        let p = dir.join(sh.get("file")?.as_str()?);
+        p.is_file().then_some(p)
+    })
+}
+
 /// FITQ 2.0 `fitq_manifest.json`의 `Fitq2Manifest::model_type()`으로 아키텍처를 판별한다.
 pub fn detect_model_kind_from_fitq2_manifest(path: &Path) -> Option<ModelKind> {
     let dir = resolve_fitq2_dir(path)?;
@@ -371,5 +392,33 @@ mod format_detect_tests {
         assert_eq!(detect_fitq_version(&dir_v1), 1);
         assert!(resolve_fitq2_dir(&dir_v1).is_none());
         let _ = std::fs::remove_dir_all(&dir_v1);
+    }
+
+    #[test]
+    fn fitq2_vision_shard_finds_vision_only_shard() {
+        let dir = make_temp_dir("vision_shard");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "format": "FITQ", "version": 2,
+            "meta": {"shards": [
+                {"file": "model-00001-of-00002.safetensors"},
+                {"file": "model-00002-of-00002.safetensors"}
+            ]},
+            "tensors": {
+                "model.language_model.layers.0.self_attn.q_proj.weight": {"shard": 0},
+                "lm_head.weight": {"shard": 0},
+                "model.vision_tower.patch_embedder.patch_embedding.weight": {"shard": 1},
+                "model.vision_projection.weight": {"shard": 1}
+            }
+        });
+        std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"x").unwrap();
+        assert_eq!(fitq2_vision_shard(&dir), None, "비전 샤드 파일 부재 시 None");
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"x").unwrap();
+        assert_eq!(
+            fitq2_vision_shard(&dir),
+            Some(dir.join("model-00002-of-00002.safetensors"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
