@@ -16,6 +16,7 @@
 | **C6** | **기존 융합 커널을 무시하고 비융합·중복 메모리 왕복 방치** | ① FITQ2 `gdn_qkv/z`에 `defer=true`를 넘겨 인라인 H128을 끄고 별도 `rht_out` 2회(200MB 왕복) 실행. ② HC 80회에 `xn`/`gate_rot` 8192 f32 왕복(108GB+). ③ Muse `unpack_s8` 복사 왕복 + 동일 `sign_in` 중복 A8 양자화. | FITQ 1.0 검증 융합 패턴(`qwen4_prefill_sm86.cu` `pf_hc_up_mix_i8`, `fitq_sm86.cu` `fitq_fast_*`)을 먼저 읽고, 동일 `sign_in` A8 공유·인라인 H128·단일 커널 융합 우선 설계. |
 | **C7** | **`exact` BF16 `lm_head`에 Hybrid SVD Shortlist 미연결** | `Muse FITQ2-K6`에서 `draft_svd=false`로 떨어져 매 드래프트 스텝마다 `2.5 GiB` BF16 `lm_head` (`3.02 ms/회`)를 통째로 읽어 `round_ms`가 `79.6 ms` (v1 `27.4 ms`의 3배)로 폭증. | `lm_head` 포맷(`plain8`·`t4`·`exact BF16`)에 무관하게 `lmhead_svd512.bin` (93 MiB) Stage 1 + Stage 2 선택 내적 연결. |
 | **C8** | **Muse FITQ2 Spec `round_ms` 79.6 ms를 `exact` BF16 `lm_head`(3 ms) 탓으로 단정** | 2026-12-26 실측: split-K GEMV 재작성으로 AR 1스텝 38.9→33.65 ms가 돼도 Spec round는 80.5 ms 그대로 → round의 지배항은 **검증창 M=16 `fitq2_mma_s8_b128_kernel`(q4_mma_body)**. 또 `lmhead_svd512.bin`은 t4 `lm_head`의 `sign_in`/FHT 회전 공간에서 만든 Vt라 BF16 head에 그대로 못 붙인다(t4 `sign_in` 벡터 필요). | round 개선은 먼저 `nsys`로 M=16 검증 커널 시간부터 잰다. SVD 연결은 t4 `lm_head` `sign_in`을 SVD 파일에 함께 저장(또는 BF16 공간 Vt 재생성) 후 진행. |
+| **C9** | **`fitq2_mma_s8_b128_kernel` (`q4_mma_body`)이 `grid.y = ceil(M/8)`로 `M=16` 검증창에서 W를 DRAM에서 2번 읽음** | `Muse FITQ2-K6` (`17.6 GB`) `M=16` 검증창이 `blockIdx.y=0,1` 2개 블록으로 쪼개져 **`35.2 GB`를 읽어 `round_ms 80.5 ms`** (AR `33.65 ms`의 2.4배!)로 폭증. | **`M=1..16`을 단일 블록에서 `W` 딱 1회만 디코드하고 `A[0..7]`·`A[8..15]` 2타일 연속 MMA (`W` DRAM 읽기 1/2!)** + `rot_out=128` 저-N split-K로 82 SM 포화. |
 
 ---
 
