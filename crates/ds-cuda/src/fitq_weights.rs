@@ -17,7 +17,9 @@ use ds_core::fitq2_pack::{
 use ds_core::fitq_pack::{FitqCodeType, FitqFile, FitqKind, FitqTensorMeta};
 
 use crate::driver::{CUcontext, CudaDriver, DeviceBuf, CU_STREAM_NON_BLOCKING};
-use crate::fitq2_weights::{Fitq2GpuArena, Fitq2HostTables, Fitq2ProjBinding};
+use crate::fitq2_weights::{
+    resolve_a8_block_size, Fitq2GpuArena, Fitq2HostTables, Fitq2ProjBinding,
+};
 use crate::muse_gpu_exec::{
     MuseLayerBindings, MuseProjection, MUSE_HIDDEN_SIZE, MUSE_INTERMEDIATE_SIZE,
     MUSE_LOGICAL_VOCAB_SIZE, MUSE_NUM_LAYERS, MUSE_PROJECTION_COUNT, MUSE_VOCAB_SIZE,
@@ -694,15 +696,35 @@ impl<'a> FitqVramWeights<'a> {
         let head_name = names.head.clone();
         let layer_prefix = names.layers.clone();
 
+        let embed_meta = pack
+            .tensor(&embedding_name)
+            .ok_or_else(|| format!("FITQ2 임베딩 텐서 누락: {embedding_name}"))?;
+        let embed_is_int8row = matches!(embed_meta.storage, Fitq2Storage::Int8Row);
+        let head_meta = pack
+            .tensor(&head_name)
+            .ok_or_else(|| format!("FITQ2 LM-head 텐서 누락: {head_name}"))?;
+        let head_is_exact_bf16 =
+            muse_v2_head_is_exact_bf16(&head_meta.storage, &head_meta.shape);
+        let head_needs_pad = !head_is_exact_bf16
+            && head_meta.shape.len() == 2
+            && head_meta.shape[0] == MUSE_LOGICAL_VOCAB_SIZE
+            && MUSE_LOGICAL_VOCAB_SIZE < MUSE_VOCAB_SIZE;
+
         let arena = Fitq2GpuArena::load(driver, context, &pack, |tname, meta| {
             if meta.role == "vision" || is_muse_vision_tensor(tname) {
                 return false;
             }
-            if embed_on_host && tname == embedding_name {
+            if (embed_on_host || embed_is_int8row) && tname == embedding_name {
+                return false;
+            }
+            if head_needs_pad && tname == head_name {
                 return false;
             }
             true
         })?;
+
+        let mut extra_bufs = Vec::new();
+        let mut extra_vram = 0u64;
 
         let v2_host_tables = if embed_on_host {
             Some(Fitq2HostTables::from_pack(Arc::clone(&pack), |tname, _| {
@@ -713,6 +735,13 @@ impl<'a> FitqVramWeights<'a> {
         };
         let embedding_ptr = if embed_on_host {
             None
+        } else if embed_is_int8row {
+            let (buf, bytes) =
+                upload_v2_int8row_embedding_bf16(driver, context, &pack, &embedding_name)?;
+            let ptr = buf.as_raw();
+            extra_bufs.push(buf);
+            extra_vram += bytes;
+            Some(ptr)
         } else {
             Some(arena.exact_ptr(&embedding_name)?)
         };
@@ -735,12 +764,7 @@ impl<'a> FitqVramWeights<'a> {
                 )
             })?;
 
-        let mut extra_bufs = Vec::new();
-        let mut extra_vram = 0u64;
-        let head_meta = pack
-            .tensor(&head_name)
-            .ok_or_else(|| format!("FITQ2 LM-head 텐서 누락: {head_name}"))?;
-        let (lm_head, lm_head_bf16, lm_head_bf16_rows) = if muse_v2_head_is_exact_bf16(&head_meta.storage, &head_meta.shape) {
+        let (lm_head, lm_head_bf16, lm_head_bf16_rows) = if head_is_exact_bf16 {
             // exact BF16 head: cuBLAS BF16 GEMM(FP32 누산)으로 실행, 로짓 stride는 MUSE_VOCAB_SIZE(ldc) 유지.
             let ptr = arena.exact_ptr(&head_name)?;
             let k = u32::try_from(head_meta.shape[1]).map_err(|_| "FITQ2 LM-head K u32 초과".to_string())?;
@@ -757,7 +781,12 @@ impl<'a> FitqVramWeights<'a> {
             };
             (binding, ptr, rows)
         } else {
-            let mut head_v2 = arena.proj_binding(&head_name)?;
+            let mut head_v2 = if head_needs_pad {
+                // 아레나 중복 적재(1.34 GiB)를 피하기 위해 메타+sign_in만 조합 후 pad_v2_lm_head로 1회 업로드.
+                build_unloaded_v2_head_binding(&pack, &arena, &head_name)?
+            } else {
+                arena.proj_binding(&head_name)?
+            };
             if head_v2.rot_out != 1 {
                 return Err(format!(
                     "FITQ2 Muse LM-head는 rot_out=1만 지원(실제 {})",
@@ -965,6 +994,191 @@ pub fn muse_v2_head_is_exact_bf16(storage: &Fitq2Storage, shape: &[u64]) -> bool
         && shape[0] >= 1
         && shape[0] <= MUSE_VOCAB_SIZE
         && shape[1] % 8 == 0
+}
+
+/// `int8row` 행 청크(`u8 [rows, cols]` + `scale F16 [rows]`)를 `FORMAT.md:80` 수식
+/// `w = fp32(scale[r]) * fp32(u[r, c] - 128)`으로 BF16 little-endian 바이트에 디코드한다.
+fn decode_int8row_to_bf16_chunk(
+    u8_rows: &[u8],
+    scales_f16: &[u8],
+    cols: usize,
+    out_bf16: &mut [u8],
+) -> Result<(), String> {
+    if cols == 0 || u8_rows.len() % cols != 0 {
+        return Err(format!(
+            "FITQ2 int8row 청크 크기 오류: len={}, cols={cols}",
+            u8_rows.len()
+        ));
+    }
+    let rows = u8_rows.len() / cols;
+    if scales_f16.len() != rows * 2 || out_bf16.len() != rows * cols * 2 {
+        return Err(format!(
+            "FITQ2 int8row 버퍼 길이 불일치: rows={rows}, cols={cols}, scale={}, out={}",
+            scales_f16.len(),
+            out_bf16.len()
+        ));
+    }
+    for r in 0..rows {
+        let s = f16_to_f32(u16::from_le_bytes([scales_f16[2 * r], scales_f16[2 * r + 1]]));
+        let src = &u8_rows[r * cols..(r + 1) * cols];
+        let dst = &mut out_bf16[r * cols * 2..(r + 1) * cols * 2];
+        for (c, &u) in src.iter().enumerate() {
+            let bf = f32_to_bf16_bits(s * ((u as i32 - 128) as f32)).to_le_bytes();
+            dst[2 * c] = bf[0];
+            dst[2 * c + 1] = bf[1];
+        }
+    }
+    Ok(())
+}
+
+/// FITQ 2.0 `int8row` 임베딩을 로드 시 호스트에서 1회 청크 스트리밍 BF16 디코드해 VRAM에 적재한다.
+/// (24GB 풀속도 티어에서 CUDA Graph를 100% 유지하면서 커널 변경 없이 임베딩 룩업을 지원한다.)
+fn upload_v2_int8row_embedding_bf16<'a>(
+    driver: &'a CudaDriver,
+    context: CUcontext,
+    pack: &Fitq2Pack,
+    embedding_name: &str,
+) -> Result<(DeviceBuf<'a>, u64), String> {
+    let meta = pack
+        .tensor(embedding_name)
+        .ok_or_else(|| format!("FITQ2 임베딩 텐서 누락: {embedding_name}"))?;
+    if !matches!(meta.storage, Fitq2Storage::Int8Row) || meta.shape.len() != 2 {
+        return Err(format!(
+            "FITQ2 {embedding_name}: 2D int8row 임베딩이 아님({:?}, {:?})",
+            meta.storage, meta.shape
+        ));
+    }
+    let rows = usize::try_from(meta.shape[0])
+        .map_err(|_| format!("FITQ2 {embedding_name}: rows 범위 초과"))?;
+    let cols = usize::try_from(meta.shape[1])
+        .map_err(|_| format!("FITQ2 {embedding_name}: cols 범위 초과"))?;
+    let u8_all = pack
+        .part_bytes(embedding_name, "u8")
+        .map_err(|e| format!("FITQ2 {embedding_name}.u8 조회 실패: {e}"))?;
+    let scale_all = pack
+        .part_bytes(embedding_name, "scale")
+        .map_err(|e| format!("FITQ2 {embedding_name}.scale 조회 실패: {e}"))?;
+    if u8_all.len() != rows * cols || scale_all.len() != rows * 2 {
+        return Err(format!(
+            "FITQ2 {embedding_name}: int8row 파트 크기 불일치(u8={}, scale={}, rows={rows}, cols={cols})",
+            u8_all.len(),
+            scale_all.len()
+        ));
+    }
+    let total_bytes = rows
+        .checked_mul(cols)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| format!("FITQ2 {embedding_name}: BF16 VRAM 크기 오버플로"))?;
+
+    driver
+        .ctx_set_current(context)
+        .map_err(|e| format!("FITQ2 int8row 임베딩 컨텍스트 설정 실패: {e}"))?;
+    let stream = driver
+        .stream_create(CU_STREAM_NON_BLOCKING)
+        .map_err(|e| format!("FITQ2 int8row 임베딩 스트림 생성 실패: {e}"))?;
+    let dev = driver
+        .mem_alloc(total_bytes)
+        .map_err(|e| format!("FITQ2 int8row 임베딩 BF16 VRAM 할당 실패({total_bytes}B): {e}"))?;
+
+    const CHUNK_ROWS: usize = 4096;
+    let mut stage = vec![0u8; CHUNK_ROWS.min(rows) * cols * 2];
+    let mut row0 = 0usize;
+    while row0 < rows {
+        let take = CHUNK_ROWS.min(rows - row0);
+        let out_slice = &mut stage[..take * cols * 2];
+        decode_int8row_to_bf16_chunk(
+            &u8_all[row0 * cols..(row0 + take) * cols],
+            &scale_all[row0 * 2..(row0 + take) * 2],
+            cols,
+            out_slice,
+        )?;
+        let dst_off = (row0 * cols * 2) as u64;
+        driver
+            .memcpy_h2d_async_at(dev.as_raw() + dst_off, out_slice, &stream)
+            .map_err(|e| format!("FITQ2 int8row 임베딩 H2D 실패(row={row0}): {e}"))?;
+        stream
+            .synchronize()
+            .map_err(|e| format!("FITQ2 int8row 임베딩 동기화 실패(row={row0}): {e}"))?;
+        row0 += take;
+    }
+    Ok((dev, total_bytes as u64))
+}
+
+/// 아레나에서 제외한 패딩 대상 `lm_head`의 초기 [`Fitq2ProjBinding`] 메타와 `sign_in` 주소를 조립한다.
+fn build_unloaded_v2_head_binding(
+    pack: &Fitq2Pack,
+    arena: &Fitq2GpuArena<'_>,
+    head_name: &str,
+) -> Result<Fitq2ProjBinding, String> {
+    let meta = pack
+        .tensor(head_name)
+        .ok_or_else(|| format!("FITQ2 LM-head 텐서 누락: {head_name}"))?;
+    if meta.shape.len() != 2 {
+        return Err(format!(
+            "FITQ2 LM-head shape 랭크 오류({head_name}): {:?}",
+            meta.shape
+        ));
+    }
+    let n = u32::try_from(meta.shape[0]).map_err(|_| format!("{head_name}: N u32 초과"))?;
+    let k = u32::try_from(meta.shape[1]).map_err(|_| format!("{head_name}: K u32 초과"))?;
+    let (code_id, unit, centre_s8, rot_in, rot_out, sign_in_name) = match &meta.storage {
+        Fitq2Storage::Packed {
+            code,
+            rot_in,
+            rot_out,
+            sign_in,
+            unit,
+            ..
+        } => (
+            code.code_id(),
+            *unit,
+            code.centre_s8(),
+            u32::try_from(*rot_in).map_err(|_| format!("{head_name}: rot_in 초과"))?,
+            u32::try_from(*rot_out).map_err(|_| format!("{head_name}: rot_out 초과"))?,
+            sign_in.as_deref(),
+        ),
+        Fitq2Storage::Plain8 {
+            rot_in,
+            rot_out,
+            sign_in,
+        } => (
+            FQ2_CODE_PLAIN8,
+            1.0f32,
+            0.0f32,
+            u32::try_from(*rot_in).map_err(|_| format!("{head_name}: rot_in 초과"))?,
+            u32::try_from(*rot_out).map_err(|_| format!("{head_name}: rot_out 초과"))?,
+            sign_in.as_deref(),
+        ),
+        other => {
+            return Err(format!(
+                "FITQ2 {head_name}: 선형(packed/plain8) 텐서가 아님({other:?})"
+            ));
+        }
+    };
+    let sign_in = if rot_in > 1 {
+        let sname = sign_in_name
+            .ok_or_else(|| format!("FITQ2 {head_name}: rot_in>1인데 sign_in 누락"))?;
+        arena
+            .tensor_part_ptr(sname, "bits")
+            .ok_or_else(|| format!("FITQ2 {head_name}의 입력 부호 {sname}.bits 주소 누락"))?
+    } else {
+        0
+    };
+    let a8_block_size = resolve_a8_block_size(pack.manifest().a8_block_size, rot_in, k);
+    Ok(Fitq2ProjBinding {
+        streams: 0,
+        s_row: 0,
+        out_signs: 0,
+        sign_in,
+        n,
+        k,
+        code_id,
+        unit,
+        centre_s8,
+        rot_in,
+        rot_out,
+        a8_block_size,
+    })
 }
 
 /// FITQ 2.0 LM-head의 행 수를 `target_n`(예: `202,048 → 202,112`)으로 제로 패딩 업로드한다.
@@ -2387,5 +2601,24 @@ mod muse_fitq2_k6_tests {
         ] {
             assert!(!is_muse_vision_tensor(name), "{name}");
         }
+    }
+
+    #[test]
+    fn int8row_embedding_bf16_decode_matches_format_spec() {
+        // scale[0] = 0.5 (F16 0x3800), scale[1] = 2.0 (F16 0x4000)
+        let scales: Vec<u8> = [0x3800u16, 0x4000u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        // row 0: [0, 128, 255] -> [-64.0, 0.0, +63.5]
+        // row 1: [127, 129, 255] -> [-2.0, +2.0, +254.0]
+        let u8s = [0u8, 128, 255, 127, 129, 255];
+        let mut out = vec![0u8; 6 * 2];
+        super::decode_int8row_to_bf16_chunk(&u8s, &scales, 3, &mut out).unwrap();
+        let got: Vec<f32> = out
+            .chunks_exact(2)
+            .map(|c| crate::ops_ref::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(got, vec![-64.0, 0.0, 63.5, -2.0, 2.0, 254.0]);
     }
 }
