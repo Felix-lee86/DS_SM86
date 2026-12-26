@@ -613,7 +613,7 @@ impl<'d> Fitq2Kernels<'d> {
         ];
         let cfg1 = Fitq2LaunchConfig {
             grid: [proj.n / 128, s, m],
-            block: [1024, 1, 1],
+            block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
         self.launch(SYM_GEMV_SPLITK_PARTIAL, cfg1, stream, &mut p1)?;

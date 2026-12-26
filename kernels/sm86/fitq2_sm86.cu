@@ -201,32 +201,46 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_gemv_f32_kernel(
               y+m*N,N,K,code_id,unit,rot_out);
 }
 
-// split-K GEMV(디코드 M<=2, N%128==0): 저-N/장-K 투영의 SM 미점유를 없앤다.
-// grid(N/128, S, M), block(1024). part[(m*S+s)*N + r] = K 청크 s의 부분합(rows·unit·역회전 전).
-extern "C" __global__ void __launch_bounds__(1024) fitq2_gemv_splitk_partial_kernel(
-    const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
-    u32 N, u32 K, u32 M, u32 code_id, u32 S) {
-    using namespace fq2;
-    u32 t = threadIdx.x, s = blockIdx.y, m = blockIdx.z;
-    if (m >= M) return;
-    u32 r = blockIdx.x*128 + (t >> 3);
+namespace fq2 {
+// split-K GEMV 본문(코드 C는 컴파일타임). 한 스레드 = 한 출력 행이 128-K 블록의 8개 kb 타일을 모두 읽는다.
+// 워프 32레인 = 연속 32행 = 같은 kb의 인접 input_major 타일 2개(연속 구간)라 로드가 병합된다
+// (이전: 8레인이 서로 다른 kb로 N/16 타일 간격 점프 + 루프 내 런타임 코드 switch, POSTMORTEM C1·C2).
+// 블록 안 정수 내적은 순서와 무관하게 정확하므로 같은 S에서 이전 커널과 비트 동일하다.
+template<int C>
+FQ2_INLINE void splitk_body(const void* streams, const int8_t* a, const float* scales, const int* sums,
+                            float* part, u32 N, u32 K, u32 S) {
+    u32 s = blockIdx.y, m = blockIdx.z;
+    u32 r = blockIdx.x*128 + threadIdx.x;
     u32 nb = K/128, per = (nb + S - 1)/S, b0 = s*per, b1 = min(nb, b0 + per);
     a += size_t(m)*K; scales += size_t(m)*nb; sums += size_t(m)*nb;
-    float centre = fq2_centre_s8(code_id), v = 0;
-#pragma unroll 2
+    const int4* x4 = reinterpret_cast<const int4*>(a);
+    constexpr float centre = fq2_centre_s8(C);
+    float v = 0;
+#pragma unroll 1
     for (u32 b = b0; b < b1; ++b) {
-        u32 kb = 8*b + (t & 7);
-        uint4 w = load_row(streams,N,K,r,kb,code_id);
-        int4 x = reinterpret_cast<const int4*>(a)[kb];
-        int dot = __dp4a(int(w.x),x.x,0);
-        dot = __dp4a(int(w.y),x.y,dot);
-        dot = __dp4a(int(w.z),x.z,dot);
-        dot = __dp4a(int(w.w),x.w,dot);
+        int dot = 0;
 #pragma unroll
-        for (int d = 4; d; d >>= 1) dot += __shfl_down_sync(full,dot,d,8);
+        for (u32 j = 0; j < 8; ++j) {
+            uint4 w = load_row_t<C>(streams,N,K,r,8*b+j);
+            int4 x = x4[8*b+j];
+            dot = __dp4a(int(w.x),x.x,dot);
+            dot = __dp4a(int(w.y),x.y,dot);
+            dot = __dp4a(int(w.z),x.z,dot);
+            dot = __dp4a(int(w.w),x.w,dot);
+        }
         v = accumulate(v,dot,scales[b],centre,sums[b]);
     }
-    if (!(t & 7)) part[(size_t(m)*S + s)*N + r] = v;
+    part[(size_t(m)*S + s)*N + r] = v;
+}
+} // namespace fq2
+
+// split-K GEMV(디코드 M<=2, N%128==0): 저-N/장-K 투영의 SM 미점유를 없앤다.
+// grid(N/128, S, M), block(128). part[(m*S+s)*N + r] = K 청크 s의 부분합(rows·unit·역회전 전).
+extern "C" __global__ void __launch_bounds__(128) fitq2_gemv_splitk_partial_kernel(
+    const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
+    u32 N, u32 K, u32 M, u32 code_id, u32 S) {
+    if (blockIdx.z >= M) return;
+    FQ2_DISPATCH(code_id, fq2::splitk_body, streams,a,scales,sums,part,N,K,S);
 }
 
 // grid(N/128, M), block(128): S개 부분합 합산 → ×rows·unit → (rot_out=128) 역회전.

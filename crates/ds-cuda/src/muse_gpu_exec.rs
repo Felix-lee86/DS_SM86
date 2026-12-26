@@ -258,10 +258,19 @@ fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
     prefill.max(small) * 4 + 256
 }
 
-/// FITQ2 split-K 워크스페이스(최대 S·M·N·4 = 2·2·19968·4 ≈ 320 KB, 여유 1 MiB).
+/// FITQ2 split-K 워크스페이스(S·M·N·4, 부족하면 호출자가 기존 경로로 폴백).
 const FITQ2_SPLITK_WS_BYTES: usize = 1 << 20;
-/// split-K 목표 CTA 수(RTX 3090 82 SM × 2).
-const FITQ2_SPLITK_TARGET_CTAS: u32 = 164;
+/// split-K 목표 CTA 수(RTX 3090 82 SM × 8, CTA=128스레드·행당 1스레드). `DS_FITQ2_SPLITK_CTAS`로 A/B.
+fn fitq2_splitk_target_ctas() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DS_FITQ2_SPLITK_CTAS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(656)
+    })
+}
 
 /// FITQ2 프리필 Dense 언팩 버퍼: Muse 최대 투영(gate/up/down) 19968 × 6656 B ≈ 127 MiB.
 const FITQ2_PF_WBUF_BYTES: usize = MUSE_INTERMEDIATE_SIZE as usize * MUSE_HIDDEN_SIZE as usize;
@@ -3352,7 +3361,7 @@ impl<'a> MuseGpuSession<'a> {
                         rows,
                         ws.as_raw(),
                         ws.len(),
-                        FITQ2_SPLITK_TARGET_CTAS,
+                        fitq2_splitk_target_ctas(),
                     )
                     .map_err(MuseExecError::InvalidConfig)?
                 {
