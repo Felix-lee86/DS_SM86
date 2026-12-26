@@ -55,14 +55,20 @@ pub struct Tokenizer {
     char_to_id: HashMap<char, u32>,
     /// 모든 `added_tokens`가 `"<|"`로 시작하는지 여부(O(N) 고속 스캔 최적화).
     added_all_angle: bool,
+    /// 모든 `added_tokens`가 `'<'`로 시작하는지 여부(O(N) 고속 스캔 최적화).
+    added_all_lt: bool,
     byte_level: bool,
     muse_pattern: Option<regex::Regex>,
     pre_kind: PreTokenizerKind,
     qwen4_pattern: Option<regex::Regex>,
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
+    /// `tiktoken.model` 네이티브 직로드 시 원시 바이트 → rank(토큰 ID) 테이블.
+    tiktoken_ranks: Option<HashMap<Vec<u8>, u32>>,
+    /// `tiktoken.model` 네이티브 직로드 시 토큰 ID → 원시 바이트 테이블.
+    tiktoken_bytes: Option<Vec<Option<Vec<u8>>>>,
     unk_token: Option<u32>,
-    /// 설정(`special_ids`)에 등록된 EOS 토큰 ID.
+    /// 설정(`special_ids` / `eos_token`)에 등록된 EOS 토큰 ID.
     eos_id: Option<u32>,
 }
 
@@ -104,7 +110,12 @@ impl Tokenizer {
             self.id_to_token.resize(vocab_size, None);
         }
         for id in 0..vocab_size {
-            if self.id_to_token[id].is_some() {
+            let has_tiktoken = self
+                .tiktoken_bytes
+                .as_ref()
+                .and_then(|t| t.get(id))
+                .is_some_and(Option::is_some);
+            if self.id_to_token[id].is_some() || has_tiktoken {
                 continue;
             }
             let content = format!("<|reserved_token_{id}|>");
@@ -118,7 +129,237 @@ impl Tokenizer {
             .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         self.added_all_angle = !self.added_tokens.is_empty()
             && self.added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+        self.added_all_lt = !self.added_tokens.is_empty()
+            && self.added_tokens.iter().all(|(s, _)| s.starts_with('<'));
         Ok(())
+    }
+
+    /// `tiktoken.model`(+ `tokenizer_config.json`, `config.json`) 디렉터리에서
+    /// 외부 크레이트 없이 네이티브로 로드한다.
+    pub fn from_tiktoken_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let model_path = dir.join("tiktoken.model");
+        Self::from_tiktoken_file_in_dir(&model_path, dir)
+    }
+
+    /// `tiktoken.model` 파일 경로에서 직접 로드한다(같은 디렉터리의
+    /// `tokenizer_config.json`/`config.json`을 함께 읽는다).
+    pub fn from_tiktoken_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::from_tiktoken_file_in_dir(path, dir)
+    }
+
+    fn from_tiktoken_file_in_dir(model_path: &Path, dir: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(model_path).map_err(|e| {
+            tok_err(format!("failed to read {}: {e}", model_path.display()))
+        })?;
+        let mut tiktoken_ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(262_144);
+        let mut tiktoken_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(262_144);
+        for (line_no, line) in raw.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_ascii_whitespace();
+            let Some(b64) = parts.next() else {
+                continue;
+            };
+            let Some(rank_str) = parts.next() else {
+                return Err(tok_err(format!(
+                    "{} line {} missing rank",
+                    model_path.display(),
+                    line_no + 1
+                )));
+            };
+            if parts.next().is_some() {
+                return Err(tok_err(format!(
+                    "{} line {} has unexpected extra fields",
+                    model_path.display(),
+                    line_no + 1
+                )));
+            }
+            let bytes = decode_base64(b64).map_err(|e| {
+                tok_err(format!(
+                    "{} line {} invalid base64: {e}",
+                    model_path.display(),
+                    line_no + 1
+                ))
+            })?;
+            let rank: u32 = rank_str.parse().map_err(|e| {
+                tok_err(format!(
+                    "{} line {} invalid rank '{rank_str}': {e}",
+                    model_path.display(),
+                    line_no + 1
+                ))
+            })?;
+            let idx = rank as usize;
+            if tiktoken_bytes.len() <= idx {
+                tiktoken_bytes.resize(idx + 1, None);
+            }
+            if tiktoken_bytes[idx].is_some() {
+                return Err(tok_err(format!(
+                    "{} line {} duplicate rank {rank}",
+                    model_path.display(),
+                    line_no + 1
+                )));
+            }
+            tiktoken_bytes[idx] = Some(bytes.clone());
+            if tiktoken_ranks.insert(bytes, rank).is_some() {
+                return Err(tok_err(format!(
+                    "{} line {} duplicate token bytes for rank {rank}",
+                    model_path.display(),
+                    line_no + 1
+                )));
+            }
+        }
+        if tiktoken_ranks.is_empty() {
+            return Err(tok_err(format!("{} is empty", model_path.display())));
+        }
+        let num_base_tokens = tiktoken_ranks.len();
+
+        let mut id_to_token: Vec<Option<String>> = vec![None; tiktoken_bytes.len()];
+        let mut added_tokens: Vec<(String, u32)> = Vec::new();
+        let mut special_ids: HashSet<u32> = HashSet::new();
+        let mut literal_ids: HashSet<u32> = HashSet::new();
+        let mut pre_kind = PreTokenizerKind::Default;
+        let mut qwen4_pattern = None;
+        let mut muse_pattern = None;
+        let mut eos_token_str: Option<String> = None;
+        let mut unk_token_str: Option<String> = None;
+        let mut is_qwen4_class = false;
+
+        let tok_cfg_path = dir.join("tokenizer_config.json");
+        if tok_cfg_path.is_file() {
+            let cfg_text = std::fs::read_to_string(&tok_cfg_path).map_err(|e| {
+                tok_err(format!("failed to read {}: {e}", tok_cfg_path.display()))
+            })?;
+            let cfg: Value = serde_json::from_str(&cfg_text).map_err(|e| {
+                tok_err(format!("invalid {}: {e}", tok_cfg_path.display()))
+            })?;
+
+            if let Some(decoder_map) = cfg.get("added_tokens_decoder").and_then(Value::as_object) {
+                for (id_key, entry) in decoder_map {
+                    let id: u32 = id_key.parse().map_err(|e| {
+                        tok_err(format!(
+                            "added_tokens_decoder key '{id_key}' is not u32: {e}"
+                        ))
+                    })?;
+                    let content = entry
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            tok_err(format!(
+                                "added_tokens_decoder[{id_key}] missing string 'content'"
+                            ))
+                        })?;
+                    if content.is_empty() {
+                        return Err(tok_err(format!(
+                            "added_tokens_decoder[{id_key}] content must not be empty"
+                        )));
+                    }
+                    let special = entry
+                        .get("special")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let idx = id as usize;
+                    if id_to_token.len() <= idx {
+                        id_to_token.resize(idx + 1, None);
+                    }
+                    id_to_token[idx] = Some(content.to_string());
+                    literal_ids.insert(id);
+                    if special {
+                        special_ids.insert(id);
+                    }
+                    added_tokens.push((content.to_string(), id));
+                }
+            }
+
+            eos_token_str = extract_config_token_str(cfg.get("eos_token"));
+            unk_token_str = extract_config_token_str(cfg.get("unk_token"));
+
+            let pre_regex = cfg.get("pretokenize_regex").and_then(Value::as_str);
+            let tok_class = cfg.get("tokenizer_class").and_then(Value::as_str);
+            is_qwen4_class = tok_class.is_some_and(|c| c.contains("Qwen4"));
+            if pre_regex == Some(QWEN4_SPLIT_PATTERN) || is_qwen4_class {
+                let pattern = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})"))
+                    .map_err(|e| tok_err(format!("Qwen4 사전 토큰화 패턴 오류: {e}")))?;
+                pre_kind = PreTokenizerKind::Qwen4;
+                qwen4_pattern = Some(pattern);
+            } else if let Some(pat) = pre_regex {
+                let compiled = if pat.contains(r"\s+(?!\S)|\s+") {
+                    regex::Regex::new(&format!(
+                        "^(?:{})",
+                        pat.replace(r"\s+(?!\S)|\s+", r"\s+")
+                    ))
+                } else {
+                    regex::Regex::new(&format!("^(?:{pat})"))
+                }
+                .map_err(|e| tok_err(format!("tiktoken 사전 토큰화 패턴 오류: {e}")))?;
+                muse_pattern = Some(compiled);
+            }
+        }
+
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let added_all_angle = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+        let added_all_lt = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
+
+        let lookup_tok = |name: &str| -> Option<u32> {
+            added_tokens
+                .iter()
+                .find_map(|(content, id)| (content == name).then_some(*id))
+                .or_else(|| tiktoken_ranks.get(name.as_bytes()).copied())
+        };
+        let eos_id = eos_token_str.as_deref().and_then(lookup_tok);
+        let unk_token = unk_token_str.as_deref().and_then(lookup_tok);
+
+        let mut tok = Self {
+            vocab: HashMap::new(),
+            id_to_token,
+            special_ids,
+            literal_ids,
+            added_tokens,
+            merge_ranks: HashMap::new(),
+            pair_merges: HashMap::new(),
+            char_to_id: HashMap::new(),
+            added_all_angle,
+            added_all_lt,
+            byte_level: true,
+            muse_pattern,
+            pre_kind,
+            qwen4_pattern,
+            byte_encoder: Vec::new(),
+            byte_decoder: HashMap::new(),
+            tiktoken_ranks: Some(tiktoken_ranks),
+            tiktoken_bytes: Some(tiktoken_bytes),
+            unk_token,
+            eos_id,
+        };
+
+        if tok.pre_kind == PreTokenizerKind::Qwen4 {
+            let cfg_path = dir.join("config.json");
+            let vocab_size = if let Ok(cfg_text) = std::fs::read_to_string(&cfg_path) {
+                let cfg: Value = serde_json::from_str(&cfg_text).map_err(|e| {
+                    tok_err(format!("invalid {}: {e}", cfg_path.display()))
+                })?;
+                cfg.get("text_config")
+                    .and_then(|t| t.get("vocab_size"))
+                    .or_else(|| cfg.get("vocab_size"))
+                    .and_then(Value::as_u64)
+            } else if is_qwen4_class && num_base_tokens == 248_044 {
+                // Qwen4Tokenizer 기본 예약 슬롯: 248044 + 276 = 248320.
+                Some(248_320)
+            } else {
+                None
+            };
+            if let Some(vocab_size) = vocab_size {
+                tok.register_reserved_tokens(vocab_size)?;
+            }
+        }
+
+        Ok(tok)
     }
 
     /// `tokenizer.json` 문자열에서 로드한다.
@@ -236,6 +477,8 @@ impl Tokenizer {
         let (pair_merges, char_to_id) = build_fast_bpe_tables(&vocab, &merge_ranks);
         let added_all_angle = !added_tokens.is_empty()
             && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+        let added_all_lt = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
 
         let (pre_kind, qwen4_pattern) =
             if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
@@ -262,12 +505,15 @@ impl Tokenizer {
             pair_merges,
             char_to_id,
             added_all_angle,
+            added_all_lt,
             byte_level,
             muse_pattern,
             pre_kind,
             qwen4_pattern,
             byte_encoder,
             byte_decoder,
+            tiktoken_ranks: None,
+            tiktoken_bytes: None,
             unk_token,
             eos_id: None,
         })
@@ -391,6 +637,8 @@ impl Tokenizer {
         let (pair_merges, char_to_id) = build_fast_bpe_tables(&vocab, &merge_ranks);
         let added_all_angle = !added_tokens.is_empty()
             && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
+        let added_all_lt = !added_tokens.is_empty()
+            && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
 
         Ok(Self {
             vocab,
@@ -402,12 +650,15 @@ impl Tokenizer {
             pair_merges,
             char_to_id,
             added_all_angle,
+            added_all_lt,
             byte_level,
             muse_pattern,
             pre_kind: PreTokenizerKind::Default,
             qwen4_pattern: None,
             byte_encoder,
             byte_decoder,
+            tiktoken_ranks: None,
+            tiktoken_bytes: None,
             unk_token: None,
             eos_id,
         })
@@ -420,11 +671,19 @@ impl Tokenizer {
 
     /// 토큰 문자열에 해당하는 정수 ID를 찾는다.
     pub fn token_id(&self, token: &str) -> Option<u32> {
-        self.vocab.get(token).copied().or_else(|| {
-            self.added_tokens
-                .iter()
-                .find_map(|(content, id)| (content == token).then_some(*id))
-        })
+        self.vocab
+            .get(token)
+            .copied()
+            .or_else(|| {
+                self.added_tokens
+                    .iter()
+                    .find_map(|(content, id)| (content == token).then_some(*id))
+            })
+            .or_else(|| {
+                self.tiktoken_ranks
+                    .as_ref()
+                    .and_then(|ranks| ranks.get(token.as_bytes()).copied())
+            })
     }
 
     /// 사전 토큰화 종류(Qwen4 Split 패턴 검출 여부).
@@ -466,8 +725,8 @@ impl Tokenizer {
             }
         } else {
             while i < text.len() {
-                if self.pre_kind == PreTokenizerKind::Qwen4 {
-                    // Qwen4 added token은 모두 '<'로 시작하므로 다음 '<'까지 건너뛴다.
+                if self.added_all_lt {
+                    // added token이 모두 '<'로 시작하므로 다음 '<'까지 건너뛴다.
                     match text[i..].find('<') {
                         Some(rel) => i += rel,
                         None => break,
@@ -513,6 +772,33 @@ impl Tokenizer {
         piece_cache: &mut HashMap<&'a str, (usize, usize)>,
     ) -> Result<()> {
         if segment.is_empty() {
+            return Ok(());
+        }
+        if let Some(ranks) = self.tiktoken_ranks.as_ref() {
+            let pieces = match (&self.muse_pattern, &self.qwen4_pattern) {
+                (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
+                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                (None, None) => pretokenize(segment),
+            };
+            let mut parts_scratch = Vec::new();
+            for piece in pieces {
+                if let Some(&(start, end)) = piece_cache.get(piece) {
+                    out.extend_from_within(start..end);
+                    continue;
+                }
+                let out_start = out.len();
+                tiktoken_bpe_encode(
+                    piece.as_bytes(),
+                    ranks,
+                    self.unk_token,
+                    &mut parts_scratch,
+                    out,
+                )?;
+                let out_end = out.len();
+                if piece_cache.len() < 65_536 {
+                    piece_cache.insert(piece, (out_start, out_end));
+                }
+            }
             return Ok(());
         }
         if self.byte_level {
@@ -663,35 +949,188 @@ impl Tokenizer {
     /// 단일 토큰 ID를 원시 바이트열로 변환한다. 스킵 대상이면 `None`.
     pub fn token_bytes(&self, id: u32, skip_special_tokens: bool) -> Result<Option<Vec<u8>>> {
         let idx = id as usize;
-        let content = self
-            .id_to_token
-            .get(idx)
-            .and_then(|t| t.as_ref())
-            .ok_or_else(|| tok_err(format!("unknown token id {id}")))?;
         if skip_special_tokens && self.special_ids.contains(&id) {
+            let exists = self.id_to_token.get(idx).is_some_and(Option::is_some)
+                || self
+                    .tiktoken_bytes
+                    .as_ref()
+                    .and_then(|t| t.get(idx))
+                    .is_some_and(Option::is_some);
+            if !exists {
+                return Err(tok_err(format!("unknown token id {id}")));
+            }
             return Ok(None);
         }
-        if self.literal_ids.contains(&id) {
+        if let Some(content) = self.id_to_token.get(idx).and_then(|t| t.as_ref()) {
+            if self.literal_ids.contains(&id) {
+                return Ok(Some(content.as_bytes().to_vec()));
+            }
+            if self.byte_level {
+                let mut bytes = Vec::with_capacity(content.len());
+                for ch in content.chars() {
+                    let b = self.byte_decoder.get(&ch).ok_or_else(|| {
+                        tok_err(format!("token id {id} contains non-byte-level char '{ch}'"))
+                    })?;
+                    bytes.push(*b);
+                }
+                return Ok(Some(bytes));
+            }
             return Ok(Some(content.as_bytes().to_vec()));
         }
-        if self.byte_level {
-            let mut bytes = Vec::with_capacity(content.len());
-            for ch in content.chars() {
-                let b = self.byte_decoder.get(&ch).ok_or_else(|| {
-                    tok_err(format!("token id {id} contains non-byte-level char '{ch}'"))
-                })?;
-                bytes.push(*b);
-            }
-            Ok(Some(bytes))
-        } else {
-            Ok(Some(content.as_bytes().to_vec()))
+        if let Some(raw) = self
+            .tiktoken_bytes
+            .as_ref()
+            .and_then(|t| t.get(idx))
+            .and_then(|b| b.as_ref())
+        {
+            return Ok(Some(raw.clone()));
         }
+        Err(tok_err(format!("unknown token id {id}")))
     }
 
     /// 증분 스트리밍 디코더를 생성한다.
     pub fn stream_decoder(&self, skip_special_tokens: bool) -> TokenStreamDecoder<'_> {
         TokenStreamDecoder::new(self, skip_special_tokens)
     }
+}
+
+/// `tokenizer_config.json`의 토큰 필드(문자열 또는 `{"content": ...}` 객체)에서 문자열을 추출한다.
+fn extract_config_token_str(value: Option<&Value>) -> Option<String> {
+    let v = value?;
+    if let Some(s) = v.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    v.get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 표준 Base64(RFC 4648) 문자열을 외부 크레이트 없이 원시 바이트열로 디코딩한다.
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(tok_err(format!("base64 length {} is invalid", bytes.len())));
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0]).ok_or_else(|| tok_err("invalid base64 char"))?;
+        let b = val(chunk[1]).ok_or_else(|| tok_err("invalid base64 char"))?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err(tok_err("base64 padding before end"));
+        }
+        if pad2 && !pad3 {
+            return Err(tok_err("invalid base64 padding"));
+        }
+        if pad2 {
+            out.push((a << 2) | (b >> 4));
+        } else if pad3 {
+            let c = val(chunk[2]).ok_or_else(|| tok_err("invalid base64 char"))?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2]).ok_or_else(|| tok_err("invalid base64 char"))?;
+            let d = val(chunk[3]).ok_or_else(|| tok_err("invalid base64 char"))?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+/// `tiktoken` 방식의 rank 기반 byte-pair BPE 인코딩(할당 최소화를 위해 `parts` 버퍼 재사용).
+fn tiktoken_bpe_encode(
+    bytes: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+    unk_token: Option<u32>,
+    parts: &mut Vec<(usize, u32)>,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some(&id) = ranks.get(bytes) {
+        out.push(id);
+        return Ok(());
+    }
+    if bytes.len() == 1 {
+        return match unk_token {
+            Some(unk) => {
+                out.push(unk);
+                Ok(())
+            }
+            None => Err(tok_err(format!(
+                "tiktoken byte 0x{:02x} not found in vocab",
+                bytes[0]
+            ))),
+        };
+    }
+
+    parts.clear();
+    parts.reserve(bytes.len() + 1);
+    for i in 0..bytes.len() - 1 {
+        let rank = ranks.get(&bytes[i..i + 2]).copied().unwrap_or(u32::MAX);
+        parts.push((i, rank));
+    }
+    parts.push((bytes.len() - 1, u32::MAX));
+    parts.push((bytes.len(), u32::MAX));
+
+    while parts.len() > 2 {
+        let mut min_rank = u32::MAX;
+        let mut min_idx = 0usize;
+        for (i, &(_, rank)) in parts[..parts.len() - 2].iter().enumerate() {
+            if rank < min_rank {
+                min_rank = rank;
+                min_idx = i;
+            }
+        }
+        if min_rank == u32::MAX {
+            break;
+        }
+        parts.remove(min_idx + 1);
+        parts[min_idx].1 = if min_idx + 2 < parts.len() {
+            let start = parts[min_idx].0;
+            let end = parts[min_idx + 2].0;
+            ranks.get(&bytes[start..end]).copied().unwrap_or(u32::MAX)
+        } else {
+            u32::MAX
+        };
+        if min_idx > 0 {
+            let start = parts[min_idx - 1].0;
+            let end = parts[min_idx + 1].0;
+            parts[min_idx - 1].1 = ranks.get(&bytes[start..end]).copied().unwrap_or(u32::MAX);
+        }
+    }
+
+    for w in parts.windows(2) {
+        let slice = &bytes[w[0].0..w[1].0];
+        match ranks.get(slice) {
+            Some(&id) => out.push(id),
+            None => match unk_token {
+                Some(unk) => out.push(unk),
+                None => {
+                    return Err(tok_err(format!(
+                        "tiktoken slice {slice:?} not found in vocab"
+                    )))
+                }
+            },
+        }
+    }
+    Ok(())
 }
 
 fn collect_vocab(
@@ -2148,5 +2587,214 @@ mod tests {
         assert_eq!(t.decode(&[4], false).unwrap(), "<|reserved_token_4|>");
         assert_eq!(t.decode(&[4], true).unwrap(), "");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn encode_base64_for_test(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn write_synthetic_tiktoken_dir(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut lines = String::new();
+        // 0..255: 단일 바이트 전부 등록
+        for b in 0u8..=255u8 {
+            lines.push_str(&format!("{} {}\n", encode_base64_for_test(&[b]), b));
+        }
+        // 256..: 멀티바이트 병합 토큰 (rank 순으로 병합 우선순위 부여)
+        let extra: [&[u8]; 7] = [
+            b"he",
+            b"ll",
+            b"hell",
+            b"hello",
+            "안녕".as_bytes(),
+            b"  ",
+            b"\n\n",
+        ];
+        for (offset, bytes) in extra.iter().enumerate() {
+            lines.push_str(&format!(
+                "{} {}\n",
+                encode_base64_for_test(bytes),
+                256 + offset
+            ));
+        }
+        std::fs::write(dir.join("tiktoken.model"), lines).unwrap();
+
+        let tok_cfg = json!({
+            "tokenizer_class": "Qwen4Tokenizer",
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "pretokenize_regex": QWEN4_SPLIT_PATTERN,
+            "added_tokens_decoder": {
+                "263": {"content": "<|endoftext|>", "special": true},
+                "264": {"content": "<|im_start|>", "special": true},
+                "265": {"content": "<|im_end|>", "special": true},
+                "266": {"content": "<think>", "special": true},
+                "267": {"content": "</think>", "special": true},
+                "268": {"content": "<tool_call>", "special": true},
+                "269": {"content": "<|vision_start|>", "special": true},
+                "270": {"content": "<|fim_prefix|>", "special": false}
+            }
+        });
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string_pretty(&tok_cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"text_config":{"vocab_size":273}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn base64_디코더는_패딩과_오류를_정확히_처리한다() {
+        assert_eq!(decode_base64("IQ==").unwrap(), b"!");
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("7JWI64WV").unwrap(), "안녕".as_bytes());
+        assert!(decode_base64("").is_err());
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("a=aa").is_err());
+        assert!(decode_base64("@@@@").is_err());
+    }
+
+    #[test]
+    fn from_tiktoken_dir_합성_인코딩_디코딩_특수토큰_스트리밍_호환() {
+        let dir = std::env::temp_dir().join(format!(
+            "ds_tiktoken_synth_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_synthetic_tiktoken_dir(&dir);
+
+        let tok = Tokenizer::from_tiktoken_dir(&dir).expect("from_tiktoken_dir");
+        assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::Qwen4);
+        assert_eq!(tok.eos_id(), Some(265));
+        assert_eq!(tok.token_id("<|im_start|>"), Some(264));
+        assert_eq!(tok.token_id("<|im_end|>"), Some(265));
+        assert_eq!(tok.token_id("<think>"), Some(266));
+        assert_eq!(tok.token_id("<|reserved_token_271|>"), Some(271));
+        assert_eq!(tok.token_id("<|reserved_token_272|>"), Some(272));
+        assert_eq!(tok.token_id("hello"), Some(259));
+
+        // 1) 다단계 병합(he+ll->hell+o->hello) 및 다중 바이트 한국어 + 특수토큰 왕복
+        let sample = "<|im_start|>user\n안녕 hello\n\n<think>ok</think><tool_call><|vision_start|><|fim_prefix|><|reserved_token_271|><|im_end|>";
+        let ids = tok.encode(sample).expect("encode");
+        assert_eq!(ids[0], 264);
+        assert!(ids.contains(&260), "안녕 단일 병합 토큰(260)이 선택되어야 한다: {ids:?}");
+        assert!(ids.contains(&259), "hello 다단계 병합 토큰(259)이 선택되어야 한다: {ids:?}");
+        assert!(ids.contains(&262), "\\n\\n 병합 토큰(262)이 선택되어야 한다: {ids:?}");
+        assert!(ids.contains(&266) && ids.contains(&267) && ids.contains(&268) && ids.contains(&269));
+        assert!(ids.contains(&270) && ids.contains(&271));
+        assert_eq!(*ids.last().unwrap(), 265);
+        assert_eq!(tok.decode(&ids, false).unwrap(), sample);
+        // skip_special=true: special=true는 제거, special=false(<|fim_prefix|>)는 유지
+        let skipped = tok.decode(&ids, true).unwrap();
+        assert_eq!(skipped, "user\n안녕 hello\n\nok<|fim_prefix|>");
+
+        // 2) parse_special=false는 특수 토큰 문자열을 리터럴 BPE로 분해
+        let lit = tok.encode_with_special("<|im_end|>", false).unwrap();
+        assert!(lit.len() > 1 && !lit.contains(&265));
+        assert_eq!(tok.decode(&lit, false).unwrap(), "<|im_end|>");
+
+        // 3) 스트리밍 디코더: 한국어 멀티바이트 + 특수토큰 스킵
+        let kr = "안녕하세요! Python + JSON 테스트 🙂<|im_end|>";
+        let kr_ids = tok.encode(kr).unwrap();
+        let mut sdec = tok.stream_decoder(true);
+        let mut rebuilt = String::new();
+        for id in kr_ids {
+            let chunk = sdec.push_token(id).unwrap();
+            assert!(!chunk.contains(char::REPLACEMENT_CHARACTER));
+            rebuilt.push_str(&chunk);
+        }
+        rebuilt.push_str(&sdec.finish());
+        assert_eq!(rebuilt, "안녕하세요! Python + JSON 테스트 🙂");
+
+        // 4) ChatML stop_token_ids 연동
+        assert_eq!(ChatTemplate::ChatML.stop_token_ids(&tok).unwrap(), vec![265, 263]);
+
+        // 5) 파일 직접 로드(`from_tiktoken_file`)도 동일 동작
+        let tok_file = Tokenizer::from_tiktoken_file(dir.join("tiktoken.model")).unwrap();
+        assert_eq!(tok_file.encode(sample).unwrap(), ids);
+
+        // 6) 잘못된 ID / 손상 파일 에러 검증
+        assert!(tok.token_bytes(999_999, false).is_err());
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("tiktoken.model"), "IQ== 0\nIQ== 0\n").unwrap();
+        assert!(Tokenizer::from_tiktoken_dir(&bad_dir).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn from_tiktoken_dir와_from_file_실모델_0오차_일치_검증() {
+        let Ok(dir) = std::env::var("QWEN4_TIKTOKEN_PARITY_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let tok_json = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer.json");
+        let tok_tik = Tokenizer::from_tiktoken_dir(dir).expect("from_tiktoken_dir");
+
+        assert_eq!(tok_tik.pre_tokenizer_kind(), PreTokenizerKind::Qwen4);
+        assert_eq!(tok_tik.eos_id(), tok_json.token_id("<|im_end|>"));
+
+        let cases: &[(&str, &str)] = &[
+            ("한영혼합", "안녕하세요! RTX 3090에서 FITQ 2.0 3.75bpw 양자화 모델을 테스트합니다. Speed: 120.5 tok/s!"),
+            ("파이썬코드", "def fibonacci(n: int) -> list[int]:\n    a, b = 0, 1\n    res = []\n    for _ in range(n):\n        res.append(a)\n        a, b = b, a + b\n    return res\n"),
+            ("JSON구조", "{\"model\":\"qwen4-35b-a3b\",\"fitq_version\":2,\"metrics\":{\"tps\":98.4,\"vram_mib\":21500,\"ok\":true,\"items\":[\"가\",\"나\",\"다\"]}}"),
+            ("연속줄바꿈공백", "첫 줄\n\n둘째 줄\n\n\n    들여쓰기   4칸\t탭\r\nCRLF\n\n끝"),
+            ("특수토큰채팅", "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\n질문<|im_end|>\n<|im_start|>assistant\n<think>\n생각 중...\n</think>\n답변입니다.<|im_end|>"),
+            ("도구호출토큰", "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"서울\"}}\n</tool_call><tool_response>맑음 22도</tool_response>"),
+            ("비전및FIM토큰", "<|vision_start|><|image_pad|><|vision_end|><|fim_prefix|>fn main() {<|fim_suffix|>}<|fim_middle|>println!(\"hi\");"),
+            ("예약토큰및숫자", "<|reserved_token_248077|> 0123456789 9876543210 don't I've we'll they're <|endoftext|>"),
+            ("이모지다국어", "🚀🔥 한국어 日本語 中文 العربية café naïve résumé クラブ 加拿大 新加坡"),
+            ("긴혼합문장", "Rust의 zero-cost abstraction과 CUDA sm_86 warp-level MMA(m16n8k32)는 메모리 대역폭 병목을 해소한다.\n\n1. A8 block-128 양자화\n2. 4-bit 가중치 패킹\n3. DFlash2 투기적 디코딩"),
+            ("특수문자구두점", "a_b(c, d=[1,2]) -> {x: y}; # !! ?? ... --- === != <= >="),
+            ("빈공백경계", "   앞공백   중간   뒤공백   "),
+        ];
+
+        for &(name, text) in cases {
+            let ids_json = tok_json.encode(text).unwrap();
+            let ids_tik = tok_tik.encode(text).unwrap();
+            assert_eq!(ids_tik, ids_json, "encode 불일치: {name}");
+
+            let ids_json_lit = tok_json.encode_with_special(text, false).unwrap();
+            let ids_tik_lit = tok_tik.encode_with_special(text, false).unwrap();
+            assert_eq!(ids_tik_lit, ids_json_lit, "encode_with_special(false) 불일치: {name}");
+
+            assert_eq!(
+                tok_tik.decode(&ids_tik, false).unwrap(),
+                tok_json.decode(&ids_json, false).unwrap(),
+                "decode(false) 불일치: {name}"
+            );
+            assert_eq!(
+                tok_tik.decode(&ids_tik, true).unwrap(),
+                tok_json.decode(&ids_json, true).unwrap(),
+                "decode(true) 불일치: {name}"
+            );
+        }
     }
 }

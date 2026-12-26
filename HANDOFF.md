@@ -1,28 +1,28 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 C, Stage 3A)
+- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 E)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine` (Stage 1 + Stage 2 + Stage 3A 완료).
-- **완료 (Stage 3A — 트랙 C):**
-  - `crates/ds-cuda/src/fitq2_exec.rs` (`lib.rs` 등록): 임베디드 `"fitq2_sm86"` cubin 7심볼 공용 실행 래퍼(`Fitq2Kernels<'d>`, `quant_a8_b128_{f32,bf16}`, `gemv_f32`, `mma_s8_b128_f32`, `linear_f32`, `unpack_s8`, `b128_epilogue_f32`, `moe_gemv_f32`) 및 순수 런치 계산 함수·단위 테스트.
-  - `crates/ds-models/src/models/mod.rs` + `crates/ds-server/src/main.rs`: `detect_fitq_format` + `Fitq2Manifest::model_type()` 기반 FITQ v1/v2 및 `Qwen4`/`Muse` 100% 자동 분기(`config.json` 폴백 유지), `/health` `"fitq_version": 1 | 2` 노출 및 단위 테스트.
-  - `crates/ds-cuda/src/fitq_weights.rs` + `muse_gpu_exec.rs` + `crates/ds-models/src/engine.rs`: `FitqVramWeights::{load_v2, load_auto}` (`embed_on_host` 시 `Fitq2HostTables` 0-alloc `mmap`), `FitqDrafterWeights::load_v2` (`fq4`/`fq5`/`fq6`/`plain8` + 선택적 `hot_vocab`), `MuseGpuSession` / `DflashGpuState` FITQ 2.0 `Fitq2Kernels` 디스패치 연동(기존 FITQ 1.0 경로 회귀 0).
-- **실기 검증 (RTX 3090, `/tmp/ds86_fitq2_trackc` 정리 완료, GPU0 `370 MiB / 290 W` 클린):**
-  - 16 cubin / 463함수 전원 `spill 0 B` (`fitq2_sm86.cubin` 7커널 `stack 0 / spill 0`).
-  - `CUDA_VISIBLE_DEVICES="" cargo test --workspace` 전수 PASS (491 passed, 0 failed) + `cargo build --release --bin ds-server` 경고 0.
-  - 합성 2층 Muse FITQ 2.0 (`fq4`/`fq3`/`plain8`, block-128 A8) + 1층 DFlash2 (`hot_vocab`) GPU 적재·`Fitq2Kernels` 정합성(`unpack_s8` 0-비트, `M=1/4` 오차 `<1e-3`) PASS.
-  - 기존 FITQ 1.0 `Muse-Glimmer-1.5-30B-FITQ-t4` + `DFlash2-FITQ-t2` 스모크: `/health` `"fitq_version":1`, `"draft_svd":true`, `"spec_decode":true`, 한국어 64토큰 생성 `82.6 tok/s` PASS.
+- 브랜치 `feat/fitq2-engine` (Stage 1~3B + 트랙 E 완료).
+- **완료 (트랙 E — `tiktoken.model` 네이티브 토크나이저 & `3.75bpw` 24GB E2E):**
+  - `crates/ds-core/src/tokenizer.rs`: 외부 크레이트 0 순수 Rust Base64 + `tiktoken` rank BPE(`from_tiktoken_dir`/`from_tiktoken_file`), `tokenizer_config.json`(`added_tokens_decoder`/`eos_token`/Qwen4 pretokenize) 및 `config.json` reserved 토큰 반영.
+  - **0-오차 검증:** 서버 v1 `Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`에서 `from_tiktoken_dir` vs `from_file(tokenizer.json)` 12종 텍스트(한·영, Python, JSON, 줄바꿈, 특수/예약토큰) `encode`/`encode_with_special(false)`/`decode(false/true)` 100% 일치 + Qwen4 골든 47/47 + 전체 워크스페이스 499 passed / 0 failed, `ds-server` 릴리즈 경고 0, 16 cubin(466함수) `spill 0 B`.
+  - `crates/ds-server/src/main.rs`: `--tokenizer-path`/`DS_TOKENIZER_PATH` 지원 및 우선순위(명시 경로 → `tokenizer.json` → `tiktoken.model` → 실모델 누락 시 한국어 에러 반환) 강화.
+  - **24GB 메인 베이스라인 `Qwen4-35B-A3B-FITQ2-3.75bpw` + `DFlash2-8.00bpw` 원클릭 기동(`--tokenizer-path` 미지정):**
+    - 기동 5.55s, `/health`: `fitq_version=2`, `model_kind=Qwen4`, `ctx=262144`, `spec_decode=true`, `vision=true`, 프로세스 피크 VRAM `21,504 MiB`(총 `21,879 MiB`).
+    - 디코드(T=0, 128tok): Spec Python `142.45`, JSON `94.08`, Korean `36.82` tok/s / AR Python `70.58`, JSON `70.58`, Korean `67.11` tok/s. **주의: `AR == Spec` 0/3 분기(22~55토큰 이후 분기 — `fitq2_gemv_f32_kernel` M=1 vs `fitq2_mma_s8_b128_kernel` M=8 블록-128 FP32 누적 순서 차이 추정, 트랙 F 확인 필요).**
+    - 프리필: 2K(`2680 tok`) `2,196.4 tok/s`, 16K(`21625 tok`) `2,533.2 tok/s`.
+    - Zero-VRAM 비전 `512×512`: `+0 MiB`(`21,504→21,504 MiB`), 색상 배치 정확 인식 PASS.
+  - **FITQ 1.0 회귀 0 스모크:** `Qwen4-3.20bpw`(`fitq_version=1`, 64tok `25.6 tok/s`) + `Muse-t4`(`fitq_version=1`, `draft_svd=true`, 64tok `48.1 tok/s`) PASS. 서버 `/tmp/ds86_fitq2_tracke` 삭제, GPU0 `370 MiB / 290 W` 클린.
 
 ## 2. 확정된 결정
-- FITQ 2.0 `MuseLayerBindings`는 `fitq2_enabled: bool` + `FitqProjBinding.v2: Option<Fitq2ProjBinding>`으로 기존 FITQ 1.0 고속 경로와 완전 격리.
-- FITQ 2.0 `AttnNorm`/`FfnNorm`/`SwiGlu`의 BF16 스테이징은 `gate_i32`와 앨리어싱되지 않도록 `w8a8_weight_i8` 영역을 사용하며, `rmsnorm_bf16_centered_kernel(centered=1)`을 직접 호출해 pre-norm 가중치 변형 없이 정합 유지.
-- `ds-models/src/models/mod.rs`에 `detect_model_kind_and_fitq_version`을 단일 진실 원천으로 두고 `ds-server`가 이를 호출.
+- `tiktoken.model`은 원시 바이트 `HashMap<Vec<u8>, u32>`로 직접 로드해 `openai/tiktoken` rank BPE를 수행(0-오차·메모리/속도 최적, 기존 `tokenizer.json` 경로 무영향).
+- `ds-server`는 FITQ v2 또는 16 MiB 이상 `.fitq`에서 토크나이저 누락 시 가짜 `BUILTIN_TOKENIZER_JSON` 폴백 대신 `--tokenizer-path`/`DS_TOKENIZER_PATH` 안내 한국어 에러를 반환.
 
 ## 3. 실패한 시도 (재시도 금지)
-- FITQ 2.0에서 `swiglu_out`(=`gate_i32` 앨리어싱)에 BF16을 제자리 기록하면 레이스 발생 → 비사용 `w8a8_weight_i8`을 스테이징 버퍼로 사용.
-- Windows PowerShell `|` 파이프로 바이너리 `tar` 스트림 전송 시 텍스트 변환으로 깨짐 → 임시 `.tgz` + `scp` 사용.
+- Windows 체크아웃 `scripts/build_sm86_cubins.sh`의 CRLF로 리눅스 bash 실행 실패 → 서버 임시 복사본에서 `sed -i 's/\r$//' scripts/*.sh` 선처리 필요.
+- `register_reserved_tokens`에서 `tiktoken_bytes` 점유 슬롯을 제외하지 않으면 기본 토큰 덮어쓰기 위험 → `id_to_token[id].is_some() || has_tiktoken` 조건으로 방어.
 
 ## 4. 다음 할 일
-- 트랙 D (Qwen4 FITQ 2.0 `qwen4_*` + `models/qwen4/*`) 머지 및 실체크포인트(`Qwen4-35B-A3B-FITQ2-1.75bpw`) E2E 검증.
-- 관련 파일: `crates/ds-cuda/src/{fitq2_exec.rs,fitq_weights.rs,muse_gpu_exec.rs}`, `crates/ds-models/src/{models/mod.rs,engine.rs}`, `crates/ds-server/src/main.rs`.
+- 트랙 F(FITQ 2.0 24GB 고속화)에서 `fitq2_gemv_f32_kernel`(M=1) vs `fitq2_mma_s8_b128_kernel`(M=8) FP32 누적 정합 및 한국어 Spec 수락률/속도 점검 후 병합.
+- 관련 파일: `crates/ds-core/src/tokenizer.rs`, `crates/ds-server/src/main.rs`, `crates/ds-cuda/src/qwen4_fitq2.rs`, `kernels/sm86/fitq2_sm86.cu`.

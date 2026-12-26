@@ -2025,6 +2025,7 @@ struct CliArgs {
     model_kind: Option<String>,
     model_path: Option<String>,
     drafter_path: Option<String>,
+    tokenizer_path: Option<String>,
     lego_kv: Option<String>,
     require_gpu: bool,
     help: bool,
@@ -2054,6 +2055,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
             "--model" => out.model_path = Some(take_value("--model")?),
             "--model-path" => out.model_path = Some(take_value("--model-path")?),
             "--drafter-path" => out.drafter_path = Some(take_value("--drafter-path")?),
+            "--tokenizer-path" => out.tokenizer_path = Some(take_value("--tokenizer-path")?),
             "--lego-kv" => out.lego_kv = Some(take_value("--lego-kv")?),
             other => return Err(format!("알 수 없는 인자: {other}")),
         }
@@ -2133,44 +2135,93 @@ fn resolve_config(cli: &CliArgs) -> Result<EngineConfig, String> {
     Ok(cfg)
 }
 
-fn load_tokenizer(cfg: &EngineConfig) -> Result<Tokenizer, String> {
+/// 실모델 `.fitq` 파일 최소 크기 기준(16 MiB). 이 미만은 단위 테스트용 합성 파일로 간주한다.
+const REAL_FITQ_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+fn missing_tokenizer_error(dir: &Path) -> String {
+    format!(
+        "모델 디렉토리({})에서 tokenizer.json 또는 tiktoken.model을 찾을 수 없습니다. \
+         --tokenizer-path <경로> 옵션이나 DS_TOKENIZER_PATH 환경변수로 토크나이저 경로를 지정하세요.",
+        dir.display()
+    )
+}
+
+fn load_tokenizer_from_dir(dir: &Path) -> Result<Option<Tokenizer>, String> {
+    let json_path = dir.join("tokenizer.json");
+    if json_path.is_file() {
+        return Tokenizer::from_file(&json_path)
+            .map(Some)
+            .map_err(|e| format!("토크나이저 로드 실패({}): {e}", json_path.display()));
+    }
+    let tiktoken_path = dir.join("tiktoken.model");
+    if tiktoken_path.is_file() {
+        return Tokenizer::from_tiktoken_dir(dir)
+            .map(Some)
+            .map_err(|e| format!("tiktoken 토크나이저 로드 실패({}): {e}", tiktoken_path.display()));
+    }
+    Ok(None)
+}
+
+fn load_tokenizer_from_explicit_path(path: &Path) -> Result<Tokenizer, String> {
+    if path.is_dir() {
+        return match load_tokenizer_from_dir(path)? {
+            Some(tok) => Ok(tok),
+            None => Err(missing_tokenizer_error(path)),
+        };
+    }
+    if path.is_file() {
+        let is_tiktoken = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("tiktoken.model"))
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("model") || e.eq_ignore_ascii_case("tiktoken"));
+        return if is_tiktoken {
+            Tokenizer::from_tiktoken_file(path)
+                .map_err(|e| format!("tiktoken 토크나이저 로드 실패({}): {e}", path.display()))
+        } else {
+            Tokenizer::from_file(path)
+                .map_err(|e| format!("토크나이저 로드 실패({}): {e}", path.display()))
+        };
+    }
+    Err(format!(
+        "지정된 토크나이저 경로를 찾을 수 없습니다: {}",
+        path.display()
+    ))
+}
+
+fn load_tokenizer(cfg: &EngineConfig, tokenizer_override: Option<&str>) -> Result<Tokenizer, String> {
+    // 1. CLI --tokenizer-path / DS_TOKENIZER_PATH 명시 우선
+    if let Some(raw) = tokenizer_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return load_tokenizer_from_explicit_path(Path::new(raw));
+    }
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
+            // 2~4. FITQ 2.0 모델 디렉토리: tokenizer.json -> tiktoken.model -> 명확한 에러
             if let Some(v2_dir) = ds_models::models::resolve_fitq2_dir(path) {
-                let sibling = v2_dir.join("tokenizer.json");
-                if sibling.is_file() {
-                    return Tokenizer::from_file(&sibling).map_err(|e| {
-                        format!("토크나이저 로드 실패({}): {e}", sibling.display())
-                    });
+                return match load_tokenizer_from_dir(&v2_dir)? {
+                    Some(tok) => Ok(tok),
+                    None => Err(missing_tokenizer_error(&v2_dir)),
+                };
+            }
+            // FITQ 1.0 모델(.fitq 파일 또는 model.fitq 디렉토리)
+            if let Some(fitq_file) = resolve_fitq_file_path(path, "model.fitq") {
+                let dir = fitq_file.parent().unwrap_or(path);
+                if let Some(tok) = load_tokenizer_from_dir(dir)? {
+                    return Ok(tok);
+                }
+                let size = std::fs::metadata(&fitq_file).map(|m| m.len()).unwrap_or(0);
+                if size >= REAL_FITQ_MIN_BYTES {
+                    return Err(missing_tokenizer_error(dir));
                 }
                 return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
                     .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
             }
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("fitq"))
-                .unwrap_or(false)
-            {
-                if let Some(parent) = path.parent() {
-                    let sibling = parent.join("tokenizer.json");
-                    if sibling.is_file() {
-                        return Tokenizer::from_file(&sibling).map_err(|e| {
-                            format!("토크나이저 로드 실패({}): {e}", sibling.display())
-                        });
-                    }
-                }
-                return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
-                    .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
-            }
-            let tok_path = if path.is_file() {
-                path.to_path_buf()
-            } else {
-                path.join("tokenizer.json")
-            };
-            Tokenizer::from_file(&tok_path)
-                .map_err(|e| format!("토크나이저 로드 실패({}): {e}", tok_path.display()))
+            // 일반 모델 디렉토리 / 토크나이저 파일
+            load_tokenizer_from_explicit_path(path)
         }
         None => Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
             .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}")),
@@ -2181,6 +2232,7 @@ fn load_engine(
     cfg: &EngineConfig,
     kind: ModelKind,
     drafter_path: Option<&str>,
+    tokenizer_override: Option<&str>,
     require_gpu: bool,
 ) -> Result<(InferenceEngine, Tokenizer), String> {
     let fitq2_target_dir = cfg
@@ -2194,7 +2246,7 @@ fn load_engine(
             .as_deref()
             .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"))
     };
-    let tokenizer = load_tokenizer(cfg)?;
+    let tokenizer = load_tokenizer(cfg, tokenizer_override)?;
     if kind == ModelKind::Muse {
         if let Some(msg) = far_prefill_warning(
             cfg.kv_resident,
@@ -2391,7 +2443,8 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--lego-kv on|off] [--require-gpu]
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
+  --tokenizer-path (또는 DS_TOKENIZER_PATH): tokenizer.json 또는 tiktoken.model 파일/디렉토리 경로 명시
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
 
 #[tokio::main]
@@ -2444,7 +2497,18 @@ async fn main() {
         .as_deref()
         .map(str::to_string)
         .or_else(|| std::env::var("DS_DRAFTER_PATH").ok());
-    let (engine, tokenizer) = match load_engine(&cfg, kind, drafter_override.as_deref(), require_gpu_enabled(&cli)) {
+    let tokenizer_override = cli
+        .tokenizer_path
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| std::env::var("DS_TOKENIZER_PATH").ok());
+    let (engine, tokenizer) = match load_engine(
+        &cfg,
+        kind,
+        drafter_override.as_deref(),
+        tokenizer_override.as_deref(),
+        require_gpu_enabled(&cli),
+    ) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
@@ -3761,5 +3825,94 @@ mod tests {
         assert_eq!(body["model_kind"], "Muse");
         assert_eq!(body["kv_dtype"], "fp16");
         assert_eq!(body["prefix_cache"], true);
+    }
+
+    #[test]
+    fn cli_parses_tokenizer_path_and_usage_documents_it() {
+        let cli = parse_cli_args([
+            "--tokenizer-path".to_string(),
+            "/models/tok/tiktoken.model".to_string(),
+        ])
+        .expect("CLI 파싱");
+        assert_eq!(
+            cli.tokenizer_path.as_deref(),
+            Some("/models/tok/tiktoken.model")
+        );
+        let cli_eq = parse_cli_args(["--tokenizer-path=/models/tok".to_string()]).expect("=");
+        assert_eq!(cli_eq.tokenizer_path.as_deref(), Some("/models/tok"));
+        assert!(USAGE.contains("--tokenizer-path") && USAGE.contains("DS_TOKENIZER_PATH"));
+    }
+
+    #[test]
+    fn load_tokenizer_priority_and_no_silent_builtin_fallback_for_v2() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ds_srv_tok_prio_{}_{ns}", std::process::id()));
+        let v2_empty = root.join("v2_empty");
+        let v2_tik = root.join("v2_tik");
+        let v2_both = root.join("v2_both");
+        let override_dir = root.join("override");
+        for d in [&v2_empty, &v2_tik, &v2_both, &override_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // FITQ2 디렉토리 표식: fitq_manifest.json
+        for d in [&v2_empty, &v2_tik, &v2_both] {
+            std::fs::write(d.join("fitq_manifest.json"), "{}").unwrap();
+        }
+
+        // 1) model_path=None이면 기존 내장 토크나이저 폴백 유지
+        let mut cfg = EngineConfig::default();
+        assert!(load_tokenizer(&cfg, None).is_ok());
+
+        // 2) FITQ2 모델 디렉토리에 tokenizer.json/tiktoken.model 둘 다 없으면 명확한 한국어 에러
+        cfg.model_path = Some(v2_empty.to_string_lossy().into_owned());
+        let err = load_tokenizer(&cfg, None).unwrap_err();
+        assert!(
+            err.contains("--tokenizer-path") && err.contains("DS_TOKENIZER_PATH"),
+            "에러 메시지에 안내 누락: {err}"
+        );
+
+        // 3) FITQ2 모델 디렉토리에 tiktoken.model만 있으면 네이티브 로드 성공
+        std::fs::write(v2_tik.join("tiktoken.model"), "YQ== 0\nYg== 1\nYWI= 2\n").unwrap();
+        std::fs::write(
+            v2_tik.join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder":{"3":{"content":"<|im_end|>","special":true}},"eos_token":"<|im_end|>"}"#,
+        )
+        .unwrap();
+        cfg.model_path = Some(v2_tik.to_string_lossy().into_owned());
+        let tok_tik = load_tokenizer(&cfg, None).expect("v2 tiktoken 네이티브 로드");
+        assert_eq!(tok_tik.encode("ab<|im_end|>").unwrap(), vec![2, 3]);
+        assert_eq!(tok_tik.eos_id(), Some(3));
+
+        // 4) 둘 다 있으면 tokenizer.json 우선
+        std::fs::write(v2_both.join("tiktoken.model"), "YQ== 0\n").unwrap();
+        std::fs::write(
+            v2_both.join("tokenizer.json"),
+            r#"{"model":{"type":"BPE","vocab":{"a":10},"merges":[]}}"#,
+        )
+        .unwrap();
+        cfg.model_path = Some(v2_both.to_string_lossy().into_owned());
+        let tok_both = load_tokenizer(&cfg, None).expect("tokenizer.json 우선 로드");
+        assert_eq!(tok_both.encode("a").unwrap(), vec![10]);
+
+        // 5) --tokenizer-path / DS_TOKENIZER_PATH 명시 시 모델 디렉토리보다 최우선
+        let ov_file = override_dir.join("tokenizer.json");
+        std::fs::write(
+            &ov_file,
+            r#"{"model":{"type":"BPE","vocab":{"a":77},"merges":[]}}"#,
+        )
+        .unwrap();
+        let tok_ov = load_tokenizer(&cfg, Some(ov_file.to_str().unwrap())).expect("명시 파일 우선");
+        assert_eq!(tok_ov.encode("a").unwrap(), vec![77]);
+
+        // tiktoken.model 파일 직접 지정도 지원
+        let tok_ov_tik =
+            load_tokenizer(&cfg, Some(v2_tik.join("tiktoken.model").to_str().unwrap()))
+                .expect("tiktoken.model 파일 직접 지정");
+        assert_eq!(tok_ov_tik.encode("ab").unwrap(), vec![2]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
