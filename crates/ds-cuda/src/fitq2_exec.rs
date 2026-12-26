@@ -28,6 +28,7 @@ pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
 pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
 pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
 pub const SYM_MMA_M16_SPLITK_PARTIAL: &str = "fitq2_mma_m16_splitk_partial_kernel";
+pub const SYM_MMA_M16_FUSED: &str = "fitq2_mma_m16_fused_kernel";
 pub const SYM_PLAIN8_LMHEAD_M16: &str = "fitq2_plain8_lmhead_m16_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
@@ -230,6 +231,41 @@ pub fn fitq2_m16_splitk_plan(n: u32, k: u32, m: u32, target_ctas: u32) -> Option
         return None;
     }
     fitq2_gemv_splitk_plan(n, k, 1, target_ctas)
+}
+
+/// 융합 `fitq2_mma_m16_fused_kernel` (`M = 1..=16` 공용) 분할 수 `S` (`S >= 1`).
+/// `N/128 >= 156` (예: Gate/Up 19968)는 `S=1` 직결 에필로그(part 0 B)로 실행하고,
+/// 그 외는 `target_ctas` 기준 `S`를 반환한다. `M=1`과 `M=2..16`이 동일 `S`를 써 `AR==Spec` 100% 보장.
+pub fn fitq2_m16_fused_plan(
+    n: u32,
+    k: u32,
+    m: u32,
+    code_id: u32,
+    rot_out: u32,
+    target_ctas: u32,
+    gate_s1: bool,
+) -> Option<u32> {
+    if !(1..=16).contains(&m) || n == 0 || n % 128 != 0 || k == 0 || k % 128 != 0 {
+        return None;
+    }
+    if rot_out != 1 && rot_out != 128 {
+        return None;
+    }
+    let code = ds_core::fitq2_pack::FqCode::from_code_id(code_id)?;
+    if code.words_per_tile() % 4 != 0 {
+        return None;
+    }
+    let tiles = n / 128;
+    let nb = k / 128;
+    if gate_s1 && tiles >= 156 {
+        return Some(1);
+    }
+    if tiles >= target_ctas || nb < 4 {
+        return Some(1);
+    }
+    let s = target_ctas.div_ceil(tiles).min(nb / 2).max(1);
+    let per = nb.div_ceil(s);
+    Some(nb.div_ceil(per).max(1))
 }
 
 /// 4) `fitq2_mma_s8_b128_kernel` 런치 설정 계산.
@@ -1051,6 +1087,80 @@ impl<'d> Fitq2Kernels<'d> {
         };
         self.launch(SYM_MMA_M16_SPLITK_PARTIAL, cfg1, stream, &mut p1)?;
         self.splitk_finish(stream, proj, ws, y, m, s)?;
+        Ok(true)
+    }
+
+    /// 융합 `fitq2_mma_m16_fused_kernel` (`M = 1..=16` 공용):
+    /// `splitk_finish` 별도 런치 416회 제거 + `S=1` 직결 에필로그 + `S>=2` `counters` 고정순서 합산.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_m16_fused(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+        ws: u64,
+        ws_bytes: usize,
+        counters: u64,
+        counters_tiles: u32,
+        target_ctas: u32,
+        gate_s1: bool,
+    ) -> Result<bool, String> {
+        let Some(s) = fitq2_m16_fused_plan(
+            proj.n,
+            proj.k,
+            m,
+            proj.code_id,
+            proj.rot_out,
+            target_ctas,
+            gate_s1,
+        ) else {
+            return Ok(false);
+        };
+        let tiles = proj.n / 128;
+        if s >= 2 {
+            let need = s as usize * m as usize * proj.n as usize * 4;
+            if ws == 0 || need > ws_bytes || counters == 0 || tiles > counters_tiles {
+                return Ok(false);
+            }
+        }
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
+        {
+            return Err("FITQ2 mma_m16_fused: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let (mut streams, mut s_row, mut out_signs) = (proj.streams, proj.s_row, proj.out_signs);
+        let (mut a_i8, mut a_scale, mut a_sum, mut yy) = (a_i8, a_scale, a_sum, y);
+        let (mut part, mut cnt) = (ws, counters);
+        let (mut n, mut k, mut mm, mut code_id, mut unit, mut rot_out, mut ss) =
+            (proj.n, proj.k, m, proj.code_id, proj.unit, proj.rot_out, s);
+        let mut params: [*mut c_void; 16] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut yy as *mut u64).cast(),
+            (&mut part as *mut u64).cast(),
+            (&mut cnt as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+            (&mut ss as *mut u32).cast(),
+        ];
+        let cfg = Fitq2LaunchConfig {
+            grid: [tiles, s, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.launch(SYM_MMA_M16_FUSED, cfg, stream, &mut params)?;
         Ok(true)
     }
 

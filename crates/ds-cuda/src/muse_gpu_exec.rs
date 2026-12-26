@@ -261,7 +261,17 @@ fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
 /// FITQ2 split-K 워크스페이스(S·M·N·4, 부족하면 호출자가 기존 경로로 폴백).
 /// 검증창 M=16: gate/up 5·16·19968·4 ≈ 6.4 MB, down 13·16·6656·4 ≈ 5.5 MB → 16 MiB.
 const FITQ2_SPLITK_WS_BYTES: usize = 16 << 20;
-/// split-K 목표 CTA 수(RTX 3090 82 SM × 4 = 328, 실측 A/B 최적). `DS_FITQ2_SPLITK_CTAS`로 A/B.
+fn fitq2_m16_fused_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_M16_FUSED").ok().as_deref() != Some("0"))
+}
+
+fn fitq2_fused_gate_s1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_FUSED_GATE_S1").ok().as_deref() != Some("0"))
+}
+
+/// split-K 목표 CTA 수(RTX 3090 82 SM × 3 = 246, m16_fused+GATE_S1 실측 A/B 최적). `DS_FITQ2_SPLITK_CTAS`로 A/B.
 fn fitq2_splitk_target_ctas() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -269,7 +279,7 @@ fn fitq2_splitk_target_ctas() -> u32 {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(328)
+            .unwrap_or(246)
     })
 }
 
@@ -3301,8 +3311,14 @@ impl<'a> MuseGpuSession<'a> {
             self.fitq2_a_sum = Some(self.driver.mem_alloc(b128_bytes)?);
             self.fitq2_kernels = Some(kernels);
             self.fitq_splitws_ws = None;
-            self.fitq_splitws_counters = None;
-            self.fitq_splitws_tiles = 0;
+            // FITQ2 m16_fused S>=2 전용 원자 카운터(256 타일 = 1 KiB, 기동 시 1회 0 초기화; atom.inc 자동 래핑).
+            const FITQ2_FUSED_COUNTER_TILES: usize = 256;
+            let cnt_buf = self.driver.mem_alloc(FITQ2_FUSED_COUNTER_TILES * 4)?;
+            let zeros = vec![0u8; FITQ2_FUSED_COUNTER_TILES * 4];
+            self.driver.memcpy_h2d_async(&cnt_buf, &zeros, &self.stream)?;
+            self.stream.synchronize()?;
+            self.fitq_splitws_counters = Some(cnt_buf);
+            self.fitq_splitws_tiles = FITQ2_FUSED_COUNTER_TILES;
             self.fitq_splitws_splits = 0;
         } else {
             self.fitq2_kernels = None;
@@ -3550,6 +3566,34 @@ impl<'a> MuseGpuSession<'a> {
         }
         if fitq2_splitk_enabled() {
             if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                // 융합 m16 (M=1..16 공용): splitk_finish 416회 제거 + S=1 직결 + S>=2 counters 고정순서 합산.
+                // M=1(AR)과 M=2..16(Spec)이 완전히 같은 커널/S를 타므로 AR==Spec 100% 비트 동일 + AR/Spec 동시 가속.
+                if fitq2_m16_fused_enabled() {
+                    let cnt_ptr = self
+                        .fitq_splitws_counters
+                        .as_ref()
+                        .map_or(0, DeviceBuf::as_raw);
+                    if fitq2
+                        .mma_m16_fused(
+                            &self.stream,
+                            v2,
+                            a,
+                            a_scale,
+                            a_sum,
+                            out,
+                            rows,
+                            ws.as_raw(),
+                            ws.len(),
+                            cnt_ptr,
+                            self.fitq_splitws_tiles as u32,
+                            fitq2_splitk_target_ctas(),
+                            fitq2_fused_gate_s1(),
+                        )
+                        .map_err(MuseExecError::InvalidConfig)?
+                    {
+                        return Ok(());
+                    }
+                }
                 // 검증창(M=2..16): W 1회 디코드 split-K MMA, M=1과 같은 S라 AR==Spec 비트 동일.
                 if fitq2_m16_splitk_enabled()
                     && fitq2
