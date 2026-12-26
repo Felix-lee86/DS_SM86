@@ -111,9 +111,10 @@ def _resolve_tokenizer(base_url):
   data = r.data if isinstance(r.data, dict) else {}
   mp = data.get('model_path')
   if isinstance(mp, str) and mp:
-   p = Path(mp).parent / 'tokenizer.json'
-   if p.is_file():
-    return str(p)
+   base = Path(mp)
+   for p in (base / 'tokenizer.json', base.parent / 'tokenizer.json'):
+    if p.is_file():
+     return str(p)
  except Exception:
   pass
  return None

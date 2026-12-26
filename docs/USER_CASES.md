@@ -3,17 +3,58 @@
 > 이 문서는 [`README.md`](../README.md)에서 분리한 사용자 케이스 · OS×VRAM 프리셋 · 목적별 실행 예시를 한곳에 정리한 문서입니다.
 > 모든 수치는 **돌쇠엔진(DS_SM86) 단독 실측 기준**입니다. 사용자가 명시한 환경변수는 항상 자동 감지값보다 최우선입니다.
 
-## 내 환경에 맞는 케이스 고르기
+## 내 환경에 맞는 케이스 고르기 (`v3.0.0` FITQ 2.0 권장)
 
-| GPU VRAM | OS · 상태 | 추천 모델 | 예상 VRAM · 여유 | 케이스 |
+| GPU VRAM | OS · 상태 | 추천 모델 (`FITQ 2.0` / `1.0`) | 예상 VRAM · 여유 | 케이스 |
 |---|---|---|---|---|
-| **32GB+** (RTX 5090 · A6000 등) | Linux / Windows | `Qwen4` (`512K` 자동, 수동 `1M`) | `~23.4 GiB` (512K) / `~29.2 GiB` (1M), 여유 큼 | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) |
-| **24GB 단독** | Linux 헤드리스 / Docker (가용 `>= 22.5 GiB`) | `Qwen4` / `Muse t4` | Qwen4 `512K` `22.87 GiB` · Muse `22,530 MiB` (1M 기동) | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
-| **24GB 단독** | Windows 11 WDDM / 모니터 연결 (`20.0~22.4 GiB`) | `Qwen4` / `Muse t4` | Qwen4 `256K` `~19.6~20.4 GiB` · Muse `DS_KV_RESIDENT=262144` 자동 폴백 | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
-| **24GB 병렬 상주** (ComfyUI 등 동시) | Linux 헤드리스 / Docker | `Muse t3` (`128K`) | 프로세스 `13,560 MiB` · GPU0 전체 `13,935 MiB` · **여유 `~10.6 GiB`** | [케이스 ③](#케이스--24gb-병렬-운용--comfyui-등-타-gpu-프로세스-동시-상주-muse-fitq-t3-128k) |
-| **20GB** (RTX A4500 등) | Linux / Windows | `Qwen4` (`64K`) | `~17.5 GiB` | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) |
-| **16GB** (RTX 4080 16GB / A4000) | Linux 헤드리스 / Windows | `Muse t3` / `Qwen4` (`16K` 단독) | Muse 예산 총 VRAM − `1024 MiB` · Qwen4 `~15.5 GiB` (AR M=1) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
-| **12GB** (RTX 3060 12GB / A2000 / 3080 Ti 12GB) | Linux / Windows | `Muse t3` | `11,053 MiB` (비전 후 `11,055 MiB`) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
+| **32GB+** (RTX 5090 · A6000 등) | Linux / Windows | `Qwen4 3.75bpw` (`512K~1M`) · `Muse 3.8bpw` (`1M`) | `~21~29 GiB`, 여유 큼 | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) |
+| **24GB 단독** | Linux 헤드리스 / Docker (`>= 22.5 GiB`) | **`Muse 3.8bpw`** (`1M`) · **`Qwen4 3.75bpw`** (`256K~512K`) | Muse `21.58 GiB` · Qwen4 `20.86 GiB` | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
+| **24GB 단독** | Windows 11 WDDM / 모니터 연결 (`20.0~22.4 GiB`) | **`Muse 3.8bpw`** (`Near 256K` 자동) · **`Qwen4 3.75bpw`** (`256K`) | 자동 안전 하향 (OOM 방지) | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
+| **24GB 병렬 상주** (ComfyUI 등 동시) | Linux 헤드리스 / Docker | `Muse 3.8bpw` (`16G` 프리셋 `14.85 GiB`) · `Muse t3` (`13.56 GiB`) | **여유 `9~10.6 GiB`** | [케이스 ③](#케이스--24gb-병렬-운용--comfyui-등-타-gpu-프로세스-동시-상주-muse-fitq-t3-128k) |
+| **16GB** (RTX 4080 16GB / A4000) | Linux 헤드리스 / Windows | **`Muse 3.8bpw`** (`128K`, `DS_FITQ_PREFILL_ROWS=1024`) | **`14.85 GiB`** (SVD+비전 ON) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
+| **12GB** (RTX 3060 12GB / A2000 / 3080 Ti 12GB) | Linux / Windows | **`Qwen4 1.75bpw`** (`128K`, `10.94 GiB`) · `Muse t3` (`11.05 GiB`) | 12GB 단일 카드 풀기능(비전+Spec) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
+
+---
+
+## FITQ 2.0 (`v3.0.0`) 빠른 기동 예시 4종
+
+> `ds-server`는 모델 디렉토리에 `fitq_manifest.json`이 있으면 자동으로 **FITQ 2.0**, `.fitq`이면 **FITQ 1.0**으로 분기합니다.
+
+```bash
+# ① 24GB 메인 — Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (1M ctx, VRAM 21.58 GiB, 7/7 ALL PASS, fq6 비전 + SVD)
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 DS_MAX_PROMPT_TOKENS=131072 DS_MAX_BODY_MIB=64 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2
+
+# ② 16GB 확장 — Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (128K, VRAM 14.85 GiB, SVD + fq6 비전 ON)
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 \
+DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 \
+DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=65536 DS_MAX_PROMPT_TOKENS=32768 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2
+
+# ③ 24GB 메인 — Qwen4-35B-A3B-FITQ2-3.75bpw (256K INT8 KV, VRAM 20.86 GiB, AR 142.3 / Spec 462.9 tok/s)
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 DS_MAX_PROMPT_TOKENS=262144 DS_MAX_BODY_MIB=64 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Qwen4-35B-A3B-FITQ2-3.75bpw \
+  --drafter-path /projects/models/fitq/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw
+
+# ④ 12GB 확장 — Qwen4-35B-A3B-FITQ2-1.75bpw (128K INT8 KV, VRAM 10.94 GiB, 비전 + Spec ON)
+CUDA_VISIBLE_DEVICES=0 \
+DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 DS_VRAM_BUDGET_MIB=11776 DS_QWEN4_CTX=131072 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Qwen4-35B-A3B-FITQ2-1.75bpw \
+  --drafter-path /projects/models/fitq/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw
+```
 
 ---
 

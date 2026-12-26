@@ -3,21 +3,61 @@
 ## 목표와 정의
 
 - **목표:** 멀티 GPU·엔터프라이즈 카드 없이 **소비자용 단일 NVIDIA GPU 1장(`sm_86`, 12GB / 16GB / 24GB)**에서 **모델 체급(가중치) × 초장문 컨텍스트(128K~1M) × 실시간 속도**를 동시에 물리 한계까지 끌어쓰는 것.
-- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**15 cubin / 456함수 전원 `spill 0 B`**)을 직접 구동하며, FITQ 직접 INT8 Tensor Core · Zero-VRAM 비전(`+0 MiB`) · 장문 O(1) 희소/INT8 KV · DFlash2 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
-- OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `model.fitq` 헤더 `"model_type"` 기반 폴더명 무관 자동 분기.
+- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**17 cubin / 500+함수 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
+- OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `fitq_manifest.json` / `model.fitq` 자동 포맷·모델 분기.
 
-### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업
+### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.0.0` FITQ 2.0)
 
-| 구분 | 모델 | 가중치 / VRAM | 컨텍스트 | 특징 |
+| 구분 | 모델 (HuggingFace 공개) | 가중치 / 총 VRAM | 컨텍스트 | 특징 |
 |---|---|---|---|---|
-| `24GB 단독 풀스펙` | `Qwen4-35B-A3B` (`Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`) | `13.46 GiB` | `512K` Linux / `256K` WDDM | Zero-VRAM 비전, DFlash2, QSA, KO-Gate |
-| `24GB 단독 초장문` | `Muse-Glimmer-1.5-30B-FITQ-t4` | `16 GB` | `512K~1M` | Zero-VRAM 비전, DFlash2 DDTree |
-| `24GB 병렬 상주` | `Muse-Glimmer-1.5-30B-FITQ-t3` (`--tier t3`) | 프로세스 `13,560 MiB` · 여유 `~10.6 GiB` | `128K` | ComfyUI 등 타 GPU 프로세스 동시 상주 |
-| `16GB / 12GB 저-VRAM` | `Muse-Glimmer-1.5-30B-FITQ-t3` | `11,053 MiB` (12GB 실측) | 자동 감지 `12G` / `16G` | 비전, 투기 디코딩 |
+| `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, KL `0.0117`, `fq6` Zero-VRAM 비전, `lmhead_svd512` 동봉 |
+| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.86 GiB` | `256K` (`INT8 KV`) | AR `142.3` / Spec `462.9 tok/s`, 16K PF `7.18K`, Zero-VRAM 비전, QSA |
+| `16GB 확장 (Dense · 128K)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.85 GiB` | `128K` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, SVD+비전 ON |
+| `12GB 확장 (MoE · 128K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `8.61 / 10.94 GiB` | `128K` (`INT8 KV`) | 12GB 단일 카드에서 35B MoE + 비전 + 투기 디코딩 (`133~517 tok/s`) |
+| `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
-운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md)를 참고하세요.
+운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.0.0.md`](docs/RELEASE_QA_v3.0.0.md)를 참고하세요.
 
-**현재 버전:** [`v2.2.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.2.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v3.0.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.0.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+---
+
+## v3.0.0 메이저 업데이트 — FITQ 2.0 16종 통합 엔진 공식 실측
+
+> 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (1장, `CUDA_VISIBLE_DEVICES=0`, `power.limit=290 W` 고정), 단일 바이너리 `ds-server v3.0.0` (**17 cubin / 500+함수 전원 `spill 0 B`**, `cargo test --workspace` **509 PASS / 0 FAIL**). 모든 수치는 **돌쇠엔진 단독 실측**입니다.
+
+![돌쇠엔진 v3.0.0 FITQ 2.0 통합 엔진 공식 실측 벤치마크](docs/BENCHMARK_v3.0.0_2026-12-27.png)
+
+### v3.0.0 핵심 돌파 요약
+
+- **FITQ 2.0 16종 통합 코덱 엔진 (`fq0p5`..`fq6`, `plain8`, `int8row`, `fitq_manifest.json` 자동 분기 + FITQ 1.0 하위 호환)**:
+  - **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (`15.03 GiB`, 자체 풀품질 변환, Held-out KL `0.011664` · Top-1 `96.83%` · ΔPPL `+0.517%`)**:
+    - **공식 7대 축 `7/7 ALL PASS`**: Health · Integrity(T=0 결정론·상태격리) · Quality(한자 `0` · 가나 `0` · 깨진 UTF-8 `0` · 영단어 `1.33%` · 8-gram 반복 `0` · length 절단 `0` · JSON `5/5`) · NIAH 32K `3/3` (`5.39 s`) · 64K `3/3` (`10.53 s`) · Tools `4/4`(결함 `0`) · Tokenizer HF `0`오차 · SpeedBench 12문항 `12/12`.
+    - **전치 MMA (`A=Act[16×32], B=W[8×32]`, 셔플 0) + `fitq2_mma_m16_fused_kernel` (`M=1..16` 공용, `splitk_finish` 416회 제거) + `fitq2_plain8_lmhead_m16_kernel` (`1.58 ms`, `854 GB/s`) + `lmhead_svd512.bin` (`rot_in=128`, top1 `100%`)**: Spec round **`51.9 → 28.23~28.60 ms` (`-45%`)**, AR **`35.9 → 45.88 tok/s` (`21.79 ms/tok`, `+27.6%`)**, **`AR == Spec` 4/4 100% 바이트 일치**.
+    - **cuBLAS INT8 대형 프리필 + 3대 1-Pass 융합(`QGKV`, `Gate+Up→SwiGLU`, `O→PostNorm+FfnNorm`) + `sh[16][9]` SMEM 전치 언팩**: 2K `2,541` · 16K `3,026` · 32K **`3,048 tok/s`**, 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
+    - **`int8row` 임베딩 VRAM BF16 적재(CUDA Graph 100% ON) & `lm_head` 중복 1.34 GiB 절감** + **FITQ 2.0 `fq6` 비전 Zero-VRAM 온디맨드 (`VisionSource::Fitq2`)**: `512×512` **`0.998 s` (`+0 B`)**, `1920×1080` FHD **`2.869 s` (`+0 B`)**.
+  - **Qwen4-35B-A3B-FITQ2 (`3.75bpw` 24GB 메인 + `1.75bpw` 12GB 확장)**:
+    - `3.75bpw` 동일 최종 바이너리 실측: AR **`142.3 tok/s`** (`7.03 ms/tok`), Spec `round 12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K 프리필 **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치** (회귀 0).
+    - `1.75bpw` 12GB 확장(`8.61 / 10.94 GiB`, `128K`): AR **`154 tok/s`**, 2K 프리필 `7,234~7,488 tok/s`, FHD 비전 `2.17 s` (`+0 MiB`), `MADV_RANDOM` 적용(PLE 38 GB readahead 폭풍 제거).
+    - FITQ 1.0 `3.20bpw` 기존 `AR != Spec` 근본 수정(`2/4 → 4/4`, AR `143 tok/s`) 및 Muse Pinned 비동기 D2H 오버랩(`2K 2,452 → 3,137 tok/s`), `fa2_decode_screen_merge` 병렬화(`5.7×`).
+
+### v3.0.0 SpeedBench Standard 8분야 개별 실측 (`tok/s`, RTX 3090 `290 W` 단독)
+
+> 종합 평균 단독 표기를 지양하고 8분야 개별 수치를 전부 병기합니다. 3개 티어 모두 고정 12문항 **`12/12 PASS`**.
+
+| 분야 | **Muse `3.8bpw` ON** | **Muse `3.8bpw` OFF** | Muse 2K PF | **Qwen4 `3.75bpw` ON** | **Qwen4 `3.75bpw` OFF** | **Qwen4 `1.75bpw` ON** | **Qwen4 `1.75bpw` OFF** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `prose` | **487.59** | 151.25 | 2,852.5 | **169.3** | 223.6 | **267.5** | 229.3 |
+| `code` | **413.29** | **469.16** | 2,864.5 | **415.6** | **539.6** | **266.5** | 384.4 |
+| `json` | **460.84** | 312.88 | 2,858.6 | **230.4** | 283.0 | **214.2** | 387.1 |
+| `random` | **467.89** | 142.70 | 2,854.4 | **135.7** | 137.3 | **160.0** | 323.6 |
+| `literature` | **466.62** | 135.46 | 2,840.1 | **194.7** | 114.9 | **174.9** | 149.1 |
+| `pattern` | **282.82** | **506.72** | 2,859.4 | **253.1** | **965.0** | **283.9** | **1,063.9** |
+| `math` | **405.83** | 213.16 | 2,860.1 | **321.9** | 277.8 | **380.9** | 334.5 |
+| `reasoning` | **498.53** | 236.32 | 2,855.2 | **284.7** | 275.5 | **286.7** | 337.0 |
+
+- **Hard 장문**: Muse `3.8bpw` (`130,816` tok, 3/3) Decode **`136.15 tok/s`** · Qwen4 `3.75bpw` (`130,816` tok) Decode **`180.7 tok/s`** / Prefill **`6,798 tok/s`** · Qwen4 `1.75bpw` (`110,000` tok) Decode **`229.8 tok/s`** / Prefill **`6,562 tok/s`**.
+- **Muse `3.8bpw` 16GB 확장 티어 실측** (`DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=65536`): VRAM **`14.85 GiB`**, `draft_svd: true`, `vision: true`, 16K PF `2,214 tok/s`, Spec `29.8 ms` (`ko 63.6` / `py 238.5` / `math 267.6` / `en 94.6 tok/s`), `512×512` 비전 `1.247 s` (`+0 B`) PASS.
 
 ### v2.2.1 패치 요약
 
@@ -250,6 +290,16 @@
 ---
 
 ## 모델·비전·SVD 헤드 다운로드
+
+### FITQ 2.0 공식 체크포인트 (`v3.0.0` 권장 — HuggingFace 공개)
+
+| 모델 | HuggingFace 레포 | 용도 | 비고 |
+|---|---|---|---|
+| **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw** | [`felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | 24GB 1M 메인 · 16GB 128K 확장 | `15.03 GiB` · `fq6` 비전 + `lmhead_svd512.bin` 동봉 |
+| **Qwen4-35B-A3B-FITQ2-3.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | 24GB 256K 메인 | `15.87 GiB` · Zero-VRAM 비전 내장 |
+| **Qwen4-35B-A3B-FITQ2-1.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | 12GB 128K 확장 | `8.61 GiB` · 12GB 단일 카드 35B MoE + 비전 |
+
+### FITQ 1.0 하위 호환 원클릭 다운로더 (`t4` / `t3` / 드래프터)
 
 ```bash
 python3 scripts/download_models.py --dir /projects/models/fitq             # 24GB (t4, 기본)

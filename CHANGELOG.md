@@ -8,6 +8,43 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.0.0] - 2026-12-27 (메이저 업데이트 — FITQ 2.0 16종 통합 엔진 · Muse 3.8bpw 7/7 ALL PASS · Qwen4 3.75/1.75bpw)
+
+### 추가 (Added)
+- **FITQ 2.0 16종 통합 코덱 SM86 엔진 (`kernels/sm86/fitq2_sm86.{cuh,cu}`, `fitq2_prefill_sm86.cu`, 17 cubin / 500+함수 전원 `spill 0 B`)**:
+  - `fq0p5`..`fq6`, `plain8`, `int8row` 전 포맷과 `fitq_manifest.json` / `.fitq` 자동 분기(FITQ 1.0 100% 하위 호환) 및 FITQ2 본체 + FITQ1 DFlash2 크로스 페어링 지원.
+  - **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` 실기 완성 (자체 H100 표준 풀품질 변환, Held-out KL `0.011664` · Top-1 `96.83%` · ΔPPL `+0.517%`)**:
+    - `fitq2_mma_m16_fused_kernel` (`M=1..16` 공용): 전치 `mma(A=Act[16×32], B=W[8×32])`(셔플 `0`회) + `KB_STRIDE=8*W+4` 32-bank 충돌 제거 + `fq3p5(C=9)`/`fq4p5(C=11)` 3워드 무분기 디코드 + `cp.async.cg` 16B 2-stage 더블버퍼 + `splitk_finish` 416회 제거(Gate/Up `S=1` 직결, `S>=2` `atom.inc` 고정순서 합산, 기본 `CTAS=246`).
+    - `fitq2_plain8_lmhead_m16_kernel`: 128행×`M(1..16)` W 1회 읽기 + 2-stage `cp.async` + `block-128` A8 + `s_row` F32 + scale/softcap 1-Pass 융합(`1.58 ms`, `854 GB/s`, `M=1..16` 공용 → `AR==Spec`).
+    - 드래프터 Hybrid SVD Shortlist (`lmhead_svd512.bin`, `rot_in=128`, `tail 768-cand top1=100.0%`, `lm_srow_f16` 404 KB) + `scripts/build_lmhead_svd.py` FITQ 2.0 입력 지원.
+    - 대형 프리필(`rows >= 48`) cuBLAS INT8 IMMA + `sh[16][9]` SMEM 전치 `fitq2_unpack_s8_fast_kernel` + 3대 1-Pass 융합(`QGKV`, `Gate+Up→SwiGLU`, `O→PostNorm+FfnNorm`).
+    - `int8row` 임베딩 4,096행 청크 스트리밍 BF16 VRAM 적재(24GB CUDA Graph 100% ON 유지) + `plain8` `lm_head` 패딩 시 아레나 중복 적재(`1.34 GiB`) 제거.
+    - **FITQ 2.0 `fq6` 비전 Zero-VRAM 온디맨드 (`VisionSource::Fitq2`)**: `VISION.*` 부호 텍스트 VRAM 제외 + 최대 16스레드 병렬 역양자화/역-FWHT128로 호스트 힙 BF16 적재(상주 VRAM `+0 B`).
+  - **`Qwen4-35B-A3B-FITQ2` (`3.75bpw` 24GB 메인 + `1.75bpw` 12GB 확장)**:
+    - `MADV_RANDOM` 적용(PLE 38 GB readahead 폭풍 제거, 콜드 랜덤 Hard +81~86%), `ds_core::paths`(`~/`·상대경로 보강), `fitq2_q4_grouped_kernel` 0 spill (`__launch_bounds__(256, 1)`).
+  - **FITQ 1.0 하위 호환 근본 수정**:
+    - `Qwen4 FITQ 1.0 3.20bpw` `AR != Spec` 근본 해결(`2/4 → 4/4`, AR `139 → 143 tok/s`).
+    - `Muse FITQ 1.0` Pinned 비동기 D2H 오버랩(`2K 2,452 → 3,137 tok/s`), `fa2_decode_screen_merge` 병렬화(`5.7×`), `T=0` 결정론 복구.
+    - `scripts/eval/axis_speedbench.py` `_resolve_tokenizer` 디렉토리 모델 경로 지원.
+
+### 성능 실측 (Benchmarks, RTX 3090 24GB `290 W` 단독, `v3.0.0` 최종 바이너리, 509 tests PASS)
+- **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (24GB 메인, `1M` ctx, VRAM `15.79 / 21.58 GiB`, `draft_svd: true`, `vision: true`)**:
+  - **공식 7대 축 `7/7 ALL PASS`**: Health · Integrity · Quality(한자 `0`·가나 `0`·반복 `0`·length `0`·JSON `5/5`) · NIAH 32K `3/3` (`5.39 s`) / 64K `3/3` (`10.53 s`) · Tools `4/4` · Tokenizer `0`오차 · SpeedBench `12/12`.
+  - **SpeedBench Standard 8분야 개별 Decode `tok/s` (Thinking ON / OFF / 2K Prefill)**:
+    - `prose`: **487.59** / 151.25 (`2,852.5`) · `code`: **413.29** / **469.16** (`2,864.5`) · `json`: **460.84** / 312.88 (`2,858.6`) · `random`: **467.89** / 142.70 (`2,854.4`) · `literature`: **466.62** / 135.46 (`2,840.1`) · `pattern`: **282.82** / **506.72** (`2,859.4`) · `math`: **405.83** / 213.16 (`2,860.1`) · `reasoning`: **498.53** / 236.32 (`2,855.2`).
+    - Hard `130,816` tok (3/3): Decode **`136.15 tok/s`**.
+  - 고정 4프롬프트 (`T=0`, 128tok): AR **`45.88 tok/s`** (`21.79 ms/tok`), Spec round **`28.23~28.60 ms`** (ko `101.1` / py `178.9` / math `203.4` / en `117.1 tok/s`), **`AR == Spec` 4/4 일치**.
+  - 콜드 프리필: 2K `2,541` · 16K `3,026` · 32K **`3,048 tok/s`** · 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
+  - Zero-VRAM 비전 (`fq6`): `512×512` **`0.998 s` (`+0 B`)**, FHD `1920×1080` **`2.869 s` (`+0 B`)**.
+- **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (16GB 확장, `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024`)**:
+  - VRAM **`14.85 GiB`**, `128K` (`Near 64K`), `draft_svd: true`, `vision: true`, 16K PF `2,214 tok/s`, Spec `29.8 ms` (`64~268 tok/s`), `512×512` 비전 `1.247 s` (`+0 B`).
+- **`Qwen4-35B-A3B-FITQ2-3.75bpw` (24GB 메인, 동일 최종 바이너리 회귀 0) & `1.75bpw` (12GB 확장)**:
+  - `3.75bpw`: VRAM `15.87 / 20.86 GiB` (`256K`), AR **`142.3 tok/s`** (`7.03 ms`), Spec `12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K PF **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
+  - `1.75bpw` (12GB): VRAM `8.61 / 10.94 GiB` (`128K`), AR **`154 tok/s`**, Spec `133~517 tok/s`, 2K PF `7,234~7,488 tok/s`, FHD 비전 `2.17 s` (`+0 MiB`), `AR == Spec` 4/4.
+
+### 문서 (Docs)
+- `README.md`, `docs/USER_CASES.md`, `docs/POSTMORTEM.md`(C10~C12 누적), 세로형 단독 벤치 PNG(`docs/BENCHMARK_v3.0.0_2026-12-27.png`), 커뮤니티 Q&A 릴리스 소개문(`docs/RELEASE_QA_v3.0.0.md`) 작성.
+
 ## [2.2.1] - 2026-12-26 (패치 업데이트 — FITQ-t3 SVD LM-Head 지원 · 24GB 병렬 상주 128K 케이스)
 
 ### 추가/수정 (Added/Changed)
