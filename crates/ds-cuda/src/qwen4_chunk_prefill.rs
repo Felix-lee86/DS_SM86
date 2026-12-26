@@ -879,13 +879,16 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         let (z, nw) = (b.zbuf, g.norm.ptr);
         if ex.fq2.is_some() {
-            let gt = b.gated;
-            let mut p = kargs![o, z, nw, gt];
-            unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
-            self.tick("gdn_rec")?;
-            match self.fast(m, &[&g.out_proj]) {
-                Some(f) => f.dense_group(gt, &[(&g.out_proj, b.mixer_rot, true)])?,
-                None => self.batch(m).dense(gt, &g.out_proj, b.mixer_rot, true)?,
+            if let Some(f) = self.fast(m, &[&g.out_proj]).filter(|_| self.stop.get().is_none() && g.out_proj.k == 4096) {
+                f.gdn_gate(o, z, nw, g.out_proj.sign_in)?;
+                self.tick("gdn_rec")?;
+                f.gemm(&g.out_proj, b.mixer_rot, true)?;
+            } else {
+                let gt = b.gated;
+                let mut p = kargs![o, z, nw, gt];
+                unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
+                self.tick("gdn_rec")?;
+                self.batch(m).dense(gt, &g.out_proj, b.mixer_rot, true)?;
             }
             self.tick("gdn_out")?;
             return Ok(g.out_proj.out_signs);
@@ -1115,7 +1118,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 }
                 self.tick("shared")?;
                 match self.fast(m, &[]).filter(|_| m > 16) {
-                    Some(f) => f.routed(mlp, x, ids, [wl, nwl, sorted], b.y_gu, b.y_dn)?,
+                    Some(f) => f.routed(mlp, x, ids, [wl, nwl, sorted, off], b.y_gu, b.y_dn)?,
                     None => self.batch(m).grouped(wl, nwl, sorted).routed(mlp, x, ids, b.y_gu, b.y_dn)?,
                 }
                 self.tick("moe_routed")?;

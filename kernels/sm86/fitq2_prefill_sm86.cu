@@ -50,6 +50,24 @@ FQ2_INLINE void cp16(uint4* dst, const void* src) {
 FQ2_INLINE void commit() { asm volatile("cp.async.commit_group;"); }
 template<int N> FQ2_INLINE void wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N)); }
 
+FQ2_INLINE void mma_pair(int4& h, int4& q, uint4 p, uint4 x) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(h.x),"+r"(h.y),"+r"(h.z),"+r"(h.w)
+        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.x),"r"(x.z));
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(q.x),"+r"(q.y),"+r"(q.z),"+r"(q.w)
+        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.y),"r"(x.w));
+}
+
+FQ2_INLINE uint4 signed8(uint4 v) {
+    constexpr u32 mask = 0x80808080u;
+    return make_uint4(v.x ^ mask, v.y ^ mask, v.z ^ mask, v.w ^ mask);
+}
+
 // 한 단(stage) = W 128행 × 128 K (1024 uint4) + A MT행 × 128 K (8·MT uint4). MT=64: 2단 48 KiB, MT=32: 2단 40 KiB.
 template<u32 MT> constexpr u32 STAGE = 1024 + 8*MT;
 
@@ -62,7 +80,34 @@ FQ2_INLINE uint4 load_row_c(const void* streams, u32 n, u32 k, u32 r, u32 kb) {
         return make_uint4(v.x ^ b, v.y ^ b, v.z ^ b, v.w ^ b);
     } else {
         const u32* w = static_cast<const u32*>(streams) + (size_t(kb)*(n >> 4) + (r >> 4))*fq2_words(C);
-        return fq2::tile_row<C>(w, int(r & 15));
+        uint4 v;
+        if constexpr (C == 9 || C == 8 || C == 10) {
+            // 16개 레인이 16행의 coarse 비트를 한 번씩 읽고 이전 행을 회전 공유한다.
+            constexpr u32 bits = C==9 ? 24 : 32;
+            u32 i = r&15;
+            u32 cur = C==9 ? fq2::window<12,24>(w,(i+1)*24) : w[i];
+            u32 prev = __shfl_sync(full,cur,(i+15)&15,16);
+            u32 f = C==8 ? w[16+i/2]>>(4*(i&1)) : w[bits/2+i];
+            auto field = [&](u32 j, u32 k0, u32 k1) {
+                u32 d = (j+1)*(bits/4);
+                u32 st = __funnelshift_lc(cur<<(32-bits),prev,d) & (0xffffffffu>>(32-bits));
+                u32 q = fq2::fold(st*k0);
+                if (C==10) q += (st*k1)&0x0f0f0f0fu;
+                return q + (C==8 ? ((f>>j)&0x01010101u)*8 : ((f>>(j*2))&0x03030303u)*4);
+            };
+            constexpr u32 k00=FQ2_K0[0], k01=FQ2_K0[1], k02=FQ2_K0[2], k03=FQ2_K0[3];
+            constexpr u32 k10=FQ2_K1[0], k11=FQ2_K1[1], k12=FQ2_K1[2], k13=FQ2_K1[3];
+            v = make_uint4(field(0,k00,k10),field(1,k01,k11),field(2,k02,k12),field(3,k03,k13));
+        } else {
+            v = fq2::tile_row<C>(w, int(r & 15));
+        }
+        // fq0p5..fq4p5는 q∈[0,57]이다. 2(q−centre)를 각 바이트에 정확히 담아
+        // MMA 자체에서 중심을 제거한다. 부호 비트 변환 전에는 바이트 간 올림이 없다.
+        if constexpr (C <= FQ2_CODE_FQ4P5) {
+            constexpr u32 bias = (128u-u32(2*fq2_centre_s8(C)))*0x01010101u;
+            return signed8(make_uint4(2*v.x+bias,2*v.y+bias,2*v.z+bias,2*v.w+bias));
+        }
+        return v;
     }
 }
 
@@ -74,37 +119,55 @@ template<bool Grouped, u32 MT, u32 C = 0>
 FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u32* signs,
                      const int8_t* a, const float* scales, const int* sums,
                      float* y, u32 N, u32 K, u32 M, u32 code, float unit,
-                     u32 rot, const u32* slots, u32 shift, u32 bn, u32 bm) {
-    constexpr u32 J = MT/16, S = STAGE<MT>;
+                     u32 rot, const u32* slots, u32 shift, u32 bn, u32 bm, const float2* meta = nullptr, u32 stride = 0) {
+    constexpr u32 NT = C == FQ2_CODE_PLAIN8 ? 64 : 128;
+    constexpr u32 J = Grouped ? 2 : NT/32, W = NT*8, S = Grouped ? 1024 : W+8*MT, NW = Grouped ? 2 : 4, T = Grouped ? 2 : 1;
     u32 tid = threadIdx.x, lane = tid&31, warp = tid/32;
-    u32 n0 = bn*128, m0 = Grouped ? 0 : bm*MT;
-    u32 nr = (warp%4)*32, mr = (warp/4)*(MT/2);
+    u32 n0 = bn*NT, m0 = Grouped ? 0 : bm*MT;
+    u32 nr = (warp%(NT/32))*32, mr = (warp/(NT/32))*(J*8);
     u32 B = K/128;
     u32 token = tid/8, kb = tid%8;
-    u32 x0 = Grouped ? (token<M ? slots[token]>>shift : 0) : min(m0+token,M-1);
-    u32 x1 = Grouped ? (token+32<M ? slots[token+32]>>shift : 0) : min(m0+token+32,M-1);
+    auto input = [&](u32 r) {
+        if (!Grouped) return min(m0+r,M-1);
+        if (r>=M) return 0u;
+        return shift ? slots[r]>>3 : bm+r;
+    };
+    u32 x0 = input(token);
+    u32 x1 = input(token+32);
+    u32 x2 = input(token+64);
+
     // 이 스레드가 에필로그에서 쓰는 토큰 8개의 A 행(스케일·합 조회용).
     auto srow = [&](u32 e) -> u32 {
         u32 h = mr+(e/2)*8+(lane%4)*2+(e&1);
         return Grouped ? (h<M ? slots[h]>>shift : 0) : min(m0+h,M-1);
     };
     const uint4* ax = reinterpret_cast<const uint4*>(a);
-    float centre = fq2_centre_s8(code);
-    float4 v[2][J] = {};
-    uint4 wr[4];
+    float centre = fq2_centre_s8(C == FQ2_CODE_PLAIN8 ? C : code);
+    float4 v[T][2][J] = {};
+    uint4 wr[NW];
     auto load_w = [&](u32 b) {
-#pragma unroll
-        for (u32 l=0; l<4; ++l) {
-            u32 r = tid%128, k = tid/128+2*l;
-            wr[l] = load_row_c<C>(weights,N,K,n0+r,b*8+k);
+        u32 r = tid%128;
+        switch (code) {
+#define PF_LOAD(I) case I: \
+            _Pragma("unroll") for (u32 l=0; l<NW; ++l) \
+                wr[l] = load_row_c<I>(weights,N,K,n0+r,b*8+tid/128+(8/NW)*l); \
+            break
+            PF_LOAD(0); PF_LOAD(1); PF_LOAD(2); PF_LOAD(3); PF_LOAD(4);
+            PF_LOAD(5); PF_LOAD(6); PF_LOAD(7); PF_LOAD(8); PF_LOAD(9);
+            PF_LOAD(10); PF_LOAD(11); PF_LOAD(12); PF_LOAD(13); PF_LOAD(14); PF_LOAD(15);
+#undef PF_LOAD
         }
     };
     auto issue = [&](u32 b, uint4* s) {
-        cp16(s+1024+panel(token,kb), ax + size_t(x0)*8*B + 8*b + kb);
-        if (MT == 64) cp16(s+1024+panel(token+32,kb), ax + size_t(x1)*8*B + 8*b + kb);
+        cp16(s+W+panel(token,kb), ax + x0*8*B + 8*b + kb);
+        if (!Grouped) cp16(s+W+panel(token+32,kb), ax + x1*8*B + 8*b + kb);
+        if (Grouped && M>64) {
+            cp16(s+W+panel(token+64,kb), ax + x2*8*B + 8*b + kb);
+
+        }
         if (!Grouped) {
 #pragma unroll
-            for (u32 l=0; l<4; ++l) {
+            for (u32 l=0; l<J; ++l) {
                 u32 r = token+32*l;
                 cp16(s+panel(r,kb), static_cast<const uint4*>(weights) + (size_t(n0+r)*B+b)*8+kb);
             }
@@ -113,8 +176,8 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
     };
     auto store_w = [&](uint4* s) {
 #pragma unroll
-        for (u32 l=0; l<4; ++l) {
-            u32 r = tid%128, k = tid/128+2*l;
+        for (u32 l=0; l<NW; ++l) {
+            u32 r = tid%128, k = tid/128+(8/NW)*l;
             s[panel(r,k)] = wr[l];
         }
     };
@@ -122,10 +185,11 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
     u32 ro[2*J];
 #pragma unroll
     for (u32 e=0; e<2*J; ++e) ro[e] = srow(e);
-    if (Grouped) { load_w(0); store_w(buf); }
     issue(0, buf);
+    if (Grouped) { load_w(0); store_w(buf); }
     // 2단 버퍼 + 단일 barrier: 루프 머리의 barrier가 직전 단 계산 종료를 보장하므로
     // 그 직후 다음 슬롯에 A(cp.async)·W(store_w)를 써도 안전하다.
+#pragma unroll 1
     for (u32 b=0; b<B; ++b) {
         uint4* cur = buf + (b&1)*S;
         uint4* nxt = buf + ((b+1)&1)*S;
@@ -134,58 +198,72 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
         __syncthreads();
         if (more) {
             issue(b+1, nxt);
-            if (Grouped) load_w(b+1);
+            
         }
+#pragma unroll
+        for (int part=0; part<int(T); ++part) {
+        if (part==1 && M<=64) continue;
         // 스케일·합은 MMA 전에 발행해 MMA 동안 지연을 숨긴다(128 K마다의 동기 조회 스톨 제거).
-        float sc[2*J]; int su[2*J];
+        float sc[2*J], off[2*J];
 #pragma unroll
         for (u32 e=0; e<2*J; ++e) {
-            size_t i0 = size_t(ro[e])*B + b;
-            sc[e] = __ldg(scales+i0);
-            su[e] = __ldg(sums+i0);
+            u32 i0 = ro[e]*B + b;
+            if (Grouped) {
+                u32 h = mr+(e/2)*8+(lane%4)*2+(e&1);
+                float2 t = __ldg(meta + b*stride + min(h+64*part,M-1));
+                sc[e] = t.x;
+                off[e] = C == 1 ? 0.f : t.y;
+            } else {
+                sc[e] = __ldg(scales+i0);
+                off[e] = C == FQ2_CODE_PLAIN8 ? 0 : centre*float(__ldg(sums+i0));
+            }
         }
+        if (Grouped && !part && more) load_w(b+1);
         int4 d[2][J] = {};
 #pragma unroll
         for (int k=0; k<8; k+=2) {
-            uint4 w[2] = {matrix4(cur,nr,k),matrix4(cur,nr+16,k)};
+            uint4* ws = Grouped ? buf : cur;
+            uint4 w[2] = {matrix4(ws,nr,k),matrix4(ws,nr+16,k)};
 #pragma unroll
             for (int j=0; j<int(J); j+=2) {
-                uint4 x = matrix4(cur+1024,mr+8*j,k);
+                uint4 x = matrix4(cur+W,mr+8*j+64*part,k);
 #pragma unroll
                 for (int i=0; i<2; ++i) {
-                    uint4 p = w[i];
+                    uint4 p = (!Grouped && C == FQ2_CODE_PLAIN8) ? signed8(w[i]) : w[i];
                     int4& h = d[i][j];
                     int4& q = d[i][j+1];
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                        : "+r"(h.x),"+r"(h.y),"+r"(h.z),"+r"(h.w)
-                        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.x),"r"(x.z));
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                        : "+r"(q.x),"+r"(q.y),"+r"(q.z),"+r"(q.w)
-                        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.y),"r"(x.w));
+                    mma_pair(h, q, p, x);
                 }
             }
         }
-        if (Grouped && more) store_w(nxt);
+        if (Grouped && more && (part==1 || M<=64)) {
+            __syncthreads();
+            store_w(buf);
+        }
 #pragma unroll
         for (int j=0; j<int(J); ++j) {
             float s0 = sc[2*j], s1 = sc[2*j+1];
-            float o0 = centre*float(su[2*j]), o1 = centre*float(su[2*j+1]);
+            float o0 = off[2*j], o1 = off[2*j+1];
 #pragma unroll
             for (int i=0; i<2; ++i) {
                 int4 p = d[i][j];
-                float4& z = v[i][j];
+                float4& z = v[part][i][j];
                 z.x = fmaf(s0,float(p.x)-o0,z.x);
                 z.y = fmaf(s1,float(p.y)-o1,z.y);
                 z.z = fmaf(s0,float(p.z)-o0,z.z);
                 z.w = fmaf(s1,float(p.w)-o1,z.w);
             }
         }
+        }
+
     }
+#pragma unroll
+    for (int part=0; part<int(T); ++part) {
+    if (part==1 && M<=64) break;
     __syncthreads();
+    auto elem = [&](u32 m, u32 n) {
+        return (m*(NT/16) + ((m&(NT/16-1))^(n/16)))*16 + (n&15);
+    };
     float* tile = reinterpret_cast<float*>(buf);
 #pragma unroll
     for (int i=0; i<2; ++i) {
@@ -194,23 +272,25 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
 #pragma unroll
         for (int j=0; j<int(J); ++j) {
             u32 m = mr+8*j+(lane%4)*2;
-            u32 o = panel(m,n/16)*16 + (n&15);
-            u32 nx = panel(m+1,n/16)*16 + (n&15);
-            float4 z = v[i][j];
+            u32 o = elem(m,n);
+            u32 nx = elem(m+1,n);
+            float4 z = v[part][i][j];
             tile[o] = z.x*s0; tile[nx] = z.y*s0;
             tile[o+8] = z.z*s1; tile[nx+8] = z.w*s1;
         }
     }
     __syncthreads();
-    for (u32 i=warp; i<MT && m0+i<M; i+=8) {
-        u32 out = Grouped ? slots[i] : m0+i;
-        u32 col = lane*4;
-        float4 z = *reinterpret_cast<const float4*>(tile+panel(i,col/16)*16+(col&15));
+    #pragma unroll 4
+    for (u32 i=tid/(NT/4); i<64 && m0+part*64+i<M; i+=(Grouped ? 512 : 256)/(NT/4)) {
+        u32 out = Grouped ? (shift ? bm+part*64+i : slots[part*64+i]) : m0+i;
+        u32 col = (tid%(NT/4))*4;
+        float4 z = *reinterpret_cast<const float4*>(tile+elem(i,col));
         if (rot==128) {
             z = signs4(fht128(z),signs,n0+col);
             z = make_float4(z.x*norm128,z.y*norm128,z.z*norm128,z.w*norm128);
         }
         *reinterpret_cast<float4*>(y+size_t(out)*N+n0+col) = z;
+    }
     }
 }
 } // namespace fq2p
@@ -235,13 +315,40 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_kernel(
     dense<64>(w,rows,signs,a,scales,sums,y,N,K,M,code,unit,rot);
 }
 
-// fitq2_q4_grouped_kernel과 같은 인자·그리드.
-extern "C" __global__ void __launch_bounds__(256) fitq2_pf_grouped_kernel(
-    const uint64_t* table, const int4* wl, const int* count, const u32* sorted,
-    const int8_t* a, const float* scales, const int* sums, float* y, u32 N, u32 K, u32 route) {
+// HC down은 128 K마다 스케일이 다르다. K 순서를 유지하고 plain8 부호만 MMA 직전에 바꾼다.
+extern "C" __global__ void __launch_bounds__(256) fitq2_pf_hc_down_kernel(
+    const uint4* w, const float* rows, const u32* signs, const int8_t* a,
+    const float* scales, float* lo, float unit, u32 M) {
+    __shared__ uint4 buf[2048];
+    fq2p::gemm<false,64,FQ2_CODE_PLAIN8>(buf,w,rows,signs,a,scales,nullptr,lo,256,8192,M,
+        FQ2_CODE_PLAIN8,unit,0,nullptr,0,blockIdx.x,blockIdx.y);
+}
+
+// 같은 라우트가 사용하는 A 스케일과 중심 보정을 한 번만 읽어 K 블록별로 묶는다.
+extern "C" __global__ void fitq2_pf_meta_kernel(
+    const uint64_t* table, const u32* ids, const u32* sorted, const float* scales,
+    const int* sums, float2* meta, u32* experts, u32 stride, u32 shift) {
+    u32 i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=stride) return;
+    u32 slot = sorted[i];
+    auto codes = reinterpret_cast<const u32*>(table+4*256);
+    u32 e = ids[slot];
+    if (shift && blockIdx.y==0) experts[i] = e;
+    u32 code = codes[e];
+    u32 j = (shift ? slot>>3 : i)*gridDim.y+blockIdx.y;
+    meta[blockIdx.y*stride+i] = code<=FQ2_CODE_FQ4P5 ? make_float2(scales[j]*0.5f,0.f)
+        : make_float2(scales[j],fq2_centre_s8(code)*float(sums[j]));
+}
+
+extern "C" __global__ void __launch_bounds__(512) fitq2_pf_grouped_kernel(
+    const uint64_t* table, const int4* wl, const int* count, const u32* sorted, const u32* offsets,
+    const int8_t* a, const float2* meta, u32 stride, float* y, u32 N, u32 K, u32 route) {
     if (blockIdx.y >= *count) return;
     int4 work = wl[blockIdx.y];
     u32 e = work.x;
+    if ((work.y-offsets[e])&64) return;
+    if (blockIdx.y+1 < *count && wl[blockIdx.y+1].x == work.x)
+        work.z += wl[blockIdx.y+1].z;
     __shared__ uint4 buf[2*fq2p::STAGE<64>];
     const u32* codes = reinterpret_cast<const u32*>(table+4*256);
     const float* units = reinterpret_cast<const float*>(codes+256);
@@ -251,13 +358,12 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_grouped_kernel(
     u32 code = codes[e], rot = route ? 0 : 128, shift = route ? 0 : 3;
     const u32* slots = sorted+work.y;
     float unit = units[e];
-    switch (code) {
-#define FQ2P_CASE(I) case I: fq2p::gemm<true,64,I>(buf,w,rows,signs,a,scales,sums,y,N,K,work.z,code,unit,rot,slots,shift,blockIdx.x,0); break
-        FQ2P_CASE(0); FQ2P_CASE(1); FQ2P_CASE(2); FQ2P_CASE(3); FQ2P_CASE(4);
-        FQ2P_CASE(5); FQ2P_CASE(6); FQ2P_CASE(7); FQ2P_CASE(8); FQ2P_CASE(9);
-        FQ2P_CASE(10); FQ2P_CASE(11); FQ2P_CASE(12); FQ2P_CASE(13); FQ2P_CASE(14); FQ2P_CASE(15);
-#undef FQ2P_CASE
-    }
+    if (code <= FQ2_CODE_FQ4P5)
+        fq2p::gemm<true,64,1>(buf,w,rows,signs,a,nullptr,nullptr,y,N,K,work.z,code,unit,
+            rot,slots,shift,blockIdx.x,work.y,meta+work.y,stride);
+    else
+        fq2p::gemm<true,64>(buf,w,rows,signs,a,nullptr,nullptr,y,N,K,work.z,code,unit,
+            rot,slots,shift,blockIdx.x,work.y,meta+work.y,stride);
 }
 
 // ───────────────────── HC 청크 융합(트랙 G-5) ─────────────────────
@@ -294,9 +400,7 @@ FQ2_INLINE int q8(float x, float inv) { return max(-127, min(127, __float2int_rn
 FQ2_INLINE void quant128(float4 x, int8_t* a, float* scales, int* sums, size_t i) {
     x.x *= norm128; x.y *= norm128; x.z *= norm128; x.w *= norm128;
     float peak = fmaxf(fmaxf(fabsf(x.x),fabsf(x.y)),fmaxf(fabsf(x.z),fabsf(x.w)));
-#pragma unroll
-    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full,peak,d));
-    peak = fmaxf(peak, 1e-8f);
+    peak = __uint_as_float(__reduce_max_sync(full, __float_as_uint(fmaxf(peak, 1e-8f))));
     float inv = __fdiv_rn(127.f, peak);
     int p = q8(x.x,inv), q = q8(x.y,inv), r = q8(x.z,inv), s = q8(x.w,inv);
     *reinterpret_cast<char4*>(a+i) = make_char4(p,q,r,s);
@@ -320,9 +424,8 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel
     const u32* __restrict__ dn_sign, float* __restrict__ inj_out, float* __restrict__ hc_inv,
     int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su) {
     using namespace fq2p;
-    __shared__ float sm[8192];
     __shared__ float sblk[2048];
-    __shared__ float red[32 * 4];
+    __shared__ float red[32 * 4], rms[32];
     const u32 t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8, e0 = t * 8;
     const size_t r = blockIdx.y;
     res += r * 8192;
@@ -340,8 +443,9 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel
     if (pend_blk != nullptr) {
         __syncthreads();
         const float w = 2.0f * sigm(pend_inj[g] / 4.0f);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
+        float4 l = read4(sblk+(e0&2047)), h = read4(sblk+(e0&2047)+4);
+        x[0] += l.x*w; x[1] += l.y*w; x[2] += l.z*w; x[3] += l.w*w;
+        x[4] += h.x*w; x[5] += h.y*w; x[6] += h.z*w; x[7] += h.w*w;
         *reinterpret_cast<float4*>(res + e0) = make_float4(x[0],x[1],x[2],x[3]);
         *reinterpret_cast<float4*>(res + e0 + 4) = make_float4(x[4],x[5],x[6],x[7]);
     }
@@ -349,11 +453,11 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel
 #pragma unroll
     for (int i = 0; i < 8; ++i) ss += x[i] * x[i];
     ss = wsum(ss);
-    if (lane == 0) red[warp] = ss;
+    if (lane == 0) rms[warp] = ss;
     __syncthreads();
     float gs = 0.f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) gs += red[g * 8 + w];
+    for (int w = 0; w < 8; ++w) gs += rms[g * 8 + w];
     const float inv = 1.0f / sqrtf(gs / 2048.0f + 1e-6f);
     if ((t & 255) == 0) hc_inv[r * 4 + g] = inv;
     float gm[8];
@@ -372,7 +476,6 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel
             for (int i = 0; i < 8; ++i) acc = fmaf(wv[i], xn[i], acc);
             p[s] = wsum(acc);
         }
-        __syncthreads();
         if (lane == 0) {
 #pragma unroll
             for (int s = 0; s < 4; ++s) red[s * 32 + warp] = p[s];
@@ -384,20 +487,43 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel
             inj_out[r * 4 + t] = acc;
         }
     }
-    *reinterpret_cast<float4*>(sm + e0) = make_float4(xn[0],xn[1],xn[2],xn[3]);
-    *reinterpret_cast<float4*>(sm + e0 + 4) = make_float4(xn[4],xn[5],xn[6],xn[7]);
-    __syncthreads();
+    // 16레인 × 8원소가 한 H128을 끝낸다. 기존 4원소/레인과 같은 버터플라이 순서다.
+    const u32 flags = dn_sign ? dn_sign[e0>>5] >> (e0&31) : 0;
 #pragma unroll
-    for (u32 h = 0; h < 2; ++h) {
-        u32 col = (warp + 32 * h) * 128 + lane * 4;
-        rq(read4(sm + col), dn_sign, col, a, sc, su, r * 8192 + col);
+    for (int i=0; i<8; ++i) if ((flags>>i)&1) xn[i] = -xn[i];
+#pragma unroll
+    for (int d=1; d<=4; d*=2) {
+#pragma unroll
+        for (int i=0; i<8; ++i) if (!(i&d)) bfly(xn[i],xn[i+d]);
+    }
+    float peak = 1e-8f;
+#pragma unroll
+    for (int i=0; i<8; ++i) {
+#pragma unroll
+        for (int d=1; d<16; d*=2) xn[i] = stepx(xn[i],d);
+        xn[i] *= norm128;
+        peak = fmaxf(peak,fabsf(xn[i]));
+    }
+    const u32 mask = lane < 16 ? 0xffffu : 0xffff0000u;
+    peak = __uint_as_float(__reduce_max_sync(mask,__float_as_uint(peak)));
+    float qi = __fdiv_rn(127.f,peak);
+    int q[8], sum = 0;
+#pragma unroll
+    for (int i=0; i<8; ++i) { q[i] = q8(xn[i],qi); sum += q[i]; }
+    auto out = reinterpret_cast<char4*>(a+r*8192+e0);
+    out[0] = make_char4(q[0],q[1],q[2],q[3]);
+    out[1] = make_char4(q[4],q[5],q[6],q[7]);
+    sum = __reduce_add_sync(mask,sum);
+    if (!(lane&15)) {
+        sc[r*64+t/16] = __fdiv_rn(peak,127.f);
+        su[r*64+t/16] = sum;
     }
 }
 
 // HC-2: lo(hc.down 출력, 회전 완료) → silu(/4) → hc.up용 H128+A8. qwen4_hc_mid_f32(null,null) + quant(256)와 같다.
 // grid(ceil(M/4)), block 256(워프 2개 = 1행).
 extern "C" __global__ void __launch_bounds__(256) fitq2_pf_hc_mid_quant_kernel(
-    const float* __restrict__ lo, const u32* __restrict__ up_sign,
+    const float* __restrict__ lo, const u32* __restrict__ down_sign, const u32* __restrict__ up_sign,
     int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su, u32 M) {
     using namespace fq2p;
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -406,10 +532,31 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_hc_mid_quant_kernel(
     u32 col = (warp & 1) * 128 + lane * 4;
     size_t off = size_t(r) * 256 + col;
     float4 v = read4(lo + off);
+    if (down_sign) v = h128_out(v, down_sign, col);
     float y0 = v.x / 4.0f, y1 = v.y / 4.0f, y2 = v.z / 4.0f, y3 = v.w / 4.0f;
     v = make_float4(y0 * sigm(y0), y1 * sigm(y1), y2 * sigm(y2), y3 * sigm(y3));
     rq(v, up_sign, col, a, sc, su, off);
 }
+
+namespace fq2p {
+FQ2_INLINE void mix_stream(float4& acc, float4 v, float4 x, float4 gm, float inv, u32 s) {
+    float4 o = make_float4(
+        sigm(v.x) * (x.x * inv * (1.0f + gm.x)), sigm(v.y) * (x.y * inv * (1.0f + gm.y)),
+        sigm(v.z) * (x.z * inv * (1.0f + gm.z)), sigm(v.w) * (x.w * inv * (1.0f + gm.w)));
+    if (s == 0) acc = o;
+    else {  // 참조는 smem 경유 합산이라 FMA 축약이 없다 → __fadd_rn으로 축약 금지.
+        acc.x = __fadd_rn(acc.x, o.x); acc.y = __fadd_rn(acc.y, o.y);
+        acc.z = __fadd_rn(acc.z, o.z); acc.w = __fadd_rn(acc.w, o.w);
+    }
+}
+FQ2_INLINE void mix_store(float4 acc, size_t r, u32 col, float* blk_in, float* tap,
+                         const u32* rot_sign, int8_t* a, float* sc, int* su) {
+    float4 out = make_float4(acc.x / 4.0f, acc.y / 4.0f, acc.z / 4.0f, acc.w / 4.0f);
+    *reinterpret_cast<float4*>(blk_in + r * 2048 + col) = out;
+    if (tap != nullptr) *reinterpret_cast<float4*>(tap + r * 10240 + col) = out;
+    if (rot_sign != nullptr) rq(out, rot_sign, col, a, sc, su, r * 2048 + col);
+}
+} // namespace fq2p
 
 // HC-3: gate(hc.up 출력, 회전 완료) → sigmoid(gate)·xn 4스트림 평균 → blk_in(+tap) (+옵션 다음 투영용 H128+A8).
 // xn = res·inv·(1+hc_norm) 재계산(qwen4_hc_norm_rht_f32와 같은 식). qwen4_hc_mix_out_f32와 같은 합산 순서.
@@ -429,17 +576,128 @@ extern "C" __global__ void __launch_bounds__(512) fitq2_pf_hc_mix_quant_kernel(
         float4 v = read4(gate + r * 8192 + gi);
         float4 x = read4(res + r * 8192 + gi);
         float4 gm = bf4(hc_norm + gi);
-        float4 o = make_float4(
-            sigm(v.x) * (x.x * inv * (1.0f + gm.x)), sigm(v.y) * (x.y * inv * (1.0f + gm.y)),
-            sigm(v.z) * (x.z * inv * (1.0f + gm.z)), sigm(v.w) * (x.w * inv * (1.0f + gm.w)));
-        if (s == 0) acc = o;
-        else {  // 참조는 smem 경유 합산이라 FMA 축약이 없다 → __fadd_rn으로 축약 금지.
-            acc.x = __fadd_rn(acc.x, o.x); acc.y = __fadd_rn(acc.y, o.y);
-            acc.z = __fadd_rn(acc.z, o.z); acc.w = __fadd_rn(acc.w, o.w);
+        mix_stream(acc, v, x, gm, inv, s);
+    }
+    mix_store(acc, r, col, blk_in, tap, rot_sign, a, sc, su);
+}
+
+// HC up plain8. CTA당 32토큰 × 128열, 워프당 16열. 두 K 블록의 스케일을 따로
+// 적용하고, 소비가 끝난 W 공간에서만 게이트를 전치한다. 네 스트림의 합은 레지스터에 남긴다.
+extern "C" __global__ void __launch_bounds__(256) fitq2_pf_hc_up_mix_quant_kernel(
+    const uint4* __restrict__ w, const float* __restrict__ rows, const u32* __restrict__ signs,
+    const uint4* __restrict__ ax, const float* __restrict__ sx, const float* __restrict__ res,
+    const float* __restrict__ hc_inv, const uint16_t* __restrict__ hc_norm,
+    float* __restrict__ blk_in, float* __restrict__ tap, const u32* __restrict__ rot_sign,
+    int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su, float unit, u32 M) {
+    using namespace fq2p;
+    __shared__ uint4 sw[2048], sa[512];
+    const u32 tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    const u32 m0 = blockIdx.y*32, n0 = blockIdx.x*128, col = n0 + lane*4;
+    const u32 row = tid/8, k = tid%8, n = warp*16 + lane/4;
+    const u32 t = (lane%4)*2;
+    float4 acc[4] = {};
+    float2 scale[4];
+#pragma unroll
+    for (u32 b=0; b<2; ++b) {
+        cp16(sa + b*256 + panel(row,k), ax + min(m0+row,M-1)*16 + b*8+k);
+    }
+#pragma unroll
+    for (u32 j=0; j<4; ++j) {
+        scale[j] = reinterpret_cast<const float2*>(sx)[min(m0+j*8+t,M-1)];
+    }
+    float2 odd[4];
+#pragma unroll
+    for (u32 j=0; j<4; ++j) {
+        odd[j] = reinterpret_cast<const float2*>(sx)[min(m0+j*8+t+1,M-1)];
+    }
+    auto stage = [&](u32 s, u32 b) {
+#pragma unroll
+        for (u32 i=0; i<4; ++i) {
+            u32 r = row + 32*i;
+            cp16(sw+((s&1)^b)*1024+panel(r,k),w+(s*2048+n0+r)*16+b*8+k);
+        }
+        commit();
+    };
+    stage(0,0);
+    stage(0,1);
+#pragma unroll 1
+    for (u32 s=0; s<4; ++s) {
+        const u32 gi = s*2048 + col;
+        float4 gm = bf4(hc_norm + gi);
+        float rs0 = rows[s*2048+n0+n]*unit, rs1 = rows[s*2048+n0+n+8]*unit;
+        float4 v[4] = {};
+#pragma unroll
+        for (u32 b=0; b<2; ++b) {
+            if (b==0) wait<1>(); else wait<0>();
+            __syncthreads();
+            int4 d[4] = {};
+#pragma unroll
+            for (u32 l=0; l<8; l+=2) {
+                uint4 p = signed8(matrix4(sw+((s&1)^b)*1024,warp*16,l));
+#pragma unroll
+                for (u32 j=0; j<4; j+=2)
+                    mma_pair(d[j],d[j+1],p,matrix4(sa+b*256,j*8,l));
+            }
+#pragma unroll
+            for (u32 j=0; j<4; ++j) {
+                float f = b ? scale[j].y : scale[j].x, g = b ? odd[j].y : odd[j].x;
+                v[j].x = fmaf(f,float(d[j].x),v[j].x);
+                v[j].y = fmaf(g,float(d[j].y),v[j].y);
+                v[j].z = fmaf(f,float(d[j].z),v[j].z);
+                v[j].w = fmaf(g,float(d[j].w),v[j].w);
+            }
+        }
+        // K=1의 배리어 이후 K=0 자리에 전치한다. 다음 스트림은 두 절반을 바꿔
+        // 현재 게이트를 소비하는 동안 다음 첫 K 블록을 미리 읽는다.
+        float* tile = reinterpret_cast<float*>(sw+(s&1)*1024);
+#pragma unroll
+        for (u32 j=0; j<4; ++j) {
+            u32 m = 8*j+t;
+            u32 i = panel(m,warp)*16+(n&15), h = panel(m+1,warp)*16+(n&15);
+            tile[i] = v[j].x*rs0; tile[h] = v[j].y*rs0;
+            tile[i+8] = v[j].z*rs1; tile[h+8] = v[j].w*rs1;
+        }
+        __syncthreads();
+        if (s<3) stage(s+1,0);
+#pragma unroll
+        for (u32 j=0; j<4; ++j) {
+            u32 m = 8*j+warp, r = min(m0+m,M-1);
+            float4 z = read4(tile+panel(m,lane/4)*16+4*(lane%4));
+            mix_stream(acc[j], h128_out(z,signs,gi), read4(res+r*8192+gi), gm, hc_inv[r*4+s], s);
+        }
+        if (s<3) {
+            __syncthreads();
+            stage(s+1,1);
         }
     }
-    float4 out = make_float4(acc.x / 4.0f, acc.y / 4.0f, acc.z / 4.0f, acc.w / 4.0f);
-    *reinterpret_cast<float4*>(blk_in + r * 2048 + col) = out;
-    if (tap != nullptr) *reinterpret_cast<float4*>(tap + r * 10240 + col) = out;
-    if (rot_sign != nullptr) rq(out, rot_sign, col, a, sc, su, r * 2048 + col);
+#pragma unroll
+    for (u32 j=0; j<4; ++j) {
+        u32 r = m0+8*j+warp;
+        if (r<M) mix_store(acc[j],r,col,blk_in,tap,rot_sign,a,sc,su);
+    }
+}
+
+// GDN 게이트와 다음 투영의 H128+A8. pf_gdn_gate의 4워프 제곱합을
+// 레인당 연속 4원소로 다시 배치하되 XOR 16,8,4,2,1 및 워프 합산 순서는 보존한다.
+extern "C" __global__ void fitq2_pf_gdn_gate_quant_kernel(
+    const float* o, const float* z, const uint16_t* norm, const u32* sign,
+    int8_t* a, float* sc, int* su) {
+    using namespace fq2p;
+    u32 lane = threadIdx.x&31, col = blockIdx.x*128+lane*4;
+    u32 i = blockIdx.y*4096+col;
+    float4 v = read4(o+i), g = read4(z+i), w = bf4(norm+lane*4);
+    auto squares = [](float x) {
+        float p = __fmul_rn(x,x);
+#pragma unroll
+        for (int d=4; d; d>>=1) p += __shfl_xor_sync(full,p,d);
+        return p;
+    };
+    float partial = (squares(v.x)+squares(v.z))+(squares(v.y)+squares(v.w));
+    float ss = 0;
+#pragma unroll
+    for (int j=0; j<32; j+=8) ss += __shfl_sync(full,partial,j);
+    float inv = 1.f/sqrtf(ss/128.f+1e-6f);
+    v = make_float4(v.x*inv*w.x*sigm(g.x), v.y*inv*w.y*sigm(g.y),
+                    v.z*inv*w.z*sigm(g.z), v.w*inv*w.w*sigm(g.w));
+    rq(v,sign,col,a,sc,su,i);
 }

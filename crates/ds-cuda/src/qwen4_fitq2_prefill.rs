@@ -93,13 +93,42 @@ impl<'a, 'd> Pf<'a, 'd> {
         let (norm, iw, dn) = (h.hc_norm.ptr, h.block_inject.ptr, h.down.sign_in);
         let mut p = kargs![res, pb, pi, po, norm, iw, dn, inj, inv, a, sc, sum];
         unsafe { self.x.pf.launch("fitq2_pf_hc_norm_quant_kernel", [1, m, 1], 1024, 0, self.st, &mut p)? };
-        self.gemm(&h.down, lo, false)?;
+        let d = &h.down;
+        let narrow = d.fitq2_code == Some(15) && (d.n, d.k, d.rot_out) == (256, 8192, 128) && d.out_signs != 0;
+        if narrow {
+            let (w, s, o, u) = (d.data, d.s_row, d.out_signs, d.unit);
+            let mut p = kargs![w, s, o, a, sc, lo, u, m];
+            unsafe { self.x.pf.launch("fitq2_pf_hc_down_kernel", [4, m.div_ceil(64), 1], 256, 0, self.st, &mut p)? };
+        } else {
+            self.gemm(d, lo, false)?;
+        }
         let usg = h.up.sign_in;
-        let mut p = kargs![lo, usg, a, sc, sum, m];
+        let up = &h.up;
+        let fused = up.fitq2_code == Some(15) && (up.n, up.k, up.rot_out) == (8192, 256, 128);
+        // 16개 CTA가 같은 up 입력을 읽는 동안 다음 투영 A8을 기록한다.
+        // 입력은 기존 8192 B/행 스크래치의 2048 B/행 출력 뒤에 둔다.
+        let ax = if fused { a + 2048 * u64::from(m) } else { a };
+        let sx = if fused { ax + 256 * u64::from(m) } else { sc };
+        let dos = if narrow { d.out_signs } else { 0 };
+        let mut p = kargs![lo, dos, usg, ax, sx, sum, m];
         unsafe { self.x.pf.launch("fitq2_pf_hc_mid_quant_kernel", [m.div_ceil(4), 1, 1], 256, 0, self.st, &mut p)? };
-        self.gemm(&h.up, gate, false)?;
+        if fused {
+            let (w, s, o, u) = (up.data, up.s_row, up.out_signs, up.unit);
+            let mut p = kargs![w, s, o, ax, sx, res, inv, norm, blk, tap, rot_sign, a, sc, sum, u, m];
+            return unsafe {
+                self.x.pf.launch("fitq2_pf_hc_up_mix_quant_kernel", [16, m.div_ceil(32), 1], 256, 0, self.st, &mut p)
+            };
+        }
+        self.gemm(up, gate, false)?;
         let mut p = kargs![gate, res, inv, norm, blk, tap, rot_sign, a, sc, sum];
         unsafe { self.x.pf.launch("fitq2_pf_hc_mix_quant_kernel", [m, 1, 1], 512, 0, self.st, &mut p) }
+    }
+
+    /// 게이트 결과를 H128+A8로 바로 저장해 FP32 중간 버퍼를 건너뛴다.
+    pub fn gdn_gate(&self, o: u64, z: u64, norm: u64, sign: u64) -> Result<(), String> {
+        let (a, sc, sum) = self.buffers();
+        let mut p = kargs![o, z, norm, sign, a, sc, sum];
+        unsafe { self.x.pf.launch("fitq2_pf_gdn_gate_quant_kernel", [32, self.rows as u32, 1], 32, 0, self.st, &mut p) }
     }
 
     /// 공유 전문가: gate/up 양자화 공유 → SwiGLU → down. `Batch::shared`와 같은 수치.
@@ -115,21 +144,27 @@ impl<'a, 'd> Pf<'a, 'd> {
     }
 
     /// 라우티드 256-MoE(gate_up → SwiGLU+H128+A8 → down). `Batch::routed`의 grouped 경로와 같은 수치.
-    pub fn routed(&self, mlp: &Qwen4Mlp, x: u64, ids: u64, [wl, count, sorted]: [u64; 3], gu: u64, dn: u64) -> Result<(), String> {
+    pub fn routed(&self, mlp: &Qwen4Mlp, x: u64, ids: u64, [wl, count, sorted, off]: [u64; 4], gu: u64, dn: u64) -> Result<(), String> {
         let (a, sc, sum) = self.buffers();
         let (m, top) = (self.rows as u32, 8u32);
         self.quant(x, mlp.gate_up.sign_in[0], 2048)?;
+        // A8·스케일·합(8704 B/행) 뒤에 정렬 순서의 메타데이터와 전문가 번호를 둔다.
+        let meta = self.scratch + 8704*u64::from(m);
+        let experts = meta + 1024*u64::from(m);
         for (set, y, route) in [(&mlp.gate_up, gu, 0u32), (&mlp.down, dn, 1)] {
             let (table, n, k) = (set.table, set.n as u32, set.k as u32);
             if route == 1 {
                 let z = 0u64;
                 let signs = set.sign_in_table();
-                let mut p = kargs![gu, z, ids, signs, z, a, sc, sum];
+                let mut p = kargs![gu, z, experts, signs, z, a, sc, sum];
                 unsafe { self.x.k.launch("fitq2_q4_swiglu_kernel", [4, m * top, 1], 32, 0, self.st, &mut p)? };
             }
-            let mut p = kargs![table, wl, count, sorted, a, sc, sum, y, n, k, route];
+            let (stride, shift) = (m*top, if route == 0 { 3u32 } else { 0 });
+            let mut p = kargs![table, ids, sorted, sc, sum, meta, experts, stride, shift];
+            unsafe { self.x.pf.launch("fitq2_pf_meta_kernel", [stride.div_ceil(256), k/128, 1], 256, 0, self.st, &mut p)? };
+            let mut p = kargs![table, wl, count, sorted, off, a, meta, stride, y, n, k, route];
             unsafe {
-                self.x.pf.launch("fitq2_pf_grouped_kernel", [n / 128, (8 * m).div_ceil(64) + 256, 1], 256, 0, self.st, &mut p)?
+                self.x.pf.launch("fitq2_pf_grouped_kernel", [n / 128, (8 * m).div_ceil(64) + 256, 1], 512, 0, self.st, &mut p)?
             };
         }
         Ok(())
