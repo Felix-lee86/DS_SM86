@@ -71,6 +71,39 @@ FQ2_INLINE uint4 signed8(uint4 v) {
 // 한 단(stage) = W 128행 × 128 K (1024 uint4) + A MT행 × 128 K (8·MT uint4). MT=64: 2단 48 KiB, MT=32: 2단 40 KiB.
 template<u32 MT> constexpr u32 STAGE = 1024 + 8*MT;
 
+// 타일 포인터 w가 주어졌을 때 r_in_tile(0..15) 행을 디코드(C<=FQ4P5는 2(q-centre) 변환 포함).
+// SMEM 패킹 버퍼에서도 동일하게 호출 가능(글로벌 메모리 접근 0).
+template<u32 C>
+FQ2_INLINE uint4 decode_tile_row_c(const u32* w, u32 i) {
+    uint4 v;
+    if constexpr (C == 9 || C == 8 || C == 10) {
+        // 16개 레인이 16행의 coarse 비트를 한 번씩 읽고 이전 행을 회전 공유한다.
+        constexpr u32 bits = C == 9 ? 24 : 32;
+        u32 cur = C == 9 ? fq2::window<12, 24>(w, (i + 1) * 24) : w[i];
+        u32 prev = __shfl_sync(full, cur, (i + 15) & 15, 16);
+        u32 f = C == 8 ? w[16 + i / 2] >> (4 * (i & 1)) : w[bits / 2 + i];
+        auto field = [&](u32 j, u32 k0, u32 k1) {
+            u32 d = (j + 1) * (bits / 4);
+            u32 st = __funnelshift_lc(cur << (32 - bits), prev, d) & (0xffffffffu >> (32 - bits));
+            u32 q = fq2::fold(st * k0);
+            if (C == 10) q += (st * k1) & 0x0f0f0f0fu;
+            return q + (C == 8 ? ((f >> j) & 0x01010101u) * 8 : ((f >> (j * 2)) & 0x03030303u) * 4);
+        };
+        constexpr u32 k00 = FQ2_K0[0], k01 = FQ2_K0[1], k02 = FQ2_K0[2], k03 = FQ2_K0[3];
+        constexpr u32 k10 = FQ2_K1[0], k11 = FQ2_K1[1], k12 = FQ2_K1[2], k13 = FQ2_K1[3];
+        v = make_uint4(field(0, k00, k10), field(1, k01, k11), field(2, k02, k12), field(3, k03, k13));
+    } else {
+        v = fq2::tile_row<C>(w, int(i));
+    }
+    // fq0p5..fq4p5는 q∈[0,57]이다. 2(q−centre)를 각 바이트에 정확히 담아
+    // MMA 자체에서 중심을 제거한다. 부호 비트 변환 전에는 바이트 간 올림이 없다.
+    if constexpr (C <= FQ2_CODE_FQ4P5) {
+        constexpr u32 bias = (128u - u32(2 * fq2_centre_s8(C))) * 0x01010101u;
+        return signed8(make_uint4(2 * v.x + bias, 2 * v.y + bias, 2 * v.z + bias, 2 * v.w + bias));
+    }
+    return v;
+}
+
 // 코드가 컴파일 시간에 정해진 행 디코드(fq2::load_row의 런타임 switch 제거). 수치는 load_row와 같다.
 template<u32 C>
 FQ2_INLINE uint4 load_row_c(const void* streams, u32 n, u32 k, u32 r, u32 kb) {
@@ -80,34 +113,7 @@ FQ2_INLINE uint4 load_row_c(const void* streams, u32 n, u32 k, u32 r, u32 kb) {
         return make_uint4(v.x ^ b, v.y ^ b, v.z ^ b, v.w ^ b);
     } else {
         const u32* w = static_cast<const u32*>(streams) + (size_t(kb)*(n >> 4) + (r >> 4))*fq2_words(C);
-        uint4 v;
-        if constexpr (C == 9 || C == 8 || C == 10) {
-            // 16개 레인이 16행의 coarse 비트를 한 번씩 읽고 이전 행을 회전 공유한다.
-            constexpr u32 bits = C==9 ? 24 : 32;
-            u32 i = r&15;
-            u32 cur = C==9 ? fq2::window<12,24>(w,(i+1)*24) : w[i];
-            u32 prev = __shfl_sync(full,cur,(i+15)&15,16);
-            u32 f = C==8 ? w[16+i/2]>>(4*(i&1)) : w[bits/2+i];
-            auto field = [&](u32 j, u32 k0, u32 k1) {
-                u32 d = (j+1)*(bits/4);
-                u32 st = __funnelshift_lc(cur<<(32-bits),prev,d) & (0xffffffffu>>(32-bits));
-                u32 q = fq2::fold(st*k0);
-                if (C==10) q += (st*k1)&0x0f0f0f0fu;
-                return q + (C==8 ? ((f>>j)&0x01010101u)*8 : ((f>>(j*2))&0x03030303u)*4);
-            };
-            constexpr u32 k00=FQ2_K0[0], k01=FQ2_K0[1], k02=FQ2_K0[2], k03=FQ2_K0[3];
-            constexpr u32 k10=FQ2_K1[0], k11=FQ2_K1[1], k12=FQ2_K1[2], k13=FQ2_K1[3];
-            v = make_uint4(field(0,k00,k10),field(1,k01,k11),field(2,k02,k12),field(3,k03,k13));
-        } else {
-            v = fq2::tile_row<C>(w, int(r & 15));
-        }
-        // fq0p5..fq4p5는 q∈[0,57]이다. 2(q−centre)를 각 바이트에 정확히 담아
-        // MMA 자체에서 중심을 제거한다. 부호 비트 변환 전에는 바이트 간 올림이 없다.
-        if constexpr (C <= FQ2_CODE_FQ4P5) {
-            constexpr u32 bias = (128u-u32(2*fq2_centre_s8(C)))*0x01010101u;
-            return signed8(make_uint4(2*v.x+bias,2*v.y+bias,2*v.z+bias,2*v.w+bias));
-        }
-        return v;
+        return decode_tile_row_c<C>(w, r & 15);
     }
 }
 
@@ -304,6 +310,165 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
     }
     }
 }
+// 패킹 스트림 cp.async 직독 Dense GEMM (128 출력 × 64 토큰, 256 스레드, 정적 SMEM 44 KiB).
+// - buf[0..1023]    (16 KiB): 현재 단 언팩 W (panel 레이아웃, MMA ldmatrix 소비)
+// - buf[1024..1535] ( 8 KiB): A 짝수 단 (cp.async)
+// - buf[1536..2047] ( 8 KiB): A 홀수 단 (cp.async)
+// - buf[2048..2815] (12 KiB): 다음 단 패킹 원시 W (8 kb × 8 r-tile × W_WORDS u32, 워프당 1 kb 100% 병합 cp.async)
+// 직전 L-4 역전(-25%)의 근본 원인(1-block/SM에서 글로벌 스칼라 로드 + ALU 디코드가 MMA 앞에 동기 노출)을
+// cp.async 비동기 패킹 프리페치 + SMEM 디코드로 해소한다. unpack_s8 DRAM 쓰기·재읽기 왕복 완전 제거.
+template<u32 C>
+FQ2_INLINE void gemm_dense_packed(uint4* buf, const void* weights, const float* rows, const u32* signs,
+                                  const int8_t* a, const float* scales, const int* sums,
+                                  float* y, u32 N, u32 K, u32 M, float unit, u32 rot, u32 bn, u32 bm) {
+    if constexpr (C == FQ2_CODE_PLAIN8) {
+        gemm<false, 64, FQ2_CODE_PLAIN8, true>(buf, weights, rows, signs, a, scales, sums, y,
+                                               N, K, M, FQ2_CODE_PLAIN8, unit, rot, nullptr, 0, bn, bm);
+        return;
+    } else {
+        constexpr u32 W_WORDS = fq2_words(C);
+        constexpr u32 NQ = 2 * W_WORDS; // 8 r-tile 연속 블록의 uint4 개수 (8..96, 16B 정렬 수학적 보장)
+        constexpr bool Half = (C <= FQ2_CODE_FQ4P5);
+        constexpr float centre = fq2_centre_s8(C);
+
+        uint4* sw = buf;
+        uint4* sa0 = buf + 1024;
+        uint4* sa1 = buf + 1536;
+        u32* spack = reinterpret_cast<u32*>(buf + 2048);
+
+        u32 tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+        u32 n0 = bn * 128, m0 = bm * 64;
+        u32 nr = (warp & 3) * 32, mr = (warp >> 2) * 32;
+        u32 B = K / 128;
+        u32 token = tid >> 3, kb = tid & 7;
+        u32 x0 = min(m0 + token, M - 1);
+        u32 x1 = min(m0 + token + 32, M - 1);
+
+        u32 ro[8];
+#pragma unroll
+        for (u32 e = 0; e < 8; ++e) {
+            u32 h = mr + (e >> 1) * 8 + (lane & 3) * 2 + (e & 1);
+            ro[e] = min(m0 + h, M - 1);
+        }
+
+        const uint4* ax = reinterpret_cast<const uint4*>(a);
+        const u32* wbase = static_cast<const u32*>(weights) + size_t(n0 >> 4) * W_WORDS;
+        const size_t stride_kb = size_t(N >> 4) * W_WORDS;
+
+        auto issue = [&](u32 b) {
+            uint4* sa = (b & 1) ? sa1 : sa0;
+            cp16(sa + panel(token, kb), ax + size_t(x0) * 8 * B + 8 * b + kb);
+            cp16(sa + panel(token + 32, kb), ax + size_t(x1) * 8 * B + 8 * b + kb);
+            // 워프 0..7이 kb 0..7의 연속 8 r-tile 블록을 16B 정렬 cp.async 병합 로드.
+            const uint4* src_kb = reinterpret_cast<const uint4*>(wbase + size_t(8 * b + warp) * stride_kb);
+            uint4* dst_kb = reinterpret_cast<uint4*>(spack) + size_t(warp) * NQ;
+#pragma unroll
+            for (u32 i = lane; i < NQ; i += 32) {
+                cp16(dst_kb + i, src_kb + i);
+            }
+            commit();
+        };
+
+        auto decode_spack_to_sw = [&]() {
+            u32 r_local = tid & 127;
+            u32 rt = r_local >> 4;
+            u32 rr = r_local & 15;
+            u32 kb_half = tid >> 7;
+#pragma unroll
+            for (u32 l = 0; l < 4; ++l) {
+                u32 kl = kb_half + 2 * l;
+                const u32* w = spack + (size_t(kl) * 8 + rt) * W_WORDS;
+                sw[panel(r_local, kl)] = decode_tile_row_c<C>(w, rr);
+            }
+        };
+
+        float4 v[2][4] = {};
+        issue(0);
+        wait<0>();
+        __syncthreads();
+        decode_spack_to_sw();
+        __syncthreads();
+        if (B > 1) issue(1);
+
+#pragma unroll 1
+        for (u32 b = 0; b < B; ++b) {
+            uint4* sa = (b & 1) ? sa1 : sa0;
+            float sc[8], off[8];
+#pragma unroll
+            for (u32 e = 0; e < 8; ++e) {
+                u32 i0 = ro[e] * B + b;
+                sc[e] = __ldg(scales + i0);
+                off[e] = Half ? 0.f : centre * float(__ldg(sums + i0));
+            }
+            int4 d[2][4] = {};
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint4 w[2] = {matrix4(sw, nr, k), matrix4(sw, nr + 16, k)};
+#pragma unroll
+                for (int j = 0; j < 4; j += 2) {
+                    uint4 x = matrix4(sa, mr + 8 * j, k);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        mma_pair(d[i][j], d[i][j + 1], w[i], x);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s0 = sc[2 * j], s1 = sc[2 * j + 1];
+                float o0 = off[2 * j], o1 = off[2 * j + 1];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    int4 p = d[i][j];
+                    float4& z = v[i][j];
+                    constexpr float hs = Half ? 0.5f : 1.f;
+                    z.x = fmaf(s0, float(p.x) * hs - o0, z.x);
+                    z.y = fmaf(s1, float(p.y) * hs - o1, z.y);
+                    z.z = fmaf(s0, float(p.z) * hs - o0, z.z);
+                    z.w = fmaf(s1, float(p.w) * hs - o1, z.w);
+                }
+            }
+            if (b + 1 < B) {
+                wait<0>();
+                __syncthreads();
+                decode_spack_to_sw();
+                __syncthreads();
+                if (b + 2 < B) issue(b + 2);
+            }
+        }
+
+        __syncthreads();
+        auto elem = [&](u32 m, u32 n) {
+            return (m * 8 + ((m & 7) ^ (n >> 4))) * 16 + (n & 15);
+        };
+        float* tile = reinterpret_cast<float*>(buf);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            u32 n = nr + i * 16 + (lane >> 2);
+            float s0 = rows[n0 + n] * unit, s1 = rows[n0 + n + 8] * unit;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u32 m = mr + 8 * j + (lane & 3) * 2;
+                u32 o = elem(m, n);
+                u32 nx = elem(m + 1, n);
+                float4 z = v[i][j];
+                tile[o] = z.x * s0; tile[nx] = z.y * s0;
+                tile[o + 8] = z.z * s1; tile[nx + 8] = z.w * s1;
+            }
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (u32 i = tid >> 5; i < 64 && m0 + i < M; i += 8) {
+            u32 col = lane * 4;
+            float4 z = *reinterpret_cast<const float4*>(tile + elem(i, col));
+            if (rot == 128) {
+                z = signs4(fht128(z), signs, n0 + col);
+                z = make_float4(z.x * norm128, z.y * norm128, z.z * norm128, z.w * norm128);
+            }
+            *reinterpret_cast<float4*>(y + size_t(m0 + i) * N + n0 + col) = z;
+        }
+    }
+}
 } // namespace fq2p
 
 using fq2p::u32;
@@ -327,7 +492,7 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_kernel(
 }
 
 // Packed dense: grid(N/128, ceil(M/64)), block(256). fitq2_pf_dense_kernel과 같은 스위즐·타일·누산 순서이며
-// W만 fitq2_unpack_s8 DRAM 사본 대신 패킹 스트림에서 직접 디코드한다(청크당 W 쓰기+재읽기 왕복 제거, C6).
+// W만 fitq2_unpack_s8 DRAM 사본 대신 cp.async 패킹 원시 프리페치 + SMEM 디코드로 직독한다(C6).
 // 코드는 진입에서 1회 분기(FQ2_DISPATCH, C2). SMEM은 커널에 한 번만 선언해 인스턴스별 중복 할당을 막는다.
 template<u32 C>
 FQ2_INLINE void dense_packed(uint4* buf, const void* w, const float* rows, const u32* signs, const int8_t* a,
@@ -335,7 +500,7 @@ FQ2_INLINE void dense_packed(uint4* buf, const void* w, const float* rows, const
     constexpr u32 G = 8;
     u32 tn = gridDim.x, tm = gridDim.y, L = blockIdx.y*tn + blockIdx.x;
     u32 first = (L/(G*tn))*G, gs = min(tm-first, G), r = L%(G*tn);
-    fq2p::gemm<false,64,C,true>(buf,w,rows,signs,a,scales,sums,y,N,K,M,C,unit,rot,nullptr,0,r/gs,first+r%gs);
+    fq2p::gemm_dense_packed<C>(buf,w,rows,signs,a,scales,sums,y,N,K,M,unit,rot,r/gs,first+r%gs);
 }
 extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_packed_kernel(
     const void* w, const float* rows, const u32* signs, const int8_t* a,

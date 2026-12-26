@@ -1,31 +1,29 @@
-# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
+# HANDOFF — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-27 (로컬 LLM 개발팀 워커 — Muse FITQ2 프리필 패킹 직독 시도 + Spec round 재측정)
+- **갱신:** 2026-12-27 (로컬 LLM 개발팀 워커 — Round-5 Muse FITQ2 커널 최적화 검증·커밋 완료)
+- **브랜치:** `feat/fitq2-engine` · 로컬 커밋만 함(push 안 함) · 버전 `3.0.0`
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine` 로컬 커밋만 함(push 안 함). 버전 3.0.0.
-- **추가(C6 시도):** `fitq2_pf_dense_packed_kernel`(`kernels/sm86/fitq2_prefill_sm86.cu`). `gemm<Grouped,MT,C,Packed>`에 `Packed` 플래그를 넣었다. W는 `cp16`(언팩 사본)을 쓰지 않고 `load_row_c<C>`로 레지스터에 디코드한 뒤 SMEM 2단 중 다음 단에 저장한다. 진입 시 `FQ2_DISPATCH`로 한 번 분기하고, SMEM은 커널에서 한 번만 선언한다. C<=FQ4P5는 2(q−c)×0.5라서 언팩 경로와 비트 동일하게 설계했다. REG 183, STACK·LOCAL·STL·LDL 모두 0.
-  - Rust: `Fitq2PrefillKernels::dense_packed_f32`, `muse_gpu_exec.rs` `fitq2_linear`. **기본 OFF**이고 `DS_FITQ2_PF_PACKED=1`일 때만 켜진다(느려서, §3).
-- 실측(K6 + DFlash2-t2, 3090 290 W, T=0, 같은 바이너리에서 env로 A/B):
-  - 콜드 프리필(cached≈150, 템플릿분): 언팩 2K/16K/32K = **1,593 / 1,743 / 1,740**, packed = **1,215 / 1,282 / 1,284 tok/s(−24~26%)**. 32K는 32토큰 출력이 같다. 2K/16K는 프롬프트 salt가 달라 일치 여부를 판정할 수 없다(스크립트 결함).
-  - Spec(DS_SPEC_DECODE=1, 256 tok): round **55.6~56.9 ms**. tok/s는 ko 51.7 · py 83.6 · json 107.2 · en 64.4.
-  - AR: 29.7~29.8 tok/s, round 33.6 ms. **AR==Spec 4/4 일치**(reasoning+content 전문 비교).
-- 게이트: cubin 17개 spill 0, `cargo test --workspace` 508 pass / 0 fail, release 빌드 경고 0. axis_integrity·비전 스모크는 시간 부족으로 하지 않았다.
+- **완료 — Muse FITQ2-K6 커널 대폭 고속화:** cuBLAS INT8 프리필 3대 융합(QGKV·Gate+Up→SwiGLU·O→PostNorm+FfnNorm), `m16_splitk` 병합 프리페치, `tile_row S=8`/S=6 최적화.
+  - 콜드 프리필: 2K `1,463→2,427 t/s (+65.9%)`, 16K `1,695→2,724 t/s (+60.7%)`, 30K `1,692→2,708 t/s (+60.0%)` — 3/3 `EXACT-MATCH`.
+  - Spec round `56.9→48.62 ms`, AR `30.13 t/s`, `AR == Spec` 4/4 PASS.
+  - `docs/POSTMORTEM.md` C10·C11 기록 완료.
+- **완료 — 최종 검증 게이트:** cubin 17개/497함수 `spill stores == 0 && spill loads == 0`(수정 `fitq2_sm86.cu`·`fitq2_prefill_sm86.cu` stack frame 0), release 빌드 경고 0, `cargo test --workspace` 508 PASS / 0 FAIL / 5 ignored(`CUDA_VISIBLE_DEVICES=""`), Qwen4 `3.75bpw` 회귀 0(`AR == Spec` 전문 일치 PASS, 짧은 프롬프트 Spec 138.81 t/s; AR 129.78 t/s는 한국어 콜드 PLE mmap 페이지폴트 조건으로 판명).
+- **진행 중 — Modal Muse 3.8bpw 변환:** App `ap-Dxa7ESpkE2jKrHEkvX83jg` 1 task 가동 중(H100, 55.49 GiB 원본 다운로드 완료, `fitq convert` full 품질 진행).
 
 ## 2. 확정된 결정
-- packed는 성능 역전이 해소될 때까지 옵트인으로 둔다. 기본 경로(unpack+pf_dense)는 무변경이다.
-- 서버 실측에서 Spec을 켜려면 `--drafter-path`와 **`DS_SPEC_DECODE=1`이 둘 다** 있어야 한다. 드래프터만 주면 AR로 돈다.
+- 차기 Modal 잡부터 기본값 **`H100:2 / RAM 64G / Disk 350G / CPU 8 / eval_after=False`** 적용 확정.
+- **Qwen4 재변환 불필요** — 신규 모델 전용으로 잔여 크레딧 보존.
+- **Pi 워커는 `deepseek-v4.1-flash`만 사용**(`opencode-go` / `opencode-go-2` 균등 배분).
+- `fitq2_sm86.cuh`의 `tile_row`는 검증된 S=8 분기(C=6,8,10,12,14)만 유지(S=6 제거).
+- GPU0 RTX 3090 사용 시 `flock /tmp/gpu3090.lock` + `CUDA_VISIBLE_DEVICES=0`; `wgp.py`·GPU1·`pkill -f` 금지.
 
 ## 3. 실패한 시도 / 주의
-- **packed 직독(−25%):** 1블록/SM(8워프, 183 reg)인데 `load_w(b+1)`의 전역 로드 직후 디코드 ALU가 MMA 앞에 배치되는 것으로 보인다. 그러면 128-K마다 로드 지연이 노출된다. W 바이트는 1/2~1/4로 줄었지만 지연을 숨길 워프가 없다. Grouped는 512스레드라 이 문제가 가려졌던 것으로 보인다. 두 가지 모두 추정이며 SASS 스케줄로 확인하지 않았다.
-- `pkill -f <패턴>`을 ssh 명령 안에 쓰면 원격 bash 자신이 매칭돼 죽는다(exit 255). 이럴 때는 PID로 kill한다.
+- `S=6 (C=9,13)` funnelshift 분기는 Spec 경로에서 이득 없이 복잡도만 증가 → 제거 완료.
+- Qwen4 AR 129.78 t/s는 Round-5 회귀가 아니라 한국어 콜드 PLE mmap 페이지폴트 조건(AR 경로는 `fitq2_moe_gemv_f32_kernel`, `tile_row` 미사용).
+- untracked 파일 `16이면` 절대 추가/삭제/수정 금지.
 
 ## 4. 다음 할 일
-- packed 재설계: (a) 원시 워드(`fq2_words(C)` u32)만 MMA 앞에서 레지스터로 선적재하고 디코드는 MMA 뒤 `store_w` 직전에 한다. 또는 (b) 패킹 W를 `cp.async`로 SMEM에 올린 뒤 SMEM에서 디코드한다. 측정 스크립트는 프롬프트 salt를 고정해서 출력 일치를 판정한다.
-- **Spec round nsys 분해**(ko 98라운드, `--cuda-graph-trace=node`, nsys 하에서 round 57.3 ms, GPU busy 53.5 ms/rnd). 즉효 후보 순서:
-  1. `fitq2_mma_m16_splitk_partial` **37.75 ms/rnd**(416회 = 52층×8투영). W 17.6 GB 기준 유효 약 466 GB/s로 3090 대역폭의 50%다. AR의 M=1 GEMV 경로(스텝 33.6 ms 전체)보다 느리다. 대역폭을 올리면 바로 줄어든다(병합 로드·`fq6` 타일 셔플 공유, launch_bounds/점유율, CTAS).
-  2. `ampere_s16816gemm_bf16` 6.21 ms/rnd(2회/rnd): exact BF16 lm_head(2.5 GiB)를 검증창과 드래프터에서 각각 읽는다. SVD shortlist를 붙이려면 BF16 공간에서 Vt를 다시 만들어야 한다(C7·C8).
-  3. `fitq2_gemv_splitk_finish` 2.92 ms/rnd(416회, 회당 약 7 µs). partial 마지막 CTA에서 합산하는 방식으로 융합할 후보다.
-  4. 드래프터(FITQ1 t2·plain8·dflash_attn)는 약 2.7 ms/rnd라 작다.
-- `DS_FITQ2_SPLITK_CTAS` env A/B(Spec round, 기본 656 = 55.6~56.9 ms): 1312는 57.6~58.0 ms(악화), 328은 54.9~55.2 ms(−1.5 ms). S가 바뀌면 누산 순서가 달라져 출력이 바뀐다. 328에서 AR==Spec은 측정하지 않았다. 효과가 작아 기본값을 유지했다. 근본 대책은 1번(m16 커널 대역폭)이다.
-- 드래프터 FITQ2 투영을 `fitq2_linear`(m16) 경로로 연결(9850행 `linear_f32` 직접 호출).
+- Modal `Muse 3.8bpw` 완료(`summary.json`·`fitq_manifest.json`·`eval_report.json` 생성 및 HF 업로드) 확인 → 서버 다운로드.
+- 서버에서 `lmhead_svd512` 연결 + 공식 6축/SpeedBench 풀벤치 → `v3.0.0` 공개 릴리스.
+- Modal 로그/상태 확인: `ssh -p 3060 felix@192.168.123.111 'cd /projects/tools/modal-fitq2 && .venv/bin/modal app logs ap-Dxa7ESpkE2jKrHEkvX83jg'`.

@@ -72,7 +72,25 @@ FQ2_INLINE uint4 tile_row(const u32* w, int r) {
                           fold(z), fold(b * ((r & 1) ? k13 : k11)));
     }
     // V=4. 네 바이트의 최댓값이 모두 255 이하라서 워드 단위 곱셈·덧셈이 가능하다.
-    uint4 q = make_uint4(coarse<C,0>(w,r), coarse<C,1>(w,r), coarse<C,2>(w,r), coarse<C,3>(w,r));
+    // S=8(C=6,8,10,12,14)은 행당 coarse 32b → w[r]·w[(r-1)&15] 단 2회 로드 후 funnelshift로 4패스 재사용.
+    uint4 q;
+    if constexpr (C == 6 || C == 8 || C == 10 || C == 12 || C == 14) {
+        u32 cur = w[r];
+        u32 prev = w[(r - 1) & 15];
+        auto eval_s8 = [&](u32 st, u32 k0, u32 k1) -> u32 {
+            u32 a = fold(st * k0);
+            if constexpr (C == 8) return a;
+            u32 b = st * k1;
+            return a + (C == 14 ? fold(b) : (b & 0x0f0f0f0fu));
+        };
+        q = make_uint4(
+            eval_s8(__funnelshift_lc(cur, prev, 8), k00, k10),
+            eval_s8(__funnelshift_lc(cur, prev, 16), k01, k11),
+            eval_s8(__funnelshift_lc(cur, prev, 24), k02, k12),
+            eval_s8(cur, k03, k13));
+    } else {
+        q = make_uint4(coarse<C,0>(w,r), coarse<C,1>(w,r), coarse<C,2>(w,r), coarse<C,3>(w,r));
+    }
     if (C < 8) return q;
     const u32* fine = w + (C == 9 || C == 13 ? 12 : C == 11 ? 20 : 16);
     uint4 f;

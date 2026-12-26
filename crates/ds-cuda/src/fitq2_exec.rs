@@ -18,6 +18,12 @@ pub const FITQ2_CUBIN_STEM: &str = "fitq2_sm86";
 /// `fitq2_sm86.cu` 심볼 7종 상수.
 pub const SYM_RHT_QUANT_F32: &str = "fitq2_rht_quant_a8_b128_f32_kernel";
 pub const SYM_RHT_QUANT_BF16: &str = "fitq2_rht_quant_a8_b128_bf16_kernel";
+pub const SYM_RHT_QUANT_ROW_BF16: &str = "fitq2_rht_quant_a8_row_bf16_kernel";
+pub const SYM_I32_EPILOGUE_F32: &str = "fitq2_i32_epilogue_f32_kernel";
+pub const SYM_I32_SWIGLU_QUANT_ROW: &str = "fitq2_i32_swiglu_quant_row_kernel";
+pub const SYM_I32_QGKV_EPILOGUE_F32: &str = "fitq2_i32_qgkv_epilogue_f32_kernel";
+pub const SYM_I32_POSTNORM_RMSNORM_QUANT_ROW: &str = "fitq2_i32_postnorm_rmsnorm_quant_row_kernel";
+pub const SYM_UNPACK_S8_FAST: &str = "fitq2_unpack_s8_fast_kernel";
 pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
 pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
 pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
@@ -411,6 +417,38 @@ impl<'d> Fitq2PrefillKernels<'d> {
         y: u64,
         m: u32,
     ) -> Result<(), String> {
+        self.launch_cfg(
+            sym,
+            [proj.n / 128, m.div_ceil(64), 1],
+            [256, 1, 1],
+            0,
+            stream,
+            proj,
+            w8,
+            a_i8,
+            a_scale,
+            a_sum,
+            y,
+            m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_cfg(
+        &self,
+        sym: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        w8: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
         let func = self
             .module
             .function(sym)
@@ -434,12 +472,12 @@ impl<'d> Fitq2PrefillKernels<'d> {
             (&mut unit as *mut f32).cast(),
             (&mut rot as *mut u32).cast(),
         ];
-        // SAFETY: params는 `fitq2_pf_dense_kernel`/`fitq2_pf_dense_packed_kernel` C ABI 인자 순서·타입과 일치하며 launch 반환까지 유효하다.
+        // SAFETY: params는 `fitq2_pf_dense*` 커널 C ABI 인자 순서·타입과 일치하며 launch 반환까지 유효하다.
         unsafe {
             func.launch_raw(
-                [proj.n / 128, m.div_ceil(64), 1],
-                [256, 1, 1],
-                0,
+                grid,
+                block,
+                shared_mem_bytes,
                 stream,
                 params.as_mut_ptr(),
                 ptr::null_mut(),
@@ -567,6 +605,302 @@ impl<'d> Fitq2Kernels<'d> {
             (&mut rot_in as *mut u32).cast(),
         ];
         self.launch(SYM_RHT_QUANT_BF16, cfg, stream, &mut params)
+    }
+
+    /// 2b) 대형 프리필 cuBLAS INT8 전용: BF16 입력 `[M, K]` → RHT(`rot_in` 1/128) + Per-Row A8 양자화.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_a8_row_bf16(
+        &self,
+        stream: &CudaStream<'_>,
+        x: u64,
+        sign_in: u64,
+        a_i8: u64,
+        amax_out: u64,
+        sum_out: u64,
+        m: u32,
+        k: u32,
+        rot_in: u32,
+    ) -> Result<(), String> {
+        if x == 0 || a_i8 == 0 || amax_out == 0 || sum_out == 0 {
+            return Err("FITQ2 quant_a8_row_bf16: 디바이스 포인터 0".into());
+        }
+        if m == 0 || k == 0 || k % 128 != 0 || !matches!(rot_in, 1 | 128) {
+            return Err(format!(
+                "FITQ2 quant_a8_row_bf16 차원 오류: M={m}, K={k}, rot_in={rot_in}"
+            ));
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [m, 1, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut x, mut sign_in, mut a_i8, mut amax_out, mut sum_out, mut k, mut rot_in) =
+            (x, sign_in, a_i8, amax_out, sum_out, k, rot_in);
+        let mut params: [*mut c_void; 7] = [
+            (&mut x as *mut u64).cast(),
+            (&mut sign_in as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut amax_out as *mut u64).cast(),
+            (&mut sum_out as *mut u64).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut rot_in as *mut u32).cast(),
+        ];
+        self.launch(SYM_RHT_QUANT_ROW_BF16, cfg, stream, &mut params)
+    }
+
+    /// 2c) 대형 프리필 cuBLAS INT8 결과 `c_i32 [M, N]` → FP32 `y [M, N]` (+`rot_out=128` 역-FHT).
+    /// `c_i32 == y` 인플레이스 실행 안전.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i32_epilogue_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        c_i32: u64,
+        amax: u64,
+        sum_a: u64,
+        proj: &Fitq2ProjBinding,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        if c_i32 == 0 || amax == 0 || sum_a == 0 || proj.s_row == 0 || y == 0 {
+            return Err("FITQ2 i32_epilogue_f32: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        check_rot_out_and_n(proj.n, proj.rot_out)?;
+        if proj.n % 128 != 0 || m == 0 {
+            return Err(format!("FITQ2 i32_epilogue_f32 차원 오류: M={m}, N={}", proj.n));
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [proj.n / 128, m.div_ceil(16), 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut c_i32, mut amax, mut sum_a, mut s_row, mut out_signs, mut y) =
+            (c_i32, amax, sum_a, proj.s_row, proj.out_signs, y);
+        let (mut mm, mut n, mut code_id, mut unit, mut rot_out) =
+            (m, proj.n, proj.code_id, proj.unit, proj.rot_out);
+        let mut params: [*mut c_void; 11] = [
+            (&mut c_i32 as *mut u64).cast(),
+            (&mut amax as *mut u64).cast(),
+            (&mut sum_a as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+        ];
+        self.launch(SYM_I32_EPILOGUE_F32, cfg, stream, &mut params)
+    }
+
+    /// 2d) 대형 프리필 Gate+Up `c_i32` 직결 1-Pass 융합: H128 → SwiGLU → Down RHT-128 + Per-Row INT8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i32_swiglu_quant_row(
+        &self,
+        stream: &CudaStream<'_>,
+        gate_i32: u64,
+        up_i32: u64,
+        in_amax: u64,
+        in_sum: u64,
+        gate: &Fitq2ProjBinding,
+        up: &Fitq2ProjBinding,
+        down: &Fitq2ProjBinding,
+        a_out: u64,
+        amax_out: u64,
+        sum_out: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        if gate_i32 == 0 || up_i32 == 0 || in_amax == 0 || in_sum == 0 || a_out == 0 {
+            return Err("FITQ2 i32_swiglu_quant_row: 디바이스 포인터 0".into());
+        }
+        if gate.n != 19_968 || up.n != 19_968 || down.k != 19_968 || m == 0 {
+            return Err(format!("FITQ2 i32_swiglu_quant_row 차원 오류: M={m}, N={}", gate.n));
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [m, 1, 1],
+            block: [512, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut gate_i32, mut up_i32, mut in_amax, mut in_sum) = (gate_i32, up_i32, in_amax, in_sum);
+        let (mut g_rows, mut g_osigns, mut g_code, mut g_unit) =
+            (gate.s_row, gate.out_signs, gate.code_id, gate.unit);
+        let (mut u_rows, mut u_osigns, mut u_code, mut u_unit) =
+            (up.s_row, up.out_signs, up.code_id, up.unit);
+        let (mut d_isigns, mut a_out, mut amax_out, mut sum_out) =
+            (down.sign_in, a_out, amax_out, sum_out);
+        let (mut k, mut d_rot_in) = (down.k, down.rot_in);
+        let mut params: [*mut c_void; 18] = [
+            (&mut gate_i32 as *mut u64).cast(),
+            (&mut up_i32 as *mut u64).cast(),
+            (&mut in_amax as *mut u64).cast(),
+            (&mut in_sum as *mut u64).cast(),
+            (&mut g_rows as *mut u64).cast(),
+            (&mut g_osigns as *mut u64).cast(),
+            (&mut g_code as *mut u32).cast(),
+            (&mut g_unit as *mut f32).cast(),
+            (&mut u_rows as *mut u64).cast(),
+            (&mut u_osigns as *mut u64).cast(),
+            (&mut u_code as *mut u32).cast(),
+            (&mut u_unit as *mut f32).cast(),
+            (&mut d_isigns as *mut u64).cast(),
+            (&mut a_out as *mut u64).cast(),
+            (&mut amax_out as *mut u64).cast(),
+            (&mut sum_out as *mut u64).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut d_rot_in as *mut u32).cast(),
+        ];
+        self.launch(SYM_I32_SWIGLU_QUANT_ROW, cfg, stream, &mut params)
+    }
+
+    /// 2e) 대형 프리필 Q+AttnGate+K+V `[8704 × 6656]` 1방 cuBLAS INT8 에필로그.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i32_qgkv_epilogue_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        c_i32: u64,
+        amax: u64,
+        sum_a: u64,
+        q: (&Fitq2ProjBinding, u64),
+        g: (&Fitq2ProjBinding, u64),
+        k: (&Fitq2ProjBinding, u64),
+        v: (&Fitq2ProjBinding, u64),
+        m: u32,
+    ) -> Result<(), String> {
+        if c_i32 == 0 || amax == 0 || sum_a == 0 || m == 0 {
+            return Err("FITQ2 i32_qgkv_epilogue_f32: 포인터/M 오류".into());
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [68, m.div_ceil(16), 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut c_i32, mut amax, mut sum_a) = (c_i32, amax, sum_a);
+        let (mut qr, mut qo, mut qc, mut qu, mut qd) = (q.0.s_row, q.0.out_signs, q.0.code_id, q.0.unit, q.1);
+        let (mut gr, mut go, mut gc, mut gu, mut gd) = (g.0.s_row, g.0.out_signs, g.0.code_id, g.0.unit, g.1);
+        let (mut kr, mut ko, mut kc, mut ku, mut kd) = (k.0.s_row, k.0.out_signs, k.0.code_id, k.0.unit, k.1);
+        let (mut vr, mut vo, mut vc, mut vu, mut vd) = (v.0.s_row, v.0.out_signs, v.0.code_id, v.0.unit, v.1);
+        let mut mm = m;
+        let mut params: [*mut c_void; 24] = [
+            (&mut c_i32 as *mut u64).cast(),
+            (&mut amax as *mut u64).cast(),
+            (&mut sum_a as *mut u64).cast(),
+            (&mut qr as *mut u64).cast(),
+            (&mut qo as *mut u64).cast(),
+            (&mut qc as *mut u32).cast(),
+            (&mut qu as *mut f32).cast(),
+            (&mut qd as *mut u64).cast(),
+            (&mut gr as *mut u64).cast(),
+            (&mut go as *mut u64).cast(),
+            (&mut gc as *mut u32).cast(),
+            (&mut gu as *mut f32).cast(),
+            (&mut gd as *mut u64).cast(),
+            (&mut kr as *mut u64).cast(),
+            (&mut ko as *mut u64).cast(),
+            (&mut kc as *mut u32).cast(),
+            (&mut ku as *mut f32).cast(),
+            (&mut kd as *mut u64).cast(),
+            (&mut vr as *mut u64).cast(),
+            (&mut vo as *mut u64).cast(),
+            (&mut vc as *mut u32).cast(),
+            (&mut vu as *mut f32).cast(),
+            (&mut vd as *mut u64).cast(),
+            (&mut mm as *mut u32).cast(),
+        ];
+        self.launch(SYM_I32_QGKV_EPILOGUE_F32, cfg, stream, &mut params)
+    }
+
+    /// 2f) 대형 프리필 OProj `c_i32` 직결 1-Pass: H128 → Centered PostNorm → Residual Add → Centered FfnNorm → Gate Per-Row INT8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i32_postnorm_rmsnorm_quant_row(
+        &self,
+        stream: &CudaStream<'_>,
+        residual: u64,
+        c_i32: u64,
+        in_amax: u64,
+        in_sum: u64,
+        o_proj: &Fitq2ProjBinding,
+        post_w: u64,
+        post_eps: f32,
+        norm_w: u64,
+        norm_eps: f32,
+        next_isigns: u64,
+        a_out: u64,
+        amax_out: u64,
+        sum_out: u64,
+        next_rot_in: u32,
+        m: u32,
+    ) -> Result<(), String> {
+        if residual == 0 || c_i32 == 0 || in_amax == 0 || in_sum == 0 || post_w == 0 || norm_w == 0 || a_out == 0 {
+            return Err("FITQ2 i32_postnorm_rmsnorm_quant_row: 디바이스 포인터 0".into());
+        }
+        if o_proj.n != 6656 || m == 0 || !matches!(next_rot_in, 1 | 128) {
+            return Err(format!("FITQ2 i32_postnorm_rmsnorm_quant_row 차원 오류: M={m}, N={}", o_proj.n));
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [m, 1, 1],
+            block: [512, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut residual, mut c_i32, mut in_amax, mut in_sum) = (residual, c_i32, in_amax, in_sum);
+        let (mut o_rows, mut o_osigns, mut o_code, mut o_unit) =
+            (o_proj.s_row, o_proj.out_signs, o_proj.code_id, o_proj.unit);
+        let (mut post_w, mut post_eps, mut norm_w, mut norm_eps) = (post_w, post_eps, norm_w, norm_eps);
+        let (mut next_isigns, mut a_out, mut amax_out, mut sum_out, mut next_rot_in) =
+            (next_isigns, a_out, amax_out, sum_out, next_rot_in);
+        let mut params: [*mut c_void; 17] = [
+            (&mut residual as *mut u64).cast(),
+            (&mut c_i32 as *mut u64).cast(),
+            (&mut in_amax as *mut u64).cast(),
+            (&mut in_sum as *mut u64).cast(),
+            (&mut o_rows as *mut u64).cast(),
+            (&mut o_osigns as *mut u64).cast(),
+            (&mut o_code as *mut u32).cast(),
+            (&mut o_unit as *mut f32).cast(),
+            (&mut post_w as *mut u64).cast(),
+            (&mut post_eps as *mut f32).cast(),
+            (&mut norm_w as *mut u64).cast(),
+            (&mut norm_eps as *mut f32).cast(),
+            (&mut next_isigns as *mut u64).cast(),
+            (&mut a_out as *mut u64).cast(),
+            (&mut amax_out as *mut u64).cast(),
+            (&mut sum_out as *mut u64).cast(),
+            (&mut next_rot_in as *mut u32).cast(),
+        ];
+        self.launch(SYM_I32_POSTNORM_RMSNORM_QUANT_ROW, cfg, stream, &mut params)
+    }
+
+    /// 5b) 고속 SMEM 전치 언팩(`N%16==0, K%128==0`): 읽기+쓰기 100% 병합 128B 풀-버스트.
+    pub fn unpack_s8_fast(
+        &self,
+        stream: &CudaStream<'_>,
+        streams: u64,
+        q_s8: u64,
+        n: u32,
+        k: u32,
+        code_id: u32,
+    ) -> Result<(), String> {
+        if streams == 0 || q_s8 == 0 {
+            return Err("FITQ2 unpack_s8_fast: 디바이스 포인터 0".into());
+        }
+        if n == 0 || k == 0 || n % 16 != 0 || k % 128 != 0 {
+            return self.unpack_s8(stream, streams, q_s8, n, k, code_id);
+        }
+        check_code_id(code_id)?;
+        let cfg = Fitq2LaunchConfig {
+            grid: [k / 128, n / 16, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut streams, mut q_s8, mut n, mut k, mut code_id) = (streams, q_s8, n, k, code_id);
+        let mut params: [*mut c_void; 5] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut q_s8 as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+        ];
+        self.launch(SYM_UNPACK_S8_FAST, cfg, stream, &mut params)
     }
 
     /// 3) `fitq2_gemv_f32_kernel` 직접 실행.
