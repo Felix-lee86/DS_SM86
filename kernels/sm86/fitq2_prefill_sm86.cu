@@ -259,3 +259,187 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_grouped_kernel(
 #undef FQ2P_CASE
     }
 }
+
+// ───────────────────── HC 청크 융합(트랙 G-5) ─────────────────────
+// 기존 고속 경로(qwen4_hc_norm_rht_f32 → quant → hc.down → qwen4_hc_mid_f32 → quant → hc.up → qwen4_hc_mix_out_f32
+// → 다음 투영 quant)와 수치가 비트 단위로 같다(같은 연산·같은 합산 순서). 줄인 것은 xn(8192 f32)·mid·blk_in 왕복과
+// 양자화 런치 3회/HC다. xn은 저장하지 않고 mix 단계에서 res·hc_inv·(1+hc_norm)으로 같은 식으로 재계산한다.
+namespace fq2p {
+FQ2_INLINE float4 read4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+FQ2_INLINE float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+FQ2_INLINE float wsum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(full, v, o);
+    return v;
+}
+FQ2_INLINE float bf_lo(u32 w) { return __uint_as_float(w << 16); }
+FQ2_INLINE float bf_hi(u32 w) { return __uint_as_float(w & 0xffff0000u); }
+FQ2_INLINE void ldbf8(const uint16_t* p, float (&f)[8]) {
+    uint4 w = __ldg(reinterpret_cast<const uint4*>(p));
+    f[0] = bf_lo(w.x); f[1] = bf_hi(w.x); f[2] = bf_lo(w.y); f[3] = bf_hi(w.y);
+    f[4] = bf_lo(w.z); f[5] = bf_hi(w.z); f[6] = bf_lo(w.w); f[7] = bf_hi(w.w);
+}
+FQ2_INLINE float4 bf4(const uint16_t* p) {
+    uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
+    return make_float4(bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y));
+}
+// 출력 회전 S_out·H128/√128 (qwen4 q4c_h128_out과 같은 연산: fmaf(±1,v,o) = v+o / o−v).
+FQ2_INLINE float4 h128_out(float4 v, const u32* sg, u32 gi) {
+    const float scale = 1.0f / sqrtf(128.0f);
+    v = signs4(fht128(v), sg, gi);
+    return make_float4(v.x*scale, v.y*scale, v.z*scale, v.w*scale);
+}
+FQ2_INLINE int q8(float x, float inv) { return max(-127, min(127, __float2int_rn(x * inv))); }
+// fq2::quant128과 같은 수치(워프 1개 = 128원소 블록 1개).
+FQ2_INLINE void quant128(float4 x, int8_t* a, float* scales, int* sums, size_t i) {
+    x.x *= norm128; x.y *= norm128; x.z *= norm128; x.w *= norm128;
+    float peak = fmaxf(fmaxf(fabsf(x.x),fabsf(x.y)),fmaxf(fabsf(x.z),fabsf(x.w)));
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full,peak,d));
+    peak = fmaxf(peak, 1e-8f);
+    float inv = __fdiv_rn(127.f, peak);
+    int p = q8(x.x,inv), q = q8(x.y,inv), r = q8(x.z,inv), s = q8(x.w,inv);
+    *reinterpret_cast<char4*>(a+i) = make_char4(p,q,r,s);
+    int sum = __reduce_add_sync(full, p+q+r+s);
+    if (!(threadIdx.x & 31)) {
+        scales[i >> 7] = __fdiv_rn(peak,127.f);
+        sums[i >> 7] = sum;
+    }
+}
+// H128(sign_in) + A8: fq2::rht(K, rot=128)와 같다.
+FQ2_INLINE void rq(float4 v, const u32* sg, u32 col, int8_t* a, float* sc, int* su, size_t i) {
+    quant128(fht128(signs4(v, sg, col)), a, sc, su, i);
+}
+} // namespace fq2p
+
+// HC-1: [지연 combine] + 스트림별 RMSNorm + block_inject + hc.down용 H128+A8 직출력. grid(1, M), block 1024.
+// qwen4_hc_norm_rht_f32(sign=null)과 같은 합산 순서. xn은 쓰지 않고 inv[r][4]만 남긴다.
+extern "C" __global__ void __launch_bounds__(1024) fitq2_pf_hc_norm_quant_kernel(
+    float* __restrict__ res, const float* __restrict__ pend_blk, const float* __restrict__ pend_inj,
+    const u32* __restrict__ pend_osign, const uint16_t* __restrict__ hc_norm, const uint16_t* __restrict__ inj_w,
+    const u32* __restrict__ dn_sign, float* __restrict__ inj_out, float* __restrict__ hc_inv,
+    int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su) {
+    using namespace fq2p;
+    __shared__ float sm[8192];
+    __shared__ float sblk[2048];
+    __shared__ float red[32 * 4];
+    const u32 t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8, e0 = t * 8;
+    const size_t r = blockIdx.y;
+    res += r * 8192;
+    if (pend_blk != nullptr) { pend_blk += r * 2048; pend_inj += r * 4; }
+    if (pend_blk != nullptr && warp < 16) {
+        float4 v = read4(pend_blk + warp * 128 + lane * 4);
+        if (pend_osign != nullptr) v = h128_out(v, pend_osign, warp * 128 + lane * 4);
+        *reinterpret_cast<float4*>(&sblk[warp * 128 + lane * 4]) = v;
+    }
+    float x[8];
+    {
+        float4 u = read4(res + e0), w = read4(res + e0 + 4);
+        x[0]=u.x; x[1]=u.y; x[2]=u.z; x[3]=u.w; x[4]=w.x; x[5]=w.y; x[6]=w.z; x[7]=w.w;
+    }
+    if (pend_blk != nullptr) {
+        __syncthreads();
+        const float w = 2.0f * sigm(pend_inj[g] / 4.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[i] += sblk[(e0 & 2047) + i] * w;
+        *reinterpret_cast<float4*>(res + e0) = make_float4(x[0],x[1],x[2],x[3]);
+        *reinterpret_cast<float4*>(res + e0 + 4) = make_float4(x[4],x[5],x[6],x[7]);
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ss += x[i] * x[i];
+    ss = wsum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float gs = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) gs += red[g * 8 + w];
+    const float inv = 1.0f / sqrtf(gs / 2048.0f + 1e-6f);
+    if ((t & 255) == 0) hc_inv[r * 4 + g] = inv;
+    float gm[8];
+    ldbf8(hc_norm + e0, gm);
+    float xn[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) xn[i] = x[i] * inv * (1.0f + gm[i]);
+    if (inj_w != nullptr) {
+        float p[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float wv[8];
+            ldbf8(inj_w + (size_t)s * 8192 + e0, wv);
+            float acc = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc = fmaf(wv[i], xn[i], acc);
+            p[s] = wsum(acc);
+        }
+        __syncthreads();
+        if (lane == 0) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) red[s * 32 + warp] = p[s];
+        }
+        __syncthreads();
+        if (t < 4) {
+            float acc = 0.f;
+            for (int w = 0; w < 32; ++w) acc += red[t * 32 + w];
+            inj_out[r * 4 + t] = acc;
+        }
+    }
+    *reinterpret_cast<float4*>(sm + e0) = make_float4(xn[0],xn[1],xn[2],xn[3]);
+    *reinterpret_cast<float4*>(sm + e0 + 4) = make_float4(xn[4],xn[5],xn[6],xn[7]);
+    __syncthreads();
+#pragma unroll
+    for (u32 h = 0; h < 2; ++h) {
+        u32 col = (warp + 32 * h) * 128 + lane * 4;
+        rq(read4(sm + col), dn_sign, col, a, sc, su, r * 8192 + col);
+    }
+}
+
+// HC-2: lo(hc.down 출력, 회전 완료) → silu(/4) → hc.up용 H128+A8. qwen4_hc_mid_f32(null,null) + quant(256)와 같다.
+// grid(ceil(M/4)), block 256(워프 2개 = 1행).
+extern "C" __global__ void __launch_bounds__(256) fitq2_pf_hc_mid_quant_kernel(
+    const float* __restrict__ lo, const u32* __restrict__ up_sign,
+    int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su, u32 M) {
+    using namespace fq2p;
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 r = blockIdx.x * 4 + warp / 2;
+    if (r >= M) return;
+    u32 col = (warp & 1) * 128 + lane * 4;
+    size_t off = size_t(r) * 256 + col;
+    float4 v = read4(lo + off);
+    float y0 = v.x / 4.0f, y1 = v.y / 4.0f, y2 = v.z / 4.0f, y3 = v.w / 4.0f;
+    v = make_float4(y0 * sigm(y0), y1 * sigm(y1), y2 * sigm(y2), y3 * sigm(y3));
+    rq(v, up_sign, col, a, sc, su, off);
+}
+
+// HC-3: gate(hc.up 출력, 회전 완료) → sigmoid(gate)·xn 4스트림 평균 → blk_in(+tap) (+옵션 다음 투영용 H128+A8).
+// xn = res·inv·(1+hc_norm) 재계산(qwen4_hc_norm_rht_f32와 같은 식). qwen4_hc_mix_out_f32와 같은 합산 순서.
+// grid(M), block 512(워프 16개 × 128열).
+extern "C" __global__ void __launch_bounds__(512) fitq2_pf_hc_mix_quant_kernel(
+    const float* __restrict__ gate, const float* __restrict__ res, const float* __restrict__ hc_inv,
+    const uint16_t* __restrict__ hc_norm, float* __restrict__ blk_in, float* __restrict__ tap,
+    const u32* __restrict__ rot_sign, int8_t* __restrict__ a, float* __restrict__ sc, int* __restrict__ su) {
+    using namespace fq2p;
+    const size_t r = blockIdx.x;
+    const u32 col = threadIdx.x * 4;
+    float4 acc = make_float4(0, 0, 0, 0);
+#pragma unroll
+    for (u32 s = 0; s < 4; ++s) {
+        u32 gi = s * 2048 + col;
+        float inv = hc_inv[r * 4 + s];
+        float4 v = read4(gate + r * 8192 + gi);
+        float4 x = read4(res + r * 8192 + gi);
+        float4 gm = bf4(hc_norm + gi);
+        float4 o = make_float4(
+            sigm(v.x) * (x.x * inv * (1.0f + gm.x)), sigm(v.y) * (x.y * inv * (1.0f + gm.y)),
+            sigm(v.z) * (x.z * inv * (1.0f + gm.z)), sigm(v.w) * (x.w * inv * (1.0f + gm.w)));
+        if (s == 0) acc = o;
+        else {  // 참조는 smem 경유 합산이라 FMA 축약이 없다 → __fadd_rn으로 축약 금지.
+            acc.x = __fadd_rn(acc.x, o.x); acc.y = __fadd_rn(acc.y, o.y);
+            acc.z = __fadd_rn(acc.z, o.z); acc.w = __fadd_rn(acc.w, o.w);
+        }
+    }
+    float4 out = make_float4(acc.x / 4.0f, acc.y / 4.0f, acc.z / 4.0f, acc.w / 4.0f);
+    *reinterpret_cast<float4*>(blk_in + r * 2048 + col) = out;
+    if (tap != nullptr) *reinterpret_cast<float4*>(tap + r * 10240 + col) = out;
+    if (rot_sign != nullptr) rq(out, rot_sign, col, a, sc, su, r * 2048 + col);
+}

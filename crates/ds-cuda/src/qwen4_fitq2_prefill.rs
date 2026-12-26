@@ -6,7 +6,7 @@
 //! INT8 TC 284 TOPS를 이길 수 없어(16K: GEMM 677 ms ≈ INT8 659 ms + 에필로그 213 ms) 트랙 G-3에서 제거했다.
 use crate::driver::{CudaDriver, CudaStream};
 use crate::qwen4_gpu_exec::{kargs, KMod};
-use crate::qwen4_weights::{GpuLinear, Qwen4Mlp};
+use crate::qwen4_weights::{GpuLinear, Qwen4Hc, Qwen4Mlp};
 
 use crate::qwen4_fitq2::WBUF;
 
@@ -67,7 +67,12 @@ impl<'a, 'd> Pf<'a, 'd> {
 
     /// 같은 입력 `x`를 쓰는 투영 묶음. `sign_in`이 모두 같을 때만 양자화를 공유한다.
     pub fn dense_group(&self, x: u64, items: &[(&GpuLinear, u64, bool)]) -> Result<(), String> {
-        let mut last: Option<(u64, usize)> = None;
+        self.dense_group_pre(x, 0, items)
+    }
+
+    /// `pre != 0`: 직전 `hc`가 `x`(K=2048)를 `sign_in == pre`로 이미 스크래치에 양자화해 두었다.
+    pub fn dense_group_pre(&self, x: u64, pre: u64, items: &[(&GpuLinear, u64, bool)]) -> Result<(), String> {
+        let mut last: Option<(u64, usize)> = if pre != 0 { Some((pre, 2048)) } else { None };
         for &(l, y, defer) in items {
             if last != Some((l.sign_in, l.k)) {
                 self.quant(x, l.sign_in, l.k as u32)?;
@@ -76,6 +81,25 @@ impl<'a, 'd> Pf<'a, 'd> {
             self.gemm(l, y, defer)?;
         }
         Ok(())
+    }
+
+    /// HC 청크 융합(트랙 G-5): norm+inject+A8 → hc.down → mid+A8 → hc.up → mix(+다음 투영 A8).
+    /// 기존 6단계(`qwen4_hc_norm_rht_f32`·quant·mid·quant·mix_out·다음 quant)와 비트 단위로 같다.
+    /// `rot_sign != 0`이면 blk_in을 그 부호로 양자화해 스크래치에 남긴다(소비자는 `dense_group_pre`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc(&self, h: &Qwen4Hc, [pb, pi, po]: [u64; 3], [res, inv, lo, gate, blk, inj, tap]: [u64; 7], rot_sign: u64) -> Result<(), String> {
+        let (a, sc, sum) = self.buffers();
+        let m = self.rows as u32;
+        let (norm, iw, dn) = (h.hc_norm.ptr, h.block_inject.ptr, h.down.sign_in);
+        let mut p = kargs![res, pb, pi, po, norm, iw, dn, inj, inv, a, sc, sum];
+        unsafe { self.x.pf.launch("fitq2_pf_hc_norm_quant_kernel", [1, m, 1], 1024, 0, self.st, &mut p)? };
+        self.gemm(&h.down, lo, false)?;
+        let usg = h.up.sign_in;
+        let mut p = kargs![lo, usg, a, sc, sum, m];
+        unsafe { self.x.pf.launch("fitq2_pf_hc_mid_quant_kernel", [m.div_ceil(4), 1, 1], 256, 0, self.st, &mut p)? };
+        self.gemm(&h.up, gate, false)?;
+        let mut p = kargs![gate, res, inv, norm, blk, tap, rot_sign, a, sc, sum];
+        unsafe { self.x.pf.launch("fitq2_pf_hc_mix_quant_kernel", [m, 1, 1], 512, 0, self.st, &mut p) }
     }
 
     /// 공유 전문가: gate/up 양자화 공유 → SwiGLU → down. `Batch::shared`와 같은 수치.

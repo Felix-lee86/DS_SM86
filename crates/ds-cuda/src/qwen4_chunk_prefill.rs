@@ -189,6 +189,8 @@ pub struct ChunkPrefill<'e, 'd> {
     hc_up_fuse: bool,
     /// FITQ2 프리필 전용 경로(양자화 공유 + cp.async GEMM, `PF_FQ2_FAST=0`으로 `Batch` 폴백).
     fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
+    /// 직전 FITQ2 HC가 blk_in을 이 `sign_in`으로 스크래치에 양자화해 두었는가(0 = 없음). 소비자가 `take`한다.
+    fq2_pre: Cell<u64>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -376,6 +378,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             } else {
                 None
             },
+            fq2_pre: Cell::new(0),
         })
     }
 
@@ -694,23 +697,18 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let b = &self.b;
         let st = &self.ex.stream;
         if self.ex.fq2.is_some() {
+            self.fq2_pre.set(0);
+            let mixer = !want_blk_f32;
             if let Some(f) = self.fast(m, &[&hc.down, &hc.up]) {
-                // `Batch::hc`와 같은 커널 순서, Dense만 프리필 전용 경로.
-                let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
-                let (norm, iw, z) = (hc.hc_norm.ptr, hc.block_inject.ptr, 0u64);
-                let (res, xn, lo, mid, gate, blk) = (b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in);
-                let grid = [1, m as u32, 1];
-                let mut p = kargs![res, pb, pi, po, norm, iw, z, xn, z, inj_out];
-                unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", grid, 1024, 0, st, &mut p)? };
-                f.dense_group(xn, &[(&hc.down, lo, false)])?;
-                let mut p = kargs![lo, z, z, mid];
-                unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", grid, 64, 0, st, &mut p)? };
-                f.dense_group(mid, &[(&hc.up, gate, false)])?;
-                let mut p = kargs![gate, z, xn, z, blk, z, tap];
-                unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", grid, 1024, 0, st, &mut p)? };
+                // 트랙 G-5: HC 청크 융합(`Pf::hc`, 기존 경로와 비트 동일). 믹서 입력이면 다음 투영 A8까지 직출력.
+                let pb = pend.map_or([0, 0, 0], |p| [p.blk, p.inj, p.osign]);
+                let pre = if mixer { rot_sign } else { 0 };
+                f.hc(hc, pb, [b.res, b.hc_inv, b.lo, b.gate_rot, b.blk_in, inj_out, tap], pre)?;
+                self.fq2_pre.set(pre);
             } else {
                 self.batch(m).hc(hc, pend, inj_out, tap, [b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in])?;
             }
+            self.tick("hc")?;
             return Ok(false);
         }
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
@@ -813,10 +811,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         // 고속 경로는 GEMM 에필로그의 인라인 H128(`qwen4_rht_out_f32`와 비트 동일)로 출력 회전을 끝낸다.
         let mut rotated = false;
+        let pre = self.fq2_pre.take();
         let (dq, dz) = if ex.fq2.is_some() {
             if let Some(f) = self.fast(m, &[&g.in_proj_qkv, &g.in_proj_z]) {
                 let inl = g.in_proj_qkv.rot_out == 128 && g.in_proj_z.rot_out == 128;
-                f.dense_group(b.blk_in, &[(&g.in_proj_qkv, b.qkv, !inl), (&g.in_proj_z, b.zbuf, !inl)])?;
+                let pre = if pre == g.in_proj_qkv.sign_in { pre } else { 0 };
+                f.dense_group_pre(b.blk_in, pre, &[(&g.in_proj_qkv, b.qkv, !inl), (&g.in_proj_z, b.zbuf, !inl)])?;
                 rotated = inl;
             } else {
                 let batch = self.batch(m);
@@ -915,10 +915,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
         let ctx = ex.cfg.max_ctx;
+        let pre = self.fq2_pre.take();
         if ex.fq2.is_some() {
             let (kl, vl) = (a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?);
             if let Some(f) = self.fast(m, &[&a.q_proj, kl, vl]) {
-                f.dense_group(b.blk_in, &[(&a.q_proj, b.qrot, true), (kl, b.kraw, false), (vl, b.vraw, false)])?;
+                let pre = if pre == a.q_proj.sign_in { pre } else { 0 };
+                f.dense_group_pre(b.blk_in, pre, &[(&a.q_proj, b.qrot, true), (kl, b.kraw, false), (vl, b.vraw, false)])?;
             } else {
                 let batch = self.batch(m);
                 batch.dense(b.blk_in, &a.q_proj, b.qrot, true)?;
