@@ -38,6 +38,7 @@ pub mod qwen4_cublas;
 pub mod qwen4_dflash;
 pub mod qwen4_dflash_ref;
 mod qwen4_fitq2;
+mod qwen4_fitq2_prefill;
 pub mod qwen4_fitq_gpu;
 pub mod qwen4_fitq_ref;
 pub mod qwen4_forward_ref;

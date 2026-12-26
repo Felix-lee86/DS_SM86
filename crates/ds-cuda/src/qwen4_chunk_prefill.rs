@@ -187,6 +187,8 @@ pub struct ChunkPrefill<'e, 'd> {
     moe_f16: bool,
     /// HC up Plain8 GEMM + mix_out 단일 커널 융합(`PF_HC_UP_FUSE=0`으로 cuBLAS 폴백).
     hc_up_fuse: bool,
+    /// FITQ2 프리필 전용 경로(양자화 공유 + cp.async GEMM, `PF_FQ2_FAST=0`으로 `Batch` 폴백).
+    fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -368,6 +370,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             stop: Cell::new(None),
             moe_f16: std::env::var("PF_MOE_F16").map(|v| v != "0").unwrap_or(true),
             hc_up_fuse: std::env::var("PF_HC_UP_FUSE").map(|v| v != "0").unwrap_or(true),
+            fq2p: if ex.fq2.is_some() && use_cublas && std::env::var("PF_FQ2_FAST").map(|v| v != "0").unwrap_or(true) {
+                Some(crate::qwen4_fitq2_prefill::Fq2Prefill::load(drv)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -672,6 +679,15 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.ex.batch(&self.ex.stream, m).chunk(self.b.xh_big, self.cb.as_ref(), self.b.wbuf)
     }
 
+    /// FITQ2 프리필 전용 경로(모든 형상이 지원될 때만). 없으면 호출자가 `batch`로 폴백한다.
+    fn fast(&self, m: usize, ls: &[&GpuLinear]) -> Option<crate::qwen4_fitq2_prefill::Pf<'_, 'd>> {
+        let x = self.fq2p.as_ref()?;
+        if !ls.iter().all(|l| crate::qwen4_fitq2_prefill::Fq2Prefill::ok(l, m)) {
+            return None;
+        }
+        Some(crate::qwen4_fitq2_prefill::Pf { x, st: &self.ex.stream, scratch: self.b.xh_big, wbuf: self.b.wbuf, rows: m })
+    }
+
     /// 반환: `hc_mix`가 `xh_rot(s8)+sx_rot+sumx_rot` 및 `xh_blk(f16)`을 직출력 완료했는지 여부.
     fn hc_mix(&self, hc: &crate::qwen4_weights::Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize, want_rot_i8: bool, want_blk_f32: bool) -> Result<bool, String> {
         let b = &self.b;
@@ -779,9 +795,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
         let (dq, dz) = if ex.fq2.is_some() {
-            let batch = self.batch(m);
-            batch.dense(b.blk_in, &g.in_proj_qkv, b.qkv, true)?;
-            batch.dense(b.blk_in, &g.in_proj_z, b.zbuf, true)?;
+            if let Some(f) = self.fast(m, &[&g.in_proj_qkv, &g.in_proj_z]) {
+                f.dense_group(b.blk_in, &[(&g.in_proj_qkv, b.qkv, true), (&g.in_proj_z, b.zbuf, true)])?;
+            } else {
+                let batch = self.batch(m);
+                batch.dense(b.blk_in, &g.in_proj_qkv, b.qkv, true)?;
+                batch.dense(b.blk_in, &g.in_proj_z, b.zbuf, true)?;
+            }
             (None, None)
         } else {
             let sx = if pre_quant {
@@ -839,7 +859,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let gt = b.gated;
             let mut p = kargs![o, z, nw, gt];
             unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
-            self.batch(m).dense(gt, &g.out_proj, b.mixer_rot, true)?;
+            self.tick("gdn_rec")?;
+            match self.fast(m, &[&g.out_proj]) {
+                Some(f) => f.dense_group(gt, &[(&g.out_proj, b.mixer_rot, true)])?,
+                None => self.batch(m).dense(gt, &g.out_proj, b.mixer_rot, true)?,
+            }
+            self.tick("gdn_out")?;
             return Ok(g.out_proj.out_signs);
         }
         let sx = if self.i8 && self.i8_mask & 2 != 0 && self.stop.get().is_none() {
@@ -868,10 +893,15 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
         let ctx = ex.cfg.max_ctx;
         if ex.fq2.is_some() {
-            let batch = self.batch(m);
-            batch.dense(b.blk_in, &a.q_proj, b.qrot, true)?;
-            batch.dense(b.blk_in, a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, b.kraw, false)?;
-            batch.dense(b.blk_in, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?, b.vraw, false)?;
+            let (kl, vl) = (a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?);
+            if let Some(f) = self.fast(m, &[&a.q_proj, kl, vl]) {
+                f.dense_group(b.blk_in, &[(&a.q_proj, b.qrot, true), (kl, b.kraw, false), (vl, b.vraw, false)])?;
+            } else {
+                let batch = self.batch(m);
+                batch.dense(b.blk_in, &a.q_proj, b.qrot, true)?;
+                batch.dense(b.blk_in, kl, b.kraw, false)?;
+                batch.dense(b.blk_in, vl, b.vraw, false)?;
+            }
         } else {
             let sx = if pre_quant {
                 b.sx_rot
@@ -966,7 +996,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         self.tick("attn_core")?;
         if ex.fq2.is_some() {
-            self.batch(m).dense(b.attn_out, &a.o_proj, b.mixer_rot, true)?;
+            match self.fast(m, &[&a.o_proj]) {
+                Some(f) => f.dense_group(b.attn_out, &[(&a.o_proj, b.mixer_rot, true)])?,
+                None => self.batch(m).dense(b.attn_out, &a.o_proj, b.mixer_rot, true)?,
+            }
+            self.tick("attn_out")?;
             return Ok(a.o_proj.out_signs);
         }
         let sx = if self.i8 && self.i8_mask & 2 != 0 && self.stop.get().is_none() {
@@ -1042,9 +1076,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let mut p = kargs![ids, off, cur, sorted, ns];
             unsafe { self.pf.launch("pf_moe_scatter", [(8 * m).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
             if self.ex.fq2.is_some() {
-                let batch = self.batch(m);
-                batch.shared(mlp, x, b.sh_g, b.sh_u, b.sh_h, b.y_sh)?;
-                batch.grouped(wl, nwl, sorted).routed(mlp, x, ids, b.y_gu, b.y_dn)?;
+                self.tick("route")?;
+                let sh: Vec<&GpuLinear> = [&mlp.shared_gate_proj, &mlp.shared_up_proj, &mlp.shared_down_proj]
+                    .iter()
+                    .filter_map(|e| e.quant.as_deref())
+                    .collect();
+                match self.fast(m, &sh).filter(|_| sh.len() == 3) {
+                    Some(f) => f.shared(mlp, x, b.sh_g, b.sh_u, b.sh_h, b.y_sh)?,
+                    None => self.batch(m).shared(mlp, x, b.sh_g, b.sh_u, b.sh_h, b.y_sh)?,
+                }
+                self.tick("shared")?;
+                match self.fast(m, &[]).filter(|_| m > 16) {
+                    Some(f) => f.routed(mlp, x, ids, [wl, nwl, sorted], b.y_gu, b.y_dn)?,
+                    None => self.batch(m).grouped(wl, nwl, sorted).routed(mlp, x, ids, b.y_gu, b.y_dn)?,
+                }
+                self.tick("moe_routed")?;
                 let (ydn, dos, ysh, bo) = (b.y_dn, mlp.down.out_signs_table(), b.y_sh, b.blk_moe);
                 let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
                 return unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p) };
@@ -1109,9 +1155,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         }
         let (key_rot, val_rot, gs) = (b.gate_rot, b.mixer_rot, b.xr);
         if ex.fq2.is_some() {
-            let batch = self.batch(m);
-            batch.dense(b.ple_in, &p.key_proj, key_rot, true)?;
-            batch.dense(b.ple_in, &p.value_proj, val_rot, true)?;
+            if let Some(f) = self.fast(m, &[&p.key_proj, &p.value_proj]) {
+                f.dense_group(b.ple_in, &[(&p.key_proj, key_rot, true), (&p.value_proj, val_rot, true)])?;
+            } else {
+                let batch = self.batch(m);
+                batch.dense(b.ple_in, &p.key_proj, key_rot, true)?;
+                batch.dense(b.ple_in, &p.value_proj, val_rot, true)?;
+            }
         } else {
             self.rot_in2048(b.ple_in, p.key_proj.sign_in, b.xrot, PLE_DIM, m)?;
             let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2, 2)?;
