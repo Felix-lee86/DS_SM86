@@ -2,6 +2,7 @@
 // 128 K 블록마다 정수 내적을 끝까지 구한 뒤 FP32 fmaf를 K 블록 순서대로 누산하는 규칙을 그대로 지킨다.
 // 바뀐 것은 메모리 파이프라인뿐이다(cp.async 2단 버퍼 + 가중치 레지스터 선적재 + 스케일 직접 조회).
 #include "fitq2_sm86.cuh"
+#include <cuda_fp16.h>
 
 namespace fq2p {
 using fq2::u32;
@@ -233,4 +234,71 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_grouped_kernel(
         FQ2P_CASE(10); FQ2P_CASE(11); FQ2P_CASE(12); FQ2P_CASE(13); FQ2P_CASE(14); FQ2P_CASE(15);
 #undef FQ2P_CASE
     }
+}
+
+// ───────── 트랙 G-2: cuBLAS FP16 1방 Dense 경로 ─────────
+// Σ_b s_b Σ_{k∈b} a_k (q_k − c) = Σ_k (s_{⌊k/128⌋}·a_k)·(q_k − c). (q − c)는 반정수(|·| ≤ 128)라 FP16에서 0 ULP.
+// 활성은 규범 A8(b128) 양자화 결과 a_i8·scale을 FP16으로 반올림한 값(유일한 근사).
+
+// rot_in=128 전용. grid(K/128, M), block(32). fitq2_rht_quant_a8_b128_f32_kernel과 같은 양자화.
+extern "C" __global__ void __launch_bounds__(32) fitq2_pf_quant_f16_kernel(
+    const float* x, const u32* signs, __half* a, u32 K) {
+    u32 i = 128*blockIdx.x + 4*threadIdx.x;
+    size_t row = size_t(blockIdx.y)*K;
+    float4 v = fq2p::signs4(*reinterpret_cast<const float4*>(x+row+i), signs, i);
+    v = fq2p::fht128(v);
+    v.x *= fq2p::norm128; v.y *= fq2p::norm128; v.z *= fq2p::norm128; v.w *= fq2p::norm128;
+    float peak = fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(fq2p::full,peak,d));
+    peak = fmaxf(peak, 1e-8f);
+    float inv = __fdiv_rn(127.f, peak), s = __fdiv_rn(peak, 127.f);
+    auto q = [&](float t) { return float(max(-127, min(127, __float2int_rn(t*inv)))) * s; };
+    __half2 lo = __floats2half2_rn(q(v.x), q(v.y)), hi = __floats2half2_rn(q(v.z), q(v.w));
+    uint2 o = make_uint2(*reinterpret_cast<u32*>(&lo), *reinterpret_cast<u32*>(&hi));
+    *reinterpret_cast<uint2*>(a+row+i) = o;
+}
+
+// 코드 템플릿 언팩: row-major half [N,K] = q − centre(0 ULP). grid(N/64, K/32), block(128).
+template<u32 C>
+__device__ __forceinline__ void unpack_f16(const void* streams, __half* w, u32 N, u32 K) {
+    u32 r = blockIdx.x*64 + threadIdx.x/2;
+    u32 kb = blockIdx.y*2 + (threadIdx.x & 1);
+    if (r >= N || kb >= K/16) return;
+    uint4 q = fq2p::load_row_c<C>(streams, N, K, r, kb);
+    constexpr float c = fq2_centre_s8(C);
+    const int8_t* b = reinterpret_cast<const int8_t*>(&q);
+    uint4 o[2];
+    u32* ow = reinterpret_cast<u32*>(o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        __half2 h = __floats2half2_rn(float(b[2*j]) - c, float(b[2*j+1]) - c);
+        ow[j] = *reinterpret_cast<u32*>(&h);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(w + size_t(r)*K + size_t(kb)*16);
+    dst[0] = o[0]; dst[1] = o[1];
+}
+extern "C" __global__ void __launch_bounds__(128) fitq2_pf_unpack_f16_kernel(
+    const void* streams, __half* w, u32 N, u32 K, u32 code) {
+    switch (code) {
+#define FQ2P_U(I) case I: unpack_f16<I>(streams,w,N,K); break
+        FQ2P_U(0); FQ2P_U(1); FQ2P_U(2); FQ2P_U(3); FQ2P_U(4); FQ2P_U(5); FQ2P_U(6); FQ2P_U(7);
+        FQ2P_U(8); FQ2P_U(9); FQ2P_U(10); FQ2P_U(11); FQ2P_U(12); FQ2P_U(13); FQ2P_U(14); FQ2P_U(15);
+#undef FQ2P_U
+    }
+}
+
+// 제자리 에필로그: y[m, n] *= unit·s_row[n], rot=128이면 sign·FHT128·norm 역회전. grid(N/128, M), block(32).
+extern "C" __global__ void __launch_bounds__(32) fitq2_pf_epi_kernel(
+    float* y, const float* rows, const u32* signs, u32 N, float unit, u32 rot) {
+    u32 col = blockIdx.x*128 + 4*threadIdx.x;
+    float* p = y + size_t(blockIdx.y)*N + col;
+    float4 z = *reinterpret_cast<const float4*>(p);
+    float4 r = *reinterpret_cast<const float4*>(rows + col);
+    z = make_float4(z.x*(r.x*unit), z.y*(r.y*unit), z.z*(r.z*unit), z.w*(r.w*unit));
+    if (rot == 128) {
+        z = fq2p::signs4(fq2p::fht128(z), signs, col);
+        z = make_float4(z.x*fq2p::norm128, z.y*fq2p::norm128, z.z*fq2p::norm128, z.w*fq2p::norm128);
+    }
+    *reinterpret_cast<float4*>(p) = z;
 }

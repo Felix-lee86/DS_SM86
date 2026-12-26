@@ -189,6 +189,9 @@ pub struct ChunkPrefill<'e, 'd> {
     hc_up_fuse: bool,
     /// FITQ2 프리필 전용 경로(양자화 공유 + cp.async GEMM, `PF_FQ2_FAST=0`으로 `Batch` 폴백).
     fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
+    /// FITQ2 Dense를 cuBLAS FP16 1방으로 실행(`PF_FQ2_F16=1` 옵트인). 3090 FP16·FP32누산 TC 천장(~71 TFLOPS)이
+    /// INT8 cp.async 커널과 같은 속도라 에필로그·양자화 비용만큼 손해 → 기본 꺼짐(트랙 G-2 실측).
+    fq2_f16: bool,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -205,6 +208,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let use_cublas = cb.is_some();
         let hc_fuse = std::env::var("PF_HC_FUSE").map(|v| v != "0").unwrap_or(true);
         let fused_deq = std::env::var("PF_FUSED_DEQUANT").map(|v| v != "0").unwrap_or(true);
+        let fq2_f16 = std::env::var("PF_FQ2_F16").map(|v| v == "1").unwrap_or(false);
         let acc16 = std::env::var("PF_ACC16").map(|v| v != "0").unwrap_or(false);
         let host_threads = std::env::var("PF_HOST_THREADS")
             .ok()
@@ -317,7 +321,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             nwl: a(16)?,
             sorted: a(f(8))?,
             taps: if with_taps { a(f(TAP_ROW))? } else { 0 },
-            wbuf: a(if !use_cublas { 16 } else if ex.fq2.is_some() { crate::qwen4_fitq2::WBUF } else { 2 * 8192 * 2048 })?,
+            // FITQ2: s8 언팩(WBUF) + (옵트인) FP16 언팩(2·WBUF, 트랙 G-2).
+            wbuf: a(if !use_cublas { 16 } else if ex.fq2.is_some() { (if fq2_f16 { 3 } else { 1 }) * crate::qwen4_fitq2::WBUF } else { 2 * 8192 * 2048 })?,
             f16_out: a(if use_cublas && acc16 { 2 * m * WIDE } else { 16 })?,
             sx_big: a(f(1))?,
             sx_rot: a(f(1))?,
@@ -370,6 +375,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             stop: Cell::new(None),
             moe_f16: std::env::var("PF_MOE_F16").map(|v| v != "0").unwrap_or(true),
             hc_up_fuse: std::env::var("PF_HC_UP_FUSE").map(|v| v != "0").unwrap_or(true),
+            fq2_f16,
             fq2p: if ex.fq2.is_some() && use_cublas && std::env::var("PF_FQ2_FAST").map(|v| v != "0").unwrap_or(true) {
                 Some(crate::qwen4_fitq2_prefill::Fq2Prefill::load(drv)?)
             } else {
@@ -685,7 +691,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if !ls.iter().all(|l| crate::qwen4_fitq2_prefill::Fq2Prefill::ok(l, m)) {
             return None;
         }
-        Some(crate::qwen4_fitq2_prefill::Pf { x, st: &self.ex.stream, scratch: self.b.xh_big, wbuf: self.b.wbuf, rows: m })
+        let cb = self.cb.as_ref().filter(|_| self.fq2_f16);
+        let w16 = self.b.wbuf + crate::qwen4_fitq2::WBUF as u64;
+        Some(crate::qwen4_fitq2_prefill::Pf { x, st: &self.ex.stream, scratch: self.b.xh_big, wbuf: self.b.wbuf, rows: m, cb, w16 })
     }
 
     /// 반환: `hc_mix`가 `xh_rot(s8)+sx_rot+sumx_rot` 및 `xh_blk(f16)`을 직출력 완료했는지 여부.
@@ -693,7 +701,23 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let b = &self.b;
         let st = &self.ex.stream;
         if self.ex.fq2.is_some() {
-            self.batch(m).hc(hc, pend, inj_out, tap, [b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in])?;
+            if let Some(f) = self.fast(m, &[&hc.down, &hc.up]) {
+                // `Batch::hc`와 같은 커널 순서, Dense만 프리필 전용 경로.
+                let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
+                let (norm, iw, z) = (hc.hc_norm.ptr, hc.block_inject.ptr, 0u64);
+                let (res, xn, lo, mid, gate, blk) = (b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in);
+                let grid = [1, m as u32, 1];
+                let mut p = kargs![res, pb, pi, po, norm, iw, z, xn, z, inj_out];
+                unsafe { self.ex.lay.launch("qwen4_hc_norm_rht_f32", grid, 1024, 0, st, &mut p)? };
+                f.dense_group(xn, &[(&hc.down, lo, false)])?;
+                let mut p = kargs![lo, z, z, mid];
+                unsafe { self.ex.lay.launch("qwen4_hc_mid_f32", grid, 64, 0, st, &mut p)? };
+                f.dense_group(mid, &[(&hc.up, gate, false)])?;
+                let mut p = kargs![gate, z, xn, z, blk, z, tap];
+                unsafe { self.ex.lay.launch("qwen4_hc_mix_out_f32", grid, 1024, 0, st, &mut p)? };
+            } else {
+                self.batch(m).hc(hc, pend, inj_out, tap, [b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in])?;
+            }
             return Ok(false);
         }
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
@@ -935,7 +959,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if let Some(qs) = ex.qsa.as_ref() {
             // 인덱서: 투영 → q(RMSNorm+RoPE)/원시 키(8192행 링) → 블록 키 → (희소 구간이 있으면) 점수·top-512
             if let Some(l) = &a.index_qk_proj.quant {
-                self.batch(m).dense(b.blk_in, l, b.idx_proj, false)?;
+                match self.fast(m, &[l]) {
+                    Some(f) => f.dense_group(b.blk_in, &[(l, b.idx_proj, false)])?,
+                    None => self.batch(m).dense(b.blk_in, l, b.idx_proj, false)?,
+                }
             } else {
                 self.gemm_bf(&a.index_qk_proj, b.xh_blk, b.xl_blk, b.idx_proj, m)?;
             }
