@@ -250,6 +250,14 @@ fn fitq_lm_head_row_byte_offset(mode: u8, row: u32, k: u32) -> u64 {
     }
 }
 
+/// FITQ2 A8 block-128 스케일/합 스크래치 바이트(각 버퍼): `max(prefill_rows × 156, 256 × 260) × 4 + 256`.
+fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
+    let rows = prefill_rows.max(MAX_STEP_ROWS).max(MUSE_LEGACY_PREFILL_ROWS as usize);
+    let prefill = rows * (MUSE_INTERMEDIATE_SIZE as usize / 128);
+    let small = 256 * (5 * MUSE_HIDDEN_SIZE as usize / 128);
+    prefill.max(small) * 4 + 256
+}
+
 /// FITQ2 split-K 워크스페이스(최대 S·M·N·4 = 2·2·19968·4 ≈ 320 KB, 여유 1 MiB).
 const FITQ2_SPLITK_WS_BYTES: usize = 1 << 20;
 /// split-K 목표 CTA 수(RTX 3090 82 SM × 2).
@@ -3233,8 +3241,9 @@ impl<'a> MuseGpuSession<'a> {
             .memcpy_h2d_async(&ones, &one_bytes, &self.stream)?;
         if is_v2 {
             let kernels = Fitq2Kernels::load(self.driver).map_err(MuseExecError::InvalidConfig)?;
-            // 최대 M=256, K=33280 (260 block-128)까지 여유 수용하는 264 KiB 공용 스크래치.
-            let b128_bytes = 256 * 260 * 4 + 256;
+            // A8 block-128 스케일/합 스크래치: 프리필 배치(최대 muse_scratch_rows행) × 최장 K(down 19968=156블록)와
+            // 드래프터 fc(소배치 K=33280=260블록)를 모두 수용한다. (구: M=256 고정 → 프리필 426행 초과 시 OOB 쓰기)
+            let b128_bytes = fitq2_a8_b128_scratch_bytes(crate::low_vram::muse_scratch_rows() as usize);
             self.fitq2_a_scale = Some(self.driver.mem_alloc(b128_bytes)?);
             self.fitq2_splitk_ws = Some(self.driver.mem_alloc(FITQ2_SPLITK_WS_BYTES)?);
             self.fitq2_a_sum = Some(self.driver.mem_alloc(b128_bytes)?);
@@ -11358,5 +11367,19 @@ mod tests {
         ] {
             assert!(src.contains(needle), "세션 트리 API 누락: {needle}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fitq2_a8_scratch_tests {
+    use super::fitq2_a8_b128_scratch_bytes;
+
+    #[test]
+    fn a8_scratch_covers_full_prefill_batch_down_proj() {
+        // 4096행 × down K=19968(156블록) × 4B
+        assert!(fitq2_a8_b128_scratch_bytes(4096) >= 4096 * 156 * 4);
+        assert!(fitq2_a8_b128_scratch_bytes(2048) >= 2048 * 156 * 4);
+        // 소배치도 드래프터 fc(256행 × 260블록)를 수용
+        assert!(fitq2_a8_b128_scratch_bytes(32) >= 256 * 260 * 4);
     }
 }
