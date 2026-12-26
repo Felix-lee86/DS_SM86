@@ -250,6 +250,16 @@ fn fitq_lm_head_row_byte_offset(mode: u8, row: u32, k: u32) -> u64 {
     }
 }
 
+/// FITQ2 split-K 워크스페이스(최대 S·M·N·4 = 2·2·19968·4 ≈ 320 KB, 여유 1 MiB).
+const FITQ2_SPLITK_WS_BYTES: usize = 1 << 20;
+/// split-K 목표 CTA 수(RTX 3090 82 SM × 2).
+const FITQ2_SPLITK_TARGET_CTAS: u32 = 164;
+
+fn fitq2_splitk_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_SPLITK").ok().as_deref() != Some("0"))
+}
+
 fn fitq_cublas_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ_CUBLAS_PREFILL").ok().as_deref() != Some("0"))
@@ -3096,6 +3106,8 @@ pub struct MuseGpuSession<'a> {
     fitq2_kernels: Option<Fitq2Kernels<'a>>,
     /// FITQ 2.0 block-128 동적 A8 `a_scale` (`[M, K/128]` FP32) 공용 스크래치.
     fitq2_a_scale: Option<DeviceBuf<'a>>,
+    /// FITQ2 split-K GEMV 부분합 워크스페이스(디코드 M<=2 전용).
+    fitq2_splitk_ws: Option<DeviceBuf<'a>>,
     /// FITQ 2.0 block-128 동적 A8 `a_sum` (`[M, K/128]` INT32) 공용 스크래치.
     fitq2_a_sum: Option<DeviceBuf<'a>>,
     /// FITQ LM-head/최종 norm 실행 상태.
@@ -3157,6 +3169,7 @@ impl<'a> MuseGpuSession<'a> {
             fitq_mode: false,
             fitq2_kernels: None,
             fitq2_a_scale: None,
+            fitq2_splitk_ws: None,
             fitq2_a_sum: None,
             fitq_lm: None,
             fitq_embed_tmp: None,
@@ -3223,6 +3236,7 @@ impl<'a> MuseGpuSession<'a> {
             // 최대 M=256, K=33280 (260 block-128)까지 여유 수용하는 264 KiB 공용 스크래치.
             let b128_bytes = 256 * 260 * 4 + 256;
             self.fitq2_a_scale = Some(self.driver.mem_alloc(b128_bytes)?);
+            self.fitq2_splitk_ws = Some(self.driver.mem_alloc(FITQ2_SPLITK_WS_BYTES)?);
             self.fitq2_a_sum = Some(self.driver.mem_alloc(b128_bytes)?);
             self.fitq2_kernels = Some(kernels);
             self.fitq_splitws_ws = None;
@@ -3232,6 +3246,7 @@ impl<'a> MuseGpuSession<'a> {
         } else {
             self.fitq2_kernels = None;
             self.fitq2_a_scale = None;
+            self.fitq2_splitk_ws = None;
             self.fitq2_a_sum = None;
             // split-K 워크스페이스는 타깃/드래프터 공용 최대 크기로 선할당한다.
             let split_rows = max_rows.max(MUSE_LEGACY_PREFILL_ROWS as usize);
@@ -3264,6 +3279,44 @@ impl<'a> MuseGpuSession<'a> {
     /// FITQ 2.0 공용 커널 모드 여부.
     pub fn fitq2_mode(&self) -> bool {
         self.fitq2_kernels.is_some()
+    }
+
+    /// FITQ2 선형 투영: 디코드(M<=2)에서 SM 미점유 투영은 split-K GEMV, 그 외는 기존 경로.
+    /// `DS_FITQ2_SPLITK=0`이면 항상 기존 경로(A/B용).
+    fn fitq2_linear(
+        &self,
+        v2: &crate::fitq2_weights::Fitq2ProjBinding,
+        a: u64,
+        a_scale: u64,
+        a_sum: u64,
+        out: u64,
+        rows: u32,
+    ) -> Result<(), MuseExecError> {
+        let (fitq2, _, _) = self.fitq2_ctx()?;
+        if fitq2_splitk_enabled() {
+            if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                if fitq2
+                    .gemv_f32_splitk(
+                        &self.stream,
+                        v2,
+                        a,
+                        a_scale,
+                        a_sum,
+                        out,
+                        rows,
+                        ws.as_raw(),
+                        ws.len(),
+                        FITQ2_SPLITK_TARGET_CTAS,
+                    )
+                    .map_err(MuseExecError::InvalidConfig)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        fitq2
+            .linear_f32(&self.stream, v2, a, a_scale, a_sum, out, rows)
+            .map_err(MuseExecError::InvalidConfig)
     }
 
     fn fitq2_ctx(&self) -> Result<(&Fitq2Kernels<'a>, u64, u64), MuseExecError> {
@@ -7125,10 +7178,7 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
     ) -> Result<(), MuseExecError> {
         if let Some(v2) = proj.v2 {
-            let (fitq2, _, _) = self.fitq2_ctx()?;
-            return fitq2
-                .linear_f32(&self.stream, &v2, a, amax, sum_a, out, rows)
-                .map_err(MuseExecError::InvalidConfig);
+            return self.fitq2_linear(&v2, a, amax, sum_a, out, rows);
         }
         if proj.streams == 0 || proj.s_row == 0 || out == 0 || proj.n == 0 || proj.k == 0 {
             return Err(MuseExecError::InvalidConfig(
@@ -7600,9 +7650,7 @@ impl<'a> MuseGpuSession<'a> {
                 }
                 _ => {}
             }
-            return fitq2
-                .linear_f32(&self.stream, &v2, a, v2_scale, v2_sum, proj.output, rows)
-                .map_err(MuseExecError::InvalidConfig);
+            return self.fitq2_linear(&v2, a, v2_scale, v2_sum, proj.output, rows);
         }
         let amax = bindings.w8a8_act_scale;
         let sum_a = bindings.w8a8_weight_scale;

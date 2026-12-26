@@ -201,6 +201,51 @@ extern "C" __global__ void __launch_bounds__(1024) fitq2_gemv_f32_kernel(
               y+m*N,N,K,code_id,unit,rot_out);
 }
 
+// split-K GEMV(디코드 M<=2, N%128==0): 저-N/장-K 투영의 SM 미점유를 없앤다.
+// grid(N/128, S, M), block(1024). part[(m*S+s)*N + r] = K 청크 s의 부분합(rows·unit·역회전 전).
+extern "C" __global__ void __launch_bounds__(1024) fitq2_gemv_splitk_partial_kernel(
+    const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
+    u32 N, u32 K, u32 M, u32 code_id, u32 S) {
+    using namespace fq2;
+    u32 t = threadIdx.x, s = blockIdx.y, m = blockIdx.z;
+    if (m >= M) return;
+    u32 r = blockIdx.x*128 + (t >> 3);
+    u32 nb = K/128, per = (nb + S - 1)/S, b0 = s*per, b1 = min(nb, b0 + per);
+    a += size_t(m)*K; scales += size_t(m)*nb; sums += size_t(m)*nb;
+    float centre = fq2_centre_s8(code_id), v = 0;
+#pragma unroll 2
+    for (u32 b = b0; b < b1; ++b) {
+        u32 kb = 8*b + (t & 7);
+        uint4 w = load_row(streams,N,K,r,kb,code_id);
+        int4 x = reinterpret_cast<const int4*>(a)[kb];
+        int dot = __dp4a(int(w.x),x.x,0);
+        dot = __dp4a(int(w.y),x.y,dot);
+        dot = __dp4a(int(w.z),x.z,dot);
+        dot = __dp4a(int(w.w),x.w,dot);
+#pragma unroll
+        for (int d = 4; d; d >>= 1) dot += __shfl_down_sync(full,dot,d,8);
+        v = accumulate(v,dot,scales[b],centre,sums[b]);
+    }
+    if (!(t & 7)) part[(size_t(m)*S + s)*N + r] = v;
+}
+
+// grid(N/128, M), block(128): S개 부분합 합산 → ×rows·unit → (rot_out=128) 역회전.
+extern "C" __global__ void fitq2_gemv_splitk_finish_kernel(
+    const float* part, const float* rows, const u32* out_signs, float* y,
+    u32 N, u32 M, u32 S, float unit, u32 rot_out) {
+    u32 start = blockIdx.x*128, r = start + threadIdx.x, m = blockIdx.y;
+    if (m >= M) return;
+    float v = 0;
+    for (u32 s = 0; s < S; ++s) v += part[(size_t(m)*S + s)*N + r];
+    v = (rows[r]*unit)*v;
+    y += size_t(m)*N;
+    if (rot_out != 128) { y[r] = v; return; }
+    __shared__ float tile[128];
+    tile[threadIdx.x] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) fq2::inverse(tile,y,out_signs,start);
+}
+
 // GEMV와 같은 x/블록 크기, grid.y=topk, grid.z=M. 출력 [M,topk,N]은 게이트 합산 전이다.
 // sign_in은 양자화 때 이미 적용됨. 전문가별 부호가 다르면 a_per_route=1로 [M,topk,K] 전달.
 extern "C" __global__ void __launch_bounds__(1024) fitq2_moe_gemv_f32_kernel(

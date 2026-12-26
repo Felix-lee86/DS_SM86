@@ -19,6 +19,8 @@ pub const FITQ2_CUBIN_STEM: &str = "fitq2_sm86";
 pub const SYM_RHT_QUANT_F32: &str = "fitq2_rht_quant_a8_b128_f32_kernel";
 pub const SYM_RHT_QUANT_BF16: &str = "fitq2_rht_quant_a8_b128_bf16_kernel";
 pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
+pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
+pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
 pub const SYM_B128_EPILOGUE_F32: &str = "fitq2_b128_epilogue_f32_kernel";
@@ -191,6 +193,26 @@ pub fn fitq2_gemv_launch(n: u32, k: u32, m: u32, rot_out: u32) -> Result<Fitq2La
             shared_mem_bytes: 0,
         })
     }
+}
+
+/// split-K GEMV 분할 수 `S`(적용 불가·불필요면 `None`).
+///
+/// 기존 GEMV는 128행당 1 CTA(1024스레드)가 K 전체를 직렬 순회하므로 `N/128`이 SM 수보다 작으면
+/// GPU가 비어 있다. CTA 수가 약 `target_ctas`가 되도록 K를 나누되 청크당 최소 2 블록(256)을 유지한다.
+pub fn fitq2_gemv_splitk_plan(n: u32, k: u32, m: u32, target_ctas: u32) -> Option<u32> {
+    if m == 0 || m > 2 || n == 0 || n % 128 != 0 || k % 128 != 0 {
+        return None;
+    }
+    let tiles = n / 128;
+    let nb = k / 128;
+    if tiles >= target_ctas || nb < 4 {
+        return None;
+    }
+    let s = target_ctas.div_ceil(tiles).min(nb / 2).max(1);
+    // 실제 청크 수(마지막 청크가 비지 않게)로 정규화.
+    let per = nb.div_ceil(s);
+    let s = nb.div_ceil(per);
+    (s >= 2).then_some(s)
 }
 
 /// 4) `fitq2_mma_s8_b128_kernel` 런치 설정 계산.
@@ -465,6 +487,77 @@ impl<'d> Fitq2Kernels<'d> {
         self.launch(SYM_GEMV_F32, cfg, stream, &mut params)
     }
 
+    /// split-K GEMV(`M <= 2`): 부분합 커널 + 합산·역회전 커널. `ws`는 `S*M*N*4` 바이트 이상.
+    /// 분할이 불필요/불가하면 `Ok(false)`를 돌려주고 아무것도 실행하지 않는다(호출자가 기존 경로 사용).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_f32_splitk(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+        ws: u64,
+        ws_bytes: usize,
+        target_ctas: u32,
+    ) -> Result<bool, String> {
+        let Some(s) = fitq2_gemv_splitk_plan(proj.n, proj.k, m, target_ctas) else {
+            return Ok(false);
+        };
+        let need = s as usize * m as usize * proj.n as usize * 4;
+        if ws == 0 || need > ws_bytes {
+            return Ok(false);
+        }
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
+        {
+            return Err("FITQ2 gemv_f32_splitk: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let (mut streams, mut a_i8, mut a_scale, mut a_sum, mut part) =
+            (proj.streams, a_i8, a_scale, a_sum, ws);
+        let (mut n, mut k, mut mm, mut code_id, mut ss) = (proj.n, proj.k, m, proj.code_id, s);
+        let mut p1: [*mut c_void; 10] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut part as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut ss as *mut u32).cast(),
+        ];
+        let cfg1 = Fitq2LaunchConfig {
+            grid: [proj.n / 128, s, m],
+            block: [1024, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.launch(SYM_GEMV_SPLITK_PARTIAL, cfg1, stream, &mut p1)?;
+        let (mut part2, mut s_row, mut out_signs, mut yy) = (ws, proj.s_row, proj.out_signs, y);
+        let (mut n2, mut m2, mut s2, mut unit, mut rot_out) = (proj.n, m, s, proj.unit, proj.rot_out);
+        let mut p2: [*mut c_void; 9] = [
+            (&mut part2 as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut yy as *mut u64).cast(),
+            (&mut n2 as *mut u32).cast(),
+            (&mut m2 as *mut u32).cast(),
+            (&mut s2 as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+        ];
+        let cfg2 = Fitq2LaunchConfig {
+            grid: [proj.n / 128, m, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.launch(SYM_GEMV_SPLITK_FINISH, cfg2, stream, &mut p2)?;
+        Ok(true)
+    }
+
     /// 4) `fitq2_mma_s8_b128_kernel` 직접 실행.
     #[allow(clippy::too_many_arguments)]
     pub fn mma_s8_b128_f32(
@@ -707,6 +800,13 @@ mod tests {
         assert_eq!(m128.shared_mem_bytes, 0);
 
         assert!(fitq2_gemv_launch(24, 128, 1, 1).is_err());
+        // Muse FITQ2-K6 디코드 투영 split-K 계획(목표 CTA 164).
+        assert_eq!(fitq2_gemv_splitk_plan(256, 6656, 1, 164), Some(26)); // k/v
+        assert_eq!(fitq2_gemv_splitk_plan(4096, 6656, 1, 164), Some(6)); // q/attn-gate
+        assert_eq!(fitq2_gemv_splitk_plan(6656, 19968, 1, 164), Some(4)); // down
+        assert_eq!(fitq2_gemv_splitk_plan(19968, 6656, 1, 164), Some(2)); // gate/up
+        assert_eq!(fitq2_gemv_splitk_plan(4096, 6656, 3, 164), None); // M>2
+        assert_eq!(fitq2_gemv_splitk_plan(202_112, 6656, 1, 164), None); // 충분한 CTA
         assert!(fitq2_gemv_launch(64, 128, 1, 128).is_err());
         assert!(fitq2_mma_launch(128, 128, 0, 128).is_err());
         assert!(fitq2_mma_launch(128, 128, 4, 64).is_err());
