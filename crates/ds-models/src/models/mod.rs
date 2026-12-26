@@ -78,3 +78,298 @@ crate::registry! {
     Muse => muse_glimmer,
     Qwen4 => qwen4,
 }
+
+use std::path::{Path, PathBuf};
+
+use ds_core::fitq2_pack::{detect_fitq_format, Fitq2Manifest, FitqFormatVersion};
+
+/// `model_type` 문자열을 [`ModelKind`]로 매핑한다(`qwen4*` → `Qwen4`, `muse*` → `Muse`).
+pub fn model_kind_from_model_type(model_type: &str) -> Option<ModelKind> {
+    let lower = model_type.trim().to_ascii_lowercase();
+    if lower.starts_with("qwen4") {
+        Some(ModelKind::Qwen4)
+    } else if lower.starts_with("muse") {
+        Some(ModelKind::Muse)
+    } else {
+        None
+    }
+}
+
+/// 경로가 FITQ 2.0 체크포인트 디렉토리(`fitq_manifest.json` 포함) 또는
+/// `fitq_manifest.json` 파일 직접 지정이면 체크포인트 디렉토리를 반환한다.
+pub fn resolve_fitq2_dir(path: &Path) -> Option<PathBuf> {
+    if path.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("fitq_manifest.json"))
+    {
+        return path.parent().map(Path::to_path_buf);
+    }
+    if path.is_dir() && detect_fitq_format(path) == FitqFormatVersion::V2 {
+        return Some(path.to_path_buf());
+    }
+    None
+}
+
+/// 경로의 FITQ 포맷 버전을 감지한다(`fitq_manifest.json` 존재 → `2`, 그 외 `1`).
+pub fn detect_fitq_version(path: &Path) -> u32 {
+    if resolve_fitq2_dir(path).is_some() {
+        return 2;
+    }
+    if path.is_dir() && detect_fitq_format(path) == FitqFormatVersion::V2 {
+        return 2;
+    }
+    1
+}
+
+/// FITQ 2.0 `fitq_manifest.json`의 `Fitq2Manifest::model_type()`으로 아키텍처를 판별한다.
+pub fn detect_model_kind_from_fitq2_manifest(path: &Path) -> Option<ModelKind> {
+    let dir = resolve_fitq2_dir(path)?;
+    let manifest_path = dir.join("fitq_manifest.json");
+    let raw_bytes = std::fs::read(&manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
+    if let Ok(manifest) = Fitq2Manifest::parse(&val) {
+        if let Some(mt) = manifest.model_type() {
+            if let Some(kind) = model_kind_from_model_type(mt) {
+                return Some(kind);
+            }
+        }
+    }
+    // 경량 매니페스트(샤드 미기재 등) 폴백: meta.model.model_type / meta.model_type
+    let meta = val.get("meta")?.as_object()?;
+    let mt = meta
+        .get("model")
+        .and_then(|m| m.get("model_type"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| meta.get("model_type").and_then(serde_json::Value::as_str))?;
+    model_kind_from_model_type(mt)
+}
+
+/// `.fitq` 파일 경로이거나 `default_name`(`model.fitq`/`drafter.fitq`)을 담은 디렉토리면
+/// 실제 FITQ 1.0 `.fitq` 파일 경로를 돌려준다.
+pub fn resolve_fitq1_file(path: &Path, default_name: &str) -> Option<PathBuf> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let candidate = path.join(default_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// FITQ 1.0 컨테이너 헤더 앞부분의 `"model_type"` 필드로 모델 아키텍처를 판별한다.
+pub fn detect_model_kind_from_fitq1_header(fitq_path: &Path) -> Option<ModelKind> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(fitq_path).ok()?;
+    let mut prefix = [0u8; 16];
+    f.read_exact(&mut prefix).ok()?;
+    if &prefix[0..4] != b"FITQ" {
+        return None;
+    }
+    let header_len = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
+    let read_len = header_len.min(65_536) as usize;
+    let mut buf = vec![0u8; read_len];
+    f.read_exact(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let idx = text.find("\"model_type\"")?;
+    let after = text[idx + "\"model_type\"".len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    model_kind_from_model_type(&after[..end])
+}
+
+/// 모델 경로에서 `(ModelKind, fitq_version)`을 100% 자동 판별한다.
+///
+/// 우선순위:
+/// 1. FITQ 2.0(`fitq_manifest.json`) → `Fitq2Manifest::model_type()` (`fitq_version = 2`)
+/// 2. FITQ 1.0(`*.fitq` / `model.fitq`) → 헤더 `"model_type"` (`fitq_version = 1`)
+/// 3. `config.json` / `meta.toml` / 경로명 폴백 (`config.json`의 `model_type` 포함)
+pub fn detect_model_kind_and_fitq_version(model_path: Option<&str>) -> (ModelKind, u32) {
+    let Some(raw) = model_path.filter(|s| !s.trim().is_empty()) else {
+        return (ModelKind::Muse, 1);
+    };
+    let path = Path::new(raw);
+    let fitq_version = detect_fitq_version(path);
+
+    // 1차(정본): FITQ 2.0 manifest
+    if fitq_version == 2 {
+        if let Some(kind) = detect_model_kind_from_fitq2_manifest(path) {
+            return (kind, 2);
+        }
+    }
+
+    // 2차(정본): FITQ 1.0 바이너리 헤더
+    if let Some(fitq1) = resolve_fitq1_file(path, "model.fitq") {
+        if let Some(kind) = detect_model_kind_from_fitq1_header(&fitq1) {
+            return (kind, fitq_version);
+        }
+    }
+
+    // 3차 폴백: config.json / meta.toml / 경로명
+    let dir = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let mut is_qwen4 = raw.to_ascii_lowercase().contains("qwen4")
+        || dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("qwen4"));
+    for name in ["config.json", "meta.toml"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            if text.to_ascii_lowercase().contains("qwen4") {
+                is_qwen4 = true;
+            }
+        }
+    }
+    let kind = if is_qwen4 {
+        ModelKind::Qwen4
+    } else {
+        ModelKind::Muse
+    };
+    (kind, fitq_version)
+}
+
+#[cfg(test)]
+mod format_detect_tests {
+    use super::*;
+    use ds_core::fitq2_pack::compute_weights_sha256;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ds_models_fmt_{}_{}_{tag}",
+            std::process::id(),
+            ns
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_valid_fitq2_manifest(dir: &Path, model_type: &str) {
+        let zero_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let mut tensors = serde_json::Map::new();
+        tensors.insert(
+            "model.norm.weight".to_string(),
+            json!({
+                "kind": "exact",
+                "layer": -1,
+                "dtype": "BF16",
+                "parts": { "data": "model.norm.weight" },
+                "role": "norm",
+                "shape": [16],
+                "shard": 0
+            }),
+        );
+        let mut sha_map = BTreeMap::new();
+        sha_map.insert("model.norm.weight".to_string(), zero_sha.to_string());
+        let wsha = compute_weights_sha256(&tensors, &sha_map).unwrap();
+        let manifest = json!({
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {
+                "snapshot": "2.0",
+                "partial": null,
+                "a8_block_size": 128,
+                "names": {
+                    "layers": "model.layers.",
+                    "embedding": "model.embed_tokens.weight",
+                    "head": "lm_head.weight",
+                    "experts": "mlp.experts."
+                },
+                "model": {
+                    "model_type": model_type,
+                    "config_sha256": zero_sha
+                },
+                "shards": [
+                    {
+                        "file": "model-00001-of-00001.safetensors",
+                        "bytes": 512,
+                        "data_offset": 256,
+                        "sha256": zero_sha
+                    }
+                ],
+                "weights_sha256": wsha,
+                "signature": zero_sha,
+                "tensor_sha256": sha_map
+            },
+            "tensors": tensors
+        });
+        assert!(
+            Fitq2Manifest::parse(&manifest).is_ok(),
+            "테스트 매니페스트는 규범 Fitq2Manifest::parse를 통과해야 함"
+        );
+        std::fs::write(
+            dir.join("fitq_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn detects_fitq2_qwen4_and_muse_regardless_of_dir_name() {
+        let dir_q = make_temp_dir("neutral_a");
+        write_valid_fitq2_manifest(&dir_q, "qwen4_moe");
+        let (kind_q, ver_q) = detect_model_kind_and_fitq_version(dir_q.to_str());
+        assert_eq!(kind_q, ModelKind::Qwen4);
+        assert_eq!(ver_q, 2);
+
+        // fitq_manifest.json 파일 직접 지정도 동일 감지
+        let manifest_file = dir_q.join("fitq_manifest.json");
+        let (kind_qf, ver_qf) = detect_model_kind_and_fitq_version(manifest_file.to_str());
+        assert_eq!(kind_qf, ModelKind::Qwen4);
+        assert_eq!(ver_qf, 2);
+
+        let dir_m = make_temp_dir("neutral_b");
+        write_valid_fitq2_manifest(&dir_m, "muse_glimmer");
+        let (kind_m, ver_m) = detect_model_kind_and_fitq_version(dir_m.to_str());
+        assert_eq!(kind_m, ModelKind::Muse);
+        assert_eq!(ver_m, 2);
+
+        // config.json 폴백 유지(FITQ2 manifest에 model_type 없어도 config.json으로 분기)
+        let dir_fb = make_temp_dir("neutral_c");
+        std::fs::write(
+            dir_fb.join("fitq_manifest.json"),
+            r#"{"format":"fitq","version":2,"meta":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir_fb.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+        let (kind_fb, ver_fb) = detect_model_kind_and_fitq_version(dir_fb.to_str());
+        assert_eq!(kind_fb, ModelKind::Qwen4);
+        assert_eq!(ver_fb, 2);
+
+        let _ = std::fs::remove_dir_all(&dir_q);
+        let _ = std::fs::remove_dir_all(&dir_m);
+        let _ = std::fs::remove_dir_all(&dir_fb);
+    }
+
+    #[test]
+    fn detects_fitq1_version_and_none_default() {
+        let (kind_none, ver_none) = detect_model_kind_and_fitq_version(None);
+        assert_eq!(kind_none, ModelKind::Muse);
+        assert_eq!(ver_none, 1);
+
+        let dir_v1 = make_temp_dir("v1_model");
+        std::fs::write(dir_v1.join("model.fitq"), b"FITQ\x00\x00\x00\x00").unwrap();
+        assert_eq!(detect_fitq_version(&dir_v1), 1);
+        assert!(resolve_fitq2_dir(&dir_v1).is_none());
+        let _ = std::fs::remove_dir_all(&dir_v1);
+    }
+}

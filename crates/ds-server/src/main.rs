@@ -173,6 +173,8 @@ struct ServerInner {
     lego_on: bool,
     backend: &'static str,
     pack_info: Option<LoadedPackInfo>,
+    /// FITQ 포맷 버전(`1` = 기존 `.fitq`, `2` = FITQ 2.0 `fitq_manifest.json`).
+    fitq_version: u32,
     weights_loaded: bool,
     vram_weights_bytes: u64,
     /// cuBLAS(`libcublas`) 프리필 가속 라이브러리 로드 여부.
@@ -248,6 +250,17 @@ impl AppState {
     ) -> Self {
         let backend = backend_label(engine.backend());
         let pack_info = engine.pack_info().cloned();
+        let fitq_version = if pack_info
+            .as_ref()
+            .is_some_and(|p| p.format == "fitq2" && p.format_version == 2)
+        {
+            2
+        } else {
+            cfg.model_path
+                .as_deref()
+                .map(|p| ds_models::models::detect_fitq_version(Path::new(p)))
+                .unwrap_or(1)
+        };
         let weights_loaded = engine.weights_loaded();
         let vram_weights_bytes = engine.vram_weights_bytes();
         let cublas_available = engine.cublas_available();
@@ -273,6 +286,7 @@ impl AppState {
                 lego_on,
                 backend,
                 pack_info,
+                fitq_version,
                 weights_loaded,
                 vram_weights_bytes,
                 cublas_available,
@@ -865,9 +879,13 @@ fn split_glimmer_output(raw: &str, thinking: bool) -> (String, String) {
     (reasoning, content)
 }
 
-/// `--model-path`가 실모델(`.fitq` 파일 또는 `model.fitq`를 담은 디렉토리)을 가리키는지 여부.
+/// `--model-path`가 실모델(`.fitq` 파일, `model.fitq` 디렉토리, 또는 FITQ 2.0 `fitq_manifest.json`)을 가리키는지 여부.
 fn is_fitq_model_path(path: Option<&str>) -> bool {
-    path.and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq")).is_some()
+    path.is_some_and(|raw| {
+        let p = Path::new(raw);
+        resolve_fitq_file_path(p, "model.fitq").is_some()
+            || ds_models::models::resolve_fitq2_dir(p).is_some()
+    })
 }
 
 fn backend_label(backend: ExecutionBackend) -> &'static str {
@@ -984,6 +1002,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "model_path": state.inner.cfg.model_path,
         "pack_format": pack_format,
         "pack_format_version": pack_format_version,
+        "fitq_version": state.inner.fitq_version,
         "pack_tensors": pack_tensors,
         "pack_total_bytes": pack_total_bytes,
         "weights_loaded": state.inner.weights_loaded,
@@ -2081,88 +2100,11 @@ fn parse_lego_flag(raw: &str) -> Result<bool, String> {
 /// `.fitq` 파일 경로이거나 `default_name`(`model.fitq`/`drafter.fitq`)을 담은 디렉토리면
 /// 실제 `.fitq` 파일 경로를 돌려준다.
 fn resolve_fitq_file_path(path: &Path, default_name: &str) -> Option<std::path::PathBuf> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
-    {
-        return Some(path.to_path_buf());
-    }
-    if path.is_dir() {
-        let candidate = path.join(default_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// `FITQ` 컨테이너 헤더 앞부분(최대 64 KiB)의 `"model_type"` 값으로 모델 아키텍처를 1차 판별한다.
-///
-/// 폴더명·심볼릭 링크 이름이 바뀌어도 `model.fitq` 파일 내용만으로 Qwen4 / Muse를 정확히 분기한다.
-fn detect_model_kind_from_fitq_header(fitq_path: &Path) -> Option<ModelKind> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(fitq_path).ok()?;
-    let mut prefix = [0u8; 16];
-    f.read_exact(&mut prefix).ok()?;
-    if &prefix[0..4] != b"FITQ" {
-        return None;
-    }
-    let header_len = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
-    let read_len = header_len.min(65_536) as usize;
-    let mut buf = vec![0u8; read_len];
-    f.read_exact(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf).ok()?;
-    let idx = text.find("\"model_type\"")?;
-    let after = text[idx + "\"model_type\"".len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    let after = after.strip_prefix('"')?;
-    let end = after.find('"')?;
-    let mt = after[..end].to_ascii_lowercase();
-    if mt.starts_with("qwen4") {
-        Some(ModelKind::Qwen4)
-    } else if mt.starts_with("muse") {
-        Some(ModelKind::Muse)
-    } else {
-        None
-    }
+    ds_models::models::resolve_fitq1_file(path, default_name)
 }
 
 fn detect_model_kind(model_path: Option<&str>) -> ModelKind {
-    let Some(raw) = model_path.filter(|s| !s.trim().is_empty()) else {
-        return ModelKind::Muse;
-    };
-    let path = Path::new(raw);
-    // 1차(정본): 실제 FITQ 헤더의 `"model_type"` 필드로 폴더명 무관 정확 분기.
-    if let Some(fitq_path) = resolve_fitq_file_path(path, "model.fitq") {
-        if let Some(kind) = detect_model_kind_from_fitq_header(&fitq_path) {
-            return kind;
-        }
-    }
-    // 2차 폴백: config.json / meta.toml / 경로명.
-    let dir = if path.is_file() {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    let mut is_qwen4 = raw.to_ascii_lowercase().contains("qwen4")
-        || dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase().contains("qwen4"))
-            .unwrap_or(false);
-    for name in ["config.json", "meta.toml"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            if text.to_ascii_lowercase().contains("qwen4") {
-                is_qwen4 = true;
-            }
-        }
-    }
-    if is_qwen4 {
-        ModelKind::Qwen4
-    } else {
-        ModelKind::Muse
-    }
+    ds_models::models::detect_model_kind_and_fitq_version(model_path).0
 }
 
 /// CLI 인자 + TOML + 환경변수를 병합한 `EngineConfig`를 만들고 검증한다.
@@ -2195,6 +2137,16 @@ fn load_tokenizer(cfg: &EngineConfig) -> Result<Tokenizer, String> {
     match &cfg.model_path {
         Some(p) => {
             let path = Path::new(p);
+            if let Some(v2_dir) = ds_models::models::resolve_fitq2_dir(path) {
+                let sibling = v2_dir.join("tokenizer.json");
+                if sibling.is_file() {
+                    return Tokenizer::from_file(&sibling).map_err(|e| {
+                        format!("토크나이저 로드 실패({}): {e}", sibling.display())
+                    });
+                }
+                return Tokenizer::from_json_str(BUILTIN_TOKENIZER_JSON)
+                    .map_err(|e| format!("내장 토크나이저 초기화 실패: {e}"));
+            }
             if path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -2231,10 +2183,17 @@ fn load_engine(
     drafter_path: Option<&str>,
     require_gpu: bool,
 ) -> Result<(InferenceEngine, Tokenizer), String> {
-    let fitq_target_path = cfg
+    let fitq2_target_dir = cfg
         .model_path
         .as_deref()
-        .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"));
+        .and_then(|raw| ds_models::models::resolve_fitq2_dir(Path::new(raw)));
+    let fitq_target_path = if fitq2_target_dir.is_some() {
+        None
+    } else {
+        cfg.model_path
+            .as_deref()
+            .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"))
+    };
     let tokenizer = load_tokenizer(cfg)?;
     if kind == ModelKind::Muse {
         if let Some(msg) = far_prefill_warning(
@@ -2300,7 +2259,71 @@ fn load_engine(
                 .unwrap_or("모델 종류가 CUDA 경로를 지원하지 않음")
         ));
     }
-    if let Some(target_path) = fitq_target_path.as_deref() {
+    if let Some(v2_dir) = fitq2_target_dir.as_deref() {
+        if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
+            let target = Arc::new(
+                ds_core::fitq2_pack::Fitq2Pack::open(v2_dir)
+                    .map_err(|e| format!("FITQ2 타깃 열기 실패({}): {e}", v2_dir.display()))?,
+            );
+            engine = engine.with_pack_info(LoadedPackInfo::from_fitq2(&target));
+            let drafter_path = drafter_path
+                .map(str::to_string)
+                .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
+                .filter(|s| !s.trim().is_empty());
+            let drafter = match drafter_path {
+                Some(dp) => {
+                    let dp_path = Path::new(&dp);
+                    let resolved = ds_models::models::resolve_fitq2_dir(dp_path)
+                        .unwrap_or_else(|| dp_path.to_path_buf());
+                    Some(Arc::new(
+                        ds_core::fitq2_pack::Fitq2Pack::open(&resolved).map_err(|e| {
+                            format!("FITQ2 드래프터 열기 실패({}): {e}", resolved.display())
+                        })?,
+                    ))
+                }
+                None => None,
+            };
+            match engine.load_muse_fitq2_weights(target, drafter) {
+                Ok(()) => {
+                    eprintln!(
+                        "FITQ2 가중치 VRAM 업로드 완료(fitq_manifest.json): {} B",
+                        engine.vram_weights_bytes()
+                    );
+                    if let Err(err) = engine.warmup_gpu_decode() {
+                        eprintln!("FITQ2 GPU 워밍업 경고(무시하고 계속): {err}");
+                    }
+                    let vision_path = std::env::var("DS_VISION_PATH")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            let p = v2_dir.join("vision.safetensors");
+                            p.is_file().then_some(p)
+                        });
+                    if let Some(vp) = vision_path {
+                        match engine.load_vision(&vp) {
+                            Ok(()) => eprintln!(
+                                "비전 활성화: {} (max_tokens={})",
+                                vp.display(),
+                                engine.vision_max_tokens().unwrap_or(0)
+                            ),
+                            Err(err) => eprintln!("비전 로드 실패(비활성화): {err}"),
+                        }
+                    }
+                }
+                Err(err) => {
+                    if require_gpu {
+                        return Err(format!("--require-gpu: FITQ2 가중치 적재 실패: {err}"));
+                    }
+                    eprintln!(
+                        "FITQ2 가중치 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
+                    );
+                    engine = engine.with_backend(ExecutionBackend::CpuSim);
+                    engine.record_gpu_error(format!("FITQ2 가중치 적재 실패: {err}"));
+                }
+            }
+        }
+    } else if let Some(target_path) = fitq_target_path.as_deref() {
         if kind == ModelKind::Muse && engine.backend() == ExecutionBackend::CudaSm86 {
             let target = ds_core::FitqFile::open(target_path)
                 .map_err(|e| format!("FITQ 타깃 열기 실패({}): {e}", target_path.display()))?;
@@ -2667,6 +2690,111 @@ mod tests {
         assert!(res.contains("\"ready\":true"));
         assert!(res.contains("muse-glimmer-1.5"));
         assert!(res.contains("\"cublas\":false"));
+        assert!(res.contains("\"fitq_version\":1"));
+    }
+
+    #[tokio::test]
+    async fn health_and_detect_model_kind_support_fitq2_manifests() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_q = std::env::temp_dir().join(format!("ds_srv_v2_q_{}_{ns}", std::process::id()));
+        let dir_m = std::env::temp_dir().join(format!("ds_srv_v2_m_{}_{ns}", std::process::id()));
+        std::fs::create_dir_all(&dir_q).unwrap();
+        std::fs::create_dir_all(&dir_m).unwrap();
+        let write_m = |dir: &Path, mt: &str| {
+            let zero_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+            let mut tensors = serde_json::Map::new();
+            tensors.insert(
+                "model.norm.weight".to_string(),
+                json!({
+                    "kind": "exact",
+                    "layer": -1,
+                    "dtype": "BF16",
+                    "parts": { "data": "model.norm.weight" },
+                    "role": "norm",
+                    "shape": [16],
+                    "shard": 0
+                }),
+            );
+            let mut sha_map = std::collections::BTreeMap::new();
+            sha_map.insert("model.norm.weight".to_string(), zero_sha.to_string());
+            let wsha = ds_core::fitq2_pack::compute_weights_sha256(&tensors, &sha_map).unwrap();
+            let doc = json!({
+                "format": "FITQ",
+                "version": 2,
+                "tile_order": "input_major",
+                "meta": {
+                    "snapshot": "2.0",
+                    "partial": null,
+                    "a8_block_size": 128,
+                    "names": {
+                        "layers": "model.layers.",
+                        "embedding": "model.embed_tokens.weight",
+                        "head": "lm_head.weight",
+                        "experts": "mlp.experts."
+                    },
+                    "model": {
+                        "model_type": mt,
+                        "config_sha256": zero_sha
+                    },
+                    "shards": [
+                        {
+                            "file": "model-00001-of-00001.safetensors",
+                            "bytes": 512,
+                            "data_offset": 256,
+                            "sha256": zero_sha
+                        }
+                    ],
+                    "weights_sha256": wsha,
+                    "signature": zero_sha,
+                    "tensor_sha256": sha_map
+                },
+                "tensors": tensors
+            });
+            assert!(ds_core::fitq2_pack::Fitq2Manifest::parse(&doc).is_ok());
+            std::fs::write(
+                dir.join("fitq_manifest.json"),
+                serde_json::to_vec(&doc).unwrap(),
+            )
+            .unwrap();
+        };
+        write_m(&dir_q, "qwen4_moe");
+        write_m(&dir_m, "muse_glimmer");
+
+        assert_eq!(detect_model_kind(dir_q.to_str()), ModelKind::Qwen4);
+        assert_eq!(detect_model_kind(dir_m.to_str()), ModelKind::Muse);
+        assert!(is_fitq_model_path(dir_m.to_str()));
+
+        // /health에서 fitq_version=2 노출 확인
+        let mut cfg = EngineConfig::default();
+        cfg.max_context = 128;
+        cfg.kv_resident = 64;
+        cfg.model_path = Some(dir_m.to_string_lossy().into_owned());
+        let engine = test_engine(ModelKind::Muse).with_pack_info(LoadedPackInfo {
+            format: "fitq2",
+            format_version: 2,
+            tensor_count: 10,
+            total_bytes: 8192,
+        });
+        let state = AppState::with_tokenizer(
+            engine,
+            test_tokenizer(),
+            ModelKind::Muse,
+            cfg,
+            true,
+            GuardConfig::default(),
+        );
+        state.mark_ready();
+        let addr = spawn_server_with_state(state).await;
+        let res = request(addr, &get_req("/health")).await;
+        assert!(res.contains("\"fitq_version\":2"), "{res}");
+        assert!(res.contains("\"pack_format\":\"fitq2\""), "{res}");
+        assert!(res.contains("\"pack_format_version\":2"), "{res}");
+
+        let _ = std::fs::remove_dir_all(&dir_q);
+        let _ = std::fs::remove_dir_all(&dir_m);
     }
 
     #[tokio::test]

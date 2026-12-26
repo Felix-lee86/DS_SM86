@@ -31,6 +31,7 @@ use crate::attn_ref::{
 use crate::cubin_registry::{
     parse_build_manifest, validate_cubin, CubinError, CubinRegistry, KernelId,
 };
+use crate::fitq2_exec::Fitq2Kernels;
 use crate::fitq_weights::{FitqDrafterWeights, FitqProjBinding, FitqVramWeights, FITQ_MODE_T4};
 use crate::dflash_weights::{
     DflashScratchLayout, DflashVramWeights,
@@ -2055,6 +2056,8 @@ pub struct MuseLayerBindings {
     pub pinned_end: u64,
     /// FITQ 모드 플래그(`fitq_sm86.cu` 커널 사용).
     pub fitq_enabled: bool,
+    /// FITQ 2.0 모드 플래그(`fitq2_sm86.cu` 공용 커널 사용, `false`면 기존 FITQ 1.0 경로 100% 유지).
+    pub fitq2_enabled: bool,
     /// 그래프 캡처 전 인접 층을 연결할 때만 설정한다.
     fitq_attn_ready: bool,
     fitq_next_norm: Option<(u64, u64, u32, f32)>,
@@ -2133,6 +2136,7 @@ impl Default for MuseLayerBindings {
             pinned_base: 0,
             pinned_end: 0,
             fitq_enabled: false,
+            fitq2_enabled: false,
             fitq_attn_ready: false,
             fitq_next_norm: None,
             fitq_projs: [FitqProjBinding::default(); MUSE_PROJECTION_COUNT],
@@ -3085,6 +3089,12 @@ pub struct MuseGpuSession<'a> {
     cublas_bf16: Option<CublasBf16>,
     /// FITQ 가중치 모드 여부.
     fitq_mode: bool,
+    /// FITQ 2.0 공용 커널 핸들(`fitq2_sm86.cubin` 7심볼, v2 적재 시에만 로드).
+    fitq2_kernels: Option<Fitq2Kernels<'a>>,
+    /// FITQ 2.0 block-128 동적 A8 `a_scale` (`[M, K/128]` FP32) 공용 스크래치.
+    fitq2_a_scale: Option<DeviceBuf<'a>>,
+    /// FITQ 2.0 block-128 동적 A8 `a_sum` (`[M, K/128]` INT32) 공용 스크래치.
+    fitq2_a_sum: Option<DeviceBuf<'a>>,
     /// FITQ LM-head/최종 norm 실행 상태.
     fitq_lm: Option<FitqLmState<'a>>,
     /// FITQ 임베딩 임시 BF16 버퍼(최대 64행).
@@ -3142,6 +3152,9 @@ impl<'a> MuseGpuSession<'a> {
             tree_verify_sparse_graph: None,
             cublas_bf16,
             fitq_mode: false,
+            fitq2_kernels: None,
+            fitq2_a_scale: None,
+            fitq2_a_sum: None,
             fitq_lm: None,
             fitq_embed_tmp: None,
             fitq_ones_bf16: None,
@@ -3154,11 +3167,16 @@ impl<'a> MuseGpuSession<'a> {
         })
     }
 
-    /// FITQ 모드 활성화 및 LM-head 바인딩/스크래치 선할당.
+    /// FITQ 모드 활성화 및 LM-head 바인딩/스크래치 선할당(FITQ 1.0 / 2.0 자동 분기).
     pub fn configure_fitq(&mut self, head: FitqProjBinding) -> Result<(), MuseExecError> {
         let max_rows = MAX_STEP_ROWS.max(MUSE_LEGACY_PREFILL_ROWS as usize);
         let a_len = max_rows * MUSE_HIDDEN_SIZE as usize + 256;
-        let scalar_len = max_rows * 4 + 64;
+        let is_v2 = head.is_fitq2();
+        let scalar_len = if is_v2 {
+            max_rows * (MUSE_HIDDEN_SIZE as usize / 128) * 4 + 256
+        } else {
+            max_rows * 4 + 64
+        };
         let embed_len = MUSE_LEGACY_PREFILL_ROWS as usize * MUSE_HIDDEN_SIZE as usize * 2;
         self.driver.ctx_set_current(self.context as CUcontext)?;
         let nblocks = head.n.div_ceil(128);
@@ -3178,26 +3196,42 @@ impl<'a> MuseGpuSession<'a> {
         for _ in 0..MUSE_HIDDEN_SIZE {
             one_bytes.extend_from_slice(&0x3F80u16.to_le_bytes());
         }
-        // split-K 워크스페이스는 타깃/드래프터 공용 최대 크기로 선할당한다.
-        let split_rows = max_rows.max(MUSE_LEGACY_PREFILL_ROWS as usize);
-        let split_gx = (MUSE_HIDDEN_SIZE as usize).div_ceil(128);
-        let split_tiles = split_gx * split_rows.div_ceil(16);
-        let split_splits = 6u32;
-        let ws_bytes = split_tiles * split_splits as usize * 2048 * 4;
-        let cnt_bytes = split_tiles * 4;
-        let ws = self.driver.mem_alloc(ws_bytes)?;
-        let counters = self.driver.mem_alloc(cnt_bytes)?;
-        let zero_counters = vec![0u8; cnt_bytes];
-        self.driver
-            .memcpy_h2d_async(&counters, &zero_counters, &self.stream)?;
         self.driver
             .memcpy_h2d_async(&ones, &one_bytes, &self.stream)?;
+        if is_v2 {
+            let kernels = Fitq2Kernels::load(self.driver).map_err(MuseExecError::InvalidConfig)?;
+            // 최대 M=256, K=33280 (260 block-128)까지 여유 수용하는 264 KiB 공용 스크래치.
+            let b128_bytes = 256 * 260 * 4 + 256;
+            self.fitq2_a_scale = Some(self.driver.mem_alloc(b128_bytes)?);
+            self.fitq2_a_sum = Some(self.driver.mem_alloc(b128_bytes)?);
+            self.fitq2_kernels = Some(kernels);
+            self.fitq_splitws_ws = None;
+            self.fitq_splitws_counters = None;
+            self.fitq_splitws_tiles = 0;
+            self.fitq_splitws_splits = 0;
+        } else {
+            self.fitq2_kernels = None;
+            self.fitq2_a_scale = None;
+            self.fitq2_a_sum = None;
+            // split-K 워크스페이스는 타깃/드래프터 공용 최대 크기로 선할당한다.
+            let split_rows = max_rows.max(MUSE_LEGACY_PREFILL_ROWS as usize);
+            let split_gx = (MUSE_HIDDEN_SIZE as usize).div_ceil(128);
+            let split_tiles = split_gx * split_rows.div_ceil(16);
+            let split_splits = 6u32;
+            let ws_bytes = split_tiles * split_splits as usize * 2048 * 4;
+            let cnt_bytes = split_tiles * 4;
+            let ws = self.driver.mem_alloc(ws_bytes)?;
+            let counters = self.driver.mem_alloc(cnt_bytes)?;
+            let zero_counters = vec![0u8; cnt_bytes];
+            self.driver
+                .memcpy_h2d_async(&counters, &zero_counters, &self.stream)?;
+            self.fitq_splitws_ws = Some(ws);
+            self.fitq_splitws_counters = Some(counters);
+            self.fitq_splitws_tiles = split_tiles;
+            self.fitq_splitws_splits = split_splits;
+        }
         self.stream.synchronize()?;
         self.fitq_ones_bf16 = Some(ones);
-        self.fitq_splitws_ws = Some(ws);
-        self.fitq_splitws_counters = Some(counters);
-        self.fitq_splitws_tiles = split_tiles;
-        self.fitq_splitws_splits = split_splits;
         self.fitq_mode = true;
         Ok(())
     }
@@ -3205,6 +3239,28 @@ impl<'a> MuseGpuSession<'a> {
     /// FITQ 가중치 모드 여부.
     pub fn fitq_mode(&self) -> bool {
         self.fitq_mode
+    }
+
+    /// FITQ 2.0 공용 커널 모드 여부.
+    pub fn fitq2_mode(&self) -> bool {
+        self.fitq2_kernels.is_some()
+    }
+
+    fn fitq2_ctx(&self) -> Result<(&Fitq2Kernels<'a>, u64, u64), MuseExecError> {
+        let kernels = self.fitq2_kernels.as_ref().ok_or_else(|| {
+            MuseExecError::InvalidConfig("FITQ2 커널 모듈 미로드(configure_fitq v2 필요)".into())
+        })?;
+        let scale = self
+            .fitq2_a_scale
+            .as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("FITQ2 a_scale 스크래치 누락".into()))?
+            .as_raw();
+        let sum = self
+            .fitq2_a_sum
+            .as_ref()
+            .ok_or_else(|| MuseExecError::InvalidConfig("FITQ2 a_sum 스크래치 누락".into()))?
+            .as_raw();
+        Ok((kernels, scale, sum))
     }
 
     /// 세션 스트림 핸들.
@@ -4070,6 +4126,50 @@ impl<'a> MuseGpuSession<'a> {
             &mut norm_words,
             7,
         )?;
+        if let Some(v2_head) = fitq.head.v2 {
+            let (fitq2, _, _) = self.fitq2_ctx()?;
+            fitq2
+                .quant_a8_b128_bf16(
+                    &self.stream,
+                    norm_out,
+                    v2_head.sign_in,
+                    fitq.a_i8.as_raw(),
+                    fitq.amax.as_raw(),
+                    fitq.sum_a.as_raw(),
+                    rows,
+                    hidden_dim,
+                    v2_head.rot_in,
+                )
+                .map_err(MuseExecError::InvalidConfig)?;
+            fitq2
+                .linear_f32(
+                    &self.stream,
+                    &v2_head,
+                    fitq.a_i8.as_raw(),
+                    fitq.amax.as_raw(),
+                    fitq.sum_a.as_raw(),
+                    out_logits_ptr,
+                    rows,
+                )
+                .map_err(MuseExecError::InvalidConfig)?;
+            let total = rows
+                .checked_mul(v2_head.n)
+                .ok_or_else(|| MuseExecError::InvalidConfig("FITQ2 로짓 원소 수 오버플로".into()))?;
+            let mut lw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            set_ptr(&mut lw, 0, out_logits_ptr);
+            set_i32(&mut lw, 1, total as i32);
+            set_f32(&mut lw, 2, crate::fitq_gpu_exec::FITQ_LOGIT_SCALE);
+            set_f32(&mut lw, 3, crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP);
+            return self.launch_symbol(
+                &self.modules.rmsnorm,
+                "fitq_logit_scale_softcap_kernel",
+                [total.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                &mut lw,
+                4,
+            );
+        }
         self.fitq_quant_fht(
             norm_out,
             fitq.head.sign_in,
@@ -4212,7 +4312,7 @@ impl<'a> MuseGpuSession<'a> {
         let fitq = self.fitq_lm.as_ref().ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ LM-head 미설정".into())
         })?;
-        if (hidden_dim & 127) != 0 || fitq.head.rot_out != 1 {
+        if fitq.head.is_fitq2() || (hidden_dim & 127) != 0 || fitq.head.rot_out != 1 {
             self.fitq_enqueue_final_lm_head(
                 hidden_in, output_norm_weight, norm_out, logits_dev, rows, hidden_dim, eps, fitq,
             )?;
@@ -4254,7 +4354,11 @@ impl<'a> MuseGpuSession<'a> {
         scan_vocab: u32,
     ) -> Result<(), MuseExecError> {
         if let Some(fitq) = &self.fitq_lm {
-            if (fitq.head.k & 127) == 0 && fitq.head.rot_out == 1 && scan_vocab == fitq.head.n.min(202_048) {
+            if !fitq.head.is_fitq2()
+                && (fitq.head.k & 127) == 0
+                && fitq.head.rot_out == 1
+                && scan_vocab == fitq.head.n.min(202_048)
+            {
                 self.driver.ctx_set_current(self.context as CUcontext)?;
                 let mut rw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut rw, 0, fitq.block_max_v.as_raw());
@@ -5345,7 +5449,7 @@ impl<'a> MuseGpuSession<'a> {
             let prev = &mut left[i-1];
             let next = &mut right[0];
             let q = &next.fitq_projs[MuseProjection::Q as usize];
-            if prev.fitq_enabled && next.fitq_enabled && q.k == 6656
+            if prev.fitq_enabled && next.fitq_enabled && !prev.fitq2_enabled && !next.fitq2_enabled && q.k == 6656
                 && prev.attn_norm_in == next.attn_norm_in
                 && prev.ffn_norm_in != 0 && prev.post_ffw_norm_weight != 0
                 && prev.w8a8_act_i8 == next.w8a8_act_i8
@@ -6712,6 +6816,7 @@ impl<'a> MuseGpuSession<'a> {
     fn fitq_postnorm_fusion_ok(&self, bindings: &MuseLayerBindings, cfg: &MuseExecConfig, rows: u32) -> bool {
         let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
         bindings.fitq_enabled
+            && !bindings.fitq2_enabled
             && fitq_fuse_enabled()
             && rows >= 1
             && rows <= MUSE_PREFILL_BATCH_ROWS
@@ -6730,6 +6835,7 @@ impl<'a> MuseGpuSession<'a> {
     fn fitq_gate_fusion_ok(&self, bindings: &MuseLayerBindings, rows: u32) -> bool {
         let fb = &bindings.fitq_projs[MuseProjection::O as usize];
         bindings.fitq_enabled
+            && !bindings.fitq2_enabled
             && fitq_fuse_enabled()
             && rows >= 1
             && rows <= MUSE_PREFILL_BATCH_ROWS
@@ -6752,6 +6858,7 @@ impl<'a> MuseGpuSession<'a> {
             || rows < 48
             || rows > MUSE_PREFILL_BATCH_ROWS
             || !bindings.fitq_enabled
+            || bindings.fitq2_enabled
             || !fitq_fuse_enabled()
             || self.cublas_bf16.is_none()
             || bindings.w8a8_weight_i8 == 0
@@ -6935,6 +7042,12 @@ impl<'a> MuseGpuSession<'a> {
         out: u64,
         rows: u32,
     ) -> Result<(), MuseExecError> {
+        if let Some(v2) = proj.v2 {
+            let (fitq2, _, _) = self.fitq2_ctx()?;
+            return fitq2
+                .linear_f32(&self.stream, &v2, a, amax, sum_a, out, rows)
+                .map_err(MuseExecError::InvalidConfig);
+        }
         if proj.streams == 0 || proj.s_row == 0 || out == 0 || proj.n == 0 || proj.k == 0 {
             return Err(MuseExecError::InvalidConfig(
                 "FITQ GEMM 바인딩 누락".into(),
@@ -7047,6 +7160,9 @@ impl<'a> MuseGpuSession<'a> {
         let Some((first, _)) = projs.first() else {
             return false;
         };
+        if first.is_fitq2() {
+            return false;
+        }
         let k = first.k;
         let all_ok = projs.iter().all(|(fb, out)| {
             fb.mode == first.mode && (fb.mode == 0 || (!draft && fb.mode == 3) || (draft && fb.mode == 1))
@@ -7207,6 +7323,7 @@ impl<'a> MuseGpuSession<'a> {
     fn fitq_prefill_qgkv_fused_ok(&self, rows: u32, bindings: &MuseLayerBindings, graph: bool) -> bool {
         if graph
             || rows < 48
+            || bindings.fitq2_enabled
             || self.cublas_bf16.is_none()
             || bindings.w8a8_weight_i8 == 0
             || bindings.w8a8_out_i32 == 0
@@ -7249,6 +7366,7 @@ impl<'a> MuseGpuSession<'a> {
     fn fitq_prefill_swiglu_i32_ok(&self, rows: u32, bindings: &MuseLayerBindings, graph: bool) -> bool {
         if graph
             || rows < 48
+            || bindings.fitq2_enabled
             || !fitq_fuse_enabled()
             || self.cublas_bf16.is_none()
             || bindings.w8a8_weight_i8 == 0
@@ -7334,6 +7452,76 @@ impl<'a> MuseGpuSession<'a> {
         let slot = projection_slot(tag) as usize;
         let fb = &bindings.fitq_projs[slot];
         let a = bindings.w8a8_act_i8;
+        if let Some(v2) = fb.v2 {
+            let (fitq2, v2_scale, v2_sum) = self.fitq2_ctx()?;
+            let stage_bf16 = if bindings.w8a8_weight_i8 != 0 {
+                bindings.w8a8_weight_i8
+            } else {
+                bindings.attn_norm_out
+            };
+            match tag {
+                MuseStepTag::OProj => {
+                    fitq2
+                        .quant_a8_b128_bf16(
+                            &self.stream,
+                            proj.input,
+                            v2.sign_in,
+                            a,
+                            v2_scale,
+                            v2_sum,
+                            rows,
+                            v2.k,
+                            v2.rot_in,
+                        )
+                        .map_err(MuseExecError::InvalidConfig)?;
+                }
+                MuseStepTag::KProj | MuseStepTag::VProj | MuseStepTag::AttnGateProj => {
+                    let q_v2 = bindings.fitq_projs[MuseProjection::Q as usize].v2;
+                    if q_v2.is_none_or(|q| (q.sign_in, q.rot_in) != (v2.sign_in, v2.rot_in)) {
+                        fitq2
+                            .quant_a8_b128_bf16(
+                                &self.stream,
+                                stage_bf16,
+                                v2.sign_in,
+                                a,
+                                v2_scale,
+                                v2_sum,
+                                rows,
+                                v2.k,
+                                v2.rot_in,
+                            )
+                            .map_err(MuseExecError::InvalidConfig)?;
+                    }
+                }
+                MuseStepTag::UpProj => {
+                    let g_v2 = bindings.fitq_projs[MuseProjection::Gate as usize].v2;
+                    if g_v2.is_none_or(|g| (g.sign_in, g.rot_in) != (v2.sign_in, v2.rot_in)) {
+                        let ffn_bf16 = if bindings.w8a8_weight_i8 != 0 {
+                            bindings.w8a8_weight_i8
+                        } else {
+                            bindings.ffn_norm_q
+                        };
+                        fitq2
+                            .quant_a8_b128_bf16(
+                                &self.stream,
+                                ffn_bf16,
+                                v2.sign_in,
+                                a,
+                                v2_scale,
+                                v2_sum,
+                                rows,
+                                v2.k,
+                                v2.rot_in,
+                            )
+                            .map_err(MuseExecError::InvalidConfig)?;
+                    }
+                }
+                _ => {}
+            }
+            return fitq2
+                .linear_f32(&self.stream, &v2, a, v2_scale, v2_sum, proj.output, rows)
+                .map_err(MuseExecError::InvalidConfig);
+        }
         let amax = bindings.w8a8_act_scale;
         let sum_a = bindings.w8a8_weight_scale;
         // 같은 입력을 공유하는 투영 묶음(q+gate+k+v, gate+up)은 디코드/소배치(rows<=32) 전용.
@@ -7614,6 +7802,45 @@ impl<'a> MuseGpuSession<'a> {
         match step.tag {
             MuseStepTag::AttnNorm => {
                 if bindings.fitq_attn_ready { return Ok(()); }
+                if bindings.fitq2_enabled {
+                    let fb = &bindings.fitq_projs[MuseProjection::Q as usize];
+                    let (fitq2, v2_scale, v2_sum) = self.fitq2_ctx()?;
+                    let bf16_buf = if bindings.w8a8_weight_i8 != 0 {
+                        bindings.w8a8_weight_i8
+                    } else {
+                        bindings.attn_norm_out
+                    };
+                    let mut nw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                    set_ptr(&mut nw, 0, bindings.attn_norm_in);
+                    set_ptr(&mut nw, 1, bindings.attn_norm_weight);
+                    set_ptr(&mut nw, 2, bf16_buf);
+                    set_i32(&mut nw, 3, rows);
+                    set_i32(&mut nw, 4, cfg.hidden_size as i32);
+                    set_f32(&mut nw, 5, eps);
+                    set_i32(&mut nw, 6, 1);
+                    self.launch_symbol(
+                        &self.modules.rmsnorm,
+                        MuseKernelId::RmsNormBf16Centered.symbol(),
+                        [rows as u32, 1, 1],
+                        [RMSNORM_BLOCK_THREADS, 1, 1],
+                        RMSNORM_SHARED_BYTES,
+                        &mut nw,
+                        7,
+                    )?;
+                    return fitq2
+                        .quant_a8_b128_bf16(
+                            &self.stream,
+                            bf16_buf,
+                            fb.sign_in,
+                            bindings.w8a8_act_i8,
+                            v2_scale,
+                            v2_sum,
+                            rows as u32,
+                            cfg.hidden_size,
+                            fb.rot_in,
+                        )
+                        .map_err(MuseExecError::InvalidConfig);
+                }
                 if bindings.fitq_enabled {
                     let fb = &bindings.fitq_projs[MuseProjection::Q as usize];
                     let a = bindings.w8a8_act_i8;
@@ -7926,6 +8153,45 @@ impl<'a> MuseGpuSession<'a> {
                     // PostAttnNorm 단계의 융합 커널이 이미 FFN 입력을 양자화했다.
                     return Ok(());
                 }
+                if bindings.fitq2_enabled {
+                    let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
+                    let (fitq2, v2_scale, v2_sum) = self.fitq2_ctx()?;
+                    let bf16_buf = if bindings.w8a8_weight_i8 != 0 {
+                        bindings.w8a8_weight_i8
+                    } else {
+                        bindings.ffn_norm_q
+                    };
+                    let mut nw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                    set_ptr(&mut nw, 0, bindings.attn_norm_in);
+                    set_ptr(&mut nw, 1, bindings.ffn_norm_weight);
+                    set_ptr(&mut nw, 2, bf16_buf);
+                    set_i32(&mut nw, 3, rows);
+                    set_i32(&mut nw, 4, cfg.hidden_size as i32);
+                    set_f32(&mut nw, 5, eps);
+                    set_i32(&mut nw, 6, 1);
+                    self.launch_symbol(
+                        &self.modules.rmsnorm,
+                        MuseKernelId::RmsNormBf16Centered.symbol(),
+                        [rows as u32, 1, 1],
+                        [RMSNORM_BLOCK_THREADS, 1, 1],
+                        RMSNORM_SHARED_BYTES,
+                        &mut nw,
+                        7,
+                    )?;
+                    return fitq2
+                        .quant_a8_b128_bf16(
+                            &self.stream,
+                            bf16_buf,
+                            fb.sign_in,
+                            bindings.w8a8_act_i8,
+                            v2_scale,
+                            v2_sum,
+                            rows as u32,
+                            cfg.hidden_size,
+                            fb.rot_in,
+                        )
+                        .map_err(MuseExecError::InvalidConfig);
+                }
                 if bindings.fitq_enabled {
                     let fb = &bindings.fitq_projs[MuseProjection::Gate as usize];
                     let a = bindings.w8a8_act_i8;
@@ -7986,6 +8252,45 @@ impl<'a> MuseGpuSession<'a> {
                 }
             }
             MuseStepTag::SwiGlu => {
+                if bindings.fitq2_enabled {
+                    let down_fb = &bindings.fitq_projs[MuseProjection::Down as usize];
+                    let (fitq2, v2_scale, v2_sum) = self.fitq2_ctx()?;
+                    let elems = rows
+                        .checked_mul(cfg.intermediate_size as i32)
+                        .ok_or_else(|| MuseExecError::InvalidConfig("FITQ2 SwiGLU 크기 오버플로".into()))?;
+                    let bf16_buf = if bindings.w8a8_weight_i8 != 0 {
+                        bindings.w8a8_weight_i8
+                    } else {
+                        bindings.swiglu_out
+                    };
+                    let mut sw = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+                    set_ptr(&mut sw, 0, bindings.gate_i32);
+                    set_ptr(&mut sw, 1, bindings.up_i32);
+                    set_ptr(&mut sw, 2, bf16_buf);
+                    set_i32(&mut sw, 3, elems);
+                    self.launch_symbol(
+                        &self.modules.swiglu,
+                        MuseKernelId::SwiGluBf16.symbol(),
+                        [(elems as u32).div_ceil(SWIGLU_BLOCK_X), 1, 1],
+                        [SWIGLU_BLOCK_X, 1, 1],
+                        0,
+                        &mut sw,
+                        4,
+                    )?;
+                    return fitq2
+                        .quant_a8_b128_bf16(
+                            &self.stream,
+                            bf16_buf,
+                            down_fb.sign_in,
+                            bindings.w8a8_act_i8,
+                            v2_scale,
+                            v2_sum,
+                            rows as u32,
+                            cfg.intermediate_size,
+                            down_fb.rot_in,
+                        )
+                        .map_err(MuseExecError::InvalidConfig);
+                }
                 if bindings.fitq_enabled {
                     let a = bindings.w8a8_act_i8;
                     let amax = bindings.w8a8_act_scale;
@@ -9120,13 +9425,8 @@ impl<'a> DflashGpuState<'a> {
                     if tok < 0 || tok >= 202_048 {
                         continue;
                     }
-                    if let Some(bytes) = tf.embedding_host_row(tok as u32) {
-                        for c in 0..layout.hidden {
-                            let b0 = [bytes[c * 2], bytes[c * 2 + 1]];
-                            let v = u16::from_le_bytes(b0);
-                            host[i * layout.hidden + c] = f32::from_bits((v as u32) << 16);
-                        }
-                    }
+                    let row_slice = &mut host[i * layout.hidden..(i + 1) * layout.hidden];
+                    let _ = tf.read_embedding_host_row_f32(tok as u32, row_slice);
                 }
                 let hb = unsafe {
                     std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), host.len() * 4)
@@ -9334,6 +9634,25 @@ impl<'a> DflashGpuState<'a> {
         let base = buf.as_raw();
         let (a_off, amax_off, sum_off, _) = self.fitq_scratch_offsets();
         let a = base + a_off;
+        if let Some(v2) = fb.v2 {
+            let (fitq2, v2_scale, v2_sum) = session.fitq2_ctx()?;
+            fitq2
+                .quant_a8_b128_bf16(
+                    &session.stream,
+                    x_bf16,
+                    v2.sign_in,
+                    a,
+                    v2_scale,
+                    v2_sum,
+                    rows as u32,
+                    v2.k,
+                    v2.rot_in,
+                )
+                .map_err(MuseExecError::InvalidConfig)?;
+            return fitq2
+                .linear_f32(&session.stream, &v2, a, v2_scale, v2_sum, out, rows as u32)
+                .map_err(MuseExecError::InvalidConfig);
+        }
         let amax = base + amax_off;
         let sum_a = base + sum_off;
         session.fitq_quant_fht(
@@ -9393,7 +9712,7 @@ impl<'a> DflashGpuState<'a> {
         };
         let norm_conv = |weight: u64, fb: &FitqProjBinding| -> Result<(), MuseExecError> {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
-            if hidden == 6656 && fb.k == 6656 && fb.rot_in == 1 && fb.sign_in == 0 {
+            if !fitq.is_fitq2 && hidden == 6656 && fb.k == 6656 && fb.rot_in == 1 && fb.sign_in == 0 {
                 for (i, p) in [ptr(layout.x), weight, ptr(layout.xn), dst[0], dst[1], dst[2]].into_iter().enumerate() {
                     set_ptr(&mut w, i, p);
                 }
@@ -9413,7 +9732,7 @@ impl<'a> DflashGpuState<'a> {
             }
         };
         let multi = |base_weight: u64, projs: &[(&FitqProjBinding, u64)]| -> Result<(), MuseExecError> {
-            let fast = b <= 16 && projs.iter().all(|(fb, _)| fb.k == 6656 && fb.rot_in == 512);
+            let fast = !fitq.is_fitq2 && b <= 16 && projs.iter().all(|(fb, _)| fb.k == 6656 && fb.rot_in == 512);
             let fuse = fast && hidden == 6656 && conv_group == 16 && dyn_dim == 1664 && fitq_fuse_enabled();
             if !fuse {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
@@ -9543,7 +9862,7 @@ impl<'a> DflashGpuState<'a> {
                 };
                 Self::launch_dflash(session, MuseKernelId::DflashAttn, [b as u32, grid_y, 1], [block_x, 1, 1], &mut w, 12)?;
             }
-            if q_dim == 4096 && layer.attn_o.k == 4096 && layer.attn_o.rot_in == 4096 {
+            if !fitq.is_fitq2 && q_dim == 4096 && layer.attn_o.k == 4096 && layer.attn_o.rot_in == 4096 {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 for (i, p) in [ptr(layout.bao), layer.attn_o.sign_in, dst[0], dst[1], dst[2]].into_iter().enumerate() {
                     set_ptr(&mut w, i, p);
@@ -9573,7 +9892,7 @@ impl<'a> DflashGpuState<'a> {
             }
             norm_conv(layer.post_attention_norm, &layer.ffn_conv)?;
             multi(layer.ffn_conv_base, &[(&layer.ffn_gate, ptr(layout.gate)), (&layer.ffn_up, ptr(layout.up))])?;
-            if inter == 19968 && layer.ffn_down.k == 19968 && layer.ffn_down.rot_in == 512 {
+            if !fitq.is_fitq2 && inter == 19968 && layer.ffn_down.k == 19968 && layer.ffn_down.rot_in == 512 {
                 session.fitq_down_quant([ptr(layout.gate), ptr(layout.up)], &layer.ffn_down, dst, b as u32, true)?;
                 gemm(&layer.ffn_down, ptr(layout.btmp), 0)?;
             } else {
@@ -9620,6 +9939,8 @@ impl<'a> DflashGpuState<'a> {
         // Core(16384행=109MB) + Special(2112행=14MB, <|eom|>/<|eot|>/<|start|>/<|message|>)는 원본 lm_head로
         // 100% 정확 계산하고, 나머지 Tail은 SVD 스크리닝 + 행당 768개 후보 원본 __dp4a 정확 재평가.
         let use_svd_head = !topkp
+            && !target_fitq.is_fitq2
+            && !fitq.is_fitq2
             && target_fitq.lm_svd.is_some()
             && std::env::var("DS_DRAFT_SVD_HEAD").ok().as_deref() != Some("0")
             && target_fitq.lm_head.k == 6656

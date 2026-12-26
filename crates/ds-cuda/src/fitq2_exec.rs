@@ -1,0 +1,758 @@
+//! 엔진 공용 FITQ 2.0 SM86 CUDA 커널 안전 실행 래퍼.
+//!
+//! `kernels/sm86/fitq2_sm86.cu`를 컴파일한 임베디드 cubin `"fitq2_sm86"`의 7개 심볼을 로드해
+//! Muse · Qwen4 · DFlash2 · Vision이 공통으로 호출한다.
+//! 모든 런치 그리드·블록·공유메모리 계산은 순수 함수로 분리해 GPU 없는 환경에서도
+//! 100% 단위 검증할 수 있다.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use crate::cubin_registry::{embedded_cubin, parse_build_manifest, validate_cubin};
+use crate::driver::{CudaDriver, CudaModule, CudaStream};
+use crate::fitq2_weights::{Fitq2ProjBinding, FITQ2_GPU_ALIGN};
+
+/// 임베디드 cubin stem 이름.
+pub const FITQ2_CUBIN_STEM: &str = "fitq2_sm86";
+
+/// `fitq2_sm86.cu` 심볼 7종 상수.
+pub const SYM_RHT_QUANT_F32: &str = "fitq2_rht_quant_a8_b128_f32_kernel";
+pub const SYM_RHT_QUANT_BF16: &str = "fitq2_rht_quant_a8_b128_bf16_kernel";
+pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
+pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
+pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
+pub const SYM_B128_EPILOGUE_F32: &str = "fitq2_b128_epilogue_f32_kernel";
+pub const SYM_MOE_GEMV_F32: &str = "fitq2_moe_gemv_f32_kernel";
+
+/// 로드 시 존재 여부를 선검증하는 전체 심볼 목록(7종).
+pub const FITQ2_KERNEL_SYMBOLS: [&str; 7] = [
+    SYM_RHT_QUANT_F32,
+    SYM_RHT_QUANT_BF16,
+    SYM_GEMV_F32,
+    SYM_MMA_S8_B128,
+    SYM_UNPACK_S8,
+    SYM_B128_EPILOGUE_F32,
+    SYM_MOE_GEMV_F32,
+];
+
+/// FITQ 2.0 커널 런치 파라미터(순수 계산 결과).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fitq2LaunchConfig {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_mem_bytes: u32,
+}
+
+/// `linear_f32` 자동 경로 선택 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fitq2LinearPath {
+    /// 소배치(`M <= 2`): `fitq2_gemv_f32_kernel` (`dp4a` + K 4분할/warp FHT).
+    Gemv,
+    /// 중·대배치(`M > 2`): `fitq2_mma_s8_b128_kernel` (`mma.sync.m16n8k32.s8`).
+    Mma,
+}
+
+/// 배치 크기 `m`에 따른 `linear_f32` 커널 경로 선택(순수 함수).
+#[inline]
+pub const fn fitq2_select_linear_path(m: u32) -> Fitq2LinearPath {
+    if m <= 2 {
+        Fitq2LinearPath::Gemv
+    } else {
+        Fitq2LinearPath::Mma
+    }
+}
+
+/// block-128 A8 동적 양자화 스크래치 버퍼 오프셋 `(a_i8_off, a_scale_off, a_sum_off, total_bytes)`.
+///
+/// 모든 파트는 [`FITQ2_GPU_ALIGN`](256B) 정렬을 보장한다.
+pub fn fitq2_a8_scratch_layout(max_rows: usize, max_k: usize) -> Result<(u64, u64, u64, usize), String> {
+    if max_rows == 0 || max_k == 0 || max_k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 A8 스크래치 크기 오류: max_rows={max_rows}, max_k={max_k} (K는 128의 배수)"
+        ));
+    }
+    let align = FITQ2_GPU_ALIGN;
+    let align_up = |v: u64| -> Result<u64, String> {
+        Ok(v.checked_add(align - 1)
+            .ok_or_else(|| "FITQ2 A8 스크래치 정렬 오버플로".to_string())?
+            & !(align - 1))
+    };
+    let a_bytes = (max_rows as u64)
+        .checked_mul(max_k as u64)
+        .ok_or_else(|| "FITQ2 a_i8 바이트 오버플로".to_string())?;
+    let blocks = (max_k / 128) as u64;
+    let meta_bytes = (max_rows as u64)
+        .checked_mul(blocks)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "FITQ2 a_scale/a_sum 바이트 오버플로".to_string())?;
+
+    let a_off = 0u64;
+    let scale_off = align_up(a_bytes)?;
+    let sum_off = align_up(
+        scale_off
+            .checked_add(meta_bytes)
+            .ok_or_else(|| "FITQ2 a_sum 오프셋 오버플로".to_string())?,
+    )?;
+    let total = align_up(
+        sum_off
+            .checked_add(meta_bytes)
+            .ok_or_else(|| "FITQ2 스크래치 총량 오버플로".to_string())?,
+    )?;
+    let total_usize = usize::try_from(total).map_err(|_| "FITQ2 스크래치 usize 초과".to_string())?;
+    Ok((a_off, scale_off, sum_off, total_usize))
+}
+
+fn check_code_id(code_id: u32) -> Result<(), String> {
+    if code_id > 15 {
+        return Err(format!("FITQ2 code_id 범위 오류: {code_id} (허용 0..=15)"));
+    }
+    Ok(())
+}
+
+fn check_rot_out_and_n(n: u32, rot_out: u32) -> Result<(), String> {
+    if n == 0 {
+        return Err("FITQ2 N은 0보다 커야 함".into());
+    }
+    match rot_out {
+        1 => {
+            if n % 16 != 0 {
+                return Err(format!("FITQ2 rot_out=1은 N이 16의 배수여야 함(N={n})"));
+            }
+            Ok(())
+        }
+        128 => {
+            if n % 128 != 0 {
+                return Err(format!("FITQ2 rot_out=128은 N이 128의 배수여야 함(N={n})"));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "FITQ2 rot_out 미지원 값: {other} (허용 1 또는 128)"
+        )),
+    }
+}
+
+/// 1·2) `fitq2_rht_quant_a8_b128_{f32,bf16}_kernel` 런치 설정 계산.
+///
+/// - `rot_in <= 128` (`1` 또는 `128`): `grid(K/128, M, 1)`, `block(32, 1, 1)`, `smem=0`
+/// - `rot_in > 128` (`256`/`512`/`4096`): `grid(K/rot_in, M, 1)`, `block(256, 1, 1)`, `smem=4*rot_in`
+pub fn fitq2_rht_quant_launch(m: u32, k: u32, rot_in: u32) -> Result<Fitq2LaunchConfig, String> {
+    if m == 0 || k == 0 || k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 RHT+A8 차원 오류: M={m}, K={k} (M>0, K%128==0)"
+        ));
+    }
+    if !matches!(rot_in, 1 | 128 | 256 | 512 | 4096) {
+        return Err(format!(
+            "FITQ2 rot_in 미지원 값: {rot_in} (허용 1/128/256/512/4096)"
+        ));
+    }
+    if rot_in <= 128 {
+        Ok(Fitq2LaunchConfig {
+            grid: [k / 128, m, 1],
+            block: [32, 1, 1],
+            shared_mem_bytes: 0,
+        })
+    } else {
+        if k % rot_in != 0 {
+            return Err(format!(
+                "FITQ2 rot_in={rot_in}이 K={k}를 나누지 못함"
+            ));
+        }
+        Ok(Fitq2LaunchConfig {
+            grid: [k / rot_in, m, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 4 * rot_in,
+        })
+    }
+}
+
+/// 3) `fitq2_gemv_f32_kernel` 런치 설정 계산.
+///
+/// - `rot_out == 1`: `grid(N/16, M, 1)`, `block(512, 1, 1)`, `smem=0`
+/// - `rot_out == 128`: `grid(N/128, M, 1)`, `block(1024, 1, 1)`, `smem=0`
+pub fn fitq2_gemv_launch(n: u32, k: u32, m: u32, rot_out: u32) -> Result<Fitq2LaunchConfig, String> {
+    if m == 0 || k == 0 || k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 GEMV 차원 오류: M={m}, K={k} (M>0, K%128==0)"
+        ));
+    }
+    check_rot_out_and_n(n, rot_out)?;
+    if rot_out == 1 {
+        Ok(Fitq2LaunchConfig {
+            grid: [n / 16, m, 1],
+            block: [512, 1, 1],
+            shared_mem_bytes: 0,
+        })
+    } else {
+        Ok(Fitq2LaunchConfig {
+            grid: [n / 128, m, 1],
+            block: [1024, 1, 1],
+            shared_mem_bytes: 0,
+        })
+    }
+}
+
+/// 4) `fitq2_mma_s8_b128_kernel` 런치 설정 계산.
+///
+/// - `grid(N/(rot_out==1 ? 16 : 128), ceil(M/8), 1)`, `block(256, 1, 1)`, `smem=0`
+pub fn fitq2_mma_launch(n: u32, k: u32, m: u32, rot_out: u32) -> Result<Fitq2LaunchConfig, String> {
+    if m == 0 || k == 0 || k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 MMA 차원 오류: M={m}, K={k} (M>0, K%128==0)"
+        ));
+    }
+    check_rot_out_and_n(n, rot_out)?;
+    let gx = if rot_out == 1 { n / 16 } else { n / 128 };
+    Ok(Fitq2LaunchConfig {
+        grid: [gx, m.div_ceil(8), 1],
+        block: [256, 1, 1],
+        shared_mem_bytes: 0,
+    })
+}
+
+/// 5) `fitq2_unpack_s8_kernel` 런치 설정 계산.
+///
+/// - `grid(ceil(N/64), ceil(K/32), 1)`, `block(128, 1, 1)`, `smem=0`
+pub fn fitq2_unpack_s8_launch(n: u32, k: u32) -> Result<Fitq2LaunchConfig, String> {
+    if n == 0 || k == 0 || n % 16 != 0 || k % 16 != 0 {
+        return Err(format!(
+            "FITQ2 unpack_s8 차원 오류: N={n}, K={k} (N>0, K>0, 16의 배수)"
+        ));
+    }
+    Ok(Fitq2LaunchConfig {
+        grid: [n.div_ceil(64), k.div_ceil(32), 1],
+        block: [128, 1, 1],
+        shared_mem_bytes: 0,
+    })
+}
+
+/// 6) `fitq2_b128_epilogue_f32_kernel` 런치 설정 계산.
+///
+/// - `grid(ceil(N/128), M, 1)`, `block(128, 1, 1)`, `smem=0`
+pub fn fitq2_b128_epilogue_launch(
+    n: u32,
+    k: u32,
+    m: u32,
+    rot_out: u32,
+) -> Result<Fitq2LaunchConfig, String> {
+    if m == 0 || k == 0 || k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 b128_epilogue 차원 오류: M={m}, K={k} (M>0, K%128==0)"
+        ));
+    }
+    check_rot_out_and_n(n, rot_out)?;
+    Ok(Fitq2LaunchConfig {
+        grid: [n.div_ceil(128), m, 1],
+        block: [128, 1, 1],
+        shared_mem_bytes: 0,
+    })
+}
+
+/// 7) `fitq2_moe_gemv_f32_kernel` 런치 설정 계산.
+///
+/// - `rot_out == 1`: `grid(N/16, topk, M)`, `block(512, 1, 1)`, `smem=0`
+/// - `rot_out == 128`: `grid(N/128, topk, M)`, `block(1024, 1, 1)`, `smem=0`
+pub fn fitq2_moe_gemv_launch(
+    n: u32,
+    k: u32,
+    m: u32,
+    topk: u32,
+    rot_out: u32,
+) -> Result<Fitq2LaunchConfig, String> {
+    if m == 0 || topk == 0 || k == 0 || k % 128 != 0 {
+        return Err(format!(
+            "FITQ2 MoE GEMV 차원 오류: M={m}, topk={topk}, K={k}"
+        ));
+    }
+    check_rot_out_and_n(n, rot_out)?;
+    if rot_out == 1 {
+        Ok(Fitq2LaunchConfig {
+            grid: [n / 16, topk, m],
+            block: [512, 1, 1],
+            shared_mem_bytes: 0,
+        })
+    } else {
+        Ok(Fitq2LaunchConfig {
+            grid: [n / 128, topk, m],
+            block: [1024, 1, 1],
+            shared_mem_bytes: 0,
+        })
+    }
+}
+
+fn load_fitq2_cubin_bytes() -> Result<Vec<u8>, String> {
+    if let Some(bytes) = embedded_cubin(FITQ2_CUBIN_STEM) {
+        return Ok(bytes.to_vec());
+    }
+    let runtime_manifest = std::env::var("DS_SM86_CUBIN_MANIFEST").ok();
+    for manifest in [runtime_manifest.as_deref(), Some(crate::BUILD_MANIFEST)]
+        .into_iter()
+        .flatten()
+    {
+        for (stem, path) in parse_build_manifest(manifest) {
+            if stem == FITQ2_CUBIN_STEM {
+                return std::fs::read(path)
+                    .map_err(|e| format!("fitq2_sm86 cubin 파일 읽기 실패({path}): {e}"));
+            }
+        }
+    }
+    Err("fitq2_sm86.cubin 내장 이미지/매니페스트를 찾을 수 없음".into())
+}
+
+/// 임베디드 `fitq2_sm86.cubin` 모듈과 7개 커널 안전 디스패치를 제공하는 공용 실행기.
+pub struct Fitq2Kernels<'d> {
+    module: CudaModule<'d>,
+}
+
+impl<'d> Fitq2Kernels<'d> {
+    /// 임베디드(또는 매니페스트) `"fitq2_sm86"` cubin을 로드하고 7개 심볼을 선검증한다.
+    pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
+        let bytes = load_fitq2_cubin_bytes()?;
+        Self::load_from_bytes(driver, &bytes)
+    }
+
+    /// 명시 cubin 바이트로 `Fitq2Kernels`를 로드하고 7개 심볼 존재를 선검증한다.
+    pub fn load_from_bytes(driver: &'d CudaDriver, cubin: &[u8]) -> Result<Self, String> {
+        validate_cubin(cubin).map_err(|e| format!("fitq2_sm86 cubin ELF 검증 실패: {e}"))?;
+        let module = driver
+            .module_load_data(cubin)
+            .map_err(|e| format!("fitq2_sm86 모듈 로드 실패: {e}"))?;
+        for sym in FITQ2_KERNEL_SYMBOLS {
+            module
+                .function(sym)
+                .map_err(|e| format!("fitq2_sm86 심볼 조회 실패({sym}): {e}"))?;
+        }
+        Ok(Self { module })
+    }
+
+    /// 내부 CUDA 모듈 참조.
+    pub fn module(&self) -> &CudaModule<'d> {
+        &self.module
+    }
+
+    fn launch(
+        &self,
+        symbol: &str,
+        cfg: Fitq2LaunchConfig,
+        stream: &CudaStream<'_>,
+        params: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let func = self
+            .module
+            .function(symbol)
+            .map_err(|e| format!("fitq2_sm86 함수 조회 실패({symbol}): {e}"))?;
+        // SAFETY: 호출자가 전달한 params 배열은 각 커널 C ABI 인자 순서·타입과 일치하며
+        // cuLaunchKernel 반환까지 스택에 살아 있다.
+        unsafe {
+            func.launch_raw(
+                cfg.grid,
+                cfg.block,
+                cfg.shared_mem_bytes,
+                stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        }
+        .map_err(|e| format!("fitq2_sm86 커널 실행 실패({symbol}): {e}"))
+    }
+
+    /// 1) FP32 입력 `[M, K]` → RHT(`sign_in`, `rot_in`) + block-128 동적 A8 양자화.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_a8_b128_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        x: u64,
+        sign_in: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        m: u32,
+        k: u32,
+        rot_in: u32,
+    ) -> Result<(), String> {
+        if x == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 {
+            return Err("FITQ2 quant_a8_b128_f32: 디바이스 포인터 0".into());
+        }
+        let cfg = fitq2_rht_quant_launch(m, k, rot_in)?;
+        let (mut x, mut sign_in, mut a_i8, mut a_scale, mut a_sum, mut k, mut rot_in) =
+            (x, sign_in, a_i8, a_scale, a_sum, k, rot_in);
+        let mut params: [*mut c_void; 7] = [
+            (&mut x as *mut u64).cast(),
+            (&mut sign_in as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut rot_in as *mut u32).cast(),
+        ];
+        self.launch(SYM_RHT_QUANT_F32, cfg, stream, &mut params)
+    }
+
+    /// 2) BF16 입력 `[M, K]` → RHT(`sign_in`, `rot_in`) + block-128 동적 A8 양자화.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_a8_b128_bf16(
+        &self,
+        stream: &CudaStream<'_>,
+        x: u64,
+        sign_in: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        m: u32,
+        k: u32,
+        rot_in: u32,
+    ) -> Result<(), String> {
+        if x == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 {
+            return Err("FITQ2 quant_a8_b128_bf16: 디바이스 포인터 0".into());
+        }
+        let cfg = fitq2_rht_quant_launch(m, k, rot_in)?;
+        let (mut x, mut sign_in, mut a_i8, mut a_scale, mut a_sum, mut k, mut rot_in) =
+            (x, sign_in, a_i8, a_scale, a_sum, k, rot_in);
+        let mut params: [*mut c_void; 7] = [
+            (&mut x as *mut u64).cast(),
+            (&mut sign_in as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut rot_in as *mut u32).cast(),
+        ];
+        self.launch(SYM_RHT_QUANT_BF16, cfg, stream, &mut params)
+    }
+
+    /// 3) `fitq2_gemv_f32_kernel` 직접 실행.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
+        {
+            return Err("FITQ2 gemv_f32: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let cfg = fitq2_gemv_launch(proj.n, proj.k, m, proj.rot_out)?;
+        let mut streams = proj.streams;
+        let mut s_row = proj.s_row;
+        let mut out_signs = proj.out_signs;
+        let (mut a_i8, mut a_scale, mut a_sum, mut y) = (a_i8, a_scale, a_sum, y);
+        let (mut n, mut k, mut m) = (proj.n, proj.k, m);
+        let mut code_id = proj.code_id;
+        let mut unit = proj.unit;
+        let mut rot_out = proj.rot_out;
+        let mut params: [*mut c_void; 13] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut m as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+        ];
+        self.launch(SYM_GEMV_F32, cfg, stream, &mut params)
+    }
+
+    /// 4) `fitq2_mma_s8_b128_kernel` 직접 실행.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_s8_b128_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
+        {
+            return Err("FITQ2 mma_s8_b128_f32: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let cfg = fitq2_mma_launch(proj.n, proj.k, m, proj.rot_out)?;
+        let mut streams = proj.streams;
+        let mut s_row = proj.s_row;
+        let mut out_signs = proj.out_signs;
+        let (mut a_i8, mut a_scale, mut a_sum, mut y) = (a_i8, a_scale, a_sum, y);
+        let (mut n, mut k, mut m) = (proj.n, proj.k, m);
+        let mut code_id = proj.code_id;
+        let mut unit = proj.unit;
+        let mut rot_out = proj.rot_out;
+        let mut params: [*mut c_void; 13] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut m as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+        ];
+        self.launch(SYM_MMA_S8_B128, cfg, stream, &mut params)
+    }
+
+    /// 고수준 선형 투영 디스패치: `M <= 2`이면 GEMV, `M > 2`이면 MMA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        match fitq2_select_linear_path(m) {
+            Fitq2LinearPath::Gemv => self.gemv_f32(stream, proj, a_i8, a_scale, a_sum, y, m),
+            Fitq2LinearPath::Mma => self.mma_s8_b128_f32(stream, proj, a_i8, a_scale, a_sum, y, m),
+        }
+    }
+
+    /// 5) `fitq2_unpack_s8_kernel`: 압축 가중치(`0..=15`)를 signed INT8 `[N, K]`로 언팩.
+    pub fn unpack_s8(
+        &self,
+        stream: &CudaStream<'_>,
+        streams: u64,
+        q_s8: u64,
+        n: u32,
+        k: u32,
+        code_id: u32,
+    ) -> Result<(), String> {
+        if streams == 0 || q_s8 == 0 {
+            return Err("FITQ2 unpack_s8: 디바이스 포인터 0".into());
+        }
+        check_code_id(code_id)?;
+        let cfg = fitq2_unpack_s8_launch(n, k)?;
+        let (mut streams, mut q_s8, mut n, mut k, mut code_id) = (streams, q_s8, n, k, code_id);
+        let mut params: [*mut c_void; 5] = [
+            (&mut streams as *mut u64).cast(),
+            (&mut q_s8 as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+        ];
+        self.launch(SYM_UNPACK_S8, cfg, stream, &mut params)
+    }
+
+    /// 6) `fitq2_b128_epilogue_f32_kernel`: `[K/128, M, N]` INT32 부분합 → FP32 최종 출력.
+    #[allow(clippy::too_many_arguments)]
+    pub fn b128_epilogue_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        partial: u64,
+        proj: &Fitq2ProjBinding,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        if partial == 0 || proj.s_row == 0 || a_scale == 0 || a_sum == 0 || y == 0 {
+            return Err("FITQ2 b128_epilogue_f32: 디바이스 포인터 0".into());
+        }
+        check_code_id(proj.code_id)?;
+        let cfg = fitq2_b128_epilogue_launch(proj.n, proj.k, m, proj.rot_out)?;
+        let mut partial = partial;
+        let mut s_row = proj.s_row;
+        let mut out_signs = proj.out_signs;
+        let (mut a_scale, mut a_sum, mut y) = (a_scale, a_sum, y);
+        let (mut n, mut k, mut m) = (proj.n, proj.k, m);
+        let mut code_id = proj.code_id;
+        let mut unit = proj.unit;
+        let mut rot_out = proj.rot_out;
+        let mut params: [*mut c_void; 12] = [
+            (&mut partial as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut m as *mut u32).cast(),
+            (&mut code_id as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+        ];
+        self.launch(SYM_B128_EPILOGUE_F32, cfg, stream, &mut params)
+    }
+
+    /// 7) `fitq2_moe_gemv_f32_kernel`: `ExpertSoA` 테이블 기반 MoE 라우팅 GEMV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gemv_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        table: u64,
+        ids: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        n: u32,
+        k: u32,
+        m: u32,
+        e: u32,
+        topk: u32,
+        rot_out: u32,
+        a_per_route: bool,
+    ) -> Result<(), String> {
+        if table == 0 || ids == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0 {
+            return Err("FITQ2 moe_gemv_f32: 디바이스 포인터 0".into());
+        }
+        if e == 0 {
+            return Err("FITQ2 moe_gemv_f32: 전문가 수 E는 1 이상이어야 함".into());
+        }
+        let cfg = fitq2_moe_gemv_launch(n, k, m, topk, rot_out)?;
+        let (mut table, mut ids, mut a_i8, mut a_scale, mut a_sum, mut y) =
+            (table, ids, a_i8, a_scale, a_sum, y);
+        let (mut n, mut k, mut m, mut e, mut topk, mut rot_out) = (n, k, m, e, topk, rot_out);
+        let mut a_per_route: u32 = u32::from(a_per_route);
+        let mut params: [*mut c_void; 13] = [
+            (&mut table as *mut u64).cast(),
+            (&mut ids as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut m as *mut u32).cast(),
+            (&mut e as *mut u32).cast(),
+            (&mut topk as *mut u32).cast(),
+            (&mut rot_out as *mut u32).cast(),
+            (&mut a_per_route as *mut u32).cast(),
+        ];
+        self.launch(SYM_MOE_GEMV_F32, cfg, stream, &mut params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rht_quant_launch_matches_cu_contract() {
+        // rot_in <= 128: grid(K/128, M), block(32), smem=0
+        let c1 = fitq2_rht_quant_launch(4, 6656, 1).unwrap();
+        assert_eq!(c1.grid, [52, 4, 1]);
+        assert_eq!(c1.block, [32, 1, 1]);
+        assert_eq!(c1.shared_mem_bytes, 0);
+
+        let c128 = fitq2_rht_quant_launch(1, 512, 128).unwrap();
+        assert_eq!(c128.grid, [4, 1, 1]);
+        assert_eq!(c128.block, [32, 1, 1]);
+        assert_eq!(c128.shared_mem_bytes, 0);
+
+        // rot_in > 128: grid(K/rot_in, M), block(256), smem=4*rot_in
+        let c256 = fitq2_rht_quant_launch(2, 1024, 256).unwrap();
+        assert_eq!(c256.grid, [4, 2, 1]);
+        assert_eq!(c256.block, [256, 1, 1]);
+        assert_eq!(c256.shared_mem_bytes, 1024);
+
+        let c512 = fitq2_rht_quant_launch(16, 6656, 512).unwrap();
+        assert_eq!(c512.grid, [13, 16, 1]);
+        assert_eq!(c512.block, [256, 1, 1]);
+        assert_eq!(c512.shared_mem_bytes, 2048);
+
+        let c4096 = fitq2_rht_quant_launch(3, 4096, 4096).unwrap();
+        assert_eq!(c4096.grid, [1, 3, 1]);
+        assert_eq!(c4096.block, [256, 1, 1]);
+        assert_eq!(c4096.shared_mem_bytes, 16384);
+
+        // 오류 계약 거부
+        assert!(fitq2_rht_quant_launch(0, 128, 128).is_err());
+        assert!(fitq2_rht_quant_launch(1, 100, 1).is_err());
+        assert!(fitq2_rht_quant_launch(1, 1024, 1024).is_err());
+        assert!(fitq2_rht_quant_launch(1, 384, 256).is_err());
+    }
+
+    #[test]
+    fn gemv_and_mma_launch_match_cu_contract() {
+        let g1 = fitq2_gemv_launch(202_048, 6656, 1, 1).unwrap();
+        assert_eq!(g1.grid, [12_628, 1, 1]);
+        assert_eq!(g1.block, [512, 1, 1]);
+        assert_eq!(g1.shared_mem_bytes, 0);
+
+        let g128 = fitq2_gemv_launch(4096, 6656, 2, 128).unwrap();
+        assert_eq!(g128.grid, [32, 2, 1]);
+        assert_eq!(g128.block, [1024, 1, 1]);
+        assert_eq!(g128.shared_mem_bytes, 0);
+
+        let m1 = fitq2_mma_launch(4096, 6656, 9, 1).unwrap();
+        assert_eq!(m1.grid, [256, 2, 1]);
+        assert_eq!(m1.block, [256, 1, 1]);
+        assert_eq!(m1.shared_mem_bytes, 0);
+
+        let m128 = fitq2_mma_launch(19_968, 6656, 16, 128).unwrap();
+        assert_eq!(m128.grid, [156, 2, 1]);
+        assert_eq!(m128.block, [256, 1, 1]);
+        assert_eq!(m128.shared_mem_bytes, 0);
+
+        assert!(fitq2_gemv_launch(24, 128, 1, 1).is_err());
+        assert!(fitq2_gemv_launch(64, 128, 1, 128).is_err());
+        assert!(fitq2_mma_launch(128, 128, 0, 128).is_err());
+        assert!(fitq2_mma_launch(128, 128, 4, 64).is_err());
+    }
+
+    #[test]
+    fn unpack_epilogue_and_moe_launch_match_cu_contract() {
+        let u = fitq2_unpack_s8_launch(256, 128).unwrap();
+        assert_eq!(u.grid, [4, 4, 1]);
+        assert_eq!(u.block, [128, 1, 1]);
+
+        let u_ceil = fitq2_unpack_s8_launch(80, 48).unwrap();
+        assert_eq!(u_ceil.grid, [2, 2, 1]);
+        assert!(fitq2_unpack_s8_launch(20, 32).is_err());
+
+        let ep = fitq2_b128_epilogue_launch(202_048, 6656, 4, 1).unwrap();
+        assert_eq!(ep.grid, [1579, 4, 1]);
+        assert_eq!(ep.block, [128, 1, 1]);
+
+        let moe1 = fitq2_moe_gemv_launch(512, 2048, 2, 8, 1).unwrap();
+        assert_eq!(moe1.grid, [32, 8, 2]);
+        assert_eq!(moe1.block, [512, 1, 1]);
+
+        let moe128 = fitq2_moe_gemv_launch(2048, 512, 1, 8, 128).unwrap();
+        assert_eq!(moe128.grid, [16, 8, 1]);
+        assert_eq!(moe128.block, [1024, 1, 1]);
+
+        assert!(fitq2_moe_gemv_launch(512, 2048, 1, 0, 1).is_err());
+    }
+
+    #[test]
+    fn linear_path_selector_and_scratch_layout() {
+        assert_eq!(fitq2_select_linear_path(1), Fitq2LinearPath::Gemv);
+        assert_eq!(fitq2_select_linear_path(2), Fitq2LinearPath::Gemv);
+        assert_eq!(fitq2_select_linear_path(3), Fitq2LinearPath::Mma);
+        assert_eq!(fitq2_select_linear_path(16), Fitq2LinearPath::Mma);
+        assert_eq!(fitq2_select_linear_path(64), Fitq2LinearPath::Mma);
+
+        let (a_off, scale_off, sum_off, total) = fitq2_a8_scratch_layout(16, 6656).unwrap();
+        assert_eq!(a_off, 0);
+        assert_eq!(scale_off % FITQ2_GPU_ALIGN, 0);
+        assert_eq!(sum_off % FITQ2_GPU_ALIGN, 0);
+        assert_eq!(total as u64 % FITQ2_GPU_ALIGN, 0);
+        assert!(scale_off >= 16 * 6656);
+        assert!(sum_off >= scale_off + 16 * 52 * 4);
+        assert!(total as u64 >= sum_off + 16 * 52 * 4);
+        assert_eq!(FITQ2_KERNEL_SYMBOLS.len(), 7);
+    }
+}

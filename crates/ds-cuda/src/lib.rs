@@ -9,6 +9,7 @@
 //! - [`driver`]: `libloading` 기반 CUDA Driver API 동적 래퍼와 RAII 자원 관리.
 //! - [`fitq_weights`]: FITQ 1.0(`.fitq`) 가중치 VRAM 로더.
 //! - [`fitq2_weights`]: FITQ 2.0(`fitq_manifest.json` + sharded safetensors) 공용 GPU 아레나·호스트 테이블 로더.
+//! - [`fitq2_exec`]: FITQ 2.0 SM86 공용 CUDA 커널(`fitq2_sm86.cubin` 7심볼) 안전 실행 래퍼.
 //! - [`muse_gpu_exec`]: FITQ Muse-Glimmer 1.5 GPU 커널 디스패치·DFlash2 드래프터.
 //! - [`vision`]: Muse-Glimmer 비전 ViT 제로-VRAM 스트리밍 인코더.
 //! - [`embed_ref`]: BF16 임베딩 룩업 + LM-Head GEMV + 샘플링 CPU 참조.
@@ -24,6 +25,7 @@ pub mod embed_ref;
 pub mod fitq_gpu_exec;
 pub mod fitq_t3_ref;
 pub mod fitq_weights;
+pub mod fitq2_exec;
 pub mod fitq2_weights;
 pub mod low_vram;
 pub mod gpu_profile;
@@ -83,6 +85,13 @@ pub use low_vram::{low_vram_budget_mib, muse_scratch_rows, out2_layout, check_vr
 pub use fitq_weights::{
     FitqDrafterLayer, FitqDrafterWeights, FitqProjBinding, FitqVramWeights,
     FITQ_MODE_PLAIN8, FITQ_MODE_T2, FITQ_MODE_T3, FITQ_MODE_T4,
+};
+pub use fitq2_exec::{
+    fitq2_a8_scratch_layout, fitq2_b128_epilogue_launch, fitq2_gemv_launch, fitq2_mma_launch,
+    fitq2_moe_gemv_launch, fitq2_rht_quant_launch, fitq2_select_linear_path,
+    fitq2_unpack_s8_launch, Fitq2Kernels, Fitq2LaunchConfig, Fitq2LinearPath, FITQ2_CUBIN_STEM,
+    FITQ2_KERNEL_SYMBOLS, SYM_B128_EPILOGUE_F32, SYM_GEMV_F32, SYM_MMA_S8_B128, SYM_MOE_GEMV_F32,
+    SYM_RHT_QUANT_BF16, SYM_RHT_QUANT_F32, SYM_UNPACK_S8,
 };
 pub use fitq2_weights::{
     plan_gpu_slabs, resolve_a8_block_size, Fitq2ArenaIndex, Fitq2ExpertSet, Fitq2GpuArena,

@@ -76,13 +76,24 @@ pub struct LoadedPackInfo {
 }
 
 impl LoadedPackInfo {
-    /// FITQ 파일에서 요약 메타데이터를 추출한다.
+    /// FITQ 1.0(`.fitq`) 파일에서 요약 메타데이터를 추출한다.
     pub fn from_fitq(file: &FitqFile) -> Self {
         Self {
             format: "fitq",
             format_version: u32::try_from(file.header().version).unwrap_or(u32::MAX),
             tensor_count: file.tensor_count(),
             total_bytes: file.file_len(),
+        }
+    }
+
+    /// FITQ 2.0(`fitq_manifest.json` + sharded safetensors) 팩에서 요약 메타데이터를 추출한다.
+    pub fn from_fitq2(pack: &ds_core::fitq2_pack::Fitq2Pack) -> Self {
+        let total_bytes: u64 = pack.manifest().shards.iter().map(|s| s.bytes).sum();
+        Self {
+            format: "fitq2",
+            format_version: ds_core::fitq2_pack::CONTAINER_VERSION,
+            tensor_count: pack.manifest().tensors.len(),
+            total_bytes,
         }
     }
 }
@@ -559,6 +570,159 @@ impl MuseGpuState {
                 mib(regions.scratch.size),
                 ds_cuda::muse_scratch_rows()
             );
+            ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
+        }
+        Ok(fitq_vram + drafter_vram)
+    }
+
+    /// FITQ 2.0(`fitq_manifest.json` + sharded safetensors) Muse 타깃(+선택 드래프터)을 VRAM에 적재하고 아레나를 선할당한다.
+    fn load_fitq2_weights(
+        &mut self,
+        target: std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>,
+        drafter: Option<std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>>,
+        memory: MusePlan,
+        meta: &MuseMeta,
+    ) -> std::result::Result<u64, String> {
+        self.cuda_graph = None;
+        self.decode_graph_taps = None;
+        self.decode_graph_sparse = None;
+        self.graph = GraphStateMachine::new();
+        self.graph_capture_failed = false;
+        self.session.clear_verify_graph();
+        self.session.clear_verify_sparse_graph();
+        self.verify_graph_state = std::array::from_fn(|_| GraphStateMachine::new());
+        self.verify_graph_taps = [None, None];
+        self.verify_graph_topkp = [None, None];
+        self.verify_graph_capture_failed = [false, false];
+        self.session.clear_tree_verify_graph();
+        self.session.clear_tree_verify_sparse_graph();
+        self.tree_verify_graph_state = std::array::from_fn(|_| GraphStateMachine::new());
+        self.tree_verify_graph_taps = [None, None];
+        self.tree_verify_graph_topkp = [None, None];
+        self.tree_verify_graph_capture_failed = [false, false];
+        if let Some(df) = self.dflash.as_mut() {
+            df.clear_draft_graphs();
+        }
+        self.dflash = None;
+
+        let context = self.executor.context();
+        // SAFETY: `executor`는 Box로 주소가 고정되어 있으며, 아래에서 빌린 자원은
+        // `MuseGpuState`의 필드 순서상 `executor`보다 먼저 drop된다.
+        let driver: &'static CudaDriver =
+            unsafe { &*(self.executor.driver() as *const CudaDriver) };
+        let low_vram = ds_cuda::low_vram_budget_mib();
+        let embed_on_host = low_vram.is_some()
+            || std::env::var("DS_EMBED_ON_HOST").ok().as_deref() == Some("1");
+
+        let fitq = FitqVramWeights::load_v2(driver, context, target, embed_on_host)
+            .map_err(|err| format!("FITQ2 타깃 VRAM 적재 실패: {err}"))?;
+        let drafter_weights = match drafter {
+            Some(df) => match ds_cuda::FitqDrafterWeights::load_v2(
+                driver,
+                context,
+                df,
+                ddtree_enabled(),
+                low_vram.is_some(),
+            ) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    eprintln!("[dflash-fallback] FITQ2 드래프터 적재 실패, 폴백: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let config = muse_arena_config(0, &memory)?;
+        let budget = memory.budget;
+        let mut arena = GenerationArena::new(config);
+        let layout = arena
+            .plan(budget)
+            .map_err(|err| format!("FITQ2 아레나 예산 검증 실패: {err}"))?;
+        arena
+            .allocate(layout)
+            .map_err(|err| format!("FITQ2 아레나 선할당 실패: {err}"))?;
+        let regions = arena
+            .regions()
+            .ok_or_else(|| "FITQ2 아레나 영역 계산 누락".to_string())?;
+
+        let allocate_device = |bytes: u64,
+                               what: &str|
+         -> std::result::Result<Option<DeviceBuf<'static>>, String> {
+            if bytes == 0 {
+                return Ok(None);
+            }
+            let len = usize::try_from(bytes)
+                .map_err(|_| format!("FITQ2 {what} 크기가 usize 범위를 초과: {bytes} B"))?;
+            driver
+                .mem_alloc(len)
+                .map(Some)
+                .map_err(|err| format!("FITQ2 {what} VRAM 할당 실패({bytes} B): {err}"))
+        };
+        let kv_pool = allocate_device(regions.kv_pages.size, "KV 풀")?;
+        let scratch = allocate_device(regions.scratch.size, "스크래치")?;
+        let pinned_host = if regions.pinned_host.size == 0 {
+            None
+        } else {
+            let len = usize::try_from(regions.pinned_host.size)
+                .map_err(|_| "FITQ2 Pinned 크기 usize 초과".to_string())?;
+            Some(
+                driver
+                    .mem_host_alloc_with_flags(
+                        len,
+                        ds_cuda::CU_MEMHOSTALLOC_PORTABLE | ds_cuda::CU_MEMHOSTALLOC_DEVICEMAP,
+                    )
+                    .map_err(|err| format!("FITQ2 Pinned 할당 실패: {err}"))?,
+            )
+        };
+        let token_ids =
+            allocate_device(u64::from(MUSE_PREFILL_BATCH_ROWS) * 4, "토큰 ID")?;
+        let logits_rows = MAX_STEP_ROWS as u64;
+        let logits_bytes = MUSE_VOCAB_SIZE
+            .checked_mul(logits_rows)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "FITQ2 로짓 버퍼 크기 오버플로".to_string())?;
+        let logits_dev = allocate_device(logits_bytes, "로짓")?;
+        let logits_host_len = usize::try_from(MUSE_VOCAB_SIZE.saturating_mul(logits_rows))
+            .map_err(|_| "FITQ2 로짓 원소 수 usize 초과".to_string())?;
+
+        *self.executor.arena_mut() = arena;
+        let head = fitq.lm_head;
+        self.session
+            .configure_fitq(head)
+            .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
+        let fitq_vram = fitq.vram_bytes;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let dflash = match drafter_weights {
+            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    eprintln!("[dflash-fallback] FITQ2 드래프터 상태 초기화 실패, 폴백: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+        self.fitq = Some(fitq);
+        self.fitq_drafter = None;
+        self.fitq_drafter_vram = drafter_vram;
+        self.fitq_host_embed = embed_on_host;
+        self.dflash = dflash;
+        self.kv_pool = kv_pool;
+        self.scratch = scratch;
+        self.pinned_host = pinned_host;
+        self.token_ids = token_ids;
+        self.logits_dev = logits_dev;
+        self.logits_host = vec![0.0f32; logits_host_len];
+        self.precomputed_token = None;
+        let _ = meta;
+        if let Some(budget_mib) = low_vram {
+            driver
+                .ctx_set_current(context)
+                .map_err(|err| format!("저-VRAM 가드 컨텍스트 설정 실패: {err}"))?;
+            let (free, total) = driver
+                .mem_get_info()
+                .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
             ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
         }
         Ok(fitq_vram + drafter_vram)
@@ -1179,6 +1343,45 @@ impl InferenceEngine {
             .as_mut()
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq_weights(target, drafter, memory, &meta)
+            .map_err(EngineError::Gpu)?;
+        self.prefix_cache = PrefixCacheSlot::default();
+        self.ram_kv.clear();
+        if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
+            self.online_model_type = fitq.model_type.clone();
+            self.online_config_sha = fitq.config_sha256.clone();
+        }
+        Ok(())
+    }
+
+    /// Muse FITQ 2.0(`fitq_manifest.json` + sharded safetensors) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
+    pub fn load_muse_fitq2_weights(
+        &mut self,
+        target: std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>,
+        drafter: Option<std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>>,
+    ) -> Result<()> {
+        if self.kind != ModelKind::Muse {
+            return Err(EngineError::InvalidConfig(
+                "Muse FITQ2 적재는 Muse 모델 전용입니다".into(),
+            ));
+        }
+        if self.backend != ExecutionBackend::CudaSm86 {
+            return Err(EngineError::Gpu(
+                "CudaSm86 백엔드가 비활성이어서 FITQ2 가중치를 적재할 수 없습니다".into(),
+            ));
+        }
+        let (memory, meta) = match &self.runtime {
+            ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
+            ModelRuntime::Qwen4 { .. } => {
+                return Err(EngineError::InvalidConfig(
+                    "Muse FITQ2 적재는 Muse 모델 전용입니다".into(),
+                ))
+            }
+        };
+        let gpu = self
+            .muse_gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
+        gpu.load_fitq2_weights(target, drafter, memory, &meta)
             .map_err(EngineError::Gpu)?;
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
@@ -4395,19 +4598,16 @@ fn engine_embed_tokens(
                 if tok < 0 || tok >= 202_048 {
                     continue;
                 }
-                if let Some(bytes) = fitq.embedding_host_row(tok as u32) {
+                let row_dst = &mut data[row * hidden as usize..(row + 1) * hidden as usize];
+                if fitq.read_embedding_host_row_f32(tok as u32, row_dst) {
                     let mut ss = 0.0f32;
-                    for i in 0..hidden as usize {
-                        let b = [bytes[i * 2], bytes[i * 2 + 1]];
-                        let v = u16::from_le_bytes(b);
-                        let x = f32::from_bits((v as u32) << 16);
-                        data[row * hidden as usize + i] = x;
+                    for &x in row_dst.iter() {
                         ss = x.mul_add(x, ss);
                     }
                     // Muse normed embedding: 가중치 없는 RMSNorm(eps=1e-5).
                     let inv = 1.0f32 / (ss / hidden as f32 + 1e-5f32).sqrt();
-                    for i in 0..hidden as usize {
-                        data[row * hidden as usize + i] *= inv;
+                    for x in row_dst.iter_mut() {
+                        *x *= inv;
                     }
                 }
             }
