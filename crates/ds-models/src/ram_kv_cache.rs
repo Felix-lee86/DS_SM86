@@ -1,6 +1,6 @@
 //! Host RAM 멀티-슬롯 KV 캐시(512K 세션 전환 TTFT 최소화).
 //!
-//! RTX 3090 VRAM의 1-슬롯 Prefix 캐시에서 밀려나는 세션의 KV 상태
+//! RTX 3090 프리필 완료 시점의 프롬프트 KV 상태
 //! (13개 Global NoPE Near KV + 39개 SWA 2,048 링 + 선택 DFlash2 5층 링)를
 //! 호스트 RAM에 LRU로 보관한다. 다른 세션(예: 128K)을 처리한 뒤 기존 512K 세션으로
 //! 돌아와도 500초 콜드 프리필 대신 PCIe H2D(~0.25초)만으로 즉시 복원한다.
@@ -71,6 +71,8 @@ pub struct RamKvSlot {
     pub swa_ring: Vec<u8>,
     /// 투기 디코드 활성 시 DFlash2 5층 링 스냅샷.
     pub dflash_ring: Option<DflashRingSnapshot>,
+    /// 프리필 직후의 확정적 argmax. 동일 프롬프트에서만 마지막 토큰 재계산을 생략한다.
+    pub greedy_token: Option<u32>,
     /// 이 슬롯이 점유하는 총 호스트 RAM 바이트 수.
     pub total_bytes: usize,
 }
@@ -97,6 +99,7 @@ impl RamKvSlot {
             global_layers,
             swa_ring,
             dflash_ring,
+            greedy_token: None,
             total_bytes,
         }
     }
@@ -192,6 +195,18 @@ impl RamKvCache {
         let slot = self.slots.remove(index)?;
         self.used_bytes = self.used_bytes.saturating_sub(slot.total_bytes);
         Some(slot)
+    }
+
+    /// 프롬프트 전체 및 다음 argmax가 모두 보존된 슬롯만 완전 히트로 반환한다.
+    pub fn exact_greedy_match(&self, prompt: &[u32], require_dflash: bool) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.greedy_token.is_some()
+                && slot.committed_len as usize == prompt.len()
+                && slot.tokens == prompt
+                && (!require_dflash || slot.dflash_ring.as_ref().is_some_and(|df| {
+                    (df.ring_from..=df.ring_end).contains(&(prompt.len() as i64))
+                }))
+        })
     }
 
     /// 새 프롬프트와 가장 긴 안전한 공통 접두사(LCP)를 갖는 슬롯 `(index, lcp)`를 찾는다.
@@ -323,6 +338,32 @@ mod tests {
         // 후속 질문이 붙으면 전체 256토큰을 재사용한다.
         let followup: Vec<u32> = (0..256).chain([777, 778]).collect();
         assert_eq!(cache.find_best_match(&followup, 4096, 2048, false, 0), Some((1, 256)));
+    }
+
+    #[test]
+    fn exact_greedy_hit_requires_same_prompt_argmax_and_valid_dflash() {
+        let mut cache = RamKvCache::new(RamKvCacheConfig {
+            budget_bytes: 10_000,
+            min_tokens: 16,
+        });
+        let prompt: Vec<u32> = (0..32).collect();
+        let mut slot = make_slot(prompt.clone(), 512, Some((0, 32)));
+        assert!(cache.insert(slot.clone()));
+        assert_eq!(cache.exact_greedy_match(&prompt, true), None);
+        slot.greedy_token = Some(0);
+        assert!(cache.insert(slot.clone()));
+        assert_eq!(cache.exact_greedy_match(&prompt, true), Some(0));
+        assert_eq!(cache.exact_greedy_match(&prompt[..31], true), None);
+        let mut other = prompt.clone();
+        other[31] += 1;
+        assert_eq!(cache.exact_greedy_match(&other, true), None);
+        slot.dflash_ring.as_mut().unwrap().ring_end = 31;
+        assert!(cache.insert(slot.clone()));
+        assert_eq!(cache.exact_greedy_match(&prompt, true), None);
+        slot.dflash_ring = None;
+        assert!(cache.insert(slot));
+        assert_eq!(cache.exact_greedy_match(&prompt, true), None);
+        assert_eq!(cache.exact_greedy_match(&prompt, false), Some(0));
     }
 
     #[test]

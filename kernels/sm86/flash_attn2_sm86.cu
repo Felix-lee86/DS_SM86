@@ -2679,9 +2679,7 @@ fa2_decode_screen_merge_kernel(
     int32_t rows,
     const int32_t* __restrict__ positions
 ) {
-    __shared__ float sTopSc[16][16];        // 1024 B
-    __shared__ uint16_t sTopIdx[16][16];    //  512 B
-    __shared__ uint32_t sMask[16][8];       //  512 B
+    __shared__ int32_t sTopIdx[16][16];    // 순위 × 헤드
     __shared__ uint32_t sSeen[512];         // 2048 B
 
     const int32_t committed_eff = fa2_screen_committed(committed, positions, rows);
@@ -2701,121 +2699,82 @@ fa2_decode_screen_merge_kernel(
     const int32_t k_cap = min(top_k_blocks, max_mid_keep);
 
     if (n_mid <= k_cap || k_cap <= 0) {
-        if (threadIdx.x == 0) {
-            int32_t keep = 0;
-            for (int32_t t0 = 0; t0 < committed_full && keep + 1 < FA2_SPARSE_MAX_KEEP; ++t0) {
-                dst_keep[1 + keep++] = static_cast<uint16_t>(t0);
-            }
-            dst_keep[0] = static_cast<uint16_t>(keep);
-        }
+        const int32_t keep = min(committed_full, FA2_SPARSE_MAX_KEEP - 1);
+        if (threadIdx.x < keep) dst_keep[1 + threadIdx.x] = static_cast<uint16_t>(threadIdx.x);
+        if (threadIdx.x == 0) dst_keep[0] = static_cast<uint16_t>(keep);
         return;
     }
 
     const int32_t g_clamped = max(1, min(16, group));
     const int32_t k_per_head = max(1, min(16, (k_cap + g_clamped - 1) / g_clamped));
 
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < 16 * 16; i += 256) {
-        sTopSc[i >> 4][i & 15] = -INFINITY;
-        sTopIdx[i >> 4][i & 15] = 0;
-    }
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < 16 * 8; i += 256) {
-        sMask[i >> 3][i & 7] = 0u;
-    }
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < 512; i += 256) {
-        sSeen[i] = 0u;
-    }
-    __syncthreads();
+    for (int32_t i = threadIdx.x; i < 512; i += 256) sSeen[i] = 0u;
 
-    // 헤드당 1워프(8워프가 16헤드를 2회 순회). 16슬라이스 × k_per_head 후보에서
-    // 내림차순 Top-k_per_head를 반복 warp-reduce 최대값 선택으로 뽑는다.
-    const int32_t n_cand = 16 * k_per_head;
+    // 슬라이스당 유효 후보만 레지스터에 한 번 읽는다. 물리 인덱스가 작은
+    // 후보가 동점에서 먼저 나오므로 기존 슬라이스·랭크 순서가 보존된다.
     for (int32_t h = warp; h < g_clamped; h += 8) {
         const int32_t base_h = (kv_head * 16 + h) * 256;
-        for (int32_t r = 0; r < k_per_head; ++r) {
-            float best = -INFINITY;
-            int32_t best_c = -1;
-            int32_t best_idx = 0;
-            for (int32_t c = lane; c < n_cand; c += 32) {
-                if ((sMask[h][c >> 5] & (1u << (c & 31))) != 0u) continue;
-                const int32_t s = c / k_per_head;
-                const int32_t rr = c - s * k_per_head;
-                const int32_t addr = base_h + s * 16 + rr;
-                const float sc = part_sc[addr];
-                if (sc == -INFINITY) continue;
-                if (best_c < 0 || sc > best || (sc == best && c < best_c)) {
-                    best = sc;
-                    best_c = c;
-                    best_idx = static_cast<int32_t>(part_idx[addr]);
-                }
-            }
+        int32_t keys[8];
 #pragma unroll
-            for (int32_t off = 16; off > 0; off >>= 1) {
-                const float ob = __shfl_down_sync(0xffffffffu, best, off);
-                const int32_t oc = __shfl_down_sync(0xffffffffu, best_c, off);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, best_idx, off);
-                if (oc >= 0 && (best_c < 0 || ob > best || (ob == best && oc < best_c))) {
-                    best = ob;
-                    best_c = oc;
-                    best_idx = oi;
+        for (int32_t j = 0; j < 8; ++j) {
+            const float sc = (lane & 15) < k_per_head ? part_sc[base_h + j * 32 + lane] : -INFINITY;
+            // 부호가 있는 정수 순서로 변환한다. ±0은 같은 키를 갖는다.
+            const int32_t bits = __float_as_int(sc);
+            keys[j] = sc == -INFINITY ? INT_MIN : (bits < 0 ? -int32_t(bits & INT_MAX) : bits);
+        }
+        for (int32_t r = 0; r < k_per_head; ++r) {
+            int32_t best = INT_MIN;
+            int32_t first = 256;
+#pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                if (keys[j] > best) {
+                    best = keys[j];
+                    first = j * 32 + lane;
                 }
             }
-            if (lane == 0) {
-                sTopSc[h][r] = (best_c >= 0) ? best : -INFINITY;
-                sTopIdx[h][r] = (best_c >= 0) ? static_cast<uint16_t>(best_idx) : 0;
-                if (best_c >= 0) {
-                    sMask[h][best_c >> 5] |= (1u << (best_c & 31));
-                }
+            const int32_t score = __reduce_max_sync(0xffffffffu, best);
+            const int32_t winner = __reduce_min_sync(0xffffffffu, best == score ? first : 256);
+            if (lane == 0) sTopIdx[r][h] = winner < 256 ? int32_t(part_idx[base_h + winner]) : -1;
+#pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                if (winner == j * 32 + lane) keys[j] = INT_MIN;
             }
-            __syncwarp();
         }
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        int32_t keep = 0;
-        const int32_t local_cnt = max(0, committed_full - mid_hi);
-        const int32_t mid_limit = FA2_SPARSE_MAX_KEEP - 1 - local_cnt;
-        for (int32_t t0 = 0; t0 < min(mid_lo, committed_full); ++t0) {
-            dst_keep[1 + keep++] = static_cast<uint16_t>(t0);
-            if (t0 < 16384) sSeen[t0 >> 5] |= (1u << (t0 & 31));
+    // 한 워프가 기존 순서(순위, 헤드, 좌우 이웃)를 32개씩 소비한다.
+    // 같은 묶음은 첫 레인만, 앞 묶음과의 중복은 공유 비트맵으로 제거한다.
+    if (warp != 0) return;
+    const int32_t local_cnt = committed_full - mid_hi;
+    const int32_t mid_limit = FA2_SPARSE_MAX_KEEP - 1 - local_cnt;
+    if (lane < mid_lo) dst_keep[1 + lane] = static_cast<uint16_t>(lane);
+    int32_t keep = mid_lo;
+    const int32_t count = g_clamped * k_per_head;
+    for (int32_t base = 0; base < 3 * count && keep < mid_limit; base += 32) {
+        const int32_t i = base + lane;
+        const bool neighbor = i >= count;
+        const int32_t rank = neighbor ? (i - count) / 2 : i;
+        const int32_t r = rank / g_clamped;
+        const int32_t h = rank % g_clamped;
+        int32_t blk = -1;
+        if (i < 3 * count && sTopIdx[r][h] >= 0) {
+            const int32_t b = sTopIdx[r][h];
+            const int32_t delta = neighbor ? (((i - count) & 1) ? 1 : -1) : 0;
+            if (b + delta >= mid_lo && b + delta < mid_hi) blk = b + delta;
         }
-        for (int32_t r = 0; r < k_per_head && keep < mid_limit; ++r) {
-            for (int32_t h = 0; h < g_clamped && keep < mid_limit; ++h) {
-                if (sTopSc[h][r] == -INFINITY) continue;
-                const uint16_t blk = sTopIdx[h][r];
-                if (blk < 16384u) {
-                    const uint32_t bit = 1u << (blk & 31u);
-                    if ((sSeen[blk >> 5] & bit) != 0u) continue;
-                    sSeen[blk >> 5] |= bit;
-                }
-                dst_keep[1 + keep++] = blk;
-            }
+        const unsigned same = __match_any_sync(0xffffffffu, blk);
+        bool take = blk >= 0 && lane == __ffs(same) - 1;
+        if (take) {
+            const uint32_t bit = 1u << (blk & 31);
+            take = (atomicOr(&sSeen[blk >> 5], bit) & bit) == 0;
         }
-        // 각 헤드 Top-1(및 여유 슬롯 범위의 상위 랭크) 적중 블록의 좌우 ±1 인접 블록을
-        // 여유 슬롯에 추가한다(경계 걸침 면역). Top-K 기본 블록은 먼저 전부 보존한다.
-        for (int32_t r = 0; r < k_per_head && keep < mid_limit; ++r) {
-            for (int32_t h = 0; h < g_clamped && keep < mid_limit; ++h) {
-                if (sTopSc[h][r] == -INFINITY) continue;
-                const int32_t b = static_cast<int32_t>(sTopIdx[h][r]);
-                for (int32_t d = -1; d <= 1; d += 2) {
-                    const int32_t nb = b + d;
-                    if ((d < 0 && b <= mid_lo) || (d > 0 && nb >= mid_hi)) continue;
-                    if (keep >= mid_limit) break;
-                    const uint32_t nbit = 1u << (nb & 31);
-                    if ((sSeen[nb >> 5] & nbit) != 0u) continue;
-                    sSeen[nb >> 5] |= nbit;
-                    dst_keep[1 + keep++] = static_cast<uint16_t>(nb);
-                }
-            }
-        }
-        for (int32_t t0 = mid_hi; t0 < committed_full && keep + 1 < FA2_SPARSE_MAX_KEEP; ++t0) {
-            if (t0 < 16384) {
-                const uint32_t bit = 1u << (t0 & 31);
-                if ((sSeen[t0 >> 5] & bit) != 0u) continue;
-                sSeen[t0 >> 5] |= bit;
-            }
-            dst_keep[1 + keep++] = static_cast<uint16_t>(t0);
-        }
-        dst_keep[0] = static_cast<uint16_t>(keep);
+        const unsigned mask = __ballot_sync(0xffffffffu, take);
+        const int32_t pos = keep + __popc(mask & ((1u << lane) - 1u));
+        if (take && pos < mid_limit) dst_keep[1 + pos] = static_cast<uint16_t>(blk);
+        keep = min(mid_limit, keep + __popc(mask));
+        __syncwarp();
     }
+    if (lane < local_cnt) dst_keep[1 + keep + lane] = static_cast<uint16_t>(mid_hi + lane);
+    if (lane == 0) dst_keep[0] = static_cast<uint16_t>(keep + local_cnt);
 }

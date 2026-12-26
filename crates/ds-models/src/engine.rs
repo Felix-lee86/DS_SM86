@@ -143,6 +143,8 @@ struct MuseGpuState {
     kv_pool: Option<DeviceBuf<'static>>,
     scratch: Option<DeviceBuf<'static>>,
     pinned_host: Option<PinnedBuf<'static>>,
+    /// RAM KV 전송용 단일 스테이징 버퍼. 드라이버보다 먼저 해제한다.
+    archive_host: Option<PinnedBuf<'static>>,
     /// 스텝 토큰 ID H2D용 고정 디바이스 버퍼(추론 중 재할당 0회).
     token_ids: Option<DeviceBuf<'static>>,
     /// LM-head FP32 로짓 D2H용 고정 디바이스 버퍼.
@@ -330,6 +332,7 @@ impl MuseGpuState {
             kv_pool: None,
             scratch: None,
             pinned_host: None,
+            archive_host: None,
             token_ids: None,
             logits_dev: None,
             logits_host: Vec::new(),
@@ -1928,11 +1931,9 @@ impl InferenceEngine {
         }
         segments.sort_by_key(|&(start, _, _)| start);
 
-        // 1-슬롯 VRAM Prefix 캐시 + 멀티-슬롯 Host RAM KV 캐시 매칭:
-        // - VRAM 히트가 RAM 히트 이상이면 0-복사로 lcp까지 되감아 즉시 재사용한다.
-        // - RAM에 더 긴 히트가 있으면 대상 슬롯을 먼저 꺼낸 뒤 현재 VRAM 세션을 RAM으로
-        //   아카이브하고, 대상 슬롯을 PCIe H2D로 VRAM에 복원한다(중복 점유 0 B).
-        // - 둘 다 미스면 현재 VRAM 세션을 RAM에 아카이브한 뒤 세션을 초기화한다.
+        // VRAM은 직전 대화의 연속 요청에, RAM은 프리필 경계의 복원에 사용한다.
+        // 완전 일치하는 greedy 슬롯은 마지막 토큰까지 복원할 수 있다.
+        let mut restored_token = None;
         let vram_lcp = if self.prefix_cache_enabled && !has_images {
             self.prefix_reuse_len(&prompt_tokens)
         } else {
@@ -1955,7 +1956,6 @@ impl InferenceEngine {
             }
         }
         let store_mode_for_session = if let Some((usable_end, plan)) = block_assembly.take() {
-            self.archive_vram_prefix_to_ram();
             self.invalidate_prefix_cache();
             self.reset_model_session()?;
             self.clear_swa_ring_for_block_assembly()?;
@@ -1974,15 +1974,17 @@ impl InferenceEngine {
             CacheRestoreMode::Exact
         } else if let Some((slot_idx, lcp)) = ram_match.filter(|&(_, lcp)| lcp > vram_lcp) {
             if let Some(slot) = self.ram_kv.take(slot_idx) {
-                self.archive_vram_prefix_to_ram();
                 self.invalidate_prefix_cache();
-                self.restore_ram_kv_slot_to_vram(slot, lcp, &prompt_tokens[..lcp])?;
+                self.restore_ram_kv_slot_to_vram(&slot, lcp, &prompt_tokens[..lcp])?;
+                if lcp == prompt_tokens.len() {
+                    restored_token = slot.greedy_token;
+                    self.ram_kv.insert(slot);
+                }
                 cached_toks = lcp;
                 segments.clear();
                 segments.push((lcp, prompt_tokens.len(), SegmentKind::Compute));
                 CacheRestoreMode::Exact
             } else {
-                self.archive_vram_prefix_to_ram();
                 self.invalidate_prefix_cache();
                 self.reset_model_session()?;
                 if allow_approx_lego && plan.mode == CacheRestoreMode::Approx {
@@ -1992,7 +1994,6 @@ impl InferenceEngine {
                 }
             }
         } else {
-            self.archive_vram_prefix_to_ram();
             self.invalidate_prefix_cache();
             self.reset_model_session()?;
             if allow_approx_lego && plan.mode == CacheRestoreMode::Approx {
@@ -2002,7 +2003,7 @@ impl InferenceEngine {
             }
         };
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
-            gpu.precomputed_token = None;
+            gpu.precomputed_token = restored_token;
         }
 
         if let Some((usable_end, block_plan)) = block_assembly {
@@ -2080,6 +2081,13 @@ impl InferenceEngine {
                 }
             }
         }
+        // SWA·DFlash 링은 첫 디코드에서 덮어쓰므로 프리필 경계에서 보존한다.
+        // Global KV의 커밋된 앞부분은 디코드가 끝날 때까지 읽기 전용이다.
+        let archive = if self.prefix_cache_enabled && !has_images && restored_token.is_none() {
+            self.prepare_ram_archive(&prompt_tokens)
+        } else {
+            None
+        };
         let prefill_secs = prefill_started.elapsed().as_secs_f64();
 
         // 4) 디코드 루프: 스텝 창 확정 → 순차 스톱/UTF-8 필터 → 스트리밍 방출.
@@ -2106,92 +2114,126 @@ impl InferenceEngine {
         let mut spec_rounds = 0usize;
         let mut engine_decode_secs = 0.0f64;
 
-        while decode_toks < self.max_new_tokens {
-            if self.remaining_context() == 0 {
-                break;
-            }
-            let round_started = Instant::now();
-            let window = self.step_decode_window()?;
-            engine_decode_secs += round_started.elapsed().as_secs_f64();
-            decode_rounds += 1;
-            if window.proposed_draft_tokens > 0 {
-                spec_rounds += 1;
-            }
-            if window.tokens.is_empty() {
-                // 비유한 로짓/CircuitBreaker 등 비정상 중단으로 간주한다.
-                abnormal = true;
-                break;
-            }
-            committed_tokens.extend_from_slice(&window.tokens);
-            if debug_raw_tokens {
-                raw_ids.extend_from_slice(&window.tokens);
-            }
-
-            let mut stop_all = false;
-            for token in window.tokens {
-                if can_resume
-                    && Some(token) == eot_id
-                    && ds_core::eot_is_invalid_turn_end(&output, !resume.is_empty())
-                {
-                    // 형식 위반 `<|eot|>`: 확정하지 않고 멈춘다. 이미 `<|eom|>`으로 닫힌 직후면 다시 붙이지 않는다.
-                    let last = gen_ids.last().copied().or_else(|| resume.last().copied());
-                    forced = Some(ForcedResume {
-                        append_eom: last != eom_id,
-                        ids: std::mem::take(&mut gen_ids),
-                    });
-                    stop_all = true;
+        let mut decode = || -> Result<()> {
+            while decode_toks < self.max_new_tokens {
+                if self.remaining_context() == 0 {
                     break;
                 }
-                let token_bytes = if output_filter.is_stop_token(token) {
-                    None
-                } else {
-                    // Muse Glimmer는 `<|eom|>`/`<|start|>`/`<|message|>` 구조 토큰을
-                    // 출력에 보존해야 서버가 사고/답변 채널을 분리할 수 있다.
-                    self.tokenizer.token_bytes(
-                        token,
-                        self.template != ChatTemplate::MuseGlimmer,
-                    )?
-                };
-                match output_filter.push_token(token, token_bytes.as_deref()) {
-                    TokenFlow::Continue(piece) => {
-                        decode_toks += 1;
-                        gen_ids.push(token);
-                        if !piece.is_empty() {
-                            output.push_str(&piece);
-                            if !on_text(&piece) {
-                                cancelled = true;
-                                break;
-                            }
-                        }
-                    }
-                    TokenFlow::Stop { emitted, reason } => {
-                        if !emitted.is_empty() {
-                            output.push_str(&emitted);
-                            if !on_text(&emitted) {
-                                cancelled = true;
-                            }
-                        }
-                        // 스톱 토큰은 확정 토큰 수에 포함하지 않고, 스톱 시퀀스나
-                        // 서킷 브레이커로 소비된 토큰은 1개로 집계한다.
-                        if reason != StopReason::StopToken {
-                            decode_toks += 1;
-                        }
-                        if reason == StopReason::CircuitBreaker {
-                            abnormal = true;
-                        }
-                        stopped = true;
+                let round_started = Instant::now();
+                let window = self.step_decode_window()?;
+                engine_decode_secs += round_started.elapsed().as_secs_f64();
+                decode_rounds += 1;
+                if window.proposed_draft_tokens > 0 {
+                    spec_rounds += 1;
+                }
+                if window.tokens.is_empty() {
+                    // 비유한 로짓/CircuitBreaker 등 비정상 중단으로 간주한다.
+                    abnormal = true;
+                    break;
+                }
+                committed_tokens.extend_from_slice(&window.tokens);
+                if debug_raw_tokens {
+                    raw_ids.extend_from_slice(&window.tokens);
+                }
+
+                let mut stop_all = false;
+                for token in window.tokens {
+                    if can_resume
+                        && Some(token) == eot_id
+                        && ds_core::eot_is_invalid_turn_end(&output, !resume.is_empty())
+                    {
+                        // 형식 위반 `<|eot|>`: 확정하지 않고 멈춘다. 이미 `<|eom|>`으로 닫힌 직후면 다시 붙이지 않는다.
+                        let last = gen_ids.last().copied().or_else(|| resume.last().copied());
+                        forced = Some(ForcedResume {
+                            append_eom: last != eom_id,
+                            ids: std::mem::take(&mut gen_ids),
+                        });
                         stop_all = true;
                         break;
                     }
+                    let token_bytes = if output_filter.is_stop_token(token) {
+                        None
+                    } else {
+                        // Muse Glimmer는 `<|eom|>`/`<|start|>`/`<|message|>` 구조 토큰을
+                        // 출력에 보존해야 서버가 사고/답변 채널을 분리할 수 있다.
+                        self.tokenizer.token_bytes(
+                            token,
+                            self.template != ChatTemplate::MuseGlimmer,
+                        )?
+                    };
+                    match output_filter.push_token(token, token_bytes.as_deref()) {
+                        TokenFlow::Continue(piece) => {
+                            decode_toks += 1;
+                            gen_ids.push(token);
+                            if !piece.is_empty() {
+                                output.push_str(&piece);
+                                if !on_text(&piece) {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                        }
+                        TokenFlow::Stop { emitted, reason } => {
+                            if !emitted.is_empty() {
+                                output.push_str(&emitted);
+                                if !on_text(&emitted) {
+                                    cancelled = true;
+                                }
+                            }
+                            // 스톱 토큰은 확정 토큰 수에 포함하지 않고, 스톱 시퀀스나
+                            // 서킷 브레이커로 소비된 토큰은 1개로 집계한다.
+                            if reason != StopReason::StopToken {
+                                decode_toks += 1;
+                            }
+                            if reason == StopReason::CircuitBreaker {
+                                abnormal = true;
+                            }
+                            stopped = true;
+                            stop_all = true;
+                            break;
+                        }
+                    }
+                    if decode_toks >= self.max_new_tokens {
+                        break;
+                    }
                 }
-                if decode_toks >= self.max_new_tokens {
+                if cancelled || stop_all {
                     break;
                 }
             }
-            if cancelled || stop_all {
-                break;
+            Ok(())
+        };
+        // 오류·취소 시에도 scope가 복사를 먼저 종료해 다음 요청의 KV 덮어쓰기를 막는다.
+        let archived_slot = if let Some(mut job) = archive {
+            let slot = std::thread::scope(|scope| -> Result<_> {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, || job.download());
+                decode()?;
+                Ok(match worker {
+                    Ok(handle) => match handle.join() {
+                        Ok(Ok(slot)) => Some(slot),
+                        Ok(Err(err)) => {
+                            eprintln!("[ram-kv-archive] Global 복사 실패: {err}");
+                            None
+                        }
+                        Err(_) => {
+                            eprintln!("[ram-kv-archive] 복사 스레드 비정상 종료");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("[ram-kv-archive] 복사 스레드 시작 실패: {err}");
+                        None
+                    }
+                })
+            })?;
+            if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+                gpu.archive_host = Some(job.pinned);
             }
-        }
+            slot
+        } else {
+            decode()?;
+            None
+        };
         if !cancelled {
             let tail = output_filter.finish();
             if !tail.is_empty() {
@@ -2221,6 +2263,9 @@ impl InferenceEngine {
         // 정리 가드를 해제한다. 취소/오류/NaN/CircuitBreaker는 가드가 무조건 정리한다.
         if !cancelled && !abnormal && self.prefix_cache_enabled && !has_images {
             self.commit_prefix_cache_after_success(&committed_tokens, prompt_tokens.len())?;
+            if let Some(slot) = archived_slot {
+                self.ram_kv.insert(slot);
+            }
             request_cleanup_guard.disarm();
         }
 
@@ -2971,6 +3016,13 @@ impl InferenceEngine {
             .map(|df| df.layout().ring_cells);
         let require_dflash = dflash_info.is_some();
         let dflash_ring_cells = dflash_info.unwrap_or(0);
+        if prompt_tokens.len() <= near_cells as usize
+            && gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax
+        {
+            if let Some(index) = self.ram_kv.exact_greedy_match(prompt_tokens, require_dflash) {
+                return Some((index, prompt_tokens.len()));
+            }
+        }
         self.ram_kv.find_best_match(
             prompt_tokens,
             near_cells,
@@ -2980,18 +3032,14 @@ impl InferenceEngine {
         )
     }
 
-    /// 현재 VRAM 1-슬롯 세션의 KV/DFlash2 상태를 Host RAM LRU 캐시로 lazy 아카이브한다.
-    ///
-    /// - VRAM 1-슬롯이 유효하고 `min_tokens <= committed_len <= near_cells`일 때만 수행한다.
-    /// - 실제 사용된 `[0..committed_len]` 슬라이스만 D2H 복사하며, 실패 시 경고만 남기고
-    ///   요청 실행을 막지 않는다(안전한 콜드 프리필 폴백 유지).
-    fn archive_vram_prefix_to_ram(&mut self) {
-        if !self.prefix_cache_enabled || !self.ram_kv.enabled() || !self.prefix_cache.valid {
-            return;
+    /// 프롬프트 시점의 링을 고정하고 Global KV 전송을 준비한다.
+    fn prepare_ram_archive(&mut self, prompt: &[u32]) -> Option<RamArchive> {
+        if !self.ram_kv.enabled() || prompt.len() < self.ram_kv.config().min_tokens {
+            return None;
         }
-        let committed_len = self.prefix_cache.committed_len;
-        if (committed_len as usize) < self.ram_kv.config().min_tokens {
-            return;
+        let committed_len = self.committed_kv_len();
+        if committed_len as usize != prompt.len() {
+            return None;
         }
         let layout = self.runtime.kv_layout();
         let (near_cells, cell_bytes, near_kv_bytes, swa_ring_bytes) = (
@@ -3001,98 +3049,63 @@ impl InferenceEngine {
             layout.swa_ring_bytes,
         );
         if committed_len == 0 || committed_len > near_cells || cell_bytes == 0 {
-            return;
+            return None;
         }
-        let Some(gpu) = self.muse_gpu.as_deref() else {
-            return;
-        };
-        if !gpu.weights_loaded() {
-            return;
+        let gpu = self.muse_gpu.as_deref_mut().filter(|g| g.weights_loaded())?;
+        let kv_base = gpu.kv_pool.as_ref()?.as_raw();
+        let layer_bytes = usize::try_from(u64::from(committed_len) * cell_bytes).ok()?;
+        let swa_bytes = usize::try_from(swa_ring_bytes).ok()?;
+        let df = gpu.dflash.as_ref().filter(|_| spec_decode_enabled());
+        let df_bytes = df.map_or(0, |df| {
+            ds_cuda::DFLASH_LAYERS as usize * df.layout().ring_layer_bytes as usize * 2
+        });
+        let ring_bytes = swa_bytes.checked_add(df_bytes)?;
+        let bytes = layer_bytes
+            .checked_mul((MUSE_NUM_LAYERS / 4) as usize)?
+            .checked_add(ring_bytes)?
+            .checked_add(std::mem::size_of_val(prompt))?;
+        if ring_bytes == 0 || bytes > self.ram_kv.config().budget_bytes {
+            return None;
         }
-        let Some(kv_pool) = gpu.kv_pool.as_ref() else {
-            return;
-        };
-        let num_global = (MUSE_NUM_LAYERS / 4) as usize;
-        let near_layer_stride = u64::from(near_cells) * cell_bytes;
-        let copy_bytes = match usize::try_from(u64::from(committed_len) * cell_bytes) {
-            Ok(v) if v > 0 => v,
-            _ => return,
-        };
-        let swa_bytes = match usize::try_from(swa_ring_bytes) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        // 예산 초과 슬롯은 D2H 전에 즉시 건너뛰어 불필요한 할당·복사를 방지한다.
-        let df_est = gpu
-            .dflash
-            .as_ref()
-            .filter(|_| spec_decode_enabled())
-            .map_or(0, |df| {
-                (ds_cuda::DFLASH_LAYERS as usize)
-                    .saturating_mul(df.layout().ring_layer_bytes as usize)
-                    .saturating_mul(2)
-            });
-        let est_bytes = num_global
-            .saturating_mul(copy_bytes)
-            .saturating_add(swa_bytes)
-            .saturating_add(df_est)
-            .saturating_add(self.prefix_cache.tokens.len() * std::mem::size_of::<u32>());
-        if est_bytes > self.ram_kv.config().budget_bytes {
-            return;
-        }
-        let kv_base = kv_pool.as_raw();
-        let driver = gpu.executor.driver();
-        if let Err(err) = driver.ctx_set_current(gpu.executor.context()) {
-            eprintln!("[ram-kv-archive] ctx_set_current 실패: {err}");
-            return;
-        }
-        let mut global_layers = Vec::with_capacity(num_global);
-        for g in 0..num_global {
-            let mut buf = alloc_prefaulted(copy_bytes);
-            let src = kv_base + (g as u64) * near_layer_stride;
-            if let Err(err) = driver.memcpy_d2h_async_at(&mut buf, src, gpu.session.stream()) {
-                eprintln!("[ram-kv-archive] Global 레이어 {g} D2H 실패: {err}");
-                return;
+        let driver = gpu.session.driver();
+        let context = gpu.executor.context();
+        let mut prepare = || -> std::result::Result<_, MuseExecError> {
+            driver.ctx_set_current(context)?;
+            let mut pinned = match gpu.archive_host.take() {
+                Some(buf) if buf.len() == ring_bytes => buf,
+                _ => driver.mem_host_alloc(ring_bytes)?,
+            };
+            let (swa, rings) = pinned.as_mut_slice().split_at_mut(swa_bytes);
+            driver.memcpy_d2h_async_at(swa, kv_base + near_kv_bytes, gpu.session.stream())?;
+            gpu.session.synchronize()?;
+            if let Some(df) = df {
+                let (k, v) = rings.split_at_mut(df_bytes / 2);
+                df.snapshot_ring_into(&gpu.session, k, v)?;
             }
-            global_layers.push(buf);
-        }
-        let mut swa_ring = alloc_prefaulted(swa_bytes);
-        if swa_bytes > 0 {
-            let swa_src = kv_base + near_kv_bytes;
-            if let Err(err) = driver.memcpy_d2h_async_at(&mut swa_ring, swa_src, gpu.session.stream()) {
-                eprintln!("[ram-kv-archive] SWA 링 D2H 실패: {err}");
-                return;
-            }
-        }
-        let dflash_ring = if let Some(df) = gpu.dflash.as_ref().filter(|_| spec_decode_enabled()) {
-            match df.snapshot_ring(&gpu.session) {
-                Ok(snap) => Some(snap),
-                Err(err) => {
-                    eprintln!("[ram-kv-archive] DFlash 링 D2H 실패: {err}");
-                    return;
-                }
-            }
-        } else {
-            if let Err(err) = gpu.session.synchronize() {
-                eprintln!("[ram-kv-archive] 스트림 동기화 실패: {err}");
-                return;
-            }
-            None
+            Ok(RamArchive {
+                driver,
+                context: context as usize,
+                pinned,
+                swa_bytes,
+                kv_base,
+                stride: u64::from(near_cells) * cell_bytes,
+                layer_bytes,
+                tokens: prompt.to_vec(),
+                greedy_token: if gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax {
+                    gpu.precomputed_token
+                } else {
+                    None
+                },
+                dflash_range: df.map(|df| df.ring_range()),
+            })
         };
-        let slot = RamKvSlot::new(
-            self.prefix_cache.tokens.clone(),
-            committed_len,
-            global_layers,
-            swa_ring,
-            dflash_ring,
-        );
-        self.ram_kv.insert(slot);
+        prepare().map_err(|err| eprintln!("[ram-kv-archive] 링 보존 실패: {err}")).ok()
     }
 
     /// Host RAM 슬롯에서 VRAM KV/DFlash2 상태를 `lcp` 위치까지 PCIe H2D 복원한다.
     fn restore_ram_kv_slot_to_vram(
         &mut self,
-        slot: RamKvSlot,
+        slot: &RamKvSlot,
         lcp: usize,
         prefix_tokens: &[u32],
     ) -> Result<()> {
@@ -4463,32 +4476,59 @@ pub fn muse_verify_graph_eligible(
         && near_kv_window_in_bounds(position, near_cells, rows)
 }
 
-/// Host RAM KV 아카이브 대상 버퍼를 할당하고 페이지를 병렬로 선-폴트한다.
-///
-/// `vec![0; n]`(calloc)은 첫 쓰기에서 4 KiB 페이지 폴트·제로화가 단일 스레드로 발생해,
-/// 32K 세션 아카이브(~0.5 GB) D2H가 다음 요청의 프리필 시간(`prefill_secs`)에
-/// 수백 ms를 얹는다. 여러 스레드로 먼저 페이지를 만져 D2H 구간의 폴트를 제거한다.
-fn alloc_prefaulted(len: usize) -> Vec<u8> {
-    const PAGE: usize = 4096;
-    let mut v = vec![0u8; len];
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if len >= (8 << 20) && threads > 1 {
-        let part = (len / threads).div_ceil(PAGE) * PAGE;
-        std::thread::scope(|s| {
-            for chunk in v.chunks_mut(part) {
-                s.spawn(move || {
-                    let ptr = chunk.as_mut_ptr();
-                    let mut i = 0usize;
-                    while i < chunk.len() {
-                        // SAFETY: i < chunk.len()이며 chunk는 이 스레드가 독점한 가변 슬라이스다.
-                        unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
-                        i += PAGE;
-                    }
-                });
+/// 프리필 시점의 링과 디코드 중 불변인 Global KV 앞부분을 한 슬롯으로 묶는다.
+struct RamArchive {
+    driver: &'static CudaDriver,
+    context: usize,
+    pinned: PinnedBuf<'static>,
+    swa_bytes: usize,
+    kv_base: u64,
+    stride: u64,
+    layer_bytes: usize,
+    tokens: Vec<u32>,
+    greedy_token: Option<u32>,
+    dflash_range: Option<(i64, i64)>,
+}
+
+impl RamArchive {
+    fn download(&mut self) -> ds_cuda::CudaResult<RamKvSlot> {
+        self.driver.ctx_set_current(self.context as _)?;
+        let stream = self.driver.stream_create(ds_cuda::CU_STREAM_NON_BLOCKING)?;
+        let buf = self.pinned.as_mut_slice();
+        let (swa, rings) = buf.split_at(self.swa_bytes);
+        let swa = swa.to_vec();
+        let dflash = self.dflash_range.map(|(ring_from, ring_end)| {
+            let (k, v) = rings.split_at(rings.len() / 2);
+            ds_cuda::DflashRingSnapshot {
+                ring_k: k.to_vec(),
+                ring_v: v.to_vec(),
+                ring_from,
+                ring_end,
             }
         });
+        let mut layers = Vec::with_capacity((MUSE_NUM_LAYERS / 4) as usize);
+        for g in 0..MUSE_NUM_LAYERS / 4 {
+            let mut layer = Vec::with_capacity(self.layer_bytes);
+            let base = self.kv_base + u64::from(g) * self.stride;
+            while layer.len() < self.layer_bytes {
+                let count = buf.len().min(self.layer_bytes - layer.len());
+                self.driver.memcpy_d2h_async_at(
+                    &mut buf[..count],
+                    base + layer.len() as u64,
+                    &stream,
+                )?;
+                stream.synchronize()?;
+                layer.extend_from_slice(&buf[..count]);
+            }
+            layers.push(layer);
+        }
+        let len = self.tokens.len() as u32;
+        let mut slot = RamKvSlot::new(
+            std::mem::take(&mut self.tokens), len, layers, swa, dflash,
+        );
+        slot.greedy_token = self.greedy_token;
+        Ok(slot)
     }
-    v
 }
 
 /// Near VRAM Direct Sparse 검증창 활성 여부(엔진 그래프 슬롯 선택용).

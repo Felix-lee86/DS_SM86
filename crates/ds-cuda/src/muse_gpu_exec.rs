@@ -3263,6 +3263,11 @@ impl<'a> MuseGpuSession<'a> {
         Ok((kernels, scale, sum))
     }
 
+    /// 세션과 같은 CUDA 컨텍스트에서 별도 복사 스트림을 만들 때 사용한다.
+    pub fn driver(&self) -> &'a CudaDriver {
+        self.driver
+    }
+
     /// 세션 스트림 핸들.
     pub fn stream(&self) -> &CudaStream<'a> {
         &self.stream
@@ -8801,12 +8806,38 @@ impl<'a> DflashGpuState<'a> {
         &self,
         session: &MuseGpuSession<'_>,
     ) -> Result<DflashRingSnapshot, MuseExecError> {
-        let total_bytes = usize::try_from(
+        let total_bytes = self.ring_plane_bytes()?;
+        let mut ring_k = vec![0u8; total_bytes];
+        let mut ring_v = vec![0u8; total_bytes];
+        self.snapshot_ring_into(session, &mut ring_k, &mut ring_v)?;
+        Ok(DflashRingSnapshot {
+            ring_k,
+            ring_v,
+            ring_from: self.ring_from,
+            ring_end: self.ring_end,
+        })
+    }
+
+    fn ring_plane_bytes(&self) -> Result<usize, MuseExecError> {
+        usize::try_from(
             u64::from(crate::dflash_weights::DFLASH_LAYERS)
                 .checked_mul(self.layout.ring_layer_bytes)
                 .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 링 크기 오버플로".into()))?,
         )
-        .map_err(|_| MuseExecError::InvalidConfig("DFlash 링 크기 usize 초과".into()))?;
+        .map_err(|_| MuseExecError::InvalidConfig("DFlash 링 크기 usize 초과".into()))
+    }
+
+    /// 고정 호스트 버퍼를 재사용해 디코드 전 DFlash 링을 보존한다.
+    pub fn snapshot_ring_into(
+        &self,
+        session: &MuseGpuSession<'_>,
+        ring_k: &mut [u8],
+        ring_v: &mut [u8],
+    ) -> Result<(), MuseExecError> {
+        let len = self.ring_plane_bytes()?;
+        if ring_k.len() != len || ring_v.len() != len {
+            return Err(MuseExecError::InvalidConfig("DFlash 링 버퍼 크기 불일치".into()));
+        }
         let base = self.scratch.as_raw();
         let k_ptr = base
             .checked_add(self.layout.ring_k)
@@ -8814,22 +8845,13 @@ impl<'a> DflashGpuState<'a> {
         let v_ptr = base
             .checked_add(self.layout.ring_v)
             .ok_or_else(|| MuseExecError::InvalidConfig("DFlash ring_v 포인터 오버플로".into()))?;
-        let mut ring_k = vec![0u8; total_bytes];
-        let mut ring_v = vec![0u8; total_bytes];
         session.driver.ctx_set_current(session.context as CUcontext)?;
-        session
-            .driver
-            .memcpy_d2h_async_at(&mut ring_k, k_ptr, session.stream())?;
-        session
-            .driver
-            .memcpy_d2h_async_at(&mut ring_v, v_ptr, session.stream())?;
+        session.driver.memcpy_d2h_async_at(ring_k, k_ptr, session.stream())?;
+        let result = session.driver.memcpy_d2h_async_at(ring_v, v_ptr, session.stream());
+        // 두 번째 전송이 실패해도 첫 번째 전송이 버퍼를 놓은 뒤에 반환한다.
         session.synchronize()?;
-        Ok(DflashRingSnapshot {
-            ring_k,
-            ring_v,
-            ring_from: self.ring_from,
-            ring_end: self.ring_end,
-        })
+        result?;
+        Ok(())
     }
 
     /// 호스트 RAM 스냅샷에서 DFlash2 5층 링 버퍼를 VRAM으로 H2D 복원하고 `rewind_pos`로 되감는다.
@@ -8843,12 +8865,7 @@ impl<'a> DflashGpuState<'a> {
         if pos < snap.ring_from || pos > snap.ring_end {
             return Ok(false);
         }
-        let expected_bytes = usize::try_from(
-            u64::from(crate::dflash_weights::DFLASH_LAYERS)
-                .checked_mul(self.layout.ring_layer_bytes)
-                .ok_or_else(|| MuseExecError::InvalidConfig("DFlash 링 크기 오버플로".into()))?,
-        )
-        .map_err(|_| MuseExecError::InvalidConfig("DFlash 링 크기 usize 초과".into()))?;
+        let expected_bytes = self.ring_plane_bytes()?;
         if snap.ring_k.len() != expected_bytes || snap.ring_v.len() != expected_bytes {
             return Err(MuseExecError::InvalidConfig(format!(
                 "DFlash 링 스냅샷 크기 불일치: k={} v={} expected={expected_bytes}",
