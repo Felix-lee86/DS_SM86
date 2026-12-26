@@ -1,21 +1,22 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 H — FITQ2 디코드 고속화)
+- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 H-2 — FITQ2 디코드 코드별 템플릿 특수화)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine`. 트랙 H: 3.75bpw AR `~100 → ~117 tok/s`(+17%, 목표 130~145 미달), `AR==Spec` 4/4(3.75·1.75, 순수/적응형 Spec 모두) 일치.
-- 변경: HC 5커널 융합(`hc_norm_quant`/`hc_mid_quant`/`hc_up_mix_quant`/`hc_down` 256스레드), 공유전문가 SwiGLU+양자화 융합, PLE key/value `dense_pair`(양자화 1회), blk_in A8 캐시, MoE `moe_b128`(M=1~8 공용, 역-FHT 인라인, K 2분할 512스레드), 대형 N `b64`(K 4분할 512스레드, 고정 순서 합산).
-- 검증: cubin 16개/478함수 `STACK 0·SPILL 0`, `cargo test --workspace` 498 PASS, ds-server 경고 0, 비전 512×512 정상(VRAM +4 MiB 노이즈), FITQ 1.0 3.20bpw 스모크 PASS.
+- 브랜치 `feat/fitq2-engine`. 트랙 H-2 완료: `load_row`의 런타임 15종 switch를 `template<int CODE> load_row_t`로 대체하고 `b64`/`q4_small`/`moe_b128`/`mma_s8_b128`(lm_head 경로)에 커널 진입 1회 `FQ2_DISPATCH(code, 본문<C>)` 적용.
+- 실측(RTX 3090 290W, T=0, 128tok, HTTP E2E): 3.75bpw AR `~117 → ~141.5 tok/s`, Spec 순수/적응형 ko 125 / py 498~504 / json 305~311. 1.75bpw AR `~154 tok/s`(ctx 131072, budget 11776), 적응형 Spec ko 147/py 544/json 380.
+- 검증: fitq2_sm86.cubin 전 함수 `STACK 0·SPILL 0`(전체 cubin 16개 spill 0), `cargo test --workspace` 499 PASS, `AR==Spec` 4/4(3.75·1.75, 순수·적응형), 비전 512×512 정상, FITQ 1.0 3.20bpw 부팅·정상 응답.
 
 ## 2. 확정된 결정
-- M=1·M=8이 같은 커널·같은 누적 순서를 쓰는 한 K 분할 합산도 `AR==Spec` 유지(고정 순서 `((s0+s1)+s2)+s3`).
-- 이전 워커 초안의 **M=1 인플레이스 GDN(`ar_inplace`)은 제거**: AR==Spec 4/4 전부 분기시키고 속도 이득도 없음(토글 A/B로 원인 확정).
+- 코드별 본문은 템플릿 함수로 두고 `__shared__`는 커널 쪽에서 선언해 포인터로 전달(16 인스턴스 정적 shared 합산 방지).
+- 언롤/점유 설정(매크로 기본값): `b64` `(512,1)`+unroll4, `moe_b128` `(512,1)`+unroll4, `q4_small`/`mma_s8_b128` unroll2(`(256,4)` 유지). 모두 spill 0.
 
 ## 3. 실패한 시도 (재시도 금지)
-- `moe_b128`에 `#pragma unroll 2`(j 루프): 64레지스터 한도에서 spill 92 B → 폐기(unroll 1 유지). `b64`는 unroll 2 가능(spill 0).
-- `ar_inplace`(M=1 GDN 인플레이스 융합): AR와 Spec 토큰 분기. 재도입 시 GDN 상태 갱신 비트 일치부터 증명할 것.
+- 4종 전부 unroll4 + `(…,2)`/`(256,4)` 한도: `moe_b128` spill 592B, `b64` 192B, `mma_s8` 316B → 레지스터 한도 때문에 minBlocks=1(b64·moe)로만 unroll4 가능.
+- `b64` unroll2 + `(512,2)`: STACK 8B(spill 0)라 STACK 0 게이트 위반 → 미채택.
+- nsys는 `--cuda-graph-trace=node` 없이는 커널 데이터가 비어 있음.
 
-## 4. 다음 할 일 (디코드 135+ 까지 남은 병목, nsys 토큰당)
-- `b64` N=8192(41회/토큰, 35µs vs 이상 10µs), `moe_b128` gate_up(32µs vs 이상 10µs), `q4_small` 151회/토큰(~1.8 ms): 타일 디코드(`load_row` 런타임 코드 switch)로 j 루프 직렬화 → **코드별 템플릿 특수화**로 j 풀 언롤·prefetch 필요.
-- 1.75bpw AR은 ~70~80(첫 요청) 정도로 3.75bpw보다 느림 → 저비트 타일 디코드 ALU 병목 추정, 코드별 특수화로 함께 해결 가능.
-- 파일: `kernels/sm86/fitq2_sm86.cu`, `crates/ds-cuda/src/qwen4_fitq2.rs`, `qwen4_verify.rs`.
+## 4. 다음 할 일
+- nsys(노드 추적) 기준 `b64` N=8192 avg 30.7µs(min 22µs), `moe_b128` 28~58µs(전문가 수 의존), lm_head 443µs(대역폭 ~305µs 하한) → 아직 물리 한도의 2~3배. 타일 prefetch(다음 b의 raw 워드 선로드)와 `q4_small`(N=4096~, 16µs) 개선 여지.
+- FITQ 1.0 3.20bpw는 AR!=Spec(순수) 불일치 관측(1.0 경로는 이번 변경 무관, 기준선 미확인) — 필요 시 `f729a1c`에서 비교.
+- 파일: `kernels/sm86/fitq2_sm86.{cu,cuh}`.

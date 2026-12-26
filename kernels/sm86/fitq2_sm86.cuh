@@ -102,22 +102,40 @@ FQ2_INLINE uint4 tile_row(const u32* w, int r) {
                       (sc*q.z + d*f.z) ^ bias, (sc*q.w + d*f.w) ^ bias);
 }
 
-// input_major 타일 좌표. 코드 분기는 워프 전체에서 동일하다.
-FQ2_INLINE uint4 load_row(const void* streams, u32 n, u32 k, u32 r, u32 kb, u32 id) {
-    if (id == FQ2_CODE_PLAIN8) {
+// input_major 타일 좌표. CODE는 컴파일타임 상수라 런타임 switch가 없다(호스트가 코드를 이미 안다).
+template<int CODE>
+FQ2_INLINE uint4 load_row_t(const void* streams, u32 n, u32 k, u32 r, u32 kb) {
+    if constexpr (CODE == FQ2_CODE_PLAIN8) {
         uint4 v = static_cast<const uint4*>(streams)[size_t(r)*(k >> 4) + kb];
         constexpr u32 b = 0x80808080u;
         return make_uint4(v.x ^ b, v.y ^ b, v.z ^ b, v.w ^ b);
+    } else {
+        const u32* w = static_cast<const u32*>(streams) + (size_t(kb)*(n >> 4) + (r >> 4))*fq2_words(CODE);
+        return tile_row<CODE>(w, int(r & 15));
     }
-    const u32* w = static_cast<const u32*>(streams) + (size_t(kb)*(n >> 4) + (r >> 4))*fq2_words(id);
-    int row = r & 15;
+}
+
+// 코드가 런타임 값인 경로(프리필·언팩·GEMV)용 범용 폴백.
+FQ2_INLINE uint4 load_row(const void* streams, u32 n, u32 k, u32 r, u32 kb, u32 id) {
     switch (id) {
-#define FQ2_CASE(I) case I: return tile_row<I>(w, row)
+#define FQ2_CASE(I) case I: return load_row_t<I>(streams, n, k, r, kb)
         FQ2_CASE(0); FQ2_CASE(1); FQ2_CASE(2); FQ2_CASE(3); FQ2_CASE(4);
         FQ2_CASE(5); FQ2_CASE(6); FQ2_CASE(7); FQ2_CASE(8); FQ2_CASE(9);
-        FQ2_CASE(10); FQ2_CASE(11); FQ2_CASE(12); FQ2_CASE(13); FQ2_CASE(14);
+        FQ2_CASE(10); FQ2_CASE(11); FQ2_CASE(12); FQ2_CASE(13); FQ2_CASE(14); FQ2_CASE(15);
 #undef FQ2_CASE
     }
     return make_uint4(0,0,0,0);
 }
+
+// 커널 진입에서 코드별 본문 템플릿으로 1회 분기한다. 코드는 CTA 전체에서 동일.
+#define FQ2_DISPATCH(code, F, ...) switch (code) { \
+    case 0: F<0>(__VA_ARGS__); break; case 1: F<1>(__VA_ARGS__); break; \
+    case 2: F<2>(__VA_ARGS__); break; case 3: F<3>(__VA_ARGS__); break; \
+    case 4: F<4>(__VA_ARGS__); break; case 5: F<5>(__VA_ARGS__); break; \
+    case 6: F<6>(__VA_ARGS__); break; case 7: F<7>(__VA_ARGS__); break; \
+    case 8: F<8>(__VA_ARGS__); break; case 9: F<9>(__VA_ARGS__); break; \
+    case 10: F<10>(__VA_ARGS__); break; case 11: F<11>(__VA_ARGS__); break; \
+    case 12: F<12>(__VA_ARGS__); break; case 13: F<13>(__VA_ARGS__); break; \
+    case 14: F<14>(__VA_ARGS__); break; case 15: F<15>(__VA_ARGS__); break; \
+    default: break; }
 } // namespace fq2

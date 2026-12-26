@@ -2,6 +2,27 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#ifndef FQ2_UNR
+#define FQ2_UNR 2
+#endif
+#ifndef FQ2_MB_B64
+#define FQ2_MB_B64 1
+#endif
+#ifndef FQ2_MB_MOE
+#define FQ2_MB_MOE 1
+#endif
+#ifndef FQ2_UNR_MOE
+#define FQ2_UNR_MOE 4
+#endif
+#ifndef FQ2_UNR_B64
+#define FQ2_UNR_B64 4
+#endif
+#define FQ2_STR2(x) #x
+#define FQ2_STR(x) FQ2_STR2(x)
+#define FQ2_UNROLL _Pragma(FQ2_STR(unroll FQ2_UNR))
+#define FQ2_UNROLL_MOE _Pragma(FQ2_STR(unroll FQ2_UNR_MOE))
+#define FQ2_UNROLL_B64 _Pragma(FQ2_STR(unroll FQ2_UNR_B64))
+
 // 공통 계약: N은 16의 배수, K는 128의 배수(언팩은 16), rot_out=128이면 N도 128의 배수.
 // 연속 버퍼의 시작 주소는 16바이트 정렬. 모든 grid/block 설명은 (x,y,z) 순서.
 namespace fq2 {
@@ -243,10 +264,11 @@ FQ2_INLINE void mma(int4& d, uint4 w, int a0, int a1) {
 
 // W[16,32] × A[8,32]^T. grid(N/(rot_out==1 ? 16 : 128),ceil(M/8)), block(256).
 // 회전이 없으면 8워프가 K 블록을 분담하고, 회전 시 8개 인접 N 타일을 한 CTA에 모은다.
+template<int C>
 FQ2_INLINE void q4_mma_body(
     const void* streams, const float* rows, const u32* out_signs, const int8_t* a,
     const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
-    u32 code_id, float unit, u32 rot_out, const u32* slots, u32 shift) {
+    float unit, u32 rot_out, const u32* slots, u32 shift, float* tile) {
     using namespace fq2;
     u32 warp = threadIdx.x >> 5, g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
     bool rotate = rot_out != 1;
@@ -258,14 +280,14 @@ FQ2_INLINE void q4_mma_body(
     u32 y0 = slots ? (m < M ? slots[m] : 0) : m;
     u32 y1 = slots ? (m+1 < M ? slots[m+1] : 0) : m+1;
     u32 B = K/128;
-    float centre = fq2_centre_s8(code_id);
+    constexpr float centre = fq2_centre_s8(C);
     float4 v = make_float4(0,0,0,0);
     for (u32 b = rotate ? 0 : warp; b < B; b += rotate ? 1 : 8) {
         int4 d = make_int4(0,0,0,0);
-#pragma unroll 1
+FQ2_UNROLL
         for (u32 j = 0; j < 4; ++j) {
             u32 k = b*128 + 32*j;
-            uint4 w = load_row(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1),code_id);
+            uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
             mma(d,w,load_a(a,K,xrow,slots ? ~0u : M,k+4*t),load_a(a,K,xrow,slots ? ~0u : M,k+4*t+16));
         }
         size_t i = size_t(y0 >> shift)*B + b;
@@ -279,7 +301,6 @@ FQ2_INLINE void q4_mma_body(
             v.w = accumulate(v.w,d.w,scales[j],centre,sums[j]);
         }
     }
-    __shared__ float tile[8*128];
     if (rot_out == 0) {
         size_t i = size_t(y0)*N+r, j = size_t(y1)*N+r;
         float s0 = rows[r]*unit, s1 = rows[r+8]*unit;
@@ -313,7 +334,8 @@ extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_s8_b128_kernel(
     const void* streams, const float* rows, const u32* out_signs, const int8_t* a,
     const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
     u32 code_id, float unit, u32 rot_out) {
-    q4_mma_body(streams,rows,out_signs,a,scales,sums,y,N,K,M,code_id,unit,rot_out,nullptr,0);
+    __shared__ float tile[8*128];
+    FQ2_DISPATCH(code_id, q4_mma_body, streams,rows,out_signs,a,scales,sums,y,N,K,M,unit,rot_out,nullptr,0,tile);
 }
 
 
@@ -772,24 +794,24 @@ extern "C" __global__ void __launch_bounds__(32, 16) fitq2_q4_shared_swiglu_quan
 // M=1..8 큰 N(>=4096) & rot_out=0 전용 64행 MMA. 16워프 = 4(행 그룹) × 4(K 슬라이스).
 // 행당 K를 4등분해 메모리 병렬도를 4배로 올리고, 슬라이스 부분합은 고정 순서((s0+s1)+s2)+s3로 합산한다.
 // M=1/M=8이 같은 커널·같은 순서를 쓰므로 AR==Spec 비트 일치. grid = (N/64, 1, 1), block = 512.
-extern "C" __global__ void __launch_bounds__(512, 2) fitq2_q4_b64_kernel(
+template<int C>
+FQ2_INLINE void b64_body(
     const void* streams, const float* rows, const int8_t* a, const float* scales,
-    const int* sums, float* y, u32 N, u32 K, u32 M, u32 code, float unit) {
+    const int* sums, float* y, u32 N, u32 K, u32 M, float unit, float4 (*red)[128]) {
     using namespace fq2;
-    __shared__ float4 red[3][128];
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     u32 rw = warp & 3, ks = warp >> 2;
     u32 r = blockIdx.x * 64 + rw * 16 + g, B = K / 128;
     u32 m = 2 * t;
-    float centre = fq2_centre_s8(code);
+    constexpr float centre = fq2_centre_s8(C);
     float4 v = make_float4(0, 0, 0, 0);
     u32 b0 = ks * B / 4, b1 = (ks + 1) * B / 4;
     for (u32 b = b0; b < b1; ++b) {
         int4 d = make_int4(0, 0, 0, 0);
-#pragma unroll 2
+FQ2_UNROLL_B64
         for (u32 j = 0; j < 4; ++j) {
             u32 k = b * 128 + 32 * j;
-            uint4 w = load_row(streams, N, K, r + 8 * (t & 1), (k >> 4) + (t >> 1), code);
+            uint4 w = load_row_t<C>(streams, N, K, r + 8 * (t & 1), (k >> 4) + (t >> 1));
             mma(d, w, load_a(a, K, g, M, k + 4 * t), load_a(a, K, g, M, k + 4 * t + 16));
         }
         if (m < M) {
@@ -816,21 +838,28 @@ extern "C" __global__ void __launch_bounds__(512, 2) fitq2_q4_b64_kernel(
     if (m + 1 < M) { y[size_t(m + 1) * N + r] = v.y * s0; y[size_t(m + 1) * N + r + 8] = v.w * s1; }
 }
 
-// M=1..8: 각 워프가 독립된 128열을 읽는다. FP32 누산 순서를 유지하기 위해
-// 정수 내적을 원래 블록 순서로 모은다. __launch_bounds__(256,4)로 레지스터 폭증 방지.
-extern "C" __global__ void __launch_bounds__(256, 4) fitq2_q4_small_kernel(
+extern "C" __global__ void __launch_bounds__(512, FQ2_MB_B64) fitq2_q4_b64_kernel(
     const void* streams, const float* rows, const int8_t* a, const float* scales,
     const int* sums, float* y, u32 N, u32 K, u32 M, u32 code, float unit) {
+    __shared__ float4 red[3][128];
+    FQ2_DISPATCH(code, b64_body, streams, rows, a, scales, sums, y, N, K, M, unit, red);
+}
+
+// M=1..8: 각 워프가 독립된 128열을 읽는다. FP32 누산 순서를 유지하기 위해
+// 정수 내적을 원래 블록 순서로 모은다. __launch_bounds__(256,4)로 레지스터 폭증 방지.
+template<int C>
+FQ2_INLINE void small_body(
+    const void* streams, const float* rows, const int8_t* a, const float* scales,
+    const int* sums, float* y, u32 N, u32 K, u32 M, float unit, int4* dots) {
     using namespace fq2;
-    extern __shared__ int4 dots[];
     u32 warp = threadIdx.x/32, lane = threadIdx.x%32, g = lane/4, t = lane%4;
     u32 r = blockIdx.x*16 + g, B = K/128;
     for (u32 b=warp; b<B; b+=blockDim.x/32) {
         int4 d = make_int4(0,0,0,0);
-#pragma unroll 1
+FQ2_UNROLL
         for (u32 j=0; j<4; ++j) {
             u32 k = b*128 + 32*j;
-            uint4 w = load_row(streams,N,K,r+8*(t&1),k/16+(t>>1),code);
+            uint4 w = load_row_t<C>(streams,N,K,r+8*(t&1),k/16+(t>>1));
             mma(d,w,load_a(a,K,g,M,k+4*t),load_a(a,K,g,M,k+4*t+16));
         }
         dots[b*32+lane] = d;
@@ -838,7 +867,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) fitq2_q4_small_kernel(
     __syncthreads();
     u32 m = 2*t;
     if (warp || m >= M) return;
-    float centre = fq2_centre_s8(code);
+    constexpr float centre = fq2_centre_s8(C);
     float4 v = make_float4(0,0,0,0);
 #pragma unroll 1
     for (u32 b=0; b<B; ++b) {
@@ -854,6 +883,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) fitq2_q4_small_kernel(
     if (m+1<M) { y[size_t(m+1)*N+r] = v.y*s0; y[size_t(m+1)*N+r+8] = v.w*s1; }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) fitq2_q4_small_kernel(
+    const void* streams, const float* rows, const int8_t* a, const float* scales,
+    const int* sums, float* y, u32 N, u32 K, u32 M, u32 code, float unit) {
+    extern __shared__ int4 dots[];
+    FQ2_DISPATCH(code, small_body, streams, rows, a, scales, sums, y, N, K, M, unit, dots);
+}
+
 extern "C" __global__ void fitq2_q4_inverse_kernel(float* y, const u32* signs, u32 N) {
     u32 start = blockIdx.x*128;
     y += size_t(blockIdx.y)*N;
@@ -863,37 +899,15 @@ extern "C" __global__ void fitq2_q4_inverse_kernel(float* y, const u32* signs, u
 // M=1..8 공용 고속 128행 MoE MMA + 인라인 rot_out=128 역-FHT.
 // grid = (N/128, min(64, M*8), 1), block = 512 (8워프 × 16행 × K 2슬라이스). 슬라이스 합산은 고정 순서(s0+s1)라
 // M=1과 M=8 누적 순서 100% 비트 일치.
-extern "C" __global__ void __launch_bounds__(512, 2) fitq2_q4_moe_b128_kernel(
-    const uint64_t* table, const u32* ids, const u32* uids, const u32* umask, const u32* n_uniq,
-    const int8_t* a, const float* scales, const int* sums, float* y,
-    u32 N, u32 K, u32 E, u32 rot_out, u32 route) {
+// 전문가 1개의 본문. CODE는 전문가별 단일 코드라 j 루프 안 switch가 없다.
+template<int C>
+FQ2_INLINE void moe_b128_body(
+    const void* streams, const float* rows, const u32* out_signs, const int8_t* a,
+    const float* scales, const int* sums, float* y, u32 N, u32 K, u32 rot_out, u32 route,
+    float unit, const int* slot, float* tile, float4* red) {
     using namespace fq2;
-    if (blockIdx.y >= *n_uniq) return;
-    u32 e = uids[blockIdx.y];
-    if (e >= E) return;
-    __shared__ int slot[8];
-    __shared__ float tile[8 * 128];
-    __shared__ float4 red[256];
     u32 tid = threadIdx.x;
-    if (tid < 8) {
-        u32 mask = umask[blockIdx.y];
-        int sl = -1;
-        if ((mask >> tid) & 1u) {
-            for (u32 k = 0; k < 8; ++k) {
-                if (ids[tid * 8 + k] == e) { sl = int(tid * 8 + k); break; }
-            }
-        }
-        slot[tid] = sl;
-    }
-    __syncthreads();
     u32 warp = (tid >> 5) & 7, ks = tid >> 8, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const void* streams = reinterpret_cast<const void*>(table[e]);
-    const float* rows = reinterpret_cast<const float*>(table[E + e]);
-    const u32* out_signs = reinterpret_cast<const u32*>(table[2 * E + e]);
-    const u32* codes = reinterpret_cast<const u32*>(table + 4 * E);
-    const float* units = reinterpret_cast<const float*>(codes + E);
-    u32 code = codes[e];
-    float unit = units[e];
     u32 start = blockIdx.x * 128;
     u32 r = start + warp * 16 + g, B = K / 128;
     int sl_g = slot[g];
@@ -904,15 +918,15 @@ extern "C" __global__ void __launch_bounds__(512, 2) fitq2_q4_moe_b128_kernel(
     int s1_id = slot[m + 1];
     u32 x0 = route ? u32(max(s0_id, 0)) : m;
     u32 x1 = route ? u32(max(s1_id, 0)) : (m + 1);
-    float centre = fq2_centre_s8(code);
+    constexpr float centre = fq2_centre_s8(C);
     float4 v = make_float4(0, 0, 0, 0);
     u32 b0 = ks * B / 2, b1 = (ks + 1) * B / 2;
     for (u32 b = b0; b < b1; ++b) {
         int4 d = make_int4(0, 0, 0, 0);
-#pragma unroll 1
+FQ2_UNROLL_MOE
         for (u32 j = 0; j < 4; ++j) {
             u32 k = b * 128 + 32 * j;
-            uint4 w = load_row(streams, N, K, r + 8 * (t & 1), (k >> 4) + (t >> 1), code);
+            uint4 w = load_row_t<C>(streams, N, K, r + 8 * (t & 1), (k >> 4) + (t >> 1));
             int a0 = active ? *reinterpret_cast<const int*>(a + size_t(xrow) * K + k + 4 * t) : 0;
             int a1 = active ? *reinterpret_cast<const int*>(a + size_t(xrow) * K + k + 4 * t + 16) : 0;
             mma(d, w, a0, a1);
@@ -957,6 +971,42 @@ extern "C" __global__ void __launch_bounds__(512, 2) fitq2_q4_moe_b128_kernel(
     if (!ks && sw >= 0) {
         inverse(tile + warp * 128, y + size_t(sw) * N, out_signs, start);
     }
+}
+
+// M=1..8 공용 고속 128행 MoE MMA + 인라인 rot_out=128 역-FHT.
+// grid = (N/128, min(64, M*8), 1), block = 512 (8워프 × 16행 × K 2슬라이스). 슬라이스 합산은 고정 순서(s0+s1)라
+// M=1과 M=8 누적 순서 100% 비트 일치. 전문가 코드는 CTA당 1개라 진입 시 1회만 분기한다.
+extern "C" __global__ void __launch_bounds__(512, FQ2_MB_MOE) fitq2_q4_moe_b128_kernel(
+    const uint64_t* table, const u32* ids, const u32* uids, const u32* umask, const u32* n_uniq,
+    const int8_t* a, const float* scales, const int* sums, float* y,
+    u32 N, u32 K, u32 E, u32 rot_out, u32 route) {
+    if (blockIdx.y >= *n_uniq) return;
+    u32 e = uids[blockIdx.y];
+    if (e >= E) return;
+    __shared__ int slot[8];
+    __shared__ float tile[8 * 128];
+    __shared__ float4 red[256];
+    u32 tid = threadIdx.x;
+    if (tid < 8) {
+        u32 mask = umask[blockIdx.y];
+        int sl = -1;
+        if ((mask >> tid) & 1u) {
+            for (u32 k = 0; k < 8; ++k) {
+                if (ids[tid * 8 + k] == e) { sl = int(tid * 8 + k); break; }
+            }
+        }
+        slot[tid] = sl;
+    }
+    __syncthreads();
+    const void* streams = reinterpret_cast<const void*>(table[e]);
+    const float* rows = reinterpret_cast<const float*>(table[E + e]);
+    const u32* out_signs = reinterpret_cast<const u32*>(table[2 * E + e]);
+    const u32* codes = reinterpret_cast<const u32*>(table + 4 * E);
+    const float* units = reinterpret_cast<const float*>(codes + E);
+    u32 code = codes[e];
+    float unit = units[e];
+    FQ2_DISPATCH(code, moe_b128_body, streams, rows, out_signs, a, scales, sums, y, N, K, rot_out, route,
+                 unit, slot, tile, red);
 }
 
 // M=1..8 고유 전문가 합집합(uids/umask/n_uniq) 기반 MoE MMA (호환 유지, __launch_bounds__ 적용).
