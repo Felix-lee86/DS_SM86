@@ -323,6 +323,87 @@ fn load_fitq2_cubin_bytes() -> Result<Vec<u8>, String> {
 }
 
 /// 임베디드 `fitq2_sm86.cubin` 모듈과 7개 커널 안전 디스패치를 제공하는 공용 실행기.
+/// `fitq2_prefill_sm86` 청크 프리필 Dense GEMM(`M > 16`): 언팩된 INT8 가중치 × A8(b128) → FP32(+역 FHT).
+/// Qwen4 트랙 G에서 검증된 `fitq2_pf_dense_kernel`을 그대로 쓴다(64행 타일, cp.async 2단).
+pub struct Fitq2PrefillKernels<'d> {
+    module: CudaModule<'d>,
+}
+
+impl<'d> Fitq2PrefillKernels<'d> {
+    pub const DENSE: &'static str = "fitq2_pf_dense_kernel";
+
+    pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
+        let image = embedded_cubin("fitq2_prefill_sm86")
+            .ok_or_else(|| "내장 cubin `fitq2_prefill_sm86` 없음".to_string())?;
+        let module = driver
+            .module_load_data(image)
+            .map_err(|e| format!("fitq2_prefill_sm86 모듈 로드 실패: {e}"))?;
+        module
+            .function(Self::DENSE)
+            .map_err(|e| format!("fitq2_prefill_sm86 심볼 조회 실패: {e}"))?;
+        Ok(Self { module })
+    }
+
+    /// 이 경로가 처리하는 형상인가(아니면 호출자가 기존 MMA 경로로 폴백).
+    pub fn ok(proj: &Fitq2ProjBinding, m: u32, wbuf_bytes: usize) -> bool {
+        m > 16
+            && proj.n % 128 == 0
+            && proj.k % 128 == 0
+            && (proj.n as usize) * (proj.k as usize) <= wbuf_bytes
+            && (proj.rot_out == 1 || proj.rot_out == 128)
+    }
+
+    /// `w8`(`[N, K]` signed INT8, `Fitq2Kernels::unpack_s8` 결과)로 Dense GEMM을 실행한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        w8: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .module
+            .function(Self::DENSE)
+            .map_err(|e| format!("fitq2_pf_dense_kernel 조회 실패: {e}"))?;
+        let (mut w8, mut s_row, mut out_signs) = (w8, proj.s_row, proj.out_signs);
+        let (mut a_i8, mut a_scale, mut a_sum, mut y) = (a_i8, a_scale, a_sum, y);
+        let (mut n, mut k, mut mm, mut code, mut unit, mut rot) =
+            (proj.n, proj.k, m, proj.code_id, proj.unit, proj.rot_out);
+        let mut params: [*mut c_void; 13] = [
+            (&mut w8 as *mut u64).cast(),
+            (&mut s_row as *mut u64).cast(),
+            (&mut out_signs as *mut u64).cast(),
+            (&mut a_i8 as *mut u64).cast(),
+            (&mut a_scale as *mut u64).cast(),
+            (&mut a_sum as *mut u64).cast(),
+            (&mut y as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut code as *mut u32).cast(),
+            (&mut unit as *mut f32).cast(),
+            (&mut rot as *mut u32).cast(),
+        ];
+        // SAFETY: params는 `fitq2_pf_dense_kernel` C ABI 인자 순서·타입과 일치하며 launch 반환까지 유효하다.
+        unsafe {
+            func.launch_raw(
+                [proj.n / 128, m.div_ceil(64), 1],
+                [256, 1, 1],
+                0,
+                stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        }
+        .map_err(|e| format!("fitq2_pf_dense_kernel 실행 실패: {e}"))
+    }
+}
+
 pub struct Fitq2Kernels<'d> {
     module: CudaModule<'d>,
 }

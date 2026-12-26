@@ -263,6 +263,14 @@ const FITQ2_SPLITK_WS_BYTES: usize = 1 << 20;
 /// split-K 목표 CTA 수(RTX 3090 82 SM × 2).
 const FITQ2_SPLITK_TARGET_CTAS: u32 = 164;
 
+/// FITQ2 프리필 Dense 언팩 버퍼: Muse 최대 투영(gate/up/down) 19968 × 6656 B ≈ 127 MiB.
+const FITQ2_PF_WBUF_BYTES: usize = MUSE_INTERMEDIATE_SIZE as usize * MUSE_HIDDEN_SIZE as usize;
+
+fn fitq2_pf_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_PF").ok().as_deref() != Some("0"))
+}
+
 fn fitq2_splitk_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ2_SPLITK").ok().as_deref() != Some("0"))
@@ -3116,6 +3124,9 @@ pub struct MuseGpuSession<'a> {
     fitq2_a_scale: Option<DeviceBuf<'a>>,
     /// FITQ2 split-K GEMV 부분합 워크스페이스(디코드 M<=2 전용).
     fitq2_splitk_ws: Option<DeviceBuf<'a>>,
+    /// FITQ2 프리필(M>16) Dense GEMM 커널과 언팩 INT8 가중치 버퍼(최대 투영 N×K).
+    fitq2_pf: Option<crate::fitq2_exec::Fitq2PrefillKernels<'a>>,
+    fitq2_wbuf: Option<DeviceBuf<'a>>,
     /// FITQ 2.0 block-128 동적 A8 `a_sum` (`[M, K/128]` INT32) 공용 스크래치.
     fitq2_a_sum: Option<DeviceBuf<'a>>,
     /// FITQ LM-head/최종 norm 실행 상태.
@@ -3178,6 +3189,8 @@ impl<'a> MuseGpuSession<'a> {
             fitq2_kernels: None,
             fitq2_a_scale: None,
             fitq2_splitk_ws: None,
+            fitq2_pf: None,
+            fitq2_wbuf: None,
             fitq2_a_sum: None,
             fitq_lm: None,
             fitq_embed_tmp: None,
@@ -3246,6 +3259,15 @@ impl<'a> MuseGpuSession<'a> {
             let b128_bytes = fitq2_a8_b128_scratch_bytes(crate::low_vram::muse_scratch_rows() as usize);
             self.fitq2_a_scale = Some(self.driver.mem_alloc(b128_bytes)?);
             self.fitq2_splitk_ws = Some(self.driver.mem_alloc(FITQ2_SPLITK_WS_BYTES)?);
+            if fitq2_pf_enabled() {
+                match crate::fitq2_exec::Fitq2PrefillKernels::load(self.driver) {
+                    Ok(pf) => {
+                        self.fitq2_wbuf = Some(self.driver.mem_alloc(FITQ2_PF_WBUF_BYTES)?);
+                        self.fitq2_pf = Some(pf);
+                    }
+                    Err(err) => eprintln!("[fitq2-prefill] Dense 커널 미사용(MMA 폴백): {err}"),
+                }
+            }
             self.fitq2_a_sum = Some(self.driver.mem_alloc(b128_bytes)?);
             self.fitq2_kernels = Some(kernels);
             self.fitq_splitws_ws = None;
@@ -3256,6 +3278,8 @@ impl<'a> MuseGpuSession<'a> {
             self.fitq2_kernels = None;
             self.fitq2_a_scale = None;
             self.fitq2_splitk_ws = None;
+            self.fitq2_pf = None;
+            self.fitq2_wbuf = None;
             self.fitq2_a_sum = None;
             // split-K 워크스페이스는 타깃/드래프터 공용 최대 크기로 선할당한다.
             let split_rows = max_rows.max(MUSE_LEGACY_PREFILL_ROWS as usize);
@@ -3302,6 +3326,19 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
     ) -> Result<(), MuseExecError> {
         let (fitq2, _, _) = self.fitq2_ctx()?;
+        if let (Some(pf), Some(wbuf)) = (self.fitq2_pf.as_ref(), self.fitq2_wbuf.as_ref()) {
+            // 검증창(<= MAX_STEP_ROWS, 그래프 캡처)은 언팩 비용 때문에 제외하고 프리필 청크만 사용한다.
+            if rows > MAX_STEP_ROWS as u32
+                && crate::fitq2_exec::Fitq2PrefillKernels::ok(v2, rows, wbuf.len())
+            {
+                fitq2
+                    .unpack_s8(&self.stream, v2.streams, wbuf.as_raw(), v2.n, v2.k, v2.code_id)
+                    .map_err(MuseExecError::InvalidConfig)?;
+                return pf
+                    .dense_f32(&self.stream, v2, wbuf.as_raw(), a, a_scale, a_sum, out, rows)
+                    .map_err(MuseExecError::InvalidConfig);
+            }
+        }
         if fitq2_splitk_enabled() {
             if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
                 if fitq2
