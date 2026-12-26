@@ -811,9 +811,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
+        // 고속 경로는 GEMM 에필로그의 인라인 H128(`qwen4_rht_out_f32`와 비트 동일)로 출력 회전을 끝낸다.
+        let mut rotated = false;
         let (dq, dz) = if ex.fq2.is_some() {
             if let Some(f) = self.fast(m, &[&g.in_proj_qkv, &g.in_proj_z]) {
-                f.dense_group(b.blk_in, &[(&g.in_proj_qkv, b.qkv, true), (&g.in_proj_z, b.zbuf, true)])?;
+                let inl = g.in_proj_qkv.rot_out == 128 && g.in_proj_z.rot_out == 128;
+                f.dense_group(b.blk_in, &[(&g.in_proj_qkv, b.qkv, !inl), (&g.in_proj_z, b.zbuf, !inl)])?;
+                rotated = inl;
             } else {
                 let batch = self.batch(m);
                 batch.dense(b.blk_in, &g.in_proj_qkv, b.qkv, true)?;
@@ -838,11 +842,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.tick("gdn_proj")?;
         match dq {
             Some(e) => self.rht_out_i8(b.qkv, g.in_proj_qkv.out_signs, b.sx_rot, b.sumx_rot, g.in_proj_qkv.s_row, e, WIDE, m)?,
-            None => self.rht_out(b.qkv, g.in_proj_qkv.out_signs, b.qkv, WIDE, m)?,
+            None if !rotated => self.rht_out(b.qkv, g.in_proj_qkv.out_signs, b.qkv, WIDE, m)?,
+            None => {}
         }
         match dz {
             Some(e) => self.rht_out_i8(b.zbuf, g.in_proj_z.out_signs, b.sx_rot, b.sumx_rot, g.in_proj_z.s_row, e, 4096, m)?,
-            None => self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?,
+            None if !rotated => self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?,
+            None => {}
         }
         let ring = ex.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
         let sst = ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64;

@@ -1,6 +1,6 @@
 // FITQ 2.0 청크 프리필 전용 커널(트랙 G). fitq2_sm86.cu의 프리필 GEMM과 수치가 비트 단위로 같다:
 // 128 K 블록마다 정수 내적을 끝까지 구한 뒤 FP32 fmaf를 K 블록 순서대로 누산하는 규칙을 그대로 지킨다.
-// 바뀐 것은 메모리 파이프라인뿐이다(cp.async 2단 버퍼 + 가중치 레지스터 선적재 + 스케일 직접 조회).
+// 바뀐 것은 메모리 파이프라인뿐이다(cp.async 2단 버퍼·단일 barrier + 가중치 레지스터 선적재 + 스케일 MMA 전 선발행).
 #include "fitq2_sm86.cuh"
 
 namespace fq2p {
@@ -83,7 +83,7 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
     u32 token = tid/8, kb = tid%8;
     u32 x0 = Grouped ? (token<M ? slots[token]>>shift : 0) : min(m0+token,M-1);
     u32 x1 = Grouped ? (token+32<M ? slots[token+32]>>shift : 0) : min(m0+token+32,M-1);
-    // 이 스레드가 에필로그에서 쓰는 토큰 8개의 A 행(스케일·합 조회용). 레지스터 절약을 위해 매번 계산한다.
+    // 이 스레드가 에필로그에서 쓰는 토큰 8개의 A 행(스케일·합 조회용).
     auto srow = [&](u32 e) -> u32 {
         u32 h = mr+(e/2)*8+(lane%4)*2+(e&1);
         return Grouped ? (h<M ? slots[h]>>shift : 0) : min(m0+h,M-1);
@@ -118,19 +118,32 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
             s[panel(r,k)] = wr[l];
         }
     };
+    // 에필로그 토큰 행(상수)을 루프 밖에서 한 번만 구한다(Grouped는 slots 글로벌 조회 제거).
+    u32 ro[2*J];
+#pragma unroll
+    for (u32 e=0; e<2*J; ++e) ro[e] = srow(e);
     if (Grouped) { load_w(0); store_w(buf); }
     issue(0, buf);
+    // 2단 버퍼 + 단일 barrier: 루프 머리의 barrier가 직전 단 계산 종료를 보장하므로
+    // 그 직후 다음 슬롯에 A(cp.async)·W(store_w)를 써도 안전하다.
     for (u32 b=0; b<B; ++b) {
         uint4* cur = buf + (b&1)*S;
+        uint4* nxt = buf + ((b+1)&1)*S;
         bool more = b+1 < B;
-        if (more) {
-            issue(b+1, buf + ((b+1)&1)*S);
-            if (Grouped) load_w(b+1);
-            wait<1>();
-        } else {
-            wait<0>();
-        }
+        wait<0>();
         __syncthreads();
+        if (more) {
+            issue(b+1, nxt);
+            if (Grouped) load_w(b+1);
+        }
+        // 스케일·합은 MMA 전에 발행해 MMA 동안 지연을 숨긴다(128 K마다의 동기 조회 스톨 제거).
+        float sc[2*J]; int su[2*J];
+#pragma unroll
+        for (u32 e=0; e<2*J; ++e) {
+            size_t i0 = size_t(ro[e])*B + b;
+            sc[e] = __ldg(scales+i0);
+            su[e] = __ldg(sums+i0);
+        }
         int4 d[2][J] = {};
 #pragma unroll
         for (int k=0; k<8; k+=2) {
@@ -156,11 +169,11 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
                 }
             }
         }
+        if (Grouped && more) store_w(nxt);
 #pragma unroll
         for (int j=0; j<int(J); ++j) {
-            size_t i0 = size_t(srow(2*j))*B + b, i1 = size_t(srow(2*j+1))*B + b;
-            float s0 = __ldg(scales+i0), s1 = __ldg(scales+i1);
-            float o0 = centre*float(__ldg(sums+i0)), o1 = centre*float(__ldg(sums+i1));
+            float s0 = sc[2*j], s1 = sc[2*j+1];
+            float o0 = centre*float(su[2*j]), o1 = centre*float(su[2*j+1]);
 #pragma unroll
             for (int i=0; i<2; ++i) {
                 int4 p = d[i][j];
@@ -171,9 +184,8 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
                 z.w = fmaf(s1,float(p.w)-o1,z.w);
             }
         }
-        __syncthreads();
-        if (Grouped && more) store_w(buf + ((b+1)&1)*S);
     }
+    __syncthreads();
     float* tile = reinterpret_cast<float*>(buf);
 #pragma unroll
     for (int i=0; i<2; ++i) {
