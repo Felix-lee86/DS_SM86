@@ -1,22 +1,39 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 09:49 (로컬 LLM 개발팀 워커)
+- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커, Phase 0)
 
 ## 1. 현재 상태
-- 브랜치 `main`, 직전 커밋 `6584bd3` 위에 **README 최상단 개편** 커밋 추가 완료.
-- `README.md` 최상단(1~20행 부근): 제목을 "단일 GPU 가중치·컨텍스트 초고효율 직접(Direct) Rust + CUDA 추론 엔진"으로 변경, `## 목표와 정의`(소비자 단일 GPU `sm_86` 12/16/24GB × 가중치 × 초장문 컨텍스트 × 속도, Direct Engine 15 cubin/456함수 spill 0B, FITQ INT8 TC·Zero-VRAM 비전·O(1) KV·DFlash2, API/UI/자동 분기) 및 `### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업` 4행 표(`docs/USER_CASES.md` 링크) 추가.
-- 기존 v2.2.1~v2.1.0 요약, 벤치마크 표, PNG, 체크리스트, 환경변수 표, 문서 링크는 원형 보존.
-- untracked `16이면` 미포함·보존. `git push`·`gh repo edit`·서버 접속 미수행(팀장 감사 후).
+- 브랜치 `feat/fitq2-qwen4-12g` (`main` `093bbe6`에서 분기).
+- **FITQ 2.0 Phase 0 완료:** 설계 문서 `docs/DESIGN_FITQ2_v3.0.md`, 신규 모듈
+  `crates/ds-core/src/fitq2_pack.rs`, `crates/ds-core/src/lib.rs` 모듈 등록.
+- 구현 범위: FITQ 2.0 매니페스트·샤드 safetensors mmap 로더(256B 정렬 검증,
+  제로카피 `part_bytes`, 6종 스토리지·레거시 t2..t6/폐기 kind/partial·trim/
+  미지원 feature 거부, 규범 float-free `compute_weights_sha256`), 15종
+  `fq0p5..fq6` 참조 디코더(`input_major`, coarse/fine 링, 패드 0 검증,
+  FP32 `s_row` 역양자화), signed-i8 factored-centre 헬퍼, `block-128 A8`
+  참조 양자화, `detect_fitq_format`.
+- 검증: `cargo test -p ds-core` **109 passed / 0 failed / 경고 0**(lib 106 +
+  integration 3, 신규 fitq2 테스트 5개 포함). 규범 `weights_sha256` 벡터
+  `a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57` 일치.
+- untracked `16이면` 미포함·보존. 기존 FITQ 1.0 파일(`fitq_pack.rs`,
+  `qwen4_*.cu`, `muse_gpu_exec.rs`) 무수정. `git push`·서버 GPU 작업 미수행.
 
 ## 2. 확정된 결정
-- 모든 실측 수치·환경변수·주의사항은 돌쇠엔진 단독 실측 기준 유지(타사 엔진명·비교 수치 금지).
-- README 최상단은 목표·정의·4행 라인업 표까지만 두고 상세 프리셋·실행 예시는 `docs/USER_CASES.md` 단독 관리.
-- cubin 15종/456함수 `spill 0 B`, `cargo test` 472 passed 기록 유지.
+- FITQ 2.0 경로는 기존 FITQ 1.0과 완전 격리된 신규 모듈/신규 CUDA 파일로 추가.
+- 외부 크레이트 추가 없이 기존 `ds-core` 의존성(`serde_json`, `memmap2`)만 사용,
+  SHA-256은 순수 Rust 구현.
+- `meta.snapshot`은 `"2.0"`/`"2.0-dev"` 모두 허용, 컨테이너 `version=2`만 수용.
+- `meta.a8_block_size` 생략 시 128, `null`은 전체 토큰 A8, ≥16 2의 거듭제곱만 허용.
+- 12GB 목표: Text `7.83 GB` + Vision `0.32 GB` + MTP `0.61 GB` = Total
+  `8.75 GB`, PLE `38.15 GB`는 NVMe `mmap`(`exact` BF16 10 shards), 체크포인트 16 shards.
 
 ## 3. 실패한 시도 (재시도 금지)
-- 저수락 구간 `lowvram_bench` `max_tokens=200`은 Muse 추론만으로 소진되어 `content` 빈 문자열 → `reasoning_content` 병행 비교 필요.
-- T=0 trial 간 `EN-json` 추론 문구 1건 변동(A 단독에서도 재현), best-of-2 비교 시 7/8.
+- 없음(Phase 0 내 규범 코드 상수 매핑 오류는 단위 테스트로 즉시 수정 완료).
 
 ## 4. 다음 할 일
-- 팀장 감사 후 `main` 푸시·`gh repo edit`·서버 배포 진행(팀장 담당).
-- 참고 파일: `README.md`, `HANDOFF.md`, `docs/USER_CASES.md`, `CHANGELOG.md`.
+- Phase 1: `kernels/sm86/qwen4_fitq2_sm86.cu`에 `input_major`, `fq0p5..fq6`,
+  FP32 `s_row`, `block-128 A8`, `spill 0 B` 커널 구현·검증.
+- Phase 2: Qwen4 런타임 연동, `exact` BF16 PLE NVMe `mmap` 128샤드,
+  `fq6` Zero-VRAM 비전, 12GB 자동 프로파일 `128K/256K`, 회귀 0 검증.
+- 참고 파일: `docs/DESIGN_FITQ2_v3.0.md`, `crates/ds-core/src/fitq2_pack.rs`,
+  `crates/ds-core/src/lib.rs`.

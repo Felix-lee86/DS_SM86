@@ -6,6 +6,7 @@ pub mod arena;
 pub mod chat_template;
 pub mod config;
 pub mod cpu_moe;
+pub mod fitq2_pack;
 pub mod fitq_pack;
 pub mod glimmer_tools;
 pub mod error;
