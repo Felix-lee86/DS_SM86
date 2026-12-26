@@ -29,12 +29,14 @@ pub fn low_vram_budget_mib() -> Option<u32> {
     parse_low_vram_budget(std::env::var("DS_VRAM_BUDGET_MIB").ok().as_deref())
 }
 
-/// 프리필 스크래치 행 용량. 24GB 모드는 `MUSE_PREFILL_BATCH_ROWS`(4096) 고정.
+/// 프리필 스크래치 행 용량. 24GB 모드 기본은 `MUSE_PREFILL_BATCH_ROWS`(4096)이며,
+/// 대형 가중치(FITQ2 6bit 등)로 VRAM이 빠듯하면 `DS_FITQ_PREFILL_ROWS`로 줄일 수 있다.
 pub fn scratch_rows_for(budget: Option<u32>, prefill_rows_env: Option<&str>) -> u32 {
-    let Some(b) = budget else {
-        return MUSE_PREFILL_BATCH_ROWS;
+    let default_rows = match budget {
+        None => MUSE_PREFILL_BATCH_ROWS,
+        Some(b) if b <= LOW_VRAM_12G_MAX_MIB => LOW_VRAM_12G_ROWS,
+        Some(_) => LOW_VRAM_16G_ROWS,
     };
-    let default_rows = if b <= LOW_VRAM_12G_MAX_MIB { LOW_VRAM_12G_ROWS } else { LOW_VRAM_16G_ROWS };
     prefill_rows_env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|v| v.clamp(32, MUSE_PREFILL_BATCH_ROWS))
@@ -117,7 +119,8 @@ mod tests {
     #[test]
     fn scratch_rows_default_unchanged() {
         assert_eq!(scratch_rows_for(None, None), 4096);
-        assert_eq!(scratch_rows_for(None, Some("1024")), 4096);
+        assert_eq!(scratch_rows_for(None, Some("2048")), 2048);
+        assert_eq!(scratch_rows_for(None, Some("99999")), 4096);
         assert_eq!(scratch_rows_for(Some(11264), None), 512);
         assert_eq!(scratch_rows_for(Some(15360), None), 2048);
         assert_eq!(scratch_rows_for(Some(11264), Some("2048")), 2048);

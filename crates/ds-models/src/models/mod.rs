@@ -144,6 +144,37 @@ pub fn fitq2_vision_shard(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// FITQ 2.0 Muse의 텍스트 상주 VRAM 가중치 추정(바이트): 샤드 합 − 비전 샤드 − (exact BF16 head면) 호스트 임베딩.
+/// 24 GB 기동 전에 프리필 행·Near KV 기본값을 정하는 데 쓴다.
+pub fn fitq2_muse_resident_bytes(dir: &Path) -> Option<u64> {
+    let raw = std::fs::read(dir.join("fitq_manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let meta = v.get("meta")?;
+    let total: u64 = meta
+        .get("shards")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.get("bytes").and_then(serde_json::Value::as_u64))
+        .sum();
+    let vision = fitq2_vision_shard(dir)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    let tensors = v.get("tensors")?.as_object()?;
+    let exact_bf16_bytes = |name: &str| -> Option<u64> {
+        let t = tensors.get(name)?;
+        (t.get("kind")?.as_str()? == "exact" && t.get("dtype")?.as_str()? == "BF16").then(|| {
+            t.get("shape")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, |s| s.iter().filter_map(serde_json::Value::as_u64).product::<u64>() * 2)
+        })
+    };
+    let names = meta.get("names")?;
+    let head = names.get("head")?.as_str()?;
+    let embed = names.get("embedding")?.as_str()?;
+    let host_embed = exact_bf16_bytes(head).map_or(0, |_| exact_bf16_bytes(embed).unwrap_or(0));
+    Some(total.saturating_sub(vision).saturating_sub(host_embed))
+}
+
 /// FITQ 2.0 `fitq_manifest.json`의 `Fitq2Manifest::model_type()`으로 아키텍처를 판별한다.
 pub fn detect_model_kind_from_fitq2_manifest(path: &Path) -> Option<ModelKind> {
     let dir = resolve_fitq2_dir(path)?;
@@ -419,6 +450,32 @@ mod format_detect_tests {
             fitq2_vision_shard(&dir),
             Some(dir.join("model-00002-of-00002.safetensors"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fitq2_muse_resident_bytes_excludes_vision_and_host_embed() {
+        let dir = make_temp_dir("resident");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "format": "FITQ", "version": 2,
+            "meta": {
+                "names": {"embedding": "model.language_model.embed_tokens.weight", "head": "lm_head.weight"},
+                "shards": [
+                    {"file": "a.safetensors", "bytes": 1000},
+                    {"file": "b.safetensors", "bytes": 300}
+                ]
+            },
+            "tensors": {
+                "model.language_model.embed_tokens.weight": {"kind": "exact", "dtype": "BF16", "shape": [10, 8], "shard": 0},
+                "lm_head.weight": {"kind": "exact", "dtype": "BF16", "shape": [10, 8], "shard": 0},
+                "model.vision_projection.weight": {"kind": "exact", "dtype": "BF16", "shape": [4], "shard": 1}
+            }
+        });
+        std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("b.safetensors"), vec![0u8; 300]).unwrap();
+        // 1000 + 300 − 비전 300 − 호스트 임베딩 10·8·2(=160) = 840
+        assert_eq!(fitq2_muse_resident_bytes(&dir), Some(840));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2455,6 +2455,36 @@ fn load_engine(
     Ok((engine, engine_tokenizer))
 }
 
+/// 24 GB에서 대형 FITQ2 Muse(텍스트 상주 > 18 GiB, 예: 6bit K6 20.1 GiB)는 기본 프리필 스크래치(4096행
+/// 1.47 GB)·Near KV 65536셀을 다 올리면 피크가 23.2 GiB를 넘으므로, 사용자 미지정 시 2048행·32768셀로 낮춘다.
+fn apply_heavy_fitq2_muse_defaults(model_path: Option<&str>) {
+    const HEAVY_RESIDENT_BYTES: u64 = 18 << 30;
+    let Some(dir) = model_path.and_then(|p| ds_models::models::resolve_fitq2_dir(Path::new(p))) else {
+        return;
+    };
+    let Some(resident) = ds_models::models::fitq2_muse_resident_bytes(&dir) else {
+        return;
+    };
+    if resident <= HEAVY_RESIDENT_BYTES || std::env::var("DS_VRAM_BUDGET_MIB").is_ok() {
+        return;
+    }
+    let max_ctx = std::env::var("DS_MAX_CONTEXT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(u32::MAX);
+    let defaults = [
+        ("DS_FITQ_PREFILL_ROWS", "2048".to_string()),
+        ("DS_KV_RESIDENT", 32_768u32.min(max_ctx).to_string()),
+    ];
+    for (key, val) in defaults {
+        if std::env::var(key).is_err() {
+            eprintln!("[fitq2-heavy] 텍스트 상주 {:.1} GiB → {key}={val}", resident as f64 / (1u64 << 30) as f64);
+            // 서버 기동 초기(다른 스레드 생성 전)에만 호출된다(gpu_profile과 같은 방식).
+            std::env::set_var(key, val);
+        }
+    }
+}
+
 const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
   --tokenizer-path (또는 DS_TOKENIZER_PATH): tokenizer.json 또는 tiktoken.model 파일/디렉토리 경로 명시
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
@@ -2492,6 +2522,7 @@ async fn main() {
         None => detect_model_kind(preview_cfg.model_path.as_deref()),
     };
     let cfg = if kind == ModelKind::Muse {
+        apply_heavy_fitq2_muse_defaults(preview_cfg.model_path.as_deref());
         let _ = ds_cuda::gpu_profile::apply_from_env();
         match resolve_config(&cli) {
             Ok(v) => v,
