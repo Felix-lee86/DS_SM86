@@ -421,6 +421,7 @@ impl<'d> TreeState<'d> {
 
 impl<'d> Qwen4Exec<'d> {
     fn ensure_tree16(&self) -> Result<(), String> {
+        if self.fq2.is_some() { return Err("FITQ2는 M=8 검증창을 사용하세요".into()); }
         if self.t16.borrow().is_none() {
             let st = TreeState::new(self)?;
             *self.t16.borrow_mut() = Some(st);

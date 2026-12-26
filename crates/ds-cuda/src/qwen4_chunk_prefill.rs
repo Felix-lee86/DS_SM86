@@ -302,7 +302,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             sg: a(f(1))?,
             sh_g: kraw,
             sh_u: vraw,
-            sh_h: a(2 * m * 512)?,
+            sh_h: a((if ex.fq2.is_some() { 4 } else { 2 }) * m * 512)?,
             y_gu: gate_rot,
             xdn: zbuf,
             xdn_h: a(2 * 8 * m * 512)?,
@@ -315,7 +315,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             nwl: a(16)?,
             sorted: a(f(8))?,
             taps: if with_taps { a(f(TAP_ROW))? } else { 0 },
-            wbuf: a(if use_cublas { 2 * 8192 * 2048 } else { 16 })?,
+            wbuf: a(if !use_cublas { 16 } else if ex.fq2.is_some() { crate::qwen4_fitq2::WBUF } else { 2 * 8192 * 2048 })?,
             f16_out: a(if use_cublas && acc16 { 2 * m * WIDE } else { 16 })?,
             sx_big: a(f(1))?,
             sx_rot: a(f(1))?,
@@ -668,10 +668,18 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
 
     // ───────────────────────────── 블록 ─────────────────────────────
 
+    fn batch(&self, m: usize) -> crate::qwen4_fitq2::Batch<'_, 'd> {
+        self.ex.batch(&self.ex.stream, m).chunk(self.b.xh_big, self.cb.as_ref(), self.b.wbuf)
+    }
+
     /// 반환: `hc_mix`가 `xh_rot(s8)+sx_rot+sumx_rot` 및 `xh_blk(f16)`을 직출력 완료했는지 여부.
     fn hc_mix(&self, hc: &crate::qwen4_weights::Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize, want_rot_i8: bool, want_blk_f32: bool) -> Result<bool, String> {
         let b = &self.b;
         let st = &self.ex.stream;
+        if self.ex.fq2.is_some() {
+            self.batch(m).hc(hc, pend, inj_out, tap, [b.res, b.xn, b.lo, b.lo2, b.gate_rot, b.blk_in])?;
+            return Ok(false);
+        }
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, injw, sg, xn) = (b.res, hc.hc_norm.ptr, hc.block_inject.ptr, hc.down.sign_in, b.xn);
         let xl_big = if self.hl & 2 != 0 { b.xl_big } else { 0 };
@@ -770,13 +778,21 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
-        let sx = if pre_quant {
-            b.sx_rot
+        let (dq, dz) = if ex.fq2.is_some() {
+            let batch = self.batch(m);
+            batch.dense(b.blk_in, &g.in_proj_qkv, b.qkv, true)?;
+            batch.dense(b.blk_in, &g.in_proj_z, b.zbuf, true)?;
+            (None, None)
         } else {
-            self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?
+            let sx = if pre_quant {
+                b.sx_rot
+            } else {
+                self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?
+            };
+            let dq = self.gemm_lin_defer(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
+            let dz = self.gemm_lin_defer(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
+            (dq, dz)
         };
-        let dq = self.gemm_lin_defer(&g.in_proj_qkv, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qkv, m)?;
-        let dz = self.gemm_lin_defer(&g.in_proj_z, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.zbuf, m)?;
         if !pre_quant {
             self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
         }
@@ -819,6 +835,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             unsafe { self.pf.launch("pf_gdn_rec", [32, 1, 1], 256, 0, st, &mut p)? };
         }
         let (z, nw) = (b.zbuf, g.norm.ptr);
+        if ex.fq2.is_some() {
+            let gt = b.gated;
+            let mut p = kargs![o, z, nw, gt];
+            unsafe { self.pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, st, &mut p)? };
+            self.batch(m).dense(gt, &g.out_proj, b.mixer_rot, true)?;
+            return Ok(g.out_proj.out_signs);
+        }
         let sx = if self.i8 && self.i8_mask & 2 != 0 && self.stop.get().is_none() {
             self.tick("gdn_rec")?;
             let (sg, xq, sx_, sq) = (g.out_proj.sign_in, b.xh_big, b.sx_big, b.sumx_big);
@@ -844,17 +867,24 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
         let ctx = ex.cfg.max_ctx;
-        let sx = if pre_quant {
-            b.sx_rot
+        if ex.fq2.is_some() {
+            let batch = self.batch(m);
+            batch.dense(b.blk_in, &a.q_proj, b.qrot, true)?;
+            batch.dense(b.blk_in, a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, b.kraw, false)?;
+            batch.dense(b.blk_in, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?, b.vraw, false)?;
         } else {
-            self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?
-        };
-        self.gemm_lin(&a.q_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qrot, m)?;
-        if !pre_quant {
-            self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
+            let sx = if pre_quant {
+                b.sx_rot
+            } else {
+                self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, D, m, 2, 2)?
+            };
+            self.gemm_lin(&a.q_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, b.qrot, m)?;
+            if !pre_quant {
+                self.cvt(b.blk_in, b.xh_blk, b.xl_blk, 0, D, m, 1)?;
+            }
+            self.gemm_bf(&a.k_proj, b.xh_blk, b.xl_blk, b.kraw, m)?;
+            self.gemm_bf(&a.v_proj, b.xh_blk, b.xl_blk, b.vraw, m)?;
         }
-        self.gemm_bf(&a.k_proj, b.xh_blk, b.xl_blk, b.kraw, m)?;
-        self.gemm_bf(&a.v_proj, b.xh_blk, b.xl_blk, b.vraw, m)?;
         self.tick("attn_proj")?;
         let (qr, qo, kr, vr, qn, kn, meta) = (b.qrot, a.q_proj.out_signs, b.kraw, b.vraw, a.q_norm.ptr, a.k_norm.ptr, b.meta);
         let (qb, gb) = (b.qbuf, b.gbuf);
@@ -874,7 +904,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let sel = b.sel;
         if let Some(qs) = ex.qsa.as_ref() {
             // 인덱서: 투영 → q(RMSNorm+RoPE)/원시 키(8192행 링) → 블록 키 → (희소 구간이 있으면) 점수·top-512
-            self.gemm_bf(&a.index_qk_proj, b.xh_blk, b.xl_blk, b.idx_proj, m)?;
+            if let Some(l) = &a.index_qk_proj.quant {
+                self.batch(m).dense(b.blk_in, l, b.idx_proj, false)?;
+            } else {
+                self.gemm_bf(&a.index_qk_proj, b.xh_blk, b.xl_blk, b.idx_proj, m)?;
+            }
             let (ip, iqn, qi, ik) = (
                 b.idx_proj,
                 a.index_q_layernorm.ptr,
@@ -931,6 +965,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             }
         }
         self.tick("attn_core")?;
+        if ex.fq2.is_some() {
+            self.batch(m).dense(b.attn_out, &a.o_proj, b.mixer_rot, true)?;
+            return Ok(a.o_proj.out_signs);
+        }
         let sx = if self.i8 && self.i8_mask & 2 != 0 && self.stop.get().is_none() {
             let (ao, sg, xq, sx_, sq) = (b.attn_out, a.o_proj.sign_in, b.xh_big, b.sx_big, b.sumx_big);
             let mut p = kargs![ao, sg, xq, sx_, sq];
@@ -1003,6 +1041,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             unsafe { self.pf.launch("pf_moe_plan", [1, 1, 1], 256, 0, st, &mut p)? };
             let mut p = kargs![ids, off, cur, sorted, ns];
             unsafe { self.pf.launch("pf_moe_scatter", [(8 * m).div_ceil(256) as u32, 1, 1], 256, 0, st, &mut p)? };
+            if self.ex.fq2.is_some() {
+                let batch = self.batch(m);
+                batch.shared(mlp, x, b.sh_g, b.sh_u, b.sh_h, b.y_sh)?;
+                batch.grouped(wl, nwl, sorted).routed(mlp, x, ids, b.y_gu, b.y_dn)?;
+                let (ydn, dos, ysh, bo) = (b.y_dn, mlp.down.out_signs_table(), b.y_sh, b.blk_moe);
+                let mut p = kargs![ydn, ids, tw, dos, ysh, sg, bo];
+                return unsafe { self.ex.fit.launch("qwen4_moe_down_reduce_f32", [16, m as u32, 1], 256, 0, st, &mut p) };
+            }
         }
         self.tick("route")?;
         // 공유 전문가
@@ -1061,11 +1107,17 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         if p.key_proj.sign_in != p.value_proj.sign_in {
             return Err("PLE key/value sign_in이 다르다".into());
         }
-        self.rot_in2048(b.ple_in, p.key_proj.sign_in, b.xrot, PLE_DIM, m)?;
-        let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2, 2)?;
         let (key_rot, val_rot, gs) = (b.gate_rot, b.mixer_rot, b.xr);
-        self.gemm_lin(&p.key_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, key_rot, m)?;
-        self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
+        if ex.fq2.is_some() {
+            let batch = self.batch(m);
+            batch.dense(b.ple_in, &p.key_proj, key_rot, true)?;
+            batch.dense(b.ple_in, &p.value_proj, val_rot, true)?;
+        } else {
+            self.rot_in2048(b.ple_in, p.key_proj.sign_in, b.xrot, PLE_DIM, m)?;
+            let sx = self.act(b.xrot, b.xh_rot, b.xl_rot, b.sumx_rot, b.sx_rot, PLE_DIM, m, 2, 2)?;
+            self.gemm_lin(&p.key_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, key_rot, m)?;
+            self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
+        }
         let (ko, vo) = (p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.b.ple_hist);
         let nsb = m.div_ceil(PLE_SUB);

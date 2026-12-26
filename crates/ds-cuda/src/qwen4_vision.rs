@@ -5,6 +5,8 @@
 //! 빌려 레이어별 On-Demand GPU 스트리밍(27층 ViT + 2×2 PatchMerger → `2048`차원 임베딩)을 수행한다.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use ds_core::fitq2_pack::{Fitq2Pack, Fitq2Storage, FqCode};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -52,6 +54,7 @@ struct Int8RowSpec {
     cols: usize,
     scale: FileSpan,
     u8_data: FileSpan,
+    fq6: Option<(FileSpan, u32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +114,7 @@ impl Qwen4VisionIndex {
             let sc = parts.get("scale").and_then(|v| v.as_array()).ok_or_else(|| format!("{name}.scale 없음"))?;
             let u8p = parts.get("u8").and_then(|v| v.as_array()).ok_or_else(|| format!("{name}.u8 없음"))?;
             Ok(Int8RowSpec {
+                fq6: None,
                 rows,
                 cols,
                 scale: FileSpan {
@@ -124,6 +128,11 @@ impl Qwen4VisionIndex {
             })
         };
 
+        Self::build(fitq_path, get_exact, get_i8)
+    }
+
+    fn build(fitq_path: &Path, get_exact: impl Fn(&str) -> Result<FileSpan, String>,
+        get_i8: impl Fn(&str) -> Result<Int8RowSpec, String>) -> Result<Option<Self>, String> {
         let mut blocks = Vec::with_capacity(Q4V_DEPTH);
         for l in 0..Q4V_DEPTH {
             let p = format!("model.visual.blocks.{l}");
@@ -247,18 +256,23 @@ pub fn qwen4_extract_patches(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>
 
 /// 공식 `fast_pos_embed_interpolate` (48×48 양선형 보간 → `(mh, mw, 2, 2)` 순열, `[S, 1152]` f32).
 fn compute_pos_embed_host(
-    file: &mut File,
+    file: Option<&mut File>,
+    fp16: Option<&[u8]>,
     spec: &Int8RowSpec,
     grid_h: usize,
     grid_w: usize,
 ) -> Result<Vec<f32>, String> {
-    let mut sc_bytes = vec![0u8; spec.scale.len];
-    let mut u8_bytes = vec![0u8; spec.u8_data.len];
-    file.seek(SeekFrom::Start(spec.scale.abs_off)).map_err(|e| format!("pos_embed scale seek: {e}"))?;
-    file.read_exact(&mut sc_bytes).map_err(|e| format!("pos_embed scale read: {e}"))?;
-    file.seek(SeekFrom::Start(spec.u8_data.abs_off)).map_err(|e| format!("pos_embed u8 seek: {e}"))?;
-    file.read_exact(&mut u8_bytes).map_err(|e| format!("pos_embed u8 read: {e}"))?;
+    let mut sc_bytes = Vec::new();
+    let mut u8_bytes = Vec::new();
+    if let Some(file) = file {
+        sc_bytes.resize(spec.scale.len, 0);
+        u8_bytes.resize(spec.u8_data.len, 0);
+        file.seek(SeekFrom::Start(spec.scale.abs_off)).map_err(|e| format!("pos_embed scale seek: {e}"))?;
+        file.read_exact(&mut sc_bytes).map_err(|e| format!("pos_embed scale read: {e}"))?;
+        file.seek(SeekFrom::Start(spec.u8_data.abs_off)).map_err(|e| format!("pos_embed u8 seek: {e}"))?;
+        file.read_exact(&mut u8_bytes).map_err(|e| format!("pos_embed u8 read: {e}"))?;
 
+    }
     // 필요한 행만 디코드(캐시)
     let mut row_cache: HashMap<usize, Vec<f32>> = HashMap::new();
     let side = Q4V_POS_SIDE;
@@ -292,6 +306,11 @@ fn compute_pos_embed_host(
                     let dst = &mut out[p_idx * Q4V_HIDDEN..(p_idx + 1) * Q4V_HIDDEN];
                     for (id, wt) in ids.into_iter().zip(ws) {
                         let r = row_cache.entry(id).or_insert_with(|| {
+                            if let Some(data) = fp16 {
+                                let off = id * spec.cols * 2;
+                                return data[off..off + spec.cols * 2].chunks_exact(2)
+                                    .map(|v| crate::ops_ref::f16_to_f32(u16::from_le_bytes([v[0],v[1]]))).collect();
+                            }
                             let mut row = vec![0.0f32; spec.cols];
                             let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes([
                                 sc_bytes[2 * id],
@@ -383,6 +402,14 @@ pub struct Qwen4VisionExec<'d> {
     drv: &'d CudaDriver,
     k: KMod<'d>,
     index: Qwen4VisionIndex,
+    v2: Option<VisionV2<'d>>,
+}
+
+struct VisionV2<'d> {
+    pack: Arc<Fitq2Pack>,
+    // v2의 FileSpan.abs_off는 단일 파일 오프셋 대신 mmap 파트 색인이다.
+    parts: Vec<(String, &'static str)>,
+    k: KMod<'d>,
 }
 
 impl<'d> Qwen4VisionExec<'d> {
@@ -392,7 +419,97 @@ impl<'d> Qwen4VisionExec<'d> {
             return Ok(None);
         };
         let k = KMod::load(drv, QWEN4_VISION_STEM)?;
-        Ok(Some(Self { drv, k, index }))
+        Ok(Some(Self { drv, k, index, v2: None }))
+    }
+
+    pub fn new_v2(drv: &'d CudaDriver, pack: Arc<Fitq2Pack>) -> Result<Option<Self>, String> {
+        if !pack.manifest().tensors.values().any(|t| t.role == "vision") {
+            return Ok(None);
+        }
+        let parts = std::cell::RefCell::new(Vec::new());
+        let span = |name: &str, part: &'static str| -> Result<FileSpan, String> {
+            let len = pack.part_bytes(name, part).map_err(|e| e.to_string())?.len();
+            let mut refs = parts.borrow_mut();
+            let abs_off = refs.len() as u64;
+            refs.push((name.to_owned(), part));
+            Ok(FileSpan { abs_off, len })
+        };
+        let exact = |name: &str| {
+            let spec = pack.tensor(name).ok_or_else(|| format!("{name} 누락"))?;
+            if !matches!(&spec.storage, Fitq2Storage::Exact { dtype } if dtype == "BF16") {
+                return Err(format!("{name}: 비전 BF16 계약 위반"));
+            }
+            let s = span(name, "data")?;
+            let expected = if name.ends_with("patch_embed.proj.weight") {
+                1152 * 1536
+            } else if name.ends_with("attn.qkv.bias") {
+                3456
+            } else if name.ends_with("merger.linear_fc1.bias") {
+                4608
+            } else if name.ends_with("merger.linear_fc2.bias") {
+                2048
+            } else if name.ends_with("mlp.linear_fc1.bias") {
+                4304
+            } else {
+                1152
+            };
+            if s.len != 2 * expected {
+                return Err(format!("{name}: 비전 텐서 크기 불일치"));
+            }
+            Ok(s)
+        };
+        let linear = |name: &str| {
+            let spec = pack.tensor(name).ok_or_else(|| format!("{name} 누락"))?;
+            let Fitq2Storage::Packed {
+                code: FqCode::Fq6,
+                unit,
+                rot_in,
+                rot_out: 1,
+                sign_in: Some(sign),
+                ..
+            } = &spec.storage
+            else {
+                return Err(format!("{name}: 비전 fq6 계약 위반"));
+            };
+            let (rows, cols) = if name.ends_with("pos_embed.weight") {
+                (2304, 1152)
+            } else if name.ends_with("attn.qkv.weight") {
+                (3456, 1152)
+            } else if name.ends_with("mlp.linear_fc1.weight") {
+                (4304, 1152)
+            } else if name.ends_with("mlp.linear_fc2.weight") {
+                (1152, 4304)
+            } else if name.ends_with("merger.linear_fc1.weight") {
+                (4608, 4608)
+            } else if name.ends_with("merger.linear_fc2.weight") {
+                (2048, 4608)
+            } else {
+                (1152, 1152)
+            };
+            if spec.shape != [rows as u64, cols as u64] || *rot_in != if cols == 4304 { 16 } else { 128 } {
+                return Err(format!("{name}: 비전 차원/회전 불일치"));
+            }
+            Ok(Int8RowSpec {
+                rows,
+                cols,
+                scale: span(name, "s_row")?,
+                u8_data: span(name, "streams")?,
+                fq6: Some((span(sign, "bits")?, *rot_in as u32, *unit)),
+            })
+        };
+        let index = Qwen4VisionIndex::build(pack.dir(), exact, linear)?.ok_or("비전 인덱스 누락")?;
+        let k = KMod::load(drv, QWEN4_VISION_STEM)?;
+        let v2 = VisionV2 {
+            pack,
+            parts: parts.into_inner(),
+            k: KMod::load(drv, "fitq2_sm86")?,
+        };
+        Ok(Some(Self {
+            drv,
+            k,
+            index,
+            v2: Some(v2),
+        }))
     }
 
     /// 이미지 1장(32배수 RGB)을 Zero-VRAM 스트리밍으로 인코딩 → `(llm_tokens_h, llm_tokens_w, embeds[N*2048])`.
@@ -415,10 +532,9 @@ impl<'d> Qwen4VisionExec<'d> {
                 max_toks
             ));
         }
-        let mut file = File::open(&self.index.fitq_path)
-            .map_err(|e| format!("비전 fitq 열기 실패: {e}"))?;
-
-        let pos_emb = compute_pos_embed_host(&mut file, &self.index.pos_embed, grid_h, grid_w)?;
+        let mut file = if self.v2.is_some() { None } else {
+            Some(File::open(&self.index.fitq_path).map_err(|e| format!("비전 fitq 열기 실패: {e}"))?)
+        };
         let (cos_h, sin_h) = compute_vision_rope_host(grid_h, grid_w);
 
         // ── 활성화 스크래치 슬라이싱 (256B 정렬, 추가 VRAM 0 B) ──
@@ -454,12 +570,19 @@ impl<'d> Qwen4VisionExec<'d> {
         };
         let wf16_d = alloc_w(Q4V_MERGER_IN * Q4V_MERGER_IN * 2)?; // 40.5 MiB (최대 [4608,4608] f16)
         let wu8_d = alloc_w(Q4V_MERGER_IN * Q4V_MERGER_IN)?; // 20.25 MiB (최대 [4608,4608] u8)
-        let wsc_d = alloc_w(Q4V_MERGER_IN * 2)?; // 9 KiB
+        let wsc_d = alloc_w(Q4V_MERGER_IN * 4)?;
+        let sign_d = alloc_w(Q4V_MERGER_IN / 8)?;
         let wb1_d = alloc_w(Q4V_MERGER_IN * 2)?; // 9 KiB (bias / norm_w)
         let wb2_d = alloc_w(Q4V_MERGER_IN * 2)?; // 9 KiB (norm_b)
 
         let mut hbuf: Vec<u8> = Vec::with_capacity(Q4V_MERGER_IN * Q4V_MERGER_IN);
-        let read_to_gpu = |f: &mut File, span: FileSpan, dst: u64, buf: &mut Vec<u8>| -> Result<(), String> {
+        let read_to_gpu = |f: &mut Option<File>, span: FileSpan, dst: u64, buf: &mut Vec<u8>| -> Result<(), String> {
+            if let Some(src) = &self.v2 {
+                let (name, part) = &src.parts[span.abs_off as usize];
+                let data = src.pack.part_bytes(name,part).map_err(|e|e.to_string())?;
+                return self.drv.memcpy_h2d_async_at(dst,data,stream).map_err(|e|e.to_string());
+            }
+            let f = f.as_mut().ok_or("비전 파일 없음")?;
             buf.resize(span.len, 0);
             f.seek(SeekFrom::Start(span.abs_off)).map_err(|e| format!("vision seek: {e}"))?;
             f.read_exact(buf).map_err(|e| format!("vision read: {e}"))?;
@@ -469,13 +592,35 @@ impl<'d> Qwen4VisionExec<'d> {
             stream.synchronize().map_err(|e| format!("vision sync: {e}"))
         };
 
-        let load_int8_as_f16 = |f: &mut File, spec: Int8RowSpec, buf: &mut Vec<u8>| -> Result<(), String> {
+        let load_linear_as_f16 = |f: &mut Option<File>, spec: Int8RowSpec, buf: &mut Vec<u8>| -> Result<(), String> {
             read_to_gpu(f, spec.scale, wsc_d, buf)?;
+            if let Some((sign,rot,unit)) = spec.fq6 {
+                let km = &self.v2.as_ref().ok_or("비전 FITQ2 누락")?.k;
+                read_to_gpu(f, sign, sign_d, buf)?;
+                // FP16 목적지를 압축 스트림의 임시 저장소로 먼저 사용한다.
+                read_to_gpu(f, spec.u8_data, wf16_d, buf)?;
+                let (n,k,id) = (spec.rows as u32, spec.cols as u32, FqCode::Fq6.code_id());
+                let mut p = kargs![wf16_d,wu8_d,n,k,id];
+                unsafe { km.launch("fitq2_unpack_s8_kernel",[n.div_ceil(64),k.div_ceil(32),1],128,0,stream,&mut p)? };
+                let mut p = kargs![wu8_d,wsc_d,sign_d,wf16_d,k,rot,unit];
+                return unsafe { km.launch("fitq2_q4_vision_f16_kernel",[k.div_ceil(128),n,1],32,0,stream,&mut p) };
+            }
             read_to_gpu(f, spec.u8_data, wu8_d, buf)?;
             let (n, k) = (spec.rows as i32, spec.cols as i32);
             let mut p = kargs![wu8_d, wsc_d, wf16_d, n, k];
             let gx = (spec.rows * spec.cols).div_ceil(256) as u32;
             unsafe { self.k.launch("q4v_dequant_int8row_f16", [gx, 1, 1], 256, 0, stream, &mut p) }
+        };
+
+        let pos = &self.index.pos_embed;
+        let pos_emb = if self.v2.is_some() {
+            load_linear_as_f16(&mut file, *pos, &mut hbuf)?;
+            hbuf.resize(pos.rows * pos.cols * 2, 0);
+            self.drv.memcpy_d2h_async_at(&mut hbuf,wf16_d,stream).map_err(|e|e.to_string())?;
+            stream.synchronize().map_err(|e|e.to_string())?;
+            compute_pos_embed_host(None, Some(&hbuf), pos, grid_h, grid_w)?
+        } else {
+            compute_pos_embed_host(file.as_mut(), None, pos, grid_h, grid_w)?
         };
 
         let f32_bytes = |sl: &[f32]| -> &[u8] {
@@ -515,7 +660,7 @@ impl<'d> Qwen4VisionExec<'d> {
             unsafe { self.k.launch("q4v_layernorm_f16", [s as u32, 1, 1], 256, 0, stream, &mut p)? };
 
             // (b) QKV GEMM → tmp_f32_d [S, 3456]
-            load_int8_as_f16(&mut file, blk.qkv_w, &mut hbuf)?;
+            load_linear_as_f16(&mut file, blk.qkv_w, &mut hbuf)?;
             unsafe { cb.gemm_f16_nt(s, Q4V_HIDDEN * 3, Q4V_HIDDEN, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
 
             // (c) QKV bias + 2D RoPE → Q, K, V [16, S, 72] f16
@@ -528,7 +673,7 @@ impl<'d> Qwen4VisionExec<'d> {
             unsafe { self.k.launch("q4v_attn_hd72_f16", [Q4V_HEADS as u32, s as u32, 1], 128, 0, stream, &mut p)? };
 
             // (e) Attn proj → tmp_f32_d [S, 1152], hidden += tmp + proj_b
-            load_int8_as_f16(&mut file, blk.proj_w, &mut hbuf)?;
+            load_linear_as_f16(&mut file, blk.proj_w, &mut hbuf)?;
             unsafe { cb.gemm_f16_nt(s, Q4V_HIDDEN, Q4V_HIDDEN, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
             read_to_gpu(&mut file, blk.proj_b, wb1_d, &mut hbuf)?;
             let one = 1i32;
@@ -542,7 +687,7 @@ impl<'d> Qwen4VisionExec<'d> {
             unsafe { self.k.launch("q4v_layernorm_f16", [s as u32, 1, 1], 256, 0, stream, &mut p)? };
 
             // (g) MLP fc1 → tmp_f32_d [S, 4304] → bias + gelu_pytorch_tanh → norm_f16_d [S, 4304]
-            load_int8_as_f16(&mut file, blk.fc1_w, &mut hbuf)?;
+            load_linear_as_f16(&mut file, blk.fc1_w, &mut hbuf)?;
             unsafe { cb.gemm_f16_nt(s, Q4V_INTER, Q4V_HIDDEN, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
             read_to_gpu(&mut file, blk.fc1_b, wb1_d, &mut hbuf)?;
             let (inter_i, mode_tanh) = (Q4V_INTER as i32, 0i32);
@@ -550,7 +695,7 @@ impl<'d> Qwen4VisionExec<'d> {
             unsafe { self.k.launch("q4v_bias_gelu_f16", [(s * Q4V_INTER).div_ceil(256) as u32, 1, 1], 256, 0, stream, &mut p)? };
 
             // (h) MLP fc2 → tmp_f32_d [S, 1152], hidden += tmp + fc2_b
-            load_int8_as_f16(&mut file, blk.fc2_w, &mut hbuf)?;
+            load_linear_as_f16(&mut file, blk.fc2_w, &mut hbuf)?;
             unsafe { cb.gemm_f16_nt(s, Q4V_HIDDEN, Q4V_INTER, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
             read_to_gpu(&mut file, blk.fc2_b, wb1_d, &mut hbuf)?;
             let mut p = kargs![hidden_d, tmp_f32_d, wb1_d, si, di, one];
@@ -564,14 +709,14 @@ impl<'d> Qwen4VisionExec<'d> {
         unsafe { self.k.launch("q4v_layernorm_f16", [s as u32, 1, 1], 256, 0, stream, &mut p)? };
 
         let sm = s / 4; // 머지된 LLM 이미지 토큰 수
-        load_int8_as_f16(&mut file, self.index.merger_fc1_w, &mut hbuf)?;
+        load_linear_as_f16(&mut file, self.index.merger_fc1_w, &mut hbuf)?;
         unsafe { cb.gemm_f16_nt(sm, Q4V_MERGER_IN, Q4V_MERGER_IN, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
         read_to_gpu(&mut file, self.index.merger_fc1_b, wb1_d, &mut hbuf)?;
         let (smi, mi_i, mode_erf) = (sm as i32, Q4V_MERGER_IN as i32, 1i32);
         let mut p = kargs![tmp_f32_d, wb1_d, norm_f16_d, smi, mi_i, mode_erf];
         unsafe { self.k.launch("q4v_bias_gelu_f16", [(sm * Q4V_MERGER_IN).div_ceil(256) as u32, 1, 1], 256, 0, stream, &mut p)? };
 
-        load_int8_as_f16(&mut file, self.index.merger_fc2_w, &mut hbuf)?;
+        load_linear_as_f16(&mut file, self.index.merger_fc2_w, &mut hbuf)?;
         unsafe { cb.gemm_f16_nt(sm, Q4V_OUT_DIM, Q4V_MERGER_IN, norm_f16_d, wf16_d, tmp_f32_d, 0.0, stream.handle())? };
         read_to_gpu(&mut file, self.index.merger_fc2_b, wb1_d, &mut hbuf)?;
         let (out_i, zero) = (Q4V_OUT_DIM as i32, 0i32);

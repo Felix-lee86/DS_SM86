@@ -321,12 +321,25 @@ impl Qwen4GpuRuntime {
             .mem_get_info()
             .ok()
             .map(|(free, _total)| free / (1024 * 1024));
+        let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
+        let cx_addr = cx as usize;
+        let t0 = Instant::now();
+        let weights: &'static Qwen4Weights<'static> = Box::leak(Box::new(
+            Qwen4Weights::load(drv, &dir).map_err(|e| format!("Qwen4 가중치 적재 실패: {e}"))?,
+        ));
+        let free_mib = if weights.fitq_version == 2 {
+            let budget = std::env::var("DS_VRAM_BUDGET_MIB").ok()
+                .and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0);
+            free_mib.map(|f| f.min(budget.unwrap_or(f))).or(budget)
+        } else { free_mib };
         let ctx_env = std::env::var("DS_QWEN4_CTX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0);
         let ctx = match ctx_env {
             Some(v) => v,
+            None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776),
+                weights.stats.resident_bytes + weights.stats.extra_bytes, ctx_request, kv_fp16),
             None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
         };
         if ctx_env.is_none() {
@@ -337,13 +350,6 @@ impl Qwen4GpuRuntime {
                 );
             }
         }
-        let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
-        let cx_addr = cx as usize;
-
-        let t0 = Instant::now();
-        let weights: &'static Qwen4Weights<'static> = Box::leak(Box::new(
-            Qwen4Weights::load(drv, &dir).map_err(|e| format!("Qwen4 가중치 적재 실패: {e}"))?,
-        ));
         let ko_gate_loaded = weights.ko_gate.is_some();
         let alpha_env = ko_gate_alpha_from(std::env::var("DS_KO_GATE_ALPHA").ok().as_deref())
             .map_err(|e| e.to_string())?;
@@ -415,7 +421,7 @@ impl Qwen4GpuRuntime {
         let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
-        let use_tree = env_flag("DS_QWEN4_TREE");
+        let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE");
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
@@ -449,7 +455,11 @@ impl Qwen4GpuRuntime {
         let fitq_file = dir.join("model.fitq");
         let (vision, vision_max_tokens) = match chunk.and_then(|cp| cp.cublas().map(|_| cp.vision_scratch_pool())) {
             Some(pool) if pool.max_image_tokens() >= 64 => {
-                match Qwen4VisionExec::new(drv, &fitq_file) {
+                let vision = match &weights.fitq2_pack {
+                    Some(pack) => Qwen4VisionExec::new_v2(drv, pack.clone()),
+                    None => Qwen4VisionExec::new(drv, &fitq_file),
+                };
+                match vision {
                     Ok(Some(v)) => {
                         let req_max = env_usize("DS_VISION_MAX_TOKENS", 1024).min(4096);
                         let cap = req_max.min(pool.max_image_tokens()).max(64);
@@ -1793,6 +1803,19 @@ fn sparse_from_topk(
     filtered_probs_sparse(&row.cands, cfg, total)
 }
 
+// 10개 전역 어텐션층의 K/V, 2×16 FP32 스케일, QSA 4토큰당 128 FP16 블록 키.
+// 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
+fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
+    let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 128 + 64);
+    let reserve = if free_mib >= 21500 && !fp16 { 3200 } else { 2400 };
+    let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
+    let cap = [1048576, 524288, 262144, 131072, 65536, 32768, 16384]
+        .into_iter()
+        .find(|&n| n <= capacity)
+        .unwrap_or(8192);
+    requested.min(cap as usize).max(1)
+}
+
 /// 가용 VRAM(`free_mib`)과 KV dtype에 따른 Qwen4 자동 컨텍스트 결정(`DS_QWEN4_CTX` 미지정 시).
 ///
 /// - Linux 헤드리스 24GB(`free >= 22,500 MiB`): INT8 KV `512K`, FP16 KV `256K`
@@ -1902,7 +1925,7 @@ fn normalize_model_dir(path: &Path) -> Result<PathBuf, String> {
     if path.is_file() {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let parent = path.parent().unwrap_or(Path::new("."));
-        if name.eq_ignore_ascii_case("model.fitq") {
+        if name.eq_ignore_ascii_case("model.fitq") || name == "fitq_manifest.json" {
             return Ok(parent.to_path_buf());
         }
         if parent.join("model.fitq").is_file() {
@@ -1934,4 +1957,185 @@ fn normalize_drafter_dir(path: &Path) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     Err(format!("Qwen4 드래프터 경로가 없습니다: {}", path.display()))
+}
+
+#[cfg(test)]
+mod fitq2_tests {
+    use super::*;
+    use ds_core::{ChatMessage, Qwen4ChatOptions, ReasoningEffort, Tokenizer};
+
+    #[test]
+    fn fitq2_auto_budget() {
+        for (mib, weight, expected) in [(11776, 7540, 131072), (16384, 11000, 131072), (24000, 7540, 1048576)] {
+            assert_eq!(fitq2_ctx(mib, weight << 20, 1048576, false), expected);
+        }
+        assert_eq!(fitq2_ctx(11776, 7540 << 20, 4096, false), 4096);
+    }
+
+    // 전용 프로세스에서 실행. 실제 가중치/토크나이저 경로 및 GPU 잠금은 호출자가 지정한다.
+    #[test]
+    #[ignore = "Qwen4 실모델 및 CUDA GPU 필요"]
+    fn qwen4_live() -> Result<(), String> {
+        let path = PathBuf::from(std::env::var_os("Q4_MODEL").unwrap());
+        let draft = std::env::var_os("Q4_DRAFT").map(PathBuf::from);
+        let tokenizer = Tokenizer::from_file(std::env::var_os("Q4_TOKENIZER").unwrap()).map_err(|e| e.to_string())?;
+        let mut rt = Qwen4GpuRuntime::open(&path, draft.as_deref(), 1048576)?;
+        assert_eq!(
+            rt.spec_decode(),
+            draft.is_some() && qwen4_spec_decode_enabled_from(std::env::var("DS_SPEC_DECODE").ok().as_deref())
+        );
+        let st = &rt.weights.stats;
+        assert!(st.unclaimed.is_empty(), "{:?}", st.unclaimed);
+        eprintln!(
+            "실측 pid={} 본체={:.2} MiB 부가={:.2} MiB 호스트={} 테이블={} ctx={} spec={} 상태={:.2} MiB",
+            std::process::id(),
+            st.resident_bytes as f64 / 1048576.,
+            st.extra_bytes as f64 / 1048576.,
+            st.host_table_bytes,
+            st.host_tables,
+            rt.ctx,
+            rt.spec_decode(),
+            rt.state_bytes() as f64 / 1048576.
+        );
+        let cfg = SamplerConfig {
+            temperature: 0.,
+            ..Default::default()
+        };
+        let mut sampler = CoreSampler::new(cfg);
+        let opts = Qwen4ChatOptions {
+            reasoning_effort: Some(ReasoningEffort::None),
+            ..Default::default()
+        };
+        let length = env_usize("Q4_OUTPUT", 32);
+        // 최초 CUDA 그래프 캡처·모듈 지연 로드 시간을 제외한다.
+        let warm = tokenizer.encode("1 + 1 =").map_err(|e| e.to_string())?;
+        rt.begin_request(&warm, &cfg, Default::default(), &mut sampler)?;
+        for _ in 0..3 {
+            rt.step_decode(&mut sampler)?;
+        }
+        rt.end_request();
+        for (i, q) in [
+            "대한민국의 수도는 어디인가요? 한 문장으로 답하세요.",
+            "What is the capital of France? Answer in one sentence.",
+            "Write a Python function that adds two numbers. Only output code.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let prompt = ds_core::render_qwen4_chat(&[ChatMessage::user(*q)], &[], &opts).map_err(|e| e.to_string())?;
+            let ids = tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
+            rt.begin_request(&ids, &cfg, Default::default(), &mut sampler)?;
+            let mut out = Vec::new();
+            let mut proposed = 0;
+            let start = Instant::now();
+            while out.len() < length {
+                let win = rt.step_decode(&mut sampler)?;
+                proposed += win.proposed_draft_tokens;
+                assert!(!win.tokens.is_empty());
+                out.extend(win.tokens);
+                if let Some(eos) = out.iter().position(|&t| matches!(t, 248044 | 248046)) {
+                    out.truncate(eos + 1);
+                    break;
+                }
+            }
+            rt.exec.synchronize()?;
+            let secs = start.elapsed().as_secs_f64();
+            assert_eq!(proposed > 0, rt.spec_decode());
+            eprintln!(
+                "생성 {i} n={} sec={secs:.6} tok/s={:.2} 제안={proposed}",
+                out.len(),
+                out.len() as f64 / secs
+            );
+            out.truncate(length);
+            eprintln!("ID{i} {out:?}");
+            let end = out
+                .iter()
+                .position(|&t| t == 248046 || t == 248044)
+                .unwrap_or(out.len());
+            let text = tokenizer.decode(&out[..end], true).map_err(|e| e.to_string())?;
+            eprintln!("출력{i} {text:?}");
+            assert!(!text.is_empty() && !text.contains('�'));
+            rt.end_request();
+        }
+        let requested = env_usize("Q4_PREFILL", 0);
+        let mut sizes = vec![2048, 16384];
+        if requested > 16384 {
+            sizes.push(requested);
+        }
+        for n in sizes {
+            if requested < n {
+                continue;
+            }
+            let ids = tokenizer
+                .encode("The quick brown fox jumps over the lazy dog. ")
+                .map_err(|e| e.to_string())?;
+            let offset = if n > 16384 { 2 } else { usize::from(n > 2048) };
+            let input: Vec<_> = ids.iter().copied().cycle().skip(offset).take(n).collect();
+            let (secs, hit) = rt.begin_request(&input, &cfg, Default::default(), &mut sampler)?;
+            assert_eq!(hit, 0);
+            let start = Instant::now();
+            let mut tok = rt.step_decode(&mut sampler)?.tokens;
+            if n > 16384 {
+                while tok.len() < 32 {
+                    tok.extend(rt.step_decode(&mut sampler)?.tokens);
+                }
+                rt.exec.synchronize()?;
+                eprintln!(
+                    "장문 뒤 생성 n={} tok/s={:.2}",
+                    tok.len(),
+                    tok.len() as f64 / start.elapsed().as_secs_f64()
+                );
+            }
+            eprintln!(
+                "프리필 n={n} hit={hit} sec={secs:.5} tok/s={:.2} 다음={tok:?}",
+                (n - hit) as f64 / secs
+            );
+            rt.end_request();
+        }
+        if env_flag("Q4_VISION") {
+            let cp = rt.chunk.unwrap();
+            let before = rt.drv.mem_get_info().unwrap().0;
+            let rgb = [255u8, 0, 0].repeat(512 * 512);
+            let (h, w, emb) = rt.vision.ok_or("비전 미활성")?.encode_image(
+                rt.exec.stream(),
+                cp.cublas().unwrap(),
+                cp.vision_scratch_pool(),
+                &rgb,
+                512,
+                512,
+            )?;
+            rt.exec.synchronize()?;
+            let after = rt.drv.mem_get_info().unwrap().0;
+            assert_eq!((h, w, emb.len()), (16, 16, 256 * 2048));
+            assert!(emb.iter().all(|x| x.is_finite()) && emb.iter().any(|&x| x != 0.));
+            eprintln!("비전 512x512 → {h}x{w}, 추가 VRAM={} B", before as i64 - after as i64);
+            assert!(after >= before, "비전 실행 뒤 추가 VRAM 상주");
+            let q = format!("{}What color is this image? Answer in one word.", ds_core::IMAGE_MARKER);
+            let prompt = ds_core::render_qwen4_chat(&[ChatMessage::user(q)], &[], &opts).map_err(|e| e.to_string())?;
+            let ids = tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
+            let image = ds_core::ChatImage {
+                width: 512,
+                height: 512,
+                rgb,
+            };
+            let (_, _, n) = rt.begin_request_with_images(&ids, &[image], &cfg, Default::default(), &mut sampler)?;
+            assert_eq!(n, ids.len() + 255);
+            let mut out = Vec::new();
+            while out.len() < 8 {
+                out.extend(rt.step_decode(&mut sampler)?.tokens);
+                if out.contains(&248046) {
+                    break;
+                }
+            }
+            let end = out
+                .iter()
+                .position(|&t| matches!(t, 248044 | 248046))
+                .unwrap_or(out.len());
+            let text = tokenizer.decode(&out[..end], true).map_err(|e| e.to_string())?;
+            eprintln!("빨강 이미지 응답 {text:?}");
+            assert!(text.to_ascii_lowercase().contains("red"));
+            rt.end_request();
+        }
+        Ok(())
+    }
 }

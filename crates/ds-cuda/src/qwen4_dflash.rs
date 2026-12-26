@@ -155,12 +155,39 @@ fn rec_part(rec: &serde_json::Value, part: &str) -> Result<(u64, u64), String> {
     Ok((a[0].as_u64().ok_or("off")?, a[1].as_u64().ok_or("len")?))
 }
 
+// 독립 드래프터 자신의 해시(source)가 아니라 변환 당시 본체의 해시(target)와 비교한다.
+fn validate_fitq2_pair(target_hash: &str, drafter: &serde_json::Value) -> Result<(), String> {
+    let target = &drafter["target"];
+    let cfg = &drafter["source"]["config"];
+    let df = &cfg["dflash_config"];
+    if target_hash.len() != 64
+        || !target_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || target["model_type"] != "qwen4_moe"
+        || target["config_sha256"] != target_hash
+    {
+        return Err("FITQ2 본체와 DFlash2 target.config_sha256 또는 모델 종류 불일치".into());
+    }
+    if cfg["hidden_size"] != DF_H
+        || cfg["draft_vocab_size"] != VOCAB
+        || df["block_size"] != DF_BLOCK
+        || df["mask_token_id"] != DF_MASK_ID
+        || df["target_layer_ids"] != serde_json::json!(crate::qwen4_verify::TAP_LAYERS)
+    {
+        return Err("FITQ2 본체와 DFlash2 은닉 폭·어휘·창·탭 계약 불일치".into());
+    }
+    Ok(())
+}
+
 impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     /// `drafter_dir/drafter.fitq`를 VRAM에 적재하고 그래프·버퍼를 준비한다. 타깃 임베딩·`lm_head`·스트림은 `ex`의 것을 쓴다.
     pub fn load(ex: &'a Qwen4Exec<'d>, drafter_dir: impl AsRef<std::path::Path>) -> Result<Self, String> {
         let drv: &'d CudaDriver = ex.drv;
         let path = drafter_dir.as_ref().join("drafter.fitq");
         let fq = FitqFileRef::open(&path)?;
+        if let Some(pack) = &ex.w.fitq2_pack {
+            let target_hash = pack.manifest().config_sha256().ok_or("FITQ2 본체 설정 해시 누락")?;
+            validate_fitq2_pair(target_hash, &fq.header()["meta"]["drafter"])?;
+        }
         let tensors = fq.header().get("tensors").and_then(|v| v.as_object()).ok_or("헤더에 tensors가 없다")?;
         let mut file = File::open(&path).map_err(|e| format!("{} 열기 실패: {e}", path.display()))?;
         let file_len = file.metadata().map_err(s)?.len();
@@ -198,6 +225,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
                 return Err(format!("{name}: plain8 [{n},{k}] rot 1 계약 위반(kind {:?}, shape {shape:?})", rec["kind"]));
             }
             Ok(GpuLinear {
+                fitq2_code: None,
                 kind: LinearKind::Plain8,
                 n,
                 k,
@@ -216,7 +244,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             if rec["kind"].as_str() != Some("exact") || rec["dtype"].as_str() != Some("BF16") || sh != shape {
                 return Err(format!("{name}: exact BF16 {shape:?} 계약 위반"));
             }
-            Ok(GpuExact { ptr: dev(name, "data")?, dtype: crate::qwen4_weights::ExactDtype::Bf16, shape: sh })
+            Ok(GpuExact { quant: None, ptr: dev(name, "data")?, dtype: crate::qwen4_weights::ExactDtype::Bf16, shape: sh })
         };
         let mut layers = Vec::new();
         for l in 0..DF_LAYERS {
@@ -251,7 +279,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
                 return Err(format!("{n}: shape {sh} != [{VOCAB},{DF_RANK}]"));
             }
         }
-        if ex.w.lm_head.rot_in != 2048 || ex.w.lm_head.n != VOCAB {
+        let expected_rot = if ex.fq2.is_some() { 128 } else { 2048 };
+        if ex.w.lm_head.rot_in != expected_rot || ex.w.lm_head.n != VOCAB {
             return Err(format!("lm_head 계약 위반: rot_in {} n {}", ex.w.lm_head.rot_in, ex.w.lm_head.n));
         }
 
@@ -483,7 +512,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         }
         // 헤드: norm → 행 1..7 회전(타깃 lm_head 회전 기저) → 로짓 → top-16 → 선택기 경로
         self.rms(b.h, &self.norm, b.hn, 8)?;
-        {
+        if self.ex.fq2.is_none() {
             let (x, sg, y) = (b.hn + (DF_H * 4) as u64, self.ex.w.lm_head.sign_in, b.hrot);
             let mut p = kargs![x, sg, y];
             unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, 7, 1], 256, 0, st, &mut p)? };
@@ -491,7 +520,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         let hn1 = b.hn + (DF_H * 4) as u64;
         // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용(rank-1이면 lm_head 커널 내 1방 융합: apply_ko_gate 7 MB R+W 제거!).
         let alpha = self.ex.alpha.get();
-        let fused_kg = alpha != 0.0
+        let fused_kg = self.ex.fq2.is_none() && alpha != 0.0
             && self.use_tc.get()
             && self.ex.w.lm_head.k % 1024 == 0
             && self.ex.w.lm_head.n % 16 == 0
@@ -513,7 +542,11 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             ];
             unsafe { self.km.launch("qwen4_dflash2_gemv_tc_kw1_kg", [blk as u32, 1, 1], 128, 0, st, &mut args)? };
         } else {
-            self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
+            if self.ex.fq2.is_some() {
+                self.ex.batch(st, 7).dense(hn1, &self.ex.w.lm_head, b.logits, false)?;
+            } else {
+                self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
+            }
             if alpha != 0.0 {
                 if let Some(kg) = self.ex.w.ko_gate.as_ref() {
                     let (h, vv, u, lg, hid, voc, rk) = (
@@ -979,6 +1012,23 @@ pub fn spec_continue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq2_checks_target_hash_and_taps_before_upload() {
+        let hash = "a".repeat(64);
+        let mut header = serde_json::json!({
+            "target": {"config_sha256":hash, "model_type":"qwen4_moe"},
+            "source": {"config_sha256":"b".repeat(64), "config":{
+                "hidden_size":2048, "draft_vocab_size":248320,
+                "dflash_config":{"block_size":8,"mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}
+            }}
+        });
+        assert!(validate_fitq2_pair(&hash, &header).is_ok());
+        assert!(validate_fitq2_pair(&"b".repeat(64), &header).is_err());
+        header["source"]["config"]["dflash_config"]["target_layer_ids"][0] = 18.into();
+        assert!(validate_fitq2_pair(&hash, &header).is_err());
+    }
+
 
     #[test]
     fn layout_constants_match_kernel() {
