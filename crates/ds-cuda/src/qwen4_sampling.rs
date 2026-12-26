@@ -168,7 +168,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// AR M=1 로짓 `[VOCAB]`에서 상위 `k`개와 통계를 GPU로 추출한다.
     pub fn extract_ar_topk(&self, k: usize, inv_temp: f32) -> Result<Vec<TopkRow>, String> {
-        let logits = if self.fq2.is_some() { self.v8.b.logits } else { self.b.logits };
+        let logits = if self.ar_v8.get() { self.v8.b.logits } else { self.b.logits };
         self.extract_topk_from(logits, 1, k, inv_temp)
     }
 
@@ -209,7 +209,7 @@ impl<'d> Qwen4Exec<'d> {
         repeat_penalty: f32,
         presence_penalty: f32,
     ) -> Result<(), String> {
-        let logits = if self.fq2.is_some() { self.v8.b.logits } else { self.b.logits };
+        let logits = if self.ar_v8.get() { self.v8.b.logits } else { self.b.logits };
         self.apply_penalties_at(
             logits,
             1,

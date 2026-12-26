@@ -841,7 +841,7 @@ impl<'d> Qwen4Exec<'d> {
         Ok((ids, i32::from_le_bytes([nu[0], nu[1], nu[2], nu[3]])))
     }
 
-    /// FITQ 2.0 AR M=1: 검증창(M=8)과 동일한 커널·누적 순서로 단일 토큰을 실행하고 GDN 상태를 전진시킨다.
+    /// AR M=1(FITQ1·FITQ2 공통): 검증창(M=8)과 동일한 커널·누적 순서로 단일 토큰을 실행하고 GDN 상태를 전진시킨다.
     pub(crate) fn step_verify_ar_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
         self.upload_inputs_m(tokens, pos, 1)?;
         if self.graph.borrow().is_none() {

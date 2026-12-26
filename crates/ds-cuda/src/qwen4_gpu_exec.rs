@@ -218,6 +218,8 @@ pub struct Qwen4Exec<'d> {
     pub(crate) ev_fork: CudaEvent<'d>,
     pub(crate) ev_join: CudaEvent<'d>,
     pub(crate) fq2: Option<crate::qwen4_fitq2::Fitq2Exec<'d>>,
+    /// 마지막 AR 스텝이 검증창(M=1) 경로로 실행됐는지 — 결과 버퍼(`v8.b` vs `b`) 선택 기준.
+    pub(crate) ar_v8: Cell<bool>,
     pub(crate) fit: KMod<'d>,
     pub(crate) lay: KMod<'d>,
     pub(crate) names: RefCell<HashMap<String, &'static str>>,
@@ -456,6 +458,7 @@ impl<'d> Qwen4Exec<'d> {
         } else { None };
         let ex = Self {
             fq2,
+            ar_v8: Cell::new(false),
             drv,
             w,
             stream,
@@ -980,6 +983,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// 이거(직접 런치) 한 토큰. 잔차 덤프 모드(`debug_layers`)면 층별 잔차를 `dump`에 남긴다.
     pub fn step_eager(&self, tokens: &[u32], pos: usize, debug_layers: bool) -> Result<(), String> {
+        self.ar_v8.set(false);
         self.upload_inputs(tokens, pos)?;
         self.enqueue(Mode { fused_combine: !debug_layers, stop: None })?;
         Ok(())
@@ -987,6 +991,7 @@ impl<'d> Qwen4Exec<'d> {
 
     /// 디버그: `(layer, stage)` 직후 중단(층별 combine 모드). 중간 버퍼는 `read_buf`로 읽는다.
     pub fn step_stop(&self, tokens: &[u32], pos: usize, layer: usize, stage: u32) -> Result<(), String> {
+        self.ar_v8.set(false);
         self.upload_inputs(tokens, pos)?;
         self.enqueue(Mode { fused_combine: false, stop: Some((layer, stage)) })
     }
@@ -1027,8 +1032,13 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     /// CUDA Graph 한 토큰(첫 호출 시 캡처). 호스트 입력 H2D 1회 + `cuGraphLaunch` 1회.
+    ///
+    /// 기본은 검증창(M=8)과 같은 커널·누적 순서의 M=1 경로라 AR 출력이 Spec(검증창 argmax)과 비트 동일하다.
+    /// FITQ1의 전용 M=1 GEMV 경로는 누적 순서가 달라 근소차 토큰에서 argmax가 갈린다(`DS_QWEN4_AR_VERIFY=0`으로만 사용).
     pub fn step_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
-        if self.fq2.is_some() {
+        let via_verify = self.fq2.is_some() || ar_verify_default();
+        self.ar_v8.set(via_verify);
+        if via_verify {
             return self.step_verify_ar_graph(tokens, pos);
         }
         self.upload_inputs(tokens, pos)?;
@@ -1048,7 +1058,7 @@ impl<'d> Qwen4Exec<'d> {
     /// 마지막으로 실행한 토큰의 argmax 결과(4 B D2H).
     pub fn read_next_token(&self) -> Result<u32, String> {
         let mut out = self.pinned_out.borrow_mut();
-        let ptr = if self.fq2.is_some() { self.v8.b.next_tok } else { self.b.next_tok };
+        let ptr = if self.ar_v8.get() { self.v8.b.next_tok } else { self.b.next_tok };
         self.drv
             .memcpy_d2h_async_at(&mut out.as_mut_slice()[..4], ptr, &self.stream)
             .map_err(|e| e.to_string())?;
@@ -1066,12 +1076,12 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
-        let ptr = if self.fq2.is_some() { self.v8.b.logits } else { self.b.logits };
+        let ptr = if self.ar_v8.get() { self.v8.b.logits } else { self.b.logits };
         self.read_f32(ptr, VOCAB)
     }
 
     pub fn read_hfinal(&self) -> Result<Vec<f32>, String> {
-        let ptr = if self.fq2.is_some() { self.v8.b.hfin } else { self.b.hfin };
+        let ptr = if self.ar_v8.get() { self.v8.b.hfin } else { self.b.hfin };
         self.read_f32(ptr, D)
     }
 
@@ -1169,4 +1179,13 @@ mod tests {
         assert_eq!(INBUF_BYTES, 16384 + 16);
         assert_eq!(DUMP_SLOTS, N_LAYERS + 2);
     }
+}
+
+/// FITQ1 AR을 검증창 M=1 경로로 실행할지(기본 켬, `DS_QWEN4_AR_VERIFY=0`이면 전용 M=1 GEMV 경로).
+fn ar_verify_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DS_QWEN4_AR_VERIFY")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
 }
