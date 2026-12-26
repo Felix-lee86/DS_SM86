@@ -1,25 +1,29 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 23:20 KST (로컬 LLM 개발팀 워커 — Muse FITQ2 디코드 GEMV 병합 로드 재작성)
+- **갱신:** 2026-12-27 (로컬 LLM 개발팀 워커 — Muse FITQ2 검증창 M=16 split-K MMA)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine` 로컬 커밋(push 안 함). 버전 3.0.0.
-- **완료(타격 ① 일부):** `fitq2_gemv_splitk_partial_kernel` 재작성 — 한 스레드=한 행이 128-K 블록의 kb 타일 8개를 모두 읽음(워프=연속 32행=같은 kb 인접 타일 2개 → 병합), 루프 내 런타임 `load_row` switch 제거(`FQ2_DISPATCH` + `load_row_t<C>`), block 1024→128, 목표 CTA 164→656(`DS_FITQ2_SPLITK_CTAS` A/B).
-  - 64 reg · STACK 0 · spill 0 · STL/LDL 0. 블록 내 정수 내적이라 같은 S면 이전 커널과 비트 동일.
-- 실측(K6 + DFlash2-t2, 3090 290 W, T=0, 256 tok): **AR 25.6 → 29.7 tok/s**(round 38.9 → 33.65 ms), base↔after 출력 4/4 동일, **AR==Spec 4/4**(ko/py/json/en).
-  Spec(after) ko 39.9 / py 59.9 / json 81.7 / en 38.9 tok/s, **round_ms 80.5 ms(변화 없음)**, `draft_svd=false`.
-- 미완: 타격 ①의 M=16 검증 MMA 개선·공용화, 타격 ②(BF16 SVD shortlist), 타격 ③(프리필 A8 공유·unpack 제거), 콜드 프리필/NIAH/비전 재측정, nsys GB/s.
+- 브랜치 `feat/fitq2-engine` 로컬 커밋만 함(push 안 함). 버전 3.0.0.
+- **완료(타격 ①, C9):** `fitq2_mma_m16_splitk_partial_kernel`(`kernels/sm86/fitq2_sm86.cu`) — grid(N/128,S,1)·block 256, W 타일을 한 번 디코드해서 토큰 0..7·8..15 두 B 타일에 이어서 mma. 그래서 검증창의 W 읽기가 2회에서 1회로 줄었다. 합산·역회전은 `fitq2_gemv_splitk_finish_kernel`을 같이 쓴다. `launch_bounds(256,3)` 80 reg, STACK·spill·STL·LDL 모두 0.
+  - Rust: `fitq2_exec.rs` `mma_m16_splitk`·`fitq2_m16_splitk_plan`(M=1과 같은 S), `muse_gpu_exec.rs` `fitq2_linear`에서 M=2..16이면 이 경로를 탄다. WS는 1에서 16 MiB로 늘림. A/B는 `DS_FITQ2_M16=0`.
+- 실측(K6 + DFlash2-t2, 3090 290 W, T=0, 256 tok, 같은 바이너리에서 env로 A/B):
+  - Spec round **81.4 → 52.4 ms**(재측정 56.3). 실행마다 흔들림이 있다.
+  - Spec tok/s ko 24.8→37.4 · py 95.0→168.5 · json 143.2→233.5 · en 49.0→69.7.
+  - AR 29.1~29.3 tok/s(round 34.3 ms, 변화 없음).
+  - **AR==Spec 4/4 비트 동일**. 같은 S·같은 b 순서라 구조적으로 보장된다. 예전 MMA 출력과는 3/4가 다르다(누적 순서가 달라서).
+  - 콜드 프리필 2K/16K/32K = 1,335/1,668/1,693 tok/s로 변화 없음(타격 ② 미착수). integrity PASS, 32K NIAH 3/3 PASS. 비전·nsys는 측정하지 않았다.
+- 게이트: cubin 17개 spill 0, `cargo test --workspace` 508 pass / 0 fail, release 빌드 경고 0.
 
 ## 2. 확정된 결정
-- split-K는 행당 1스레드·kb 8개 직독이 정답(정수 합은 순서 무관 → 수치 불변). 종단 17.6 GB/33.65 ms ≈ 523 GB/s(어텐션 등 포함).
-- Spec round 80 ms의 지배항은 BF16 `lm_head`(3 ms)가 아니라 **검증창 M=16 `fitq2_mma_s8_b128_kernel`** (AR 스텝이 5 ms 줄어도 round 불변 → POSTMORTEM C8).
+- 검증창이 M=1 split-K와 같은 S를 쓰면 행·토큰별 부분합이 비트 단위로 같다. 그래서 AR==Spec을 커널을 하나로 합치지 않고도 보장한다(A1).
+- `launch_bounds(256,4)`로 두면 64 reg 상한 때문에 204 B spill이 난다. 그래서 (256,3)으로 정했다.
+- 프리필 A8 공유는 이미 구현돼 있다(`muse_gpu_exec.rs` ~7690: K/V/AttnGate는 Q와 sign_in이 같으면 건너뛰고, Up은 Gate와 같으면 건너뜀). 이 판단은 코드만 읽고 내렸고 nsys로는 확인하지 않았다.
 
 ## 3. 실패한 시도 / 주의
-- `lmhead_svd512.bin`(K6 폴더·`/projects/models/fitq/` 모두)은 t4 폴더 파일 사본 — t4 `lm_head`의 `sign_in`/회전 공간 Vt라 FITQ2 exact BF16 head에 그대로 연결 불가(Stage0 투영이 틀림). t4 본체는 HDD 이관 중.
-- `DS_CUBIN_DIR` 없이 `cargo build`하면 build.rs가 nvcc 전체 재컴파일 → 스크립트 cubin 후 반드시 `DS_CUBIN_DIR` 지정.
+- round 목표 32~40 ms는 못 미쳤다(52~56 ms). AR 스텝 34 ms를 빼고 남는 ~18 ms(드래프터·검증창·lm_head 16행 등)의 분해가 필요하다. 원인은 아직 단정할 수 없다.
+- 이전 항목: `lmhead_svd512.bin`은 t4 공간이라 BF16 head에 붙일 수 없다. `DS_CUBIN_DIR`을 빠뜨리면 nvcc 전체가 다시 빌드된다.
 
 ## 4. 다음 할 일
-- `nsys`로 Spec 1 round 커널 분해 → `q4_mma_body`(kernels/sm86/fitq2_sm86.cu) M=16 경로를 병합 로드(같은 kb 인접 타일)로 재작성, AR M=1도 같은 커널로 통일(A1).
-- SVD: t4 `lm_head` `sign_in`을 SVD 파일에 저장하거나 BF16 공간 Vt 재생성(`scripts/build_lmhead_svd.py`) → `fitq_weights.rs` `load_v2`에서 적재, `dflash2.cu`에 BF16 Stage2 커널.
-- 프리필: `muse_gpu_exec.rs` 동일 `sign_in` A8 공유 + `fitq2_pf_dense_kernel` 패킹 직독.
-- `DS_FITQ2_SPLITK_CTAS` 328/1312 A/B(미측정).
+- `nsys`로 Spec 1라운드 커널 분해: 새 m16 커널의 유효 GB/s, 드래프터(`linear_f32` 직접 호출, 9850행 — 아직 m16 경로 미연결), lm_head M=16.
+- 드래프터 FITQ2 투영도 `fitq2_linear`(m16) 경로로 연결.
+- 타격 ②: `fitq2_pf_dense_packed_kernel` — `fitq2_prefill_sm86.cu`의 `gemm<Grouped>` load_w/store_w(패킹을 레지스터로 디코드한 뒤 SMEM) 패턴을 Dense에 적용해서 `unpack_s8` 왕복을 없앤다. 수정할 곳은 `muse_gpu_exec.rs` `fitq2_linear` 프리필 분기.
