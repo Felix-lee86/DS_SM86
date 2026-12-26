@@ -115,12 +115,15 @@ FQ2_INLINE uint4 load_row_c(const void* streams, u32 n, u32 k, u32 r, u32 kb) {
 // 트랙 G-3 실측: MT=32(119 regs, SM당 2블록)는 16K 5,943 tok/s로 MT=64+스위즐(6,086)보다 느려 채택하지 않았다
 // (점유율보다 128 K 블록당 MMA 밀도·W 타일 재사용이 지배). 템플릿만 남겨 둔다.
 // Grouped면 전문가 가중치(코드 C)를 레지스터로 미리 디코드해 두고 다음 단에 쓴다.
-template<bool Grouped, u32 MT, u32 C = 0>
+// Packed(dense 전용): W를 언팩 사본(DRAM) 대신 패킹 스트림에서 load_row_c<C>로 직접 디코드해 SMEM 2단 버퍼에 적재한다.
+// C<=FQ4P5는 load_row_c가 2(q−centre)를 내므로 정수 내적 ×0.5가 언팩 경로의 (q·a − centre·Σa)와 정확히 같다(비트 동일).
+template<bool Grouped, u32 MT, u32 C = 0, bool Packed = false>
 FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u32* signs,
                      const int8_t* a, const float* scales, const int* sums,
                      float* y, u32 N, u32 K, u32 M, u32 code, float unit,
                      u32 rot, const u32* slots, u32 shift, u32 bn, u32 bm, const float2* meta = nullptr, u32 stride = 0) {
-    constexpr u32 NT = C == FQ2_CODE_PLAIN8 ? 64 : 128;
+    constexpr u32 NT = (C == FQ2_CODE_PLAIN8 && !Packed) ? 64 : 128;
+    constexpr bool Half = Packed && C <= FQ2_CODE_FQ4P5;
     constexpr u32 J = Grouped ? 2 : NT/32, W = NT*8, S = Grouped ? 1024 : W+8*MT, NW = Grouped ? 2 : 4, T = Grouped ? 2 : 1;
     u32 tid = threadIdx.x, lane = tid&31, warp = tid/32;
     u32 n0 = bn*NT, m0 = Grouped ? 0 : bm*MT;
@@ -142,11 +145,16 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
         return Grouped ? (h<M ? slots[h]>>shift : 0) : min(m0+h,M-1);
     };
     const uint4* ax = reinterpret_cast<const uint4*>(a);
-    float centre = fq2_centre_s8(C == FQ2_CODE_PLAIN8 ? C : code);
+    float centre = fq2_centre_s8((C == FQ2_CODE_PLAIN8 || Packed) ? C : code);
     float4 v[T][2][J] = {};
     uint4 wr[NW];
     auto load_w = [&](u32 b) {
         u32 r = tid%128;
+        if constexpr (Packed) {
+#pragma unroll
+            for (u32 l=0; l<NW; ++l) wr[l] = load_row_c<C>(weights,N,K,n0+r,b*8+tid/128+(8/NW)*l);
+            return;
+        }
         switch (code) {
 #define PF_LOAD(I) case I: \
             _Pragma("unroll") for (u32 l=0; l<NW; ++l) \
@@ -165,7 +173,7 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
             cp16(s+W+panel(token+64,kb), ax + x2*8*B + 8*b + kb);
 
         }
-        if (!Grouped) {
+        if (!Grouped && !Packed) {
 #pragma unroll
             for (u32 l=0; l<J; ++l) {
                 u32 r = token+32*l;
@@ -186,7 +194,7 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
 #pragma unroll
     for (u32 e=0; e<2*J; ++e) ro[e] = srow(e);
     issue(0, buf);
-    if (Grouped) { load_w(0); store_w(buf); }
+    if (Grouped || Packed) { load_w(0); store_w(buf); }
     // 2단 버퍼 + 단일 barrier: 루프 머리의 barrier가 직전 단 계산 종료를 보장하므로
     // 그 직후 다음 슬롯에 A(cp.async)·W(store_w)를 써도 안전하다.
 #pragma unroll 1
@@ -215,10 +223,10 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
                 off[e] = C == 1 ? 0.f : t.y;
             } else {
                 sc[e] = __ldg(scales+i0);
-                off[e] = C == FQ2_CODE_PLAIN8 ? 0 : centre*float(__ldg(sums+i0));
+                off[e] = (C == FQ2_CODE_PLAIN8 || Half) ? 0 : centre*float(__ldg(sums+i0));
             }
         }
-        if (Grouped && !part && more) load_w(b+1);
+        if ((Grouped || Packed) && !part && more) load_w(b+1);
         int4 d[2][J] = {};
 #pragma unroll
         for (int k=0; k<8; k+=2) {
@@ -229,7 +237,7 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
                 uint4 x = matrix4(cur+W,mr+8*j+64*part,k);
 #pragma unroll
                 for (int i=0; i<2; ++i) {
-                    uint4 p = (!Grouped && C == FQ2_CODE_PLAIN8) ? signed8(w[i]) : w[i];
+                    uint4 p = (!Grouped && !Packed && C == FQ2_CODE_PLAIN8) ? signed8(w[i]) : w[i];
                     int4& h = d[i][j];
                     int4& q = d[i][j+1];
                     mma_pair(h, q, p, x);
@@ -240,6 +248,8 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
             __syncthreads();
             store_w(buf);
         }
+        // 다음 단 W: 직전 단(nxt) 계산은 루프 머리 barrier에서 끝났으므로 바로 써도 안전하다.
+        if (Packed && more) store_w(nxt);
 #pragma unroll
         for (int j=0; j<int(J); ++j) {
             float s0 = sc[2*j], s1 = sc[2*j+1];
@@ -248,10 +258,11 @@ FQ2_INLINE void gemm(uint4* buf, const void* weights, const float* rows, const u
             for (int i=0; i<2; ++i) {
                 int4 p = d[i][j];
                 float4& z = v[part][i][j];
-                z.x = fmaf(s0,float(p.x)-o0,z.x);
-                z.y = fmaf(s1,float(p.y)-o1,z.y);
-                z.z = fmaf(s0,float(p.z)-o0,z.z);
-                z.w = fmaf(s1,float(p.w)-o1,z.w);
+                constexpr float hs = Half ? 0.5f : 1.f;
+                z.x = fmaf(s0,float(p.x)*hs-o0,z.x);
+                z.y = fmaf(s1,float(p.y)*hs-o1,z.y);
+                z.z = fmaf(s0,float(p.z)*hs-o0,z.z);
+                z.w = fmaf(s1,float(p.w)*hs-o1,z.w);
             }
         }
         }
@@ -313,6 +324,25 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_kernel(
     const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
     u32 code, float unit, u32 rot) {
     dense<64>(w,rows,signs,a,scales,sums,y,N,K,M,code,unit,rot);
+}
+
+// Packed dense: grid(N/128, ceil(M/64)), block(256). fitq2_pf_dense_kernel과 같은 스위즐·타일·누산 순서이며
+// W만 fitq2_unpack_s8 DRAM 사본 대신 패킹 스트림에서 직접 디코드한다(청크당 W 쓰기+재읽기 왕복 제거, C6).
+// 코드는 진입에서 1회 분기(FQ2_DISPATCH, C2). SMEM은 커널에 한 번만 선언해 인스턴스별 중복 할당을 막는다.
+template<u32 C>
+FQ2_INLINE void dense_packed(uint4* buf, const void* w, const float* rows, const u32* signs, const int8_t* a,
+    const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M, float unit, u32 rot) {
+    constexpr u32 G = 8;
+    u32 tn = gridDim.x, tm = gridDim.y, L = blockIdx.y*tn + blockIdx.x;
+    u32 first = (L/(G*tn))*G, gs = min(tm-first, G), r = L%(G*tn);
+    fq2p::gemm<false,64,C,true>(buf,w,rows,signs,a,scales,sums,y,N,K,M,C,unit,rot,nullptr,0,r/gs,first+r%gs);
+}
+extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_packed_kernel(
+    const void* w, const float* rows, const u32* signs, const int8_t* a,
+    const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
+    u32 code, float unit, u32 rot) {
+    __shared__ uint4 buf[2*fq2p::STAGE<64>];
+    FQ2_DISPATCH(code, dense_packed, buf,w,rows,signs,a,scales,sums,y,N,K,M,unit,rot)
 }
 
 // HC down은 128 K마다 스케일이 다르다. K 순서를 유지하고 plain8 부호만 MMA 직전에 바꾼다.

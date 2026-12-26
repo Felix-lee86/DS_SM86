@@ -281,6 +281,12 @@ fn fitq2_pf_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ2_PF").ok().as_deref() != Some("0"))
 }
 
+/// 프리필 Dense 패킹 직독(`DS_FITQ2_PF_PACKED=0`이면 언팩+Dense 기존 경로, A/B용).
+fn fitq2_pf_packed_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FITQ2_PF_PACKED").ok().as_deref() != Some("0"))
+}
+
 /// 검증창 split-K MMA(`DS_FITQ2_M16=0`이면 기존 grid.y=ceil(M/8) MMA, A/B용).
 fn fitq2_m16_splitk_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3347,6 +3353,12 @@ impl<'a> MuseGpuSession<'a> {
             if rows > MAX_STEP_ROWS as u32
                 && crate::fitq2_exec::Fitq2PrefillKernels::ok(v2, rows, wbuf.len())
             {
+                if fitq2_pf_packed_enabled() {
+                    // 패킹 스트림 직독(C6): 언팩 DRAM 사본 쓰기·재읽기 왕복 제거, 결과는 비트 동일.
+                    return pf
+                        .dense_packed_f32(&self.stream, v2, a, a_scale, a_sum, out, rows)
+                        .map_err(MuseExecError::InvalidConfig);
+                }
                 fitq2
                     .unpack_s8(&self.stream, v2.streams, wbuf.as_raw(), v2.n, v2.k, v2.code_id)
                     .map_err(MuseExecError::InvalidConfig)?;

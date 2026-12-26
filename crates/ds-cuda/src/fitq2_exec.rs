@@ -341,6 +341,8 @@ pub struct Fitq2PrefillKernels<'d> {
 
 impl<'d> Fitq2PrefillKernels<'d> {
     pub const DENSE: &'static str = "fitq2_pf_dense_kernel";
+    /// 패킹 스트림 직독 Dense(언팩 DRAM 사본 없음, C6). 인자 순서는 `DENSE`와 같고 `w`만 패킹 스트림이다.
+    pub const DENSE_PACKED: &'static str = "fitq2_pf_dense_packed_kernel";
 
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
         let image = embedded_cubin("fitq2_prefill_sm86")
@@ -348,9 +350,11 @@ impl<'d> Fitq2PrefillKernels<'d> {
         let module = driver
             .module_load_data(image)
             .map_err(|e| format!("fitq2_prefill_sm86 모듈 로드 실패: {e}"))?;
-        module
-            .function(Self::DENSE)
-            .map_err(|e| format!("fitq2_prefill_sm86 심볼 조회 실패: {e}"))?;
+        for sym in [Self::DENSE, Self::DENSE_PACKED] {
+            module
+                .function(sym)
+                .map_err(|e| format!("fitq2_prefill_sm86 심볼 `{sym}` 조회 실패: {e}"))?;
+        }
         Ok(Self { module })
     }
 
@@ -376,10 +380,41 @@ impl<'d> Fitq2PrefillKernels<'d> {
         y: u64,
         m: u32,
     ) -> Result<(), String> {
+        self.launch(Self::DENSE, stream, proj, w8, a_i8, a_scale, a_sum, y, m)
+    }
+
+    /// 패킹 스트림(`proj.streams`)을 직접 디코드하는 Dense GEMM. `dense_f32`(언팩 후)와 비트 동일.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_packed_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        self.launch(Self::DENSE_PACKED, stream, proj, proj.streams, a_i8, a_scale, a_sum, y, m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        sym: &str,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        w8: u64,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
         let func = self
             .module
-            .function(Self::DENSE)
-            .map_err(|e| format!("fitq2_pf_dense_kernel 조회 실패: {e}"))?;
+            .function(sym)
+            .map_err(|e| format!("{sym} 조회 실패: {e}"))?;
         let (mut w8, mut s_row, mut out_signs) = (w8, proj.s_row, proj.out_signs);
         let (mut a_i8, mut a_scale, mut a_sum, mut y) = (a_i8, a_scale, a_sum, y);
         let (mut n, mut k, mut mm, mut code, mut unit, mut rot) =
@@ -399,7 +434,7 @@ impl<'d> Fitq2PrefillKernels<'d> {
             (&mut unit as *mut f32).cast(),
             (&mut rot as *mut u32).cast(),
         ];
-        // SAFETY: params는 `fitq2_pf_dense_kernel` C ABI 인자 순서·타입과 일치하며 launch 반환까지 유효하다.
+        // SAFETY: params는 `fitq2_pf_dense_kernel`/`fitq2_pf_dense_packed_kernel` C ABI 인자 순서·타입과 일치하며 launch 반환까지 유효하다.
         unsafe {
             func.launch_raw(
                 [proj.n / 128, m.div_ceil(64), 1],
@@ -410,7 +445,7 @@ impl<'d> Fitq2PrefillKernels<'d> {
                 ptr::null_mut(),
             )
         }
-        .map_err(|e| format!("fitq2_pf_dense_kernel 실행 실패: {e}"))
+        .map_err(|e| format!("{sym} 실행 실패: {e}"))
     }
 }
 
