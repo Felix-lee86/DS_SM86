@@ -1,29 +1,30 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 — `feat/fitq2-engine` 단일 통합 게이트 + FITQ1 `AR==Spec` 근본 수정)
+- **갱신:** 2026-12-26 22:30 KST (로컬 LLM 개발팀 워커 — Muse-Glimmer-1.5-30B-FITQ2-K6 실모델 공식 지원)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine` (트랙 A~H + G-6 + M-2 + Muse 통합). 단일 통합 게이트 전부 PASS.
-- 정적: cubin 17개 spill 0 B, `fitq2_sm86`(22)·`fitq2_prefill_sm86`(9)·`flash_attn2_sm86`(9, `fa2_decode*` 포함) 전 함수 STACK/SPILL/STL/LDL 0. `cargo test --workspace` 0 fail(499 PASS·5 ignored), release 빌드 경고 0.
-- **FITQ1 3.20bpw `AR!=Spec`은 회귀가 아니었다**: `093bbe6` 기준선도 동일하게 2/4 불일치(py·en), 기준선↔HEAD 출력 4/4 동일.
-  - 근본 원인: FITQ1 AR은 전용 M=1 GEMV 경로(`enqueue`), Spec은 검증창 M=8 TC hi+lo 경로 → FP 누적 순서 차이로 근소차 토큰 argmax 분기.
-  - 수정: `step_graph`가 FITQ1도 FITQ2처럼 검증창 M=1 경로(`step_verify_ar_graph`) 사용. 결과 버퍼 선택은 `ar_v8: Cell<bool>`(마지막 AR 스텝 경로)로 일원화(`step_eager`/`step_stop`은 `b` 유지). `DS_QWEN4_AR_VERIFY=0`으로 구 경로 A/B 가능.
-  - 결과: FITQ1 `AR==Spec` 4/4(순수·적응형·prefix cache 1), AR 139 → 143 tok/s(오히려 빠름).
-- 4티어 실측(RTX 3090 290W, T=0, 128tok, thinking off, HTTP `decode_tps`):
-  - FITQ2 3.75bpw(ctx 262144, 토크나이저 자동): 프리필 2K 7296 / 16K 7100 / 32K 6933 t/s, AR ~139, Spec 순수 ko133/py369/json476, 적응형 ko138/py377/json491, `AR==Spec` 4/4·4/4, 비전 +4 MiB, 피크 21.7 GB.
-  - FITQ2 1.75bpw(budget 11776, ctx 131072): 프리필 16K 7144 / 32K 6967, 적응형 ko159/py377/json502, `AR==Spec` 4/4·4/4, 비전 +4 MiB, 피크 11203 MiB.
-  - Muse t4+DFlash2 t2: 32K 직후 2K 3137 t/s, 16K 3089 / 32K 3104, round_ms 21.1~21.6, RAM KV 2/2, NIAH32K 3/3, 비전 PASS.
-  - FITQ1 3.20bpw: 프리필 16K 7927, AR 143, Spec ko146/py417/json525, 4/4, 비전 PASS.
+- 브랜치 `feat/fitq2-engine` 로컬 커밋 `608aef7`→`7c3e3e3`(5건, push 안 함). 정적 게이트 PASS: cubin 17개 spill 0 B(신규 `fitq2_gemv_splitk_*` 58/38 reg, STACK/STL/LDL 0), `cargo test --workspace` 505 PASS / 0 fail / 5 ignored, release 경고 0.
+- K6 원클릭(`--model-path …/FITQ2-K6 --drafter-path …/DFlash2-FITQ-t2`, `DS_MAX_CONTEXT=65536`): `/health` fitq_version=2·Muse·ready·spec_decode=true, 피크 23308 MiB(≤23.2 GiB).
+- 실측(RTX 3090 290W, T=0): 콜드 프리필 2K 1529 / 16K 1680 / 32K 1690 tok/s(cached=0), AR ko25/py25/json24/en25, Spec(FITQ1 t2 크로스) ko23/py110/json50/en41, AR==Spec 3/4(py 근소차 분기), 비전 PASS(샤드 6 온디맨드).
+- 6축: health WARN(draft_svd=false 예상), integrity·quality·NIAH32K 3/3·tools 4/4 PASS, SpeedBench Standard 8분야 3/3 성공(prose 104 ~ code 190, math decode_tps 미산출·output 94), 고정 12/12. Hard 60K 재측정: 1/3 성공(프리필 1470, TTFT 44 s), 2/3은 o200k 추정 대비 Muse 토큰 수 초과로 max_prompt 65536 HTTP 400. math 누락·Hard 실패는 t4 기준선에도 동일(하네스 공통).
+- FITQ1 t4 회귀 0: fitq_version=1, 한국어 정상, 46.9 tok/s(이전 47.0).
 
 ## 2. 확정된 결정
-- AR은 모델 버전 무관하게 검증창 커널 M=1로 실행(무손실 Spec 계약 = AR과 비트 동일). 전용 M=1 경로는 디버그(`step_eager`)·옵트아웃 전용.
+- exact BF16 lm_head는 cuBLAS BF16 GEMM(ldc=202112) + 기존 softcap. 새 cubin 없이 17개 유지.
+- 비전 텐서는 role=native라도 이름(`model.vision_*`)으로 텍스트 VRAM에서 제외, 비전 전용 샤드를 자동 탐지해 기존 인코더에 연결.
+- exact BF16 head 체크포인트는 임베딩 호스트 mmap 자동(`DS_EMBED_ON_HOST=0`으로 강제 VRAM).
+- 텍스트 상주 > 18 GiB면 24G에서 `DS_FITQ_PREFILL_ROWS=2048`, `DS_KV_RESIDENT=min(32768,ctx)` 자동(사용자값 우선). 24G도 `DS_FITQ_PREFILL_ROWS` 명시값 존중(미지정 4096 그대로).
+- 디코드 M≤2는 split-K GEMV(`DS_FITQ2_SPLITK=0` A/B), 프리필 청크(rows>32)는 `fitq2_pf_dense_kernel`(`DS_FITQ2_PF=0` A/B). 검증창은 기존 MMA 유지.
 
 ## 3. 실패한 시도 / 주의
-- 서버 tar 전송은 `git -c core.autocrlf=false archive` 필수(CRLF면 빌드 스크립트 `$'\r'` 실패).
-- 프리필 벤치 직후 첫 1~2회 FITQ2 서버 측정에서 AR 72·Spec 42 t/s 이상치 관측 → 단독 재측정 시 정상(139/133). 환경 편차, 코드 무관. 실측은 단독 재확인 필수.
-- `pkill -f <스크립트명>`을 ssh 명령 안에서 쓰면 자기 셸까지 죽는다.
-- 빌드는 `DS_CUBIN_DIR=build/sm86-cubins` 지정(없으면 build.rs가 17개 nvcc 직렬 재컴파일).
+- `DS_VRAM_BUDGET_MIB`는 저-VRAM(≤18432) 전용 → 24G에서 조용히 무시됨. 24G 예산은 위 자동값으로 처리.
+- FITQ2 A8 스케일 스크래치가 M=256 고정이라 프리필 426행 초과 시 OOB(AR은 조용한 오염, 드래프터 적재 시 700) → `038f716`에서 수정. 원인 특정은 compute-sanitizer가 결정적이었다.
+- 서버 포트 8097은 타 서비스(SPSTT) 점유 → health를 오인. 이번 벤치는 8196 + `/health`에 `fitq_version` 포함 확인.
+- `/tmp/ds86_v3_bench`(트랙 K)는 삭제됨 — `tier_bench.py` 의존 금지. 자체 `mytier.py`(콜드 프리필/디코드/비전) 사용.
+- `pkill -f <패턴>`은 ssh 명령줄 자신과 매치될 수 있음 → `^bash …`처럼 앵커 사용.
 
 ## 4. 다음 할 일
-- FITQ2 디코드 커널 타일 prefetch(`b64`/`q4_small`), lm_head 대역폭 하한 접근(`kernels/sm86/fitq2_sm86.cu`).
-- Muse `spec_rounds=0`(DFlash2-t2 적재되나 HTTP 통계상 투기 라운드 0) 원인 확인 필요 시 `crates/ds-cuda/src/muse_gpu_exec.rs`.
+- Muse FITQ2 AR==Spec 4/4: Qwen4처럼 AR을 검증창 M=1 커널로 실행(`crates/ds-cuda/src/muse_gpu_exec.rs`).
+- 프리필 추가 가속: 투영별 `unpack_s8`(청크마다 127 MiB 전개) 제거 → 패킹 직독 Dense 또는 언팩 캐시(`kernels/sm86/fitq2_prefill_sm86.cu`).
+- Spec 한국어 수락률 낮음(ko 23 < AR 25): FITQ1 t2 드래프터 ↔ FITQ2 본체 분포 차 — FITQ2 DFlash2 드래프터 또는 적응형 Spec 기본값 검토.
+- SpeedBench math decode_tps 미산출(output_tps 94) 원인 확인(`scripts/eval/axis_speedbench.py`).
