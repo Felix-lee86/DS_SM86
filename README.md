@@ -1,11 +1,21 @@
-# 돌쇠엔진 (DS_SM86) — NVIDIA Ampere `sm_86` 전용 Rust + PTX LLM 추론 엔진
+# 돌쇠엔진 (DS_SM86) — 단일 GPU 가중치·컨텍스트 초고효율 직접(Direct) Rust + CUDA 추론 엔진
 
-**돌쇠엔진**(리포지토리 `DS_SM86`)은 **RTX 3090 24GB(`sm_86`) 단 1장(290 W 전력 제한 환경)**에서
-- **`Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`** (MoE 35B-A3B + GDN/FullAttn 하이브리드 + QSA + DFlash2 + KO-Gate + Zero-VRAM 비전)를 **최대 512K 컨텍스트**까지,
-- **`Muse-Glimmer-1.5-30B-FITQ-t4`** (Dense 30B + Zero-VRAM 비전 + DFlash2 DDTree)를 **최대 1M(1,048,576) 컨텍스트**까지
+## 목표와 정의
 
-단일 바이너리(`ds-server`)로 구동하는 Rust + CUDA/PTX 추론 엔진입니다.  
-모든 `sm_86` CUDA 커널을 오프라인 `.cubin`(**15개 cubin / 456함수, `qwen4_*` 321함수 전원 `stack 0 B · spill 0 B`**)으로 빌드해 바이너리에 내장하며, `model.fitq` 헤더의 `"model_type"`을 읽어 **폴더명과 무관하게 Qwen4 / Muse를 자동 분기**합니다. Python 런타임 없이 OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI를 제공합니다.
+- **목표:** 멀티 GPU·엔터프라이즈 카드 없이 **소비자용 단일 NVIDIA GPU 1장(`sm_86`, 12GB / 16GB / 24GB)**에서 **모델 체급(가중치) × 초장문 컨텍스트(128K~1M) × 실시간 속도**를 동시에 물리 한계까지 끌어쓰는 것.
+- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**15 cubin / 456함수 전원 `spill 0 B`**)을 직접 구동하며, FITQ 직접 INT8 Tensor Core · Zero-VRAM 비전(`+0 MiB`) · 장문 O(1) 희소/INT8 KV · DFlash2 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
+- OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `model.fitq` 헤더 `"model_type"` 기반 폴더명 무관 자동 분기.
+
+### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업
+
+| 구분 | 모델 | 가중치 / VRAM | 컨텍스트 | 특징 |
+|---|---|---|---|---|
+| `24GB 단독 풀스펙` | `Qwen4-35B-A3B` (`Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`) | `13.46 GiB` | `512K` Linux / `256K` WDDM | Zero-VRAM 비전, DFlash2, QSA, KO-Gate |
+| `24GB 단독 초장문` | `Muse-Glimmer-1.5-30B-FITQ-t4` | `16 GB` | `512K~1M` | Zero-VRAM 비전, DFlash2 DDTree |
+| `24GB 병렬 상주` | `Muse-Glimmer-1.5-30B-FITQ-t3` (`--tier t3`) | 프로세스 `13,560 MiB` · 여유 `~10.6 GiB` | `128K` | ComfyUI 등 타 GPU 프로세스 동시 상주 |
+| `16GB / 12GB 저-VRAM` | `Muse-Glimmer-1.5-30B-FITQ-t3` | `11,053 MiB` (12GB 실측) | 자동 감지 `12G` / `16G` | 비전, 투기 디코딩 |
+
+운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md)를 참고하세요.
 
 **현재 버전:** [`v2.2.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.2.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
 
