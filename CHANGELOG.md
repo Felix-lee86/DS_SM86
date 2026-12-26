@@ -27,20 +27,20 @@
     - `Muse FITQ 1.0` Pinned 비동기 D2H 오버랩(`2K 2,452 → 3,137 tok/s`), `fa2_decode_screen_merge` 병렬화(`5.7×`), `T=0` 결정론 복구.
     - `scripts/eval/axis_speedbench.py` `_resolve_tokenizer` 디렉토리 모델 경로 지원.
 
-### 성능 실측 (Benchmarks, RTX 3090 24GB `290 W` 단독, `v3.0.0` 최종 바이너리, 509 tests PASS)
+### 성능 실측 (Benchmarks, RTX 3090 24GB `290 W` 단독, `v3.0.0` 최종 바이너리, 510 tests PASS)
 - **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (24GB 메인, `1M` ctx, VRAM `15.79 / 21.58 GiB`, `draft_svd: true`, `vision: true`)**:
   - **공식 7대 축 `7/7 ALL PASS`**: Health · Integrity · Quality(한자 `0`·가나 `0`·반복 `0`·length `0`·JSON `5/5`) · NIAH 32K `3/3` (`5.39 s`) / 64K `3/3` (`10.53 s`) · Tools `4/4` · Tokenizer `0`오차 · SpeedBench `12/12`.
   - **SpeedBench Standard 8분야 개별 Decode `tok/s` (Thinking ON / OFF / 2K Prefill)**:
     - `prose`: **487.59** / 151.25 (`2,852.5`) · `code`: **413.29** / **469.16** (`2,864.5`) · `json`: **460.84** / 312.88 (`2,858.6`) · `random`: **467.89** / 142.70 (`2,854.4`) · `literature`: **466.62** / 135.46 (`2,840.1`) · `pattern`: **282.82** / **506.72** (`2,859.4`) · `math`: **405.83** / 213.16 (`2,860.1`) · `reasoning`: **498.53** / 236.32 (`2,855.2`).
     - Hard `130,816` tok (3/3): Decode **`136.15 tok/s`**.
   - 고정 4프롬프트 (`T=0`, 128tok): AR **`45.88 tok/s`** (`21.79 ms/tok`), Spec round **`28.23~28.60 ms`** (ko `101.1` / py `178.9` / math `203.4` / en `117.1 tok/s`), **`AR == Spec` 4/4 일치**.
-  - 콜드 프리필: 2K `2,541` · 16K `3,026` · 32K **`3,048 tok/s`** · 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
+  - 순수 콜드 프리필 (`cached=0`): 2K `2,541` · 16K `3,026` · 32K `3,048` · **128K (`127,403` tok) `3,097 tok/s`** (`wall 41.3 s`, VRAM `21.59 GiB`) · 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
   - Zero-VRAM 비전 (`fq6`): `512×512` **`0.998 s` (`+0 B`)**, FHD `1920×1080` **`2.869 s` (`+0 B`)**.
 - **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (16GB 확장, `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024`)**:
   - VRAM **`14.85 GiB`**, `128K` (`Near 64K`), `draft_svd: true`, `vision: true`, 16K PF `2,214 tok/s`, Spec `29.8 ms` (`64~268 tok/s`), `512×512` 비전 `1.247 s` (`+0 B`).
 - **`Qwen4-35B-A3B-FITQ2-3.75bpw` (24GB 메인, 동일 최종 바이너리 회귀 0) & `1.75bpw` (12GB 확장)**:
-  - `3.75bpw`: VRAM `15.87 / 20.86 GiB` (`256K`), AR **`142.3 tok/s`** (`7.03 ms`), Spec `12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K PF **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
-  - `1.75bpw` (12GB): VRAM `8.61 / 10.94 GiB` (`128K`), AR **`154 tok/s`**, Spec `133~517 tok/s`, 2K PF `7,234~7,488 tok/s`, FHD 비전 `2.17 s` (`+0 MiB`), `AR == Spec` 4/4.
+  - `3.75bpw`: VRAM `15.87 / 20.86 GiB` (`256K` 자동) · `384K` 수동(`DS_QWEN4_CTX=393216`) **`22.36 GiB`** (`free 1.20 GiB`) 안정 동작, AR **`142.3 tok/s`** (`7.03 ms`), Spec `12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K PF **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
+  - `1.75bpw` (12GB, `DS_VRAM_BUDGET_MIB=11776 DS_QWEN4_CTX=131072`): VRAM **`7.84 / 10.53 GiB`** (`128K`), AR **`155.8 tok/s`** (`6.42 ms`), Spec `104~272 tok/s` (SpeedBench 최대 `517 tok/s`), 콜드 PF 2K `7,488` / 16K **`6,924 tok/s`**, `512×512` 비전 **`1.722 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
 
 ### 문서 (Docs)
 - `README.md`, `docs/USER_CASES.md`, `docs/POSTMORTEM.md`(C10~C12 누적), 세로형 단독 벤치 PNG(`docs/BENCHMARK_v3.0.0_2026-12-27.png`), 커뮤니티 Q&A 릴리스 소개문(`docs/RELEASE_QA_v3.0.0.md`) 작성.

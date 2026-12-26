@@ -11,9 +11,9 @@
 | 구분 | 모델 (HuggingFace 공개) | 가중치 / 총 VRAM | 컨텍스트 | 특징 |
 |---|---|---|---|---|
 | `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, KL `0.0117`, `fq6` Zero-VRAM 비전, `lmhead_svd512` 동봉 |
-| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.86 GiB` | `256K` (`INT8 KV`) | AR `142.3` / Spec `462.9 tok/s`, 16K PF `7.18K`, Zero-VRAM 비전, QSA |
+| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.86~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.3` / Spec `462.9 tok/s`, 16K PF `7.18K`, Zero-VRAM 비전, QSA |
 | `16GB 확장 (Dense · 128K)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.85 GiB` | `128K` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, SVD+비전 ON |
-| `12GB 확장 (MoE · 128K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `8.61 / 10.94 GiB` | `128K` (`INT8 KV`) | 12GB 단일 카드에서 35B MoE + 비전 + 투기 디코딩 (`133~517 tok/s`) |
+| `12GB 확장 (MoE · 128K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 10.53 GiB` | `128K` (`INT8 KV`) | 12GB 단일 카드 35B MoE + 비전(`+0 B`) + AR `155.8` / Spec `AR==Spec 4/4` |
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
 운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.0.0.md`](docs/RELEASE_QA_v3.0.0.md)를 참고하세요.
@@ -34,11 +34,11 @@
   - **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (`15.03 GiB`, 자체 풀품질 변환, Held-out KL `0.011664` · Top-1 `96.83%` · ΔPPL `+0.517%`)**:
     - **공식 7대 축 `7/7 ALL PASS`**: Health · Integrity(T=0 결정론·상태격리) · Quality(한자 `0` · 가나 `0` · 깨진 UTF-8 `0` · 영단어 `1.33%` · 8-gram 반복 `0` · length 절단 `0` · JSON `5/5`) · NIAH 32K `3/3` (`5.39 s`) · 64K `3/3` (`10.53 s`) · Tools `4/4`(결함 `0`) · Tokenizer HF `0`오차 · SpeedBench 12문항 `12/12`.
     - **전치 MMA (`A=Act[16×32], B=W[8×32]`, 셔플 0) + `fitq2_mma_m16_fused_kernel` (`M=1..16` 공용, `splitk_finish` 416회 제거) + `fitq2_plain8_lmhead_m16_kernel` (`1.58 ms`, `854 GB/s`) + `lmhead_svd512.bin` (`rot_in=128`, top1 `100%`)**: Spec round **`51.9 → 28.23~28.60 ms` (`-45%`)**, AR **`35.9 → 45.88 tok/s` (`21.79 ms/tok`, `+27.6%`)**, **`AR == Spec` 4/4 100% 바이트 일치**.
-    - **cuBLAS INT8 대형 프리필 + 3대 1-Pass 융합(`QGKV`, `Gate+Up→SwiGLU`, `O→PostNorm+FfnNorm`) + `sh[16][9]` SMEM 전치 언팩**: 2K `2,541` · 16K `3,026` · 32K **`3,048 tok/s`**, 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
+    - **cuBLAS INT8 대형 프리필 + 3대 1-Pass 융합(`QGKV`, `Gate+Up→SwiGLU`, `O→PostNorm+FfnNorm`) + `sh[16][9]` SMEM 전치 언팩**: 2K `2,541` · 16K `3,026` · 32K **`3,048`** · 128K(`127,403 tok`) **`3,097 tok/s`**, 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
     - **`int8row` 임베딩 VRAM BF16 적재(CUDA Graph 100% ON) & `lm_head` 중복 1.34 GiB 절감** + **FITQ 2.0 `fq6` 비전 Zero-VRAM 온디맨드 (`VisionSource::Fitq2`)**: `512×512` **`0.998 s` (`+0 B`)**, `1920×1080` FHD **`2.869 s` (`+0 B`)**.
   - **Qwen4-35B-A3B-FITQ2 (`3.75bpw` 24GB 메인 + `1.75bpw` 12GB 확장)**:
-    - `3.75bpw` 동일 최종 바이너리 실측: AR **`142.3 tok/s`** (`7.03 ms/tok`), Spec `round 12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K 프리필 **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치** (회귀 0).
-    - `1.75bpw` 12GB 확장(`8.61 / 10.94 GiB`, `128K`): AR **`154 tok/s`**, 2K 프리필 `7,234~7,488 tok/s`, FHD 비전 `2.17 s` (`+0 MiB`), `MADV_RANDOM` 적용(PLE 38 GB readahead 폭풍 제거).
+    - `3.75bpw` 정식 `v3.0.0` 실측: `256K` 자동 `20.86 GiB` / `384K` 수동(`DS_QWEN4_CTX=393216`) **`22.36 GiB`** PASS, AR **`142.3 tok/s`** (`7.03 ms/tok`), Spec `round 12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K 프리필 **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치** (회귀 0).
+    - `1.75bpw` 12GB 확장 정식 `v3.0.0` 실측(`7.84 / 10.53 GiB`, `128K`): AR **`155.8 tok/s`** (`6.42 ms/tok`), 16K 콜드 프리필 **`6,924 tok/s`** (2K `7,488`), `512×512` 비전 **`1.72 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**, `MADV_RANDOM` 적용(PLE 38 GB readahead 폭풍 제거).
     - FITQ 1.0 `3.20bpw` 기존 `AR != Spec` 근본 수정(`2/4 → 4/4`, AR `143 tok/s`) 및 Muse Pinned 비동기 D2H 오버랩(`2K 2,452 → 3,137 tok/s`), `fa2_decode_screen_merge` 병렬화(`5.7×`).
 
 ### v3.0.0 SpeedBench Standard 8분야 개별 실측 (`tok/s`, RTX 3090 `290 W` 단독)
