@@ -1,28 +1,21 @@
 # HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷
 
-- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 E)
+- **갱신:** 2026-12-26 (로컬 LLM 개발팀 워커 트랙 H — FITQ2 디코드 고속화)
 
 ## 1. 현재 상태
-- 브랜치 `feat/fitq2-engine` (Stage 1~3B + 트랙 E 완료).
-- **완료 (트랙 E — `tiktoken.model` 네이티브 토크나이저 & `3.75bpw` 24GB E2E):**
-  - `crates/ds-core/src/tokenizer.rs`: 외부 크레이트 0 순수 Rust Base64 + `tiktoken` rank BPE(`from_tiktoken_dir`/`from_tiktoken_file`), `tokenizer_config.json`(`added_tokens_decoder`/`eos_token`/Qwen4 pretokenize) 및 `config.json` reserved 토큰 반영.
-  - **0-오차 검증:** 서버 v1 `Qwen4-35B-A3B-Unbound-v1.2-FITQ-3.20bpw`에서 `from_tiktoken_dir` vs `from_file(tokenizer.json)` 12종 텍스트(한·영, Python, JSON, 줄바꿈, 특수/예약토큰) `encode`/`encode_with_special(false)`/`decode(false/true)` 100% 일치 + Qwen4 골든 47/47 + 전체 워크스페이스 499 passed / 0 failed, `ds-server` 릴리즈 경고 0, 16 cubin(466함수) `spill 0 B`.
-  - `crates/ds-server/src/main.rs`: `--tokenizer-path`/`DS_TOKENIZER_PATH` 지원 및 우선순위(명시 경로 → `tokenizer.json` → `tiktoken.model` → 실모델 누락 시 한국어 에러 반환) 강화.
-  - **24GB 메인 베이스라인 `Qwen4-35B-A3B-FITQ2-3.75bpw` + `DFlash2-8.00bpw` 원클릭 기동(`--tokenizer-path` 미지정):**
-    - 기동 5.55s, `/health`: `fitq_version=2`, `model_kind=Qwen4`, `ctx=262144`, `spec_decode=true`, `vision=true`, 프로세스 피크 VRAM `21,504 MiB`(총 `21,879 MiB`).
-    - 디코드(T=0, 128tok): Spec Python `142.45`, JSON `94.08`, Korean `36.82` tok/s / AR Python `70.58`, JSON `70.58`, Korean `67.11` tok/s. **주의: `AR == Spec` 0/3 분기(22~55토큰 이후 분기 — `fitq2_gemv_f32_kernel` M=1 vs `fitq2_mma_s8_b128_kernel` M=8 블록-128 FP32 누적 순서 차이 추정, 트랙 F 확인 필요).**
-    - 프리필: 2K(`2680 tok`) `2,196.4 tok/s`, 16K(`21625 tok`) `2,533.2 tok/s`.
-    - Zero-VRAM 비전 `512×512`: `+0 MiB`(`21,504→21,504 MiB`), 색상 배치 정확 인식 PASS.
-  - **FITQ 1.0 회귀 0 스모크:** `Qwen4-3.20bpw`(`fitq_version=1`, 64tok `25.6 tok/s`) + `Muse-t4`(`fitq_version=1`, `draft_svd=true`, 64tok `48.1 tok/s`) PASS. 서버 `/tmp/ds86_fitq2_tracke` 삭제, GPU0 `370 MiB / 290 W` 클린.
+- 브랜치 `feat/fitq2-engine`. 트랙 H: 3.75bpw AR `~100 → ~117 tok/s`(+17%, 목표 130~145 미달), `AR==Spec` 4/4(3.75·1.75, 순수/적응형 Spec 모두) 일치.
+- 변경: HC 5커널 융합(`hc_norm_quant`/`hc_mid_quant`/`hc_up_mix_quant`/`hc_down` 256스레드), 공유전문가 SwiGLU+양자화 융합, PLE key/value `dense_pair`(양자화 1회), blk_in A8 캐시, MoE `moe_b128`(M=1~8 공용, 역-FHT 인라인, K 2분할 512스레드), 대형 N `b64`(K 4분할 512스레드, 고정 순서 합산).
+- 검증: cubin 16개/478함수 `STACK 0·SPILL 0`, `cargo test --workspace` 498 PASS, ds-server 경고 0, 비전 512×512 정상(VRAM +4 MiB 노이즈), FITQ 1.0 3.20bpw 스모크 PASS.
 
 ## 2. 확정된 결정
-- `tiktoken.model`은 원시 바이트 `HashMap<Vec<u8>, u32>`로 직접 로드해 `openai/tiktoken` rank BPE를 수행(0-오차·메모리/속도 최적, 기존 `tokenizer.json` 경로 무영향).
-- `ds-server`는 FITQ v2 또는 16 MiB 이상 `.fitq`에서 토크나이저 누락 시 가짜 `BUILTIN_TOKENIZER_JSON` 폴백 대신 `--tokenizer-path`/`DS_TOKENIZER_PATH` 안내 한국어 에러를 반환.
+- M=1·M=8이 같은 커널·같은 누적 순서를 쓰는 한 K 분할 합산도 `AR==Spec` 유지(고정 순서 `((s0+s1)+s2)+s3`).
+- 이전 워커 초안의 **M=1 인플레이스 GDN(`ar_inplace`)은 제거**: AR==Spec 4/4 전부 분기시키고 속도 이득도 없음(토글 A/B로 원인 확정).
 
 ## 3. 실패한 시도 (재시도 금지)
-- Windows 체크아웃 `scripts/build_sm86_cubins.sh`의 CRLF로 리눅스 bash 실행 실패 → 서버 임시 복사본에서 `sed -i 's/\r$//' scripts/*.sh` 선처리 필요.
-- `register_reserved_tokens`에서 `tiktoken_bytes` 점유 슬롯을 제외하지 않으면 기본 토큰 덮어쓰기 위험 → `id_to_token[id].is_some() || has_tiktoken` 조건으로 방어.
+- `moe_b128`에 `#pragma unroll 2`(j 루프): 64레지스터 한도에서 spill 92 B → 폐기(unroll 1 유지). `b64`는 unroll 2 가능(spill 0).
+- `ar_inplace`(M=1 GDN 인플레이스 융합): AR와 Spec 토큰 분기. 재도입 시 GDN 상태 갱신 비트 일치부터 증명할 것.
 
-## 4. 다음 할 일
-- 트랙 F(FITQ 2.0 24GB 고속화)에서 `fitq2_gemv_f32_kernel`(M=1) vs `fitq2_mma_s8_b128_kernel`(M=8) FP32 누적 정합 및 한국어 Spec 수락률/속도 점검 후 병합.
-- 관련 파일: `crates/ds-core/src/tokenizer.rs`, `crates/ds-server/src/main.rs`, `crates/ds-cuda/src/qwen4_fitq2.rs`, `kernels/sm86/fitq2_sm86.cu`.
+## 4. 다음 할 일 (디코드 135+ 까지 남은 병목, nsys 토큰당)
+- `b64` N=8192(41회/토큰, 35µs vs 이상 10µs), `moe_b128` gate_up(32µs vs 이상 10µs), `q4_small` 151회/토큰(~1.8 ms): 타일 디코드(`load_row` 런타임 코드 switch)로 j 루프 직렬화 → **코드별 템플릿 특수화**로 j 풀 언롤·prefetch 필요.
+- 1.75bpw AR은 ~70~80(첫 요청) 정도로 3.75bpw보다 느림 → 저비트 타일 디코드 ALU 병목 추정, 코드별 특수화로 함께 해결 가능.
+- 파일: `kernels/sm86/fitq2_sm86.cu`, `crates/ds-cuda/src/qwen4_fitq2.rs`, `qwen4_verify.rs`.

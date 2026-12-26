@@ -323,7 +323,7 @@ impl<'d> Qwen4Exec<'d> {
     fn hc_mix_m(&self, hc: &Qwen4Hc, pend: Option<Pend>, inj_out: u64, rot_sign: u64, tap: u64, m: usize) -> Result<(), String> {
         let v = &self.v8.b;
         if self.fq2.is_some() {
-            return self.batch(&self.stream, m).hc(hc, pend, inj_out, tap,
+            return self.batch(&self.stream, m).hc_with_sign(hc, pend, inj_out, tap, rot_sign,
                 [v.res, v.xn, v.lo, v.lo2, v.gate_rot, v.blk_in]);
         }
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
@@ -577,8 +577,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         if self.fq2.is_some() {
             let batch = self.batch(&self.stream, m);
-            batch.dense(v.inbuf + OFF8_PLE, &p.key_proj, v.key_rot, true)?;
-            batch.dense(v.inbuf + OFF8_PLE, &p.value_proj, v.val_rot, true)?;
+            batch.dense_pair(v.inbuf + OFF8_PLE, &p.key_proj, v.key_rot, true, &p.value_proj, v.val_rot, true)?;
         } else {
             self.rot_in2048_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
             self.ev_fork.record(&self.stream).map_err(s)?;
@@ -726,6 +725,9 @@ impl<'d> Qwen4Exec<'d> {
         // 마지막 층(39)의 탭(= 최종 믹서 입력)은 TAP_LAYERS에 없으므로(최대 35) 별도 처리 불필요.
         if self.v8.skip_head.get() {
             return Ok(()); // 마지막 층 출력은 head만 소비한다(KV·링·GDN 캐시는 층 안에서 이미 기록됨)
+        }
+        if let Some(fq) = &self.fq2 {
+            fq.clear_blk_cache();
         }
         self.head_m(pend, m)
     }
