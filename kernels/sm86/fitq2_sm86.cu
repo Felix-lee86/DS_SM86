@@ -316,20 +316,146 @@ extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_s8_b128_kernel(
     q4_mma_body(streams,rows,out_signs,a,scales,sums,y,N,K,M,code_id,unit,rot_out,nullptr,0);
 }
 
-// 기존 pf_moe_plan의 64슬롯 묶음을 8슬롯 MMA로 병렬 처리한다.
+
+// 16바이트 단위 XOR 배치로 ldmatrix가 읽는 여덟 행의 뱅크를 분산한다.
+namespace fq2 {
+FQ2_INLINE u32 panel(u32 r, u32 k) { return r*8 + ((r&7)^k); }
+
+FQ2_INLINE uint4 matrix4(const uint4* p, u32 row, u32 col) {
+    u32 lane = threadIdx.x & 31;
+    u32 addr = __cvta_generic_to_shared(p+panel(row+(lane&15),col+(lane>>4)));
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w) : "r"(addr));
+    return v;
+}
+
+// 128 출력 × 64 토큰. 전문가 가중치는 64경로에서 한 번만 풀고,
+// 일반 선형은 앞서 한 번 풀어 둔 행 우선 INT8을 사용한다.
+template<bool Grouped>
+FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs,
+                         const int8_t* a, const float* scales, const int* sums,
+                         float* y, u32 N, u32 K, u32 M, u32 code, float unit,
+                         u32 rot, const u32* slots, u32 shift) {
+    __shared__ uint4 buf[2048];
+    __shared__ float scale[64], offset[64];
+    u32 tid = threadIdx.x, lane = tid&31, warp = tid/32;
+    u32 n0 = blockIdx.x*128, m0 = Grouped ? 0 : blockIdx.y*64;
+    u32 nr = (warp%4)*32, mr = (warp/4)*32;
+    u32 B = K/128;
+    u32 token = tid/8, kb = tid%8;
+    u32 x0 = Grouped ? (token<M ? slots[token]>>shift : 0) : min(m0+token,M-1);
+    u32 x1 = Grouped ? (token+32<M ? slots[token+32]>>shift : 0) : min(m0+token+32,M-1);
+    u32 xs = Grouped ? (tid<M ? slots[tid]>>shift : 0) : min(m0+tid,M-1);
+    float4 v[2][4] = {};
+    float centre = fq2_centre_s8(code);
+    for (u32 b=0; b<B; ++b) {
+        if (tid<64) {
+            scale[tid] = scales[xs*B+b];
+            offset[tid] = centre*float(sums[xs*B+b]);
+        }
+        const uint4* ax = reinterpret_cast<const uint4*>(a)+8*b+kb;
+        buf[1024+panel(token,kb)] = ax[x0*8*B];
+        buf[1024+panel(token+32,kb)] = ax[x1*8*B];
+#pragma unroll 1
+        for (u32 l=0; l<4; ++l) {
+            if (Grouped) {
+                u32 r = tid%128, k = tid/128+2*l;
+                buf[panel(r,k)] = load_row(weights,N,K,n0+r,b*8+k,code);
+            } else {
+                u32 r = token+32*l;
+                buf[panel(r,kb)] = static_cast<const uint4*>(weights)[((n0+r)*B+b)*8+kb];
+            }
+        }
+        __syncthreads();
+        int4 d[2][4] = {};
+#pragma unroll
+        for (int k=0; k<8; k+=2) {
+            uint4 w[2] = {matrix4(buf,nr,k),matrix4(buf,nr+16,k)};
+#pragma unroll
+            for (int j=0; j<4; j+=2) {
+                uint4 x = matrix4(buf+1024,mr+8*j,k);
+#pragma unroll
+                for (int i=0; i<2; ++i) {
+                    uint4 p = w[i];
+                    int4& h = d[i][j];
+                    int4& q = d[i][j+1];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(h.x),"+r"(h.y),"+r"(h.z),"+r"(h.w)
+                        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.x),"r"(x.z));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(q.x),"+r"(q.y),"+r"(q.z),"+r"(q.w)
+                        : "r"(p.x),"r"(p.y),"r"(p.z),"r"(p.w),"r"(x.y),"r"(x.w));
+                }
+            }
+        }
+#pragma unroll
+        for (int j=0; j<4; ++j) {
+            u32 h = mr+j*8+(lane%4)*2;
+#pragma unroll
+            for (int i=0; i<2; ++i) {
+                int4 p = d[i][j];
+                float4& z = v[i][j];
+                z.x = fmaf(scale[h],float(p.x)-offset[h],z.x);
+                z.y = fmaf(scale[h+1],float(p.y)-offset[h+1],z.y);
+                z.z = fmaf(scale[h],float(p.z)-offset[h],z.z);
+                z.w = fmaf(scale[h+1],float(p.w)-offset[h+1],z.w);
+            }
+        }
+        __syncthreads();
+    }
+    float* tile = reinterpret_cast<float*>(buf);
+#pragma unroll
+    for (int i=0; i<2; ++i) {
+        u32 n = nr+i*16+lane/4;
+        float s0 = rows[n0+n]*unit, s1 = rows[n0+n+8]*unit;
+#pragma unroll
+        for (int j=0; j<4; ++j) {
+            u32 m = mr+8*j+(lane%4)*2;
+            u32 off = panel(m,n/16)*16 + (n&15);
+            u32 next = panel(m+1,n/16)*16 + (n&15);
+            float4 z = v[i][j];
+            tile[off] = z.x*s0; tile[next] = z.y*s0;
+            tile[off+8] = z.z*s1; tile[next+8] = z.w*s1;
+        }
+    }
+    __syncthreads();
+    for (u32 i=warp; i<64 && m0+i<M; i+=8) {
+        u32 out = Grouped ? slots[i] : m0+i;
+        u32 col = lane*4;
+        float4 z = read4(tile+panel(i,col/16)*16+(col&15));
+        if (rot==128) {
+            z = signs4(fht128(z),signs,n0+col);
+            z = make_float4(z.x*norm128,z.y*norm128,z.z*norm128,z.w*norm128);
+        }
+        *reinterpret_cast<float4*>(y+size_t(out)*N+n0+col) = z;
+    }
+}
+} // namespace fq2
+
+extern "C" __global__ void __launch_bounds__(256) fitq2_q4_prefill_kernel(
+    const int8_t* w, const float* rows, const u32* signs, const int8_t* a,
+    const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
+    u32 code, float unit, u32 rot) {
+    fq2::prefill<false>(w,rows,signs,a,scales,sums,y,N,K,M,code,unit,rot,nullptr,0);
+}
+
+// 기존 pf_moe_plan의 64슬롯 묶음마다 하나의 CTA가 128개 출력을 담당한다.
 extern "C" __global__ void __launch_bounds__(256) fitq2_q4_grouped_kernel(
     const uint64_t* table, const int4* wl, const int* count, const u32* sorted,
     const int8_t* a, const float* scales, const int* sums, float* y, u32 N, u32 K, u32 route) {
     if (blockIdx.y >= *count) return;
     int4 work = wl[blockIdx.y];
-    int first = blockIdx.z*8;
-    if (first >= work.z) return;
     u32 e = work.x;
     const u32* codes = reinterpret_cast<const u32*>(table+4*256);
     const float* units = reinterpret_cast<const float*>(codes+256);
-    q4_mma_body(reinterpret_cast<const void*>(table[e]),reinterpret_cast<const float*>(table[256+e]),
-                reinterpret_cast<const u32*>(table[512+e]),a,scales,sums,y,N,K,min(8,work.z-first),
-                codes[e],units[e],route ? 0 : 128,sorted+work.y+first,route ? 0 : 3);
+    fq2::prefill<true>(reinterpret_cast<const void*>(table[e]),reinterpret_cast<const float*>(table[256+e]),
+                reinterpret_cast<const u32*>(table[512+e]),a,scales,sums,y,N,K,work.z,
+                codes[e],units[e],route ? 0 : 128,sorted+work.y,route ? 0 : 3);
 }
 
 // Qwen4: gate/up은 이미 역회전됨. down 부호는 토큰별 전문가 ID로 조회한다.
@@ -372,4 +498,170 @@ extern "C" __global__ void fitq2_q4_vision_f16_kernel(
         out[p]=__float2half(v.x*s); out[p+1]=__float2half(v.y*s);
         out[p+2]=__float2half(v.z*s); out[p+3]=__float2half(v.w*s);
     }
+}
+
+// HC down은 N=256이라 128행 단위로 묶으면 SM 두 개만 사용한다.
+// CTA당 한 출력에 K=8192를 분배하고, 블록별 정수 내적만 공유한다.
+template<int M>
+FQ2_INLINE void hc_down(const uint4* w, const float* rows, const int4* a,
+                       const float* sc, float* y, float unit) {
+    using namespace fq2;
+    __shared__ int part[M][64];
+    u32 t = threadIdx.x, n = blockIdx.x;
+    uint4 p = w[n*512+t];
+    constexpr u32 flip = 0x80808080u;
+#pragma unroll
+    for (int m=0; m<M; ++m) {
+        int4 x = a[m*512+t];
+        int d = __dp4a(int(p.x^flip),x.x,0);
+        d = __dp4a(int(p.y^flip),x.y,d);
+        d = __dp4a(int(p.z^flip),x.z,d);
+        d = __dp4a(int(p.w^flip),x.w,d);
+#pragma unroll
+        for (int j=4; j; j>>=1) d += __shfl_down_sync(full,d,j,8);
+        if (!(t&7)) part[m][t/8] = d;
+    }
+    __syncthreads();
+    if (t < M) {
+        float v = 0;
+#pragma unroll
+        for (int b=0; b<64; ++b) v = fmaf(sc[t*64+b],float(part[t][b]),v);
+        y[t*256+n] = v*(rows[n]*unit);
+    }
+}
+
+extern "C" __global__ void fitq2_q4_hc_down_kernel(
+    const uint4* w, const float* rows, const int4* a, const float* sc, float* y, float unit, u32 M) {
+    if (M == 1) hc_down<1>(w,rows,a,sc,y,unit);
+    else hc_down<8>(w,rows,a,sc,y,unit);
+}
+
+// M=1..8: 각 워프가 독립된 128열을 읽는다. FP32 누산 순서를 유지하기 위해
+// 정수 내적을 원래 블록 순서로 모은다. N=16 단위로 분할하므로 역회전은 후속 처리.
+extern "C" __global__ void fitq2_q4_small_kernel(
+    const void* streams, const float* rows, const int8_t* a, const float* scales,
+    const int* sums, float* y, u32 N, u32 K, u32 M, u32 code, float unit) {
+    using namespace fq2;
+    extern __shared__ int4 dots[];
+    u32 warp = threadIdx.x/32, lane = threadIdx.x%32, g = lane/4, t = lane%4;
+    u32 r = blockIdx.x*16 + g, B = K/128;
+    for (u32 b=warp; b<B; b+=blockDim.x/32) {
+        int4 d = make_int4(0,0,0,0);
+#pragma unroll 1
+        for (u32 j=0; j<4; ++j) {
+            u32 k = b*128 + 32*j;
+            uint4 w = load_row(streams,N,K,r+8*(t&1),k/16+(t>>1),code);
+            mma(d,w,load_a(a,K,g,M,k+4*t),load_a(a,K,g,M,k+4*t+16));
+        }
+        dots[b*32+lane] = d;
+    }
+    __syncthreads();
+    u32 m = 2*t;
+    if (warp || m >= M) return;
+    float centre = fq2_centre_s8(code);
+    float4 v = make_float4(0,0,0,0);
+#pragma unroll 4
+    for (u32 b=0; b<B; ++b) {
+        int4 d = dots[b*32+lane];
+        u32 i = m*B+b, j = min(m+1,M-1)*B+b;
+        v.x = accumulate(v.x,d.x,scales[i],centre,sums[i]);
+        v.z = accumulate(v.z,d.z,scales[i],centre,sums[i]);
+        v.y = accumulate(v.y,d.y,scales[j],centre,sums[j]);
+        v.w = accumulate(v.w,d.w,scales[j],centre,sums[j]);
+    }
+    float s0 = rows[r]*unit, s1 = rows[r+8]*unit;
+    y[size_t(m)*N+r] = v.x*s0; y[size_t(m)*N+r+8] = v.z*s1;
+    if (m+1<M) { y[size_t(m+1)*N+r] = v.y*s0; y[size_t(m+1)*N+r+8] = v.w*s1; }
+}
+
+extern "C" __global__ void fitq2_q4_inverse_kernel(float* y, const u32* signs, u32 N) {
+    u32 start = blockIdx.x*128;
+    y += size_t(blockIdx.y)*N;
+    fq2::inverse(y+start,y,signs,start);
+}
+
+// M=1..8 고유 전문가 합집합(uids/umask/n_uniq) 기반 MoE MMA.
+// 토큰 m(0..7)을 그대로 MMA 컬럼 g에 고정 매핑해 M=1과 M=8의 누적 순서와 결과가 100% 일치한다.
+extern "C" __global__ void fitq2_q4_moe_small_kernel(
+    const uint64_t* table, const u32* ids, const u32* uids, const u32* umask, const u32* n_uniq,
+    const int8_t* a, const float* scales, const int* sums, float* y,
+    u32 N, u32 K, u32 E, u32 route) {
+    using namespace fq2;
+    if (blockIdx.y >= *n_uniq) return;
+    u32 e = uids[blockIdx.y];
+    if (e >= E) return;
+    u32 mask = umask[blockIdx.y];
+    extern __shared__ int4 dots[];
+    u32 warp = threadIdx.x/32, lane = threadIdx.x%32, g = lane/4, t = lane%4;
+    int sl = -1;
+    if ((mask >> g) & 1u) {
+        for (u32 k = 0; k < 8; ++k) {
+            if (ids[g*8 + k] == e) { sl = int(g*8 + k); break; }
+        }
+    }
+    const void* streams = reinterpret_cast<const void*>(table[e]);
+    const float* rows = reinterpret_cast<const float*>(table[E + e]);
+    const u32* codes = reinterpret_cast<const u32*>(table + 4*E);
+    const float* units = reinterpret_cast<const float*>(codes + E);
+    u32 code = codes[e];
+    float unit = units[e];
+    u32 r = blockIdx.x*16 + g, B = K/128;
+    u32 xrow = route ? u32(max(sl, 0)) : g;
+    bool active = sl >= 0;
+    for (u32 b = warp; b < B; b += blockDim.x/32) {
+        int4 d = make_int4(0,0,0,0);
+#pragma unroll 1
+        for (u32 j = 0; j < 4; ++j) {
+            u32 k = b*128 + 32*j;
+            uint4 w = load_row(streams, N, K, r + 8*(t&1), k/16 + (t>>1), code);
+            int a0 = active ? *reinterpret_cast<const int*>(a + size_t(xrow)*K + k + 4*t) : 0;
+            int a1 = active ? *reinterpret_cast<const int*>(a + size_t(xrow)*K + k + 4*t + 16) : 0;
+            mma(d, w, a0, a1);
+        }
+        dots[b*32 + lane] = d;
+    }
+    __syncthreads();
+    if (warp) return;
+    u32 m = 2*t;
+    int s0_id = __shfl_sync(full, sl, m*4);
+    int s1_id = __shfl_sync(full, sl, (m+1)*4);
+    if (s0_id < 0 && s1_id < 0) return;
+    u32 x0 = route ? u32(max(s0_id, 0)) : m;
+    u32 x1 = route ? u32(max(s1_id, 0)) : (m+1);
+    float centre = fq2_centre_s8(code);
+    float4 v = make_float4(0,0,0,0);
+#pragma unroll 4
+    for (u32 b = 0; b < B; ++b) {
+        int4 d = dots[b*32 + lane];
+        if (s0_id >= 0) {
+            size_t i = size_t(x0)*B + b;
+            v.x = accumulate(v.x, d.x, scales[i], centre, sums[i]);
+            v.z = accumulate(v.z, d.z, scales[i], centre, sums[i]);
+        }
+        if (s1_id >= 0) {
+            size_t j = size_t(x1)*B + b;
+            v.y = accumulate(v.y, d.y, scales[j], centre, sums[j]);
+            v.w = accumulate(v.w, d.w, scales[j], centre, sums[j]);
+        }
+    }
+    float rs0 = rows[r]*unit, rs1 = rows[r+8]*unit;
+    if (s0_id >= 0) {
+        size_t o = size_t(s0_id)*N + r;
+        y[o] = v.x*rs0; y[o+8] = v.z*rs1;
+    }
+    if (s1_id >= 0) {
+        size_t o = size_t(s1_id)*N + r;
+        y[o] = v.y*rs0; y[o+8] = v.w*rs1;
+    }
+}
+
+extern "C" __global__ void fitq2_q4_moe_inverse_kernel(
+    float* y, const uint64_t* table, const u32* ids, u32 N, u32 E) {
+    u32 start = blockIdx.x*128;
+    u32 route = blockIdx.y;
+    u32 e = ids[route];
+    if (e >= E) return;
+    const u32* signs = reinterpret_cast<const u32*>(table[2*E + e]);
+    y += size_t(route)*N;
+    fq2::inverse(y+start, y, signs, start);
 }

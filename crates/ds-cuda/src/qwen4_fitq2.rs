@@ -30,6 +30,7 @@ pub(crate) struct Batch<'a, 'd> {
     scratch: u64,
     rows: usize,
     plan: Option<[u64; 3]>,
+    uniq: Option<[u64; 3]>,
     chunked: bool,
     blas: Option<(&'a CublasF16, u64)>,
 }
@@ -50,12 +51,13 @@ impl<'d> Qwen4Exec<'d> {
             rows,
             blas: None,
             plan: None,
+            uniq: None,
             chunked: false,
         }
     }
 }
 
-pub(crate) const WBUF: usize = 64 << 20;
+pub(crate) const WBUF: usize = 16 << 20;
 impl<'a, 'd> Batch<'a, 'd> {
     pub fn chunk(mut self, scratch: u64, cb: Option<&'a CublasF16>, wbuf: u64) -> Self {
         self.scratch = scratch;
@@ -100,7 +102,7 @@ impl<'a, 'd> Batch<'a, 'd> {
         let rot = if defer { 0u32 } else { l.rot_out as u32 };
         self.quant(x, l.sign_in, k)?;
         let (a, sc, sum) = self.buffers();
-        if let Some((cb, w8)) = self.blas.filter(|_| m > 16 && l.n * l.k <= 16 << 20) {
+        if let Some((_, w8)) = self.blas.filter(|_| m > 16 && n % 128 == 0 && l.n * l.k <= WBUF) {
             let mut p = kargs![w, w8, n, k, id];
             unsafe {
                 self.k.launch(
@@ -112,56 +114,39 @@ impl<'a, 'd> Batch<'a, 'd> {
                     &mut p,
                 )?
             };
-            let bytes = l.n * l.k;
-            let partial = w8 + bytes as u64;
-            let splits = l.k / 128;
-            let tile = (WBUF - bytes) / (splits * l.n * 4);
-            for i in (0..self.rows).step_by(tile) {
-                let count = tile.min(self.rows - i);
-                let ax = a + (i * l.k) as u64;
-                unsafe { cb.gemm_i8_nt_splitk(count, l.n, l.k, splits, ax, w8, partial, self.st.handle())? };
-                let (scale, sums, out, rows) = (
-                    sc + (i * splits * 4) as u64,
-                    sum + (i * splits * 4) as u64,
-                    y + (i * l.n * 4) as u64,
-                    count as u32,
-                );
-                let mut p = kargs![partial, s, o, scale, sums, out, n, k, rows, id, u, rot];
-                unsafe {
-                    self.k.launch(
-                        "fitq2_b128_epilogue_f32_kernel",
-                        [n.div_ceil(128), rows, 1],
-                        128,
-                        0,
-                        self.st,
-                        &mut p,
-                    )?
-                };
+            let mut p = kargs![w8, s, o, a, sc, sum, y, n, k, m, id, u, rot];
+            return unsafe {
+                self.k.launch("fitq2_q4_prefill_kernel", [n / 128, m.div_ceil(64), 1], 256, 0, self.st, &mut p)
+            };
+        }
+        if m <= 8 && rot != 1 {
+            unsafe {
+                if id == 15 && n == 256 && k == 8192 && (m == 1 || m == 8) {
+                    let mut p = kargs![w, s, a, sc, y, u, m];
+                    self.k.launch("fitq2_q4_hc_down_kernel", [n, 1, 1], 512, 0, self.st, &mut p)?;
+                } else {
+                    let mut p = kargs![w, s, a, sc, sum, y, n, k, m, id, u];
+                    self.k.launch("fitq2_q4_small_kernel", [n / 16, 1, 1],
+                                  (k / 128).min(8) * 32, (k / 128) * 512, self.st, &mut p)?;
+                }
+                if rot == 128 {
+                    let mut p = kargs![y, o, n];
+                    self.k.launch("fitq2_q4_inverse_kernel", [n / 128, m, 1], 32, 0, self.st, &mut p)?;
+                }
             }
             return Ok(());
         }
         let mut p = kargs![w, s, o, a, sc, sum, y, n, k, m, id, u, rot];
         let gx = if rot == 1 { n / 16 } else { n / 128 };
         unsafe {
-            if m == 1 {
-                self.k.launch(
-                    "fitq2_gemv_f32_kernel",
-                    [gx, 1, 1],
-                    if rot == 1 { 128 } else { 1024 },
-                    0,
-                    self.st,
-                    &mut p,
-                )
-            } else {
-                self.k.launch(
-                    "fitq2_mma_s8_b128_kernel",
-                    [gx, m.div_ceil(8), 1],
-                    256,
-                    0,
-                    self.st,
-                    &mut p,
-                )
-            }
+            self.k.launch(
+                "fitq2_mma_s8_b128_kernel",
+                [gx, m.div_ceil(8), 1],
+                256,
+                0,
+                self.st,
+                &mut p,
+            )
         }
     }
 
@@ -227,6 +212,11 @@ impl<'a, 'd> Batch<'a, 'd> {
         self
     }
 
+    pub fn uniq(mut self, uids: u64, umask: u64, n_uniq: u64) -> Self {
+        self.uniq = Some([uids, umask, n_uniq]);
+        self
+    }
+
     pub fn routed(&self, mlp: &Qwen4Mlp, x: u64, ids: u64, gu: u64, dn: u64) -> Result<(), String> {
         let (a, sc, sum) = self.buffers();
         let (m, e, top) = (self.rows as u32, 256u32, 8u32);
@@ -247,13 +237,31 @@ impl<'a, 'd> Batch<'a, 'd> {
                 unsafe {
                     self.k.launch(
                         "fitq2_q4_grouped_kernel",
-                        [n / 128, (8 * m).div_ceil(64) + 256, 8],
+                        [n / 128, (8 * m).div_ceil(64) + 256, 1],
                         256,
                         0,
                         self.st,
                         &mut p,
                     )?
                 };
+                continue;
+            }
+            if let Some([uids, umask, n_uniq]) = self.uniq.filter(|_| m > 1 && m <= 8) {
+                let mut p = kargs![table, ids, uids, umask, n_uniq, a, sc, sum, y, n, k, e, route];
+                unsafe {
+                    self.k.launch(
+                        "fitq2_q4_moe_small_kernel",
+                        [n / 16, top * m, 1],
+                        (k / 128).min(8) * 32,
+                        (k / 128) * 512,
+                        self.st,
+                        &mut p,
+                    )?;
+                    if rot == 128 {
+                        let mut p = kargs![y, table, ids, n, e];
+                        self.k.launch("fitq2_q4_moe_inverse_kernel", [n / 128, top * m, 1], 32, 0, self.st, &mut p)?;
+                    }
+                }
                 continue;
             }
             let mut p = kargs![table, ids, a, sc, sum, y, n, k, m, e, top, rot, route];

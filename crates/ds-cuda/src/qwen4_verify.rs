@@ -79,12 +79,12 @@ pub(crate) struct Bufs8 {
     key_rot: u64,
     val_rot: u64,
     ple_gated: u64,
-    hfin: u64,
+    pub(crate) hfin: u64,
     hrot: u64,
     pub(crate) logits: u64,
     part_val: u64,
     part_idx: u64,
-    next_tok: u64,
+    pub(crate) next_tok: u64,
     inbuf: u64,
     taps: u64,
     gdn_cache: u64,
@@ -548,7 +548,9 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { self.fit.launch("qwen4_moe_router_top8_m_f32", [1, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         if self.fq2.is_some() {
-            self.batch(&self.stream, m).routed(mlp, v.blk_in, v.top_ids, v.y_gu, v.y_dn)?;
+            self.batch(&self.stream, m)
+                .uniq(v.uids, v.umask, v.n_uniq)
+                .routed(mlp, v.blk_in, v.top_ids, v.y_gu, v.y_dn)?;
         } else {
             let gu = &mlp.gate_up;
             self.moe_gemv_m("qwen4_moe_gemv_tc_gu", self.cfg.gu_nw, v.xrot, gu, v.y_gu)?;
@@ -835,6 +837,22 @@ impl<'d> Qwen4Exec<'d> {
         self.synchronize()?;
         let ids = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         Ok((ids, i32::from_le_bytes([nu[0], nu[1], nu[2], nu[3]])))
+    }
+
+    /// FITQ 2.0 AR M=1: 검증창(M=8)과 동일한 커널·누적 순서로 단일 토큰을 실행하고 GDN 상태를 전진시킨다.
+    pub(crate) fn step_verify_ar_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
+        self.upload_inputs_m(tokens, pos, 1)?;
+        if self.graph.borrow().is_none() {
+            self.synchronize()?;
+            self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
+            let r = self.enqueue_m(1, None).and_then(|()| self.commit_window_all());
+            let g = self.stream.end_capture().map_err(s)?;
+            r?;
+            let exec = g.instantiate(0).map_err(s)?;
+            *self.graph.borrow_mut() = Some(exec);
+        }
+        let gr = self.graph.borrow();
+        gr.as_ref().unwrap().launch(&self.stream).map_err(s)
     }
 
     /// 검증창을 CUDA Graph로 실행한다(M별 첫 호출 시 캡처).

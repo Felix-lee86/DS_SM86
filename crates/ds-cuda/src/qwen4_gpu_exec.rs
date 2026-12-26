@@ -1028,6 +1028,9 @@ impl<'d> Qwen4Exec<'d> {
 
     /// CUDA Graph 한 토큰(첫 호출 시 캡처). 호스트 입력 H2D 1회 + `cuGraphLaunch` 1회.
     pub fn step_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
+        if self.fq2.is_some() {
+            return self.step_verify_ar_graph(tokens, pos);
+        }
         self.upload_inputs(tokens, pos)?;
         if self.graph.borrow().is_none() {
             self.sync()?;
@@ -1045,8 +1048,9 @@ impl<'d> Qwen4Exec<'d> {
     /// 마지막으로 실행한 토큰의 argmax 결과(4 B D2H).
     pub fn read_next_token(&self) -> Result<u32, String> {
         let mut out = self.pinned_out.borrow_mut();
+        let ptr = if self.fq2.is_some() { self.v8.b.next_tok } else { self.b.next_tok };
         self.drv
-            .memcpy_d2h_async_at(&mut out.as_mut_slice()[..4], self.b.next_tok, &self.stream)
+            .memcpy_d2h_async_at(&mut out.as_mut_slice()[..4], ptr, &self.stream)
             .map_err(|e| e.to_string())?;
         self.sync()?;
         let s = out.as_slice();
@@ -1062,11 +1066,13 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
-        self.read_f32(self.b.logits, VOCAB)
+        let ptr = if self.fq2.is_some() { self.v8.b.logits } else { self.b.logits };
+        self.read_f32(ptr, VOCAB)
     }
 
     pub fn read_hfinal(&self) -> Result<Vec<f32>, String> {
-        self.read_f32(self.b.hfin, D)
+        let ptr = if self.fq2.is_some() { self.v8.b.hfin } else { self.b.hfin };
+        self.read_f32(ptr, D)
     }
 
     /// 덤프 슬롯: 0 = emb, `1 + l` = L{l} 이후, `41` = PLE 이후.
