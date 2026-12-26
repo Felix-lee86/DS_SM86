@@ -460,7 +460,7 @@ FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const floa
 
 // grid(N/128, S, 1), block(256), M<=16, N%128==0. part 배치는 split-K GEMV와 같다
 // ([M,S,N]) → fitq2_gemv_splitk_finish_kernel(grid(N/128,M))로 합산·역회전.
-extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_m16_splitk_partial_kernel(
+extern "C" __global__ void __launch_bounds__(256,3) fitq2_mma_m16_splitk_partial_kernel(
     const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
     u32 N, u32 K, u32 M, u32 code_id, u32 S) {
     FQ2_DISPATCH(code_id, fq2::m16_splitk_body, streams,a,scales,sums,part,N,K,M,S);
