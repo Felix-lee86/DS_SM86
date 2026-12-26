@@ -813,16 +813,27 @@ extern "C" __global__ void __launch_bounds__(256,4) fitq2_mma_s8_b128_kernel(
 }
 
 namespace fq2 {
+FQ2_INLINE void cp16_cg(void* dst, const void* src) {
+    u32 d = __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src));
+}
+FQ2_INLINE void cp16_ca_z(void* dst, const void* src, u32 src_bytes) {
+    u32 d = __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(src_bytes));
+}
+FQ2_INLINE void cp_commit() { asm volatile("cp.async.commit_group;"); }
+template<int N> FQ2_INLINE void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N)); }
+
 // 검증창(M=2..16) split-K MMA 부분합 (POSTMORTEM C1·C9·A1).
-// 1) CTA 공용 sa[2][16][32](4 KiB)에 A8 16토큰×128B를 b당 1회 병합 로드(8워프 중복 글로벌 로드 제거).
-// 2) 워프 전용 sw[8][2][48](3 KiB)에 (kb0, kb1) 두 16×16 타일을 연속 주소 병합 로드 + 4-u32 레지스터
-//    다음 타일 프리페치(이전: 워프 내 t>>1 2-stride 점프 + 스레드당 10~14회 비병합 스칼라 로드).
-// 3) 행·토큰별 부분합은 splitk_body(M=1)와 같은 청크·같은 b 순서·같은 accumulate라 같은 S면 비트 동일(AR==Spec).
+// 1) W%4==0 주력 코드(fq2..fq6, 3.8bpw 416투영 100%): b(128K=8kb×8r_tile) 전체와 A8 16토큰을
+//    2-stage SMEM 더블버퍼(spack 24KiB + sa 4KiB = 28KiB)로 cp.async 16B 연속 버스트 프리페치.
+//    b당 배리어 1회로 DRAM 레이턴시와 4×(tile_row+mma)를 완전 중첩한다.
+// 2) 행·토큰별 부분합은 splitk_body(M=1)와 같은 청크·같은 b 순서·같은 accumulate라 같은 S면 비트 동일(AR==Spec).
 template<int C>
 FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const float* scales, const int* sums,
                                 float* part, u32 N, u32 K, u32 M, u32 S,
-                                int (*sa)[16][32], u32 (*sw)[2][48]) {
-    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+                                int (*sa)[16][32], u32 (*spack)[8 * 8 * 48]) {
+    u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     u32 s = blockIdx.y, r_tile = blockIdx.x * 8 + warp;
     u32 r = r_tile * 16 + g;
     u32 nb = K / 128, per = (nb + S - 1) / S, b0 = s * per, b1 = min(nb, b0 + per);
@@ -868,22 +879,85 @@ FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const floa
                 v1.y = accumulate(v1.y, d1.y, sc, centre, su); v1.w = accumulate(v1.w, d1.w, sc, centre, su);
             }
         }
+    } else if constexpr (fq2_words(C) % 4 == 0) {
+        constexpr u32 W = fq2_words(C);
+        constexpr u32 NQ = 8 * (W / 4); // kb당 연속 8 r_tile의 16B 워드 수 (32..96)
+        const size_t stride_kb = size_t(N >> 4) * W;
+        const u32* wbase_cta = static_cast<const u32*>(streams) + size_t(blockIdx.x * 8) * W;
+        const u32 arow = tid >> 3, achunk = tid & 7;
+        const bool a_valid = (tid < 128) && (arow < M);
+        const u32 a_src_bytes = a_valid ? 16u : 0u;
+
+        auto issue_b = [&](u32 b_idx, u32 slot) {
+            const uint4* src_kb = reinterpret_cast<const uint4*>(
+                wbase_cta + size_t(8 * b_idx + warp) * stride_kb);
+            uint4* dst_kb = reinterpret_cast<uint4*>(spack[slot]) + size_t(warp) * NQ;
+#pragma unroll
+            for (u32 i = lane; i < NQ; i += 32) {
+                cp16_cg(dst_kb + i, src_kb + i);
+            }
+            if (tid < 128) {
+                const void* asrc = a_valid
+                    ? static_cast<const void*>(a + size_t(arow) * K + size_t(b_idx) * 128 + achunk * 16)
+                    : static_cast<const void*>(a);
+                cp16_ca_z(reinterpret_cast<uint4*>(sa[slot][arow]) + achunk, asrc, a_src_bytes);
+            }
+            cp_commit();
+        };
+
+        if (b0 < b1) {
+            issue_b(b0, 0);
+            cp_wait<0>();
+            __syncthreads();
+        }
+#pragma unroll 1
+        for (u32 b = b0; b < b1; ++b) {
+            u32 slot = (b - b0) & 1;
+            if (b + 1 < b1) issue_b(b + 1, slot ^ 1);
+            int (*sa_b)[32] = sa[slot];
+            const u32* sp_b = spack[slot];
+            int4 d0 = make_int4(0, 0, 0, 0), d1 = make_int4(0, 0, 0, 0);
+#pragma unroll
+            for (u32 j = 0; j < 4; ++j) {
+                u32 kb_local = 2 * j + (t >> 1);
+                const u32* tw = sp_b + (kb_local * 8 + warp) * W;
+                uint4 w = tile_row<C>(tw, int(g + 8 * (t & 1)));
+                u32 col = 8 * j + t;
+                exchange<1>(w.x, w.y); exchange<1>(w.z, w.w);
+                exchange<2>(w.x, w.z); exchange<2>(w.y, w.w);
+                mma_raw(d0, w, sa_b[g][col], sa_b[g][col + 4]);
+                if (hi) mma_raw(d1, w, sa_b[g + 8][col], sa_b[g + 8][col + 4]);
+            }
+            if (m < M) {
+                u32 idx = m * nb + b;
+                float sc = scales[idx]; int su = sums[idx];
+                v0.x = accumulate(v0.x, d0.x, sc, centre, su); v0.z = accumulate(v0.z, d0.z, sc, centre, su);
+            }
+            if (m + 1 < M) {
+                u32 idx = (m + 1) * nb + b;
+                float sc = scales[idx]; int su = sums[idx];
+                v0.y = accumulate(v0.y, d0.y, sc, centre, su); v0.w = accumulate(v0.w, d0.w, sc, centre, su);
+            }
+            if (m + 8 < M) {
+                u32 idx = (m + 8) * nb + b;
+                float sc = scales[idx]; int su = sums[idx];
+                v1.x = accumulate(v1.x, d1.x, sc, centre, su); v1.z = accumulate(v1.z, d1.z, sc, centre, su);
+            }
+            if (m + 9 < M) {
+                u32 idx = (m + 9) * nb + b;
+                float sc = scales[idx]; int su = sums[idx];
+                v1.y = accumulate(v1.y, d1.y, sc, centre, su); v1.w = accumulate(v1.w, d1.w, sc, centre, su);
+            }
+            if (b + 1 < b1) {
+                cp_wait<0>();
+                __syncthreads();
+            }
+        }
     } else {
+        // W%4!=0 극저비트(fq0p5..fq1p75) 폴백 경로.
         constexpr u32 W = fq2_words(C);
         const size_t stride_kb = size_t(N >> 4) * W;
         const u32* wbase = static_cast<const u32*>(streams) + size_t(r_tile) * W;
-        u32 p0 = 0, p1 = 0, q0 = 0, q1 = 0;
-        auto fetch_pair = [&](u32 kb0) {
-            const u32* g0 = wbase + size_t(kb0) * stride_kb;
-            const u32* g1 = g0 + stride_kb;
-            p0 = (lane < W) ? __ldg(g0 + lane) : 0u;
-            q0 = (lane < W) ? __ldg(g1 + lane) : 0u;
-            if constexpr (W > 32) {
-                p1 = (lane + 32 < W) ? __ldg(g0 + lane + 32) : 0u;
-                q1 = (lane + 32 < W) ? __ldg(g1 + lane + 32) : 0u;
-            }
-        };
-        if (b0 < b1) fetch_pair(b0 * 8);
 #pragma unroll 1
         for (u32 b = b0; b < b1; ++b) {
             int (*sa_b)[32] = sa[b & 1];
@@ -892,17 +966,14 @@ FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const floa
             sa_b[warp + 8][lane] = (warp + 8 < M) ? ab[size_t(warp + 8) * k_ints] : 0;
             __syncthreads();
             int4 d0 = make_int4(0, 0, 0, 0), d1 = make_int4(0, 0, 0, 0);
+            u32* tw0 = spack[0] + warp * 96;
+            u32* tw1 = tw0 + 48;
 #pragma unroll
             for (u32 j = 0; j < 4; ++j) {
-                u32* tw0 = sw[warp][0];
-                u32* tw1 = sw[warp][1];
-                if (lane < W) { tw0[lane] = p0; tw1[lane] = q0; }
-                if constexpr (W > 32) {
-                    if (lane + 32 < W) { tw0[lane + 32] = p1; tw1[lane + 32] = q1; }
-                }
+                const u32* g0 = wbase + size_t(b * 8 + 2 * j) * stride_kb;
+                const u32* g1 = g0 + stride_kb;
+                if (lane < W) { tw0[lane] = __ldg(g0 + lane); tw1[lane] = __ldg(g1 + lane); }
                 __syncwarp();
-                if (j < 3) fetch_pair(b * 8 + 2 * (j + 1));
-                else if (b + 1 < b1) fetch_pair((b + 1) * 8);
                 uint4 w = tile_row<C>((t >> 1) ? tw1 : tw0, int(g + 8 * (t & 1)));
                 u32 col = 8 * j + t;
                 exchange<1>(w.x, w.y); exchange<1>(w.z, w.w);
@@ -947,9 +1018,143 @@ FQ2_INLINE void m16_splitk_body(const void* streams, const int8_t* a, const floa
 extern "C" __global__ void __launch_bounds__(256, 3) fitq2_mma_m16_splitk_partial_kernel(
     const void* streams, const int8_t* a, const float* scales, const int* sums, float* part,
     u32 N, u32 K, u32 M, u32 code_id, u32 S) {
-    __shared__ int sa[2][16][32];
-    __shared__ u32 sw[8][2][48];
-    FQ2_DISPATCH(code_id, fq2::m16_splitk_body, streams, a, scales, sums, part, N, K, M, S, sa, sw);
+    __shared__ alignas(16) int sa[2][16][32];
+    __shared__ alignas(16) u32 spack[2][8 * 8 * 48];
+    FQ2_DISPATCH(code_id, fq2::m16_splitk_body, streams, a, scales, sums, part, N, K, M, S, sa, spack);
+}
+
+// FITQ 2.0 plain8 LM-head 전용 고속 MMA (M=1..16 공용 → AR==Spec 비트 동일).
+// 128행 × M(<=16)토큰, W 1회 읽기 + 2단 cp.async(sb 36KiB + sa 4KiB = 40KiB < 48KiB) +
+// block-128 A8 스케일(centre=0, sums 불필요) + s_row F32 + scale/softcap 1-Pass 융합.
+// grid(N/128, 1, 1), block(256).
+extern "C" __global__ void __launch_bounds__(256, 2) fitq2_plain8_lmhead_m16_kernel(
+    const uint8_t* __restrict__ u8, const float* __restrict__ s_row,
+    const int8_t* __restrict__ a, const float* __restrict__ scales,
+    float* __restrict__ out,
+    u32 M, u32 N, u32 K, float logit_scale, float logit_cap) {
+    using namespace fq2;
+    constexpr u32 B_STRIDE = 144; // 128B + 16B 패딩 (16B 정렬 유지 + 뱅크 분산)
+    constexpr u32 A_STRIDE = 144;
+    __shared__ alignas(16) uint8_t sb[2][128 * B_STRIDE];
+    __shared__ alignas(16) int8_t sa[2][16 * A_STRIDE];
+
+    u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    u32 g = lane >> 2, t = lane & 3;
+    u32 n0 = blockIdx.x * 128;
+    u32 r_local = warp * 16 + g;
+    u32 r0 = n0 + r_local, r1 = r0 + 8;
+    u32 nb = K >> 7;
+    u32 m = t * 2;
+    bool hi = M > 8;
+
+    // B 16B cp.async 좌표: 워프당 16행, 32레인 = 4행그룹 × 8청크(16B) × 4행반복
+    u32 b_chunk = lane & 7, b_lrow = lane >> 3;
+    u32 brow0 = warp * 16 + b_lrow;
+    const uint8_t* bsrc0 = u8 + size_t(n0 + brow0 + 0) * K + (b_chunk << 4);
+    const uint8_t* bsrc1 = u8 + size_t(n0 + brow0 + 4) * K + (b_chunk << 4);
+    const uint8_t* bsrc2 = u8 + size_t(n0 + brow0 + 8) * K + (b_chunk << 4);
+    const uint8_t* bsrc3 = u8 + size_t(n0 + brow0 + 12) * K + (b_chunk << 4);
+    u32 bdst_off0 = (brow0 + 0) * B_STRIDE + (b_chunk << 4);
+    u32 bdst_off1 = (brow0 + 4) * B_STRIDE + (b_chunk << 4);
+    u32 bdst_off2 = (brow0 + 8) * B_STRIDE + (b_chunk << 4);
+    u32 bdst_off3 = (brow0 + 12) * B_STRIDE + (b_chunk << 4);
+
+    // A 16B cp.async 좌표: tid < 128이 16토큰 × 8청크(16B) 로드
+    u32 arow = tid >> 3, achunk = tid & 7;
+    bool a_valid = (tid < 128) && (arow < M);
+    u32 a_src_bytes = a_valid ? 16u : 0u;
+    u32 adst_off = arow * A_STRIDE + (achunk << 4);
+
+    auto issue_b = [&](u32 b_idx, u32 slot) {
+        u32 koff = b_idx << 7;
+        cp16_cg(sb[slot] + bdst_off0, bsrc0 + koff);
+        cp16_cg(sb[slot] + bdst_off1, bsrc1 + koff);
+        cp16_cg(sb[slot] + bdst_off2, bsrc2 + koff);
+        cp16_cg(sb[slot] + bdst_off3, bsrc3 + koff);
+        if (tid < 128) {
+            const void* asrc = a_valid
+                ? static_cast<const void*>(a + size_t(arow) * K + koff + (achunk << 4))
+                : static_cast<const void*>(a);
+            cp16_ca_z(sa[slot] + adst_off, asrc, a_src_bytes);
+        }
+        cp_commit();
+    };
+
+    float4 v0 = make_float4(0, 0, 0, 0), v1 = make_float4(0, 0, 0, 0);
+    if (nb > 0) {
+        issue_b(0, 0);
+        cp_wait<0>();
+        __syncthreads();
+    }
+#pragma unroll 1
+    for (u32 b = 0; b < nb; ++b) {
+        u32 slot = b & 1;
+        if (b + 1 < nb) issue_b(b + 1, slot ^ 1);
+        const uint8_t* bp = sb[slot] + (r_local + 8 * (t & 1)) * B_STRIDE;
+        const int8_t* ap0 = sa[slot] + g * A_STRIDE;
+        const int8_t* ap1 = sa[slot] + (g + 8) * A_STRIDE;
+        int4 d0 = make_int4(0, 0, 0, 0), d1 = make_int4(0, 0, 0, 0);
+#pragma unroll
+        for (u32 j = 0; j < 4; ++j) {
+            uint4 w = *reinterpret_cast<const uint4*>(bp + j * 32 + (t >> 1) * 16);
+            w.x ^= 0x80808080u; w.y ^= 0x80808080u; w.z ^= 0x80808080u; w.w ^= 0x80808080u;
+            exchange<1>(w.x, w.y); exchange<1>(w.z, w.w);
+            exchange<2>(w.x, w.z); exchange<2>(w.y, w.w);
+            u32 col = (8 * j + t) * 4;
+            int x0 = *reinterpret_cast<const int*>(ap0 + col);
+            int x1 = *reinterpret_cast<const int*>(ap0 + col + 16);
+            mma_raw(d0, w, x0, x1);
+            if (hi) {
+                int y0 = *reinterpret_cast<const int*>(ap1 + col);
+                int y1 = *reinterpret_cast<const int*>(ap1 + col + 16);
+                mma_raw(d1, w, y0, y1);
+            }
+        }
+        if (m < M) {
+            float sc = scales[size_t(m) * nb + b];
+            v0.x = fmaf(sc, float(d0.x), v0.x); v0.z = fmaf(sc, float(d0.z), v0.z);
+        }
+        if (m + 1 < M) {
+            float sc = scales[size_t(m + 1) * nb + b];
+            v0.y = fmaf(sc, float(d0.y), v0.y); v0.w = fmaf(sc, float(d0.w), v0.w);
+        }
+        if (m + 8 < M) {
+            float sc = scales[size_t(m + 8) * nb + b];
+            v1.x = fmaf(sc, float(d1.x), v1.x); v1.z = fmaf(sc, float(d1.z), v1.z);
+        }
+        if (m + 9 < M) {
+            float sc = scales[size_t(m + 9) * nb + b];
+            v1.y = fmaf(sc, float(d1.y), v1.y); v1.w = fmaf(sc, float(d1.w), v1.w);
+        }
+        if (b + 1 < nb) {
+            cp_wait<0>();
+            __syncthreads();
+        }
+    }
+
+    float s0 = s_row[r0], s1 = s_row[r1];
+    auto finalize = [&](float v, float sr) -> float {
+        float y = v * sr;
+        if (logit_cap > 0.0f) y = logit_cap * tanhf((y * logit_scale) / logit_cap);
+        else y *= logit_scale;
+        return y;
+    };
+    if (m < M) {
+        out[size_t(m) * N + r0] = finalize(v0.x, s0);
+        out[size_t(m) * N + r1] = finalize(v0.z, s1);
+    }
+    if (m + 1 < M) {
+        out[size_t(m + 1) * N + r0] = finalize(v0.y, s0);
+        out[size_t(m + 1) * N + r1] = finalize(v0.w, s1);
+    }
+    if (m + 8 < M) {
+        out[size_t(m + 8) * N + r0] = finalize(v1.x, s0);
+        out[size_t(m + 8) * N + r1] = finalize(v1.z, s1);
+    }
+    if (m + 9 < M) {
+        out[size_t(m + 9) * N + r0] = finalize(v1.y, s0);
+        out[size_t(m + 9) * N + r1] = finalize(v1.w, s1);
+    }
 }
 
 

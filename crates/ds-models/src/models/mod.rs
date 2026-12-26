@@ -123,25 +123,48 @@ pub fn detect_fitq_version(path: &Path) -> u32 {
     1
 }
 
-/// FITQ 2.0 디렉토리에서 비전 텐서만 담은 샤드를 찾는다(FITQ 1.0 `vision.safetensors`와 같은 키 집합).
-/// 텍스트 본체는 이 샤드를 VRAM에 올리지 않고, 비전 인코더가 온디맨드로 읽는다.
-pub fn fitq2_vision_shard(dir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read(dir.join("fitq_manifest.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+/// FITQ 2.0 디렉토리에서 비전 텐서만 담은 샤드(인덱스, 파일 경로, 양자화 포함 여부)를 찾는다.
+fn find_fitq2_vision_shard_info(dir: &Path, v: &serde_json::Value) -> Option<(PathBuf, bool)> {
     let shards = v.get("meta")?.get("shards")?.as_array()?;
     let tensors = v.get("tensors")?.as_object()?;
     shards.iter().enumerate().find_map(|(i, sh)| {
-        let mut in_shard = tensors
-            .iter()
-            .filter(|(_, t)| t.get("shard").and_then(serde_json::Value::as_u64) == Some(i as u64))
-            .peekable();
-        in_shard.peek()?;
-        if !in_shard.all(|(name, _)| ds_cuda::is_muse_vision_tensor(name)) {
+        let mut any = false;
+        let mut has_non_exact = false;
+        for (name, t) in tensors.iter() {
+            if t.get("shard").and_then(serde_json::Value::as_u64) != Some(i as u64) {
+                continue;
+            }
+            any = true;
+            let is_vis = t.get("role").and_then(serde_json::Value::as_str) == Some("vision")
+                || ds_cuda::is_muse_vision_tensor(name);
+            if !is_vis {
+                return None;
+            }
+            if matches!(t.get("kind").and_then(serde_json::Value::as_str), Some(k) if k != "exact") {
+                has_non_exact = true;
+            }
+        }
+        if !any {
             return None;
         }
         let p = dir.join(sh.get("file")?.as_str()?);
-        p.is_file().then_some(p)
+        p.is_file().then_some((p, has_non_exact))
     })
+}
+
+/// FITQ 2.0 디렉토리에서 비전 로더 입력 경로를 찾는다.
+/// - 모든 비전 텐서가 `exact` BF16이면 해당 `.safetensors` 샤드 경로를 반환한다.
+/// - `packed`(`fq6` 등) 비전 텐서가 포함되면 `fitq_manifest.json` 경로를 반환해 온디맨드 역양자화 로더를 사용한다.
+pub fn fitq2_vision_shard(dir: &Path) -> Option<PathBuf> {
+    let manifest_path = dir.join("fitq_manifest.json");
+    let raw = std::fs::read(&manifest_path).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let (shard_path, has_non_exact) = find_fitq2_vision_shard_info(dir, &v)?;
+    if has_non_exact {
+        Some(manifest_path)
+    } else {
+        Some(shard_path)
+    }
 }
 
 /// FITQ 2.0 Muse의 텍스트 상주 VRAM 가중치 추정(바이트): 샤드 합 − 비전 샤드 − (exact BF16 head면) 호스트 임베딩.
@@ -156,8 +179,8 @@ pub fn fitq2_muse_resident_bytes(dir: &Path) -> Option<u64> {
         .iter()
         .filter_map(|s| s.get("bytes").and_then(serde_json::Value::as_u64))
         .sum();
-    let vision = fitq2_vision_shard(dir)
-        .and_then(|p| std::fs::metadata(p).ok())
+    let vision = find_fitq2_vision_shard_info(dir, &v)
+        .and_then(|(p, _)| std::fs::metadata(p).ok())
         .map_or(0, |m| m.len());
     let tensors = v.get("tensors")?.as_object()?;
     let exact_bf16_bytes = |name: &str| -> Option<u64> {

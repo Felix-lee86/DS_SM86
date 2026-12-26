@@ -16,6 +16,7 @@ use std::path::Path;
 use crate::cublas_bf16::{CublasBf16, CublasBf16Error};
 use crate::driver::{CudaDriver, CudaError, CudaEvent, CudaFunc, CudaModule, CudaStream, PinnedBuf};
 use crate::ops_ref::{bf16_to_f32, f32_to_bf16_rne};
+use ds_core::fitq2_pack::{decode_fq_tile, dequant_fq_value, Fitq2Pack, Fitq2Storage, FqCode};
 
 // ------------------------------------------------------------------ 상수
 pub const VISION_HIDDEN: usize = 1536;
@@ -387,10 +388,269 @@ pub struct VisionWeights {
     proj_off: [usize; 3],
 }
 
+/// SafeTensors(BF16 exact) 또는 FITQ 2.0(`fitq_manifest.json`, `exact`+`fq6 packed`+`plain8`) 통합 비전 소스.
+enum VisionSource {
+    SafeTensors(SafeTensorsFile),
+    Fitq2(Fitq2Pack),
+}
+
+/// 정규화된 블록 FWHT(`block`은 2의 거듭제곱, in-place).
+fn fwht_blocks_norm(row: &mut [f32], block: usize) {
+    if block <= 1 {
+        return;
+    }
+    let norm = 1.0f32 / (block as f32).sqrt();
+    for chunk in row.chunks_exact_mut(block) {
+        let mut step = 1usize;
+        while step < block {
+            let stride = step * 2;
+            let mut i = 0usize;
+            while i < block {
+                for j in 0..step {
+                    let a = chunk[i + j];
+                    let b = chunk[i + j + step];
+                    chunk[i + j] = a + b;
+                    chunk[i + j + step] = a - b;
+                }
+                i += stride;
+            }
+            step = stride;
+        }
+        for v in chunk.iter_mut() {
+            *v *= norm;
+        }
+    }
+}
+
+/// `signs` 비트팩(LSB-first `u32` 워드)의 `1` 비트 위치 부호를 반전한다.
+fn apply_sign_bits(row: &mut [f32], sign_bytes: &[u8]) {
+    for (i, v) in row.iter_mut().enumerate() {
+        let w = i >> 3;
+        if w < sign_bytes.len() && ((sign_bytes[w] >> (i & 7)) & 1) != 0 {
+            *v = -*v;
+        }
+    }
+}
+
+/// FITQ 2.0 `packed` 행렬(`rot_out == 1`)을 역양자화 + 입력 역회전(`H_in D_in`)해 BF16으로 기록한다.
+/// 수학: `y = W_q (H_in D_in x) = (W_q H_in D_in) x` (`H_in` 대칭이므로 행마다 `fwht` 후 `D_in` 적용).
+#[allow(clippy::too_many_arguments)]
+fn dequant_fitq2_packed_to_bf16(
+    code: FqCode,
+    streams_bytes: &[u8],
+    s_row_bytes: &[u8],
+    sign_in_bytes: Option<&[u8]>,
+    n_rows: usize,
+    k_cols: usize,
+    unit: f32,
+    rot_in: usize,
+    dst: &mut [u8],
+) -> VisionResult<()> {
+    if n_rows % 16 != 0 || k_cols % 16 != 0 {
+        return Err(VisionError::Format(format!(
+            "FITQ2 packed 비전 shape [{n_rows}, {k_cols}]가 16의 배수가 아님"
+        )));
+    }
+    if rot_in > 1 && (!rot_in.is_power_of_two() || k_cols % rot_in != 0) {
+        return Err(VisionError::Format(format!(
+            "FITQ2 packed 비전 rot_in={rot_in}이 K={k_cols}와 호환되지 않음"
+        )));
+    }
+    let tile_rows = n_rows / 16;
+    let tile_cols = k_cols / 16;
+    let w_tile = code.words_per_tile();
+    let expected_sbytes = tile_rows * tile_cols * w_tile * 4;
+    if streams_bytes.len() != expected_sbytes || s_row_bytes.len() != n_rows * 4 {
+        return Err(VisionError::Format(format!(
+            "FITQ2 packed 비전 파트 크기 불일치(streams={}, s_row={})",
+            streams_bytes.len(),
+            s_row_bytes.len()
+        )));
+    }
+    if dst.len() != n_rows * k_cols * 2 {
+        return Err(VisionError::Format("FITQ2 packed 비전 출력 버퍼 길이 불일치".into()));
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(tile_rows);
+    let tile_rows_per_chunk = tile_rows.div_ceil(n_threads);
+    let row_bytes = k_cols * 2;
+    let chunk_bytes = tile_rows_per_chunk * 16 * row_bytes;
+
+    std::thread::scope(|scope| -> VisionResult<()> {
+        let mut handles = Vec::with_capacity(n_threads);
+        for (ci, dst_chunk) in dst.chunks_mut(chunk_bytes).enumerate() {
+            let ni0 = ci * tile_rows_per_chunk;
+            let ni1 = (ni0 + tile_rows_per_chunk).min(tile_rows);
+            handles.push(scope.spawn(move || -> VisionResult<()> {
+                let mut tw = vec![0u32; w_tile];
+                let mut rows16 = vec![0.0f32; 16 * k_cols];
+                for ni in ni0..ni1 {
+                    for ki in 0..tile_cols {
+                        let tile_idx = ki * tile_rows + ni;
+                        let off = tile_idx * w_tile * 4;
+                        for (j, ch) in streams_bytes[off..off + w_tile * 4].chunks_exact(4).enumerate() {
+                            tw[j] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        }
+                        let qtile = decode_fq_tile(code, &tw)
+                            .map_err(|e| VisionError::Format(format!("FITQ2 비전 타일 디코드 실패: {e}")))?;
+                        for r in 0..16 {
+                            let gr = ni * 16 + r;
+                            let sr = f32::from_le_bytes(
+                                s_row_bytes[gr * 4..gr * 4 + 4].try_into().unwrap(),
+                            );
+                            let dst_row = &mut rows16[r * k_cols + ki * 16..r * k_cols + ki * 16 + 16];
+                            for c in 0..16 {
+                                dst_row[c] = dequant_fq_value(code, qtile[r * 16 + c], unit, sr);
+                            }
+                        }
+                    }
+                    let local_ni = ni - ni0;
+                    for r in 0..16 {
+                        let row = &mut rows16[r * k_cols..(r + 1) * k_cols];
+                        if rot_in > 1 {
+                            fwht_blocks_norm(row, rot_in);
+                        }
+                        if let Some(sb) = sign_in_bytes {
+                            apply_sign_bits(row, sb);
+                        }
+                        let out_off = (local_ni * 16 + r) * row_bytes;
+                        let out_row = &mut dst_chunk[out_off..out_off + row_bytes];
+                        for (c, &val) in row.iter().enumerate() {
+                            let bf = f32_to_bf16_rne(val).to_le_bytes();
+                            out_row[2 * c] = bf[0];
+                            out_row[2 * c + 1] = bf[1];
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| VisionError::Format("FITQ2 비전 디코드 워커 패닉".into()))??;
+        }
+        Ok(())
+    })
+}
+
+impl VisionSource {
+    fn open(path: &Path) -> VisionResult<Self> {
+        let fitq2_dir = if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("fitq_manifest.json"))
+        {
+            path.parent().map(Path::to_path_buf)
+        } else if path.is_dir() && path.join("fitq_manifest.json").is_file() {
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+        if let Some(dir) = fitq2_dir {
+            let pack = Fitq2Pack::open(&dir)
+                .map_err(|e| VisionError::Format(format!("FITQ2 비전 팩 열기 실패: {e}")))?;
+            return Ok(Self::Fitq2(pack));
+        }
+        Ok(Self::SafeTensors(SafeTensorsFile::open(path)?))
+    }
+
+    fn read_bf16_into(&mut self, name: &str, expected_shape: &[usize], dst: &mut [u8]) -> VisionResult<()> {
+        match self {
+            Self::SafeTensors(st) => st.read_bf16_into(name, expected_shape, dst),
+            Self::Fitq2(pack) => {
+                let meta = pack
+                    .tensor(name)
+                    .ok_or_else(|| VisionError::Format(format!("FITQ2 비전 텐서 누락: {name}")))?;
+                let got_shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+                if got_shape.as_slice() != expected_shape {
+                    return Err(VisionError::Format(format!(
+                        "FITQ2 비전 {name}: shape {got_shape:?} != 기대 {expected_shape:?}"
+                    )));
+                }
+                match &meta.storage {
+                    Fitq2Storage::Exact { dtype } if dtype == "BF16" => {
+                        let src = pack
+                            .part_bytes(name, "data")
+                            .map_err(|e| VisionError::Format(format!("{name}.data 조회 실패: {e}")))?;
+                        if src.len() != dst.len() {
+                            return Err(VisionError::Format(format!(
+                                "{name}.data 바이트 {} != 기대 {}",
+                                src.len(),
+                                dst.len()
+                            )));
+                        }
+                        dst.copy_from_slice(src);
+                        Ok(())
+                    }
+                    Fitq2Storage::Exact { dtype } if dtype == "F32" => {
+                        let src = pack
+                            .part_bytes(name, "data")
+                            .map_err(|e| VisionError::Format(format!("{name}.data 조회 실패: {e}")))?;
+                        if src.len() != dst.len() * 2 {
+                            return Err(VisionError::Format(format!("{name}.data F32 크기 불일치")));
+                        }
+                        for (d, ch) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+                            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                            d.copy_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+                        }
+                        Ok(())
+                    }
+                    Fitq2Storage::Packed {
+                        code,
+                        rot_in,
+                        rot_out,
+                        sign_in,
+                        unit,
+                        ..
+                    } => {
+                        if *rot_out != 1 || expected_shape.len() != 2 {
+                            return Err(VisionError::Format(format!(
+                                "FITQ2 비전 {name}: 2D rot_out=1만 지원(shape={expected_shape:?}, rot_out={rot_out})"
+                            )));
+                        }
+                        let streams = pack
+                            .part_bytes(name, "streams")
+                            .map_err(|e| VisionError::Format(format!("{name}.streams 조회 실패: {e}")))?;
+                        let s_row = pack
+                            .part_bytes(name, "s_row")
+                            .map_err(|e| VisionError::Format(format!("{name}.s_row 조회 실패: {e}")))?;
+                        let sign_bytes = match sign_in.as_deref() {
+                            Some(sname) => Some(
+                                pack.part_bytes(sname, "bits")
+                                    .map_err(|e| VisionError::Format(format!("{sname}.bits 조회 실패: {e}")))?,
+                            ),
+                            None => None,
+                        };
+                        dequant_fitq2_packed_to_bf16(
+                            *code,
+                            streams,
+                            s_row,
+                            sign_bytes,
+                            expected_shape[0],
+                            expected_shape[1],
+                            *unit,
+                            *rot_in as usize,
+                            dst,
+                        )
+                    }
+                    other => Err(VisionError::Format(format!(
+                        "FITQ2 비전 {name}: 미지원 스토리지 {other:?}"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
 impl VisionWeights {
-    /// `vision.safetensors`를 읽어 레이어 단위 연속 패키지로 호스트 힙 버퍼에 적재한다.
+    /// `vision.safetensors` 또는 FITQ 2.0 `fitq_manifest.json`을 읽어 레이어 단위 연속 패키지로 호스트 힙 버퍼에 적재한다.
     pub fn load(path: &Path) -> VisionResult<Self> {
-        let mut st = SafeTensorsFile::open(path)?;
+        let mut st = VisionSource::open(path)?;
         let layers_off = MISC_BYTES;
         let proj_base = layers_off + VISION_LAYERS * slot_bytes();
         let mut proj_off = [0usize; 3];
@@ -1706,5 +1966,62 @@ mod tests {
             failed |= cp < 0.999 || cn < 0.999;
         }
         assert!(!failed, "코사인 유사도 0.999 미달");
+    }
+
+    #[test]
+    fn fitq2_packed_vision_unrotate_matches_rotated_matvec() {
+        // W_orig x == W_q (H_in D_in x) 검증 (N=16, K=128, fq6, rot_in=128, sign_in)
+        let n = 16usize;
+        let k = 128usize;
+        let code = FqCode::from_name("fq6").unwrap();
+        let w_tile = code.words_per_tile();
+        let tile_cols = k / 16;
+        let mut streams_u32 = Vec::with_capacity(tile_cols * w_tile);
+        for i in 0..(tile_cols * w_tile) {
+            streams_u32.push(((i as u32).wrapping_mul(2654435761)) ^ 0x5a3c_1927);
+        }
+        let streams_bytes: Vec<u8> = streams_u32
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let s_row: Vec<f32> = (0..n).map(|r| 0.05 + 0.01 * r as f32).collect();
+        let s_row_bytes: Vec<u8> = s_row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sign_bytes: Vec<u8> = (0..(k / 8)).map(|i| (0xA5u8).wrapping_add(i as u8 * 17)).collect();
+        let unit = 0.035497755f32;
+
+        let mut bf16_out = vec![0u8; n * k * 2];
+        dequant_fitq2_packed_to_bf16(
+            code,
+            &streams_bytes,
+            &s_row_bytes,
+            Some(&sign_bytes),
+            n,
+            k,
+            unit,
+            128,
+            &mut bf16_out,
+        )
+        .unwrap();
+
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin()).collect();
+        // 참조: x' = H_128 (D_in x), y_ref = W_q x'
+        let mut x_rot = x.clone();
+        apply_sign_bits(&mut x_rot, &sign_bytes);
+        fwht_blocks_norm(&mut x_rot, 128);
+        let q_mat = ds_core::fitq2_pack::decode_fq_matrix(code, &streams_u32, n, k).unwrap();
+        let w_q = ds_core::fitq2_pack::dequant_fq_matrix(code, &q_mat, n, k, unit, &s_row).unwrap();
+        let mut max_err = 0.0f32;
+        for r in 0..n {
+            let mut y_ref = 0.0f32;
+            let mut y_got = 0.0f32;
+            for c in 0..k {
+                y_ref += w_q[r * k + c] * x_rot[c];
+                let o = (r * k + c) * 2;
+                let w_bf = bf16_to_f32(u16::from_le_bytes([bf16_out[o], bf16_out[o + 1]]));
+                y_got += w_bf * x[c];
+            }
+            max_err = max_err.max((y_ref - y_got).abs());
+        }
+        assert!(max_err < 0.05, "FITQ2 packed 비전 역회전 오차 초과: {max_err}");
     }
 }

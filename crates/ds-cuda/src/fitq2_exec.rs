@@ -28,6 +28,7 @@ pub const SYM_GEMV_F32: &str = "fitq2_gemv_f32_kernel";
 pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
 pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
 pub const SYM_MMA_M16_SPLITK_PARTIAL: &str = "fitq2_mma_m16_splitk_partial_kernel";
+pub const SYM_PLAIN8_LMHEAD_M16: &str = "fitq2_plain8_lmhead_m16_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
 pub const SYM_B128_EPILOGUE_F32: &str = "fitq2_b128_epilogue_f32_kernel";
@@ -1081,6 +1082,60 @@ impl<'d> Fitq2Kernels<'d> {
             shared_mem_bytes: 0,
         };
         self.launch(SYM_GEMV_SPLITK_FINISH, cfg2, stream, &mut p2)
+    }
+
+    /// 3c) `fitq2_plain8_lmhead_m16_kernel`: FITQ 2.0 `plain8` LM-head 전용 고속 MMA (`M=1..16` 공용 → `AR==Spec`).
+    /// W 1회 읽기 + 2단 `cp.async` + `block-128` A8 + `s_row` F32 + scale/softcap 1-Pass 융합.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plain8_lmhead_m16(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        out_logits: u64,
+        m: u32,
+        logit_scale: f32,
+        logit_cap: f32,
+    ) -> Result<(), String> {
+        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || out_logits == 0 {
+            return Err("FITQ2 plain8_lmhead_m16: 디바이스 포인터 0".into());
+        }
+        if proj.code_id != ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+            || proj.rot_out != 1
+            || m == 0
+            || m > 16
+            || proj.n == 0
+            || proj.n % 128 != 0
+            || proj.k == 0
+            || proj.k % 128 != 0
+        {
+            return Err(format!(
+                "FITQ2 plain8_lmhead_m16 인자 오류: code={}, rot_out={}, M={m}, N={}, K={}",
+                proj.code_id, proj.rot_out, proj.n, proj.k
+            ));
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [proj.n / 128, 1, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let (mut u8p, mut sr, mut ai, mut sc, mut out) =
+            (proj.streams, proj.s_row, a_i8, a_scale, out_logits);
+        let (mut mm, mut n, mut k, mut lscale, mut lcap) = (m, proj.n, proj.k, logit_scale, logit_cap);
+        let mut params: [*mut c_void; 10] = [
+            (&mut u8p as *mut u64).cast(),
+            (&mut sr as *mut u64).cast(),
+            (&mut ai as *mut u64).cast(),
+            (&mut sc as *mut u64).cast(),
+            (&mut out as *mut u64).cast(),
+            (&mut mm as *mut u32).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut lscale as *mut f32).cast(),
+            (&mut lcap as *mut f32).cast(),
+        ];
+        self.launch(SYM_PLAIN8_LMHEAD_M16, cfg, stream, &mut params)
     }
 
     /// 4) `fitq2_mma_s8_b128_kernel` 직접 실행.

@@ -352,6 +352,8 @@ fn add_one_bf16(bytes: &[u8]) -> Vec<u8> {
 /// 드래프터 Hybrid Core-Exact + Special-Exact + Tail-SVD Shortlist LM-Head VRAM 가중치.
 pub struct FitqLmHeadSvd<'a> {
     _buf: DeviceBuf<'a>,
+    /// FITQ 2.0 `plain8` LM-head의 F32 `s_row`를 드래프터 `plain8`/shortlist 커널용 F16으로 변환한 사본(404 KB).
+    _lm_srow_f16: Option<DeviceBuf<'a>>,
     pub vt: FitqProjBinding,
     pub u: FitqProjBinding,
     pub rank: u32,
@@ -360,6 +362,44 @@ pub struct FitqLmHeadSvd<'a> {
     pub tail_vocab: u32,
     pub padded_tail: u32,
     pub vram_bytes: u64,
+}
+
+impl<'a> FitqLmHeadSvd<'a> {
+    /// FITQ 2.0 `plain8` LM-head용 F16 `s_row` 디바이스 주소(FITQ 1.0이면 0).
+    pub fn lm_srow_f16_ptr(&self) -> u64 {
+        self._lm_srow_f16.as_ref().map_or(0, DeviceBuf::as_raw)
+    }
+}
+
+/// IEEE 754 `f32` → `f16` (RNE 반올림) 비트 변환(드래프터 SVD `s_row` F32→F16 변환용).
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 | ((mant >> 13) as u16) } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let round = m + half - 1 + ((m >> shift) & 1);
+        return sign | (round >> shift) as u16;
+    }
+    let round = mant + 0x0000_0fff + ((mant >> 13) & 1);
+    if (round & 0x0080_0000) != 0 {
+        let e2 = e + 1;
+        return if e2 >= 31 { sign | 0x7c00 } else { sign | ((e2 as u16) << 10) };
+    }
+    sign | ((e as u16) << 10) | ((round >> 13) as u16)
 }
 
 /// `DS_SPEC_DECODE`가 켜져 드래프터가 실제로 쓰이는지(`ds-models`의 해석과 동일: `1`/`true`/`on`).
@@ -396,7 +436,11 @@ fn load_lm_head_svd<'a>(
     let candidate = if let Ok(p) = std::env::var("DS_DRAFT_SVD_PATH") {
         std::path::PathBuf::from(p)
     } else {
-        let dir = ds_core::paths::parent_or_cwd(model_path)?;
+        let dir = if model_path.is_dir() {
+            model_path
+        } else {
+            ds_core::paths::parent_or_cwd(model_path)?
+        };
         let p512 = dir.join("lmhead_svd512.bin");
         let p384 = dir.join("lmhead_svd384.bin");
         if p512.is_file() {
@@ -518,6 +562,7 @@ fn load_lm_head_svd<'a>(
     );
     Some(FitqLmHeadSvd {
         _buf: buf,
+        _lm_srow_f16: None,
         vt,
         u,
         rank,
@@ -854,6 +899,39 @@ impl<'a> FitqVramWeights<'a> {
             layers.push(b);
         }
 
+        let lm_svd = if lm_head_bf16 == 0
+            && lm_head.v2.is_some_and(|v| v.code_id == FQ2_CODE_PLAIN8 && v.rot_out == 1)
+        {
+            load_lm_head_svd(
+                driver,
+                context,
+                pack.dir(),
+                lm_head.k,
+                lm_head.n,
+                lm_head.sign_in,
+                lm_head.rot_in,
+            )
+            .and_then(|mut svd| {
+                // FITQ 2.0 plain8 s_row(F32)를 드래프터 Core/Special/Stage2A 커널용 F16(404 KB)으로 1회 변환 업로드.
+                let orig_sr = pack.part_bytes(&head_name, "s_row").ok()?;
+                let mut f16_bytes = vec![0u8; lm_head.n as usize * 2];
+                for (i, ch) in orig_sr.chunks_exact(4).enumerate().take(lm_head.n as usize) {
+                    let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    f16_bytes[2 * i..2 * i + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+                driver.ctx_set_current(context).ok()?;
+                let stream = driver.stream_create(CU_STREAM_NON_BLOCKING).ok()?;
+                let buf = driver.mem_alloc(f16_bytes.len()).ok()?;
+                driver.memcpy_h2d_async(&buf, &f16_bytes, &stream).ok()?;
+                driver.stream_synchronize(&stream).ok()?;
+                svd.vram_bytes += f16_bytes.len() as u64;
+                svd._lm_srow_f16 = Some(buf);
+                Some(svd)
+            })
+        } else {
+            None
+        };
+
         let model_type = pack
             .manifest()
             .model_type()
@@ -864,7 +942,9 @@ impl<'a> FitqVramWeights<'a> {
             .config_sha256()
             .unwrap_or_default()
             .to_string();
-        let total_vram = arena.total_vram_bytes() + extra_vram;
+        let total_vram = arena.total_vram_bytes()
+            + extra_vram
+            + lm_svd.as_ref().map_or(0, |s| s.vram_bytes);
         Ok(Self {
             _buf: None,
             _v2_arena: Some(arena),
@@ -879,7 +959,7 @@ impl<'a> FitqVramWeights<'a> {
             lm_head,
             lm_head_bf16,
             lm_head_bf16_rows,
-            lm_svd: None,
+            lm_svd,
             vram_bytes: total_vram,
             model_type,
             config_sha256,
@@ -971,8 +1051,12 @@ impl<'a> FitqVramWeights<'a> {
     }
 }
 
-/// Muse 비전 타워/어댑터/프로젝션 텐서 여부(FITQ 2.0에서 role이 `native`여도 텍스트 VRAM 상주 제외).
+/// Muse 비전 타워/어댑터/프로젝션 텐서 및 비전 전용 회전 부호(`VISION.*`) 여부.
+/// FITQ 2.0에서 role이 `native`·`signs`여도 텍스트 VRAM 상주에서 제외한다.
 pub fn is_muse_vision_tensor(name: &str) -> bool {
+    if name.starts_with("VISION.") {
+        return true;
+    }
     let n = name.strip_prefix("model.").unwrap_or(name);
     n.starts_with("vision_tower.")
         || n.starts_with("vision_adapter.")
@@ -2590,6 +2674,7 @@ mod muse_fitq2_k6_tests {
             "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
             "model.vision_adapter.fc1.weight",
             "model.vision_projection.weight",
+            "VISION.in.model.vision_adapter.fc1",
         ] {
             assert!(is_muse_vision_tensor(name), "{name}");
         }

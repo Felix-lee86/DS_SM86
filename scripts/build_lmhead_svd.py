@@ -34,6 +34,55 @@ def align64(n: int) -> int:
     return (n + 63) & ~63
 
 
+def load_lm_head(model_path: str):
+    """FITQ 1.0 (.fitq) 또는 FITQ 2.0 (디렉토리 / fitq_manifest.json)에서 plain8 lm_head를 로드한다."""
+    manifest_path = None
+    if os.path.isdir(model_path):
+        cand = os.path.join(model_path, "fitq_manifest.json")
+        if os.path.isfile(cand):
+            manifest_path = cand
+        elif os.path.isfile(os.path.join(model_path, "model.fitq")):
+            model_path = os.path.join(model_path, "model.fitq")
+    elif os.path.basename(model_path).lower() == "fitq_manifest.json":
+        manifest_path = model_path
+
+    if manifest_path is not None:
+        from safetensors import safe_open
+        v2_dir = os.path.dirname(manifest_path)
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            mf = json.load(f)
+        head_name = mf["meta"]["names"]["head"]
+        lm = mf["tensors"][head_name]
+        assert lm["kind"] == "plain8", f"FITQ2 SVD는 plain8 lm_head만 지원(실제 {lm['kind']})"
+        V, K = lm["shape"]
+        shard_file = os.path.join(v2_dir, mf["meta"]["shards"][lm["shard"]]["file"])
+        u8_key = lm["parts"]["u8"]
+        sr_key = lm["parts"]["s_row"]
+        with safe_open(shard_file, framework="numpy") as sf:
+            u8 = np.array(sf.get_tensor(u8_key), dtype=np.uint8, copy=True).reshape(V, K)
+            sr = np.array(sf.get_tensor(sr_key), dtype=np.float32, copy=True).reshape(V)
+        lm_sha = bytes.fromhex(mf["meta"].get("weights_sha256", ""))[:32].ljust(32, b"\x00")
+        return V, K, u8, sr, lm_sha, v2_dir
+
+    with open(model_path, "rb") as f:
+        magic, ver, hlen = struct.unpack("<4sIQ", f.read(16))
+        assert magic == b"FITQ" and ver == 1
+        hdr = json.loads(f.read(hlen))
+        data_off = align64(16 + hlen)
+
+    lm = hdr["tensors"]["lm_head.weight"]
+    V, K = lm["shape"]
+    lm_sha = bytes.fromhex(lm["sha256"]) if "sha256" in lm else b"\x00" * 32
+    p_u8 = lm["parts"]["u8"][0]
+    p_sr = lm["parts"]["s_row"][0]
+    with open(model_path, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        u8 = np.array(np.frombuffer(mm, dtype=np.uint8, count=V * K, offset=data_off + p_u8).reshape(V, K), copy=True)
+        sr = np.array(np.frombuffer(mm, dtype=np.float16, count=V, offset=data_off + p_sr), copy=True).astype(np.float32)
+        mm.close()
+    return V, K, u8, sr, lm_sha, os.path.dirname(model_path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/projects/models/fitq/Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq")
@@ -45,32 +94,16 @@ def main():
     assert args.rank % 128 == 0, "rank must be multiple of 128"
     assert args.core_vocab % 128 == 0, "core_vocab must be multiple of 128"
     assert args.spec_start % 128 == 0, "spec_start must be multiple of 128"
-    out_path = args.out or os.path.join(os.path.dirname(args.model), f"lmhead_svd{args.rank}.bin")
 
-    with open(args.model, "rb") as f:
-        magic, ver, hlen = struct.unpack("<4sIQ", f.read(16))
-        assert magic == b"FITQ" and ver == 1
-        hdr = json.loads(f.read(hlen))
-        data_off = align64(16 + hlen)
-
-    lm = hdr["tensors"]["lm_head.weight"]
-    V, K = lm["shape"]
+    t0 = time.time()
+    V, K, u8, sr, lm_sha, out_dir = load_lm_head(args.model)
+    out_path = args.out or os.path.join(out_dir, f"lmhead_svd{args.rank}.bin")
     core_V = args.core_vocab
     spec_start = args.spec_start
     assert spec_start == 0 or (core_V < spec_start < V), "spec_start must be in (core_vocab, vocab)"
     tail_end = spec_start if spec_start > 0 else V
     tail_V = tail_end - core_V
     padded_tail = ((tail_V + 127) // 128) * 128
-    lm_sha = bytes.fromhex(lm["sha256"]) if "sha256" in lm else b"\x00" * 32
-    p_u8 = lm["parts"]["u8"][0]
-    p_sr = lm["parts"]["s_row"][0]
-
-    t0 = time.time()
-    with open(args.model, "rb") as f:
-        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        u8 = np.array(np.frombuffer(mm, dtype=np.uint8, count=V * K, offset=data_off + p_u8).reshape(V, K), copy=True)
-        sr = np.array(np.frombuffer(mm, dtype=np.float16, count=V, offset=data_off + p_sr), copy=True)
-        mm.close()
 
     W_tail = torch.from_numpy(u8[core_V:tail_end]).to("cuda:0", dtype=torch.float16)
     W_tail.sub_(128.0)

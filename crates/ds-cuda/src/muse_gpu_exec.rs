@@ -4545,6 +4545,26 @@ impl<'a> MuseGpuSession<'a> {
                     v2_head.rot_in,
                 )
                 .map_err(MuseExecError::InvalidConfig)?;
+            // FITQ 2.0 plain8 LM-head 고속 경로(M=1..16 공용 → AR==Spec 비트 동일 + scale/softcap 1-Pass 융합).
+            if v2_head.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                && v2_head.rot_out == 1
+                && (hidden_dim & 127) == 0
+                && (v2_head.n & 127) == 0
+                && rows <= 16
+            {
+                return fitq2
+                    .plain8_lmhead_m16(
+                        &self.stream,
+                        &v2_head,
+                        fitq.a_i8.as_raw(),
+                        fitq.amax.as_raw(),
+                        out_logits_ptr,
+                        rows,
+                        crate::fitq_gpu_exec::FITQ_LOGIT_SCALE,
+                        crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP,
+                    )
+                    .map_err(MuseExecError::InvalidConfig);
+            }
             fitq2
                 .linear_f32(
                     &self.stream,
@@ -10467,14 +10487,30 @@ impl<'a> DflashGpuState<'a> {
         // Hybrid Core-Exact(ID 0..core_vocab) + Special-Exact(spec_start..vocab) + Tail-SVD Shortlist:
         // Core(16384행=109MB) + Special(2112행=14MB, <|eom|>/<|eot|>/<|start|>/<|message|>)는 원본 lm_head로
         // 100% 정확 계산하고, 나머지 Tail은 SVD 스크리닝 + 행당 768개 후보 원본 __dp4a 정확 재평가.
+        let target_v2_plain8 = target_fitq.is_fitq2
+            && target_fitq.lm_head_bf16 == 0
+            && target_fitq
+                .lm_head
+                .v2
+                .is_some_and(|v| v.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8 && v.rot_out == 1);
         let use_svd_head = !topkp
-            && !target_fitq.is_fitq2
+            && (!target_fitq.is_fitq2 || target_v2_plain8)
             && !fitq.is_fitq2
             && target_fitq.lm_svd.is_some()
             && std::env::var("DS_DRAFT_SVD_HEAD").ok().as_deref() != Some("0")
             && target_fitq.lm_head.k == 6656
             && rh <= 16;
         if let Some(svd) = target_fitq.lm_svd.as_ref().filter(|_| use_svd_head) {
+            let svd_lm_srow = if svd.lm_srow_f16_ptr() != 0 {
+                svd.lm_srow_f16_ptr()
+            } else {
+                target_fitq.lm_head.s_row
+            };
+            let svd_lm_mode = if svd.lm_srow_f16_ptr() != 0 {
+                crate::fitq_weights::FITQ_MODE_PLAIN8
+            } else {
+                target_fitq.lm_head.mode
+            };
             let up_base = ptr(layout.up);
             let z_f32 = up_base;
             let z_i8 = up_base + 32_768;
@@ -10504,11 +10540,32 @@ impl<'a> DflashGpuState<'a> {
             let svd_chunks: u32 = if use_core { 48 } else { 64 };
             let n_cand = (svd_chunks * 16) as i32;
             const CORE_CHUNKS: u32 = 4;
-            // Stage 0: normed_bf16 -> FHT512 + INT8(dst에 보존) -> Vt [rank, 6656] 투영 -> z_f32
-            self.fitq_linear_from_bf16(session, &svd.vt, ptr(layout.normed_bf16), z_f32, rh)?;
+            // Stage 0: normed_bf16 -> FHT(rot_in) + INT8(dst에 보존) -> Vt [rank, 6656] 투영 -> z_f32
+            if svd.vt.rot_in == 128 {
+                let (fitq2, _, _) = session.fitq2_ctx()?;
+                fitq2
+                    .quant_a8_row_bf16(
+                        &session.stream,
+                        ptr(layout.normed_bf16),
+                        svd.vt.sign_in,
+                        dst[0],
+                        dst[1],
+                        dst[2],
+                        rh as u32,
+                        svd.vt.k,
+                        128,
+                    )
+                    .map_err(MuseExecError::InvalidConfig)?;
+                session.fitq_gemm(&svd.vt, dst[0], dst[1], dst[2], z_f32, rh as u32)?;
+            } else {
+                self.fitq_linear_from_bf16(session, &svd.vt, ptr(layout.normed_bf16), z_f32, rh)?;
+            }
             // Core-Exact: 앞 core_vocab행(ASCII/숫자/기호/고빈도)은 원본 lm_head 정확 GEMM -> layout.gate
             if use_core {
                 let mut core_head = target_fitq.lm_head;
+                core_head.s_row = svd_lm_srow;
+                core_head.mode = svd_lm_mode;
+                core_head.v2 = None;
                 core_head.n = svd.core_vocab;
                 core_head.splitws = 1;
                 session.fitq_gemm(&core_head, dst[0], dst[1], dst[2], ptr(layout.gate), rh as u32)?;
@@ -10532,11 +10589,13 @@ impl<'a> DflashGpuState<'a> {
             if use_spec {
                 let mut spec_head = target_fitq.lm_head;
                 spec_head.streams += fitq_lm_head_row_byte_offset(
-                    target_fitq.lm_head.mode,
+                    svd_lm_mode,
                     svd.spec_start,
                     target_fitq.lm_head.k,
                 );
-                spec_head.s_row += svd.spec_start as u64 * 2;
+                spec_head.s_row = svd_lm_srow + svd.spec_start as u64 * 2;
+                spec_head.mode = svd_lm_mode;
+                spec_head.v2 = None;
                 spec_head.n = spec_padded;
                 spec_head.splitws = 5;
                 session.fitq_gemm(&spec_head, dst[0], dst[1], dst[2], spec_logits, rh as u32)?;
@@ -10604,10 +10663,10 @@ impl<'a> DflashGpuState<'a> {
                 let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
                 set_ptr(&mut w, 0, dst[0]);
                 set_ptr(&mut w, 1, dst[1]);
-                if target_fitq.lm_head.mode == FITQ_MODE_T4 {
+                if svd_lm_mode == FITQ_MODE_T4 {
                     set_ptr(&mut w, 2, dst[2]);
                     set_ptr(&mut w, 3, target_fitq.lm_head.streams);
-                    set_ptr(&mut w, 4, target_fitq.lm_head.s_row);
+                    set_ptr(&mut w, 4, svd_lm_srow);
                     set_ptr(&mut w, 5, cand_ids);
                     set_ptr(&mut w, 6, cand_logits);
                     set_i32(&mut w, 7, rh as i32);
@@ -10626,7 +10685,7 @@ impl<'a> DflashGpuState<'a> {
                     )?;
                 } else {
                     set_ptr(&mut w, 2, target_fitq.lm_head.streams);
-                    set_ptr(&mut w, 3, target_fitq.lm_head.s_row);
+                    set_ptr(&mut w, 3, svd_lm_srow);
                     set_ptr(&mut w, 4, cand_ids);
                     set_ptr(&mut w, 5, cand_logits);
                     set_i32(&mut w, 6, rh as i32);
