@@ -3048,7 +3048,7 @@ impl InferenceEngine {
         }
         let mut global_layers = Vec::with_capacity(num_global);
         for g in 0..num_global {
-            let mut buf = vec![0u8; copy_bytes];
+            let mut buf = alloc_prefaulted(copy_bytes);
             let src = kv_base + (g as u64) * near_layer_stride;
             if let Err(err) = driver.memcpy_d2h_async_at(&mut buf, src, gpu.session.stream()) {
                 eprintln!("[ram-kv-archive] Global 레이어 {g} D2H 실패: {err}");
@@ -3056,7 +3056,7 @@ impl InferenceEngine {
             }
             global_layers.push(buf);
         }
-        let mut swa_ring = vec![0u8; swa_bytes];
+        let mut swa_ring = alloc_prefaulted(swa_bytes);
         if swa_bytes > 0 {
             let swa_src = kv_base + near_kv_bytes;
             if let Err(err) = driver.memcpy_d2h_async_at(&mut swa_ring, swa_src, gpu.session.stream()) {
@@ -4461,6 +4461,34 @@ pub fn muse_verify_graph_eligible(
     rows == MUSE_VERIFY_GRAPH_ROWS
         && !far_needed
         && near_kv_window_in_bounds(position, near_cells, rows)
+}
+
+/// Host RAM KV 아카이브 대상 버퍼를 할당하고 페이지를 병렬로 선-폴트한다.
+///
+/// `vec![0; n]`(calloc)은 첫 쓰기에서 4 KiB 페이지 폴트·제로화가 단일 스레드로 발생해,
+/// 32K 세션 아카이브(~0.5 GB) D2H가 다음 요청의 프리필 시간(`prefill_secs`)에
+/// 수백 ms를 얹는다. 여러 스레드로 먼저 페이지를 만져 D2H 구간의 폴트를 제거한다.
+fn alloc_prefaulted(len: usize) -> Vec<u8> {
+    const PAGE: usize = 4096;
+    let mut v = vec![0u8; len];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if len >= (8 << 20) && threads > 1 {
+        let part = (len / threads).div_ceil(PAGE) * PAGE;
+        std::thread::scope(|s| {
+            for chunk in v.chunks_mut(part) {
+                s.spawn(move || {
+                    let ptr = chunk.as_mut_ptr();
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        // SAFETY: i < chunk.len()이며 chunk는 이 스레드가 독점한 가변 슬라이스다.
+                        unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+                        i += PAGE;
+                    }
+                });
+            }
+        });
+    }
+    v
 }
 
 /// Near VRAM Direct Sparse 검증창 활성 여부(엔진 그래프 슬롯 선택용).
