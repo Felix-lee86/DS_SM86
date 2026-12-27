@@ -18,6 +18,7 @@ mod linux_impl {
     use ds_core::Sampler as CoreSampler;
     use ds_cuda::driver::{CudaDriver, CUcontext};
     use ds_cuda::hy41_exec::Hy41E2eExecutor;
+    use ds_cuda::hy41_vision::{preprocess_rgb, Hy41VisionEncoder};
     use ds_cuda::hy41_weights::{Hy41CoreWeights, HY41_HIDDEN_SIZE};
 
     /// 기본 컨텍스트 상한(24GB VRAM에서 KV 여유 충분).
@@ -105,6 +106,7 @@ mod linux_impl {
         ctx: usize,
         spec_decode: bool,
         dfly_k: usize,
+        vision: Option<Hy41VisionEncoder>,
     }
 
     // SAFETY: 런타임은 `InferenceEngine`의 단식 소유자이며 서버에서는 뮤텍스로 직렬화된다.
@@ -144,6 +146,13 @@ mod linux_impl {
                 HY41_PROMOTE_THRESHOLD,
             )
             .map_err(|e| format!("Hy41 E2E 실행기 초기화 실패: {e}"))?;
+            let vision = match Hy41VisionEncoder::index_only(&dir) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("[hy41] 비전 인덱스 비활성: {e}");
+                    None
+                }
+            };
             let engram = exec.engram_enabled();
             let vram_weights = weights
                 .total_vram_bytes()
@@ -167,6 +176,7 @@ mod linux_impl {
                 ctx,
                 spec_decode,
                 dfly_k,
+                vision,
             })
         }
 
@@ -225,6 +235,11 @@ mod linux_impl {
             self.exec.reset_session();
         }
 
+        /// 비전 인코더 인덱스 적재 여부(VRAM 0 B).
+        pub fn vision_loaded(&self) -> bool {
+            self.vision.is_some()
+        }
+
         /// 프롬프트를 리셋·프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
         pub fn begin_request(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
             self.bind_ctx()?;
@@ -235,6 +250,72 @@ mod linux_impl {
             self.exec
                 .forward_prefill_chunked(prompt_ids)
                 .map_err(|e| format!("Hy41 프리필 실패: {e}"))
+        }
+
+        /// 이미지 포함 요청을 처리한다. `rgb_images`가 비어 있으면 `begin_request`와 동일하다.
+        /// 반환값: `(이미지 자리 확장 프롬프트 토큰, logits[VOCAB], hidden[D])`.
+        pub fn begin_request_with_images(
+            &mut self,
+            prompt_ids: &[u32],
+            rgb_images: &[(Vec<u8>, usize, usize)],
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>), String> {
+            if rgb_images.is_empty() {
+                let (logits, hidden) = self.begin_request(prompt_ids)?;
+                return Ok((prompt_ids.to_vec(), logits, hidden));
+            }
+            self.bind_ctx()?;
+            if prompt_ids.is_empty() {
+                return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+            }
+            const IMAGE_TOKEN_ID: u32 = 120_120;
+            let vis = self
+                .vision
+                .as_ref()
+                .ok_or_else(|| "Hy41 비전 인코더가 비활성 상태입니다".to_string())?;
+            let mut encoded = Vec::with_capacity(rgb_images.len());
+            for (rgb, w, h) in rgb_images {
+                let grid = preprocess_rgb(rgb, *w, *h)?;
+                let out = vis.encode_image(self.drv, self.exec.stream(), &grid)?;
+                encoded.push(out);
+            }
+            let mut expanded: Vec<u32> = Vec::with_capacity(prompt_ids.len() + encoded.len() * 64);
+            let mut vision_spans: Vec<(usize, &[f32])> = Vec::new();
+            let mut img_idx = 0usize;
+            for &tok in prompt_ids {
+                if tok == IMAGE_TOKEN_ID {
+                    let out = encoded.get(img_idx).ok_or_else(|| {
+                        format!(
+                            "프롬프트의 이미지 토큰 수가 이미지 수({})를 초과",
+                            encoded.len()
+                        )
+                    })?;
+                    let base = expanded.len();
+                    expanded.extend(std::iter::repeat(IMAGE_TOKEN_ID).take(out.num_tokens));
+                    vision_spans.push((base, out.embeddings.as_slice()));
+                    img_idx += 1;
+                } else {
+                    expanded.push(tok);
+                }
+            }
+            if img_idx != encoded.len() {
+                return Err(format!(
+                    "프롬프트 내 이미지 자리 수({img_idx}) != 이미지 수({})",
+                    encoded.len()
+                ));
+            }
+            if expanded.len() > self.ctx {
+                return Err(format!(
+                    "확장 프롬프트 {} 토큰 > ctx {}",
+                    expanded.len(),
+                    self.ctx
+                ));
+            }
+            self.exec.reset_session();
+            let (logits, hidden) = self
+                .exec
+                .forward_prefill_with_vision(&expanded, &vision_spans)
+                .map_err(|e| format!("Hy41 비전 프리필 실패: {e}"))?;
+            Ok((expanded, logits, hidden))
         }
 
         /// AR 1토큰 전파 후 `logits[VOCAB]`를 반환한다.
@@ -356,7 +437,19 @@ mod stub_impl {
 
         pub fn reset_session(&mut self) {}
 
+        pub fn vision_loaded(&self) -> bool {
+            false
+        }
+
         pub fn begin_request(&mut self, _prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+            Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
+        }
+
+        pub fn begin_request_with_images(
+            &mut self,
+            _prompt_ids: &[u32],
+            _rgb_images: &[(Vec<u8>, usize, usize)],
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>), String> {
             Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
         }
 

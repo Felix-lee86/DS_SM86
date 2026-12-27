@@ -1560,6 +1560,19 @@ impl InferenceEngine {
         self.muse_gpu.as_ref().is_some_and(|g| g.vision.is_some())
     }
 
+    /// 비전 입력이 실제 사용 가능한지(Muse/Qwen4/Hy41).
+    pub fn vision_loaded(&self) -> bool {
+        self.vision_enabled()
+            || self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|r| r.vision_max_tokens().is_some())
+            || self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|r| r.vision_loaded())
+    }
+
     /// 이미지 리사이즈 시 쓰는 최대 출력 토큰 수(비전 미로드면 `None`).
     pub fn vision_max_tokens(&self) -> Option<usize> {
         self.muse_gpu
@@ -1570,6 +1583,12 @@ impl InferenceEngine {
                 self.qwen4_gpu
                     .as_deref()
                     .and_then(|r| r.vision_max_tokens())
+            })
+            .or_else(|| {
+                self.hy41_gpu
+                    .as_deref()
+                    .is_some_and(|r| r.vision_loaded())
+                    .then_some(4096)
             })
     }
 
@@ -2505,6 +2524,11 @@ impl InferenceEngine {
                 max_ctx
             )));
         }
+        let all_images: Vec<(Vec<u8>, usize, usize)> = messages
+            .iter()
+            .flat_map(|m| m.images.iter())
+            .map(|img| (img.rgb.clone(), img.width, img.height))
+            .collect();
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
         // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
         // Hy41 GPU 상태(KV/토큰 히스토리)를 초기화한다.
@@ -2533,12 +2557,25 @@ impl InferenceEngine {
         let mut stopped = false;
 
         let prefill_started = Instant::now();
-        let (mut logits, mut hidden) = {
+        let (prompt_tokens, mut logits, mut hidden) = {
             let Self { hy41_gpu, .. } = self;
             let gpu = hy41_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Hy41 GPU 실행기 누락".into()))?;
-            gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?
+            if all_images.is_empty() {
+                let (logits, hidden) = gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?;
+                (prompt_tokens, logits, hidden)
+            } else {
+                let (expanded, logits, hidden) = gpu
+                    .begin_request_with_images(&prompt_tokens, &all_images)
+                    .map_err(EngineError::Gpu)?;
+                eprintln!(
+                    "[hy41] 이미지 {}장 인코딩 포함 프리필, 확장 프롬프트 {} 토큰",
+                    all_images.len(),
+                    expanded.len()
+                );
+                (expanded, logits, hidden)
+            }
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64();
         let prefill_toks = prompt_tokens.len();

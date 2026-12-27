@@ -430,6 +430,12 @@ impl<'d> Hy41ExpertCache<'d> {
         Ok(())
     }
 
+    /// 해당 전문가가 들어갈 티어에 빈 슬롯이 있는지(교체 없이 수용 가능한지).
+    pub fn has_free_slot_for(&self, ex: Expert<'_>) -> bool {
+        self.tier_for_size(expert_bytes(ex))
+            .is_some_and(|ti| self.tiers[ti].lru.slots.len() < self.tiers[ti].lru.capacity)
+    }
+
     /// 동기 워밍업/승격(호출 즉시 GPU LRU에서 히트 가능).
     pub fn admit(&mut self, layer: u16, id: u16, ex: Expert<'_>) -> Result<()> {
         self.admit_inner(layer, id, ex, true)

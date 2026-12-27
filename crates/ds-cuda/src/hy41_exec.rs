@@ -749,16 +749,37 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.streams.as_raw()
     }
     pub fn embed_tokens(&mut self, tokens: &[u32]) -> Result<()> {
+        self.embed_tokens_with_overrides(tokens, &[])
+    }
+    /// 토큰 임베딩을 `[M,4,3072]`에 채우되, `overrides`의 `(row_idx, emb_3072)` 행은
+    /// `embed_tokens.weight` 대신 주어진 3072차원 벡터를 4개 iHC 스트림에 복사한다.
+    pub fn embed_tokens_with_overrides(
+        &mut self,
+        tokens: &[u32],
+        overrides: &[(usize, &[f32])],
+    ) -> Result<()> {
         let t0 = Instant::now();
         let m = tokens.len();
         check_rows(m)?;
+        for &(row_idx, emb) in overrides {
+            if row_idx >= m || emb.len() != D {
+                return Err(format!(
+                    "Hy41 임베딩 오버라이드 오류: row={row_idx}, M={m}, len={}",
+                    emb.len()
+                ));
+            }
+        }
         let mut h = vec![0.; m * 4 * D];
-        for (&token, row) in tokens.iter().zip(h.chunks_exact_mut(4 * D)) {
-            self.w.host_tables().read_row_f32(
-                "model.embed_tokens.weight",
-                token as usize,
-                &mut row[..D],
-            )?;
+        for (r, (&token, row)) in tokens.iter().zip(h.chunks_exact_mut(4 * D)).enumerate() {
+            if let Some(&(_, emb)) = overrides.iter().find(|&&(idx, _)| idx == r) {
+                row[..D].copy_from_slice(emb);
+            } else {
+                self.w.host_tables().read_row_f32(
+                    "model.embed_tokens.weight",
+                    token as usize,
+                    &mut row[..D],
+                )?;
+            }
             for i in 1..4 {
                 row.copy_within(0..D, i * D)
             }
@@ -1414,7 +1435,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             Vec::new()
         };
         let finish_mod = module(driver, Hy41MoeFinish.artifact_stem())?;
-        Ok(Self {
+        let mut executor = Self {
             driver,
             pack,
             index,
@@ -1441,7 +1462,106 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             heatmap_path,
             routing_counts,
             routing_tokens: 0,
-        })
+        };
+        executor.preload_hot();
+        Ok(executor)
+    }
+
+    /// `HY41_HOT_PRELOAD` 히트맵 JSON의 상위 빈도 전문가를 빈 GPU Hot-LRU 슬롯에
+    /// 동기 선적재한다(교체 유발 없음, 전체 슬롯 용량의 90% 까지).
+    fn preload_hot(&mut self) {
+        let Some(path) = std::env::var("HY41_HOT_PRELOAD")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let path = std::path::Path::new(&path);
+        if !path.is_file() {
+            eprintln!("[hy41] hot-preload: 파일 없음 {}", path.display());
+            return;
+        }
+        let t0 = Instant::now();
+        let doc: serde_json::Value = match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[hy41] hot-preload: JSON 오류 {e}");
+                return;
+            }
+        };
+        let mut cand: Vec<(usize, usize, u64)> = Vec::new();
+        if let Some(layers) = doc.get("layers").and_then(|v| v.as_array()) {
+            for layer_obj in layers {
+                let layer = layer_obj
+                    .get("layer")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let Some(counts) = layer_obj.get("counts").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for (id, c) in counts.iter().enumerate() {
+                    let count = c.as_u64().unwrap_or(0);
+                    if count > 0 {
+                        cand.push((layer, id, count));
+                    }
+                }
+            }
+        }
+        cand.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let cap_limit = self.cache.total_capacity() * 90 / 100;
+        // 먼저 상위 후보를 여유 있게 추린 뒤, 샤드·오프셋 순차 순서((layer, id))로 재정렬해
+        // NVMe/DDR3 랜덤 페이지폴트를 제거하고 순차 H2D로 1~3초 만에 선적재한다.
+        let mut selected: Vec<(usize, usize)> = Vec::with_capacity(cap_limit.min(cand.len()));
+        let mut seen = std::collections::HashSet::new();
+        for (layer, id, _) in cand {
+            if selected.len() >= cap_limit.saturating_mul(2) {
+                break;
+            }
+            if !seen.insert((layer, id)) {
+                continue;
+            }
+            selected.push((layer, id));
+        }
+        selected.sort_unstable();
+        let mut loaded = 0usize;
+        for (layer, id) in selected {
+            if loaded >= cap_limit {
+                break;
+            }
+            let Some(table) = self.index.layer(layer) else {
+                continue;
+            };
+            if id >= table.num_experts {
+                continue;
+            }
+            let Ok(r) = table.resolve(&self.pack, id) else {
+                continue;
+            };
+            let (Ok(gate_up), Ok(down)) =
+                (Projection::try_from(r.gate_up), Projection::try_from(r.down))
+            else {
+                continue;
+            };
+            let ex = Expert { gate_up, down };
+            if !self.cache.has_free_slot_for(ex) {
+                continue;
+            }
+            if self.cache.admit(layer as u16, id as u16, ex).is_ok() {
+                loaded += 1;
+            }
+        }
+        eprintln!(
+            "[hy41] hot-preload: loaded={} slots in {:.2}s",
+            loaded,
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     pub fn engram_enabled(&self) -> bool {
@@ -1482,6 +1602,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.kv_init_s
     }
 
+    /// 비전 인코더 등 동일 스트림을 쓰는 외부 연산용 스트림 핸들.
+    pub fn stream(&self) -> &CudaStream<'d> {
+        self.exec.stream()
+    }
+
     pub fn position(&self) -> usize {
         self.pos
     }
@@ -1514,7 +1639,66 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let mut last_hidden = Vec::new();
         for (ci, chunk) in token_ids.chunks(ROWS).enumerate() {
             let is_last = ci + 1 == n_chunks;
-            let (logits, hidden) = self.forward_tokens_impl(chunk, false, is_last)?;
+            let (logits, hidden) = self.forward_tokens_impl(chunk, false, is_last, &[])?;
+            if is_last {
+                let row = chunk.len() - 1;
+                last_logits = logits[row * VOCAB..(row + 1) * VOCAB].to_vec();
+                last_hidden = hidden[row * D..(row + 1) * D].to_vec();
+            }
+        }
+        Ok((last_logits, last_hidden))
+    }
+    /// 임의 길이 프롬프트를 16토큰 청크로 프리필하되, `vision_spans`의 `(시작 토큰 인덱스,
+    /// [n_vis*3072] f32)` 구간은 토큰 임베딩 대신 비전 임베딩으로 주입한다.
+    pub fn forward_prefill_with_vision(
+        &mut self,
+        token_ids: &[u32],
+        vision_spans: &[(usize, &[f32])],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if token_ids.is_empty() {
+            return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+        }
+        if self.pos + token_ids.len() > self.cap {
+            return Err(format!(
+                "Hy41 프리필 컨텍스트 초과: pos={} + len={} > cap={}",
+                self.pos,
+                token_ids.len(),
+                self.cap
+            ));
+        }
+        for &(start, emb) in vision_spans {
+            if emb.len() % D != 0 || emb.is_empty() {
+                return Err(format!("Hy41 비전 임베딩 길이 오류: {}", emb.len()));
+            }
+            let end = start
+                .checked_add(emb.len() / D)
+                .ok_or("Hy41 비전 스팬 범위 오버플로")?;
+            if end > token_ids.len() {
+                return Err(format!(
+                    "Hy41 비전 스팬 범위 오류: {start}..{end} > {}",
+                    token_ids.len()
+                ));
+            }
+        }
+        let n_chunks = token_ids.len().div_ceil(ROWS);
+        let mut last_logits = Vec::new();
+        let mut last_hidden = Vec::new();
+        for (ci, chunk) in token_ids.chunks(ROWS).enumerate() {
+            let is_last = ci + 1 == n_chunks;
+            let chunk_start = ci * ROWS;
+            let chunk_end = chunk_start + chunk.len();
+            let mut overrides: Vec<(usize, &[f32])> = Vec::new();
+            for &(span_start, emb) in vision_spans {
+                let span_end = span_start + emb.len() / D;
+                let lo = span_start.max(chunk_start);
+                let hi = span_end.min(chunk_end);
+                for g in lo..hi {
+                    let off = (g - span_start) * D;
+                    overrides.push((g - chunk_start, &emb[off..off + D]));
+                }
+            }
+            let (logits, hidden) =
+                self.forward_tokens_impl(chunk, false, is_last, &overrides)?;
             if is_last {
                 let row = chunk.len() - 1;
                 last_logits = logits[row * VOCAB..(row + 1) * VOCAB].to_vec();
@@ -1734,19 +1918,19 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 연속 위치의 `M=1..16` 토큰을 42층 전체로 전파하고 `[M,120832]` 로짓을 반환한다.
     /// Engram 4층(L1/11/21/31)은 Phase 3 대상이라 이 단계에서는 주입을 생략한다.
     pub fn forward_tokens(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
-        let (logits, _) = self.forward_tokens_impl(token_ids, false, false)?;
+        let (logits, _) = self.forward_tokens_impl(token_ids, false, false, &[])?;
         Ok(logits)
     }
     /// 일반 전파 후 최종 은닉(`hc_head → model.norm`, `[M,3072]`)도 반환한다.
     pub fn forward_tokens_hidden(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.forward_tokens_impl(token_ids, false, true)
+        self.forward_tokens_impl(token_ids, false, true, &[])
     }
     /// 검증창(`M>1`) 전파: KV 커밋을 지연하고 로짓·최종 은닉을 반환한다(`pos`는 유지).
     pub fn forward_tokens_verify(
         &mut self,
         token_ids: &[u32],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.forward_tokens_impl(token_ids, true, true)
+        self.forward_tokens_impl(token_ids, true, true, &[])
     }
     /// 검증 수락 결과를 KV 캐시에 커밋하고 다음 앵커 위치로 `pos`를 전진시킨다.
     pub fn commit_verify(&mut self, start: usize, accepted_len: usize) -> Result<()> {
@@ -1775,6 +1959,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         token_ids: &[u32],
         defer: bool,
         want_hidden: bool,
+        overrides: &[(usize, &[f32])],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let m = token_ids.len();
         check_rows(m)?;
@@ -1792,7 +1977,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         if let Some(eng) = self.engram.as_mut() {
             eng.begin_prefetch(&self.token_history, token_ids, start);
         }
-        self.exec.embed_tokens(token_ids)?;
+        if overrides.is_empty() {
+            self.exec.embed_tokens(token_ids)?;
+        } else {
+            self.exec.embed_tokens_with_overrides(token_ids, overrides)?;
+        }
         for layer in 0..HY41_NUM_LAYERS {
             if let Some(eng) = self.engram.as_mut() {
                 if let Some(ew) = self.exec.w.layers[layer].engram.as_ref() {

@@ -1251,7 +1251,16 @@ fn parse_content_for_kind(
             }
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
             images.push(img);
-            pieces.push(ds_core::IMAGE_MARKER.to_string());
+            if model_kind == ModelKind::Hy41 {
+                // Hy41 공식 이미지 자리(토큰 120118/120120/120119). `render_hy41_chat`의
+                // IMAGE_MARKER 치환과 동일하지만 서버 파싱 단계에서 직접 삽입한다.
+                pieces.push(
+                    "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>"
+                        .to_string(),
+                );
+            } else {
+                pieces.push(ds_core::IMAGE_MARKER.to_string());
+            }
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
             pieces.push(strip(t));
         }
