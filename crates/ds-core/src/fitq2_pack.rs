@@ -2314,6 +2314,52 @@ impl Fitq2Pack {
         }
     }
 
+    /// 오픈된 샤드 파일 총 바이트(`populate_read` 대상 = 전량 RAM 상주 시 필요한 페이지캐시).
+    pub fn opened_bytes(&self) -> u64 {
+        self.shards.iter().flatten().map(|s| s.mmap.len() as u64).sum()
+    }
+
+    /// 저-RAM Tier 2용 `O_DIRECT` 리더(오픈된 샤드마다 fd 1개, 페이지캐시 우회).
+    pub fn direct_reader(&self) -> Result<Fitq2DirectReader> {
+        let mut shards = Vec::new();
+        for s in self.shards.iter().flatten() {
+            let fd = direct_open(&self.dir.join(&s.meta.file))?;
+            shards.push((s.mmap.as_ptr() as usize, s.mmap.len(), fd));
+        }
+        Ok(Fitq2DirectReader {
+            shards,
+            reads: std::sync::atomic::AtomicU64::new(0),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            ns: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// 오픈된 전 샤드의 매핑 페이지를 놓고(`MADV_DONTNEED`) 파일 페이지캐시를 버린다
+    /// (`POSIX_FADV_DONTNEED`). 저-RAM 모드에서 로드 중 만든 캐시를 반납한다. 반환: 처리 샤드 수.
+    pub fn release_page_cache(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            let mut n = 0;
+            for s in self.shards.iter().flatten() {
+                // SAFETY: 읽기 전용 공유 파일 매핑이라 DONTNEED 후 재접근 시 파일에서 다시 읽힌다.
+                let _ = unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+                if let Ok(f) = File::open(self.dir.join(&s.meta.file)) {
+                    use std::os::unix::io::AsRawFd;
+                    extern "C" {
+                        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                    }
+                    unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) };
+                    n += 1;
+                }
+            }
+            n
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     /// 현재 mmap 오픈된 샤드 인덱스 목록(오름차순).
     pub fn opened_shards(&self) -> Vec<usize> {
         self.shards
@@ -2374,6 +2420,139 @@ impl Fitq2Pack {
             .get(s..e)
             .ok_or_else(|| invalid("파트 바이트 범위가 mmap 범위를 벗어남"))
     }
+}
+
+// ---------------------------------------------------------------------------
+// 저-RAM Tier 2: O_DIRECT 리더 + 호스트 메모리 조회
+// ---------------------------------------------------------------------------
+
+/// `O_DIRECT` 정렬 단위(바이트). 대상 버퍼 주소·길이·파일 오프셋 모두 이 배수여야 한다.
+pub const DIRECT_ALIGN: usize = 4096;
+
+#[cfg(target_os = "linux")]
+fn direct_open(path: &Path) -> Result<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn open(path: *const i8, oflag: i32, ...) -> i32;
+    }
+    const O_DIRECT: i32 = 0o40000;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("샤드 경로 NUL"))?;
+    let fd = unsafe { open(c.as_ptr(), O_DIRECT) };
+    if fd < 0 {
+        return Err(invalid(format!("O_DIRECT 열기 실패: {}", path.display())));
+    }
+    Ok(fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_open(path: &Path) -> Result<i32> {
+    Err(invalid(format!("O_DIRECT는 Linux 전용: {}", path.display())))
+}
+
+/// mmap 슬라이스 주소를 같은 파일 구간의 `O_DIRECT pread`로 바꿔 읽는 리더.
+/// 페이지캐시 오염 0 B(커널 버퍼 우회). 통계는 원자 카운터라 여러 스레드에서 공유 가능.
+pub struct Fitq2DirectReader {
+    /// (mmap 시작 주소, 길이, O_DIRECT fd)
+    shards: Vec<(usize, usize, i32)>,
+    /// 누적 pread 횟수·바이트·ns.
+    pub reads: std::sync::atomic::AtomicU64,
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub ns: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for Fitq2DirectReader {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn close(fd: i32) -> i32;
+            }
+            for &(_, _, fd) in &self.shards {
+                unsafe { close(fd) };
+            }
+        }
+    }
+}
+
+impl Fitq2DirectReader {
+    /// mmap 내 `[ptr, ptr+len)`의 (fd, 파일 오프셋).
+    fn locate(&self, ptr: usize, len: usize) -> Result<(i32, usize)> {
+        self.shards
+            .iter()
+            .find(|&&(b, l, _)| ptr >= b && ptr + len <= b + l)
+            .map(|&(b, _, fd)| (fd, ptr - b))
+            .ok_or_else(|| invalid("O_DIRECT: 슬라이스가 오픈된 샤드 mmap 밖"))
+    }
+
+    /// `[ptr, ptr+len)`을 덮는 4 KiB 정렬 창 길이.
+    pub fn window_len(&self, ptr: usize, len: usize) -> usize {
+        match self.locate(ptr, len) {
+            Ok((_, off)) => {
+                let a0 = off & !(DIRECT_ALIGN - 1);
+                (off + len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN - a0
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// mmap 주소 구간 `[ptr, ptr+len)`을 파일에서 `dst`(4 KiB 정렬, 길이 ≥ `window_len`)로 직접 읽는다.
+    /// 반환: `dst` 안에서 데이터가 시작하는 오프셋.
+    pub fn read_span(&self, ptr: usize, len: usize, dst: &mut [u8]) -> Result<usize> {
+        let (fd, off) = self.locate(ptr, len)?;
+        let a0 = off & !(DIRECT_ALIGN - 1);
+        let win = (off + len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN - a0;
+        if dst.len() < win || dst.as_ptr() as usize % DIRECT_ALIGN != 0 {
+            return Err(invalid("O_DIRECT: 대상 버퍼 정렬/길이 부족"));
+        }
+        let t = std::time::Instant::now();
+        let mut done = 0usize;
+        // 파일 끝에서는 짧게 읽힐 수 있으므로 데이터 끝(off+len)까지만 확인한다.
+        while a0 + done < off + len {
+            let n = direct_pread(fd, &mut dst[done..win], (a0 + done) as i64)?;
+            if n == 0 {
+                return Err(invalid("O_DIRECT: 예기치 않은 EOF"));
+            }
+            done += n;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reads.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(done as u64, Relaxed);
+        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        Ok(off - a0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_pread(fd: i32, dst: &mut [u8], off: i64) -> Result<usize> {
+    extern "C" {
+        fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+    }
+    let n = unsafe { pread(fd, dst.as_mut_ptr().cast(), dst.len(), off) };
+    usize::try_from(n).map_err(|_| invalid(format!("O_DIRECT pread 실패 off={off}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_pread(_fd: i32, _dst: &mut [u8], _off: i64) -> Result<usize> {
+    Err(invalid("O_DIRECT는 Linux 전용"))
+}
+
+/// `/proc/meminfo`의 필드(kB 단위)를 바이트로 반환한다(예: `MemAvailable`, `Cached`).
+pub fn meminfo_bytes(field: &str) -> Option<u64> {
+    proc_kb("/proc/meminfo", field)
+}
+
+/// 현재 프로세스 `/proc/self/status` 필드(kB)를 바이트로(예: `RssAnon`, `RssFile`, `VmHWM`).
+pub fn proc_status_bytes(field: &str) -> Option<u64> {
+    proc_kb("/proc/self/status", field)
+}
+
+fn proc_kb(path: &str, field: &str) -> Option<u64> {
+    let s = std::fs::read_to_string(path).ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
 }
 
 // ---------------------------------------------------------------------------

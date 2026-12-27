@@ -29,6 +29,11 @@ pub const HY41_MAX_M: usize = 16;
 /// 기본 최대 물리 코어 수(Phase 0 실측: HT 24보다 물리 12코어 우세).
 pub const HY41_MAX_DEFAULT_THREADS: usize = 12;
 
+/// CPU 고속 포맷 Q6_0 g32(6.5 bpw, 회전 도메인 재패킹; `streams`가 고속 행 버퍼를 가리킨다).
+pub const HY41_CODE_Q6G32: u32 = 16;
+/// CPU 고속 포맷 Q5_0 g32(5.5 bpw).
+pub const HY41_CODE_Q5G32: u32 = 17;
+
 /// C ABI `Hy41Avx2Tensor`와 동일 레이아웃.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -82,11 +87,14 @@ impl Hy41Avx2Tensor {
 
     /// Hy4.1 전문가 투영 계약(`N/K` 배수, code 범위, 필수 포인터)을 검증한다.
     pub fn validate(&self, label: &str) -> Result<(), String> {
-        if self.code_id > 15 {
+        if self.code_id > HY41_CODE_Q5G32 {
             return Err(format!(
-                "{label}: code_id {} 범위 초과(0..=15)",
+                "{label}: code_id {} 범위 초과(0..=17)",
                 self.code_id
             ));
+        }
+        if self.code_id >= HY41_CODE_Q6G32 && fast_row_bytes(self.code_id, self.k as usize) == 0 {
+            return Err(format!("{label}: 고속 포맷 k={} 미지원(<=1536, 128 배수)", self.k));
         }
         if self.n == 0 || self.n % 16 != 0 {
             return Err(format!("{label}: n={}가 16의 양의 배수가 아님", self.n));
@@ -148,6 +156,52 @@ extern "C" {
         blk: i32,
         y_exp: *mut f32,
     );
+}
+
+extern "C" {
+    /// 고속 포맷(code 16/17) 행 1개 바이트 수(미지원이면 0).
+    fn hy41_fast_row_bytes(code: u32, k: u32) -> usize;
+    /// FITQ2 텐서(code 0..=14) → Q6_0/Q5_0 g32 변환. 반환: 손실(폴백) 그룹 수, 오류 -1.
+    fn hy41_avx2_fast_convert(src: *const Hy41Avx2Tensor, code: u32, dst: *mut u8) -> i64;
+}
+
+/// 고속 포맷 행 바이트 수(`k=1536`: Q6 1248 B, Q5 1056 B). 미지원 조합은 0.
+pub fn fast_row_bytes(code: u32, k: usize) -> usize {
+    match u32::try_from(k) {
+        Ok(k) => unsafe { hy41_fast_row_bytes(code, k) },
+        Err(_) => 0,
+    }
+}
+
+/// 전문가 1개(gate_up `[3072,1536]` + down `[1536,1536]`)의 고속 포맷 바이트 수.
+pub fn fast_expert_bytes(code: u32) -> usize {
+    fast_row_bytes(code, HY41_INTER) * (HY41_HIDDEN + HY41_INTER)
+}
+
+/// FITQ2 텐서를 고속 포맷으로 1회 변환한다(FITQ2 디코드·centre를 그룹 스케일에 흡수).
+/// 반환: 손실 폴백 그룹 수(0이면 원본과 동일 격자 = 무손실).
+/// # Safety
+/// `src`의 스트림 포인터는 FITQ2 레이아웃으로 끝까지 읽을 수 있어야 한다.
+pub unsafe fn fast_convert(src: &Hy41Avx2Tensor, code: u32, dst: &mut [u8]) -> Result<u64, String> {
+    let need = fast_row_bytes(code, src.k as usize) * src.n as usize;
+    if need == 0 || dst.len() < need || src.code_id > 14 {
+        return Err(format!(
+            "fast_convert: code {}→{code} 또는 버퍼 {} < {need} 오류",
+            src.code_id,
+            dst.len()
+        ));
+    }
+    let r = unsafe { hy41_avx2_fast_convert(src, code, dst.as_mut_ptr()) };
+    u64::try_from(r).map_err(|_| "fast_convert: C 변환 실패".to_string())
+}
+
+/// FITQ2 텐서 설명자를 고속 행 버퍼를 가리키는 설명자로 바꾼다(s_row/unit/부호는 공유).
+pub fn fast_tensor(src: &Hy41Avx2Tensor, code: u32, rows: *const u8) -> Hy41Avx2Tensor {
+    Hy41Avx2Tensor {
+        code_id: code,
+        streams: rows.cast(),
+        ..*src
+    }
 }
 
 /// CPU 스크래치 바이트 수(안전 래퍼).
@@ -1454,6 +1508,145 @@ mod tests {
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
                 assert_eq!(bad, 0, "n={n} m={m}: 비트 불일치 {bad}개");
+            }
+        }
+    }
+
+    /// 게이트: 고속 포맷(Q6/Q5) 단일 스레드 == 12스레드 풀(행 분할·전문가 단위) 비트 일치
+    /// + 원본 FITQ2 대비 cos(합성 무작위 코드: 고비트 코덱 12/13이 섞여 실모델보다 가혹).
+    #[test]
+    fn fast_format_row_split_bit_exact_and_close() {
+        if !avx2_available() {
+            return;
+        }
+        let mut rng: u64 = 0x0bad_cafe_f00d_1234;
+        let mut next_u32 = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let mut pool = Hy41CpuExpertPool::with_threads(12).unwrap();
+        for &code in &[HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
+            for &m in &[1usize, 4, 8] {
+                let mut x = vec![0i8; m * HY41_INTER];
+                for v in &mut x {
+                    *v = ((next_u32() % 251) as i32 - 125) as i8;
+                }
+                let mut sc = vec![0f32; m * HY41_A8_BLOCKS];
+                let mut sm = vec![0i32; m * HY41_A8_BLOCKS];
+                for t in 0..m {
+                    for b in 0..HY41_A8_BLOCKS {
+                        sc[t * HY41_A8_BLOCKS + b] = 0.01 + 0.001 * ((t + b) % 9) as f32;
+                        let base = t * HY41_INTER + b * 128;
+                        sm[t * HY41_A8_BLOCKS + b] = x[base..base + 128].iter().map(|&v| v as i32).sum();
+                    }
+                }
+                for &n in &[1usize, 4, 11, 13] {
+                    let (_bufs, jobs) = make_jobs(n, m, &mut next_u32);
+                    let mut fast_bufs: Vec<Vec<u8>> = Vec::new();
+                    let mut fast_jobs = Vec::new();
+                    for j in &jobs {
+                        let mut buf = vec![0u8; fast_expert_bytes(code)];
+                        let gb = fast_row_bytes(code, HY41_INTER) * HY41_HIDDEN;
+                        unsafe {
+                            fast_convert(&j.gate_up, code, &mut buf[..gb]).unwrap();
+                            fast_convert(&j.down, code, &mut buf[gb..]).unwrap();
+                        }
+                        let mut fj = *j;
+                        fj.gate_up = fast_tensor(&j.gate_up, code, buf.as_ptr());
+                        fj.down = fast_tensor(&j.down, code, unsafe { buf.as_ptr().add(gb) });
+                        fj.gate_up.validate("fast.gate_up").unwrap();
+                        fast_jobs.push(fj);
+                        fast_bufs.push(buf);
+                    }
+                    let single = |js: &[ColdExpertJob]| {
+                        let mut y_ref = vec![0f32; m * HY41_INTER];
+                        let mut y_one = vec![0f32; m * HY41_INTER];
+                        let mut scratch = vec![0u8; scratch_bytes(m)];
+                        for job in js {
+                            unsafe {
+                                run_expert_batch(
+                                    &job.gate_up, &job.down, &x, &sc, &sm, m, &job.router_w,
+                                    &mut y_one, &mut scratch,
+                                )
+                            }
+                            .unwrap();
+                            for t in 0..m {
+                                if job.router_w[t] == 0.0 {
+                                    continue;
+                                }
+                                let r = t * HY41_INTER..(t + 1) * HY41_INTER;
+                                for (d, s) in y_ref[r.clone()].iter_mut().zip(&y_one[r]) {
+                                    *d += *s;
+                                }
+                            }
+                        }
+                        y_ref
+                    };
+                    let y_fast1 = single(&fast_jobs);
+                    let y_orig = single(&jobs);
+                    let mut y_pool = vec![0f32; m * HY41_INTER];
+                    let mut req = ColdBatchRequest {
+                        m_tokens: m,
+                        experts: &fast_jobs,
+                        x_i8: &x,
+                        scale_a: &sc,
+                        sum_a: &sm,
+                        y_out: &mut y_pool,
+                    };
+                    unsafe { pool.run_batch(&mut req) }.unwrap();
+                    let bad = y_fast1
+                        .iter()
+                        .zip(&y_pool)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(bad, 0, "code={code} n={n} m={m}: 비트 불일치 {bad}개");
+                    let dot: f64 = y_fast1.iter().zip(&y_orig).map(|(a, b)| *a as f64 * *b as f64).sum();
+                    let na: f64 = y_fast1.iter().map(|a| (*a as f64).powi(2)).sum();
+                    let nb: f64 = y_orig.iter().map(|a| (*a as f64).powi(2)).sum();
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+                    assert!(cos > 0.99, "code={code} n={n} m={m}: cos {cos}");
+                }
+            }
+        }
+    }
+
+    /// 무손실 격자: 정수 centre 코덱(5=fq1p75, 8=fq3, 9=fq3p5)은 `2(q-c)/2`가 Q6 6비트에
+    /// 전부 들어가 손실 그룹 0개, fq1p75는 Q5에서도 0개여야 한다. 반정수 centre 코덱은 통계만 출력.
+    #[test]
+    fn fast_convert_lossless_grid() {
+        if !avx2_available() {
+            return;
+        }
+        let wpt = [4usize, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48];
+        let mut rng: u64 = 77;
+        for code in 5u32..=13 {
+            let words: Vec<u32> = (0..(HY41_INTER / 16) * (HY41_INTER / 16) * wpt[code as usize])
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng as u32
+                })
+                .collect();
+            let rows = vec![0.01f32; HY41_INTER];
+            let signs = vec![0u32; HY41_INTER / 32];
+            let t = Hy41Avx2Tensor::new(
+                code, HY41_INTER as u32, HY41_INTER as u32, 1.0, words.as_ptr().cast(),
+                rows.as_ptr(), signs.as_ptr(), signs.as_ptr(),
+            );
+            let groups = (HY41_INTER * HY41_INTER / 32) as u64;
+            for fmt in [HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
+                let mut buf = vec![0u8; fast_row_bytes(fmt, HY41_INTER) * HY41_INTER];
+                let lossy = unsafe { fast_convert(&t, fmt, &mut buf) }.unwrap();
+                eprintln!("FAST_LOSSLESS code={code} fmt={fmt} lossy_groups={lossy}/{groups}");
+                let must = (fmt == HY41_CODE_Q6G32 && matches!(code, 5 | 8 | 9))
+                    || (fmt == HY41_CODE_Q5G32 && code == 5);
+                if must {
+                    assert_eq!(lossy, 0, "code {code} fmt {fmt}: 손실 그룹 {lossy}");
+                }
+                assert!(lossy <= groups);
             }
         }
     }

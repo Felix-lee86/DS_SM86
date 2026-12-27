@@ -5,6 +5,7 @@
 use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
 use crate::driver::{CudaDriver, CudaEvent, CudaModule, CudaStream, DeviceBuf, PinnedBuf};
 use crate::hy41_cpu_avx2::*;
+use crate::hy41_fast_cache::{FastSlab, PromoteFetcher, Tier2Store};
 use crate::hy41_weights::Hy41ResolvedProj;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -80,7 +81,7 @@ impl Projection<'_> {
         }
         Ok(())
     }
-    fn cpu(self, n: usize) -> Hy41Avx2Tensor {
+    pub(crate) fn cpu(self, n: usize) -> Hy41Avx2Tensor {
         Hy41Avx2Tensor::new(
             self.code,
             n as u32,
@@ -229,11 +230,18 @@ pub struct CacheStats {
     pub cpu_experts: u64,
     pub fetch_early: u64,
     pub fetch_late: u64,
+    /// CPU 고속 포맷(Q6/Q5)으로 실행한 전문가 수.
+    pub fast_cpu: u64,
+    /// 저-RAM Tier 2: O_DIRECT로 읽은 Cold 전문가 / Warm RAM 적중 / 읽은 바이트 / pread ns.
+    pub t2_cold: u64,
+    pub t2_warm: u64,
+    pub t2_bytes: u64,
+    pub t2_ns: u64,
 }
 
 impl CacheStats {
     /// 미스 경로 계측 필드 묶음(진단 출력/델타 계산용).
-    pub fn prof(&self) -> [u64; 18] {
+    pub fn prof(&self) -> [u64; 23] {
         [
             self.misses,
             self.promotions,
@@ -253,6 +261,11 @@ impl CacheStats {
             self.cpu_experts,
             self.fetch_early,
             self.fetch_late,
+            self.fast_cpu,
+            self.t2_cold,
+            self.t2_warm,
+            self.t2_bytes,
+            self.t2_ns,
         ]
     }
 }
@@ -492,6 +505,12 @@ pub struct Hy41ExpertCache<'d> {
     resident_dev: DeviceBuf<'d>,
     resident_dirty: Vec<bool>,
     pub stats: CacheStats,
+    /// CPU 고속 포맷 예산 슬랩(`enable_fast`, 기본 없음).
+    fast: Option<FastSlab>,
+    /// 저-RAM Tier 2 저장소(`enable_tier2`, 기본 없음 = mmap 직접 참조).
+    t2: Option<Tier2Store>,
+    /// 원본 스트림 회수 슬랩 전문가의 비동기 승격 재조회(`enable_fast`에 리더를 주면 생성).
+    fetch: Option<PromoteFetcher>,
     upload: PinnedBuf<'d>,
     input: PinnedBuf<'d>,
     result: PinnedBuf<'d>,
@@ -614,6 +633,9 @@ impl<'d> Hy41ExpertCache<'d> {
             },
             resident_dirty: vec![false; RESIDENT_LAYERS],
             stats: CacheStats::default(),
+            fast: None,
+            t2: None,
+            fetch: None,
             upload: pin(max_len)?,
             input: pin(space)?,
             result: pin(OUT)?,
@@ -625,6 +647,51 @@ impl<'d> Hy41ExpertCache<'d> {
             miss: mem(OUT)?,
             y: mem(OUT)?,
         })
+    }
+
+    /// CPU 고속 포맷 슬랩을 붙인다(이후 CPU 미스는 변환 완료분부터 Q6/Q5 직결 실행).
+    /// `fetch`: 슬랩이 원본 스트림을 회수할 때 승격용 O_DIRECT 재조회기.
+    pub fn enable_fast(&mut self, slab: FastSlab, fetch: Option<PromoteFetcher>) {
+        self.fast = Some(slab);
+        self.fetch = fetch;
+    }
+
+    /// 비동기 승격 재조회 (요청, 사용, 버림) 수.
+    pub fn fetch_stats(&self) -> (u64, u64, u64) {
+        self.fetch.as_ref().map_or((0, 0, 0), |f| (f.requested, f.used, f.dropped))
+    }
+
+    /// 저-RAM Tier 2 저장소를 붙인다(이후 미스 전문가는 Warm RAM 또는 O_DIRECT 복사본으로 실행).
+    pub fn enable_tier2(&mut self, store: Tier2Store) {
+        self.t2 = Some(store);
+    }
+
+    pub fn fast_slab(&self) -> Option<&FastSlab> {
+        self.fast.as_ref()
+    }
+    pub fn fast_slab_mut(&mut self) -> Option<&mut FastSlab> {
+        self.fast.as_mut()
+    }
+    pub fn tier2(&self) -> Option<&Tier2Store> {
+        self.t2.as_ref()
+    }
+    pub fn tier2_mut(&mut self) -> Option<&mut Tier2Store> {
+        self.t2.as_mut()
+    }
+
+    /// GPU 슬롯에 공개된 전문가인지(LRU 갱신 없음).
+    pub fn contains(&self, layer: u16, id: u16) -> bool {
+        self.tiers.iter().any(|t| t.lru.index.contains_key(&(layer, id)))
+    }
+
+    /// 백그라운드 변환을 멈춘다. 소스 mmap(팩) 해제 전에 호출해야 한다.
+    pub fn shutdown_background(&mut self) {
+        if let Some(f) = self.fast.as_mut() {
+            f.shutdown();
+        }
+        if let Some(f) = self.fetch.as_mut() {
+            f.shutdown();
+        }
     }
 
     /// 전체 계층 합산 GPU 슬롯 수용량.
@@ -999,10 +1066,37 @@ impl<'d> Hy41ExpertCache<'d> {
             }
         }
 
+        // 저-RAM Tier 2: 미스 전문가 mmap 뷰 → Warm RAM 또는 O_DIRECT 아레나 복사본(페이지캐시 0 B).
+        let mut stable = vec![true; misses.len()];
+        if let Some(t2) = self.t2.as_mut() {
+            let (c0, w0) = (t2.stats.cold_reads, t2.stats.warm_hits);
+            let r = t2.reader();
+            let (b0, n0) = (
+                r.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                r.ns.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let mut items: Vec<(Key, &mut Expert<'a>)> =
+                misses.iter_mut().map(|x| ((b.layer, x.id), &mut x.ex)).collect();
+            stable = t2.materialize(&mut items)?;
+            let r = t2.reader();
+            self.stats.t2_cold += t2.stats.cold_reads - c0;
+            self.stats.t2_warm += t2.stats.warm_hits - w0;
+            self.stats.t2_bytes += r.bytes.load(std::sync::atomic::Ordering::Relaxed) - b0;
+            self.stats.t2_ns += r.ns.load(std::sync::atomic::Ordering::Relaxed) - n0;
+        }
+        // 고속 포맷 준비 여부: 고속 전문가는 CPU 고정(3-Way 버스·승격 제외, 동적 bus_share가 나머지를 재분배).
+        if let Some(f) = self.fast.as_mut() {
+            f.poll();
+        }
+        let fast_ready: Vec<bool> = misses
+            .iter()
+            .map(|x| self.fast.as_ref().is_some_and(|f| f.contains((b.layer, x.id))))
+            .collect();
+
         // 승격 후보 1개: 높은 빈도 우선, 동률 시 낮은 ID(결정론적). Spec 검증창(M>=4)은
         // LRU 보호: 빈 슬롯이 있을 때만 승격해 burst 미스가 따뜻한 슬롯을 밀어내지 않게 한다.
         let lru_ok = !(self.protect_lru && m >= 4);
-        let promo = misses
+        let mut promo = misses
             .iter()
             .enumerate()
             .filter(|(_, x)| {
@@ -1012,6 +1106,33 @@ impl<'d> Hy41ExpertCache<'d> {
             })
             .min_by(|(_, a), (_, b)| b.cnt.cmp(&a.cnt).then_with(|| a.id.cmp(&b.id)))
             .map(|(i, _)| i);
+
+        // 원본 스트림을 회수한 슬랩 전문가는 이번에 승격하지 않고 비동기 재조회를 건다. 이번 호출에
+        // 승격이 없으면 완료된 재조회 1건을 기존 업로드 경로로 승격한다(층 무관, 키 명시).
+        let mut _fetched_hold = None;
+        let mut ext_promo: Option<(Key, Expert<'a>)> = None;
+        if let (Some(i), Some(f)) = (promo, self.fetch.as_mut()) {
+            if fast_ready[i] {
+                unsafe { f.request((b.layer, misses[i].id), misses[i].ex) };
+                promo = None;
+            }
+        }
+        if promo.is_none() {
+            while let Some((k, reg, ex)) = self.fetch.as_mut().and_then(|f| f.take()) {
+                if self.contains(k.0, k.1) || expert_bytes(ex) > self.max_slot_len {
+                    if let Some(f) = self.fetch.as_ref() {
+                        f.recycle(reg);
+                    }
+                    continue;
+                }
+                if let Some(f) = self.fetch.as_mut() {
+                    f.used += 1;
+                }
+                ext_promo = Some((k, unsafe { std::mem::transmute::<Expert<'static>, Expert<'a>>(ex) }));
+                _fetched_hold = Some(reg);
+                break;
+            }
+        }
 
         // 3-Way 분배: 우선순위(승격 후보 → 공유 토큰 수↓ → blob 크기↑ → 빈도↓ → ID↑) 앞쪽
         // adaptive_bus_count개를 PCIe Scratch로, 나머지를 CPU 행 분할로 보낸다.
@@ -1033,7 +1154,7 @@ impl<'d> Hy41ExpertCache<'d> {
                 if bus_idx.len() >= want {
                     break;
                 }
-                if misses[i].bytes <= self.max_slot_len {
+                if misses[i].bytes <= self.max_slot_len && !fast_ready[i] {
                     on_bus[i] = true;
                     bus_idx.push(i);
                 }
@@ -1073,9 +1194,14 @@ impl<'d> Hy41ExpertCache<'d> {
         }
         // 승격 후보가 CPU 쪽이면 스테이징 업로드 복사도 풀 워커가 병렬 처리한다.
         let mut promo_upload_len = 0usize;
-        if let Some(i) = promo.filter(|&i| !on_bus[i]) {
+        let upload_src = match promo {
+            Some(i) if !on_bus[i] => Some(misses[i].ex),
+            None => ext_promo.map(|(_, ex)| ex),
+            _ => None,
+        };
+        if let Some(src) = upload_src {
             self.flush_promotions()?;
-            let lay = Self::slot_layout(misses[i].ex, 0);
+            let lay = Self::slot_layout(src, 0);
             push_copies(
                 &mut copies,
                 &lay,
@@ -1084,16 +1210,34 @@ impl<'d> Hy41ExpertCache<'d> {
             );
             promo_upload_len = lay.len;
         }
+        let mut n_fast = 0u64;
         let cold: Vec<ColdExpertJob> = misses
             .iter()
             .enumerate()
             .filter(|(i, _)| !on_bus[*i])
-            .map(|(_, x)| {
-                ColdExpertJob::new(x.ex.gate_up.cpu(2 * D), x.ex.down.cpu(D))
-                    .with_weights(&x.w[..m])
+            .map(|(i, x)| {
+                let (gu, dn) = (x.ex.gate_up.cpu(2 * D), x.ex.down.cpu(D));
+                let (gu, dn) = match self.fast.as_mut() {
+                    Some(f) => match f.lookup((b.layer, x.id), &gu, &dn) {
+                        Some(p) => {
+                            n_fast += 1;
+                            p
+                        }
+                        None => {
+                            // Lazy On-First-Miss: 수명이 안정적인 소스(mmap·Warm RAM)만 백그라운드 변환.
+                            if stable[i] {
+                                unsafe { f.request((b.layer, x.id), gu, dn) };
+                            }
+                            (gu, dn)
+                        }
+                    },
+                    None => (gu, dn),
+                };
+                ColdExpertJob::new(gu, dn).with_weights(&x.w[..m])
             })
             .collect();
         self.stats.cpu_experts += cold.len() as u64;
+        self.stats.fast_cpu += n_fast;
 
         let compute = (|| {
             let addrs = self.hits(b, m, &active, &bus, device_a8)?;
@@ -1224,14 +1368,15 @@ impl<'d> Hy41ExpertCache<'d> {
         // CPU 쪽 후보는 풀이 채운 업로드 버퍼를 copy_st로 H2D(교체 슬롯 보호는 GPU 이벤트 대기).
         let promote = (|| -> Result<()> {
             compute.clone()?;
-            let Some(i) = promo else {
-                return Ok(());
+            let (key, src_ex, bus_g) = match (promo, ext_promo) {
+                (Some(i), _) => ((b.layer, misses[i].id), misses[i].ex, bus_idx.iter().position(|&x| x == i)),
+                (None, Some((k, ex))) => (k, ex, None),
+                _ => return Ok(()),
             };
-            let key = (b.layer, misses[i].id);
             let t_adm = Instant::now();
-            if let Some(g) = bus_idx.iter().position(|&x| x == i) {
+            if let Some(g) = bus_g {
                 let src = self.scratch.as_ref().map_or(0, |s| s.as_raw()) + (g * slot_len) as u64;
-                let (ti, si, base, n) = self.reserve_promote_slot(misses[i].ex)?;
+                let (ti, si, base, n) = self.reserve_promote_slot(src_ex)?;
                 self.driver
                     .memcpy_dtod_async_at(base, src, n, &self.st)
                     .map_err(err)?;
@@ -1243,7 +1388,7 @@ impl<'d> Hy41ExpertCache<'d> {
                 self.counts.remove(&key);
                 self.set_resident(key, 1);
             } else {
-                let (ti, si, base, n) = self.reserve_promote_slot(misses[i].ex)?;
+                let (ti, si, base, n) = self.reserve_promote_slot(src_ex)?;
                 if n != promo_upload_len {
                     return Err("승격 업로드 길이 불일치".into());
                 }
@@ -1267,6 +1412,10 @@ impl<'d> Hy41ExpertCache<'d> {
             self.st.synchronize().map_err(err)?;
         } else {
             self.done.record(&self.st).map_err(err)?;
+        }
+        // 업로드 복사(풀 워커)가 끝났으므로 재조회 버퍼를 반납한다.
+        if let (Some(r), Some(f)) = (_fetched_hold.take(), self.fetch.as_ref()) {
+            f.recycle(r);
         }
         compute?;
         promote?;
@@ -1902,6 +2051,124 @@ mod tests {
                 busy as f64 / wall as f64
             );
         }
+    }
+
+    /// 게이트(GPU 불필요): 실모델 전문가 6개 원본 FITQ2 vs Q6_0(cos ≥ 0.9990) / Q5_0(cos ≥ 0.9970)
+    /// + Cold 96전문가 물리 12코어 벤치(`μs/exp`, 실효 GB/s; 4세트 순환으로 L3 재사용 제거).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 샤드 00..22 필요(GPU 불필요)"]
+    fn real_fast_format_cos_and_bench() {
+        use crate::hy41_cpu_avx2::{fast_convert, fast_expert_bytes, fast_row_bytes, fast_tensor};
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = std::path::Path::new(&root);
+        let shards: Vec<usize> = (0..23).collect();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
+        let b = pack.populate_read();
+        eprintln!("FAST_REAL prefault {:.1} GiB", b as f64 / 1073741824.0);
+        let resolve = |layer: usize, id: usize| {
+            let r = index.layer(layer).unwrap().resolve(&pack, id).unwrap();
+            Expert {
+                gate_up: Projection::try_from(r.gate_up).unwrap(),
+                down: Projection::try_from(r.down).unwrap(),
+            }
+        };
+        let convert = |ex: Expert<'_>, code: u32| -> (Vec<u8>, ColdExpertJob, u64) {
+            let rb = fast_row_bytes(code, D);
+            let mut buf = vec![0u8; fast_expert_bytes(code)];
+            let (gu, dn) = (ex.gate_up.cpu(2 * D), ex.down.cpu(D));
+            let (a, b) = buf.split_at_mut(rb * 2 * D);
+            let lossy = unsafe { fast_convert(&gu, code, a).unwrap() + fast_convert(&dn, code, b).unwrap() };
+            let job = ColdExpertJob::new(
+                fast_tensor(&gu, code, buf.as_ptr()),
+                fast_tensor(&dn, code, unsafe { buf.as_ptr().add(rb * 2 * D) }),
+            );
+            (buf, job, lossy)
+        };
+        // 1) 정확성: 층·코덱이 다른 6개 전문가, M=1 단일 스레드 전 파이프라인 출력 cos.
+        let mut seed = 2027u32;
+        let input = Inputs::new(&mut seed, 1);
+        let picks = [(1usize, 3usize), (5, 100), (11, 7), (21, 300), (33, 42), (41, 511)];
+        let mut worst = [1.0f64; 2];
+        let groups = ((3 * D * D) / 32) as u64;
+        for &(layer, id) in &picks {
+            let ex = resolve(layer, id);
+            let orig = ColdExpertJob::new(ex.gate_up.cpu(2 * D), ex.down.cpu(D));
+            let mut scratch = vec![0u8; scratch_bytes(1)];
+            let mut y0 = vec![0f32; D];
+            unsafe { run_expert_batch(&orig.gate_up, &orig.down, &input.x[..D], &input.sc[..12], &input.su[..12], 1, &[1.0], &mut y0, &mut scratch) }.unwrap();
+            for (fi, code) in [HY41_CODE_Q6G32, HY41_CODE_Q5G32].into_iter().enumerate() {
+                let tc = Instant::now();
+                let (_buf, job, lossy) = convert(ex, code);
+                let conv_ms = tc.elapsed().as_secs_f64() * 1e3;
+                let mut y1 = vec![0f32; D];
+                unsafe { run_expert_batch(&job.gate_up, &job.down, &input.x[..D], &input.sc[..12], &input.su[..12], 1, &[1.0], &mut y1, &mut scratch) }.unwrap();
+                let c = cos(&y0, &y1);
+                worst[fi] = worst[fi].min(c);
+                eprintln!(
+                    "FAST_REAL_COS L{layer} E{id} codes=({},{}) fmt={code} cos={c:.6} lossy_pct={:.2} conv_ms={conv_ms:.1}",
+                    ex.gate_up.code, ex.down.code, lossy as f64 * 100.0 / groups as f64
+                );
+            }
+        }
+        eprintln!("FAST_REAL_COS worst_q6={:.6} worst_q5={:.6}", worst[0], worst[1]);
+        // 2) Cold 벤치: 96전문가 × 4세트(서로 다른 전문가) → 12개씩 층 배치, 세트 순환.
+        let mut pool = Hy41CpuExpertPool::new().unwrap();
+        let mut rng = 99u32;
+        let mut keys = std::collections::HashSet::new();
+        while keys.len() < 384 {
+            keys.insert((1 + rnd(&mut rng) as usize % 41, rnd(&mut rng) as usize % 512));
+        }
+        let keys: Vec<_> = keys.into_iter().collect();
+        let mut y = vec![0f32; D];
+        for code in [0u32, HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
+            let mut bufs = Vec::new();
+            let mut jobs = Vec::new();
+            let mut bytes_per = Vec::new();
+            for &(l, i) in &keys {
+                let ex = resolve(l, i);
+                if code == 0 {
+                    jobs.push(ColdExpertJob::new(ex.gate_up.cpu(2 * D), ex.down.cpu(D)).with_weights(&[0.1]));
+                    bytes_per.push(expert_bytes(ex) as u64);
+                } else {
+                    let (b, j, _) = convert(ex, code);
+                    bufs.push(b);
+                    jobs.push(j.with_weights(&[0.1]));
+                    bytes_per.push(fast_expert_bytes(code) as u64);
+                }
+            }
+            let (mut wall, mut bytes, mut n) = (0u64, 0u64, 0u64);
+            for rep in 0..3 {
+                for chunk in 0..4 {
+                    let r = chunk * 96..chunk * 96 + 96;
+                    let mut req = ColdBatchRequest {
+                        m_tokens: 1,
+                        experts: &jobs[r.clone()],
+                        x_i8: &input.x[..D],
+                        scale_a: &input.sc[..12],
+                        sum_a: &input.su[..12],
+                        y_out: &mut y,
+                    };
+                    let st = unsafe { pool.run_batch(&mut req) }.unwrap();
+                    if rep > 0 {
+                        wall += st.wall_ns;
+                        bytes += bytes_per[r].iter().sum::<u64>();
+                        n += 96;
+                    }
+                }
+            }
+            eprintln!(
+                "FAST_REAL_BENCH fmt={} thr={} us_per_exp={:.1} gbps={:.2}",
+                if code == 0 { "fitq2".to_string() } else { code.to_string() },
+                pool.num_threads(),
+                wall as f64 / 1e3 / n as f64,
+                bytes as f64 / wall as f64
+            );
+        }
+        assert!(worst[0] >= 0.9990, "Q6 cos 미달 {}", worst[0]);
+        assert!(worst[1] >= 0.9970, "Q5 cos 미달 {}", worst[1]);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

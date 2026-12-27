@@ -36,6 +36,8 @@ pub mod hy41_vision;
 pub mod hy41_cpu_avx2;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod hy41_expert_cache;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_fast_cache;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;

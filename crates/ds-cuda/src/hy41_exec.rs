@@ -8,6 +8,8 @@ use crate::fitq2_exec::{fitq2_a8_scratch_layout, Fitq2Kernels};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::hy41_fast_cache::{fast_config, FastSlab, RamPolicy, Tier2Store};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_expert_cache::{
     slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache, Projection, RoutedBatch,
 };
@@ -1415,6 +1417,10 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     routing_tokens: u64,
     /// Cache-Aware Routing 선택 편향 δ(`HY41_CACHE_BIAS`, 0.0..=0.1, 기본 0 = 기존과 비트 동일).
     cache_bias: f32,
+    /// 프리폴트로 RAM에 고정한 샤드 바이트(고속 슬랩 실여유 계산용, 저-RAM 모드 0).
+    prefault_bytes: u64,
+    /// 호스트 RAM 계층(고속 슬랩·Tier 2) 초기화 요약.
+    host_report: String,
 }
 
 /// `HY41_KV_DTYPE` 파싱: 기본 `int8`(DSA `kv_mode=0`), `fp32`(`kv_mode=3`) 폴백. 그 외 값은 오류.
@@ -1458,14 +1464,26 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         if opened.len() != 23 {
             return Err(format!("Hy41 E2E 샤드 23개 필요, 실제 {}개", opened.len()));
         }
+        // RAM 정책(`HY41_RAM_BUDGET_GIB=auto|<GiB>`): 샤드 전량 + 16 GiB가 들어가면 기존 전량 상주,
+        // 아니면 저-RAM Tier 2(프리폴트 끔, Warm RAM + Cold Tail O_DIRECT).
+        let shard_bytes = pack.opened_bytes();
+        let ram = RamPolicy::from_env(shard_bytes);
+        let mut prefault_bytes = 0u64;
         // 전문가 mmap(MADV_RANDOM)은 첫 접근이 4KB마다 폴트 → 로드 시 페이지 테이블을 선채움(`HY41_PREFAULT=0`이면 끔).
-        if std::env::var("HY41_PREFAULT").ok().as_deref() != Some("0") {
+        if ram == RamPolicy::Full && std::env::var("HY41_PREFAULT").ok().as_deref() != Some("0") {
             let t = Instant::now();
-            let bytes = pack.populate_read();
+            prefault_bytes = pack.populate_read();
             eprintln!(
                 "[hy41] prefault: {:.1} GiB {:.2}s",
-                bytes as f64 / 1073741824.0,
+                prefault_bytes as f64 / 1073741824.0,
                 t.elapsed().as_secs_f64()
+            );
+        }
+        if let RamPolicy::Budget(b) = ram {
+            eprintln!(
+                "[hy41] ram-budget: {:.1} GiB < 샤드 {:.1} GiB → Tier 2 O_DIRECT(프리폴트 끔)",
+                b as f64 / 1073741824.0,
+                shard_bytes as f64 / 1073741824.0
             );
         }
         let index = Hy41HostExpertIndex::from_manifest(pack.manifest())?;
@@ -1535,8 +1553,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .saturating_add(1024 * 1024 * 1024);
         let safe_budget = (free_before as usize).saturating_sub(reserve);
         let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
-        let cache = Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?;
+        let mut cache = Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?;
         let slot_bytes = hy41_expert_slot_bytes(MAX_CODE)?;
+        if let RamPolicy::Budget(b) = ram {
+            // 예산 중 고정 오버헤드(핀 스테이징·아레나·부호 캐시·런타임 힙) 3 GiB를 뺀 나머지가 Warm RAM.
+            let warm = b.saturating_sub(3 << 30);
+            let reader = pack.direct_reader().map_err(err)?;
+            cache.enable_tier2(Tier2Store::new(reader, b, warm, slot_bytes)?);
+        }
         let slot_capacity = cache.total_capacity();
         let (a8_off, scale_off, sum_off, a8_len) =
             fitq2_a8_scratch_layout(ROWS, HY41_INTER)?;
@@ -1619,26 +1643,26 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             routing_counts,
             routing_tokens: 0,
             cache_bias: hy41_cache_bias_from_env(),
+            prefault_bytes,
+            host_report: String::new(),
         };
         executor.preload_hot();
+        executor.setup_host_tiers()?;
         Ok(executor)
     }
 
     /// `HY41_HOT_PRELOAD` 히트맵 JSON의 상위 빈도 전문가를 빈 GPU Hot-LRU 슬롯에
     /// 동기 선적재한다(교체 유발 없음, 전체 슬롯 용량의 90% 까지).
-    fn preload_hot(&mut self) {
-        let Some(path) = std::env::var("HY41_HOT_PRELOAD")
+    /// `HY41_HOT_PRELOAD` 히트맵 → (층, 전문가) 빈도 내림차순(동률: 층·ID 오름차순).
+    fn heatmap_ranked() -> Option<Vec<(usize, usize)>> {
+        let path = std::env::var("HY41_HOT_PRELOAD")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return;
-        };
+            .filter(|s| !s.trim().is_empty())?;
         let path = std::path::Path::new(&path);
         if !path.is_file() {
             eprintln!("[hy41] hot-preload: 파일 없음 {}", path.display());
-            return;
+            return None;
         }
-        let t0 = Instant::now();
         let doc: serde_json::Value = match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
@@ -1646,7 +1670,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[hy41] hot-preload: JSON 오류 {e}");
-                return;
+                return None;
             }
         };
         let mut cand: Vec<(usize, usize, u64)> = Vec::new();
@@ -1672,17 +1696,27 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         });
+        let mut seen = std::collections::HashSet::new();
+        Some(
+            cand.into_iter()
+                .map(|(l, i, _)| (l, i))
+                .filter(|k| seen.insert(*k))
+                .collect(),
+        )
+    }
+
+    fn preload_hot(&mut self) {
+        let Some(cand) = Self::heatmap_ranked() else {
+            return;
+        };
+        let t0 = Instant::now();
         let cap_limit = self.cache.total_capacity() * 90 / 100;
         // 먼저 상위 후보를 여유 있게 추린 뒤, 샤드·오프셋 순차 순서((layer, id))로 재정렬해
         // NVMe/DDR3 랜덤 페이지폴트를 제거하고 순차 H2D로 1~3초 만에 선적재한다.
         let mut selected: Vec<(usize, usize)> = Vec::with_capacity(cap_limit.min(cand.len()));
-        let mut seen = std::collections::HashSet::new();
-        for (layer, id, _) in cand {
+        for (layer, id) in cand {
             if selected.len() >= cap_limit.saturating_mul(2) {
                 break;
-            }
-            if !seen.insert((layer, id)) {
-                continue;
             }
             selected.push((layer, id));
         }
@@ -1710,6 +1744,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             if !self.cache.has_free_slot_for(ex) {
                 continue;
             }
+            // 저-RAM 모드: mmap을 건드리지 않고 O_DIRECT 복사본에서 업로드(페이지캐시 0 B).
+            let ex = match self.cache.tier2_mut() {
+                Some(t2) => match t2.read_one(ex) {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                },
+                None => ex,
+            };
             if self.cache.admit(layer as u16, id as u16, ex).is_ok() {
                 loaded += 1;
             }
@@ -1719,6 +1761,142 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             loaded,
             t0.elapsed().as_secs_f64()
         );
+    }
+
+    /// 호스트 RAM 계층 초기화: 저-RAM Tier 2 Warm 채우기(히트맵 GPU 다음 순위) + CPU 고속 포맷
+    /// 슬랩(`HY41_CPU_FAST_FMT`) 생성 및 Warm 선변환(`HY41_CPU_FAST_PREWARM`, 기본 슬랩 용량).
+    fn setup_host_tiers(&mut self) -> Result<()> {
+        let gib = 1073741824.0;
+        let ranked = Self::heatmap_ranked().unwrap_or_default();
+        let mut report = Vec::new();
+        if self.cache.tier2().is_some() {
+            let t = Instant::now();
+            let mut items: Vec<((u16, u16), Expert<'_>)> = Vec::new();
+            for &(layer, id) in &ranked {
+                if self.cache.contains(layer as u16, id as u16) {
+                    continue;
+                }
+                let Some(table) = self.index.layer(layer) else {
+                    continue;
+                };
+                let Ok(r) = table.resolve(&self.pack, id) else {
+                    continue;
+                };
+                if let (Ok(g), Ok(d)) = (Projection::try_from(r.gate_up), Projection::try_from(r.down)) {
+                    items.push(((layer as u16, id as u16), Expert { gate_up: g, down: d }));
+                }
+            }
+            let t2 = self.cache.tier2_mut().ok_or("Tier 2 누락")?;
+            let n = t2.prefill(&items)?;
+            let released = self.pack.release_page_cache();
+            let t2 = self.cache.tier2().ok_or("Tier 2 누락")?;
+            report.push(format!(
+                "tier2 budget_gib={:.1} warm={} warm_gib={:.2}/{:.2} prefill_s={:.2} released_shards={released}",
+                t2.budget as f64 / gib,
+                n,
+                t2.warm_bytes_used() as f64 / gib,
+                t2.warm_capacity_bytes() as f64 / gib,
+                t.elapsed().as_secs_f64()
+            ));
+        }
+        // 슬랩 순증 비율: 전량 RAM 모드는 변환 후 원본 스트림을 회수하므로 슬롯 - 평균 스트림(보수적 80%).
+        let release = self.cache.tier2().is_none()
+            && std::env::var("HY41_CPU_FAST_RELEASE").ok().as_deref() != Some("0");
+        let slot = crate::hy41_cpu_avx2::fast_expert_bytes(crate::hy41_cpu_avx2::HY41_CODE_Q6G32) as f64;
+        let avg_stream = 0.8 * self.prefault_bytes as f64 / (41.0 * 512.0);
+        let net = if release { (1.0 - avg_stream / slot).clamp(0.1, 1.0) } else { 1.0 };
+        let (fmt, bytes) = fast_config(self.prefault_bytes, net);
+        match FastSlab::new(fmt, bytes)? {
+            Some(mut slab) => {
+                let want = std::env::var("HY41_CPU_FAST_PREWARM")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(slab.capacity());
+                let mut items = Vec::new();
+                // 저-RAM 모드의 Cold 전문가는 mmap을 건드리면 안 되므로 선변환은 전량 RAM 모드에서만.
+                if self.cache.tier2().is_none() {
+                    for &(layer, id) in &ranked {
+                        if items.len() >= want.min(slab.capacity()) {
+                            break;
+                        }
+                        if self.cache.contains(layer as u16, id as u16) {
+                            continue;
+                        }
+                        let Some(table) = self.index.layer(layer) else {
+                            continue;
+                        };
+                        let Ok(r) = table.resolve(&self.pack, id) else {
+                            continue;
+                        };
+                        if let (Ok(g), Ok(d)) = (Projection::try_from(r.gate_up), Projection::try_from(r.down)) {
+                            items.push(((layer as u16, id as u16), g.cpu(2 * HY41_INTER), d.cpu(HY41_INTER)));
+                        }
+                    }
+                }
+                // 전량 RAM(mmap) 모드에서만 원본 스트림 회수: 슬랩 전문가는 CPU 고정이라 재접근 없음.
+                slab.set_release(release);
+                let threads = crate::hy41_cpu_avx2::default_thread_count();
+                let n = unsafe { slab.prewarm(&items, threads) };
+                let st = slab.stats;
+                report.push(format!(
+                    "cpu_fast fmt={} budget_gib={:.2} net_ratio={net:.2} release={release} cap={} prewarm={} prewarm_s={:.2} lossy_pct={:.3}",
+                    fmt.name(),
+                    bytes as f64 / gib,
+                    slab.capacity(),
+                    n,
+                    st.prewarm_ns as f64 / 1e9,
+                    st.lossy_groups as f64 * 100.0 / st.total_groups.max(1) as f64
+                ));
+                let fetch = if release {
+                    Some(crate::hy41_fast_cache::PromoteFetcher::new(
+                        self.pack.direct_reader().map_err(err)?,
+                        self.slot_bytes,
+                    )?)
+                } else {
+                    None
+                };
+                self.cache.enable_fast(slab, fetch);
+            }
+            None => report.push(format!("cpu_fast fmt=off budget_gib={:.2}", bytes as f64 / gib)),
+        }
+        self.host_report = report.join(" | ");
+        eprintln!("[hy41] host-tiers: {}", self.host_report);
+        Ok(())
+    }
+
+    /// 호스트 RAM 계층 요약 + 현재 슬랩/Warm 점유 + 프로세스 RSS(Anon/File)·MemAvailable.
+    pub fn host_tier_status(&self) -> String {
+        let gib = 1073741824.0;
+        let g = |v: Option<u64>| v.unwrap_or(0) as f64 / gib;
+        let fast = self.cache.fast_slab().map_or(String::from("fast=off"), |f| {
+            format!(
+                "fast={} ready={}/{} lazy_done={} dropped={} lossy_pct={:.3}",
+                f.fmt.name(),
+                f.len(),
+                f.capacity(),
+                f.stats.lazy_done,
+                f.stats.dropped,
+                f.stats.lossy_groups as f64 * 100.0 / f.stats.total_groups.max(1) as f64
+            )
+        });
+        let t2 = self.cache.tier2().map_or(String::from("tier2=off"), |t| {
+            format!(
+                "tier2 warm={} warm_gib={:.2} cold_reads={} small_reads={}",
+                t.warm_len(),
+                t.warm_bytes_used() as f64 / gib,
+                t.stats.cold_reads,
+                t.stats.small_reads
+            )
+        });
+        let (fr, fu, fd) = self.cache.fetch_stats();
+        format!(
+            "{fast} promo_fetch=req:{fr}/used:{fu}/drop:{fd} {t2} rss_anon_gib={:.2} rss_file_gib={:.2} hwm_gib={:.2} mem_avail_gib={:.2} cached_gib={:.2}",
+            g(ds_core::fitq2_pack::proc_status_bytes("RssAnon")),
+            g(ds_core::fitq2_pack::proc_status_bytes("RssFile")),
+            g(ds_core::fitq2_pack::proc_status_bytes("VmHWM")),
+            g(ds_core::fitq2_pack::meminfo_bytes("MemAvailable")),
+            g(ds_core::fitq2_pack::meminfo_bytes("Cached"))
+        )
     }
 
     /// DSA KV 저장 형식 이름(`int8` 또는 `fp32`).
@@ -2285,6 +2463,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Drop for Hy41E2eExecutor<'_, '_> {
     fn drop(&mut self) {
+        // 필드 해제 순서상 팩(mmap)이 캐시보다 먼저 풀리므로 백그라운드 변환을 먼저 멈춘다.
+        self.cache.shutdown_background();
         self.dump_routing_heatmap();
     }
 }
@@ -2902,8 +3082,10 @@ dump('l2',sub(h,2,True))
             e2e.slot_capacity(),
             e2e.resident_experts()
         );
+        eprintln!("HY41_GATE_HOST {}", e2e.host_tier_status());
+        let cached0 = ds_core::fitq2_pack::meminfo_bytes("Cached").unwrap_or(0) as f64;
         let (mut all_ms, mut all_n, mut all_h, mut all_m) = (0f64, 0usize, 0u64, 0u64);
-        let mut prof = [0u64; 18];
+        let mut prof = [0u64; 23];
         for (tag, text) in prompts {
             let rendered = ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(text)], &[], &opts)
                 .map_err(|e| format!("채팅 템플릿 실패: {e}"))?;
@@ -2947,8 +3129,17 @@ dump('l2',sub(h,2,True))
             // 토큰당 미스 경로 분해(ms/tok): 풀 wall·busy 평균 활성 스레드·승격 동기화/복사·페이지폴트.
             let n = all_n.max(1) as f64;
             let ms = |v: u64| v as f64 / 1e6 / n;
-            let [miss, prom, res, pool, busy, bar, wake, adm, adm_sync, adm_copy, minf, majf, ml, mb, bus, cpu, early, late] =
+            let [miss, prom, res, pool, busy, bar, wake, adm, adm_sync, adm_copy, minf, majf, ml, mb, bus, cpu, early, late, fast, t2c, t2w, t2b, t2ns] =
                 prof;
+            eprintln!(
+                "HY41_GATE_FAST fast_tok={:.1} fast_pct_of_cpu={:.1} t2_cold_tok={:.1} t2_warm_tok={:.1} t2_read_ms_tok={:.2} t2_gbps={:.2} t2_reads={t2c}",
+                fast as f64 / n,
+                fast as f64 * 100.0 / cpu.max(1) as f64,
+                t2c as f64 / n,
+                t2w as f64 / n,
+                ms(t2ns),
+                t2b as f64 / t2ns.max(1) as f64
+            );
             eprintln!(
                 "HY41_GATE_MISSPROF miss_tok={:.1} prom_tok={:.1} miss_layers_tok={:.1} resolve_ms={:.2} pool_ms={:.2} busy_thr_avg={:.2} barrier_ms_thr={:.3} wake_ms={:.3} admit_ms={:.2} admit_sync_ms={:.2} admit_copy_ms={:.2} minflt_tok={:.0} majflt_tok={:.1} miss_gbps={:.2} us_per_miss={:.1} bus_tok={:.1} cpu_tok={:.1} fetch_early={early} fetch_late={late} bus_share={:.3} three_way={}",
                 miss as f64 / n,
@@ -2973,6 +3164,11 @@ dump('l2',sub(h,2,True))
             );
         }
         let (free2, _) = driver.mem_get_info().map_err(err)?;
+        eprintln!(
+            "HY41_GATE_HOST_END {} cached_delta_gib={:.3}",
+            e2e.host_tier_status(),
+            (ds_core::fitq2_pack::meminfo_bytes("Cached").unwrap_or(0) as f64 - cached0) / gib
+        );
         eprintln!(
             "HY41_GATE_SUMMARY decode_n={all_n} ms_tok={:.2} tok_s={:.2} hit_pct={:.2} resident={} free_gib_end={:.2}",
             all_ms / all_n.max(1) as f64,
