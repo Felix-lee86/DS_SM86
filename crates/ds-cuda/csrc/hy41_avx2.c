@@ -561,7 +561,7 @@ typedef void (*Hy41Decode8)(const void* streams, uint32_t n, uint32_t k, int b, 
         uint32_t rows16 = n >> 4;                                                                  \
         for (int j = 0; j < 8; ++j) {                                                              \
             size_t tile = (size_t)(b * 8 + j) * rows16 + tr;                                       \
-            if (((C) == 6 || (C) == 8) && tr + 4 < rows16)                                       \
+            if (tr + 4 < rows16)                                                                   \
                 __builtin_prefetch(base + (tile + 4) * (WPT), 0, 3);                               \
             decode_tile_##NAME(base + tile * (WPT), qbuf, 128, j * 16);                            \
         }                                                                                          \
@@ -701,40 +701,35 @@ static inline __attribute__((always_inline)) int dot_unsigned_x(
     return hsum_epi32(acc);
 }
 
-/* 코드 12..15: q를 signed(q-128)로 바꿔 signed×signed 정확 내적(포화 없음). */
+/* 코드 12..15: q_s8 = q_u8 - 128 항등식을 q_u8 = 2*(q_u8>>1) + (q_u8&1)로 분해해
+ * 포화 없는 maddubs_epi16으로 정확 내적(비트 동일, Haswell Port5 병목 해소). */
 static inline __attribute__((always_inline)) int dot_signed_x(
-    const uint8_t* q, __m256i x0, __m256i x1, __m256i x2, __m256i x3) {
-    const __m256i flip = _mm256_set1_epi8((char)0x80);
-    __m256i qv0 = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i*)(const void*)(q + 0)), flip);
-    __m256i qv1 = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i*)(const void*)(q + 32)), flip);
-    __m256i qv2 = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i*)(const void*)(q + 64)), flip);
-    __m256i qv3 = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i*)(const void*)(q + 96)), flip);
-    __m256i a0 = _mm256_add_epi32(
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv0)),
-                          _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x0))),
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv0, 1)),
-                          _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x0, 1))));
-    __m256i a1 = _mm256_add_epi32(
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv1)),
-                          _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x1))),
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv1, 1)),
-                          _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x1, 1))));
-    __m256i a2 = _mm256_add_epi32(
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv2)),
-                          _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x2))),
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv2, 1)),
-                          _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x2, 1))));
-    __m256i a3 = _mm256_add_epi32(
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv3)),
-                          _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x3))),
-        _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv3, 1)),
-                          _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x3, 1))));
-    __m256i acc = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
-    return hsum_epi32(acc);
+    const uint8_t* q, __m256i x0, __m256i x1, __m256i x2, __m256i x3, int32_t sum_x) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i mask7f = _mm256_set1_epi8(0x7f);
+    const __m256i mask01 = _mm256_set1_epi8(0x01);
+    __m256i q0 = _mm256_loadu_si256((const __m256i*)(const void*)(q + 0));
+    __m256i q1 = _mm256_loadu_si256((const __m256i*)(const void*)(q + 32));
+    __m256i q2 = _mm256_loadu_si256((const __m256i*)(const void*)(q + 64));
+    __m256i q3 = _mm256_loadu_si256((const __m256i*)(const void*)(q + 96));
+
+    __m256i h0 = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q0, 1), mask7f), x0);
+    __m256i h1 = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q1, 1), mask7f), x1);
+    __m256i h2 = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q2, 1), mask7f), x2);
+    __m256i h3 = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q3, 1), mask7f), x3);
+    __m256i acc_hi = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_madd_epi16(h0, ones), _mm256_madd_epi16(h1, ones)),
+        _mm256_add_epi32(_mm256_madd_epi16(h2, ones), _mm256_madd_epi16(h3, ones)));
+
+    __m256i l0 = _mm256_maddubs_epi16(_mm256_and_si256(q0, mask01), x0);
+    __m256i l1 = _mm256_maddubs_epi16(_mm256_and_si256(q1, mask01), x1);
+    __m256i l2 = _mm256_maddubs_epi16(_mm256_and_si256(q2, mask01), x2);
+    __m256i l3 = _mm256_maddubs_epi16(_mm256_and_si256(q3, mask01), x3);
+    __m256i lsum = _mm256_add_epi16(_mm256_add_epi16(l0, l1), _mm256_add_epi16(l2, l3));
+    __m256i acc_lo = _mm256_madd_epi16(lsum, ones);
+
+    __m256i total = _mm256_add_epi32(_mm256_slli_epi32(acc_hi, 1), acc_lo);
+    return hsum_epi32(total) - (sum_x << 7);
 }
 
 static const float k_centre[16] = {
@@ -798,7 +793,8 @@ static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
                 __m256i x2 = _mm256_loadu_si256((const __m256i*)(const void*)(xm + 64));
                 __m256i x3 = _mm256_loadu_si256((const __m256i*)(const void*)(xm + 96));
                 float sc = scales[(size_t)m * (size_t)n_blocks + (size_t)b];
-                float sm = (float)sums[(size_t)m * (size_t)n_blocks + (size_t)b];
+                int32_t sm_i = sums[(size_t)m * (size_t)n_blocks + (size_t)b];
+                float sm = (float)sm_i;
                 float* ym = y + (size_t)m * y_stride + (size_t)local_off;
                 if (cid == 6 || cid == 8 || cid == 10) {
                     pair_gemv(qbuf, xm, sc, centre * sm, ym);
@@ -811,7 +807,7 @@ static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
                 } else {
                     _Pragma("GCC unroll 4")
                     for (int r = 0; r < 16; ++r) {
-                        int dot = dot_signed_x(qbuf + (size_t)r * 128, x0, x1, x2, x3);
+                        int dot = dot_signed_x(qbuf + (size_t)r * 128, x0, x1, x2, x3, sm_i);
                         ym[r] = fmaf(sc, (float)dot - centre * sm, ym[r]);
                     }
                 }

@@ -12,6 +12,7 @@ use crate::hy41_expert_cache::{
     slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache, Projection, RoutedBatch,
 };
 use crate::hy41_weights::*;
+use crate::ops_ref::f32_to_bf16_rne;
 use ds_core::fitq2_pack::{decode_fq_matrix, dequant_fq_matrix, Fitq2Pack, Fitq2Storage};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -479,8 +480,11 @@ struct Pools<'d> {
 }
 struct Cache<'d> {
     kv_b: DeviceBuf<'d>,
+    kv_b_bf16: bool,
     kv: DeviceBuf<'d>,
     pools: Option<Pools<'d>>,
+    /// 검증창(`M>1`)에서 SWA 링을 바로 덮어쓰지 않기 위한 층별 16행 스테이지(FP32 576열).
+    swa_stage: Option<DeviceBuf<'d>>,
     end: usize,
 }
 fn upload<'d>(d: &'d CudaDriver, st: &CudaStream<'_>, data: &[u8]) -> Result<DeviceBuf<'d>> {
@@ -496,8 +500,17 @@ impl<'d> Cache<'d> {
         l: &Hy41LayerCore,
         cap: usize,
         b: &[f32],
+        bf16: bool,
     ) -> Result<Self> {
-        let kv_b = upload(d, st, bytes(b))?;
+        let kv_b = if bf16 {
+            let u16s: Vec<u16> = b.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            // SAFETY: u16에는 패딩이 없으며 슬라이스 수명은 upload 호출 동안 유효하다.
+            let raw: &[u8] =
+                unsafe { std::slice::from_raw_parts(u16s.as_ptr().cast(), u16s.len() * 2) };
+            upload(d, st, raw)?
+        } else {
+            upload(d, st, bytes(b))?
+        };
         let kv = d
             .mem_alloc(4 * 576 * if l.is_dsa { cap } else { 512 })
             .map_err(err)?;
@@ -512,8 +525,10 @@ impl<'d> Cache<'d> {
         };
         Ok(Self {
             kv_b,
+            kv_b_bf16: bf16,
             kv,
             pools,
+            swa_stage: None,
             end: 0,
         })
     }
@@ -523,9 +538,10 @@ impl<'d> Cache<'d> {
         pack: &Fitq2Pack,
         l: &Hy41LayerCore,
         cap: usize,
+        bf16: bool,
     ) -> Result<Self> {
         let b = unpack_kv(pack, &l.attn.kv_b_proj, if l.is_dsa { 32 } else { 64 })?;
-        Self::from_kv_b(d, st, l, cap, &b)
+        Self::from_kv_b(d, st, l, cap, &b, bf16)
     }
 }
 /// 같은 CUDA 스트림에서 다음 연산 전까지 유효한 전문가 입력과 공유 출력의 디바이스 주소.
@@ -577,6 +593,7 @@ pub struct Hy41Exec<'w, 'd> {
     logits: DeviceBuf<'d>,
     profile: RefCell<Hy41Profile>,
     profile_sync: bool,
+    kv_b_bf16: bool,
 }
 impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn new(driver: &'d CudaDriver, w: &'w Hy41CoreWeights<'d>, cap: usize) -> Result<Self> {
@@ -631,7 +648,13 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             logits: buf(VOCAB)?,
             profile: RefCell::new(Hy41Profile::default()),
             profile_sync: std::env::var("HY41_PROFILE_SYNC").is_ok_and(|v| v == "1"),
+            kv_b_bf16: false,
         })
+    }
+    /// E2E 경로에서 `kv_b`를 BF16(2B/원소)으로 적재하도록 설정한다.
+    /// Phase 1 golden(FP32 `kv_b`)에는 호출하지 않는다.
+    pub fn set_kv_b_bf16(&mut self, enabled: bool) {
+        self.kv_b_bf16 = enabled;
     }
     /// 42층 kv_b 역회전을 `threads`개 호스트 스레드로 병렬 수행한 뒤 순서대로 GPU에 업로드한다.
     pub fn prewarm_kv_caches(&mut self, threads: usize) -> Result<()> {
@@ -664,7 +687,14 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             for (offset, b) in unpacked.into_iter().enumerate() {
                 let i = next + offset;
                 let b = b?;
-                let cache = Cache::from_kv_b(self.driver, &self.k.st, &layers[i], self.cap, &b)?;
+                let cache = Cache::from_kv_b(
+                    self.driver,
+                    &self.k.st,
+                    &layers[i],
+                    self.cap,
+                    &b,
+                    self.kv_b_bf16,
+                )?;
                 self.cache[i] = Some(cache);
             }
             next = end;
@@ -832,6 +862,24 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     }
     /// 연속 위치의 M개 토큰을 처리한 뒤 KV를 확정한다. SWA는 읽기가 끝난 뒤 링에 기록한다.
     pub fn run_attn_block(&mut self, layer_idx: usize, start: usize, m: usize) -> Result<()> {
+        self.run_attn_block_impl(layer_idx, start, m, false)
+    }
+    /// 검증창(`M>1`) 전파: SWA는 층별 임시 스테이지에만 쓰고 링 커밋은 수락 후 지연한다.
+    pub(crate) fn run_attn_block_defer(
+        &mut self,
+        layer_idx: usize,
+        start: usize,
+        m: usize,
+    ) -> Result<()> {
+        self.run_attn_block_impl(layer_idx, start, m, true)
+    }
+    fn run_attn_block_impl(
+        &mut self,
+        layer_idx: usize,
+        start: usize,
+        m: usize,
+        defer: bool,
+    ) -> Result<()> {
         self.check(m)?;
         let l = self.w.layers.get(layer_idx).ok_or("Hy41 층 범위 오류")?;
         let end = self.cache[layer_idx].as_ref().map_or(0, |c| c.end);
@@ -841,13 +889,24 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             ));
         }
         if self.cache[layer_idx].is_none() {
+            let bf16 = self.kv_b_bf16;
             self.cache[layer_idx] = Some(Cache::new(
                 self.driver,
                 self.stream(),
                 self.w.pack(),
                 l,
                 self.cap,
+                bf16,
             )?);
+        }
+        if defer && !l.is_dsa {
+            let need_stage = self.cache[layer_idx]
+                .as_ref()
+                .is_some_and(|c| c.swa_stage.is_none());
+            if need_stage {
+                let buf = self.driver.mem_alloc(ROWS * 576 * 4).map_err(err)?;
+                self.cache[layer_idx].as_mut().unwrap().swa_stage = Some(buf);
+            }
         }
         let c = self.cache[layer_idx].as_ref().unwrap();
         let w = &l.attn;
@@ -886,7 +945,14 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         k.exec_linear(&w.linear_gate, x, gate, m, h * 256, D)?;
         let ring = if l.is_dsa { 0i32 } else { 512 };
         let kv = c.kv.as_raw();
-        let stage = if ring == 0 { 0u64 } else { self.stage.as_raw() };
+        let stage = if ring == 0 {
+            0u64
+        } else if defer {
+            c.swa_stage.as_ref().unwrap().as_raw()
+        } else {
+            self.stage.as_raw()
+        };
+        let kv_mode = if c.kv_b_bf16 { 11i32 } else { 3i32 };
         let append = |dst: u64, r: i32| {
             k.launch(
                 Hy41MlaKvAppendI8,
@@ -919,11 +985,11 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 pos,
                 self.sel.as_raw(),
                 out,
-                3i32,
+                kv_mode,
                 ring
             ],
         )?;
-        if ring != 0 {
+        if ring != 0 && !defer {
             append(kv, ring)?
         }
         k.exec_linear(&w.o_proj, out, x, m, D, h * 256)?;
@@ -932,6 +998,121 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.post(x, &w.post_proj_norm, m)?;
         self.cache[layer_idx].as_mut().unwrap().end = start + m;
         Ok(())
+    }
+    /// 검증 수락 후 DSA는 `end`만 전진시키고, SWA는 채택된 `1+acc`행만 스테이지에서 링으로 복사한다.
+    pub fn commit_verify_accept(&mut self, start: usize, accepted_len: usize) -> Result<()> {
+        if accepted_len == 0 || accepted_len > ROWS {
+            return Err(format!("Hy41 검증 수락 길이 오류 {accepted_len}"));
+        }
+        let st = &self.k.st;
+        for i in 0..self.cache.len() {
+            let is_dsa = self.w.layers[i].is_dsa;
+            let Some(c) = self.cache[i].as_mut() else {
+                continue;
+            };
+            if !is_dsa {
+                if let Some(stage) = &c.swa_stage {
+                    for r in 0..accepted_len {
+                        let src = stage.as_raw() + (r * 576 * 4) as u64;
+                        let dst = c.kv.as_raw()
+                            + ((((start + r) % 512) * 576 * 4) as u64);
+                        self.driver
+                            .memcpy_dtod_async_at(dst, src, 576 * 4, st)
+                            .map_err(err)?;
+                    }
+                }
+            }
+            c.end = start + accepted_len;
+        }
+        Ok(())
+    }
+    pub(crate) fn norm_out(
+        &self,
+        w: &Hy41ExactParam,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+    ) -> Result<()> {
+        check_shape(&w.name, &w.shape, &[n])?;
+        let bf = match w.dtype {
+            Hy41ExactDtype::Bf16 => 1i32,
+            Hy41ExactDtype::F32 => 0,
+            _ => return Err(format!("{} 정규화 형식 오류", w.name)),
+        };
+        self.k.launch(
+            Hy41RmsnormF32,
+            m,
+            1,
+            256,
+            args![x, w.ptr, out, n as i32, bf, 1e-5f32],
+        )
+    }
+    pub(crate) fn exact_proj(
+        &self,
+        w: &Hy41ExactParam,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.k.project(w, x, y, m, n, k)
+    }
+    pub(crate) fn any_linear(
+        &self,
+        w: &Hy41Linear,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.k.exec_linear(w, x, y, m, n, k)
+    }
+    pub(crate) fn rope_at(
+        &self,
+        q: u64,
+        k_pe: u64,
+        start: usize,
+        m: usize,
+        h: usize,
+        width: i32,
+        base: f32,
+    ) -> Result<()> {
+        let pos = self.pos.as_raw() + start as u64 * 4;
+        self.k.launch(
+            Hy41GptjRopeF32,
+            h + usize::from(k_pe != 0),
+            m,
+            32,
+            args![q, k_pe, pos, h as i32, width, base, 0i32, 0u64],
+        )
+    }
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+    pub(crate) fn pos_ptr_at(&self, start: usize) -> u64 {
+        self.pos.as_raw() + start as u64 * 4
+    }
+    pub(crate) fn layer_kv_ptr(&self, layer: usize) -> Option<u64> {
+        self.cache
+            .get(layer)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.kv.as_raw())
+    }
+    pub(crate) fn sel_ptr(&self) -> u64 {
+        self.sel.as_raw()
+    }
+    pub(crate) fn launch_id(
+        &self,
+        id: KernelId,
+        gx: usize,
+        gy: usize,
+        block: u32,
+        p: &mut [*mut c_void],
+    ) -> Result<()> {
+        self.k.launch(id, gx, gy, block, p)
     }
     fn swiglu(
         &self,
@@ -1064,6 +1245,8 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     slot_bytes: usize,
     slot_capacity: usize,
     max_supported_code: u32,
+    dfly: crate::hy41_dfly::Hy41Dfly<'d>,
+    dfly_load_s: f64,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1119,13 +1302,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         const MAX_CODE: u32 = 13;
         let mut exec = Hy41Exec::new(driver, w, cap)?;
         let budget_requested = vram_budget_bytes;
-        // 전문가 슬롯之外의 42층 kv_b/cache와 1 GiB 안전 여유를 먼저 예약해 24 GB 카드에서도 OOM을 막는다.
+        // 전문가 슬롯 외의 42층 kv_b(BF16)/cache + 내장 DFly2.1 아레나 + 1 GiB 안전 여유를
+        // 먼저 예약해 24 GB 카드에서도 OOM을 막는다.
         let kv_bytes: usize = w
             .layers
             .iter()
             .map(|l| {
                 let heads = if l.is_dsa { 32 } else { 64 };
-                let kv_b = heads * 448 * 512 * 4;
+                let kv_b = heads * 448 * 512 * 2;
                 let kv = 4 * 576 * if l.is_dsa { cap } else { 512 };
                 let pools = if l.is_dsa {
                     (ROWS + 3) * 128 * 4 * 2 + cap.div_ceil(4) * 128 * 4
@@ -1135,8 +1319,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 kv_b + kv + pools
             })
             .sum();
+        let dfly_meta_bytes = collect_dfly_meta(pack.manifest())?.total_bytes as usize;
+        let dfly_reserve = dfly_meta_bytes.saturating_add(64 * 1024 * 1024);
         let (free_before, _) = driver.mem_get_info().map_err(err)?;
         let reserve = kv_bytes
+            .saturating_add(dfly_reserve)
             .saturating_add(192 * 1024 * 1024)
             .saturating_add(1024 * 1024 * 1024);
         let safe_budget = (free_before as usize).saturating_sub(reserve);
@@ -1171,6 +1358,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             sign_in_dev.push(buf);
         }
         exec.stream().synchronize().map_err(err)?;
+        let t_dfly = Instant::now();
+        let dfly = crate::hy41_dfly::Hy41Dfly::new(driver, w.pack().as_ref(), exec.stream())?;
+        let dfly_load_s = t_dfly.elapsed().as_secs_f64();
+        exec.set_kv_b_bf16(true);
         let t_kv = Instant::now();
         exec.prewarm_kv_caches(12)?;
         let kv_init_s = t_kv.elapsed().as_secs_f64();
@@ -1194,7 +1385,30 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             slot_bytes,
             slot_capacity,
             max_supported_code: MAX_CODE,
+            dfly,
+            dfly_load_s,
         })
+    }
+
+    pub fn dfly_load_seconds(&self) -> f64 {
+        self.dfly_load_s
+    }
+    pub fn dfly_arena_bytes(&self) -> usize {
+        self.dfly.arena_bytes()
+    }
+    pub fn dfly_scratch_bytes(&self) -> usize {
+        self.dfly.scratch_bytes()
+    }
+    pub fn kv_b_bytes(&self) -> usize {
+        self.exec
+            .w
+            .layers
+            .iter()
+            .map(|l| {
+                let heads = if l.is_dsa { 32 } else { 64 };
+                heads * 448 * 512 * 2
+            })
+            .sum()
     }
 
     pub fn kv_init_seconds(&self) -> f64 {
@@ -1407,6 +1621,43 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 연속 위치의 `M=1..16` 토큰을 42층 전체로 전파하고 `[M,120832]` 로짓을 반환한다.
     /// Engram 4층(L1/11/21/31)은 Phase 3 대상이라 이 단계에서는 주입을 생략한다.
     pub fn forward_tokens(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        let (logits, _) = self.forward_tokens_impl(token_ids, false, false)?;
+        Ok(logits)
+    }
+    /// 일반 전파 후 최종 은닉(`hc_head → model.norm`, `[M,3072]`)도 반환한다.
+    pub fn forward_tokens_hidden(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_tokens_impl(token_ids, false, true)
+    }
+    /// 검증창(`M>1`) 전파: KV 커밋을 지연하고 로짓·최종 은닉을 반환한다(`pos`는 유지).
+    pub fn forward_tokens_verify(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_tokens_impl(token_ids, true, true)
+    }
+    /// 검증 수락 결과를 KV 캐시에 커밋하고 다음 앵커 위치로 `pos`를 전진시킨다.
+    pub fn commit_verify(&mut self, start: usize, accepted_len: usize) -> Result<()> {
+        self.exec.commit_verify_accept(start, accepted_len)?;
+        self.pos = start + accepted_len;
+        Ok(())
+    }
+    /// 현재 `pos`에서 내장 DFly2.1로 `k`개 토큰을 투기 드래프트한다.
+    pub fn draft_dfly(
+        &self,
+        anchor: u32,
+        target_hidden: &[f32],
+        k: usize,
+    ) -> Result<crate::hy41_dfly::DflyDraft> {
+        let start = self.pos;
+        self.dfly
+            .draft(&self.exec, self.exec.w, anchor, target_hidden, start, k)
+    }
+    fn forward_tokens_impl(
+        &mut self,
+        token_ids: &[u32],
+        defer: bool,
+        want_hidden: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let m = token_ids.len();
         check_rows(m)?;
         if self.pos + m > self.cap {
@@ -1422,7 +1673,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let start = self.pos;
         self.exec.embed_tokens(token_ids)?;
         for layer in 0..HY41_NUM_LAYERS {
-            self.exec.run_attn_block(layer, start, m)?;
+            if defer {
+                self.exec.run_attn_block_defer(layer, start, m)?;
+            } else {
+                self.exec.run_attn_block(layer, start, m)?;
+            }
             if layer == 0 {
                 self.exec.run_l0_dense_mlp(m)?;
             } else {
@@ -1431,16 +1686,31 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             }
         }
         let logits_addr = self.exec.run_head(m)?;
+        let mut hidden_raw = if want_hidden {
+            let mut raw = vec![0u8; m * D * 4];
+            self.driver
+                .memcpy_d2h_async_at(&mut raw, self.exec.x.as_raw(), self.exec.stream())
+                .map_err(err)?;
+            Some(raw)
+        } else {
+            None
+        };
         let mut raw = vec![0u8; m * VOCAB * 4];
         self.driver
             .memcpy_d2h_async_at(&mut raw, logits_addr, self.exec.stream())
             .map_err(err)?;
         self.exec.stream().synchronize().map_err(err)?;
         self.cache.flush_promotions()?;
-        self.pos += m;
+        if !defer {
+            self.pos += m;
+        }
         self.exec.profile.borrow_mut().forward_wall_ms +=
             t_all.elapsed().as_secs_f64() * 1e3;
-        Ok(fp32(&raw))
+        let hidden = hidden_raw
+            .as_mut()
+            .map(|b| fp32(b))
+            .unwrap_or_default();
+        Ok((fp32(&raw), hidden))
     }
 }
 
@@ -1995,6 +2265,252 @@ dump('l2',sub(h,2,True))
         drop(w);
         driver.primary_ctx_release(0).map_err(err)?;
         eprintln!("HY41_E2E_DONE");
+        Ok(())
+    }
+
+    /// 게이트 2: 42층 실모델 64토큰 `AR(M=1)` vs 내장 `DFly2.1 Spec K=4/K=7` 1:1 실측.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 42층·전 샤드(00..22)·GPU0/CPU 필요"]
+    fn hy41_e2e_dfly_spec_64tok() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = Path::new(&root);
+        let tok = ds_core::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| format!("Hy41 토크나이저 로드 실패: {e}"))?;
+        let prompt = "The capital of France is";
+        let expected_prompt_ids = [802u32, 8778, 299, 12749, 341];
+        let prompt_ids = match tok.encode(prompt) {
+            Ok(ids) if ids == expected_prompt_ids => ids,
+            _ => expected_prompt_ids.to_vec(),
+        };
+        let gen_tokens: usize = std::env::var("HY41_GEN_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64)
+            .clamp(8, 1024);
+        let budget_gib: f64 = std::env::var("HY41_VRAM_BUDGET_GIB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(15.8);
+        let no_promote = std::env::var("HY41_DFLY_NO_PROMOTE").is_ok();
+        let budget = if no_promote {
+            crate::hy41_expert_cache::slot_bytes(13)? * 2
+        } else {
+            (budget_gib * 1024.0 * 1024.0 * 1024.0) as usize
+        };
+        let thr = if no_promote { u32::MAX } else { 2 };
+
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let ctx = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(ctx).map_err(err)?;
+        let w = Hy41CoreWeights::load_core_only(dir, &driver, ctx)?;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let mut ar_tokens: Vec<u32> = Vec::new();
+        let only_mode = std::env::var("HY41_DFLY_MODE").ok();
+        for mode in ["ar", "k4", "k7"] {
+            if only_mode.as_deref().is_some_and(|m| m != mode) {
+                continue;
+            }
+            let t_e2e = Instant::now();
+            let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, 128, budget, thr)?;
+            let e2e_s = t_e2e.elapsed().as_secs_f64();
+            let (free, total) = driver.mem_get_info().map_err(err)?;
+            eprintln!(
+                "HY41_DFLY_INIT mode={mode} total_gib={:.2} used_gib={:.2} free_gib={:.2} kv_init_s={:.3} dfly_load_s={:.3} dfly_arena_gib={:.3} dfly_scratch_gib={:.3} kv_b_bf16_gib={:.3} slots={} budget_gib={:.2} e2e_s={e2e_s:.3}",
+                total as f64 / gib,
+                (total - free) as f64 / gib,
+                free as f64 / gib,
+                e2e.kv_init_seconds(),
+                e2e.dfly_load_seconds(),
+                e2e.dfly_arena_bytes() as f64 / gib,
+                e2e.dfly_scratch_bytes() as f64 / gib,
+                e2e.kv_b_bytes() as f64 / gib,
+                e2e.slot_capacity(),
+                e2e.budget_bytes() as f64 / gib,
+            );
+            let t_pf = Instant::now();
+            let (logits, hidden) = e2e.forward_tokens_hidden(&prompt_ids)?;
+            let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+            assert!(logits.iter().all(|v| v.is_finite()));
+            let prof_start = e2e.profile_snapshot();
+            let mut generated: Vec<u32> = Vec::with_capacity(gen_tokens + 8);
+            let anchor = argmax_row(&logits, prompt_ids.len() - 1);
+            generated.push(anchor);
+            let mut decode_total_ms = 0.0f64;
+            match mode {
+                "ar" => {
+                    let debug_rounds = std::env::var("HY41_DFLY_DEBUG_ROUNDS").is_ok();
+                    let mut next = anchor;
+                    let mut steps = 0usize;
+                    while generated.len() < gen_tokens {
+                        let t = Instant::now();
+                        let l = e2e.forward_tokens(&[next])?;
+                        decode_total_ms += t.elapsed().as_secs_f64() * 1e3;
+                        if debug_rounds && steps < 4 {
+                            let mut top5 = [(0u32, f32::NEG_INFINITY); 5];
+                            for (i, &v) in l[..VOCAB].iter().enumerate() {
+                                if v > top5[4].1 {
+                                    top5[4] = (i as u32, v);
+                                    for j in (1..5).rev() {
+                                        if top5[j].1 > top5[j - 1].1 {
+                                            top5.swap(j, j - 1);
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!("HY41_AR_TOP5 step={steps} in={next} top5={top5:?}");
+                        }
+                        next = argmax_row(&l, 0);
+                        generated.push(next);
+                        steps += 1;
+                    }
+                    ar_tokens = generated.clone();
+                    let prof_end = e2e.profile_snapshot();
+                    let d = prof_end.delta(&prof_start);
+                    let total_ms = prefill_ms + decode_total_ms;
+                    eprintln!(
+                        "HY41_DFLY_AR gen={} prefill_ms={:.2} decode_ms={:.2} avg_step_ms={:.2} decode_tok_s={:.2} total_tok_s={:.2} mla={:.2} shared={:.2} du={:.2} routed={:.2} ihc={:.2} lm={:.2} hits={} misses={} hit_pct={:.2} prom={} tokens={:?}",
+                        gen_tokens,
+                        prefill_ms,
+                        decode_total_ms,
+                        decode_total_ms / steps as f64,
+                        steps as f64 * 1000.0 / decode_total_ms,
+                        gen_tokens as f64 * 1000.0 / total_ms,
+                        d.mla_attn_ms / steps as f64,
+                        d.shared_mlp_ms / steps as f64,
+                        d.router_down_up_ms / steps as f64,
+                        d.routed_hybrid_moe_ms / steps as f64,
+                        d.ihc_norm_ms / steps as f64,
+                        d.lm_head_ms / steps as f64,
+                        d.gpu_hits,
+                        d.cpu_misses,
+                        d.hit_rate(),
+                        d.promotions,
+                        generated
+                    );
+                }
+                _ => {
+                    let k = if mode == "k4" { 4 } else { 7 };
+                    let mut anchor = anchor;
+                    let mut target_hidden =
+                        hidden[(prompt_ids.len() - 1) * D..prompt_ids.len() * D].to_vec();
+                    let mut rounds = 0usize;
+                    let mut acc_total = 0usize;
+                    let mut draft_ms_total = 0.0f64;
+                    let mut verify_ms_total = 0.0f64;
+                    while generated.len() < gen_tokens {
+                        let start = e2e.pos;
+                        let t0 = Instant::now();
+                        let draft = e2e.draft_dfly(anchor, &target_hidden, k)?;
+                        let dm = t0.elapsed().as_secs_f64() * 1e3;
+                        let mut vtok = Vec::with_capacity(k + 1);
+                        vtok.push(anchor);
+                        vtok.extend_from_slice(&draft.drafts);
+                        let t1 = Instant::now();
+                        let (vlog, vh) = e2e.forward_tokens_verify(&vtok)?;
+                        let vm = t1.elapsed().as_secs_f64() * 1e3;
+                        let mut acc = 0usize;
+                        for i in 0..k {
+                            let got = argmax_row(&vlog, i);
+                            if got == draft.drafts[i] {
+                                acc += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut targ = Vec::with_capacity(k + 1);
+                        for i in 0..=k {
+                            targ.push(argmax_row(&vlog, i));
+                        }
+                        let bonus = targ[acc];
+                        if std::env::var("HY41_DFLY_DEBUG_ROUNDS").is_ok() {
+                            if rounds < 2 {
+                                let mut top5 = [(0u32, f32::NEG_INFINITY); 5];
+                                for (i, &v) in vlog[..VOCAB].iter().enumerate() {
+                                    if v > top5[4].1 {
+                                        top5[4] = (i as u32, v);
+                                        for j in (1..5).rev() {
+                                            if top5[j].1 > top5[j - 1].1 {
+                                                top5.swap(j, j - 1);
+                                            }
+                                        }
+                                    }
+                                }
+                                eprintln!("HY41_SPEC_TOP5 mode={mode} r={rounds} start={start} anchor={anchor} top5={top5:?}");
+                            }
+                            eprintln!(
+                                "HY41_DFLY_ROUND r={rounds} start={start} acc={acc} drafts={:?} target={:?} bonus={bonus} conf={:?}",
+                                draft.drafts, targ, draft.confidences
+                            );
+                        }
+                        for i in 0..acc {
+                            generated.push(draft.drafts[i]);
+                        }
+                        generated.push(bonus);
+                        let t2 = Instant::now();
+                        e2e.commit_verify(start, 1 + acc)?;
+                        let cm = t2.elapsed().as_secs_f64() * 1e3;
+                        rounds += 1;
+                        acc_total += acc;
+                        draft_ms_total += dm;
+                        verify_ms_total += vm;
+                        decode_total_ms += dm + vm + cm;
+                        anchor = bonus;
+                        target_hidden = vh[acc * D..(acc + 1) * D].to_vec();
+                    }
+                    generated.truncate(gen_tokens);
+                    let matches = ar_tokens
+                        .iter()
+                        .zip(&generated)
+                        .filter(|(a, b)| a == b)
+                        .count();
+                    let first_diff = ar_tokens
+                        .iter()
+                        .zip(&generated)
+                        .enumerate()
+                        .find(|(_, (a, b))| a != b)
+                        .map(|(i, (a, b))| format!("idx{i}: ar={a} spec={b}"))
+                        .unwrap_or_else(|| "없음".into());
+                    let prof_end = e2e.profile_snapshot();
+                    let d = prof_end.delta(&prof_start);
+                    let total_ms = prefill_ms + decode_total_ms;
+                    eprintln!(
+                        "HY41_DFLY_SPEC mode={mode} k={k} gen={} rounds={} avg_acc={:.3} tok_per_round={:.3} draft_ms={:.2} verify_ms={:.2} verify_tok_s={:.2} decode_ms={:.2} decode_tok_s={:.2} total_tok_s={:.2} prefill_ms={:.2} mla={:.2} shared={:.2} du={:.2} routed={:.2} ihc={:.2} lm={:.2} hits={} misses={} hit_pct={:.2} prom={} ar_match={}/{} first_diff={} tokens={:?}",
+                        gen_tokens,
+                        rounds,
+                        acc_total as f64 / rounds as f64,
+                        1.0 + acc_total as f64 / rounds as f64,
+                        draft_ms_total / rounds as f64,
+                        verify_ms_total / rounds as f64,
+                        (gen_tokens - 1) as f64 * 1000.0 / verify_ms_total,
+                        decode_total_ms,
+                        (gen_tokens - 1) as f64 * 1000.0 / decode_total_ms,
+                        gen_tokens as f64 * 1000.0 / total_ms,
+                        prefill_ms,
+                        d.mla_attn_ms / rounds as f64,
+                        d.shared_mlp_ms / rounds as f64,
+                        d.router_down_up_ms / rounds as f64,
+                        d.routed_hybrid_moe_ms / rounds as f64,
+                        d.ihc_norm_ms / rounds as f64,
+                        d.lm_head_ms / rounds as f64,
+                        d.gpu_hits,
+                        d.cpu_misses,
+                        d.hit_rate(),
+                        d.promotions,
+                        matches,
+                        gen_tokens,
+                        first_diff,
+                        generated
+                    );
+                }
+            }
+            drop(e2e);
+        }
+        drop(w);
+        driver.primary_ctx_release(0).map_err(err)?;
+        eprintln!("HY41_DFLY_DONE");
         Ok(())
     }
 }

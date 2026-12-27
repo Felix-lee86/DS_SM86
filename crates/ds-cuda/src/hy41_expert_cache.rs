@@ -583,7 +583,7 @@ impl<'d> Hy41ExpertCache<'d> {
             weights: Vec::new(),
         };
         let mut cold = Vec::new();
-        let mut promote = None;
+        let mut promote_cands: Vec<(u16, Expert<'a>, u32)> = Vec::new();
         for (id, w) in routes {
             let key = (b.layer, id);
             if let Some(slot) = self.lookup_slot(key) {
@@ -596,14 +596,11 @@ impl<'d> Hy41ExpertCache<'d> {
                     ColdExpertJob::new(ex.gate_up.cpu(2 * D), ex.down.cpu(D)).with_weights(&w[..m]),
                 );
                 self.stats.misses += 1;
+                let tok_hits = w[..m].iter().filter(|&&v| v != 0.0).count() as u32;
                 let c = self.counts.entry(key).or_default();
-                *c = c.saturating_add(1);
-                // 배치당 최대 한 명만 승격한다. 한 배치 안의 중복 선택은 한 표로 센다.
-                if *c >= self.threshold
-                    && expert_bytes(ex) <= self.max_slot_len
-                    && promote.as_ref().is_none_or(|&(_, _, best)| *c > best)
-                {
-                    promote = Some((id, ex, *c));
+                *c = c.saturating_add(tok_hits.max(1));
+                if *c >= self.threshold && expert_bytes(ex) <= self.max_slot_len {
+                    promote_cands.push((id, ex, *c));
                 }
             }
         }
@@ -655,8 +652,11 @@ impl<'d> Hy41ExpertCache<'d> {
                 std::slice::from_raw_parts(self.result.as_ptr().cast::<f32>(), m * D)
             });
         }
-        if let Some((id, ex, _)) = promote {
-            // 전용 copy_st에서 비동기 H2D 승격 → 다음 층 연산과 100% 오버랩(동일 층 재진입은 다음 토큰).
+        if !promote_cands.is_empty() {
+            // 높은 빈도 우선, 동률 시 낮은 ID 우선(결정론적).
+            // 층당 1개만 비동기 발행해 copy_st H2D(0.4ms)를 다음 층 연산과 100% 오버랩(0-blocking).
+            promote_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            let (id, ex, _) = promote_cands[0];
             self.admit_inner(b.layer, id, ex, false)?;
         }
         Ok(())
@@ -1113,5 +1113,95 @@ mod tests {
             assert_eq!(cache.stats.hits, 1);
         }
         driver.primary_ctx_release(gpu).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 모델 파일 + GPU0 필요"]
+    fn real_model_gpu_cpu_parity() {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = std::path::Path::new(&root);
+        let shards: Vec<usize> = (0..23).collect();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
+        let driver = CudaDriver::load().unwrap();
+        driver.init().unwrap();
+        let ctx = driver.primary_ctx_retain(0).unwrap();
+        driver.ctx_set_current(ctx).unwrap();
+
+        let len = slot_bytes(13).unwrap();
+        let mut cpu_cache = Hy41ExpertCache::new(&driver, len, 13, u32::MAX).unwrap();
+        let mut gpu_cache = Hy41ExpertCache::new(&driver, len, 13, u32::MAX).unwrap();
+        let mut seed = 777u32;
+        let input = Inputs::new(&mut seed, 4);
+        let mut checked = 0usize;
+        let mut worst_abs = 0.0f64;
+        let mut worst_cos = 1.0f64;
+        let mut bad = 0usize;
+
+        for layer in [1usize, 10, 21, 41] {
+            let table = index.layer(layer).unwrap();
+            // 각 (gate_code, down_code) 조합 대표 + 앞 16개 전문가 점검
+            let mut seen = std::collections::HashSet::new();
+            let mut pick = Vec::new();
+            for id in 0..512usize {
+                let r = table.resolve(&pack, id).unwrap();
+                let key = (r.gate_up.meta.code_id, r.down.meta.code_id);
+                if id < 16 || seen.insert(key) {
+                    pick.push((id, key.0, key.1));
+                }
+            }
+            for &(id, gc, dc) in &pick {
+                let r = table.resolve(&pack, id).unwrap();
+                let ex = Expert {
+                    gate_up: Projection::try_from(r.gate_up).unwrap(),
+                    down: Projection::try_from(r.down).unwrap(),
+                };
+                let ids = vec![id as u32; TOP];
+                let mut ws = vec![0.0f32; TOP];
+                ws[0] = 1.0;
+                let batch = RoutedBatch {
+                    layer: layer as u16,
+                    ids: &ids,
+                    weights: &ws,
+                    x: &input.x[..D],
+                    scales: &input.sc[..12],
+                    sums: &input.su[..12],
+                    residual: None,
+                };
+                gpu_cache.admit(layer as u16, id as u16, ex).unwrap();
+                let mut y_cpu = vec![0.0f32; D];
+                let mut y_gpu = vec![0.0f32; D];
+                cpu_cache.run(&batch, |_| Ok(ex), &mut y_cpu).unwrap();
+                gpu_cache.run(&batch, |_| Ok(ex), &mut y_gpu).unwrap();
+                let c = cos(&y_cpu, &y_gpu);
+                let max_abs = y_cpu
+                    .iter()
+                    .zip(&y_gpu)
+                    .map(|(a, b)| (*a as f64 - *b as f64).abs())
+                    .fold(0.0f64, f64::max);
+                checked += 1;
+                if max_abs > worst_abs {
+                    worst_abs = max_abs;
+                }
+                if c < worst_cos {
+                    worst_cos = c;
+                }
+                if c < 0.99999 {
+                    bad += 1;
+                    eprintln!(
+                        "BAD L{layer} id={id} gate_c={gc} down_c={dc} cos={c:.10} max_abs={max_abs:.6e}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "REAL_PARITY checked={checked} bad={bad} worst_cos={worst_cos:.10} worst_abs={worst_abs:.6e}"
+        );
+        drop(cpu_cache);
+        drop(gpu_cache);
+        driver.primary_ctx_release(0).unwrap();
+        assert_eq!(bad, 0, "실모델 GPU↔CPU 불일치 {bad}건 발견");
     }
 }

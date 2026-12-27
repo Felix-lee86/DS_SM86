@@ -162,7 +162,13 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
   __shared__ int slots[2048];
   int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.y, h = blockIdx.x;
   int offset = (m * gridDim.x + h) * 256, p = pos[m];
+  bool kvb_bf16 = (kv_mode & 8) != 0;
+  int mode = kv_mode & 7;
   const float* b = kv_b + h * 448 * 512;
+  const uint16_t* b16 = reinterpret_cast<const uint16_t*>(kv_b) + h * 448 * 512;
+  auto ld_b = [&](int idx) -> float {
+    return kvb_bf16 ? __uint_as_float(uint32_t(b16[idx]) << 16) : b[idx];
+  };
   q += offset;
   bool sparse = !ring && p >= 2048;
   int n = ring ? min(p + 1, 512) : (sparse ? 2045 + (p & 3) : p + 1);
@@ -175,8 +181,8 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
   float a0 = 0, a1 = 0;
 #pragma unroll 4
   for (int d = 0; d < 192; ++d) {
-    a0 += q[d] * b[d * 512 + t];
-    a1 += q[d] * b[d * 512 + t + 256];
+    a0 += q[d] * ld_b(d * 512 + t);
+    a1 += q[d] * ld_b(d * 512 + t + 256);
   }
   aq[t] = a0;
   aq[t + 256] = a1;
@@ -192,7 +198,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     float dot = 0;
 #pragma unroll
     for (int d = 0; d < 576; d += 32)
-      dot += aq[d + lane] * read_kv(src, sc, kv_mode, j + d + lane);
+      dot += aq[d + lane] * read_kv(src, sc, mode, j + d + lane);
     float score = q4c_warp_sum(dot) * (1.f / 16.f);
     if (!lane) scores[i] = score;
     mx = fmaxf(mx, score);
@@ -217,8 +223,8 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const void* src = slot < 0 ? staged : cache;
     const __half* sc = slot < 0 ? staged_scales : scales;
     int j = (slot < 0 ? ~slot : slot) * 576 + t;
-    v0 += scores[i] * read_kv(src, sc, kv_mode, j);
-    v1 += scores[i] * read_kv(src, sc, kv_mode, j + 256);
+    v0 += scores[i] * read_kv(src, sc, mode, j);
+    v1 += scores[i] * read_kv(src, sc, mode, j + 256);
   }
   weighted[t] = v0;
   weighted[t + 256] = v1;
@@ -227,7 +233,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     float y = 0;
 #pragma unroll
     for (int i = 0; i < 512; i += 32)
-      y += weighted[i + lane] * b[(192 + d) * 512 + i + lane];
+      y += weighted[i + lane] * ld_b((192 + d) * 512 + i + lane);
     y = q4c_warp_sum(y);
     if (!lane) out[offset + d] = y * q4c_sigmoid(gate[offset + d]);
   }

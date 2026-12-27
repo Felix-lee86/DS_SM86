@@ -804,6 +804,10 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
         }
     }
     let mut scratch = vec![0u8; scratch_bytes(HY41_MAX_M)];
+    let mut x_act = vec![0i8; HY41_MAX_M * HY41_INTER];
+    let mut sc_act = vec![0.0f32; HY41_MAX_M * HY41_A8_BLOCKS];
+    let mut su_act = vec![0i32; HY41_MAX_M * HY41_A8_BLOCKS];
+    let mut y_act = vec![0.0f32; HY41_MAX_M * HY41_INTER];
     let mut last_gen: u32 = 0;
     loop {
         let mut spin: u32 = 0;
@@ -862,19 +866,62 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
                 let ex_idx = t / HY41_A8_BLOCKS;
                 let blk = (t % HY41_A8_BLOCKS) as i32;
                 let ex = unsafe { &*job.experts.add(ex_idx) };
+                let mut act_map = [0usize; HY41_MAX_M];
+                let mut m_act = 0usize;
+                for row in 0..job.m {
+                    if ex.router_w[row] != 0.0 {
+                        act_map[m_act] = row;
+                        m_act += 1;
+                    }
+                }
+                if m_act == 0 {
+                    continue;
+                }
                 unsafe {
-                    hy41_avx2_run_expert_stage1_blk(
-                        &ex.gate_up,
-                        &ex.down,
-                        job.x_i8,
-                        job.scale_a,
-                        job.sum_a,
-                        job.m as i32,
-                        blk,
-                        job.a_dn.add(ex_idx * job.len),
-                        job.sc_dn.add(ex_idx * b_stride),
-                        job.sum_dn.add(ex_idx * b_stride),
-                    );
+                    if m_act == job.m {
+                        hy41_avx2_run_expert_stage1_blk(
+                            &ex.gate_up,
+                            &ex.down,
+                            job.x_i8,
+                            job.scale_a,
+                            job.sum_a,
+                            job.m as i32,
+                            blk,
+                            job.a_dn.add(ex_idx * job.len),
+                            job.sc_dn.add(ex_idx * b_stride),
+                            job.sum_dn.add(ex_idx * b_stride),
+                        );
+                    } else {
+                        for (ai, &row) in act_map[..m_act].iter().enumerate() {
+                            std::ptr::copy_nonoverlapping(
+                                job.x_i8.add(row * HY41_INTER),
+                                x_act.as_mut_ptr().add(ai * HY41_INTER),
+                                HY41_INTER,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                job.scale_a.add(row * HY41_A8_BLOCKS),
+                                sc_act.as_mut_ptr().add(ai * HY41_A8_BLOCKS),
+                                HY41_A8_BLOCKS,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                job.sum_a.add(row * HY41_A8_BLOCKS),
+                                su_act.as_mut_ptr().add(ai * HY41_A8_BLOCKS),
+                                HY41_A8_BLOCKS,
+                            );
+                        }
+                        hy41_avx2_run_expert_stage1_blk(
+                            &ex.gate_up,
+                            &ex.down,
+                            x_act.as_ptr(),
+                            sc_act.as_ptr(),
+                            su_act.as_ptr(),
+                            m_act as i32,
+                            blk,
+                            job.a_dn.add(ex_idx * job.len),
+                            job.sc_dn.add(ex_idx * b_stride),
+                            job.sum_dn.add(ex_idx * b_stride),
+                        );
+                    }
                 }
             }
             shared.stage1_done.fetch_add(1, Ordering::AcqRel);
@@ -889,17 +936,52 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
                 let ex_idx = t / HY41_A8_BLOCKS;
                 let blk = (t % HY41_A8_BLOCKS) as i32;
                 let ex = unsafe { &*job.experts.add(ex_idx) };
+                let mut act_map = [0usize; HY41_MAX_M];
+                let mut rw_act = [0.0f32; HY41_MAX_M];
+                let mut m_act = 0usize;
+                for row in 0..job.m {
+                    if ex.router_w[row] != 0.0 {
+                        act_map[m_act] = row;
+                        rw_act[m_act] = ex.router_w[row];
+                        m_act += 1;
+                    }
+                }
+                if m_act == 0 {
+                    continue;
+                }
                 unsafe {
-                    hy41_avx2_run_expert_stage2_blk(
-                        &ex.down,
-                        job.a_dn.add(ex_idx * job.len),
-                        job.sc_dn.add(ex_idx * b_stride),
-                        job.sum_dn.add(ex_idx * b_stride),
-                        job.m as i32,
-                        ex.router_w.as_ptr(),
-                        blk,
-                        job.partial.add(ex_idx * job.len),
-                    );
+                    if m_act == job.m {
+                        hy41_avx2_run_expert_stage2_blk(
+                            &ex.down,
+                            job.a_dn.add(ex_idx * job.len),
+                            job.sc_dn.add(ex_idx * b_stride),
+                            job.sum_dn.add(ex_idx * b_stride),
+                            job.m as i32,
+                            ex.router_w.as_ptr(),
+                            blk,
+                            job.partial.add(ex_idx * job.len),
+                        );
+                    } else {
+                        hy41_avx2_run_expert_stage2_blk(
+                            &ex.down,
+                            job.a_dn.add(ex_idx * job.len),
+                            job.sc_dn.add(ex_idx * b_stride),
+                            job.sum_dn.add(ex_idx * b_stride),
+                            m_act as i32,
+                            rw_act.as_ptr(),
+                            blk,
+                            y_act.as_mut_ptr(),
+                        );
+                        let blk_off = (blk as usize) * 128;
+                        let dst_base = job.partial.add(ex_idx * job.len);
+                        for (ai, &row) in act_map[..m_act].iter().enumerate() {
+                            std::ptr::copy_nonoverlapping(
+                                y_act.as_ptr().add(ai * HY41_INTER + blk_off),
+                                dst_base.add(row * HY41_INTER + blk_off),
+                                128,
+                            );
+                        }
+                    }
                 }
             }
         } else {
@@ -909,18 +991,71 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
                     break;
                 }
                 let ex = unsafe { &*job.experts.add(idx) };
+                let mut act_map = [0usize; HY41_MAX_M];
+                let mut rw_act = [0.0f32; HY41_MAX_M];
+                let mut m_act = 0usize;
+                for row in 0..job.m {
+                    if ex.router_w[row] != 0.0 {
+                        act_map[m_act] = row;
+                        rw_act[m_act] = ex.router_w[row];
+                        m_act += 1;
+                    }
+                }
+                if m_act == 0 {
+                    continue;
+                }
                 unsafe {
-                    hy41_avx2_run_expert_batch(
-                        &ex.gate_up,
-                        &ex.down,
-                        job.x_i8,
-                        job.scale_a,
-                        job.sum_a,
-                        job.m as i32,
-                        ex.router_w.as_ptr(),
-                        job.partial.add(idx * job.len),
-                        scratch.as_mut_ptr() as *mut c_void,
-                    );
+                    if m_act == job.m {
+                        hy41_avx2_run_expert_batch(
+                            &ex.gate_up,
+                            &ex.down,
+                            job.x_i8,
+                            job.scale_a,
+                            job.sum_a,
+                            job.m as i32,
+                            ex.router_w.as_ptr(),
+                            job.partial.add(idx * job.len),
+                            scratch.as_mut_ptr() as *mut c_void,
+                        );
+                    } else {
+                        // 희소 활성 토큰 압축 실행(M=5/8 검증창에서 비활성 토큰 연산 2.5~4x 제거, 0-bit 동일).
+                        for (ai, &row) in act_map[..m_act].iter().enumerate() {
+                            std::ptr::copy_nonoverlapping(
+                                job.x_i8.add(row * HY41_INTER),
+                                x_act.as_mut_ptr().add(ai * HY41_INTER),
+                                HY41_INTER,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                job.scale_a.add(row * HY41_A8_BLOCKS),
+                                sc_act.as_mut_ptr().add(ai * HY41_A8_BLOCKS),
+                                HY41_A8_BLOCKS,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                job.sum_a.add(row * HY41_A8_BLOCKS),
+                                su_act.as_mut_ptr().add(ai * HY41_A8_BLOCKS),
+                                HY41_A8_BLOCKS,
+                            );
+                        }
+                        hy41_avx2_run_expert_batch(
+                            &ex.gate_up,
+                            &ex.down,
+                            x_act.as_ptr(),
+                            sc_act.as_ptr(),
+                            su_act.as_ptr(),
+                            m_act as i32,
+                            rw_act.as_ptr(),
+                            y_act.as_mut_ptr(),
+                            scratch.as_mut_ptr() as *mut c_void,
+                        );
+                        let dst_base = job.partial.add(idx * job.len);
+                        for (ai, &row) in act_map[..m_act].iter().enumerate() {
+                            std::ptr::copy_nonoverlapping(
+                                y_act.as_ptr().add(ai * HY41_INTER),
+                                dst_base.add(row * HY41_INTER),
+                                HY41_INTER,
+                            );
+                        }
+                    }
                 }
             }
         }
