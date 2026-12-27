@@ -770,23 +770,27 @@ static inline void pair_gemv(const uint8_t* buf, const int8_t* a, float sc, floa
     }
 }
 
-static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
-                      const int32_t* sums, int m_tokens, float* y) {
+static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
+                           const int32_t* sums, int m_tokens, uint32_t tr_begin, uint32_t tr_end,
+                           float* y, uint32_t y_stride) {
     uint32_t n = t->n, k = t->k;
     int n_blocks = (int)(k >> 7);
     Hy41Decode8 d8 = decode8_for(t->code_id);
-    if (!d8) return;
+    if (!d8 || tr_begin >= tr_end) return;
     int signed_mode = t->code_id >= 12;
     uint32_t cid = t->code_id < 16 ? t->code_id : 15;
     float centre = k_centre[cid];
+    uint32_t out_rows = (tr_end - tr_begin) << 4;
+    uint32_t row_base = tr_begin << 4;
     uint8_t qbuf[16 * 128] __attribute__((aligned(32)));
 
     for (int m = 0; m < m_tokens; ++m)
-        memset(y + (size_t)m * n, 0, (size_t)n * sizeof(float));
+        memset(y + (size_t)m * y_stride, 0, (size_t)out_rows * sizeof(float));
 
     for (int b = 0; b < n_blocks; ++b) {
-        for (uint32_t tr = 0; tr < (n >> 4); ++tr) {
+        for (uint32_t tr = tr_begin; tr < tr_end; ++tr) {
             d8(t->streams, n, k, b, tr, qbuf);
+            uint32_t local_off = (tr - tr_begin) << 4;
             for (int m = 0; m < m_tokens; ++m) {
                 const int8_t* xm = a + (size_t)m * k + ((size_t)b << 7);
                 __m256i x0 = _mm256_loadu_si256((const __m256i*)(const void*)(xm + 0));
@@ -795,7 +799,7 @@ static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* sca
                 __m256i x3 = _mm256_loadu_si256((const __m256i*)(const void*)(xm + 96));
                 float sc = scales[(size_t)m * (size_t)n_blocks + (size_t)b];
                 float sm = (float)sums[(size_t)m * (size_t)n_blocks + (size_t)b];
-                float* ym = y + (size_t)m * n + (size_t)(tr << 4);
+                float* ym = y + (size_t)m * y_stride + (size_t)local_off;
                 if (cid == 6 || cid == 8 || cid == 10) {
                     pair_gemv(qbuf, xm, sc, centre * sm, ym);
                 } else if (!signed_mode) {
@@ -815,9 +819,14 @@ static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* sca
         }
     }
     for (int m = 0; m < m_tokens; ++m) {
-        float* ym = y + (size_t)m * n;
-        for (uint32_t r = 0; r < n; ++r) ym[r] *= t->s_row[r] * t->unit;
+        float* ym = y + (size_t)m * y_stride;
+        for (uint32_t r = 0; r < out_rows; ++r) ym[r] *= t->s_row[row_base + r] * t->unit;
     }
+}
+
+static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
+                      const int32_t* sums, int m_tokens, float* y) {
+    hy41_gemm_rows(t, a, scales, sums, m_tokens, 0, t->n >> 4, y, t->n);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -950,6 +959,102 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
             float v = ym[i];
             if (down->out_signs && sign_bit(down->out_signs, i)) v = -v;
             ym[i] = (v * HY41_NORM128) * w;
+        }
+    }
+}
+
+/* miss < num_threads용 128-블록(blk=0..11) 수평 분할 Stage 1:
+ * gate[blk] + up[blk] → 역-FWHT128/out_signs → Clamped SwiGLU(10) → down sign_in+FWHT128+A8.
+ * 단일스레드 hy41_avx2_run_expert_batch와 모든 부동소수 연산 순서가 비트 동일하다. */
+void hy41_avx2_run_expert_stage1_blk(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Tensor* down,
+                                     const int8_t* x_i8, const float* scale_a, const int32_t* sum_a,
+                                     int m_tokens, int blk, int8_t* a_dn, float* sc_dn,
+                                     int32_t* sum_dn) {
+    if (!gate_up || !down || !x_i8 || !scale_a || !sum_a || !a_dn || !sc_dn || !sum_dn) return;
+    if (m_tokens < 1 || m_tokens > 16 || blk < 0 || blk >= 12) return;
+    if (gate_up->code_id > 15 || down->code_id > 15) return;
+
+    float g_blk[16 * 128] __attribute__((aligned(32)));
+    float u_blk[16 * 128] __attribute__((aligned(32)));
+    float hbuf[128] __attribute__((aligned(32)));
+    uint32_t tr_g = (uint32_t)blk * 8u;
+    uint32_t tr_u = 96u + tr_g;
+    uint32_t base_i = (uint32_t)blk << 7;
+
+    hy41_gemm_rows(gate_up, x_i8, scale_a, sum_a, m_tokens, tr_g, tr_g + 8u, g_blk, 128u);
+    hy41_gemm_rows(gate_up, x_i8, scale_a, sum_a, m_tokens, tr_u, tr_u + 8u, u_blk, 128u);
+
+    for (int m = 0; m < m_tokens; ++m) {
+        float* gb = g_blk + (size_t)m * 128u;
+        float* ub = u_blk + (size_t)m * 128u;
+        fwht128(gb);
+        fwht128(ub);
+        for (int i = 0; i < 128; ++i) {
+            uint32_t gi = base_i + (uint32_t)i;
+            uint32_t ui = HY41_INTER + gi;
+            float gv = gb[i];
+            if (gate_up->out_signs && sign_bit(gate_up->out_signs, gi)) gv = -gv;
+            gv *= HY41_NORM128;
+            if (gv > 10.0f) gv = 10.0f;
+
+            float uv = ub[i];
+            if (gate_up->out_signs && sign_bit(gate_up->out_signs, ui)) uv = -uv;
+            uv *= HY41_NORM128;
+            if (uv > 10.0f) uv = 10.0f;
+            else if (uv < -10.0f) uv = -10.0f;
+
+            float h = (gv / (1.0f + expf(-gv))) * uv;
+            if (down->sign_in && sign_bit(down->sign_in, gi)) h = -h;
+            hbuf[i] = h;
+        }
+        fwht128(hbuf);
+        float peak = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            hbuf[i] *= HY41_NORM128;
+            float av = fabsf(hbuf[i]);
+            if (av > peak) peak = av;
+        }
+        float amax = peak > 1e-8f ? peak : 1e-8f;
+        float inv = 127.0f / amax;
+        int32_t sum = 0;
+        int8_t* dst = a_dn + (size_t)m * HY41_INTER + (size_t)base_i;
+        for (int i = 0; i < 128; ++i) {
+            int q = (int)rintf(hbuf[i] * inv);
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
+            dst[i] = (int8_t)q;
+            sum += q;
+        }
+        sc_dn[(size_t)m * 12u + (size_t)blk] = amax / 127.0f;
+        sum_dn[(size_t)m * 12u + (size_t)blk] = sum;
+    }
+}
+
+/* miss < num_threads용 128-블록(blk=0..11) 수평 분할 Stage 2:
+ * down[blk] GEMM → 역-FWHT128 → out_signs → * norm128 * router_w[m] → y_exp[m, blk*128..+128]. */
+void hy41_avx2_run_expert_stage2_blk(const Hy41Avx2Tensor* down, const int8_t* a_dn,
+                                     const float* sc_dn, const int32_t* sum_dn, int m_tokens,
+                                     const float* router_w, int blk, float* y_exp) {
+    if (!down || !a_dn || !sc_dn || !sum_dn || !y_exp) return;
+    if (m_tokens < 1 || m_tokens > 16 || blk < 0 || blk >= 12) return;
+    if (down->code_id > 15) return;
+
+    float y_blk[16 * 128] __attribute__((aligned(32)));
+    uint32_t tr_d = (uint32_t)blk * 8u;
+    uint32_t base_i = (uint32_t)blk << 7;
+
+    hy41_gemm_rows(down, a_dn, sc_dn, sum_dn, m_tokens, tr_d, tr_d + 8u, y_blk, 128u);
+
+    for (int m = 0; m < m_tokens; ++m) {
+        float* yb = y_blk + (size_t)m * 128u;
+        fwht128(yb);
+        float w = router_w ? router_w[m] : 1.0f;
+        float* dst = y_exp + (size_t)m * HY41_INTER + (size_t)base_i;
+        for (int i = 0; i < 128; ++i) {
+            uint32_t gi = base_i + (uint32_t)i;
+            float v = yb[i];
+            if (down->out_signs && sign_bit(down->out_signs, gi)) v = -v;
+            dst[i] = (v * HY41_NORM128) * w;
         }
     }
 }

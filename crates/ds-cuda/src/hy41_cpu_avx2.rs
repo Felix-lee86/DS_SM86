@@ -124,6 +124,30 @@ extern "C" {
         y_exp: *mut f32,
         scratch: *mut c_void,
     );
+    /// `miss < num_threads` 행-분할 Stage 1: 128-블록(`blk=0..11`) 단위 `gate_up → SwiGLU → A8`.
+    pub fn hy41_avx2_run_expert_stage1_blk(
+        gate_up: *const Hy41Avx2Tensor,
+        down: *const Hy41Avx2Tensor,
+        x_i8: *const i8,
+        scale_a: *const f32,
+        sum_a: *const i32,
+        m_tokens: i32,
+        blk: i32,
+        a_dn: *mut i8,
+        sc_dn: *mut f32,
+        sum_dn: *mut i32,
+    );
+    /// `miss < num_threads` 행-분할 Stage 2: 128-블록(`blk=0..11`) 단위 `down → 역-FWHT128 → 가중 출력`.
+    pub fn hy41_avx2_run_expert_stage2_blk(
+        down: *const Hy41Avx2Tensor,
+        a_dn: *const i8,
+        sc_dn: *const f32,
+        sum_dn: *const i32,
+        m_tokens: i32,
+        router_w: *const f32,
+        blk: i32,
+        y_exp: *mut f32,
+    );
 }
 
 /// CPU 스크래치 바이트 수(안전 래퍼).
@@ -432,11 +456,15 @@ struct JobDesc {
     m: usize,
     len: usize,
     n_experts: usize,
+    split_mode: bool,
     x_i8: *const i8,
     scale_a: *const f32,
     sum_a: *const i32,
     experts: *const ColdExpertJob,
     partial: *mut f32,
+    a_dn: *mut i8,
+    sc_dn: *mut f32,
+    sum_dn: *mut i32,
     submit_instant: Instant,
     first_wake: AtomicU32,
     wake_ns: AtomicU64,
@@ -450,11 +478,18 @@ struct Shared {
     bell: *const Hy41DoorbellSlot,
     job: AtomicPtr<JobDesc>,
     next_expert: AtomicUsize,
+    stage1_next: AtomicUsize,
+    stage1_done: AtomicUsize,
+    stage2_next: AtomicUsize,
     threads_done: AtomicUsize,
     parked: AtomicUsize,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
     shutdown: AtomicU32,
+}
+
+fn row_split_enabled() -> bool {
+    std::env::var("DS_HY41_CPU_ROW_SPLIT").ok().as_deref() != Some("0")
 }
 
 unsafe impl Send for Shared {}
@@ -486,11 +521,14 @@ pub fn default_thread_count() -> usize {
     phys.min(HY41_MAX_DEFAULT_THREADS)
 }
 
-/// 물리 12코어 전용 Lock-Free 전문가-단위 스레드풀.
+/// 물리 12코어 전용 Lock-Free 전문가-단위 스레드풀 (`miss < n_threads` 시 128-블록 행-분할 자동 활성).
 pub struct Hy41CpuExpertPool<'d> {
     _pin: Option<PinnedBuf<'d>>,
     _heap: Option<Box<Hy41DoorbellSlot>>,
     partial: Vec<f32>,
+    stage_a_dn: Vec<i8>,
+    stage_sc_dn: Vec<f32>,
+    stage_sum_dn: Vec<i32>,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -539,6 +577,9 @@ impl<'d> Hy41CpuExpertPool<'d> {
             bell,
             job: AtomicPtr::new(std::ptr::null_mut()),
             next_expert: AtomicUsize::new(0),
+            stage1_next: AtomicUsize::new(0),
+            stage1_done: AtomicUsize::new(0),
+            stage2_next: AtomicUsize::new(0),
             threads_done: AtomicUsize::new(0),
             parked: AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
@@ -551,6 +592,9 @@ impl<'d> Hy41CpuExpertPool<'d> {
             _pin: pin,
             _heap: heap,
             partial: Vec::new(),
+            stage_a_dn: Vec::new(),
+            stage_sc_dn: Vec::new(),
+            stage_sum_dn: Vec::new(),
             workers: Vec::with_capacity(n_threads),
         };
         let cpus = physical_cpus();
@@ -635,19 +679,41 @@ impl<'d> Hy41CpuExpertPool<'d> {
 
         // 이전 세대 완료 상태에서 카운터 초기화(워커는 generation 변경 전까지 작업 상태를 읽지 않음).
         self.shared.next_expert.store(0, Ordering::SeqCst);
+        self.shared.stage1_next.store(0, Ordering::SeqCst);
+        self.shared.stage1_done.store(0, Ordering::SeqCst);
+        self.shared.stage2_next.store(0, Ordering::SeqCst);
         self.shared.threads_done.store(0, Ordering::SeqCst);
 
         let len = m * HY41_INTER;
-        self.partial.resize(len * req.experts.len(), 0.0);
+        let n_exp = req.experts.len();
+        let split_mode = row_split_enabled() && self.shared.n_threads > 1 && n_exp < self.shared.n_threads;
+        self.partial.resize(len * n_exp, 0.0);
+        if split_mode {
+            let need_a = len * n_exp;
+            let need_b = m * HY41_A8_BLOCKS * n_exp;
+            if self.stage_a_dn.len() < need_a {
+                self.stage_a_dn.resize(need_a, 0);
+            }
+            if self.stage_sc_dn.len() < need_b {
+                self.stage_sc_dn.resize(need_b, 0.0);
+            }
+            if self.stage_sum_dn.len() < need_b {
+                self.stage_sum_dn.resize(need_b, 0);
+            }
+        }
         let job = JobDesc {
             m,
             len,
-            n_experts: req.experts.len(),
+            n_experts: n_exp,
+            split_mode,
             x_i8: req.x_i8.as_ptr(),
             scale_a: req.scale_a.as_ptr(),
             sum_a: req.sum_a.as_ptr(),
             experts: req.experts.as_ptr(),
             partial: self.partial.as_mut_ptr(),
+            a_dn: self.stage_a_dn.as_mut_ptr(),
+            sc_dn: self.stage_sc_dn.as_mut_ptr(),
+            sum_dn: self.stage_sum_dn.as_mut_ptr(),
             submit_instant: Instant::now(),
             first_wake: AtomicU32::new(0),
             wake_ns: AtomicU64::new(0),
@@ -785,24 +851,77 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
             job.wake_ns.store(ns, Ordering::Relaxed);
         }
 
-        loop {
-            let idx = shared.next_expert.fetch_add(1, Ordering::AcqRel);
-            if idx >= job.n_experts {
-                break;
+        if job.split_mode {
+            let total_blks = job.n_experts * HY41_A8_BLOCKS;
+            let b_stride = job.m * HY41_A8_BLOCKS;
+            loop {
+                let t = shared.stage1_next.fetch_add(1, Ordering::AcqRel);
+                if t >= total_blks {
+                    break;
+                }
+                let ex_idx = t / HY41_A8_BLOCKS;
+                let blk = (t % HY41_A8_BLOCKS) as i32;
+                let ex = unsafe { &*job.experts.add(ex_idx) };
+                unsafe {
+                    hy41_avx2_run_expert_stage1_blk(
+                        &ex.gate_up,
+                        &ex.down,
+                        job.x_i8,
+                        job.scale_a,
+                        job.sum_a,
+                        job.m as i32,
+                        blk,
+                        job.a_dn.add(ex_idx * job.len),
+                        job.sc_dn.add(ex_idx * b_stride),
+                        job.sum_dn.add(ex_idx * b_stride),
+                    );
+                }
             }
-            let ex = unsafe { &*job.experts.add(idx) };
-            unsafe {
-                hy41_avx2_run_expert_batch(
-                    &ex.gate_up,
-                    &ex.down,
-                    job.x_i8,
-                    job.scale_a,
-                    job.sum_a,
-                    job.m as i32,
-                    ex.router_w.as_ptr(),
-                    job.partial.add(idx * job.len),
-                    scratch.as_mut_ptr() as *mut c_void,
-                );
+            shared.stage1_done.fetch_add(1, Ordering::AcqRel);
+            while shared.stage1_done.load(Ordering::Acquire) != shared.n_threads {
+                std::hint::spin_loop();
+            }
+            loop {
+                let t = shared.stage2_next.fetch_add(1, Ordering::AcqRel);
+                if t >= total_blks {
+                    break;
+                }
+                let ex_idx = t / HY41_A8_BLOCKS;
+                let blk = (t % HY41_A8_BLOCKS) as i32;
+                let ex = unsafe { &*job.experts.add(ex_idx) };
+                unsafe {
+                    hy41_avx2_run_expert_stage2_blk(
+                        &ex.down,
+                        job.a_dn.add(ex_idx * job.len),
+                        job.sc_dn.add(ex_idx * b_stride),
+                        job.sum_dn.add(ex_idx * b_stride),
+                        job.m as i32,
+                        ex.router_w.as_ptr(),
+                        blk,
+                        job.partial.add(ex_idx * job.len),
+                    );
+                }
+            }
+        } else {
+            loop {
+                let idx = shared.next_expert.fetch_add(1, Ordering::AcqRel);
+                if idx >= job.n_experts {
+                    break;
+                }
+                let ex = unsafe { &*job.experts.add(idx) };
+                unsafe {
+                    hy41_avx2_run_expert_batch(
+                        &ex.gate_up,
+                        &ex.down,
+                        job.x_i8,
+                        job.scale_a,
+                        job.sum_a,
+                        job.m as i32,
+                        ex.router_w.as_ptr(),
+                        job.partial.add(idx * job.len),
+                        scratch.as_mut_ptr() as *mut c_void,
+                    );
+                }
             }
         }
         shared.threads_done.fetch_add(1, Ordering::AcqRel);
@@ -879,5 +998,110 @@ mod tests {
         let st = unsafe { pool.run_batch(&mut req) }.unwrap();
         assert_eq!(st.n_experts, 0);
         assert!(y.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn row_split_matches_single_thread_bit_exact() {
+        if !avx2_available() {
+            return;
+        }
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let wpt = [4usize, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 64];
+        let m = 2usize;
+        let mut x = vec![0i8; m * HY41_INTER];
+        for v in &mut x {
+            *v = ((next_u32() % 251) as i32 - 125) as i8;
+        }
+        let mut sc = vec![0.02f32; m * HY41_A8_BLOCKS];
+        let mut sm = vec![0i32; m * HY41_A8_BLOCKS];
+        for t in 0..m {
+            for b in 0..HY41_A8_BLOCKS {
+                sc[t * HY41_A8_BLOCKS + b] = 0.015 + 0.002 * b as f32;
+                let base = t * HY41_INTER + b * 128;
+                sm[t * HY41_A8_BLOCKS + b] = x[base..base + 128].iter().map(|&v| v as i32).sum();
+            }
+        }
+        // 혼합 코덱 3개(fq2, fq3, plain8) < 4스레드 → split_mode 자동 진입 검증.
+        let cids = [6u32, 8u32, 15u32];
+        let mut bufs = Vec::new();
+        let mut jobs = Vec::new();
+        for (ei, &cid) in cids.iter().enumerate() {
+            let gu_w = (HY41_INTER / 16) * (HY41_HIDDEN / 16) * wpt[cid as usize];
+            let dn_w = (HY41_INTER / 16) * (HY41_INTER / 16) * wpt[cid as usize];
+            let gu_s: Vec<u32> = (0..gu_w).map(|_| next_u32()).collect();
+            let dn_s: Vec<u32> = (0..dn_w).map(|_| next_u32()).collect();
+            let gu_r = vec![0.02f32; HY41_HIDDEN];
+            let dn_r = vec![0.03f32; HY41_INTER];
+            let gu_os: Vec<u32> = (0..HY41_HIDDEN / 32).map(|_| next_u32()).collect();
+            let dn_os: Vec<u32> = (0..HY41_INTER / 32).map(|_| next_u32()).collect();
+            let dn_is: Vec<u32> = (0..HY41_INTER / 32).map(|_| next_u32()).collect();
+            bufs.push((gu_s, dn_s, gu_r, dn_r, gu_os, dn_os, dn_is, ei));
+        }
+        for (gu_s, dn_s, gu_r, dn_r, gu_os, dn_os, dn_is, ei) in &bufs {
+            let cid = cids[*ei];
+            let gu = Hy41Avx2Tensor::new(
+                cid,
+                HY41_HIDDEN as u32,
+                HY41_INTER as u32,
+                0.125,
+                gu_s.as_ptr().cast(),
+                gu_r.as_ptr(),
+                gu_os.as_ptr(),
+                std::ptr::null(),
+            );
+            let dn = Hy41Avx2Tensor::new(
+                cid,
+                HY41_INTER as u32,
+                HY41_INTER as u32,
+                0.125,
+                dn_s.as_ptr().cast(),
+                dn_r.as_ptr(),
+                dn_os.as_ptr(),
+                dn_is.as_ptr(),
+            );
+            jobs.push(ColdExpertJob::new(gu, dn).with_weights(&[0.25 + 0.1 * *ei as f32, 0.35]));
+        }
+        let mut y_ref = vec![0.0f32; m * HY41_INTER];
+        let mut y_one = vec![0.0f32; m * HY41_INTER];
+        let mut scratch = vec![0u8; scratch_bytes(m)];
+        for job in &jobs {
+            unsafe {
+                run_expert_batch(
+                    &job.gate_up,
+                    &job.down,
+                    &x,
+                    &sc,
+                    &sm,
+                    m,
+                    &job.router_w,
+                    &mut y_one,
+                    &mut scratch,
+                )
+            }
+            .unwrap();
+            for (d, s) in y_ref.iter_mut().zip(&y_one) {
+                *d += *s;
+            }
+        }
+        let mut y_pool = vec![0.0f32; m * HY41_INTER];
+        let mut pool = Hy41CpuExpertPool::with_threads(4).unwrap();
+        let mut req = ColdBatchRequest {
+            m_tokens: m,
+            experts: &jobs,
+            x_i8: &x,
+            scale_a: &sc,
+            sum_a: &sm,
+            y_out: &mut y_pool,
+        };
+        unsafe { pool.run_batch(&mut req) }.unwrap();
+        for (i, (a, b)) in y_ref.iter().zip(&y_pool).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at {i}: {a} vs {b}");
+        }
     }
 }
