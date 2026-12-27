@@ -29,6 +29,10 @@ pub mod fitq2_exec;
 pub mod fitq2_weights;
 pub mod hy41_weights;
 pub mod hy41_exec;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_cpu_avx2;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_expert_cache;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;

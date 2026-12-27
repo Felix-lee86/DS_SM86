@@ -5,18 +5,15 @@
 //! - [`Hy41Avx2Tensor`]: `crates/ds-cuda/csrc/hy41_avx2.c`의 C ABI 구조체(제로카피 스트림/스케일/부호).
 //! - [`Hy41CpuExpertPool`]: 물리 코어 수(`DS_HY41_CPU_THREADS`, 기본 `min(물리코어, 12)`) 만큼의
 //!   전용 워커 스레드가 **전문가 단위(barrier 0회)** 로 Cold 전문가를 처리하는 Lock-Free 풀.
-//!   세대 카운터(`AtomicU32` doorbell) + `fetch_add(1)` 작업 분배 + 스레드 로컬 누적 버퍼 합산.
+//!   세대 카운터(`AtomicU32` doorbell) + `fetch_add(1)` 작업 분배 + 전문가 인덱스 순 합산.
 //! - [`Hy41DoorbellSlot`]: GPU Pinned Doorbell 연동용 공유 슬롯 레이아웃(`seq`/`done_seq` 플래그).
 //!
-//! 이 모듈은 `ds-cuda` 내부 모듈이지만 `crate::` 의존성이 없어 `rustc`로 단독 검증/벤치도 가능하다.
 //! C 오브젝트는 `crates/ds-cuda/csrc/hy41_avx2.c`를 `-O3 -mavx2 -mfma -mf16c`로 컴파일해 링크한다.
 
-use std::cell::UnsafeCell;
+use crate::driver::{CudaDriver, PinnedBuf};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::atomic::{
-    AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,8 +24,8 @@ pub const HY41_HIDDEN: usize = 3072;
 pub const HY41_INTER: usize = 1536;
 /// A8 block-128 블록 수(`1536 / 128`).
 pub const HY41_A8_BLOCKS: usize = 12;
-/// 배치 최대 토큰 수(AR=1 + DFly Spec `M<=8`).
-pub const HY41_MAX_M: usize = 8;
+/// 배치 최대 토큰 수(AR=1 + DFly Spec `M<=16`).
+pub const HY41_MAX_M: usize = 16;
 /// 기본 최대 물리 코어 수(Phase 0 실측: HT 24보다 물리 12코어 우세).
 pub const HY41_MAX_DEFAULT_THREADS: usize = 12;
 
@@ -86,7 +83,10 @@ impl Hy41Avx2Tensor {
     /// Hy4.1 전문가 투영 계약(`N/K` 배수, code 범위, 필수 포인터)을 검증한다.
     pub fn validate(&self, label: &str) -> Result<(), String> {
         if self.code_id > 15 {
-            return Err(format!("{label}: code_id {} 범위 초과(0..=15)", self.code_id));
+            return Err(format!(
+                "{label}: code_id {} 범위 초과(0..=15)",
+                self.code_id
+            ));
         }
         if self.n == 0 || self.n % 16 != 0 {
             return Err(format!("{label}: n={}가 16의 양의 배수가 아님", self.n));
@@ -108,7 +108,7 @@ impl Hy41Avx2Tensor {
 }
 
 extern "C" {
-    /// `m`(1..=8) 토큰 배치에 필요한 스크래치 바이트 수.
+    /// `m`(1..=16) 토큰 배치에 필요한 스크래치 바이트 수.
     pub fn hy41_avx2_scratch_bytes(m: i32) -> usize;
     /// FITQ 2.0 타일 1개(256 q)를 `fitq2_sm86.cuh` `tile_row<C>`/`load_row_t` 바이트 그대로 디코드한다.
     pub fn hy41_avx2_decode_tile(code_id: u32, words: *const u32, out: *mut u8);
@@ -137,8 +137,11 @@ pub fn decode_tile(code_id: u32, words: &[u32]) -> Result<[u8; 256], String> {
     if code_id > 15 {
         return Err(format!("decode_tile: code_id {code_id} 범위 초과"));
     }
-    if words.is_empty() {
-        return Err("decode_tile: words 비어 있음".into());
+    if words.len()
+        != [4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 64][code_id as usize]
+        || !avx2_available()
+    {
+        return Err("decode_tile: 타일 길이 또는 CPU 명령어 오류".into());
     }
     let mut out = [0u8; 256];
     unsafe {
@@ -147,9 +150,11 @@ pub fn decode_tile(code_id: u32, words: &[u32]) -> Result<[u8; 256], String> {
     Ok(out)
 }
 
-/// 단일 전문가 배치를 동기 실행하는 안전 래퍼(테스트/단건 검증용).
+/// 단일 전문가 배치를 동기 실행한다.
+/// # Safety
+/// 두 투영의 포인터는 호출 종료까지 명시한 크기와 정렬로 읽을 수 있어야 한다.
 #[allow(clippy::too_many_arguments)]
-pub fn run_expert_batch(
+pub unsafe fn run_expert_batch(
     gate_up: &Hy41Avx2Tensor,
     down: &Hy41Avx2Tensor,
     x_i8: &[i8],
@@ -161,7 +166,12 @@ pub fn run_expert_batch(
     scratch: &mut [u8],
 ) -> Result<(), String> {
     if !(1..=HY41_MAX_M).contains(&m_tokens) {
-        return Err(format!("run_expert_batch: m_tokens {m_tokens} 범위 초과(1..=8)"));
+        return Err(format!(
+            "run_expert_batch: m_tokens {m_tokens} 범위 초과(1..=16)"
+        ));
+    }
+    if !avx2_available() {
+        return Err("AVX2/FMA/F16C 미지원".into());
     }
     gate_up.validate("gate_up")?;
     down.validate("down")?;
@@ -178,20 +188,34 @@ pub fn run_expert_batch(
         ));
     }
     if x_i8.len() != m_tokens * HY41_INTER {
-        return Err(format!("run_expert_batch: x_i8 길이 {} != {}", x_i8.len(), m_tokens * HY41_INTER));
+        return Err(format!(
+            "run_expert_batch: x_i8 길이 {} != {}",
+            x_i8.len(),
+            m_tokens * HY41_INTER
+        ));
     }
     if scale_a.len() != m_tokens * HY41_A8_BLOCKS || sum_a.len() != m_tokens * HY41_A8_BLOCKS {
         return Err("run_expert_batch: scale_a/sum_a 길이 불일치".into());
     }
     if router_w.len() < m_tokens {
-        return Err(format!("run_expert_batch: router_w 길이 {} < {m_tokens}", router_w.len()));
+        return Err(format!(
+            "run_expert_batch: router_w 길이 {} < {m_tokens}",
+            router_w.len()
+        ));
     }
     if y_exp.len() != m_tokens * HY41_INTER {
-        return Err(format!("run_expert_batch: y_exp 길이 {} != {}", y_exp.len(), m_tokens * HY41_INTER));
+        return Err(format!(
+            "run_expert_batch: y_exp 길이 {} != {}",
+            y_exp.len(),
+            m_tokens * HY41_INTER
+        ));
     }
     let need = scratch_bytes(m_tokens);
     if scratch.len() < need {
-        return Err(format!("run_expert_batch: scratch {}B < 필요 {need}B", scratch.len()));
+        return Err(format!(
+            "run_expert_batch: scratch {}B < 필요 {need}B",
+            scratch.len()
+        ));
     }
     unsafe {
         hy41_avx2_run_expert_batch(
@@ -243,7 +267,7 @@ impl ColdExpertJob {
 
 /// 1개 층의 Cold 미스 전문가 배치 요청(배치 내 모든 전문가가 동일 `M` 토큰 공유).
 pub struct ColdBatchRequest<'a> {
-    /// 토큰 수 `1..=8`.
+    /// 토큰 수 `1..=16`.
     pub m_tokens: usize,
     /// Cold 전문가 목록(호출자가 소유, 완료까지 유지).
     pub experts: &'a [ColdExpertJob],
@@ -281,7 +305,7 @@ pub struct Hy41DoorbellSlot {
     pub seq: AtomicU32,
     /// 층 인덱스 `0..41`.
     pub layer_id: AtomicU32,
-    /// 토큰 수 `1..=8`.
+    /// 토큰 수 `1..=16`.
     pub m_tokens: AtomicU32,
     /// Cold 전문가 수.
     pub n_cold: AtomicU32,
@@ -347,7 +371,7 @@ impl Hy41DoorbellSlot {
         self.cold_ids.store(cold_ids, Ordering::Relaxed);
         self.cold_weights.store(cold_weights, Ordering::Relaxed);
         self.y_out.store(y_out, Ordering::Relaxed);
-        self.seq.store(seq, Ordering::Release);
+        self.seq.store(seq, Ordering::SeqCst);
     }
 
     /// 특정 세대 완료까지 스핀 대기(성공 시 `true`).
@@ -377,16 +401,32 @@ impl Default for Hy41DoorbellSlot {
 // Lock-Free 전문가-단위 스레드풀
 // ---------------------------------------------------------------------------
 
-struct ThreadBuf {
-    scratch: Vec<u8>,
-    acc: Vec<f32>,
-    tmp: Vec<f32>,
+fn avx2_available() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
 }
 
-/// `UnsafeCell<ThreadBuf>`는 tid별 단일 소유자(워커)만 쓰고, 완료 후 최종 합산 스레드만 읽는다.
-struct ThreadSlot(UnsafeCell<ThreadBuf>);
-unsafe impl Sync for ThreadSlot {}
-unsafe impl Send for ThreadSlot {}
+// Linux에서는 프로세스에 허용된 CPU 중 같은 물리 코어의 첫 논리 CPU만 고른다.
+fn physical_cpus() -> Vec<usize> {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    if unsafe { sched_getaffinity(0, 128, mask.as_mut_ptr()) } != 0 {
+        return vec![];
+    }
+    let mut seen = BTreeSet::new();
+    (0..1024)
+        .filter(|&i| mask[i / 64] & (1u64 << (i % 64)) != 0)
+        .filter(|i| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list"
+            ))
+            .is_ok_and(|s| seen.insert(s))
+        })
+        .collect()
+}
 
 struct JobDesc {
     m: usize,
@@ -396,7 +436,7 @@ struct JobDesc {
     scale_a: *const f32,
     sum_a: *const i32,
     experts: *const ColdExpertJob,
-    y_out: *mut f32,
+    partial: *mut f32,
     submit_instant: Instant,
     first_wake: AtomicU32,
     wake_ns: AtomicU64,
@@ -407,57 +447,24 @@ unsafe impl Sync for JobDesc {}
 
 struct Shared {
     n_threads: usize,
-    generation: AtomicU32,
-    done_generation: AtomicU32,
+    bell: *const Hy41DoorbellSlot,
     job: AtomicPtr<JobDesc>,
     next_expert: AtomicUsize,
     threads_done: AtomicUsize,
-    active_mask: AtomicUsize,
     parked: AtomicUsize,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
     shutdown: AtomicU32,
-    slots: Vec<ThreadSlot>,
 }
 
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-/// 물리 코어 수 추정(Linux `/proc/cpuinfo`의 `(physical id, core id)` 고유 쌍).
-fn physical_core_count() -> Option<usize> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-        let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
-        let mut phys: Option<u32> = None;
-        let mut core: Option<u32> = None;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("physical id") {
-                phys = rest
-                    .split(':')
-                    .nth(1)
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-            } else if let Some(rest) = line.strip_prefix("core id") {
-                core = rest
-                    .split(':')
-                    .nth(1)
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-            } else if line.trim().is_empty() {
-                if let (Some(p), Some(c)) = (phys, core) {
-                    set.insert((p, c));
-                }
-                phys = None;
-                core = None;
-            }
-        }
-        if let (Some(p), Some(c)) = (phys, core) {
-            set.insert((p, c));
-        }
-        if !set.is_empty() {
-            return Some(set.len());
-        }
+impl Shared {
+    fn bell(&self) -> &Hy41DoorbellSlot {
+        // 풀 소멸자가 모든 워커를 join한 뒤 슬롯을 해제한다.
+        unsafe { &*self.bell }
     }
-    None
 }
 
 /// 기본 스레드 수: `DS_HY41_CPU_THREADS` 우선, 없으면 `min(물리코어, 12)`.
@@ -469,21 +476,26 @@ pub fn default_thread_count() -> usize {
             }
         }
     }
-    let phys = physical_core_count().unwrap_or_else(|| {
-        thread::available_parallelism()
-            .map(|n| (n.get() / 2).max(1))
-            .unwrap_or(1)
-    });
+    let phys = Some(physical_cpus().len())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| (n.get() / 2).max(1))
+                .unwrap_or(1)
+        });
     phys.min(HY41_MAX_DEFAULT_THREADS)
 }
 
 /// 물리 12코어 전용 Lock-Free 전문가-단위 스레드풀.
-pub struct Hy41CpuExpertPool {
+pub struct Hy41CpuExpertPool<'d> {
+    _pin: Option<PinnedBuf<'d>>,
+    _heap: Option<Box<Hy41DoorbellSlot>>,
+    partial: Vec<f32>,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
 }
 
-impl Hy41CpuExpertPool {
+impl<'d> Hy41CpuExpertPool<'d> {
     /// 기본 스레드 수(`DS_HY41_CPU_THREADS` 또는 `min(물리코어, 12)`)로 풀 생성.
     pub fn new() -> Result<Self, String> {
         Self::with_threads(default_thread_count())
@@ -491,50 +503,67 @@ impl Hy41CpuExpertPool {
 
     /// 지정한 스레드 수로 풀 생성.
     pub fn with_threads(n_threads: usize) -> Result<Self, String> {
+        Self::create(n_threads, None)
+    }
+
+    pub fn pinned(driver: &'d CudaDriver) -> Result<Self, String> {
+        let pin = driver
+            .mem_host_alloc(std::mem::size_of::<Hy41DoorbellSlot>())
+            .map_err(|e| e.to_string())?;
+        Self::create(default_thread_count(), Some(pin))
+    }
+
+    fn create(n_threads: usize, pin: Option<PinnedBuf<'d>>) -> Result<Self, String> {
         if n_threads == 0 || n_threads > 64 {
             return Err(format!("Hy41CpuExpertPool: thread 수 {n_threads} 부적합"));
         }
-        if !(is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("f16c"))
-        {
+        if !avx2_available() {
             return Err("Hy41CpuExpertPool: CPU가 AVX2/FMA/F16C를 지원하지 않음".into());
         }
-        let need_scratch = scratch_bytes(HY41_MAX_M);
-        let acc_len = HY41_MAX_M * HY41_INTER;
-        let mut slots = Vec::with_capacity(n_threads);
-        for _ in 0..n_threads {
-            slots.push(ThreadSlot(UnsafeCell::new(ThreadBuf {
-                scratch: vec![0u8; need_scratch],
-                acc: vec![0.0f32; acc_len],
-                tmp: vec![0.0f32; acc_len],
-            })));
-        }
+        let mut heap = None;
+        let bell = if let Some(p) = &pin {
+            let ptr = p.as_mut_ptr().cast::<Hy41DoorbellSlot>();
+            if !ptr.is_aligned() {
+                return Err("도어벨 정렬 오류".into());
+            }
+            unsafe { ptr.write(Hy41DoorbellSlot::new()) };
+            ptr as *const _
+        } else {
+            let slot = Box::new(Hy41DoorbellSlot::new());
+            let ptr = &*slot as *const _;
+            heap = Some(slot);
+            ptr
+        };
         let shared = Arc::new(Shared {
             n_threads,
-            generation: AtomicU32::new(0),
-            done_generation: AtomicU32::new(0),
+            bell,
             job: AtomicPtr::new(std::ptr::null_mut()),
             next_expert: AtomicUsize::new(0),
             threads_done: AtomicUsize::new(0),
-            active_mask: AtomicUsize::new(0),
             parked: AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             shutdown: AtomicU32::new(0),
-            slots,
         });
         let spin_limit: u32 = 20_000;
-        let mut workers = Vec::with_capacity(n_threads);
+        let mut pool = Self {
+            shared,
+            _pin: pin,
+            _heap: heap,
+            partial: Vec::new(),
+            workers: Vec::with_capacity(n_threads),
+        };
+        let cpus = physical_cpus();
         for tid in 0..n_threads {
-            let sh = Arc::clone(&shared);
+            let sh = Arc::clone(&pool.shared);
+            let cpu = cpus.get(tid).copied();
             let handle = thread::Builder::new()
                 .name(format!("hy41-cpu-{tid}"))
-                .spawn(move || worker_main(sh, tid, spin_limit))
+                .spawn(move || worker_main(sh, cpu, spin_limit))
                 .map_err(|e| format!("Hy41CpuExpertPool: 워커 {tid} 생성 실패: {e}"))?;
-            workers.push(handle);
+            pool.workers.push(handle);
         }
-        Ok(Self { shared, workers })
+        Ok(pool)
     }
 
     /// 실제 생성된 워커 스레드 수.
@@ -543,13 +572,30 @@ impl Hy41CpuExpertPool {
     }
 
     /// 1개 층의 Cold 전문가 배치를 제출하고 완료까지 대기한다.
-    pub fn run_batch(&self, req: &mut ColdBatchRequest<'_>) -> Result<Hy41PoolStats, String> {
+    /// # Safety
+    /// 각 전문가의 포인터는 배치가 끝날 때까지 올바른 크기·정렬로 읽을 수 있어야 한다.
+    pub unsafe fn run_batch(
+        &mut self,
+        req: &mut ColdBatchRequest<'_>,
+    ) -> Result<Hy41PoolStats, String> {
+        self.run_layer(0, req)
+    }
+
+    pub(crate) unsafe fn run_layer(
+        &mut self,
+        layer: u32,
+        req: &mut ColdBatchRequest<'_>,
+    ) -> Result<Hy41PoolStats, String> {
         let m = req.m_tokens;
         if !(1..=HY41_MAX_M).contains(&m) {
-            return Err(format!("run_batch: m_tokens {m} 범위 초과(1..=8)"));
+            return Err(format!("run_batch: m_tokens {m} 범위 초과(1..=16)"));
         }
         if req.x_i8.len() != m * HY41_INTER {
-            return Err(format!("run_batch: x_i8 길이 {} != {}", req.x_i8.len(), m * HY41_INTER));
+            return Err(format!(
+                "run_batch: x_i8 길이 {} != {}",
+                req.x_i8.len(),
+                m * HY41_INTER
+            ));
         }
         if req.scale_a.len() != m * HY41_A8_BLOCKS || req.sum_a.len() != m * HY41_A8_BLOCKS {
             return Err("run_batch: scale_a/sum_a 길이 불일치".into());
@@ -590,9 +636,9 @@ impl Hy41CpuExpertPool {
         // 이전 세대 완료 상태에서 카운터 초기화(워커는 generation 변경 전까지 작업 상태를 읽지 않음).
         self.shared.next_expert.store(0, Ordering::SeqCst);
         self.shared.threads_done.store(0, Ordering::SeqCst);
-        self.shared.active_mask.store(0, Ordering::SeqCst);
 
         let len = m * HY41_INTER;
+        self.partial.resize(len * req.experts.len(), 0.0);
         let job = JobDesc {
             m,
             len,
@@ -601,7 +647,7 @@ impl Hy41CpuExpertPool {
             scale_a: req.scale_a.as_ptr(),
             sum_a: req.sum_a.as_ptr(),
             experts: req.experts.as_ptr(),
-            y_out: req.y_out.as_mut_ptr(),
+            partial: self.partial.as_mut_ptr(),
             submit_instant: Instant::now(),
             first_wake: AtomicU32::new(0),
             wake_ns: AtomicU64::new(0),
@@ -609,7 +655,20 @@ impl Hy41CpuExpertPool {
         let job_ptr = &job as *const JobDesc as *mut JobDesc;
         self.shared.job.store(job_ptr, Ordering::Release);
         let t0 = Instant::now();
-        let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let bell = self.shared.bell();
+        let gen = bell.seq.load(Ordering::Relaxed).wrapping_add(1);
+        bell.publish(
+            gen,
+            layer,
+            m as u32,
+            job.n_experts as u32,
+            job.x_i8 as u64,
+            job.scale_a as u64,
+            job.sum_a as u64,
+            0,
+            0,
+            req.y_out.as_mut_ptr() as u64,
+        );
 
         if self.shared.parked.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.wake_lock.lock().unwrap();
@@ -617,7 +676,7 @@ impl Hy41CpuExpertPool {
         }
 
         let mut spins: u64 = 0;
-        while self.shared.done_generation.load(Ordering::Acquire) != gen {
+        while self.shared.threads_done.load(Ordering::Acquire) != self.shared.n_threads {
             if spins < 2_000_000 {
                 spins += 1;
                 std::hint::spin_loop();
@@ -625,6 +684,23 @@ impl Hy41CpuExpertPool {
                 thread::yield_now();
             }
         }
+        // fetch_add로 고른 워커 번호와 무관하게 항상 동일한 순서로 더한다.
+        req.y_out.fill(0.);
+        for (ex, part) in req.experts.iter().zip(self.partial.chunks_exact(len)) {
+            for t in 0..m {
+                if ex.router_w[t] == 0. {
+                    continue;
+                }
+                let start = t * HY41_INTER;
+                for (dst, src) in req.y_out[start..start + HY41_INTER]
+                    .iter_mut()
+                    .zip(&part[start..])
+                {
+                    *dst += src;
+                }
+            }
+        }
+        bell.done_seq.store(gen, Ordering::Release);
         let wall_ns = t0.elapsed().as_nanos() as u64;
         let wakeup_ns = job.wake_ns.load(Ordering::Relaxed);
         Ok(Hy41PoolStats {
@@ -636,10 +712,10 @@ impl Hy41CpuExpertPool {
     }
 }
 
-impl Drop for Hy41CpuExpertPool {
+impl Drop for Hy41CpuExpertPool<'_> {
     fn drop(&mut self) {
         self.shared.shutdown.store(1, Ordering::SeqCst);
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.bell().seq.fetch_add(1, Ordering::SeqCst);
         {
             let _guard = self.shared.wake_lock.lock().unwrap();
             self.shared.wake_cv.notify_all();
@@ -650,7 +726,18 @@ impl Drop for Hy41CpuExpertPool {
     }
 }
 
-fn worker_main(shared: Arc<Shared>, tid: usize, spin_limit: u32) {
+fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
+    if let Some(i) = cpu {
+        extern "C" {
+            fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+        }
+        let mut mask = [0u64; 16];
+        mask[i / 64] = 1u64 << (i % 64);
+        unsafe {
+            sched_setaffinity(0, 128, mask.as_ptr());
+        }
+    }
+    let mut scratch = vec![0u8; scratch_bytes(HY41_MAX_M)];
     let mut last_gen: u32 = 0;
     loop {
         let mut spin: u32 = 0;
@@ -658,7 +745,7 @@ fn worker_main(shared: Arc<Shared>, tid: usize, spin_limit: u32) {
             if shared.shutdown.load(Ordering::Acquire) != 0 {
                 return;
             }
-            let cur = shared.generation.load(Ordering::Acquire);
+            let cur = shared.bell().seq.load(Ordering::Acquire);
             if cur != last_gen {
                 break cur;
             }
@@ -670,7 +757,7 @@ fn worker_main(shared: Arc<Shared>, tid: usize, spin_limit: u32) {
             // 유휴 시 condvar park(<10ms wait_timeout으로 shutdown 안전 확보).
             shared.parked.fetch_add(1, Ordering::SeqCst);
             let guard = shared.wake_lock.lock().unwrap();
-            let cur2 = shared.generation.load(Ordering::Acquire);
+            let cur2 = shared.bell().seq.load(Ordering::Acquire);
             if cur2 == last_gen {
                 let _ = shared
                     .wake_cv
@@ -698,17 +785,10 @@ fn worker_main(shared: Arc<Shared>, tid: usize, spin_limit: u32) {
             job.wake_ns.store(ns, Ordering::Relaxed);
         }
 
-        let mut touched = false;
         loop {
             let idx = shared.next_expert.fetch_add(1, Ordering::AcqRel);
             if idx >= job.n_experts {
                 break;
-            }
-            let slot = unsafe { &mut *shared.slots[tid].0.get() };
-            if !touched {
-                slot.acc[..job.len].fill(0.0);
-                touched = true;
-                shared.active_mask.fetch_or(1usize << tid, Ordering::AcqRel);
             }
             let ex = unsafe { &*job.experts.add(idx) };
             unsafe {
@@ -720,31 +800,12 @@ fn worker_main(shared: Arc<Shared>, tid: usize, spin_limit: u32) {
                     job.sum_a,
                     job.m as i32,
                     ex.router_w.as_ptr(),
-                    slot.tmp.as_mut_ptr(),
-                    slot.scratch.as_mut_ptr() as *mut c_void,
+                    job.partial.add(idx * job.len),
+                    scratch.as_mut_ptr() as *mut c_void,
                 );
             }
-            for i in 0..job.len {
-                slot.acc[i] += slot.tmp[i];
-            }
         }
-
-        let done = shared.threads_done.fetch_add(1, Ordering::AcqRel) + 1;
-        if done == shared.n_threads {
-            let mask = shared.active_mask.swap(0, Ordering::AcqRel);
-            let y = unsafe { std::slice::from_raw_parts_mut(job.y_out, job.len) };
-            y.fill(0.0);
-            let mut mm = mask;
-            while mm != 0 {
-                let bit = mm.trailing_zeros() as usize;
-                mm &= mm - 1;
-                let slot = unsafe { &*shared.slots[bit].0.get() };
-                for i in 0..job.len {
-                    y[i] += slot.acc[i];
-                }
-            }
-            shared.done_generation.store(gen, Ordering::Release);
-        }
+        shared.threads_done.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -762,18 +823,17 @@ mod tests {
 
     #[test]
     fn decode_plain8_xors_0x80() {
+        if !avx2_available() {
+            return;
+        }
         let mut raw = [0u8; 256];
         for (i, v) in raw.iter_mut().enumerate() {
             *v = (i as u8).wrapping_mul(3).wrapping_add(7);
         }
         let mut words = [0u32; 64];
         for i in 0..64 {
-            words[i] = u32::from_le_bytes([
-                raw[4 * i],
-                raw[4 * i + 1],
-                raw[4 * i + 2],
-                raw[4 * i + 3],
-            ]);
+            words[i] =
+                u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
         }
         let out = decode_tile(15, &words).unwrap();
         for i in 0..256 {
@@ -800,7 +860,7 @@ mod tests {
 
     #[test]
     fn pool_empty_batch_zeroes_output() {
-        let pool = match Hy41CpuExpertPool::with_threads(2) {
+        let mut pool = match Hy41CpuExpertPool::with_threads(2) {
             Ok(p) => p,
             Err(_) => return, // AVX2 없는 환경 스킵
         };
@@ -816,7 +876,7 @@ mod tests {
             sum_a: &sm,
             y_out: &mut y,
         };
-        let st = pool.run_batch(&mut req).unwrap();
+        let st = unsafe { pool.run_batch(&mut req) }.unwrap();
         assert_eq!(st.n_experts, 0);
         assert!(y.iter().all(|v| *v == 0.0));
     }

@@ -64,10 +64,14 @@ pub enum KernelId {
     Hy41RouterTopk16 = 21,
     Hy41IdxPoolKey = 22,
     Hy41IdxScoreSelect = 23,
+    Hy41MoeProject = 24,
+    Hy41MoeMid = 25,
+    Hy41MoeReduce = 26,
+    Hy41MoeFinish = 27,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 24;
+pub const KERNEL_COUNT: usize = 28;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -228,6 +232,30 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "hy41_indexer_sm86",
         symbol: "hy41_idx_score_select_kernel",
     },
+    KernelSpec {
+        id: KernelId::Hy41MoeProject,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_project_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeMid,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_mid_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeReduce,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_reduce_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeFinish,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_finish_kernel",
+    },
 ];
 
 impl KernelId {
@@ -257,6 +285,10 @@ impl KernelId {
         KernelId::Hy41RouterTopk16,
         KernelId::Hy41IdxPoolKey,
         KernelId::Hy41IdxScoreSelect,
+        KernelId::Hy41MoeProject,
+        KernelId::Hy41MoeMid,
+        KernelId::Hy41MoeReduce,
+        KernelId::Hy41MoeFinish,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).

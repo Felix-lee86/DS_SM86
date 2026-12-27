@@ -6,7 +6,7 @@
  *    · V=8/16 코덱(0..4): 스칼라 참조 포팅(정확성 우선).
  *    · plain8(15): 행 우선 저장 바이트 제로카피.
  *  - 단일 스레드 전문가 전체 파이프라인(gate_up → unrotate → Clamped SwiGLU
- *    → down sign_in+FWHT128+A8 block-128 → down → out_signs×router_weight).
+ *    → down sign_in+FWHT128+A8 block-128 → down → FWHT128 → out_signs×norm128×router_weight).
  *    내부 barrier 0회, malloc/free 0회(호출자 스크래치 사용).
  *
  * 컴파일: gcc -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror -c hy41_avx2.c
@@ -349,14 +349,7 @@ static inline __m256i foldv(__m256i v) {
             __m256i fA = _mm256_setzero_si256();                                                   \
             __m256i fB = _mm256_setzero_si256();                                                   \
             __m256i fC = _mm256_setzero_si256();                                                   \
-            if ((FB) == 1) {                                                                       \
-                __m256i fv = _mm256_broadcastsi128_si256(                                          \
-                    _mm_loadu_si128((const __m128i*)(const void*)(fine + rb * 4)));                \
-                fA = _mm256_permutevar8x32_epi32(                                                  \
-                    fv, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));                                \
-            } else if ((FB) == 2) {                                                                \
-                fA = _mm256_loadu_si256((const __m256i*)(const void*)(fine + rb * 8));             \
-            } else if ((FB) == 3) {                                                                \
+            if ((FB) == 3) {                                                                \
                 const uint32_t* fp = fine + rb * 12;                                               \
                 __m256i y0 = _mm256_loadu_si256((const __m256i*)(const void*)fp);                  \
                 __m256i y1 = _mm256_loadu_si256((const __m256i*)(const void*)(fp + 4));            \
@@ -424,20 +417,7 @@ static inline __m256i foldv(__m256i v) {
                         av, foldv(_mm256_mullo_epi32(st, _mm256_set1_epi32(k1))));                 \
                 }                                                                                  \
                 __m256i qv_p;                                                                      \
-                if ((FB) == 0) {                                                                   \
-                    qv_p = coarse;                                                                 \
-                } else if ((FB) == 1) {                                                            \
-                    __m256i f = _mm256_and_si256(                                                  \
-                        _mm256_srlv_epi32(fA,                                                      \
-                            _mm256_setr_epi32(P, 4 + P, P, 4 + P, P, 4 + P, P, 4 + P)),            \
-                        _mm256_set1_epi32(0x01010101));                                            \
-                    qv_p = _mm256_add_epi32(coarse, _mm256_slli_epi32(f, 3));                      \
-                } else if ((FB) == 2) {                                                            \
-                    __m256i f = _mm256_and_si256(                                                  \
-                        _mm256_srlv_epi32(fA, _mm256_set1_epi32(2 * P)),                           \
-                        _mm256_set1_epi32(0x03030303));                                            \
-                    qv_p = _mm256_add_epi32(coarse, _mm256_slli_epi32(f, 2));                      \
-                } else if ((FB) == 3) {                                                            \
+                if ((FB) == 3) {                                                            \
                     __m256i ev, od;                                                                \
                     if (P == 0) {                                                                  \
                         ev = _mm256_and_si256(fA, _mm256_set1_epi32(0x07070707));                  \
@@ -508,9 +488,50 @@ static inline __m256i foldv(__m256i v) {
     }
 
 /* S8 고속 경로: C=6,8,10,12,14 */
-DEFINE_DECODE_V4_FAST8(6, 6, 0, 1, 0)
-DEFINE_DECODE_V4_FAST8(8, 8, 1, 0, 1)
-DEFINE_DECODE_V4_FAST8(10, 10, 2, 1, 2)
+/* S=8, fq2/3/4. 128비트 레인 하나가 행 하나를 완성한다. 이전 두 워드와
+ * 현재 두 워드에서 8개의 순환 창을 vpshufb 한 번으로 꺼내 전치를 없앤다.
+ * GEMM 내부는 [행쌍][열 타일][2][16], 단일 타일 검사는 [16][16]이다. */
+static inline __attribute__((always_inline)) void decode_pair_tile(
+    int code, const uint32_t* w, uint8_t* out, int stride, int col) {
+    const __m256i windows = _mm256_setr_epi8(
+        11,4,5,6, 10,11,4,5, 9,10,11,4, 8,9,10,11,
+        15,8,9,10, 14,15,8,9, 13,14,15,8, 12,13,14,15);
+    const __m256i k0 = _mm256_loadu_si256((const __m256i*)k_k0v_l);
+    const __m256i k1 = _mm256_loadu_si256((const __m256i*)k_k1v_l);
+    _Pragma("GCC unroll 8")
+    for (int r = 0; r < 16; r += 2) {
+        __m128i v = r ? _mm_loadu_si128((const __m128i*)(w + r - 2))
+                      : _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)w),
+                                        _mm_loadu_si128((const __m128i*)(w + 12)), 8);
+        __m256i st = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(v), windows);
+        __m256i q = foldv(_mm256_mullo_epi32(st, k0));
+        if (code != 8) {
+            __m256i b = _mm256_mullo_epi32(st, k1);
+            q = _mm256_add_epi32(q, _mm256_and_si256(b, _mm256_set1_epi8(15)));
+        }
+        if (code == 8) {
+            __m256i f = _mm256_set1_epi32((int)w[16 + r/2]);
+            f = _mm256_srlv_epi32(f, _mm256_setr_epi32(0,1,2,3,4,5,6,7));
+            q = _mm256_add_epi32(q, _mm256_and_si256(_mm256_slli_epi32(f,3), _mm256_set1_epi8(8)));
+        } else if (code == 10) {
+            __m256i f = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)(w + 16 + r)));
+            f = _mm256_shuffle_epi8(f, _mm256_setr_epi32(
+                0x03020100,0x03020100,0x03020100,0x03020100,
+                0x07060504,0x07060504,0x07060504,0x07060504));
+            f = _mm256_srlv_epi32(f, _mm256_setr_epi32(0,2,4,6,0,2,4,6));
+            q = _mm256_add_epi32(q, _mm256_and_si256(_mm256_slli_epi32(f,2), _mm256_set1_epi8(12)));
+        }
+        _mm256_storeu_si256((__m256i*)(out + r*stride + col*2), q);
+    }
+}
+
+#define PAIR_TILE(C) \
+    static inline void decode_tile_##C(const uint32_t* w, uint8_t* out, int stride, int col) { \
+        decode_pair_tile(C, w, out, stride, col); \
+    }
+PAIR_TILE(6)
+PAIR_TILE(8)
+PAIR_TILE(10)
 DEFINE_DECODE_V4_FAST8(12, 12, 3, 1, 3)
 DEFINE_DECODE_V4_FAST8(14, 14, 4, 2, 4)
 
@@ -540,6 +561,8 @@ typedef void (*Hy41Decode8)(const void* streams, uint32_t n, uint32_t k, int b, 
         uint32_t rows16 = n >> 4;                                                                  \
         for (int j = 0; j < 8; ++j) {                                                              \
             size_t tile = (size_t)(b * 8 + j) * rows16 + tr;                                       \
+            if (((C) == 6 || (C) == 8) && tr + 4 < rows16)                                       \
+                __builtin_prefetch(base + (tile + 4) * (WPT), 0, 3);                               \
             decode_tile_##NAME(base + tile * (WPT), qbuf, 128, j * 16);                            \
         }                                                                                          \
     }
@@ -719,6 +742,34 @@ static const float k_centre[16] = {
     19.0f, 21.0f, 28.5f, 28.5f, -13.5f, -30.5f, -8.0f, 0.0f,
 };
 
+/* q <= 57이므로 4개 항의 합도 57*128*4 < 32768. 16비트에서 먼저
+ * 두 타일을 합쳐 madd 수를 절반으로 줄이고 마지막에만 8행을 재배열한다. */
+static inline __m256i pair_dot(const __m256i* q, const __m256i* x) {
+    __m256i sum = _mm256_setzero_si256();
+    _Pragma("GCC unroll 4")
+    for (int i = 0; i < 8; i += 2) {
+        __m256i a = _mm256_maddubs_epi16(q[i], x[i]);
+        __m256i b = _mm256_maddubs_epi16(q[i+1], x[i+1]);
+        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_add_epi16(a,b), _mm256_set1_epi16(1)));
+    }
+    return sum;
+}
+
+static inline void pair_gemv(const uint8_t* buf, const int8_t* a, float sc, float bias, float* y) {
+    __m256i x[8];
+    for (int j = 0; j < 8; ++j)
+        x[j] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(a + j*16)));
+    for (int r = 0; r < 16; r += 8) {
+        const __m256i* q = (const __m256i*)(buf + r*128);
+        __m256i ab = _mm256_hadd_epi32(pair_dot(q, x), pair_dot(q+8, x));
+        __m256i cd = _mm256_hadd_epi32(pair_dot(q+16, x), pair_dot(q+24, x));
+        __m256i dots = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(ab,cd),
+                                                   _mm256_setr_epi32(0,4,1,5,2,6,3,7));
+        __m256 v = _mm256_sub_ps(_mm256_cvtepi32_ps(dots), _mm256_set1_ps(bias));
+        _mm256_storeu_ps(y+r, _mm256_fmadd_ps(v, _mm256_set1_ps(sc), _mm256_loadu_ps(y+r)));
+    }
+}
+
 static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
                       const int32_t* sums, int m_tokens, float* y) {
     uint32_t n = t->n, k = t->k;
@@ -745,7 +796,9 @@ static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* sca
                 float sc = scales[(size_t)m * (size_t)n_blocks + (size_t)b];
                 float sm = (float)sums[(size_t)m * (size_t)n_blocks + (size_t)b];
                 float* ym = y + (size_t)m * n + (size_t)(tr << 4);
-                if (!signed_mode) {
+                if (cid == 6 || cid == 8 || cid == 10) {
+                    pair_gemv(qbuf, xm, sc, centre * sm, ym);
+                } else if (!signed_mode) {
                     _Pragma("GCC unroll 4")
                     for (int r = 0; r < 16; ++r) {
                         int dot = dot_unsigned_x(qbuf + (size_t)r * 128, x0, x1, x2, x3);
@@ -776,7 +829,17 @@ static inline int sign_bit(const uint32_t* bits, uint32_t i) {
 }
 
 static void fwht128(float* x) {
-    for (int h = 1; h < 128; h <<= 1) {
+    /* 8개씩 처음 세 단계를 레지스터에서 수행하고 나머지는 연속 벡터끼리 더한다. */
+    for (int i = 0; i < 128; i += 8) {
+        __m256 v = _mm256_loadu_ps(x+i);
+        __m256 t = _mm256_permute_ps(v, 0xb1);
+        v = _mm256_blend_ps(_mm256_add_ps(v,t), _mm256_sub_ps(t,v), 0xaa);
+        t = _mm256_permute_ps(v, 0x4e);
+        v = _mm256_blend_ps(_mm256_add_ps(v,t), _mm256_sub_ps(t,v), 0xcc);
+        t = _mm256_permute2f128_ps(v,v,1);
+        _mm256_storeu_ps(x+i, _mm256_blend_ps(_mm256_add_ps(v,t), _mm256_sub_ps(t,v), 0xf0));
+    }
+    for (int h = 8; h < 128; h <<= 1) {
         for (int i = 0; i < 128; i += 2 * h) {
             for (int j = 0; j < h; ++j) {
                 float a = x[i + j];
@@ -793,7 +856,7 @@ static inline size_t align_up(size_t v, size_t a) {
 }
 
 size_t hy41_avx2_scratch_bytes(int m) {
-    int mm = m < 1 ? 1 : (m > 8 ? 8 : m);
+    int mm = m < 1 ? 1 : (m > 16 ? 16 : m);
     size_t off = 0;
     off = align_up(off + (size_t)mm * HY41_HIDDEN * sizeof(float), HY41_SCRATCH_ALIGN);
     off = align_up(off + (size_t)mm * HY41_INTER, HY41_SCRATCH_ALIGN);
@@ -807,7 +870,7 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
                                 const int8_t* x_i8, const float* scale_a, const int32_t* sum_a,
                                 int m_tokens, const float* router_w, float* y_exp, void* scratch) {
     if (!gate_up || !down || !x_i8 || !scale_a || !sum_a || !y_exp || !scratch) return;
-    if (m_tokens < 1 || m_tokens > 8) return;
+    if (m_tokens < 1 || m_tokens > 16) return;
     if (gate_up->code_id > 15 || down->code_id > 15) return;
 
     uintptr_t base = ((uintptr_t)scratch + (HY41_SCRATCH_ALIGN - 1u)) &
@@ -877,15 +940,16 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
         }
     }
 
-    /* 3) down GEMM → out_signs × router_weight 기록(역 FWHT128은 GPU 합산 후 1회) */
+    /* 3) down 부호는 전문가마다 달라 역회전과 가중합의 순서를 바꿀 수 없다. */
     hy41_gemm(down, a_dn, sc_dn, sum_dn, m_tokens, y_exp);
     for (int m = 0; m < m_tokens; ++m) {
         float* ym = y_exp + (size_t)m * HY41_INTER;
+        for (int b = 0; b < 12; ++b) fwht128(ym + 128*b);
         float w = router_w ? router_w[m] : 1.0f;
         for (uint32_t i = 0; i < HY41_INTER; ++i) {
             float v = ym[i];
             if (down->out_signs && sign_bit(down->out_signs, i)) v = -v;
-            ym[i] = v * w;
+            ym[i] = (v * HY41_NORM128) * w;
         }
     }
 }

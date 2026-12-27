@@ -25,8 +25,8 @@
 1. **Zero-Transfer LatentMoE 하이브리드 (`3 KB` 통신, PCIe 병목 완전 우회)**
    - `Hy4.1-flash`는 `routed_expert_down_proj(3072→1536)`로 차원을 절반 압축한 뒤 512개 중 Top-16을 호출합니다.
    - `gate_up`의 **`sign_in`이 층당 512개 전문가 공용 (`Lx.in.mlp.experts.gate_up`)**임이 매니페스트에서 확인됨 → GPU에서 층당 딱 1번 `sign_in + FWHT128 + A8 block-128`을 끝내 **`1.6 KB` (`x_i8[1536] + scale/sum_a[12]`)**만 Pinned 메모리에 올리면, GPU Hot 전문가와 CPU Cold 전문가가 Zero-Copy 공유.
-   - `down` 출력의 `rot_out=128` (FWHT128)은 선형 → 각 전문가가 `out_signs`까지만 적용해 가중 합산한 뒤 **GPU에서 층당 딱 1번만 역 FWHT128** (CPU 출력 회전 16× 제거).
-   - **디코드(`M≤8`):** `GPU Hot-LRU(936 GB/s)` ∥ `CPU 물리 12코어 AVX2(53~79 GB/s)` 동시 실행.
+   - `down` 출력의 `rot_out=128`은 실물 매니페스트에서 `experts.{e}.down.out_signs`가 전문가별 독립 텐서이므로 표준 FITQ 2.0 정의(`signs4(fht128(acc), out_signs_e) * norm128`)대로 CPU·GPU 모두 전문가별 인라인 역회전(`< 0.3 μs`) 후 가중합 누적(PCIe 전송량은 동일하게 토큰당 `6 KB`, GPU 최종 에필로그는 `Hit + Miss` 단순 합산).
+   - **디코드(`M≤8`):** `GPU Hot-LRU(936 GB/s)` ∥ `CPU 물리 12코어 AVX2(fq2 M=1 112.6 / M=2 107.3 μs/exp)` 동시 실행 (Phase 2-C에서 `miss < 12`일 때 코어 유휴 방지용 행-분할 병렬화 추가 예정).
    - **프리필(`M≥64`):** Cold 전문가를 1회 H2D DMA해 수백~수천 토큰에 재사용하는 GPU 타일 스트리밍으로 자동 전환.
 2. **Lock-Free `Pinned Doorbell` 오버랩 (82회 CUDA 동기화 제거)**
    - GPU가 라우터 Top-16 ID/가중치 + `x_i8 (1.6 KB)`를 Pinned 링에 기록하고 4B 플래그 1개를 올리면, CPU 12스레드풀이 `~0.5 μs` 스핀웨이트로 즉시 깨어나 **전문가 단위(코어당 1~2개, barrier 0회!)**로 Cold 전문가를 계산. 그 사이 GPU는 쉬지 않고 Shared Expert + Hot 전문가 연산을 병렬 진행.
