@@ -18,6 +18,7 @@ use std::io::Read;
 #[cfg(not(target_os = "linux"))]
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -422,6 +423,193 @@ impl DirectTableFile {
 }
 
 // ---------------------------------------------------------------------------
+// 8-way Set-Associative RAM LRU 캐시 (BF16 원본 행 바이트 무손실 보관)
+// ---------------------------------------------------------------------------
+
+const LRU_WAYS: usize = 8;
+const LRU_DEFAULT_MIB: u64 = 256;
+const LRU_MAX_MIB: u64 = 4096;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CacheSlot {
+    stamp: u64,
+    tag: u64,
+    data: [u8; ROW_BYTES],
+}
+
+const EMPTY_SLOT: CacheSlot = CacheSlot {
+    stamp: 0,
+    tag: 0,
+    data: [0u8; ROW_BYTES],
+};
+
+struct LruInner {
+    sets: Vec<[CacheSlot; LRU_WAYS]>,
+    clock: u64,
+}
+
+/// `(layer_slot, col, row)` → 충돌 없는 64-bit 태그
+/// (layer_slot 2 bits + col 4 bits + row 58 bits).
+#[inline]
+fn lru_pack_tag(layer_slot: usize, col: usize, row: usize) -> u64 {
+    (((layer_slot as u64) & 0x3) << 62)
+        | (((col as u64) & 0xF) << 58)
+        | ((row as u64) & ((1u64 << 58) - 1))
+}
+
+#[inline]
+fn lru_set_index(tag: u64, mask: usize) -> usize {
+    let mut x = tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 32;
+    (x as usize) & mask
+}
+
+struct RowLruCache {
+    inner: Option<Mutex<LruInner>>,
+    mask: usize,
+    sets: usize,
+    mib: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl RowLruCache {
+    fn parse_mib(raw: Option<&str>) -> u64 {
+        match raw.map(str::trim).and_then(|s| s.parse::<u64>().ok()) {
+            Some(0) => 0,
+            Some(v) => v.min(LRU_MAX_MIB),
+            None => LRU_DEFAULT_MIB,
+        }
+    }
+
+    fn from_env() -> Self {
+        let raw = std::env::var("HY41_ENGRAM_LRU_MIB").ok();
+        Self::from_mib(Self::parse_mib(raw.as_deref()))
+    }
+
+    fn from_mib(mib: u64) -> Self {
+        if mib == 0 {
+            return Self::disabled();
+        }
+        let max_entries = (mib * 1024 * 1024) / (ROW_BYTES as u64);
+        let max_sets = max_entries / (LRU_WAYS as u64);
+        if max_sets == 0 {
+            return Self::disabled();
+        }
+        let sets = (1usize << (63 - max_sets.leading_zeros())) as usize;
+        Self::with_sets(sets, mib)
+    }
+
+    fn disabled() -> Self {
+        Self {
+            inner: None,
+            mask: 0,
+            sets: 0,
+            mib: 0,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    fn with_sets(sets: usize, mib: u64) -> Self {
+        let sets = sets.max(1).next_power_of_two();
+        let mut vec: Vec<[CacheSlot; LRU_WAYS]> = Vec::new();
+        if vec.try_reserve_exact(sets).is_err() {
+            eprintln!("[hy41-engram] lru={mib} MiB alloc 실패 — 비활성");
+            return Self::disabled();
+        }
+        vec.resize(sets, [EMPTY_SLOT; LRU_WAYS]);
+        eprintln!(
+            "[hy41-engram] lru={} MiB (sets={}, ways={}, rows={})",
+            mib,
+            sets,
+            LRU_WAYS,
+            sets * LRU_WAYS
+        );
+        Self {
+            inner: Some(Mutex::new(LruInner { sets: vec, clock: 0 })),
+            mask: sets - 1,
+            sets,
+            mib,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// 적중 시 `dst`에 원본 행 바이트를 복사하고 최신으로 갱신한다.
+    fn lookup(&self, tag: u64, dst: &mut [u8; ROW_BYTES]) -> bool {
+        let Some(m) = &self.inner else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let mut guard = m.lock().unwrap();
+        let inner = &mut *guard;
+        let idx = lru_set_index(tag, self.mask);
+        inner.clock = inner.clock.wrapping_add(1);
+        let c = inner.clock.max(1);
+        let set = &mut inner.sets[idx];
+        for slot in set.iter_mut() {
+            if slot.stamp != 0 && slot.tag == tag {
+                slot.stamp = c;
+                dst.copy_from_slice(&slot.data);
+                drop(guard);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        drop(guard);
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// 미스 행을 삽입한다(빈 way 우선, 없으면 최소 stamp = LRU 교체).
+    fn insert(&self, tag: u64, data: &[u8; ROW_BYTES]) {
+        let Some(m) = &self.inner else {
+            return;
+        };
+        let mut guard = m.lock().unwrap();
+        let inner = &mut *guard;
+        let idx = lru_set_index(tag, self.mask);
+        inner.clock = inner.clock.wrapping_add(1);
+        let c = inner.clock.max(1);
+        let set = &mut inner.sets[idx];
+        let mut victim = 0usize;
+        let mut min_stamp = u64::MAX;
+        for (i, slot) in set.iter_mut().enumerate() {
+            if slot.stamp != 0 && slot.tag == tag {
+                slot.stamp = c;
+                slot.data.copy_from_slice(data);
+                return;
+            }
+            if slot.stamp == 0 {
+                victim = i;
+                min_stamp = 0;
+            } else if slot.stamp < min_stamp {
+                min_stamp = slot.stamp;
+                victim = i;
+            }
+        }
+        let slot = &mut set[victim];
+        slot.tag = tag;
+        slot.stamp = c;
+        slot.data.copy_from_slice(data);
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 층별 Engram 상태 + 백그라운드 O_DIRECT 프리페치 + GPU 런타임
 // ---------------------------------------------------------------------------
 
@@ -459,6 +647,7 @@ struct PrefetchShared {
     pad_id: u32,
     image_token_id: Option<u32>,
     host_layers: Vec<EngramHostLayer>,
+    lru: RowLruCache,
     state: Mutex<PrefetchState>,
     req_cv: Condvar,
     done_cv: Condvar,
@@ -470,6 +659,8 @@ fn layer_slot_idx(layer_id: usize) -> Option<usize> {
 
 fn compute_layer_lookup(
     ls: &EngramHostLayer,
+    layer_slot: usize,
+    lru: &RowLruCache,
     pad_id: u32,
     image_token_id: Option<u32>,
     prev_tokens: [Option<u32>; 2],
@@ -525,41 +716,63 @@ fn compute_layer_lookup(
         }
     }
 
-    // 유니크 행 중복 제거 후 NVMe O_DIRECT 병렬 pread (최대 4스레드 — CPU MoE 워커와 경합 최소화)
-    let mut uniq = row_ids.clone();
-    uniq.sort_unstable();
-    uniq.dedup();
-    let n_uniq = uniq.len();
-    let mut uniq_rows = vec![[0u8; ROW_BYTES]; n_uniq];
-    let table = &ls.table;
-    if n_uniq <= 4 {
-        for (idx, &r) in uniq.iter().enumerate() {
-            table.read_row(r, &mut uniq_rows[idx])?;
+    // (layer_slot, col, row) 유니크 태그로 중복 제거 + LRU 선조회
+    let mut uniq_tags: Vec<(u64, usize)> = Vec::with_capacity(m * N_COLS);
+    for t in 0..m {
+        for col in 0..N_COLS {
+            let row = row_ids[t * N_COLS + col];
+            uniq_tags.push((lru_pack_tag(layer_slot, col, row), row));
         }
-    } else {
-        let n_threads = n_uniq.min(4);
-        let chunk = (n_uniq + n_threads - 1) / n_threads;
-        let err_slot = Mutex::new(None::<String>);
-        thread::scope(|s| {
-            for (ci, dst_chunk) in uniq_rows.chunks_mut(chunk).enumerate() {
-                let start = ci * chunk;
-                let ids_chunk = &uniq[start..start + dst_chunk.len()];
-                let err_ref = &err_slot;
-                s.spawn(move || {
-                    for (i, &r) in ids_chunk.iter().enumerate() {
-                        if let Err(e) = table.read_row(r, &mut dst_chunk[i]) {
-                            let mut g = err_ref.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            return;
-                        }
-                    }
-                });
+    }
+    uniq_tags.sort_unstable_by_key(|x| x.0);
+    uniq_tags.dedup_by_key(|x| x.0);
+    let n_uniq = uniq_tags.len();
+    let mut uniq_rows = vec![[0u8; ROW_BYTES]; n_uniq];
+    let mut miss_idx: Vec<usize> = Vec::new();
+    for (i, &(tag, _)) in uniq_tags.iter().enumerate() {
+        if !lru.lookup(tag, &mut uniq_rows[i]) {
+            miss_idx.push(i);
+        }
+    }
+
+    // 미스 행만 NVMe O_DIRECT 병렬 pread (최대 4스레드 — CPU MoE 워커와 경합 최소화)
+    if !miss_idx.is_empty() {
+        let mut miss_rows = vec![[0u8; ROW_BYTES]; miss_idx.len()];
+        let table = &ls.table;
+        if miss_idx.len() <= 4 {
+            for (mi, &ui) in miss_idx.iter().enumerate() {
+                table.read_row(uniq_tags[ui].1, &mut miss_rows[mi])?;
             }
-        });
-        if let Some(e) = err_slot.into_inner().unwrap() {
-            return Err(e);
+        } else {
+            let n_threads = miss_idx.len().min(4);
+            let chunk = (miss_idx.len() + n_threads - 1) / n_threads;
+            let err_slot = Mutex::new(None::<String>);
+            let tags_ref = &uniq_tags;
+            thread::scope(|s| {
+                for (ci, dst_chunk) in miss_rows.chunks_mut(chunk).enumerate() {
+                    let start = ci * chunk;
+                    let idx_chunk = &miss_idx[start..start + dst_chunk.len()];
+                    let err_ref = &err_slot;
+                    s.spawn(move || {
+                        for (i, &ui) in idx_chunk.iter().enumerate() {
+                            if let Err(e) = table.read_row(tags_ref[ui].1, &mut dst_chunk[i]) {
+                                let mut g = err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
+        }
+        for (mi, &ui) in miss_idx.iter().enumerate() {
+            lru.insert(uniq_tags[ui].0, &miss_rows[mi]);
+            uniq_rows[ui].copy_from_slice(&miss_rows[mi]);
         }
     }
 
@@ -568,7 +781,10 @@ fn compute_layer_lookup(
     for t in 0..m {
         for col in 0..N_COLS {
             let r = row_ids[t * N_COLS + col];
-            let ui = uniq.binary_search(&r).unwrap();
+            let tag = lru_pack_tag(layer_slot, col, r);
+            let ui = uniq_tags
+                .binary_search_by_key(&tag, |x| x.0)
+                .map_err(|_| "Engram LRU 유니크 태그 탐색 실패".to_string())?;
             let raw = &uniq_rows[ui];
             let mut vals = [0.0f32; HEAD_DIM];
             let mut sq = 0.0f32;
@@ -764,6 +980,7 @@ impl<'d> Hy41EngramRuntime<'d> {
             pad_id: cfg.pad_id,
             image_token_id: cfg.image_token_id,
             host_layers,
+            lru: RowLruCache::from_env(),
             state: Mutex::new(PrefetchState {
                 gen: 0,
                 shutdown: false,
@@ -794,6 +1011,8 @@ impl<'d> Hy41EngramRuntime<'d> {
                     for (slot, ls) in bg_shared.host_layers.iter().enumerate() {
                         let res = compute_layer_lookup(
                             ls,
+                            slot,
+                            &bg_shared.lru,
                             bg_shared.pad_id,
                             bg_shared.image_token_id,
                             prev_tokens,
@@ -837,6 +1056,17 @@ impl<'d> Hy41EngramRuntime<'d> {
 
     pub fn layer_count(&self) -> usize {
         self.shared.host_layers.len()
+    }
+
+    /// `(lru_hits, lru_misses)` 누적 카운터.
+    pub fn lru_stats(&self) -> (u64, u64) {
+        self.shared.lru.stats()
+    }
+
+    /// LRU 캐시 활성 여부와 `(sets, mib)`.
+    pub fn lru_config(&self) -> (bool, usize, u64) {
+        let l = &self.shared.lru;
+        (l.enabled(), l.sets, l.mib)
     }
 
     /// L0 진입 직전 호출: L1→L11→L21→L31 NVMe O_DIRECT pread + 16헤드 RMSNorm을 백그라운드에서 선행 시작한다.
@@ -903,6 +1133,8 @@ impl<'d> Hy41EngramRuntime<'d> {
                 .flatten();
             compute_layer_lookup(
                 &self.shared.host_layers[slot],
+                slot,
+                &self.shared.lru,
                 self.shared.pad_id,
                 self.shared.image_token_id,
                 [prev2, prev1],
@@ -982,6 +1214,214 @@ impl<'d> Hy41EngramRuntime<'d> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_row(seed: u64) -> [u8; ROW_BYTES] {
+        let mut out = [0u8; ROW_BYTES];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = (seed.wrapping_mul(131) ^ (i as u64)) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn lru_set_associative_lru_eviction() {
+        // 1 set x 8 ways: 9번째 삽입 시 oldest 교체, hit 시 최신 갱신 확인
+        let c = RowLruCache::with_sets(1, 1);
+        assert!(c.enabled());
+        let mut buf = [0u8; ROW_BYTES];
+        for t in 0..8u64 {
+            let d = test_row(t);
+            let tag = lru_pack_tag(0, 0, t as usize);
+            c.insert(tag, &d);
+        }
+        // 모두 적중
+        for t in 0..8u64 {
+            let tag = lru_pack_tag(0, 0, t as usize);
+            assert!(c.lookup(tag, &mut buf), "tag {t} 는 적중해야 함");
+            assert_eq!(buf, test_row(t));
+        }
+        // tag 0을 다시 touch해 최신으로 만들고, 새 tag 8을 삽입하면 tag 1이 LRU로 교체됨
+        let tag0 = lru_pack_tag(0, 0, 0);
+        assert!(c.lookup(tag0, &mut buf));
+        let d8 = test_row(8);
+        c.insert(lru_pack_tag(0, 0, 8), &d8);
+        assert!(c.lookup(tag0, &mut buf), "최근 접근 tag0 유지");
+        assert!(!c.lookup(lru_pack_tag(0, 0, 1), &mut buf), "tag1 교체");
+        assert!(c.lookup(lru_pack_tag(0, 0, 8), &mut buf));
+        // 1 set x 8 ways: 9번째 고유 tag 삽입 → oldest 1개 축출
+        let mut present = 0usize;
+        for t in 0..9u64 {
+            if c.lookup(lru_pack_tag(0, 0, t as usize), &mut buf) {
+                present += 1;
+            }
+        }
+        assert_eq!(present, 8, "8-way 세트는 정확히 8개만 보관");
+        let (hits, misses) = c.stats();
+        assert!(hits > 0 && misses > 0);
+    }
+
+    #[test]
+    fn lru_disabled_when_mib_zero() {
+        let c = RowLruCache::from_mib(0);
+        assert!(!c.enabled());
+        let d = test_row(42);
+        let tag = lru_pack_tag(1, 3, 999);
+        c.insert(tag, &d);
+        let mut buf = [0u8; ROW_BYTES];
+        assert!(!c.lookup(tag, &mut buf), "비활성 캐시는 항상 miss");
+        let (h, m) = c.stats();
+        assert_eq!((h, m), (0, 1));
+        // 환경값 파싱 규칙
+        assert_eq!(RowLruCache::parse_mib(None), 256);
+        assert_eq!(RowLruCache::parse_mib(Some("0")), 0);
+        assert_eq!(RowLruCache::parse_mib(Some("512")), 512);
+        assert_eq!(RowLruCache::parse_mib(Some("99999")), 4096);
+        assert_eq!(RowLruCache::parse_mib(Some("abc")), 256);
+        // 기본 256 MiB는 2의 거듭제곱 sets
+        let def = RowLruCache::from_mib(256);
+        assert!(def.enabled());
+        assert!(def.sets.is_power_of_two());
+        assert!(def.sets * LRU_WAYS * ROW_BYTES <= 256 * 1024 * 1024);
+    }
+
+    /// 실제 NVMe 파일 O_DIRECT 대비 LRU 256 MiB 캐시의 비트 100% 일치 + Hit율/ms 단축 실측
+    /// (GPU 불필요 — CPU + NVMe 만으로 동작, 파일 미존재 환경에서는 skip).
+    #[test]
+    fn lru_nvme_real_file_bit_exact_and_speedup() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = Path::new(&root);
+        let manifest_path = dir.join("fitq_manifest.json");
+        if !manifest_path.is_file() {
+            eprintln!("SKIP: 모델 매니페스트 없음 {manifest_path:?}");
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(&manifest_path).map_err(err)?;
+        let json: serde_json::Value = serde_json::from_str(&raw).map_err(err)?;
+        let manifest = Fitq2Manifest::parse(&json).map_err(err)?;
+        let cfg = Hy41EngramConfig::from_dir(dir)?.ok_or("Hy41 config engram 없음")?;
+        let lid = 1usize;
+        let name = format!("model.layers.{lid}.engram_layer.multi_head_embedding.embedding.weight");
+        let rec = manifest.tensors.get(&name).ok_or("L1 multi_head_embedding 레코드 없음")?;
+        let tensor_key = rec.parts.get("data").ok_or("data part 없음")?;
+        let shard = manifest.shards.get(rec.shard).ok_or("shard 누락")?;
+        let shard_path = dir.join(&shard.file);
+        if !shard_path.is_file() {
+            eprintln!("SKIP: 모델 샤드 없음 {shard_path:?}");
+            return Ok(());
+        }
+        let expected_rows = rec.shape[0] as usize;
+        let table = DirectTableFile::open(&shard_path, tensor_key, expected_rows)?;
+        let primes = *cfg
+            .head_vocab_sizes
+            .get(&lid)
+            .ok_or("L1 primes 누락")?;
+        let mut offsets = [0i64; N_COLS];
+        let mut acc = 0i64;
+        for oi in 0..2 {
+            for hi in 0..8 {
+                let col = oi * 8 + hi;
+                offsets[col] = acc;
+                acc += primes[oi][hi];
+            }
+        }
+        assert_eq!(acc as usize, expected_rows, "L1 primes 합 == 테이블 row 수");
+
+        // 실제 한국어 + 코드 텍스트를 토큰(byte) 열로 사용, 192 토큰 반복 순회
+        let sample = "안녕하세요 반갑습니다 로컬 LLM 개발팀입니다\nfn main() { let x = engram_lookup(123); println!(\"{x}\"); }\n";
+        let base: Vec<u32> = sample.bytes().take(64).map(|b| b as u32).collect();
+        let mut tokens: Vec<u32> = Vec::with_capacity(192);
+        while tokens.len() < 192 {
+            tokens.extend_from_slice(&base);
+        }
+        tokens.truncate(192);
+        let muls = engram_ngram_multipliers(cfg.seed + 10007 * ((lid + 1) as u64), 256);
+
+        // 실제 compute_layer_lookup 과 동일한 해시로 토큰당 (col, row) 16개 산출
+        let rows_for_tok = |t: usize| -> Vec<(usize, usize)> {
+            let c0 = tokens[t] as i64;
+            let c1 = if t >= 1 { tokens[t - 1] as i64 } else { 0 };
+            let c2 = if t >= 2 { tokens[t - 2] as i64 } else { 0 };
+            let p0 = c0.wrapping_mul(muls[0]);
+            let p1 = c1.wrapping_mul(muls[1]);
+            let p2 = c2.wrapping_mul(muls[2]);
+            let h2 = p0 ^ p1;
+            let h3 = h2 ^ p2;
+            let mut out = Vec::with_capacity(N_COLS);
+            for col in 0..N_COLS {
+                let oi = col / 8;
+                let hi = col % 8;
+                let h = if oi == 0 { h2 } else { h3 };
+                let row = (h.rem_euclid(primes[oi][hi]) + offsets[col]) as usize;
+                out.push((col, row));
+            }
+            out
+        };
+
+        // ① 베이스라인: 매 행 O_DIRECT pread (캐시 없음)
+        let mut base_rows: Vec<[u8; ROW_BYTES]> = Vec::with_capacity(tokens.len() * N_COLS);
+        let t0 = std::time::Instant::now();
+        for t in 0..tokens.len() {
+            for (_, row) in rows_for_tok(t) {
+                let mut dst = [0u8; ROW_BYTES];
+                table.read_row(row, &mut dst)?;
+                base_rows.push(dst);
+            }
+        }
+        let base_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // ② LRU 256 MiB: 1회차(콜드 스타트) + 2회차(반복 조회)
+        let cache = RowLruCache::from_mib(256);
+        assert!(cache.enabled());
+        let run_pass = |dst_all: &mut Vec<[u8; ROW_BYTES]>| -> Result<f64> {
+            dst_all.clear();
+            let start = std::time::Instant::now();
+            for t in 0..tokens.len() {
+                for (col, row) in rows_for_tok(t) {
+                    let tag = lru_pack_tag(0, col, row);
+                    let mut buf = [0u8; ROW_BYTES];
+                    if !cache.lookup(tag, &mut buf) {
+                        table.read_row(row, &mut buf)?;
+                        cache.insert(tag, &buf);
+                    }
+                    dst_all.push(buf);
+                }
+            }
+            Ok(start.elapsed().as_secs_f64() * 1e3)
+        };
+        let mut pass1_rows = Vec::new();
+        let ms1 = run_pass(&mut pass1_rows)?;
+        let (h1, m1) = cache.stats();
+        let mut pass2_rows = Vec::new();
+        let ms2 = run_pass(&mut pass2_rows)?;
+        let (h2, m2) = cache.stats();
+        assert_eq!(pass1_rows, base_rows, "1회차 LRU 결과가 O_DIRECT 원본과 비트 100% 일치해야 함");
+        assert_eq!(pass2_rows, base_rows, "2회차 LRU 결과가 O_DIRECT 원본과 비트 100% 일치해야 함");
+        let n = tokens.len();
+        let p1_hit_rate = 100.0 * h1 as f64 / (h1 + m1).max(1) as f64;
+        let p2_hits = h2 - h1;
+        let p2_misses = m2 - m1;
+        let p2_hit_rate = 100.0 * p2_hits as f64 / (p2_hits + p2_misses).max(1) as f64;
+        assert_eq!(p2_misses, 0, "2회차는 추가 NVMe 미스 0");
+        assert!(p2_hit_rate == 100.0, "2회차 hit 100% 기대: {p2_hit_rate}");
+        assert!(ms2 < base_ms, "캐시 2회차가 베이스라인보다 빨라야 함");
+        eprintln!(
+            "[lru_real] rows={} baseline={:.3}ms ({:.4}ms/tok) pass1={:.3}ms ({:.4}ms/tok) hit={:.2}% misses={} pass2={:.3}ms ({:.4}ms/tok) hit={:.2}% speedup={:.1}x",
+            n * N_COLS,
+            base_ms,
+            base_ms / n as f64,
+            ms1,
+            ms1 / n as f64,
+            p1_hit_rate,
+            m1,
+            ms2,
+            ms2 / n as f64,
+            p2_hit_rate,
+            base_ms / ms2.max(1e-9)
+        );
+        let _ = (h2, m2);
+        Ok(())
+    }
 
     #[test]
     fn numpy_pcg64_multipliers_exact_match() {
