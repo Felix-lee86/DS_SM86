@@ -1203,6 +1203,211 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
     }
 }
 
+/// 대배치 프리필 희소 토큰 전문가 잡: 관여 토큰 행(전역 인덱스)과 행별 라우터 가중치.
+pub struct SparseExpertJob {
+    pub gate_up: Hy41Avx2Tensor,
+    pub down: Hy41Avx2Tensor,
+    pub rows: Vec<u32>,
+    pub w: Vec<f32>,
+}
+
+/// 토큰 1행의 A8 입력 포인터(`x[1536]` i8, `scale[12]` f32, `sum[12]` i32).
+#[derive(Clone, Copy)]
+pub struct A8Row {
+    pub x: *const i8,
+    pub sc: *const f32,
+    pub su: *const i32,
+}
+unsafe impl Send for A8Row {}
+unsafe impl Sync for A8Row {}
+
+#[derive(Clone, Copy)]
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+impl<T> SendPtr<T> {
+    /// # Safety
+    /// 호출자가 구간 비중첩·유효성을 보장한다.
+    unsafe fn at(self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+}
+
+/// 희소 러너 재사용 스크래치(층마다 재할당 방지).
+#[derive(Default)]
+pub struct SparseScratch {
+    xg: Vec<i8>,
+    scg: Vec<f32>,
+    sug: Vec<i32>,
+    a_dn: Vec<i8>,
+    sc_dn: Vec<f32>,
+    su_dn: Vec<i32>,
+    part: Vec<f32>,
+    csr_off: Vec<u32>,
+    csr: Vec<u32>,
+}
+
+fn grow<T: Copy + Default>(v: &mut Vec<T>, n: usize) {
+    if v.len() < n {
+        v.resize(n, T::default());
+    }
+}
+
+/// 전문가 가중치 1회 로드 희소 실행: 작업 단위 = (전문가, 128-블록). 블록 가중치 슬라이스
+/// (gate/up 2×128행, down 128행)를 캐시에 둔 채 전문가의 관여 토큰 전체를 16행 타일로 연속 처리한다.
+/// 단계: ⓪ A8 행 압축 → ① gate_up·SwiGLU·A8 → ② down·가중 → ③ 토큰별 합산(전문가 순서 고정, 결정론).
+/// `y`는 `[rows.len(), 1536]` FP32로 전부 덮어쓴다(관여 없는 토큰은 0).
+/// # Safety
+/// `rows`의 포인터(잡이 참조하는 행)와 텐서 포인터는 반환까지 유효해야 한다.
+pub unsafe fn run_sparse_tokens(
+    scr: &mut SparseScratch,
+    threads: usize,
+    jobs: &[SparseExpertJob],
+    rows: &[A8Row],
+    y: &mut [f32],
+) -> Result<(), String> {
+    const K: usize = HY41_INTER;
+    const B: usize = HY41_A8_BLOCKS;
+    let nt = rows.len();
+    if y.len() != nt * K {
+        return Err(format!("run_sparse_tokens: y 길이 {} != {}", y.len(), nt * K));
+    }
+    let mut off = Vec::with_capacity(jobs.len() + 1);
+    off.push(0usize);
+    for (i, j) in jobs.iter().enumerate() {
+        j.gate_up.validate(&format!("sparse[{i}].gate_up"))?;
+        j.down.validate(&format!("sparse[{i}].down"))?;
+        if j.gate_up.n as usize != HY41_HIDDEN || j.gate_up.k as usize != K || j.down.n as usize != K || j.down.k as usize != K {
+            return Err(format!("run_sparse_tokens: sparse[{i}] shape 오류"));
+        }
+        if j.rows.len() != j.w.len() || j.rows.iter().any(|&r| r as usize >= nt) {
+            return Err(format!("run_sparse_tokens: sparse[{i}] 행 범위 오류"));
+        }
+        off.push(off[i] + j.rows.len());
+    }
+    let total = off[jobs.len()];
+    if total == 0 {
+        y.fill(0.0);
+        return Ok(());
+    }
+    grow(&mut scr.xg, total * K);
+    grow(&mut scr.scg, total * B);
+    grow(&mut scr.sug, total * B);
+    grow(&mut scr.a_dn, total * K);
+    grow(&mut scr.sc_dn, total * B);
+    grow(&mut scr.su_dn, total * B);
+    grow(&mut scr.part, total * K);
+    // 토큰 → 압축 행 목록(CSR, 전문가 순서 = 합산 순서).
+    scr.csr_off.clear();
+    scr.csr_off.resize(nt + 1, 0);
+    for j in jobs {
+        for &r in &j.rows {
+            scr.csr_off[r as usize + 1] += 1;
+        }
+    }
+    for t in 0..nt {
+        scr.csr_off[t + 1] += scr.csr_off[t];
+    }
+    scr.csr.clear();
+    scr.csr.resize(total, 0);
+    let mut fill: Vec<u32> = scr.csr_off[..nt].to_vec();
+    for (ji, j) in jobs.iter().enumerate() {
+        for (i, &r) in j.rows.iter().enumerate() {
+            scr.csr[fill[r as usize] as usize] = (off[ji] + i) as u32;
+            fill[r as usize] += 1;
+        }
+    }
+    let (xg, scg, sug) = (SendPtr(scr.xg.as_mut_ptr()), SendPtr(scr.scg.as_mut_ptr()), SendPtr(scr.sug.as_mut_ptr()));
+    let (a_dn, sc_dn, su_dn) = (SendPtr(scr.a_dn.as_mut_ptr()), SendPtr(scr.sc_dn.as_mut_ptr()), SendPtr(scr.su_dn.as_mut_ptr()));
+    let part = SendPtr(scr.part.as_mut_ptr());
+    let yp = SendPtr(y.as_mut_ptr());
+    let (csr_off, csr) = (&scr.csr_off, &scr.csr);
+    let off = &off;
+    let n = threads.clamp(1, 64);
+    let next = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    let bar = std::sync::Barrier::new(n);
+    let tasks12 = jobs.len() * B;
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            let (next, bar) = (&next, &bar);
+            s.spawn(move || unsafe {
+                // ⓪ A8 행 압축(전문가 단위).
+                loop {
+                    let ji = next[0].fetch_add(1, Ordering::Relaxed);
+                    if ji >= jobs.len() {
+                        break;
+                    }
+                    for (i, &r) in jobs[ji].rows.iter().enumerate() {
+                        let (src, d) = (rows[r as usize], off[ji] + i);
+                        std::ptr::copy_nonoverlapping(src.x, xg.at(d * K), K);
+                        std::ptr::copy_nonoverlapping(src.sc, scg.at(d * B), B);
+                        std::ptr::copy_nonoverlapping(src.su, sug.at(d * B), B);
+                    }
+                }
+                bar.wait();
+                // ① gate_up → SwiGLU → A8 (전문가×블록, 토큰 16행 타일 연속).
+                loop {
+                    let t = next[1].fetch_add(1, Ordering::Relaxed);
+                    if t >= tasks12 {
+                        break;
+                    }
+                    let (ji, blk) = (t / B, (t % B) as i32);
+                    let j = &jobs[ji];
+                    let mut s0 = 0usize;
+                    while s0 < j.rows.len() {
+                        let mt = (j.rows.len() - s0).min(HY41_MAX_M);
+                        let d = off[ji] + s0;
+                        hy41_avx2_run_expert_stage1_blk(
+                            &j.gate_up, &j.down, xg.at(d * K), scg.at(d * B), sug.at(d * B),
+                            mt as i32, blk, a_dn.at(d * K), sc_dn.at(d * B), su_dn.at(d * B),
+                        );
+                        s0 += mt;
+                    }
+                }
+                bar.wait();
+                // ② down → 가중 출력.
+                loop {
+                    let t = next[2].fetch_add(1, Ordering::Relaxed);
+                    if t >= tasks12 {
+                        break;
+                    }
+                    let (ji, blk) = (t / B, (t % B) as i32);
+                    let j = &jobs[ji];
+                    let mut s0 = 0usize;
+                    while s0 < j.rows.len() {
+                        let mt = (j.rows.len() - s0).min(HY41_MAX_M);
+                        let d = off[ji] + s0;
+                        hy41_avx2_run_expert_stage2_blk(
+                            &j.down, a_dn.at(d * K), sc_dn.at(d * B), su_dn.at(d * B),
+                            mt as i32, j.w.as_ptr().add(s0), blk, part.at(d * K),
+                        );
+                        s0 += mt;
+                    }
+                }
+                bar.wait();
+                // ③ 토큰별 합산(8토큰 단위).
+                loop {
+                    let t0 = next[3].fetch_add(8, Ordering::Relaxed);
+                    if t0 >= nt {
+                        break;
+                    }
+                    for t in t0..(t0 + 8).min(nt) {
+                        let dst = std::slice::from_raw_parts_mut(yp.at(t * K), K);
+                        dst.fill(0.0);
+                        for &r in &csr[csr_off[t] as usize..csr_off[t + 1] as usize] {
+                            let src = std::slice::from_raw_parts(part.at(r as usize * K).cast_const(), K);
+                            for (a, b) in dst.iter_mut().zip(src) {
+                                *a += b;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,6 +1643,78 @@ mod tests {
             jobs.push(ColdExpertJob::new(gu, dn).with_weights(&w));
         }
         (bufs, jobs)
+    }
+
+    /// 게이트: 희소 토큰 러너(전문가×블록, 16행 타일, 토큰 40개) == 토큰별 단일 실행 합산(전문가 순) 비트 일치.
+    #[test]
+    fn sparse_tokens_match_per_token_bit_exact() {
+        if !avx2_available() {
+            return;
+        }
+        let mut rng: u64 = 0x5eed_0bad_cafe_f00d;
+        let mut next_u32 = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let nt = 40usize;
+        let mut x = vec![0i8; nt * HY41_INTER];
+        for v in &mut x {
+            *v = ((next_u32() % 251) as i32 - 125) as i8;
+        }
+        let mut sc = vec![0f32; nt * HY41_A8_BLOCKS];
+        let mut sm = vec![0i32; nt * HY41_A8_BLOCKS];
+        for t in 0..nt {
+            for b in 0..HY41_A8_BLOCKS {
+                sc[t * HY41_A8_BLOCKS + b] = 0.01 + 0.001 * ((t + b) % 9) as f32;
+                let base = t * HY41_INTER + b * 128;
+                sm[t * HY41_A8_BLOCKS + b] = x[base..base + 128].iter().map(|&v| v as i32).sum();
+            }
+        }
+        let (_bufs, cold) = make_jobs(5, 1, &mut next_u32);
+        let jobs: Vec<SparseExpertJob> = cold
+            .iter()
+            .enumerate()
+            .map(|(e, c)| {
+                let rows: Vec<u32> = (0..nt as u32).filter(|&t| (t as usize * 7 + e) % 3 != 0).collect();
+                let w = rows.iter().map(|&t| 0.05 + 0.001 * t as f32).collect();
+                SparseExpertJob { gate_up: c.gate_up, down: c.down, rows, w }
+            })
+            .collect();
+        let mut y_ref = vec![0f32; nt * HY41_INTER];
+        let mut y_one = vec![0f32; HY41_INTER];
+        let mut scratch = vec![0u8; scratch_bytes(1)];
+        for j in &jobs {
+            for (&t, &w) in j.rows.iter().zip(&j.w) {
+                let t = t as usize;
+                let (xr, br) = (t * HY41_INTER..(t + 1) * HY41_INTER, t * HY41_A8_BLOCKS..(t + 1) * HY41_A8_BLOCKS);
+                unsafe {
+                    run_expert_batch(
+                        &j.gate_up, &j.down, &x[xr.clone()], &sc[br.clone()], &sm[br], 1, &[w], &mut y_one,
+                        &mut scratch,
+                    )
+                }
+                .unwrap();
+                for (d, s) in y_ref[xr].iter_mut().zip(&y_one) {
+                    *d += *s;
+                }
+            }
+        }
+        let rows: Vec<A8Row> = (0..nt)
+            .map(|t| A8Row {
+                x: x[t * HY41_INTER..].as_ptr(),
+                sc: sc[t * HY41_A8_BLOCKS..].as_ptr(),
+                su: sm[t * HY41_A8_BLOCKS..].as_ptr(),
+            })
+            .collect();
+        let mut scr = SparseScratch::default();
+        for threads in [1usize, 7] {
+            let mut y = vec![1f32; nt * HY41_INTER];
+            unsafe { run_sparse_tokens(&mut scr, threads, &jobs, &rows, &mut y) }.unwrap();
+            let bad = y_ref.iter().zip(&y).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(bad, 0, "threads={threads}: 비트 불일치 {bad}개");
+        }
     }
 
     /// 게이트: 단일 스레드 기준 vs 12스레드 풀(행 분할 n<12 / 전문가 단위) 비트 일치.

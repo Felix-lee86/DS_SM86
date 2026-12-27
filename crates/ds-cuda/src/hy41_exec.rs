@@ -1401,6 +1401,39 @@ struct PrefillState<'d> {
     post: DeviceBuf<'d>,
     shared: DeviceBuf<'d>,
     a8: DeviceBuf<'d>,
+    /// 그룹별 라우팅 D2H 착지 핀 버퍼(층당 1회 동기화).
+    pin: PinnedBuf<'d>,
+}
+
+/// `m`행 라우팅 D2H 바이트(ids·weights `[m,16]` + A8 `[m,1536]` + scale·sum `[m,12]`).
+const fn route_bytes(m: usize) -> usize {
+    m * (16 * 4 * 2 + HY41_INTER + HY41_A8_BLOCKS * 8)
+}
+
+/// 핀 버퍼에 착지한 라우팅 바이트(`route_bytes(m)`)를 [`MoeRoute`]로 해석한다.
+fn decode_route(raw: &[u8], m: usize, layer: usize) -> Result<MoeRoute> {
+    let nblk = m * HY41_A8_BLOCKS;
+    let (ids_raw, rest) = raw.split_at(m * 16 * 4);
+    let (w_raw, rest) = rest.split_at(m * 16 * 4);
+    let (a_raw, rest) = rest.split_at(m * HY41_INTER);
+    let (sc_raw, su_raw) = rest.split_at(nblk * 4);
+    let ids: Vec<u32> = ids_raw
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    if ids.iter().any(|&id| id as usize >= HY41_NUM_EXPERTS) {
+        return Err(format!("Hy41 L{layer} 라우터 ID 범위 오류"));
+    }
+    Ok(MoeRoute {
+        ids,
+        weights: fp32(w_raw),
+        x: a_raw.iter().map(|&b| b as i8).collect(),
+        scales: fp32(sc_raw),
+        sums: su_raw[..nblk * 4]
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
+    })
 }
 
 /// `HY41_PREFILL_CHUNK`(기본 512, 16..=1024, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
@@ -1656,7 +1689,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             a8_scale_off: scale_off,
             a8_sum_off: sum_off,
             route_pin: driver
-                .mem_host_alloc(ROWS * (16 * 4 * 2 + HY41_INTER + HY41_A8_BLOCKS * 8))
+                .mem_host_alloc(route_bytes(ROWS))
                 .map_err(err)?,
             sign_in_dev,
             kv_init_s,
@@ -2128,6 +2161,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             post: mem(groups * ROWS * 4 * 4)?,
             shared: mem(groups * ROWS * D * 4)?,
             a8: mem(groups * self.a8_scratch.len())?,
+            pin: self.driver.mem_host_alloc(groups * route_bytes(ROWS)).map_err(err)?,
         });
         Ok(())
     }
@@ -2207,7 +2241,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 }
                 self.exec.run_attn_block(layer, start + o, m)?;
                 if moe {
-                    routes.push(self.moe_route(layer, m)?);
+                    self.moe_route_issue(layer, m, Some(g * route_bytes(ROWS)))?;
                     self.pf_move(g, m, &[0, 1, 2], true)?;
                     let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
                     self.driver
@@ -2224,6 +2258,15 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 }
             }
             self.exec.stream().synchronize().map_err(err)?;
+            if moe {
+                for &(o, m) in &spans {
+                    let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+                    let off = (o / ROWS) * route_bytes(ROWS);
+                    let r = decode_route(&pf.pin.as_slice()[off..off + route_bytes(m)], m, layer)?;
+                    self.count_route(layer, &r.ids, m);
+                    routes.push(r);
+                }
+            }
             t_a += t0.elapsed().as_secs_f64();
             if !moe {
                 continue;
@@ -2377,6 +2420,18 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
 
     /// MoE 층 전반부: iHC pre → 라우터 down/게이트 → Top-16 → 공유 전문가 → A8 양자화 → 호스트 디코드.
     fn moe_route(&mut self, layer: usize, m: usize) -> Result<MoeRoute> {
+        self.moe_route_issue(layer, m, None)?;
+        self.exec.k.st.synchronize().map_err(err)?;
+        let t = Instant::now();
+        let r = decode_route(&self.route_pin.as_slice()[..route_bytes(m)], m, layer)?;
+        self.count_route(layer, &r.ids, m);
+        self.exec.profile.borrow_mut().routed_hybrid_moe_ms += t.elapsed().as_secs_f64() * 1e3;
+        Ok(r)
+    }
+
+    /// 라우팅 결과 D2H를 비동기 발행만 한다(동기화 없음). `pf_off=None`: 디코드용 `route_pin`,
+    /// `Some(o)`: 프리필 핀 버퍼 오프셋 `o`(층 끝 1회 동기화 후 [`decode_route`]).
+    fn moe_route_issue(&mut self, layer: usize, m: usize, pf_off: Option<usize>) -> Result<()> {
         let core = self.exec.w;
         let l = core.layers.get(layer).ok_or("Hy41 층 범위 오류")?;
         let Hy41LayerMlp::Moe(w) = &l.mlp else {
@@ -2449,11 +2504,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             128,
         )?;
         let nblk = m * HY41_A8_BLOCKS;
-        let (ids_raw, rest) = self.route_pin.as_mut_slice().split_at_mut(m * 16 * 4);
+        let buf: &mut [u8] = match pf_off {
+            None => &mut self.route_pin.as_mut_slice()[..route_bytes(m)],
+            Some(o) => &mut self.pf.as_mut().ok_or("프리필 상태 미할당")?.pin.as_mut_slice()[o..o + route_bytes(m)],
+        };
+        let (ids_raw, rest) = buf.split_at_mut(m * 16 * 4);
         let (w_raw, rest) = rest.split_at_mut(m * 16 * 4);
         let (a_raw, rest) = rest.split_at_mut(m * HY41_INTER);
-        let (sc_raw, rest) = rest.split_at_mut(nblk * 4);
-        let su_raw = &mut rest[..nblk * 4];
+        let (sc_raw, su_raw) = rest.split_at_mut(nblk * 4);
         for (dst, src) in [
             (&mut *ids_raw, e.ids.as_raw()),
             (&mut *w_raw, e.weights.as_raw()),
@@ -2465,38 +2523,20 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 .memcpy_d2h_async_at(dst, src, e.stream())
                 .map_err(err)?;
         }
-        e.k.st.synchronize().map_err(err)?;
+        e.profile.borrow_mut().routed_hybrid_moe_ms += t_moe.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
 
-        let ids: Vec<u32> = ids_raw
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        if ids.iter().any(|&id| id as usize >= HY41_NUM_EXPERTS) {
-            return Err(format!("Hy41 L{layer} 라우터 ID 범위 오류"));
-        }
+    /// 라우팅 빈도 집계(진단).
+    fn count_route(&mut self, layer: usize, ids: &[u32], m: usize) {
         if let Some(layer_cnts) = self.routing_counts.get_mut(layer - 1) {
-            for &id in &ids {
+            for &id in ids {
                 layer_cnts[id as usize] += 1;
             }
             if layer == 1 {
                 self.routing_tokens += m as u64;
             }
         }
-        let weights = fp32(w_raw);
-        let x_i8: Vec<i8> = a_raw.iter().map(|&b| b as i8).collect();
-        let scales = fp32(sc_raw);
-        let sums: Vec<i32> = su_raw
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        e.profile.borrow_mut().routed_hybrid_moe_ms += t_moe.elapsed().as_secs_f64() * 1e3;
-        Ok(MoeRoute {
-            ids,
-            weights,
-            x: x_i8,
-            scales,
-            sums,
-        })
     }
 
     fn run_moe_layer(&mut self, layer: usize, m: usize) -> Result<()> {
