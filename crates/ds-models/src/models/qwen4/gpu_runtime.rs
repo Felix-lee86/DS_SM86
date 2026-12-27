@@ -396,7 +396,9 @@ impl Qwen4GpuRuntime {
             exec.set_taps(true);
         }
         // M=4096 스크래치가 상호 배타 별칭으로 ~1.35 GiB로 절감되어 512K INT8에서도 기본 M=4096을 23 GiB 안에 수용한다.
-        let default_chunk_m = if kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
+        let default_chunk_m = if free_mib.is_some_and(|f| f < 13_000) {
+            512
+        } else if kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
             2048
         } else {
             4096
@@ -1803,11 +1805,18 @@ fn sparse_from_topk(
     filtered_probs_sparse(&row.cands, cfg, total)
 }
 
-// 10개 전역 어텐션층의 K/V, 2×16 FP32 스케일, QSA 4토큰당 128 FP16 블록 키.
+// 10개 전역 어텐션층의 K/V, 2×16 FP16 스케일, QSA 4토큰당 128 FP16 블록 키.
 // 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
 fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
-    let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 128 + 64);
-    let reserve = if free_mib >= 21500 && !fp16 { 3200 } else { 2400 };
+    let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 64 + 64);
+    let reserve = if !fp16 && free_mib >= 21_500 {
+        3_200
+    } else if !fp16 && free_mib < 13_000 {
+        // M=512에서 드래프터·그래프 포함 실측 약 1,320 MiB에 여유 30 MiB를 둔다.
+        1_350
+    } else {
+        2_400
+    };
     let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
     let cap = [1048576, 524288, 262144, 131072, 65536, 32768, 16384]
         .into_iter()
@@ -1855,6 +1864,17 @@ pub fn qwen4_ctx_from(requested_max_context: usize) -> usize {
 #[cfg(test)]
 mod auto_ctx_tests {
     use super::*;
+
+    #[test]
+    fn fitq2_12gb_auto_ctx() {
+        // 256K INT8 KV + 스케일 + QSA = 2,880 MiB. 경계에서 한 바이트라도 부족하면 하향한다.
+        let weights = 7_540 << 20;
+        assert_eq!(fitq2_ctx(11_776, weights, 524_288, false), 262_144);
+        let limit = (11_776 - 1_350 - 2_880) << 20;
+        assert_eq!(fitq2_ctx(11_776, limit, 524_288, false), 262_144);
+        assert_eq!(fitq2_ctx(11_776, limit + 1, 524_288, false), 131_072);
+        assert_eq!(fitq2_ctx(11_776, weights, 524_288, true), 65_536);
+    }
 
     #[test]
     fn auto_ctx_scales_by_free_vram_and_kv_dtype() {
@@ -1966,7 +1986,7 @@ mod fitq2_tests {
 
     #[test]
     fn fitq2_auto_budget() {
-        for (mib, weight, expected) in [(11776, 7540, 131072), (16384, 11000, 131072), (24000, 7540, 1048576)] {
+        for (mib, weight, expected) in [(16384, 11000, 262144), (24000, 7540, 1048576)] {
             assert_eq!(fitq2_ctx(mib, weight << 20, 1048576, false), expected);
         }
         assert_eq!(fitq2_ctx(11776, 7540 << 20, 4096, false), 4096);

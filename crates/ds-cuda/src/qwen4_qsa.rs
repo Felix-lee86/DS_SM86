@@ -5,7 +5,7 @@
 //! 쓰므로 둘의 선택·어텐션 연산 순서가 동일하다(AR == 검증창 비트 일치 유지). `max_ctx ≤ 2051`이면 비활성(기존 dense 경로 그대로).
 
 use crate::driver::{CudaDriver, DeviceBuf};
-use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec, KV_TOK_BYTES};
+use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec, KV_SCALE_BYTES, KV_TOK_BYTES};
 use crate::qwen4_verify::MM;
 use crate::qwen4_weights::Qwen4FullAttn;
 
@@ -160,7 +160,7 @@ impl<'d> Qwen4Exec<'d> {
                 qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
         } else {
-            let so = (ai * ctx * 2 * 8 * 4) as u64;
+            let so = (ai * ctx * KV_SCALE_BYTES) as u64;
             let (ks, vs) = (self.b.ks + so, self.b.vs + so);
             let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
             unsafe {

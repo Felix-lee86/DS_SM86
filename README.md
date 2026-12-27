@@ -6,19 +6,19 @@
 - **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**17 cubin / 500+함수 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
 - OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `fitq_manifest.json` / `model.fitq` 자동 포맷·모델 분기.
 
-### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.0.0` FITQ 2.0)
+### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.0.1` FITQ 2.0)
 
 | 구분 | 모델 (HuggingFace 공개) | 가중치 / 총 VRAM | 컨텍스트 | 특징 |
 |---|---|---|---|---|
-| `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, KL `0.0117`, `fq6` Zero-VRAM 비전, `lmhead_svd512` 동봉 |
-| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.86~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.3` / Spec `462.9 tok/s`, 16K PF `7.18K`, Zero-VRAM 비전, QSA |
+| `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, 부팅 `6.79s`(Lazy 비전), Spec `27.15ms` / `523 tok/s`, KL `0.0117` |
+| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.77~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.1` / Spec `478.5 tok/s`, 16K PF `7.16K`, Zero-VRAM 비전, QSA |
 | `16GB 확장 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.96 GiB` | `1M` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, 기본 1M · SVD+비전 ON |
-| `12GB 확장 (MoE · 128K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 10.53 GiB` | `128K` (`INT8 KV`) | 12GB 단일 카드 35B MoE + 비전(`+0 B`) + AR `155.8` / Spec `AR==Spec 4/4` |
+| `12GB 확장 (MoE · 256K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 11.46 GiB` | **`256K` 자동** (`INT8 KV`) | 12GB 단일 카드 35B MoE + `256K` + 비전(`+0 B`) + AR `155.2` / Spec `472.4` (`AR==Spec 4/4`) |
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
 운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.0.0.md`](docs/RELEASE_QA_v3.0.0.md)를 참고하세요.
 
-**현재 버전:** [`v3.0.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.0.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v3.0.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.0.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
 
 ---
 
@@ -58,6 +58,11 @@
 
 - **Hard 장문**: Muse `3.8bpw` (`130,816` tok, 3/3) Decode **`136.15 tok/s`** · Qwen4 `3.75bpw` (`130,816` tok) Decode **`180.7 tok/s`** / Prefill **`6,798 tok/s`** · Qwen4 `1.75bpw` (`110,000` tok) Decode **`229.8 tok/s`** / Prefill **`6,562 tok/s`**.
 - **Muse `3.8bpw` 16GB 확장 티어 실측 (기본 `1M`, `DS_MAX_CONTEXT` 미지정)** (`DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_KV_RESIDENT=65536`): `ctx=1,048,576`, VRAM **`14.96 GiB`**, `draft_svd: true`, `vision: true`, 16K PF **`2,312 tok/s`**, Spec **`29.4 ms`** (`ko 58.9` / `py 283.6` / `math 144.8` / `en 114.0 tok/s`), `512×512` 비전 `1.14~1.24 s` (`+0 B`) PASS *(호스트 RAM이 부족한 특수 환경에서만 `DS_MAX_CONTEXT`로 축소)*.
+
+### v3.0.1 패치 요약 (2026-12-27)
+
+- **Qwen4 12GB `256K` 자동 승격 (`ks`/`vs` FP16 + 자동 `chunk_m=512`)**: `Qwen4 1.75bpw` 12GB 예산(`DS_VRAM_BUDGET_MIB=11776`, `DS_QWEN4_CTX` 미지정)에서 자동으로 **`256K (262,144)`** 컨텍스트를 확보(요청 후 VRAM **`11.46 GiB`**, AR `155.2` / Spec `472.4 tok/s`, 16K PF `4,510`, `AR==Spec 4/4`, 비전 `+0 B`)하며, 24GB `3.75bpw`도 `20.77 GiB`로 `-160 MiB` 절감(회귀 0).
+- **Muse FITQ 2.0 그룹 융합 · 1-웨이브 `CTAS=136` · 1-Pass `lm_head` argmax · 비전 지연 로딩 · `SVD=0` 폴백 고속화**: 텍스트 전용 부팅(워밍업 포함) **`17 s → 6.79 s`**(첫 이미지 `10.46 s`, 2회차 **`0.88 s · +0 B`**), Spec round **`28.6 → 27.15~27.76 ms`**, AR **`46.67 tok/s`**, `SpeedBench seed=17 ThinkON` **`mean 463.3 · med 490.1 · peak 523 tok/s`** (`prose 523 · reasoning 521 · code 519 · literature 490 · pattern 489 · json 439 · random 439 · math 287`), `SVD=0` 폴백 `35.4 → 30.76 ms`, `AR == Spec 4/4`, 비전 로그 `vision_image_tokens` 명확화.
 
 ### v2.2.1 패치 요약
 

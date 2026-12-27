@@ -13,10 +13,11 @@ use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PLE_DIM, VOCAB,
+    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PLE_DIM, VOCAB,
     WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
+use crate::qwen4_vision::VisionScratchPool;
 use crate::qwen4_qsa::{QSA_DENSE_MAX, QSA_IKC_RING, QWEN4_QSA_STEM};
 use crate::qwen4_verify::TAP_LAYERS;
 use crate::qwen4_weights::{ExpertSet, GpuExact, GpuLinear, LinearKind, Qwen4Layer, Qwen4Mixer};
@@ -136,6 +137,7 @@ pub struct ChunkPrefill<'e, 'd> {
     qk: KMod<'d>,
     m: usize,
     b: CBufs,
+    vision_pool: VisionScratchPool,
     _keep: Vec<DeviceBuf<'d>>,
     pinned: RefCell<Vec<PinnedBuf<'d>>>,
     pin_ev: Vec<CudaEvent<'d>>,
@@ -217,13 +219,31 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let pf = KMod::load(drv, QWEN4_PREFILL_STEM)?;
         let qk = KMod::load(drv, QWEN4_QSA_STEM)?;
         let mut keep: Vec<DeviceBuf<'d>> = Vec::new();
-        // FP16 KV에서는 INT8 KV 스케일 배열(ks/vs, 층당 ctx·64 B)이 쓰이지 않으므로 청크 스크래치를 그 영역에 얹어 VRAM을 아낀다.
+        // FP16 KV에서는 INT8 KV 스케일 배열(ks/vs, 층당 ctx·32 B)이 쓰이지 않으므로 청크 스크래치를 그 영역에 얹어 VRAM을 아낀다.
         // INT8 KV에서는 ks/vs가 실제 KV 스케일 버퍼이므로 절대 별칭하지 않고 전용 할당을 사용한다.
         let na = ex.attn_index.iter().flatten().count();
         let mut pool: Vec<(u64, usize)> = if ex.cfg.kv_fp16 {
-            vec![(ex.b.ks, na * ex.cfg.max_ctx * 64), (ex.b.vs, na * ex.cfg.max_ctx * 64)]
+            let bytes = na * ex.cfg.max_ctx * KV_SCALE_BYTES;
+            vec![(ex.b.ks, bytes), (ex.b.vs, bytes)]
         } else {
             Vec::new()
+        };
+        // M=512에서 qc와 gate_rot은 각각 32/16 MiB라 512² 비전에 부족하다.
+        // 비전 인코딩이 끝난 뒤 프리필하므로 같은 연속 영역을 아래 청크 할당에 전부 재사용한다.
+        let small_vision = if use_cublas && (512..2048).contains(&m) {
+            let act_bytes = 48 << 20;
+            let w_bytes = 64 << 20;
+            let bytes = act_bytes + w_bytes;
+            let base = if let Some(&(ptr, _)) = pool.iter().find(|r| r.1 >= bytes) {
+                ptr
+            } else {
+                let ptr = dev_alloc(drv, &mut keep, bytes)?;
+                pool.insert(0, (ptr, bytes));
+                ptr
+            };
+            Some(VisionScratchPool { act_ptr: base, act_bytes, w_ptr: base + act_bytes as u64, w_bytes })
+        } else {
+            None
         };
         let mut a = |bytes: usize| -> Result<u64, String> {
             let need = (bytes.max(16) + 255) & !255usize;
@@ -340,6 +360,12 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             pf,
             qk,
             m,
+            vision_pool: small_vision.unwrap_or(VisionScratchPool {
+                act_ptr: b.y_dn,
+                act_bytes: m * WIDE * 8,
+                w_ptr: b.gate_rot,
+                w_bytes: m * WIDE * 4,
+            }),
             b,
             _keep: keep,
             pinned: RefCell::new(pinned),
@@ -402,14 +428,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.cb.as_ref()
     }
 
-    /// Zero-VRAM 비전 인코더가 빌려 쓸 스크래치 풀(`y_dn`=`qc` + `gate_rot`, 추가 VRAM 0 B).
-    pub fn vision_scratch_pool(&self) -> crate::qwen4_vision::VisionScratchPool {
-        crate::qwen4_vision::VisionScratchPool {
-            act_ptr: self.b.y_dn,
-            act_bytes: self.m * WIDE * 8,
-            w_ptr: self.b.gate_rot,
-            w_bytes: self.m * WIDE * 4,
-        }
+    /// 이미지 인코딩이 끝나면 청크 프리필이 같은 스크래치를 재사용한다.
+    pub fn vision_scratch_pool(&self) -> VisionScratchPool {
+        self.vision_pool
     }
 
     fn tick(&self, name: &'static str) -> Result<(), String> {
@@ -949,7 +970,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let kvb = if ex.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if ex.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * ctx * 2 * 8 * 4) as u64;
+        let so = (ai * ctx * KV_SCALE_BYTES) as u64;
         let (kq, ks, vq, vs) = (ex.b.kq + kvo, ex.b.ks + so, ex.b.vq + kvo, ex.b.vs + so);
         if self.mrope_on.get() {
             let (mr, zero_rd) = (b.mrope, 0u64);

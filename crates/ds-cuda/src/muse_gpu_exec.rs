@@ -271,7 +271,7 @@ fn fitq2_fused_gate_s1() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ2_FUSED_GATE_S1").ok().as_deref() != Some("0"))
 }
 
-/// split-K 목표 CTA 수(RTX 3090 82 SM × 3 = 246, m16_fused+GATE_S1 실측 A/B 최적). `DS_FITQ2_SPLITK_CTAS`로 A/B.
+/// split-K 목표 CTA 수(RTX 3090 82 SM × 2 CTA/SM = 164 1-웨이브 정렬: Q+G+K+V 68×2=136, O/down 52×3=156). `DS_FITQ2_SPLITK_CTAS`로 A/B.
 fn fitq2_splitk_target_ctas() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -279,7 +279,7 @@ fn fitq2_splitk_target_ctas() -> u32 {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(246)
+            .unwrap_or(136)
     })
 }
 
@@ -4589,20 +4589,28 @@ impl<'a> MuseGpuSession<'a> {
                     v2_head.rot_in,
                 )
                 .map_err(MuseExecError::InvalidConfig)?;
-            // FITQ 2.0 plain8 LM-head 고속 경로(M=1..16 공용 → AR==Spec 비트 동일 + scale/softcap 1-Pass 융합).
+            // FITQ 2.0 plain8 LM-head 고속 경로(M=1..16 공용 → AR==Spec 비트 동일 + scale/softcap + block_argmax 1-Pass 융합).
             if v2_head.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
                 && v2_head.rot_out == 1
                 && (hidden_dim & 127) == 0
                 && (v2_head.n & 127) == 0
                 && rows <= 16
             {
+                let (bv, bi) = if write_block_max {
+                    (fitq.block_max_v.as_raw(), fitq.block_max_i.as_raw())
+                } else {
+                    (0, 0)
+                };
                 return fitq2
-                    .plain8_lmhead_m16(
+                    .plain8_lmhead_m16_ext(
                         &self.stream,
                         &v2_head,
                         fitq.a_i8.as_raw(),
                         fitq.amax.as_raw(),
                         out_logits_ptr,
+                        bv,
+                        bi,
+                        scan_vocab,
                         rows,
                         crate::fitq_gpu_exec::FITQ_LOGIT_SCALE,
                         crate::fitq_gpu_exec::FITQ_LOGIT_SOFTCAP,
@@ -4780,8 +4788,14 @@ impl<'a> MuseGpuSession<'a> {
         let fitq = self.fitq_lm.as_ref().ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ LM-head 미설정".into())
         })?;
+        let fitq2_plain8_fused = fitq.head.v2.is_some_and(|v2| {
+            v2.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                && v2.rot_out == 1
+                && (v2.n & 127) == 0
+                && rows <= 16
+        });
         if fitq.bf16_w != 0
-            || fitq.head.is_fitq2()
+            || (fitq.head.is_fitq2() && !fitq2_plain8_fused)
             || (hidden_dim & 127) != 0
             || fitq.head.rot_out != 1
         {
@@ -4826,8 +4840,13 @@ impl<'a> MuseGpuSession<'a> {
         scan_vocab: u32,
     ) -> Result<(), MuseExecError> {
         if let Some(fitq) = &self.fitq_lm {
+            let fitq2_plain8_ok = fitq.head.v2.is_some_and(|v2| {
+                v2.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                    && v2.rot_out == 1
+                    && (v2.n & 127) == 0
+            });
             if fitq.bf16_w == 0
-                && !fitq.head.is_fitq2()
+                && (!fitq.head.is_fitq2() || fitq2_plain8_ok)
                 && (fitq.head.k & 127) == 0
                 && fitq.head.rot_out == 1
                 && scan_vocab == fitq.head.n.min(202_048)
@@ -8052,6 +8071,86 @@ impl<'a> MuseGpuSession<'a> {
             {
                 return self.fitq2_cublas_i8_raw(&v2, a, proj.output, rows);
             }
+            // 혼합 비트율 FITQ 2.0 디코드/검증창(M=1..16 공용 → AR==Spec) 그룹 융합:
+            // Q+AttnGate+K+V 4개→1회 런치, Gate+Up 2개→1회 런치(K/V tail 제거 + 런치 416→208 반감).
+            if rows <= 16
+                && fitq_group_enabled()
+                && fitq2_splitk_enabled()
+                && fitq2_m16_fused_enabled()
+            {
+                if let Some((lead, group)) = fitq_group_of(tag) {
+                    let mut gbuf = [(v2, 0u64); 4];
+                    let mut ok = true;
+                    for (dst, &t) in gbuf.iter_mut().zip(group.iter()) {
+                        let p = projection_slot(t);
+                        if let Some(pv2) = bindings.fitq_projs[p as usize].v2 {
+                            if pv2.sign_in == v2.sign_in
+                                && pv2.rot_in == v2.rot_in
+                                && pv2.k == v2.k
+                                && pv2.code_id != ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                                && ds_core::fitq2_pack::FqCode::from_code_id(pv2.code_id)
+                                    .is_some_and(|c| c.words_per_tile() % 4 == 0)
+                            {
+                                *dst = (pv2, bindings.proj(p).output);
+                                continue;
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if ok {
+                        if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                            let cnt_ptr = self
+                                .fitq_splitws_counters
+                                .as_ref()
+                                .map_or(0, DeviceBuf::as_raw);
+                            let gslice = &gbuf[..group.len()];
+                            // 모든 멤버가 적격할 때만 lead가 1회 실행하고 나머지 멤버는 스킵.
+                            let total_tiles: u32 = gslice.iter().map(|(p, _)| p.n / 128).sum();
+                            let nb = v2.k / 128;
+                            let s = if fitq2_fused_gate_s1() && total_tiles >= 128 {
+                                1
+                            } else {
+                                fitq2_splitk_target_ctas()
+                                    .div_ceil(total_tiles)
+                                    .max(1)
+                                    .min((nb / 2).max(1))
+                                    .min(16)
+                            };
+                            let ws_ok = s == 1
+                                || (s as usize * rows as usize * total_tiles as usize * 128 * 4
+                                    <= ws.len()
+                                    && cnt_ptr != 0
+                                    && total_tiles <= self.fitq_splitws_tiles as u32);
+                            if ws_ok {
+                                if tag != lead {
+                                    return Ok(());
+                                }
+                                let (fitq2, _, _) = self.fitq2_ctx()?;
+                                if fitq2
+                                    .mma_m16_fused_group(
+                                        &self.stream,
+                                        gslice,
+                                        a,
+                                        v2_scale,
+                                        v2_sum,
+                                        rows,
+                                        ws.as_raw(),
+                                        ws.len(),
+                                        cnt_ptr,
+                                        self.fitq_splitws_tiles as u32,
+                                        fitq2_splitk_target_ctas(),
+                                        fitq2_fused_gate_s1(),
+                                    )
+                                    .map_err(MuseExecError::InvalidConfig)?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return self.fitq2_linear(&v2, a, v2_scale, v2_sum, proj.output, rows);
         }
         let amax = bindings.w8a8_act_scale;
@@ -10242,6 +10341,25 @@ impl<'a> DflashGpuState<'a> {
                     v2.rot_in,
                 )
                 .map_err(MuseExecError::InvalidConfig)?;
+            if v2.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                && v2.rot_out == 1
+                && (v2.k & 127) == 0
+                && (v2.n & 127) == 0
+                && rows <= 16
+            {
+                return fitq2
+                    .plain8_lmhead_m16(
+                        &session.stream,
+                        &v2,
+                        a,
+                        v2_scale,
+                        out,
+                        rows as u32,
+                        1.0,
+                        0.0,
+                    )
+                    .map_err(MuseExecError::InvalidConfig);
+            }
             return fitq2
                 .linear_f32(&session.stream, &v2, a, v2_scale, v2_sum, out, rows as u32)
                 .map_err(MuseExecError::InvalidConfig);

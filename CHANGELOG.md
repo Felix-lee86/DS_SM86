@@ -8,6 +8,21 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.0.1] - 2026-12-27 (패치 업데이트 — Qwen4 12GB 256K 자동 승격 · Muse 27ms 그룹 융합 · 비전 지연 로딩 · 폴백 고속화)
+
+### 개선 및 수정 (Changed / Fixed)
+- **Qwen4 12GB `256K` 자동 승격 (`kernels/sm86/qwen4_{layers,prefill,qsa}_sm86.cu`, `crates/ds-cuda/src/qwen4_*.rs`, `crates/ds-models/src/models/qwen4/gpu_runtime.rs`)**:
+  - INT8 KV 스케일(`ks`/`vs`)을 `FP32 → FP16`으로 전환(`-160 MiB @ 256K`, CUDA 153함수 `stack 0 B · spill 0 B`)하고, 12GB 예산에서 `chunk_m=512` 자동 적용(`-504 MiB`) 및 `fitq2_ctx()` 하한을 **`256K (262,144)`**로 승격했습니다.
+  - 실측(RTX 3090 `290 W`): `Qwen4 1.75bpw` 12GB 예산(`DS_VRAM_BUDGET_MIB=11776`, `DS_QWEN4_CTX` 미지정) 자동 **`256K`**, 요청 후 VRAM **`11.46 GiB`**(`≤ 11.5 GiB`), AR **`155.18 tok/s`**, Spec 최고 **`472.37 tok/s`**, 16K 콜드 PF `4,510 tok/s`, `AR == Spec` **4/4**, `512²` 비전 `+0 B`. `Qwen4 3.75bpw` 24GB 자동 `256K` VRAM **`20.77 GiB`**, AR `142.11`, Spec 최고 `478.47`, 16K PF `7,158 tok/s`, `AR == Spec` **4/4** (회귀 0).
+- **Muse FITQ 2.0 그룹 융합 · 1-웨이브 `CTAS=136` · 1-Pass `lm_head` argmax (`kernels/sm86/fitq2_sm86.cu`, `crates/ds-cuda/src/{fitq2_exec,muse_gpu_exec}.rs`)**:
+  - 혼합 비트율 그룹 융합 커널 `fitq2_mma_m16_fused_group_kernel` (`Q+G+K+V` 4→1회, `Gate+Up` 2→1회, `M=1..16` 공용 → `AR==Spec`) + SM86 2-CTA/SM(164 CTA) 1-웨이브 정렬 기본값 `DS_FITQ2_SPLITK_CTAS=136` (`Q+G+K+V` 68×2=136, `O/down` 52×3=156) + `fitq2_plain8_lmhead_m16_kernel` Greedy 1-Pass `block_argmax` 융합(`25.8 MB` DRAM 왕복 제거, 전 함수 `stack 0 B · spill 0 B`)을 적용했습니다 (`POSTMORTEM.md` C14).
+  - 실측(`Muse 3.8bpw`, RTX 3090 `290 W`): Spec round **`28.6~28.9 → 27.15~27.76 ms`**, AR **`45.88 → 46.67 tok/s`** (`21.42~21.81 ms`), **`AR == Spec` 4/4 일치**, `SpeedBench seed=17 ThinkON` 8분야 **`mean 446.8 → 463.3 · med 469.2 → 490.1 tok/s`** (`prose 523 · reasoning 521 · code 519 · literature 490 · pattern 489 · json 439 · random 439 · math 287`).
+- **FITQ 2.0 `fq6` 비전 지연 로딩 (`crates/ds-models/src/engine.rs`)**:
+  - 기동 시 304텐서 CPU 역양자화(`+10 s`)를 생략하고 첫 이미지 요청 시 1회 로드하도록 전환해 텍스트 전용 부팅(워밍업 포함)을 **`17 s → 6.79 s`**로 단축했습니다(비전 1회차 `10.46 s`, 2회차 **`0.88 s · +0 B`**).
+- **FITQ 2.0 드래프터 `plain8` 폴백 고속화 & 비전 로그 명확화 (`crates/ds-cuda/src/muse_gpu_exec.rs`, `crates/ds-models/src/engine.rs`)**:
+  - `DS_DRAFT_SVD_HEAD=0`·`lmhead_svd512.bin` 미적재·`topkp=true` 폴백 경로에 `fitq2_plain8_lmhead_m16_kernel`을 직결해 `SVD=0` 라운드를 **`35.4 → 30.76 ms`**로 단축했습니다 (`POSTMORTEM.md` C13).
+  - 비전 부팅 로그의 `max_tokens 1024→863`을 `vision_image_tokens 1024→863 (지연 로딩 · 텍스트 출력 max_tokens와 무관)`으로 명확화했습니다.
+
 ## [3.0.0] - 2026-12-27 (메이저 업데이트 — FITQ 2.0 16종 통합 엔진 · Muse 3.8bpw 7/7 ALL PASS · Qwen4 3.75/1.75bpw)
 
 ### 추가 (Added)
