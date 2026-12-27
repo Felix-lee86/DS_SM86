@@ -1982,6 +1982,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     pub fn engram_apply_ms(&self) -> f64 {
         self.engram.as_ref().map_or(0.0, |e| e.apply_ms)
     }
+    /// Engram RAM LRU `(hits, misses)` 누적(비활성 시 0).
+    pub fn engram_lru_stats(&self) -> (u64, u64) {
+        self.engram.as_ref().map_or((0, 0), |e| e.lru_stats())
+    }
 
     pub fn dfly_load_seconds(&self) -> f64 {
         self.dfly_load_s
@@ -2635,6 +2639,25 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let start = self.pos;
         self.dfly
             .draft(&self.exec, self.exec.w, anchor, target_hidden, start, k)
+    }
+    /// 동적 K 드래프트(`confidence < floor`에서 절단, 반환 길이 `0..=max_k`).
+    pub fn draft_dfly_dynamic(
+        &self,
+        anchor: u32,
+        target_hidden: &[f32],
+        max_k: usize,
+        floor: f32,
+    ) -> Result<crate::hy41_dfly::DflyDraft> {
+        let start = self.pos;
+        self.dfly.draft_dynamic(
+            &self.exec,
+            self.exec.w,
+            anchor,
+            target_hidden,
+            start,
+            max_k,
+            floor,
+        )
     }
     fn forward_tokens_impl(
         &mut self,
@@ -3727,6 +3750,216 @@ dump('l2',sub(h,2,True))
         drop(w);
         driver.primary_ctx_release(0).map_err(err)?;
         eprintln!("HY41_DFLY_DONE");
+        Ok(())
+    }
+
+    /// 실탄 ③-C: 5프롬프트(ko/py/math/en/json) 채팅·Greedy로 AR vs DFly 고정K vs 동적K A/B.
+    /// `HY41_DYN_MODES`(기본 `ar,fix:4,dyn:5:0.58`) 각 모드: `ar` | `fix:K` | `dyn:MAXK:FLOOR`.
+    /// 1회 적재로 모든 모드를 순차 실행하며, 동적K는 슬롯별 conf 보정(예측 vs 실제 채택)을 기록한다.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 42층·전 샤드(00..22)·GPU0/CPU 필요"]
+    fn hy41_gate_dfly_dynamic() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = Path::new(&root);
+        let tok = ds_core::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| format!("Hy41 토크나이저 로드 실패: {e}"))?;
+        let env_f = |k: &str, d: f64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(d)
+        };
+        let ctx = env_f("HY41_CTX", 4096.0) as usize;
+        let gen = env_f("HY41_GEN_TOKENS", 64.0) as usize;
+        let gen_long = env_f("HY41_GEN_LONG", 128.0) as usize;
+        let budget = (env_f("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
+        const EOS: u32 = 120025;
+        let prompts = [
+            ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요.", gen),
+            ("py", "Write a Python function that returns the n-th Fibonacci number iteratively.", gen),
+            ("math", "12 × 17 + 35는 얼마인가요? 풀이 과정을 단계별로 보여 주세요.", gen),
+            ("en", "Explain in two sentences why the sky is blue.", gen),
+            ("json", "Output a JSON array of 6 user objects with fields id, name, email, age, city, active. Only JSON, no explanation.", gen_long),
+        ];
+        let modes: Vec<String> = std::env::var("HY41_DYN_MODES")
+            .unwrap_or_else(|_| "ar,fix:4,dyn:5:0.58".into())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let opts = ds_core::Hy41ChatOptions {
+            enable_thinking: false,
+            reasoning_effort: None,
+            add_generation_prompt: true,
+            preserve_thinking: None,
+        };
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let cu = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(cu).map_err(err)?;
+        let w = Hy41CoreWeights::load_core_only(dir, &driver, cu)?;
+        let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, ctx, budget, 2)?;
+        eprintln!(
+            "HY41_DYN_LOAD ctx={ctx} kv={} engram={} slots={} resident={} host={}",
+            e2e.kv_dtype_name(),
+            e2e.engram_enabled(),
+            e2e.slot_capacity(),
+            e2e.resident_experts(),
+            e2e.host_tier_status()
+        );
+        let mut encoded = Vec::new();
+        for (tag, text, g) in prompts {
+            let rendered =
+                ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(text)], &[], &opts)
+                    .map_err(|e| format!("채팅 템플릿 실패: {e}"))?;
+            let ids = tok.encode(&rendered).map_err(|e| format!("인코드 실패: {e}"))?;
+            encoded.push((tag, ids, g));
+        }
+        let mut ar_ref: Vec<Vec<u32>> = vec![Vec::new(); encoded.len()];
+        for mode in &modes {
+            let parts: Vec<&str> = mode.split(':').collect();
+            let (is_ar, max_k, floor) = match parts.as_slice() {
+                ["ar"] => (true, 0usize, 0f32),
+                ["fix", k] => (false, k.parse().unwrap_or(4), 0.0),
+                ["dyn", k, f] => (false, k.parse().unwrap_or(5), f.parse().unwrap_or(0.58)),
+                _ => return Err(format!("HY41_DYN_MODES 형식 오류: {mode}")),
+            };
+            // 슬롯별 보정: (conf 합, 제시 수, 실제 채택 수).
+            let mut cal = [(0f64, 0u64, 0u64); 8];
+            let (mut cut_n, mut cut_conf) = (0u64, 0f64);
+            let (mut m_ms, mut m_n, mut m_r, mut m_k, mut m_dm, mut m_vm) =
+                (0f64, 0usize, 0usize, 0usize, 0f64, 0f64);
+            let (mut m_h, mut m_m) = (0u64, 0u64);
+            let (lh0, lm0) = e2e.engram_lru_stats();
+            for (pi, (tag, ids, g)) in encoded.iter().enumerate() {
+                e2e.reset_session();
+                let (logits, hidden) = e2e.forward_prefill_chunked(ids)?;
+                let first = argmax_row(&logits, 0);
+                let mut out = vec![first];
+                let prev = e2e.profile_snapshot();
+                let (mut ms, mut rounds, mut ksum, mut dms, mut vms) =
+                    (0f64, 0usize, 0usize, 0f64, 0f64);
+                if is_ar {
+                    let mut next = first;
+                    while out.len() < *g && next != EOS {
+                        let t = Instant::now();
+                        let l = e2e.forward_tokens(&[next])?;
+                        ms += t.elapsed().as_secs_f64() * 1e3;
+                        rounds += 1;
+                        next = argmax_row(&l, 0);
+                        out.push(next);
+                    }
+                    ar_ref[pi] = out.clone();
+                } else {
+                    let mut anchor = first;
+                    let mut th = hidden[hidden.len() - D..].to_vec();
+                    while out.len() < *g && anchor != EOS {
+                        let start = e2e.pos;
+                        let t0 = Instant::now();
+                        let dr = e2e.draft_dfly_dynamic(anchor, &th, max_k, floor)?;
+                        let dm = t0.elapsed().as_secs_f64() * 1e3;
+                        let n = dr.drafts.len();
+                        let mut vtok = Vec::with_capacity(n + 1);
+                        vtok.push(anchor);
+                        vtok.extend_from_slice(&dr.drafts);
+                        let t1 = Instant::now();
+                        let (vlog, vh) = e2e.forward_tokens_verify(&vtok)?;
+                        let vm = t1.elapsed().as_secs_f64() * 1e3;
+                        let mut acc = 0usize;
+                        while acc < n && argmax_row(&vlog, acc) == dr.drafts[acc] {
+                            acc += 1;
+                        }
+                        for (i, &c) in dr.confidences.iter().enumerate() {
+                            cal[i].0 += c as f64;
+                            cal[i].1 += 1;
+                            if i < acc {
+                                cal[i].2 += 1;
+                            }
+                        }
+                        if let Some(c) = dr.stop_conf {
+                            cut_n += 1;
+                            cut_conf += c as f64;
+                        }
+                        let bonus = argmax_row(&vlog, acc);
+                        let t2 = Instant::now();
+                        e2e.commit_verify(start, 1 + acc)?;
+                        ms += dm + vm + t2.elapsed().as_secs_f64() * 1e3;
+                        dms += dm;
+                        vms += vm;
+                        rounds += 1;
+                        ksum += n;
+                        out.extend_from_slice(&dr.drafts[..acc]);
+                        out.push(bonus);
+                        anchor = bonus;
+                        th = vh[acc * D..(acc + 1) * D].to_vec();
+                    }
+                    out.truncate(*g);
+                }
+                let d = e2e.profile_snapshot().delta(&prev);
+                let n_dec = out.len() - 1;
+                let same = ar_ref[pi]
+                    .iter()
+                    .zip(&out)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                eprintln!(
+                    "HY41_DYN_PROMPT mode={mode} tag={tag} gen={} rounds={rounds} avg_k={:.2} tok_rnd={:.2} ms_rnd={:.2} draft_ms={:.2} verify_ms={:.2} ms_tok={:.2} tok_s={:.2} hit_pct={:.2} ar_prefix={same}/{}",
+                    out.len(),
+                    ksum as f64 / rounds.max(1) as f64,
+                    n_dec as f64 / rounds.max(1) as f64,
+                    ms / rounds.max(1) as f64,
+                    dms / rounds.max(1) as f64,
+                    vms / rounds.max(1) as f64,
+                    ms / n_dec.max(1) as f64,
+                    n_dec as f64 * 1000.0 / ms.max(1e-9),
+                    d.hit_rate(),
+                    ar_ref[pi].len()
+                );
+                m_ms += ms;
+                m_n += n_dec;
+                m_r += rounds;
+                m_k += ksum;
+                m_dm += dms;
+                m_vm += vms;
+                m_h += d.gpu_hits;
+                m_m += d.cpu_misses;
+            }
+            let (lh1, lm1) = e2e.engram_lru_stats();
+            let (lh, lm) = (lh1 - lh0, lm1 - lm0);
+            let cal_s: Vec<String> = cal
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.1 > 0)
+                .map(|(i, c)| {
+                    format!(
+                        "s{i}:n={},conf={:.3},acc={:.3}",
+                        c.1,
+                        c.0 / c.1 as f64,
+                        c.2 as f64 / c.1 as f64
+                    )
+                })
+                .collect();
+            eprintln!(
+                "HY41_DYN_SUMMARY mode={mode} tok={m_n} rounds={m_r} avg_k={:.2} tok_rnd={:.2} ms_rnd={:.2} draft_ms={:.2} verify_ms={:.2} ms_tok={:.2} tok_s={:.2} hit_pct={:.2} engram_lru_hit_pct={:.2} (h={lh} m={lm}) cut={cut_n} cut_conf={:.3} cal=[{}]",
+                m_k as f64 / m_r.max(1) as f64,
+                m_n as f64 / m_r.max(1) as f64,
+                m_ms / m_r.max(1) as f64,
+                m_dm / m_r.max(1) as f64,
+                m_vm / m_r.max(1) as f64,
+                m_ms / m_n.max(1) as f64,
+                m_n as f64 * 1000.0 / m_ms.max(1e-9),
+                m_h as f64 * 100.0 / (m_h + m_m).max(1) as f64,
+                lh as f64 * 100.0 / (lh + lm).max(1) as f64,
+                cut_conf / cut_n.max(1) as f64,
+                cal_s.join(" ")
+            );
+        }
+        drop(e2e);
+        drop(w);
+        driver.primary_ctx_release(0).map_err(err)?;
+        eprintln!("HY41_DYN_DONE");
         Ok(())
     }
 

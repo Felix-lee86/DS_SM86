@@ -121,7 +121,33 @@ pub struct DflyCorrection {
 #[derive(Debug, Clone)]
 pub struct DflyDraft {
     pub drafts: Vec<u32>,
+    /// 채택된 드래프트 슬롯별 `sigmoid(confidence_head(cat(h, low)))`.
     pub confidences: Vec<f32>,
+    /// 동적 K로 절단됐다면 절단 슬롯의 confidence(`< floor`).
+    pub stop_conf: Option<f32>,
+}
+
+/// 동적 K `auto` 기본 floor(CPU 오프로드 비중이 큰 4.0bpw 기준).
+pub const DFLY_FLOOR_AUTO: f32 = 0.58;
+/// 동적 K 기본 최대 슬롯 수.
+pub const DFLY_DEFAULT_MAX_K: usize = 5;
+
+/// `HY41_DFLY_FLOOR`(`auto` 또는 `0.0..=0.99`, 미설정=0.0 고정 K)를 해석한다.
+pub fn dfly_floor_from_env() -> f32 {
+    match std::env::var("HY41_DFLY_FLOOR").ok().as_deref().map(str::trim) {
+        Some("auto") => DFLY_FLOOR_AUTO,
+        Some(v) => v.parse::<f32>().map_or(0.0, |f| f.clamp(0.0, 0.99)),
+        None => 0.0,
+    }
+}
+
+/// `HY41_DFLY_MAX_K`(기본 5, `1..=7`)를 해석한다.
+pub fn dfly_max_k_from_env() -> usize {
+    std::env::var("HY41_DFLY_MAX_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DFLY_DEFAULT_MAX_K)
+        .clamp(1, DFLY_KMAX)
 }
 
 pub struct Hy41Dfly<'d> {
@@ -462,6 +488,22 @@ impl<'d> Hy41Dfly<'d> {
         start: usize,
         k: usize,
     ) -> Result<DflyDraft> {
+        self.draft_dynamic(exec, core, anchor, target_hidden, start, k, 0.0)
+    }
+
+    /// 동적 K 드래프트: 슬롯 `i`의 `confidence < floor`가 나오는 순간 그 슬롯부터 버린다.
+    /// 반환 `drafts.len()`이 실제 `k`(`0..=max_k`). `floor<=0`이면 고정 `max_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_dynamic(
+        &self,
+        exec: &Hy41Exec<'_, '_>,
+        core: &Hy41CoreWeights<'_>,
+        anchor: u32,
+        target_hidden: &[f32],
+        start: usize,
+        k: usize,
+        floor: f32,
+    ) -> Result<DflyDraft> {
         if !(1..=DFLY_KMAX).contains(&k) {
             return Err(format!("Hy41 DFly K 범위 오류 {k}"));
         }
@@ -669,6 +711,7 @@ impl<'d> Hy41Dfly<'d> {
         let id_ptr = self.id_buf.as_raw();
         let mut drafts = Vec::with_capacity(k);
         let mut confidences = Vec::with_capacity(k);
+        let mut stop_conf = None;
         for step in 0..k {
             let h_row_ptr = hf_ptr + (step * D * 4) as u64;
             exec.norm_out(&self.corr.hidden_norm, h_row_ptr, cat_ptr, 1, D)?;
@@ -715,7 +758,12 @@ impl<'d> Hy41Dfly<'d> {
             for i in 0..CORR_RANK {
                 dot += self.corr.conf_w[D + i] * low_vals[i];
             }
-            confidences.push(1.0 / (1.0 + (-dot).exp()));
+            let conf = 1.0 / (1.0 + (-dot).exp());
+            if floor > 0.0 && conf < floor {
+                stop_conf = Some(conf);
+                break;
+            }
+            confidences.push(conf);
             self.low
                 .copy_from_host(f32_bytes(&low_vals), st)
                 .map_err(err)?;
@@ -770,6 +818,7 @@ impl<'d> Hy41Dfly<'d> {
         Ok(DflyDraft {
             drafts,
             confidences,
+            stop_conf,
         })
     }
 }

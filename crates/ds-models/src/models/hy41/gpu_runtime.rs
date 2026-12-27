@@ -106,6 +106,8 @@ mod linux_impl {
         ctx: usize,
         spec_decode: bool,
         dfly_k: usize,
+        /// 동적 K confidence floor(`HY41_DFLY_FLOOR`, 0.0=고정 K).
+        dfly_floor: f32,
         vision: Option<Hy41VisionEncoder>,
     }
 
@@ -136,7 +138,12 @@ mod linux_impl {
             ));
             let ctx = env_usize_clamped("HY41_CTX", HY41_DEFAULT_CTX, HY41_MIN_CTX, HY41_MAX_CTX);
             let budget = env_gib_bytes("HY41_VRAM_BUDGET_GIB", HY41_DEFAULT_VRAM_BUDGET_GIB);
-            let dfly_k = env_usize_clamped("HY41_DFLY_K", HY41_DEFAULT_DFLY_K, 1, HY41_MAX_DFLY_K);
+            let dfly_floor = ds_cuda::hy41_dfly::dfly_floor_from_env();
+            let dfly_k = if dfly_floor > 0.0 {
+                ds_cuda::hy41_dfly::dfly_max_k_from_env()
+            } else {
+                env_usize_clamped("HY41_DFLY_K", HY41_DEFAULT_DFLY_K, 1, HY41_MAX_DFLY_K)
+            };
             let exec = Hy41E2eExecutor::new(
                 drv,
                 weights,
@@ -158,12 +165,13 @@ mod linux_impl {
                 .total_vram_bytes()
                 .saturating_add(exec.dfly_arena_bytes() as u64);
             eprintln!(
-                "[hy41] 적재 완료 {:.1}s dir={} ctx={} spec={} dfly_k={} engram={} vram_weights={:.1} MiB budget={:.2} GiB cache_bias={} kv={}",
+                "[hy41] 적재 완료 {:.1}s dir={} ctx={} spec={} dfly_k={} dfly_floor={:.2} engram={} vram_weights={:.1} MiB budget={:.2} GiB cache_bias={} kv={}",
                 t0.elapsed().as_secs_f64(),
                 dir.display(),
                 ctx,
                 spec_decode,
                 dfly_k,
+                dfly_floor,
                 engram,
                 vram_weights as f64 / 1_048_576.0,
                 budget as f64 / 1_073_741_824.0,
@@ -178,6 +186,7 @@ mod linux_impl {
                 ctx,
                 spec_decode,
                 dfly_k,
+                dfly_floor,
                 vision,
             })
         }
@@ -221,7 +230,7 @@ mod linux_impl {
             self.exec.engram_enabled()
         }
 
-        /// 라운드당 DFly2.1 드래프트 토큰 수(`HY41_DFLY_K`, 기본 4).
+        /// 라운드당 DFly2.1 (최대) 드래프트 토큰 수(`HY41_DFLY_K` 기본 4, 동적 K면 `HY41_DFLY_MAX_K` 기본 5).
         pub fn dfly_k(&self) -> usize {
             self.dfly_k
         }
@@ -346,7 +355,7 @@ mod linux_impl {
             let start = self.exec.position();
             let draft = self
                 .exec
-                .draft_dfly(anchor, hidden, k)
+                .draft_dfly_dynamic(anchor, hidden, k, self.dfly_floor)
                 .map_err(|e| format!("Hy41 DFly 드래프트 실패: {e}"))?;
             let n = draft.drafts.len();
             let mut vtok = Vec::with_capacity(n + 1);
