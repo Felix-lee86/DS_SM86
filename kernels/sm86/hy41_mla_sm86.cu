@@ -443,10 +443,11 @@ __device__ __forceinline__ void mla_prefill(
   auto& aq = sm.aq;
   auto& pr = sm.pr;
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-  const int H = SP ? gridDim.x * TQ : gridDim.x;
-  const int r0 = SP ? blockIdx.y : blockIdx.y * TQ, mg = SP ? TQ : min(TQ, M - r0);
+  // 밀집은 grid=(타일, H): 같은 헤드의 타일들이 동시에 돌아 kv_b 헤드 슬라이스를 L2에서 공유한다.
+  const int H = SP ? gridDim.x * TQ : gridDim.y;
+  const int r0 = SP ? blockIdx.y : blockIdx.x * TQ, mg = SP ? TQ : min(TQ, M - r0);
   const bool kvb_bf16 = (kv_mode & 8) != 0;
-  auto head = [&](int r) { return SP ? blockIdx.x * TQ + r : blockIdx.x; };
+  auto head = [&](int r) { return SP ? blockIdx.x * TQ + r : blockIdx.y; };
   const float* b = kv_b + head(0) * 448 * 512;
   const uint16_t* b16 = reinterpret_cast<const uint16_t*>(kv_b) + head(0) * 448 * 512;
   auto ld_b = [&](int idx) -> float {
@@ -665,7 +666,7 @@ __device__ __forceinline__ void mla_prefill(
 }
 } // namespace
 
-// grid=(H, ceil(M/16)), block=256. q/gate/out[M,H,256], pos[M] 연속. staged[M,576] FP32는 pos[0]..pos[0]+M-1
+// grid=(ceil(M/16), H), block=256. q/gate/out[M,H,256], pos[M] 연속. staged[M,576] FP32는 pos[0]..pos[0]+M-1
 // 위치의 이번 타일 행(SWA). DSA(ring=0)는 staged=nullptr이고 모든 pos<2048(밀집)이어야 한다.
 extern "C" __global__ void __launch_bounds__(256, 1) hy41_gated_mla_prefill_kernel(
     const float* q, const float* gate, const float* kv_b, const float* sink,

@@ -307,6 +307,10 @@ struct Kernels<'d> {
     /// `hy41_moe_sm86`: plain8 디코드 GEMV 부분합 커널.
     moe: CudaModule<'d>,
     bf: CudaModule<'d>,
+    /// `dflash2`: `dflash_f32_to_bf16_kernel`(프리필 exact BF16 cuBLAS 입력 캐스트).
+    cast: CudaModule<'d>,
+    /// 프리필(`M > 16`) exact BF16 투영용 cuBLAS BF16×BF16→FP32 Tensor Core GEMM(로드 실패 시 GEMV 폴백).
+    cb: Option<crate::cublas_bf16::CublasBf16>,
     fp: Fp32Gemv,
     fit: Fitq2Kernels<'d>,
     /// `fitq2_prefill_sm86` Tensor Core 대배치 GEMM(`M > 16` 프리필 전용).
@@ -367,6 +371,8 @@ impl<'d> Kernels<'d> {
             idx: module(d, Hy41IdxPoolKey.artifact_stem())?,
             moe: module(d, Hy41MoeFinish.artifact_stem())?,
             bf: module(d, crate::qwen4_fitq_gpu::QWEN4_CUBIN_STEM)?,
+            cast: module(d, "dflash2")?,
+            cb: hy41_pf_cublas().then(|| crate::cublas_bf16::CublasBf16::load().ok()).flatten(),
             fp: Fp32Gemv::load(&st)?,
             fit: Fitq2Kernels::load(d)?,
             pf: Fitq2PrefillKernels::load(d)?,
@@ -442,6 +448,40 @@ impl<'d> Kernels<'d> {
             _ => Err(format!("Hy41 선형 형식 오류 {dtype:?}, K={k}")),
         }
     }
+    /// 프리필 대배치(`M > 16`) exact 투영: BF16 가중치는 입력을 BF16으로 1회 캐스트(`scratch`, `M×K×2` B)한 뒤
+    /// cuBLAS BF16×BF16→FP32(`CUBLAS_COMPUTE_32F`) Tensor Core GEMM. 그 외(M≤16·F32·cuBLAS 없음)는 [`Self::exact`].
+    /// `scratch`는 A8 대배치 스크래치(`rows × MAX_K` B)를 빌려 쓰므로 `2K ≤ MAX_K`일 때만 사용한다.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_wide(
+        &self,
+        w: u64,
+        dtype: Hy41ExactDtype,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        scratch: u64,
+    ) -> Result<()> {
+        let Some(cb) = self.cb.as_ref().filter(|_| {
+            m > ROWS && 2 * k <= MAX_K && k % 8 == 0 && matches!(dtype, Hy41ExactDtype::Bf16)
+        }) else {
+            return self.exact(w, dtype, x, y, m, n, k);
+        };
+        let total = (m * k) as i32;
+        self.raw(&self.cast, "dflash_f32_to_bf16_kernel", (m * k).div_ceil(256), 1, 256, args![x, scratch, total])?;
+        // SAFETY: x·scratch·w·y는 각각 [m,k] f32, [m,k] bf16, [n,k] bf16, [m,n] f32 디바이스 버퍼이며 같은 스트림에서 순서 실행된다.
+        unsafe {
+            cb.gemm_bf16_row_nt(m, n, k, scratch as *const u8, w as *const u8, y as *mut u8, true, self.st.handle() as _)
+        }
+        .map_err(err)
+    }
+    /// [`Self::project`]의 프리필 대배치 버전([`Self::exact_wide`]).
+    #[allow(clippy::too_many_arguments)]
+    fn project_wide(&self, w: &Hy41ExactParam, x: u64, y: u64, m: usize, n: usize, k: usize, scratch: u64) -> Result<()> {
+        check_shape(&w.name, &w.shape, &[n, k])?;
+        self.exact_wide(w.ptr, w.dtype, x, y, m, n, k, scratch)
+    }
     fn project(
         &self,
         w: &Hy41ExactParam,
@@ -509,7 +549,7 @@ impl<'d> Kernels<'d> {
         }
     }
     /// 프리필 대배치 선형(`M > 16`): FITQ2 `plain8`/`packed`는 A8 1회 양자화 + Tensor Core
-    /// `fitq2_pf_dense_packed_kernel`(패킹 스트림 직독, 128×64 타일), `exact`는 행 독립 GEMV(M 무관).
+    /// `fitq2_pf_dense_packed_kernel`(패킹 스트림 직독, 128×64 타일), `exact` BF16은 캐스트 + cuBLAS TC GEMM.
     /// `a8 = [a_i8, scale, sum]`은 `M×K` 대배치 스크래치. 지원 형상이 아니면 16행 서브배치로 폴백.
     #[allow(clippy::too_many_arguments)]
     fn exec_linear_wide(
@@ -531,7 +571,7 @@ impl<'d> Kernels<'d> {
         match w {
             Hy41Linear::Exact { ptr, dtype, shape, .. } => {
                 check_shape(w.tensor_name(), shape, &[n, k])?;
-                self.exact(*ptr, *dtype, x, y, m, n, k)
+                self.exact_wide(*ptr, *dtype, x, y, m, n, k, a8[0])
             }
             Hy41Linear::Plain8 { binding: b, .. } | Hy41Linear::Packed { binding: b, .. }
                 if n % 128 == 0 && k % 128 == 0 && matches!(b.rot_out, 1 | 128) =>
@@ -801,6 +841,11 @@ pub fn hy41_pf_wide() -> usize {
         // 타일 SWA 링 일괄 기록(슬롯 = pos % 512) 충돌을 막기 위해 512행 이하.
         if v == 0 { 0 } else { v.clamp(2 * ROWS, 512) / ROWS * ROWS }
     })
+}
+
+/// 프리필 exact BF16 cuBLAS TC GEMM(`HY41_PF_CUBLAS`, 기본 켬, `0`이면 행 독립 GEMV).
+fn hy41_pf_cublas() -> bool {
+    !std::env::var("HY41_PF_CUBLAS").is_ok_and(|v| v.trim() == "0")
 }
 
 /// 프리필 밀집 어텐션 16토큰 공유 커널(`HY41_PF_ATTN`, 기본 켬, `0`이면 디코드 커널 그룹 반복).
@@ -1707,8 +1752,8 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             k.raw(
                 &k.mla,
                 "hy41_gated_mla_prefill_kernel",
-                h,
                 m.div_ceil(ROWS),
+                h,
                 256,
                 args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
             )?;
@@ -3422,7 +3467,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         e.pre_at(streams, x, post, &l.hc_mlp, &l.post_attention_layernorm, m)?;
         let t_router = Instant::now();
         e.k.exec_linear_wide(&w.routed_expert_down_proj, x, routed, m, HY41_INTER, D, a8s)?;
-        e.k.project(&w.router.gate_weight, x, router, m, 512, D)?;
+        e.k.project_wide(&w.router.gate_weight, x, router, m, 512, D, a8s[0])?;
         let bias = f32_param(&w.router.e_score_correction_bias, 512)?;
         let sign_ptr = self.sign_in_dev[layer - 1].as_raw();
         let pin = &mut self.pf.as_mut().ok_or("프리필 상태 미할당")?.pin;
@@ -3846,6 +3891,53 @@ mod tests {
                 .extend(read(e, e.streams(), m * 4 * D));
         }
         Ok(out)
+    }
+    /// 프리필 exact BF16: 행 독립 GEMV(기준) vs BF16 캐스트 + cuBLAS TC GEMM 정합(cos ≥ 0.99999).
+    /// 실행 예: CUDA_VISIBLE_DEVICES=0 cargo test -p ds-cuda --release --lib hy41_pf_exact_cublas_parity -- --ignored --nocapture
+    #[test]
+    #[ignore = "GPU0 필요"]
+    fn hy41_pf_exact_cublas_parity() -> Result<()> {
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let ctx = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(ctx).map_err(err)?;
+        {
+            let k = Kernels::new(&driver)?;
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut rnd = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+            };
+            for &(m, n) in &[(256usize, 1024usize), (256, 576), (512, 512), (48, 1024)] {
+                let kd = D;
+                let w: Vec<u16> = (0..n * kd).map(|_| f32_to_bf16_rne((rnd() * 0.05) as f32)).collect();
+                let x: Vec<f32> = (0..m * kd).map(|_| (rnd() * 3.0) as f32).collect();
+                // SAFETY: u16 슬라이스를 바이트로 재해석한다(패딩 없음).
+                let wb = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 2) };
+                let (dw, dx) = (upload(&driver, &k.st, wb)?, upload(&driver, &k.st, bytes(&x))?);
+                let (y0, y1) = (driver.mem_alloc(m * n * 4).map_err(err)?, driver.mem_alloc(m * n * 4).map_err(err)?);
+                let scratch = driver.mem_alloc(m * MAX_K).map_err(err)?;
+                let bf = Hy41ExactDtype::Bf16;
+                k.exact(dw.as_raw(), bf, dx.as_raw(), y0.as_raw(), m, n, kd)?;
+                k.exact_wide(dw.as_raw(), bf, dx.as_raw(), y1.as_raw(), m, n, kd, scratch.as_raw())?;
+                let (mut h0, mut h1) = (vec![0u8; m * n * 4], vec![0u8; m * n * 4]);
+                y0.copy_to_host(&mut h0, &k.st).map_err(err)?;
+                y1.copy_to_host(&mut h1, &k.st).map_err(err)?;
+                driver.stream_synchronize(&k.st).map_err(err)?;
+                let (a, b) = (fp32(&h0), fp32(&h1));
+                let worst = (0..m)
+                    .map(|r| metrics(&a[r * n..(r + 1) * n], &b[r * n..(r + 1) * n]).0)
+                    .fold(1f64, f64::min);
+                let (cos, maxd) = metrics(&a, &b);
+                eprintln!("HY41_PF_CUBLAS m={m} n={n} k={kd} cos={cos:.8} row_min={worst:.8} max_abs={maxd:.5} cublas={}", k.cb.is_some());
+                assert!(k.cb.is_some(), "cuBLAS 미로드");
+                assert!(worst >= 0.99999, "cos {worst} < 0.99999");
+            }
+        }
+        driver.primary_ctx_release(0).map_err(err)?;
+        Ok(())
     }
     fn metrics(a: &[f32], b: &[f32]) -> (f64, f64) {
         assert_eq!(a.len(), b.len());
