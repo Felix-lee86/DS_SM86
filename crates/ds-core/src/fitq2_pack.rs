@@ -2104,10 +2104,14 @@ impl Fitq2Shard {
 // ---------------------------------------------------------------------------
 
 /// FITQ 2.0 sharded safetensors 체크포인트 읽기 전용 로더.
+///
+/// 기본 `open()`은 모든 샤드를 열고 전체 레이아웃을 검증한다.
+/// `open_selected()`는 지정한 샤드만 mmap 오픈하며(부분 체크포인트 반입용),
+/// 열지 않은 샤드의 텐서에 접근할 때만 `part_bytes()`가 명시적 에러를 반환한다.
 pub struct Fitq2Pack {
     dir: PathBuf,
     manifest: Fitq2Manifest,
-    shards: Vec<Fitq2Shard>,
+    shards: Vec<Option<Fitq2Shard>>,
 }
 
 fn expected_part_spec(rec: &Fitq2TensorRecord, part: &str) -> Result<(String, Vec<u64>)> {
@@ -2172,8 +2176,7 @@ fn expected_part_spec(rec: &Fitq2TensorRecord, part: &str) -> Result<(String, Ve
 }
 
 impl Fitq2Pack {
-    /// 디렉토리의 `fitq_manifest.json`과 모든 샤드를 열고 레이아웃을 검증한다.
-    pub fn open(dir: &Path) -> Result<Self> {
+    fn load_manifest(dir: &Path) -> Result<Fitq2Manifest> {
         let manifest_path = dir.join("fitq_manifest.json");
         let raw_bytes = std::fs::read(&manifest_path).map_err(|e| {
             invalid(format!(
@@ -2187,10 +2190,42 @@ impl Fitq2Pack {
                 manifest_path.display()
             ))
         })?;
-        let manifest = Fitq2Manifest::parse(&raw_val)?;
+        Fitq2Manifest::parse(&raw_val)
+    }
+
+    /// 디렉토리의 `fitq_manifest.json`과 모든 샤드를 열고 레이아웃을 검증한다.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let manifest = Self::load_manifest(dir)?;
         let mut shards = Vec::with_capacity(manifest.shards.len());
         for sm in &manifest.shards {
-            shards.push(Fitq2Shard::open(dir, sm)?);
+            shards.push(Some(Fitq2Shard::open(dir, sm)?));
+        }
+        let pack = Self {
+            dir: dir.to_path_buf(),
+            manifest,
+            shards,
+        };
+        pack.validate_layout()?;
+        Ok(pack)
+    }
+
+    /// 지정한 샤드 인덱스만 mmap 오픈하고, 열린 샤드에 속한 텐서 파트만 레이아웃 검증한다.
+    ///
+    /// 열지 않은 샤드의 파일은 존재할 필요 없으며, 그 샤드의 텐서를 `part_bytes()`로
+    /// 조회할 때 명시적 에러를 반환한다. 같은 인덱스 중복은 무시한다.
+    pub fn open_selected(dir: &Path, shard_indices: &[usize]) -> Result<Self> {
+        let manifest = Self::load_manifest(dir)?;
+        let mut shards: Vec<Option<Fitq2Shard>> = (0..manifest.shards.len()).map(|_| None).collect();
+        for &idx in shard_indices {
+            let sm = manifest.shards.get(idx).ok_or_else(|| {
+                invalid(format!(
+                    "open_selected 샤드 인덱스 범위 오류: {idx} >= {}",
+                    manifest.shards.len()
+                ))
+            })?;
+            if shards[idx].is_none() {
+                shards[idx] = Some(Fitq2Shard::open(dir, sm)?);
+            }
         }
         let pack = Self {
             dir: dir.to_path_buf(),
@@ -2203,13 +2238,16 @@ impl Fitq2Pack {
 
     fn validate_layout(&self) -> Result<()> {
         for (name, rec) in &self.manifest.tensors {
-            let shard = self.shards.get(rec.shard).ok_or_else(|| {
+            let shard_slot = self.shards.get(rec.shard).ok_or_else(|| {
                 invalid(format!("텐서 {name}의 shard 인덱스 범위 오류"))
             })?;
             for (part, st_name) in &rec.parts {
                 let (exp_dtype, exp_shape) = expected_part_spec(rec, part).map_err(|e| {
                     invalid(format!("텐서 {name} 파트 {part}: {e}"))
                 })?;
+                let Some(shard) = shard_slot else {
+                    continue;
+                };
                 let entry = shard.header.get(st_name).ok_or_else(|| {
                     invalid(format!(
                         "샤드 {}에 텐서 {name}.{part}의 safetensors 키 {st_name} 누락",
@@ -2242,6 +2280,20 @@ impl Fitq2Pack {
         self.manifest.tensors.get(name)
     }
 
+    /// 샤드 인덱스가 현재 mmap 오픈되어 있는지 여부.
+    pub fn shard_open(&self, idx: usize) -> bool {
+        self.shards.get(idx).map(Option::is_some).unwrap_or(false)
+    }
+
+    /// 현재 mmap 오픈된 샤드 인덱스 목록(오름차순).
+    pub fn opened_shards(&self) -> Vec<usize> {
+        self.shards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i))
+            .collect()
+    }
+
     /// 텐서 파트 바이트를 mmap에서 복사 없이 슬라이스로 반환한다.
     pub fn part_bytes(&self, tensor: &str, part: &str) -> Result<&[u8]> {
         let rec = self
@@ -2256,7 +2308,20 @@ impl Fitq2Pack {
         let shard = self
             .shards
             .get(rec.shard)
-            .ok_or_else(|| invalid(format!("텐서 {tensor}의 샤드 인덱스 범위 오류")))?;
+            .ok_or_else(|| invalid(format!("텐서 {tensor}의 샤드 인덱스 범위 오류")))?
+            .as_ref()
+            .ok_or_else(|| {
+                let file = self
+                    .manifest
+                    .shards
+                    .get(rec.shard)
+                    .map(|s| s.file.as_str())
+                    .unwrap_or("?");
+                invalid(format!(
+                    "샤드 미로드: 텐서 {tensor}.{part}는 샤드 {} ({file})에 있으며 이 샤드는 열리지 않음",
+                    rec.shard
+                ))
+            })?;
         let entry = shard.header.get(st_name).ok_or_else(|| {
             invalid(format!(
                 "샤드 {}에 safetensors 키 {st_name} 누락",
@@ -2922,6 +2987,68 @@ mod tests {
         })
         .unwrap();
         assert!(Fitq2Pack::open(&d_feat).is_err());
+    }
+
+    #[test]
+    fn open_selected_partial_shards_and_missing_shard_error() {
+        let dir = temp_dir("selected");
+        build_checkpoint(&dir, "2.0", |_| {}).unwrap();
+        // 두 번째 샤드 파일을 지워도 선택 오픈은 성공해야 한다.
+        let shard1_file = dir.join("model-00002-of-00002.safetensors");
+        let saved = std::fs::read(&shard1_file).unwrap();
+        std::fs::remove_file(&shard1_file).unwrap();
+
+        let pack = Fitq2Pack::open_selected(&dir, &[0]).unwrap();
+        assert_eq!(pack.opened_shards(), vec![0]);
+        assert!(pack.shard_open(0));
+        assert!(!pack.shard_open(1));
+
+        // 샤드 0의 텐서는 0-카피 슬라이스로 정상 조회된다.
+        let streams = pack
+            .part_bytes("model.layers.0.self_attn.q_proj.weight", "streams")
+            .unwrap();
+        assert_eq!(streams.len(), 16);
+        assert_eq!(
+            pack.part_bytes("L0.in.q", "bits").unwrap(),
+            u32s_to_bytes(&[0xA5A5_5A5A]).as_slice()
+        );
+
+        // 누락 샤드(1)의 텐서는 명시적 에러를 반환한다.
+        let err = pack
+            .part_bytes("model.embed_tokens.weight", "data")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("샤드 미로드"), "예상치 못한 에러: {msg}");
+        assert!(msg.contains("model-00002-of-00002.safetensors"), "{msg}");
+
+        // 기본 open()은 여전히 전체 샤드를 요구한다.
+        assert!(Fitq2Pack::open(&dir).is_err());
+
+        // 샤드 1 복구 후에는 두 샤드 모두 선택 오픈 가능(중복 인덱스 허용).
+        std::fs::write(&shard1_file, &saved).unwrap();
+        let pack_all = Fitq2Pack::open_selected(&dir, &[1, 0, 1]).unwrap();
+        assert_eq!(pack_all.opened_shards(), vec![0, 1]);
+        assert_eq!(
+            pack_all
+                .part_bytes("model.embed_tokens.weight", "data")
+                .unwrap(),
+            sample_exact_bytes().as_slice()
+        );
+        // 범위 밖 샤드 인덱스는 거부.
+        assert!(Fitq2Pack::open_selected(&dir, &[2]).is_err());
+    }
+
+    #[test]
+    fn open_selected_empty_selection_still_validates_metadata() {
+        let dir = temp_dir("selected_empty");
+        build_checkpoint(&dir, "2.0", |_| {}).unwrap();
+        let pack = Fitq2Pack::open_selected(&dir, &[]).unwrap();
+        assert!(pack.opened_shards().is_empty());
+        assert!(pack.shard_open(0) == false);
+        let err = pack
+            .part_bytes("model.layers.0.self_attn.q_proj.weight", "streams")
+            .unwrap_err();
+        assert!(err.to_string().contains("샤드 미로드"));
     }
 
     // -----------------------------------------------------------------------
