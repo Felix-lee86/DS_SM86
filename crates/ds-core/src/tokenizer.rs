@@ -26,14 +26,29 @@ const QWEN4_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N
 /// 공백 연속 구간의 마지막 두 대안은 [`qwen4_pretokenize`]가 수동으로 처리한다.
 const QWEN4_SPLIT_HEAD: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+";
 
+/// Hy4.1-flash 공식 `tokenizer.json`의 3단 `Split` 시퀀스 패턴(검출 키).
+const HY41_SPLIT_DIGIT: &str = r"\p{N}{1,3}";
+const HY41_SPLIT_CJK: &str = "[一-龥぀-ゟ゠-ヿ]+";
+const HY41_SPLIT_MAIN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+
+/// Hy4.1-flash 사전 토큰화용 컴파일된 정규식 3단.
+#[derive(Debug, Clone)]
+struct Hy41Patterns {
+    digit: regex::Regex,
+    cjk: regex::Regex,
+    main_head: regex::Regex,
+}
+
 /// 사전 토큰화(pre-tokenizer) 종류.
 ///
-/// `tokenizer.json`에서 Qwen4 Split 패턴이 검출될 때만 [`PreTokenizerKind::Qwen4`]이며,
+/// `tokenizer.json`에서 Hy4.1-flash 3-Split 시퀀스가 검출되면 [`PreTokenizerKind::Hy41`],
+/// Qwen4 Split 패턴이 검출되면 [`PreTokenizerKind::Qwen4`]이며,
 /// Muse·Tekken·범용 토크나이저는 기존 경로(`Default`)를 그대로 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTokenizerKind {
     Default,
     Qwen4,
+    Hy41,
 }
 
 /// `tokenizer.json` 기반 BPE 토크나이저.
@@ -61,6 +76,7 @@ pub struct Tokenizer {
     muse_pattern: Option<regex::Regex>,
     pre_kind: PreTokenizerKind,
     qwen4_pattern: Option<regex::Regex>,
+    hy41_patterns: Option<Hy41Patterns>,
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
     /// `tiktoken.model` 네이티브 직로드 시 원시 바이트 → rank(토큰 ID) 테이블.
@@ -330,6 +346,7 @@ impl Tokenizer {
             muse_pattern,
             pre_kind,
             qwen4_pattern,
+            hy41_patterns: None,
             byte_encoder: Vec::new(),
             byte_decoder: HashMap::new(),
             tiktoken_ranks: Some(tiktoken_ranks),
@@ -480,16 +497,23 @@ impl Tokenizer {
         let added_all_lt = !added_tokens.is_empty()
             && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
 
-        let (pre_kind, qwen4_pattern) =
-            if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
-                let pattern = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})"))
-                    .map_err(|e| tok_err(format!("Qwen4 사전 토큰화 패턴 오류: {e}")))?;
-                (PreTokenizerKind::Qwen4, Some(pattern))
-            } else {
-                (PreTokenizerKind::Default, None)
-            };
-        // Qwen4 Split 패턴도 꼬리 공백 전방 탐색을 포함하지만 Qwen4 전용 경로를 쓴다.
-        let muse_pattern = if pre_kind == PreTokenizerKind::Qwen4 {
+        let hy41_patterns = if byte_level {
+            compile_hy41_patterns(root.get("pre_tokenizer"))?
+        } else {
+            None
+        };
+        let (pre_kind, qwen4_pattern) = if hy41_patterns.is_some() {
+            (PreTokenizerKind::Hy41, None)
+        } else if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
+            let pattern = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})"))
+                .map_err(|e| tok_err(format!("Qwen4 사전 토큰화 패턴 오류: {e}")))?;
+            (PreTokenizerKind::Qwen4, Some(pattern))
+        } else {
+            (PreTokenizerKind::Default, None)
+        };
+        // Qwen4·Hy41 Split 패턴도 꼬리 공백 전방 탐색을 포함하지만 전용 경로를 쓴다.
+        let muse_pattern = if matches!(pre_kind, PreTokenizerKind::Qwen4 | PreTokenizerKind::Hy41)
+        {
             None
         } else {
             muse_pattern
@@ -510,6 +534,7 @@ impl Tokenizer {
             muse_pattern,
             pre_kind,
             qwen4_pattern,
+            hy41_patterns,
             byte_encoder,
             byte_decoder,
             tiktoken_ranks: None,
@@ -655,6 +680,7 @@ impl Tokenizer {
             muse_pattern,
             pre_kind: PreTokenizerKind::Default,
             qwen4_pattern: None,
+            hy41_patterns: None,
             byte_encoder,
             byte_decoder,
             tiktoken_ranks: None,
@@ -686,7 +712,7 @@ impl Tokenizer {
             })
     }
 
-    /// 사전 토큰화 종류(Qwen4 Split 패턴 검출 여부).
+    /// 사전 토큰화 종류(Hy41 3-Split/Qwen4 Split 패턴 검출 여부).
     pub fn pre_tokenizer_kind(&self) -> PreTokenizerKind {
         self.pre_kind
     }
@@ -775,10 +801,14 @@ impl Tokenizer {
             return Ok(());
         }
         if let Some(ranks) = self.tiktoken_ranks.as_ref() {
-            let pieces = match (&self.muse_pattern, &self.qwen4_pattern) {
-                (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
-                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
-                (None, None) => pretokenize(segment),
+            let pieces = if let Some(pats) = &self.hy41_patterns {
+                hy41_pretokenize(segment, pats)?
+            } else {
+                match (&self.muse_pattern, &self.qwen4_pattern) {
+                    (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
+                    (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                    (None, None) => pretokenize(segment),
+                }
             };
             let mut parts_scratch = Vec::new();
             for piece in pieces {
@@ -802,10 +832,14 @@ impl Tokenizer {
             return Ok(());
         }
         if self.byte_level {
-            let pieces = match (&self.muse_pattern, &self.qwen4_pattern) {
-                (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
-                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
-                (None, None) => pretokenize(segment),
+            let pieces = if let Some(pats) = &self.hy41_patterns {
+                hy41_pretokenize(segment, pats)?
+            } else {
+                match (&self.muse_pattern, &self.qwen4_pattern) {
+                    (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
+                    (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                    (None, None) => pretokenize(segment),
+                }
             };
             let mut encoded = String::new();
             let mut ids_scratch = Vec::new();
@@ -1246,6 +1280,59 @@ fn extract_split_regex(pre_tokenizer: Option<&Value>) -> Option<&str> {
     split.get("pattern")?.get("Regex")?.as_str()
 }
 
+/// `pre_tokenizer`의 Split 정규식들을 순서대로 추출한다(`Sequence` 또는 단일 `Split`).
+fn extract_sequence_split_regexes(pre_tokenizer: Option<&Value>) -> Vec<&str> {
+    let Some(pre) = pre_tokenizer else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match pre.get("type").and_then(Value::as_str) {
+        Some("Sequence") => pre
+            .get("pretokenizers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default(),
+        Some("Split") => vec![pre],
+        _ => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("Split"))
+        .filter_map(|p| p.get("pattern")?.get("Regex")?.as_str())
+        .collect()
+}
+
+/// Hy4.1-flash 공식 3-Split Sequence(`\p{N}{1,3}` + CJK + 3번째 regex)를 컴파일한다.
+fn compile_hy41_patterns(pre_tokenizer: Option<&Value>) -> Result<Option<Hy41Patterns>> {
+    let splits = extract_sequence_split_regexes(pre_tokenizer);
+    // 공식 tokenizer.json은 3번째 패턴의 `\r\n`이 제어문자(CR/LF)로 디코드되어 있을 수 있다.
+    let main_normalized = splits
+        .get(2)
+        .map(|p| p.replace('\r', r"\r").replace('\n', r"\n"));
+    if splits.len() < 3
+        || splits[0] != HY41_SPLIT_DIGIT
+        || splits[1] != HY41_SPLIT_CJK
+        || main_normalized.as_deref() != Some(HY41_SPLIT_MAIN)
+    {
+        return Ok(None);
+    }
+    let digit = regex::Regex::new(splits[0])
+        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 숫자 패턴 오류: {e}")))?;
+    let cjk = regex::Regex::new(splits[1])
+        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 CJK 패턴 오류: {e}")))?;
+    // 전방 탐색을 쓰는 꼬리 공백 대안은 [split_hy41_main]이 수동 처리하므로 제거한다.
+    let main = splits[2];
+    let head = main
+        .strip_suffix(r"|\s+(?!\S)|\s+")
+        .unwrap_or(main);
+    let main_head = regex::Regex::new(&format!("^(?:{head})"))
+        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 패턴 오류: {e}")))?;
+    Ok(Some(Hy41Patterns {
+        digit,
+        cjk,
+        main_head,
+    }))
+}
+
 /// JSON 트리 어디에든 `"type": target` 객체가 있는지 검사한다.
 fn contains_type(value: Option<&Value>, target: &str) -> bool {
     match value {
@@ -1310,6 +1397,79 @@ fn has_split_regex(value: Option<&Value>, pattern: &str) -> bool {
         Some(Value::Array(arr)) => arr.iter().any(|v| has_split_regex(Some(v), pattern)),
         _ => false,
     }
+}
+
+/// 정규식 매치를 `Isolated` 동작으로 분리한다(매치와 매치 사이 공백 구간을 모두 조각으로 유지).
+fn split_isolated<'a>(text: &'a str, re: &regex::Regex, out: &mut Vec<&'a str>) {
+    let mut last = 0usize;
+    for m in re.find_iter(text) {
+        if m.start() > last {
+            out.push(&text[last..m.start()]);
+        }
+        if m.end() > m.start() {
+            out.push(&text[m.start()..m.end()]);
+        }
+        last = m.end();
+    }
+    if last < text.len() {
+        out.push(&text[last..]);
+    }
+}
+
+/// Hy41 3번째 Split(전방 탐색 포함)을 기존 Qwen4와 동일한 꼬리 공백 규칙으로 적용한다.
+fn split_hy41_main<'a>(
+    mut text: &'a str,
+    head: &regex::Regex,
+    out: &mut Vec<&'a str>,
+) -> Result<()> {
+    while !text.is_empty() {
+        let len = match head.find(text).filter(|m| !m.is_empty()) {
+            Some(m) => m.end(),
+            None => {
+                let ws_end = scan_class(text, 0, char::is_whitespace);
+                if ws_end == 0 {
+                    // Split(Isolated)의 비매치 구간: 다음 매치가 시작될 때까지를 한 조각으로 유지한다.
+                    let mut end = text.len();
+                    let mut idx = text.chars().next().map_or(1, char::len_utf8);
+                    while idx < text.len() {
+                        if head
+                            .find(&text[idx..])
+                            .is_some_and(|m| !m.is_empty() && m.start() == 0)
+                        {
+                            end = idx;
+                            break;
+                        }
+                        idx += text[idx..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    out.push(&text[..end]);
+                    text = &text[end..];
+                    continue;
+                }
+                match text[..ws_end].char_indices().next_back() {
+                    Some((last, _)) if ws_end < text.len() && last > 0 => last,
+                    _ => ws_end,
+                }
+            }
+        };
+        out.push(&text[..len]);
+        text = &text[len..];
+    }
+    Ok(())
+}
+
+/// Hy4.1-flash 사전 토큰화: 3단 `Split` Isolated 시퀀스를 순서대로 적용한다.
+fn hy41_pretokenize<'a>(text: &'a str, pats: &Hy41Patterns) -> Result<Vec<&'a str>> {
+    let mut stage1 = Vec::new();
+    split_isolated(text, &pats.digit, &mut stage1);
+    let mut stage2 = Vec::new();
+    for piece in stage1 {
+        split_isolated(piece, &pats.cjk, &mut stage2);
+    }
+    let mut out = Vec::new();
+    for piece in stage2 {
+        split_hy41_main(piece, &pats.main_head, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// Qwen4 사전 토큰화.
@@ -2303,6 +2463,44 @@ mod tests {
             "invert": false
         }));
         assert!(single.muse_pattern.is_some());
+    }
+
+    #[test]
+    fn tokenizer_json_hy41_sequence_split_detects_and_pretokenizes() {
+        let tok = tokenizer_with_pre_tokenizer(json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_DIGIT}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_CJK}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_MAIN}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+            ]
+        }));
+        assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::Hy41);
+        assert!(tok.muse_pattern.is_none());
+        assert!(tok.qwen4_pattern.is_none());
+        let pats = tok.hy41_patterns.as_ref().expect("Hy41 패턴이 로드되어야 한다");
+        assert_eq!(hy41_pretokenize("1234567", pats).unwrap(), ["123", "456", "7"]);
+        assert_eq!(
+            hy41_pretokenize("서울특별시 2026년", pats).unwrap(),
+            ["서울특별시", " ", "202", "6", "년"]
+        );
+        assert_eq!(hy41_pretokenize("   abc", pats).unwrap(), ["  ", " abc"]);
+        assert_eq!(
+            hy41_pretokenize("中文 测试！", pats).unwrap(),
+            ["中文", " ", "测试", "！"]
+        );
+        let ids = tok.encode("서울 123 abc").unwrap();
+        assert_eq!(tok.decode(&ids, false).unwrap(), "서울 123 abc");
+
+        // 3-Split 시퀀스가 아닌 일반 Split은 기존 Default 경로를 유지한다.
+        let generic = tokenizer_with_pre_tokenizer(json!({
+            "type": "Split",
+            "pattern": {"Regex": "[a-z]+|[^a-z]+"},
+            "behavior": "Isolated",
+            "invert": false
+        }));
+        assert_eq!(generic.pre_tokenizer_kind(), PreTokenizerKind::Default);
     }
 
     #[test]

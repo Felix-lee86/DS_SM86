@@ -1277,6 +1277,9 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     engram: Option<crate::hy41_engram::Hy41EngramRuntime<'d>>,
     token_history: Vec<u32>,
     pending_verify_tokens: Vec<u32>,
+    heatmap_path: Option<String>,
+    routing_counts: Vec<[u64; HY41_NUM_EXPERTS]>,
+    routing_tokens: u64,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1402,6 +1405,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             pack.manifest(),
             model_dir,
         )?;
+        let heatmap_path = std::env::var("HY41_DUMP_HEATMAP")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let routing_counts = if heatmap_path.is_some() {
+            vec![[0u64; HY41_NUM_EXPERTS]; HY41_NUM_LAYERS - 1]
+        } else {
+            Vec::new()
+        };
         let finish_mod = module(driver, Hy41MoeFinish.artifact_stem())?;
         Ok(Self {
             driver,
@@ -1427,6 +1438,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             engram,
             token_history: Vec::with_capacity(cap.min(4096)),
             pending_verify_tokens: Vec::with_capacity(ROWS),
+            heatmap_path,
+            routing_counts,
+            routing_tokens: 0,
         })
     }
 
@@ -1476,6 +1490,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
     /// 새 요청 시작 시 KV·토큰 히스토리만 초기화한다(GPU Hot-LRU 전문가 캐시는 유지).
     pub fn reset_session(&mut self) {
+        self.dump_routing_heatmap();
         self.exec.reset_session();
         self.pos = 0;
         self.token_history.clear();
@@ -1620,6 +1635,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .collect();
         if ids.iter().any(|&id| id as usize >= HY41_NUM_EXPERTS) {
             return Err(format!("Hy41 L{layer} 라우터 ID 범위 오류"));
+        }
+        if let Some(layer_cnts) = self.routing_counts.get_mut(layer - 1) {
+            for &id in &ids {
+                layer_cnts[id as usize] += 1;
+            }
+            if layer == 1 {
+                self.routing_tokens += m as u64;
+            }
         }
         let weights = fp32(&w_raw);
         let x_i8: Vec<i8> = a_raw.iter().map(|&b| b as i8).collect();
@@ -1766,6 +1789,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         let t_all = Instant::now();
         let start = self.pos;
+        if let Some(eng) = self.engram.as_mut() {
+            eng.begin_prefetch(&self.token_history, token_ids, start);
+        }
         self.exec.embed_tokens(token_ids)?;
         for layer in 0..HY41_NUM_LAYERS {
             if let Some(eng) = self.engram.as_mut() {
@@ -1822,6 +1848,50 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .map(|b| fp32(b))
             .unwrap_or_default();
         Ok((fp32(&raw), hidden))
+    }
+
+    /// `HY41_DUMP_HEATMAP` 활성 시 41층×512전문가 라우팅 히트맵 JSON을 기록한다.
+    pub fn dump_routing_heatmap(&self) {
+        let Some(path) = self.heatmap_path.as_deref() else {
+            return;
+        };
+        if self.routing_counts.is_empty() || self.routing_tokens == 0 {
+            return;
+        }
+        let mut layers_json = Vec::with_capacity(self.routing_counts.len());
+        for (li, cnts) in self.routing_counts.iter().enumerate() {
+            let layer = li + 1;
+            let mut gate_codes = [0u32; HY41_NUM_EXPERTS];
+            let mut down_codes = [0u32; HY41_NUM_EXPERTS];
+            if let Some(table) = self.index.layer(layer) {
+                for e in 0..HY41_NUM_EXPERTS {
+                    gate_codes[e] = table.gate_up[e].code_id;
+                    down_codes[e] = table.down[e].code_id;
+                }
+            }
+            layers_json.push(serde_json::json!({
+                "layer": layer,
+                "counts": cnts.as_slice(),
+                "gate_codes": gate_codes.as_slice(),
+                "down_codes": down_codes.as_slice(),
+            }));
+        }
+        let doc = serde_json::json!({
+            "total_routed_tokens": self.routing_tokens,
+            "num_layers": self.routing_counts.len(),
+            "num_experts": HY41_NUM_EXPERTS,
+            "layers": layers_json,
+        });
+        if let Ok(s) = serde_json::to_string(&doc) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for Hy41E2eExecutor<'_, '_> {
+    fn drop(&mut self) {
+        self.dump_routing_heatmap();
     }
 }
 

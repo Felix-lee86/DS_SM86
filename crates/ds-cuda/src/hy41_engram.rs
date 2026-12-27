@@ -18,6 +18,8 @@ use std::io::Read;
 #[cfg(not(target_os = "linux"))]
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 const D: usize = 3072;
 const HEAD_DIM: usize = 96;
@@ -420,10 +422,10 @@ impl DirectTableFile {
 }
 
 // ---------------------------------------------------------------------------
-// 층별 Engram 상태 + GPU 런타임
+// 층별 Engram 상태 + 백그라운드 O_DIRECT 프리페치 + GPU 런타임
 // ---------------------------------------------------------------------------
 
-struct EngramLayerState<'d> {
+struct EngramHostLayer {
     layer_id: usize,
     token_map: Vec<i64>,
     pad_mapped: i64,
@@ -433,6 +435,9 @@ struct EngramLayerState<'d> {
     /// CPU 16헤드 RMSNorm 가중치 (`[16][96] f32`).
     head_norms: [[f32; HEAD_DIM]; N_COLS],
     table: DirectTableFile,
+}
+
+struct EngramLayerGpu<'d> {
     /// 연속 `[4, 3072]` BF16 장치 버퍼(커널 단순 인덱싱용, 층당 96 KB).
     key_bias_4: DeviceBuf<'d>,
     norm_key_4: DeviceBuf<'d>,
@@ -440,12 +445,157 @@ struct EngramLayerState<'d> {
     hc_scales_4: DeviceBuf<'d>,
 }
 
-/// Hy4.1 Engram 4L(`L1/11/21/31`) 호스트+GPU 통합 런타임.
-pub struct Hy41EngramRuntime<'d> {
-    driver: &'d CudaDriver,
+type PrefetchItem = Result<(Vec<f32>, Vec<u8>, u64)>;
+
+struct PrefetchState {
+    gen: u64,
+    shutdown: bool,
+    prev_tokens: [Option<u32>; 2],
+    cur_tokens: Vec<u32>,
+    ready: [Option<PrefetchItem>; 4],
+}
+
+struct PrefetchShared {
     pad_id: u32,
     image_token_id: Option<u32>,
-    layers: BTreeMap<usize, EngramLayerState<'d>>,
+    host_layers: Vec<EngramHostLayer>,
+    state: Mutex<PrefetchState>,
+    req_cv: Condvar,
+    done_cv: Condvar,
+}
+
+fn layer_slot_idx(layer_id: usize) -> Option<usize> {
+    ENGRAM_LAYERS.iter().position(|&l| l == layer_id)
+}
+
+fn compute_layer_lookup(
+    ls: &EngramHostLayer,
+    pad_id: u32,
+    image_token_id: Option<u32>,
+    prev_tokens: [Option<u32>; 2],
+    cur_tokens: &[u32],
+) -> PrefetchItem {
+    let m = cur_tokens.len();
+    let map_tok = |tok: u32| -> i64 {
+        let idx = tok as usize;
+        if idx < ls.token_map.len() {
+            ls.token_map[idx]
+        } else {
+            ls.pad_mapped
+        }
+    };
+    let tok_rel = |rel: isize| -> i64 {
+        if rel < 0 {
+            let idx = (rel + 2) as usize; // -2 -> 0, -1 -> 1
+            if rel >= -2 {
+                prev_tokens[idx].map(map_tok).unwrap_or(ls.pad_mapped)
+            } else {
+                ls.pad_mapped
+            }
+        } else {
+            let r = rel as usize;
+            if r < m {
+                map_tok(cur_tokens[r])
+            } else {
+                ls.pad_mapped
+            }
+        }
+    };
+
+    let mut row_ids = vec![0usize; m * N_COLS];
+    let mut keep = vec![0u8; m];
+    for t in 0..m {
+        let tid = cur_tokens[t];
+        let is_keep = tid != pad_id && image_token_id.is_none_or(|img| tid != img);
+        keep[t] = u8::from(is_keep);
+        let ti = t as isize;
+        let c0 = tok_rel(ti);
+        let c1 = tok_rel(ti - 1);
+        let c2 = tok_rel(ti - 2);
+        let p0 = c0.wrapping_mul(ls.multipliers[0]);
+        let p1 = c1.wrapping_mul(ls.multipliers[1]);
+        let p2 = c2.wrapping_mul(ls.multipliers[2]);
+        let h2 = p0 ^ p1;
+        let h3 = h2 ^ p2;
+        let base = t * N_COLS;
+        for j in 0..8 {
+            row_ids[base + j] = (h2.rem_euclid(ls.primes[0][j]) + ls.offsets[j]) as usize;
+            row_ids[base + 8 + j] =
+                (h3.rem_euclid(ls.primes[1][j]) + ls.offsets[8 + j]) as usize;
+        }
+    }
+
+    // 유니크 행 중복 제거 후 NVMe O_DIRECT 병렬 pread (최대 4스레드 — CPU MoE 워커와 경합 최소화)
+    let mut uniq = row_ids.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let n_uniq = uniq.len();
+    let mut uniq_rows = vec![[0u8; ROW_BYTES]; n_uniq];
+    let table = &ls.table;
+    if n_uniq <= 4 {
+        for (idx, &r) in uniq.iter().enumerate() {
+            table.read_row(r, &mut uniq_rows[idx])?;
+        }
+    } else {
+        let n_threads = n_uniq.min(4);
+        let chunk = (n_uniq + n_threads - 1) / n_threads;
+        let err_slot = Mutex::new(None::<String>);
+        thread::scope(|s| {
+            for (ci, dst_chunk) in uniq_rows.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let ids_chunk = &uniq[start..start + dst_chunk.len()];
+                let err_ref = &err_slot;
+                s.spawn(move || {
+                    for (i, &r) in ids_chunk.iter().enumerate() {
+                        if let Err(e) = table.read_row(r, &mut dst_chunk[i]) {
+                            let mut g = err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+
+    // CPU 16헤드 RMSNorm (BF16 -> f32 -> RMSNorm)
+    let mut emb_host = vec![0.0f32; m * PLE_DIM];
+    for t in 0..m {
+        for col in 0..N_COLS {
+            let r = row_ids[t * N_COLS + col];
+            let ui = uniq.binary_search(&r).unwrap();
+            let raw = &uniq_rows[ui];
+            let mut vals = [0.0f32; HEAD_DIM];
+            let mut sq = 0.0f32;
+            for d in 0..HEAD_DIM {
+                let v = bf16_to_f32(u16::from_le_bytes([raw[2 * d], raw[2 * d + 1]]));
+                vals[d] = v;
+                sq += v * v;
+            }
+            let inv = 1.0f32 / (sq / (HEAD_DIM as f32) + ENGRAM_NORM_EPS).sqrt();
+            let wn = &ls.head_norms[col];
+            let dst =
+                &mut emb_host[t * PLE_DIM + col * HEAD_DIM..t * PLE_DIM + (col + 1) * HEAD_DIM];
+            for d in 0..HEAD_DIM {
+                dst[d] = vals[d] * inv * wn[d];
+            }
+        }
+    }
+    Ok((emb_host, keep, n_uniq as u64))
+}
+
+/// Hy4.1 Engram 4L(`L1/11/21/31`) 호스트+GPU 통합 런타임(백그라운드 O_DIRECT 프리페치 지원).
+pub struct Hy41EngramRuntime<'d> {
+    driver: &'d CudaDriver,
+    shared: Arc<PrefetchShared>,
+    prefetch_thread: Option<JoinHandle<()>>,
+    prefetch_active: bool,
+    gpu_layers: BTreeMap<usize, EngramLayerGpu<'d>>,
     emb_dev: DeviceBuf<'d>,
     keys_dev: DeviceBuf<'d>,
     val_dev: DeviceBuf<'d>,
@@ -453,6 +603,19 @@ pub struct Hy41EngramRuntime<'d> {
     pub lookup_ms: f64,
     pub apply_ms: f64,
     pub total_rows_read: u64,
+}
+
+impl Drop for Hy41EngramRuntime<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.shutdown = true;
+            self.shared.req_cv.notify_all();
+        }
+        if let Some(h) = self.prefetch_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn d2h_vec(
@@ -508,7 +671,8 @@ impl<'d> Hy41EngramRuntime<'d> {
         let Some(cfg) = Hy41EngramConfig::from_dir(model_dir)? else {
             return Ok(None);
         };
-        let mut layers = BTreeMap::new();
+        let mut host_layers = Vec::with_capacity(ENGRAM_LAYERS.len());
+        let mut gpu_layers = BTreeMap::new();
         for &lid in &ENGRAM_LAYERS {
             let Some(ew) = w.layers.get(lid).and_then(|l| l.engram.as_ref()) else {
                 return Ok(None);
@@ -575,17 +739,19 @@ impl<'d> Hy41EngramRuntime<'d> {
             let norm_query_4 = pack_bf16_4(driver, stream, &ew.norm_query)?;
             let hc_scales_4 = pack_bf16_4(driver, stream, &ew.unified_per_hc_scales)?;
 
-            layers.insert(
+            host_layers.push(EngramHostLayer {
+                layer_id: lid,
+                token_map,
+                pad_mapped,
+                primes,
+                offsets,
+                multipliers,
+                head_norms,
+                table,
+            });
+            gpu_layers.insert(
                 lid,
-                EngramLayerState {
-                    layer_id: lid,
-                    token_map,
-                    pad_mapped,
-                    primes,
-                    offsets,
-                    multipliers,
-                    head_norms,
-                    table,
+                EngramLayerGpu {
                     key_bias_4,
                     norm_key_4,
                     norm_query_4,
@@ -594,6 +760,56 @@ impl<'d> Hy41EngramRuntime<'d> {
             );
         }
 
+        let shared = Arc::new(PrefetchShared {
+            pad_id: cfg.pad_id,
+            image_token_id: cfg.image_token_id,
+            host_layers,
+            state: Mutex::new(PrefetchState {
+                gen: 0,
+                shutdown: false,
+                prev_tokens: [None, None],
+                cur_tokens: Vec::new(),
+                ready: [None, None, None, None],
+            }),
+            req_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let bg_shared = Arc::clone(&shared);
+        let prefetch_thread = thread::Builder::new()
+            .name("hy41-engram-prefetch".into())
+            .spawn(move || {
+                let mut last_gen = 0u64;
+                loop {
+                    let (cur_gen, prev_tokens, cur_tokens) = {
+                        let mut st = bg_shared.state.lock().unwrap();
+                        while !st.shutdown && st.gen == last_gen {
+                            st = bg_shared.req_cv.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        (st.gen, st.prev_tokens, st.cur_tokens.clone())
+                    };
+                    last_gen = cur_gen;
+                    for (slot, ls) in bg_shared.host_layers.iter().enumerate() {
+                        let res = compute_layer_lookup(
+                            ls,
+                            bg_shared.pad_id,
+                            bg_shared.image_token_id,
+                            prev_tokens,
+                            &cur_tokens,
+                        );
+                        let mut st = bg_shared.state.lock().unwrap();
+                        if st.gen != cur_gen || st.shutdown {
+                            break;
+                        }
+                        st.ready[slot] = Some(res);
+                        bg_shared.done_cv.notify_all();
+                    }
+                }
+            })
+            .map_err(|e| format!("Engram 프리페치 스레드 생성 실패: {e}"))?;
+
         let emb_dev = driver.mem_alloc(MAX_M * PLE_DIM * 4).map_err(err)?;
         let keys_dev = driver.mem_alloc(4 * MAX_M * D * 4).map_err(err)?;
         let val_dev = driver.mem_alloc(MAX_M * D * 4).map_err(err)?;
@@ -601,9 +817,10 @@ impl<'d> Hy41EngramRuntime<'d> {
 
         Ok(Some(Self {
             driver,
-            pad_id: cfg.pad_id,
-            image_token_id: cfg.image_token_id,
-            layers,
+            shared,
+            prefetch_thread: Some(prefetch_thread),
+            prefetch_active: false,
+            gpu_layers,
             emb_dev,
             keys_dev,
             val_dev,
@@ -615,11 +832,33 @@ impl<'d> Hy41EngramRuntime<'d> {
     }
 
     pub fn is_direct_io(&self) -> bool {
-        self.layers.values().all(|l| l.table.is_direct())
+        self.shared.host_layers.iter().all(|l| l.table.is_direct())
     }
 
     pub fn layer_count(&self) -> usize {
-        self.layers.len()
+        self.shared.host_layers.len()
+    }
+
+    /// L0 진입 직전 호출: L1→L11→L21→L31 NVMe O_DIRECT pread + 16헤드 RMSNorm을 백그라운드에서 선행 시작한다.
+    pub fn begin_prefetch(&mut self, history: &[u32], cur_tokens: &[u32], start_pos: usize) {
+        if cur_tokens.is_empty() || cur_tokens.len() > MAX_M {
+            self.prefetch_active = false;
+            return;
+        }
+        let prev2 = (start_pos >= 2)
+            .then(|| history.get(start_pos - 2).copied())
+            .flatten();
+        let prev1 = (start_pos >= 1)
+            .then(|| history.get(start_pos - 1).copied())
+            .flatten();
+        let mut st = self.shared.state.lock().unwrap();
+        st.prev_tokens = [prev2, prev1];
+        st.cur_tokens.clear();
+        st.cur_tokens.extend_from_slice(cur_tokens);
+        st.ready = [None, None, None, None];
+        st.gen = st.gen.wrapping_add(1);
+        self.shared.req_cv.notify_one();
+        self.prefetch_active = true;
     }
 
     /// 현재 위치 `start_pos`에 연속 입력되는 `cur_tokens` (`M=1..16`)에 대해 `layer_id` Engram을
@@ -633,7 +872,10 @@ impl<'d> Hy41EngramRuntime<'d> {
         cur_tokens: &[u32],
         start_pos: usize,
     ) -> Result<()> {
-        let Some(ls) = self.layers.get(&layer_id) else {
+        let Some(slot) = layer_slot_idx(layer_id) else {
+            return Ok(());
+        };
+        let Some(lg) = self.gpu_layers.get(&layer_id) else {
             return Ok(());
         };
         let m = cur_tokens.len();
@@ -642,124 +884,35 @@ impl<'d> Hy41EngramRuntime<'d> {
         }
 
         let t0 = std::time::Instant::now();
-        // 1) CPU N-gram 해시 계산 (history[..start_pos] + cur_tokens[..m])
-        let map_tok = |tok: u32| -> i64 {
-            let idx = tok as usize;
-            if idx < ls.token_map.len() {
-                ls.token_map[idx]
-            } else {
-                ls.pad_mapped
+        let (emb_host, keep, n_uniq) = if self.prefetch_active {
+            let mut st = self.shared.state.lock().unwrap();
+            while st.ready[slot].is_none() {
+                st = self.shared.done_cv.wait(st).unwrap();
             }
-        };
-        let tok_at = |abs_pos: isize| -> i64 {
-            if abs_pos < 0 {
-                return ls.pad_mapped;
+            let item = st.ready[slot].take().unwrap()?;
+            if slot + 1 == self.shared.host_layers.len() {
+                self.prefetch_active = false;
             }
-            let p = abs_pos as usize;
-            if p < start_pos {
-                if p < history.len() {
-                    map_tok(history[p])
-                } else {
-                    ls.pad_mapped
-                }
-            } else {
-                let rel = p - start_pos;
-                if rel < m {
-                    map_tok(cur_tokens[rel])
-                } else {
-                    ls.pad_mapped
-                }
-            }
-        };
-
-        let mut row_ids = vec![0usize; m * N_COLS];
-        let mut keep = vec![0u8; m];
-        for t in 0..m {
-            let tid = cur_tokens[t];
-            let is_keep = tid != self.pad_id && self.image_token_id.is_none_or(|img| tid != img);
-            keep[t] = u8::from(is_keep);
-            let pos = (start_pos + t) as isize;
-            let c0 = tok_at(pos);
-            let c1 = tok_at(pos - 1);
-            let c2 = tok_at(pos - 2);
-            let p0 = c0.wrapping_mul(ls.multipliers[0]);
-            let p1 = c1.wrapping_mul(ls.multipliers[1]);
-            let p2 = c2.wrapping_mul(ls.multipliers[2]);
-            let h2 = p0 ^ p1;
-            let h3 = h2 ^ p2;
-            let base = t * N_COLS;
-            for j in 0..8 {
-                row_ids[base + j] = (h2.rem_euclid(ls.primes[0][j]) + ls.offsets[j]) as usize;
-                row_ids[base + 8 + j] =
-                    (h3.rem_euclid(ls.primes[1][j]) + ls.offsets[8 + j]) as usize;
-            }
-        }
-
-        // 2) 유니크 행 중복 제거 후 NVMe O_DIRECT 병렬 pread (최대 8스레드)
-        let mut uniq = row_ids.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        let n_uniq = uniq.len();
-        self.total_rows_read += n_uniq as u64;
-
-        let mut uniq_rows = vec![[0u8; ROW_BYTES]; n_uniq];
-        let table = &ls.table;
-        if n_uniq <= 4 {
-            for (idx, &r) in uniq.iter().enumerate() {
-                table.read_row(r, &mut uniq_rows[idx])?;
-            }
+            item
         } else {
-            let n_threads = n_uniq.min(8);
-            let chunk = (n_uniq + n_threads - 1) / n_threads;
-            let err_slot = std::sync::Mutex::new(None::<String>);
-            std::thread::scope(|s| {
-                for (ci, dst_chunk) in uniq_rows.chunks_mut(chunk).enumerate() {
-                    let start = ci * chunk;
-                    let ids_chunk = &uniq[start..start + dst_chunk.len()];
-                    let err_ref = &err_slot;
-                    s.spawn(move || {
-                        for (i, &r) in ids_chunk.iter().enumerate() {
-                            if let Err(e) = table.read_row(r, &mut dst_chunk[i]) {
-                                let mut g = err_ref.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(e) = err_slot.into_inner().unwrap() {
-                return Err(e);
-            }
-        }
-
-        // 3) CPU 16헤드 RMSNorm (BF16 -> f32 -> RMSNorm -> BF16 반올림 정합 -> f32)
-        let mut emb_host = vec![0.0f32; m * PLE_DIM];
-        for t in 0..m {
-            for col in 0..N_COLS {
-                let r = row_ids[t * N_COLS + col];
-                let ui = uniq.binary_search(&r).unwrap();
-                let raw = &uniq_rows[ui];
-                let mut vals = [0.0f32; HEAD_DIM];
-                let mut sq = 0.0f32;
-                for d in 0..HEAD_DIM {
-                    let v = bf16_to_f32(u16::from_le_bytes([raw[2 * d], raw[2 * d + 1]]));
-                    vals[d] = v;
-                    sq += v * v;
-                }
-                let inv = 1.0f32 / (sq / (HEAD_DIM as f32) + ENGRAM_NORM_EPS).sqrt();
-                let wn = &ls.head_norms[col];
-                let dst = &mut emb_host[t * PLE_DIM + col * HEAD_DIM..t * PLE_DIM + (col + 1) * HEAD_DIM];
-                for d in 0..HEAD_DIM {
-                    dst[d] = vals[d] * inv * wn[d];
-                }
-            }
-        }
+            let prev2 = (start_pos >= 2)
+                .then(|| history.get(start_pos - 2).copied())
+                .flatten();
+            let prev1 = (start_pos >= 1)
+                .then(|| history.get(start_pos - 1).copied())
+                .flatten();
+            compute_layer_lookup(
+                &self.shared.host_layers[slot],
+                self.shared.pad_id,
+                self.shared.image_token_id,
+                [prev2, prev1],
+                cur_tokens,
+            )?
+        };
+        self.total_rows_read += n_uniq;
         self.lookup_ms += t0.elapsed().as_secs_f64() * 1e3;
 
-        // 4) GPU H2D + 5개 plain8 선형(key_projs[0..4], value_proj) + 융합 커널 1회
+        // GPU H2D + 5개 plain8 선형(key_projs[0..4], value_proj) + 융합 커널 1회
         let t1 = std::time::Instant::now();
         let emb_bytes = unsafe {
             std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4)
@@ -794,12 +947,12 @@ impl<'d> Hy41EngramRuntime<'d> {
         let streams_ptr = exec.streams();
         let keys_ptr = self.keys_dev.as_raw();
         let val_ptr = self.val_dev.as_raw();
-        let kb_ptr = ls.key_bias_4.as_raw();
+        let kb_ptr = lg.key_bias_4.as_raw();
         let vb_ptr = ew.value_proj_bias.ptr;
-        let nk_ptr = ls.norm_key_4.as_raw();
-        let nq_ptr = ls.norm_query_4.as_raw();
+        let nk_ptr = lg.norm_key_4.as_raw();
+        let nq_ptr = lg.norm_query_4.as_raw();
         let pg_ptr = ew.unified_pre_gamma.ptr;
-        let hs_ptr = ls.hc_scales_4.as_raw();
+        let hs_ptr = lg.hc_scales_4.as_raw();
         let keep_ptr = self.keep_dev.as_raw();
         let m_i32 = m as i32;
         exec.launch_mla(
@@ -820,7 +973,7 @@ impl<'d> Hy41EngramRuntime<'d> {
                 m_i32
             ],
         )?;
-        let _ = ls.layer_id;
+        let _ = self.shared.host_layers[slot].layer_id;
         self.apply_ms += t1.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
