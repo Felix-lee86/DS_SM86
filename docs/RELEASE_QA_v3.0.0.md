@@ -8,7 +8,7 @@
 
 - **FITQ 2.0 포맷 지원:** `fq0p5`~`fq6`, `plain8`, `int8row` 등 FITQ 2.0 16종 통합 코덱을 네이티브 지원합니다. 기존 FITQ 1.0(`.fitq`) 체크포인트도 폴더 내 파일 형식에 따라 자동 분기되어 그대로 사용할 수 있습니다.
 - **신규 공식 체크포인트 라인업:**
-  - `Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (24GB 1M 메인 / 16GB 128K 확장)
+  - `Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (24GB 1M 메인 / 16GB 1M 확장)
   - `Qwen4-35B-A3B-FITQ2-3.75bpw` (24GB 256K 메인)
   - `Qwen4-35B-A3B-FITQ2-1.75bpw` (12GB 128K 확장)
 - **Zero-VRAM 비전 및 투기 디코딩 통합:** FITQ 2.0 비전(`fq6`) 온디맨드 스트리밍(`+0 B` 상주 VRAM)과 DFlash2 투기 디코딩(`lmhead_svd512.bin` 동봉)을 단일 바이너리에서 지원합니다.
@@ -20,11 +20,11 @@
 | 환경 | 권장 모델 | VRAM (가중치 / 총) | 컨텍스트 | AR / Spec | 비전 · 무손실 |
 |---|---|---:|---|---|---|
 | **24GB 메인 (Dense · 1M)** | `Muse 3.8bpw` | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | AR `45.9` · Spec `28.2~28.6 ms` | `512² 1.00s` · `FHD 2.87s` (`+0 B`) · `AR==Spec 4/4` |
-| **16GB 확장 (Dense · 128K)** | `Muse 3.8bpw` | `13.19 / 14.85 GiB` | `128K` (`Near 64K`) | Spec `29.8 ms` (`64~268 t/s`) | `512² 1.25s` (`+0 B`) · SVD+비전 ON |
+| **16GB 확장 (Dense · 1M)** | `Muse 3.8bpw` | `13.19 / 14.96 GiB` | `1M` (`Near 64K`) | Spec `29.4 ms` (`59~284 t/s`) | `16K PF 2,312` · `512² 1.14s` (`+0 B`) · SVD+비전 ON |
 | **24GB 메인 (MoE · 256K~384K)** | `Qwen4 3.75bpw` | `15.87 / 20.86~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.3` · Spec `12.0~12.6 ms` | `512² 0.33s` (`+0 B`) · `AR==Spec 4/4` |
 | **12GB 확장 (MoE · 128K)** | `Qwen4 1.75bpw` | `7.84 / 10.53 GiB` | `128K` (`INT8 KV`) | AR `155.8` · Spec `104~272 t/s` | `512² 1.72s` (`+0 B`) · `AR==Spec 4/4` |
 
-- **16GB 확장 기동 옵션 (`Muse 3.8bpw`):** `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=65536`
+- **16GB 확장 기동 옵션 (`Muse 3.8bpw`, 기본 `1M`):** `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_KV_RESIDENT=65536` *(호스트 RAM이 부족한 경우에만 `DS_MAX_CONTEXT` 축소)*
 - **24GB 384K 풀활용 (`Qwen4 3.75bpw`):** `DS_QWEN4_CTX=393216` (`22.36 GiB`, OOM 없이 정상 동작 확인)
 - **12GB 하위 호환 (`Muse`):** FITQ 1.0 `Muse-Glimmer-1.5-30B-FITQ-t3` (`11,053 MiB`)도 `v3.0.0` 단일 바이너리에서 그대로 지원합니다.
 

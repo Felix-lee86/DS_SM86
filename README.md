@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, KL `0.0117`, `fq6` Zero-VRAM 비전, `lmhead_svd512` 동봉 |
 | `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.86~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.3` / Spec `462.9 tok/s`, 16K PF `7.18K`, Zero-VRAM 비전, QSA |
-| `16GB 확장 (Dense · 128K)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.85 GiB` | `128K` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, SVD+비전 ON |
+| `16GB 확장 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.96 GiB` | `1M` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, 기본 1M · SVD+비전 ON |
 | `12GB 확장 (MoE · 128K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 10.53 GiB` | `128K` (`INT8 KV`) | 12GB 단일 카드 35B MoE + 비전(`+0 B`) + AR `155.8` / Spec `AR==Spec 4/4` |
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
@@ -57,7 +57,7 @@
 | `reasoning` | **498.53** | 236.32 | 2,855.2 | **284.7** | 275.5 | **286.7** | 337.0 |
 
 - **Hard 장문**: Muse `3.8bpw` (`130,816` tok, 3/3) Decode **`136.15 tok/s`** · Qwen4 `3.75bpw` (`130,816` tok) Decode **`180.7 tok/s`** / Prefill **`6,798 tok/s`** · Qwen4 `1.75bpw` (`110,000` tok) Decode **`229.8 tok/s`** / Prefill **`6,562 tok/s`**.
-- **Muse `3.8bpw` 16GB 확장 티어 실측** (`DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_MAX_CONTEXT=131072 DS_KV_RESIDENT=65536`): VRAM **`14.85 GiB`**, `draft_svd: true`, `vision: true`, 16K PF `2,214 tok/s`, Spec `29.8 ms` (`ko 63.6` / `py 238.5` / `math 267.6` / `en 94.6 tok/s`), `512×512` 비전 `1.247 s` (`+0 B`) PASS.
+- **Muse `3.8bpw` 16GB 확장 티어 실측 (기본 `1M`, `DS_MAX_CONTEXT` 미지정)** (`DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_KV_RESIDENT=65536`): `ctx=1,048,576`, VRAM **`14.96 GiB`**, `draft_svd: true`, `vision: true`, 16K PF **`2,312 tok/s`**, Spec **`29.4 ms`** (`ko 58.9` / `py 283.6` / `math 144.8` / `en 114.0 tok/s`), `512×512` 비전 `1.14~1.24 s` (`+0 B`) PASS *(호스트 RAM이 부족한 특수 환경에서만 `DS_MAX_CONTEXT`로 축소)*.
 
 ### v2.2.1 패치 요약
 
@@ -295,7 +295,7 @@
 
 | 모델 | HuggingFace 레포 | 용도 | 비고 |
 |---|---|---|---|
-| **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw** | [`felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | 24GB 1M 메인 · 16GB 128K 확장 | `15.03 GiB` · `fq6` 비전 + `lmhead_svd512.bin` 동봉 |
+| **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw** | [`felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | 24GB 1M 메인 · 16GB 1M 확장 | `15.03 GiB` · `fq6` 비전 + `lmhead_svd512.bin` 동봉 |
 | **Qwen4-35B-A3B-FITQ2-3.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | 24GB 256K 메인 | `15.87 GiB` · Zero-VRAM 비전 내장 |
 | **Qwen4-35B-A3B-FITQ2-1.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | 12GB 128K 확장 | `8.61 GiB` · 12GB 단일 카드 35B MoE + 비전 |
 

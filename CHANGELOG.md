@@ -36,8 +36,8 @@
   - 고정 4프롬프트 (`T=0`, 128tok): AR **`45.88 tok/s`** (`21.79 ms/tok`), Spec round **`28.23~28.60 ms`** (ko `101.1` / py `178.9` / math `203.4` / en `117.1 tok/s`), **`AR == Spec` 4/4 일치**.
   - 순수 콜드 프리필 (`cached=0`): 2K `2,541` · 16K `3,026` · 32K `3,048` · **128K (`127,403` tok) `3,097 tok/s`** (`wall 41.3 s`, VRAM `21.59 GiB`) · 32K 2회차 Prefix 캐시 100% 히트 **`TTFT 76.1 ms` (`133×`)**.
   - Zero-VRAM 비전 (`fq6`): `512×512` **`0.998 s` (`+0 B`)**, FHD `1920×1080` **`2.869 s` (`+0 B`)**.
-- **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (16GB 확장, `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024`)**:
-  - VRAM **`14.85 GiB`**, `128K` (`Near 64K`), `draft_svd: true`, `vision: true`, 16K PF `2,214 tok/s`, Spec `29.8 ms` (`64~268 tok/s`), `512×512` 비전 `1.247 s` (`+0 B`).
+- **`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw` (16GB 확장, 기본 `1M`, `DS_VRAM_BUDGET_MIB=15360 DS_EMBED_ON_HOST=1 DS_FITQ_PREFILL_ROWS=1024 DS_KV_RESIDENT=65536`)**:
+  - VRAM **`14.96 GiB`**, **`1M` (`1,048,576`, `Near 64K`)**, `draft_svd: true`, `vision: true`, 16K PF **`2,312 tok/s`**, Spec **`29.4 ms`** (`59~284 tok/s`), `512×512` 비전 `1.14~1.24 s` (`+0 B`).
 - **`Qwen4-35B-A3B-FITQ2-3.75bpw` (24GB 메인, 동일 최종 바이너리 회귀 0) & `1.75bpw` (12GB 확장)**:
   - `3.75bpw`: VRAM `15.87 / 20.86 GiB` (`256K` 자동) · `384K` 수동(`DS_QWEN4_CTX=393216`) **`22.36 GiB`** (`free 1.20 GiB`) 안정 동작, AR **`142.3 tok/s`** (`7.03 ms`), Spec `12.0~12.6 ms` (ko `184.0` / py **`462.9`** / json `181.9` / en `151.5 tok/s`), 16K PF **`7,087~7,180 tok/s`**, `512×512` 비전 **`0.334 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
   - `1.75bpw` (12GB, `DS_VRAM_BUDGET_MIB=11776 DS_QWEN4_CTX=131072`): VRAM **`7.84 / 10.53 GiB`** (`128K`), AR **`155.8 tok/s`** (`6.42 ms`), Spec `104~272 tok/s` (SpeedBench 최대 `517 tok/s`), 콜드 PF 2K `7,488` / 16K **`6,924 tok/s`**, `512×512` 비전 **`1.722 s` (`+0 B`)**, **`AR == Spec` 4/4 일치**.
