@@ -5,7 +5,7 @@
 //! - `mtp_fusion(fuse012)`: slot 0/1/2에 `gate/gate1/gate2 · eh_proj([enorm(block0), hnorm(target_hidden)])` 가산
 //! - 5층 Dense Gated-MLA(32H, θ=1e7, sink, `post_proj_norm`) + Dense SwiGLU(limit=0)
 //! - 타깃 DSA층 `[25,29,33,37,41]`의 커밋 KV(`0..pos`) + 자체 임시 `staged` KV(`pos..pos+K`)를
-//!   기존 `hy41_gated_mla_decode_kernel(kv_mode=11, ring=0)`로 재사용(타깃 KV 무오염)
+//!   기존 `hy41_gated_mla_decode_kernel(kv_mode=8|타깃 KV 모드(INT8 0·FP32 3), ring=0)`로 재사용(타깃 KV 무오염)
 //! - `logit_correction(rank=128, 7 slots)` + 순차 7토큰 드래프트 + confidence 통계
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -138,6 +138,8 @@ pub struct Hy41Dfly<'d> {
     // GPU 작업 버퍼
     sinks: DeviceBuf<'d>,
     stages: Vec<DeviceBuf<'d>>,
+    /// 타깃층 KV가 INT8(`kv_mode=0`)일 때 스테이지 FP16 블록 스케일 `[행,18]`.
+    stage_scales: Vec<DeviceBuf<'d>>,
     h: DeviceBuf<'d>,
     hf: DeviceBuf<'d>,
     cat: DeviceBuf<'d>,
@@ -355,8 +357,10 @@ impl<'d> Hy41Dfly<'d> {
             .copy_from_host(f32_bytes(&sinks_host), stream)
             .map_err(err)?;
         let mut stages = Vec::with_capacity(DFLY_LAYERS);
+        let mut stage_scales = Vec::with_capacity(DFLY_LAYERS);
         for _ in 0..DFLY_LAYERS {
             stages.push(f32buf(DFLY_MAX_ROWS * 576)?);
+            stage_scales.push(alloc(DFLY_MAX_ROWS * 18 * 2)?);
         }
         let h = f32buf(DFLY_MAX_ROWS * D)?;
         let hf = f32buf(DFLY_MAX_ROWS * D)?;
@@ -396,6 +400,7 @@ impl<'d> Hy41Dfly<'d> {
             scratch_bytes,
             sinks,
             stages,
+            stage_scales,
             h,
             hf,
             cat,
@@ -573,21 +578,28 @@ impl<'d> Hy41Dfly<'d> {
             exec.exact_proj(&lw.linear_gate, tmp_ptr, gate_ptr, k, 8192, D)?;
             exec.rope_at(q_ptr, pe_ptr, start, k, 32, 256, ROPE_THETA)?;
             let stage_ptr = self.stages[d].as_raw();
-            exec.launch_id(
-                Hy41MlaKvAppendI8,
-                18,
-                k,
-                32,
-                kargs![latent_ptr, pe_ptr, pos_ptr, stage_ptr, 0u64, 3i32, -1i32],
-            )?;
-            let cache_ptr = exec
-                .layer_kv_ptr(DFLY_TARGET_KV_LAYERS[d])
+            // 디코드 커널의 mode는 타깃 캐시·스테이지 공용이므로 스테이지도 타깃과 같은 형식으로 쓴다.
+            let (cache_ptr, cache_sc, mode) = exec
+                .layer_kv(DFLY_TARGET_KV_LAYERS[d])
                 .ok_or_else(|| {
                     format!(
                         "Hy41 DFly 타깃층 KV 캐시 누락: L{}",
                         DFLY_TARGET_KV_LAYERS[d]
                     )
                 })?;
+            let stage_sc = if mode == 0 {
+                self.stage_scales[d].as_raw()
+            } else {
+                0u64
+            };
+            let kv_mode = mode | 8;
+            exec.launch_id(
+                Hy41MlaKvAppendI8,
+                18,
+                k,
+                32,
+                kargs![latent_ptr, pe_ptr, pos_ptr, stage_ptr, stage_sc, mode, -1i32],
+            )?;
             let sink_ptr = self.sinks.as_raw() + (d * 32 * 4) as u64;
             exec.launch_id(
                 Hy41GatedMlaDecode,
@@ -600,13 +612,13 @@ impl<'d> Hy41Dfly<'d> {
                     lw.kv_b_proj.ptr,
                     sink_ptr,
                     cache_ptr,
-                    0u64,
+                    cache_sc,
                     stage_ptr,
-                    0u64,
+                    stage_sc,
                     pos_ptr,
                     sel_ptr,
                     attn_out_ptr,
-                    11i32,
+                    kv_mode,
                     0i32
                 ],
             )?;

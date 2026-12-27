@@ -206,3 +206,53 @@ extern "C" __global__ void hy41_moe_finish_kernel(
     float v = hit[i] + (miss ? miss[i] : 0.f);
     y[i] = residual ? v+residual[i] : v;
 }
+
+// plain8 [N,K] 행우선 디코드 GEMV 부분합(M=1..16 공용). grid(N/32, S), block 256.
+// 8레인이 한 행의 128-K 블록(128 B)을 병합 로드하고 한 번 읽은 가중치를 M토큰이 공유한다.
+// 블록 내 정수 내적은 정확하고 블록·청크 합산 순서가 M과 무관해 AR==Spec 비트 동일.
+// part[(m*S+s)*N + r] → fitq2_gemv_splitk_finish_kernel이 rows·unit·역회전을 적용한다.
+extern "C" __global__ void __launch_bounds__(256) hy41_plain8_gemv_partial_kernel(
+    const uint4* w, const int8_t* a, const float* scales, const int* sums, float* part,
+    int n, int k, int m, int s_count) {
+    using hy41::u32;
+    constexpr u32 flip = 0x80808080u;
+    int t = threadIdx.x, sub = t & 7;
+    int r = blockIdx.x * 32 + (t >> 3), s = blockIdx.y;
+    int nb = k >> 7, per = (nb + s_count - 1) / s_count, b0 = s * per, b1 = min(nb, b0 + per);
+    const uint4* row = w + size_t(r) * (k >> 4);
+    float v[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = 0.f;
+    #pragma unroll 1
+    for (int b = b0; b < b1; b += 4) {
+        uint4 q[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u)
+            q[u] = b + u < b1 ? __ldg(row + 8 * (b + u) + sub) : uint4{};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (b + u >= b1) break;
+            int bb = b + u;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (i >= m) break;
+                int4 x = reinterpret_cast<const int4*>(a + size_t(i) * k)[8 * bb + sub];
+                int dot = __dp4a(int(q[u].x ^ flip), x.x, 0);
+                dot = __dp4a(int(q[u].y ^ flip), x.y, dot);
+                dot = __dp4a(int(q[u].z ^ flip), x.z, dot);
+                dot = __dp4a(int(q[u].w ^ flip), x.w, dot);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                // plain8 centre=0: fq2 accumulate(v,dot,scale,0,sum)와 같은 식.
+                v[i] = fmaf(scales[i * nb + bb], float(dot), v[i]);
+            }
+        }
+    }
+    (void)sums;
+    if (sub == 0) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i)
+            if (i < m) part[(size_t(i) * s_count + s) * n + r] = v[i];
+    }
+}

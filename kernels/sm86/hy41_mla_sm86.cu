@@ -7,17 +7,17 @@
 namespace {
 constexpr int D = 3072, F = 4 * D;
 
-// 한 행의 제곱합과 4/8개 내적에 같은 입력을 사용한다.
+// 한 행의 제곱합과 4/8개 내적에 같은 입력을 사용한다. block=1024(단일 CTA 지연 은닉 4배).
 template<int N>
 __device__ __forceinline__ void ihc(const float* streams, const float* fn,
                                     const float* base, const float* scale,
                                     float* out, float* post) {
-  __shared__ float red[N + 1][8], pre[4];
+  __shared__ float red[N + 1][32], pre[4];
   const int m = blockIdx.x, t = threadIdx.x, lane = t & 31;
   streams += m * F;
   float sum[N + 1] = {};
 #pragma unroll 4
-  for (int i = t; i < F; i += 256) {
+  for (int i = t; i < F; i += 1024) {
     float x = streams[i];
     sum[N] += x * x;
 #pragma unroll
@@ -32,7 +32,7 @@ __device__ __forceinline__ void ihc(const float* streams, const float* fn,
   if (t < N) {
     float dot = 0, ss = 0;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 32; ++i) {
       dot += red[t][i];
       ss += red[N][i];
     }
@@ -42,7 +42,7 @@ __device__ __forceinline__ void ihc(const float* streams, const float* fn,
     else post[m * 4 + t - 4] = 2.f * s + 1e-6f;
   }
   __syncthreads();
-  for (int d = t; d < D; d += 256) {
+  for (int d = t; d < D; d += 1024) {
     float y = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) y += __fmul_rn(pre[i], streams[i * D + d]);
@@ -51,7 +51,7 @@ __device__ __forceinline__ void ihc(const float* streams, const float* fn,
 }
 } // namespace
 
-// grid=M, block=256. streams[M,4,3072], fn[8,12288], base[8], scale[2].
+// grid=M, block=1024. streams[M,4,3072], fn[8,12288], base[8], scale[2].
 extern "C" __global__ void hy41_ihc_pre_kernel(
     const float* streams, const float* hc_fn, const float* hc_base, const float* hc_scale,
     float* collapsed, float* post_w) {
@@ -68,7 +68,7 @@ extern "C" __global__ void hy41_ihc_post_kernel(
     streams[m * F + i * D + d] += __fmul_rn(post_w[4 * m + i], y);
 }
 
-// grid=M, block=256. fn[4,12288], base[4], scale[1].
+// grid=M, block=1024. fn[4,12288], base[4], scale[1].
 extern "C" __global__ void hy41_ihc_head_collapse_kernel(
     const float* streams, const float* fn, const float* base, const float* scale, float* out) {
   ihc<4>(streams, fn, base, scale, out, nullptr);
@@ -148,6 +148,40 @@ __device__ __forceinline__ float read_kv(const void* cache, const __half* scales
   if (mode == 2) return q4c_bf16((const uint16_t*)cache, j);
   return ((const float*)cache)[j];
 }
+// 모드를 컴파일타임으로 고정해 행 단위로 한 번만 분기한다. 원소별 런타임 분기는 로드가 직렬화돼
+// 위치당 ~1.1 us씩 늘었다(18개 로드가 각자 DRAM 지연을 기다림).
+template <int MODE>
+__device__ __forceinline__ float row_dot(const float* aq, const void* src, const __half* sc,
+                                         int j, int lane) {
+  float dot = 0;
+#pragma unroll
+  for (int d = 0; d < 576; d += 32) dot += aq[d + lane] * read_kv(src, sc, MODE, j + d + lane);
+  return dot;
+}
+__device__ __forceinline__ float row_dot_any(const float* aq, const void* src, const __half* sc,
+                                             int mode, int j, int lane) {
+  switch (mode) {
+    case 0: return row_dot<0>(aq, src, sc, j, lane);
+    case 1: return row_dot<1>(aq, src, sc, j, lane);
+    case 2: return row_dot<2>(aq, src, sc, j, lane);
+    default: return row_dot<3>(aq, src, sc, j, lane);
+  }
+}
+template <int MODE>
+__device__ __forceinline__ void row_acc(float* acc, float pr, const void* src, const __half* sc,
+                                        int j) {
+#pragma unroll
+  for (int c = 0; c < 16; ++c) acc[c] = fmaf(pr, read_kv(src, sc, MODE, j + 32 * c), acc[c]);
+}
+__device__ __forceinline__ void row_acc_any(float* acc, float pr, const void* src,
+                                            const __half* sc, int mode, int j) {
+  switch (mode) {
+    case 0: row_acc<0>(acc, pr, src, sc, j); break;
+    case 1: row_acc<1>(acc, pr, src, sc, j); break;
+    case 2: row_acc<2>(acc, pr, src, sc, j); break;
+    default: row_acc<3>(acc, pr, src, sc, j); break;
+  }
+}
 } // namespace
 
 // grid=(H,M), block=256. q/gate/out[M,H,256], kv_b[H,448,512] FP32, sink[H].
@@ -158,7 +192,9 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const float* q, const float* gate, const float* kv_b, const float* sink,
     const void* cache, const __half* scales, const void* staged, const __half* staged_scales,
     const int* pos, const int* sel, float* out, int kv_mode, int ring) {
-  __shared__ float aq[576], scores[2048], red[8], weighted[512];
+  __shared__ float aq[576], scores[2048], red[8];
+  __shared__ __align__(16) float weighted[512];
+  __shared__ float vpart[8][512];
   __shared__ int slots[2048];
   int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.y, h = blockIdx.x;
   int offset = (m * gridDim.x + h) * 256, p = pos[m];
@@ -178,14 +214,39 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     // 음수는 검증창 내부 슬롯의 비트 반전이다.
     slots[i] = staged && k >= pos[0] ? ~(k - pos[0]) : (ring ? k % ring : k);
   }
-  float a0 = 0, a1 = 0;
+  if (kvb_bf16) {
+    // BF16 kv_b: 16B(8열) 병합 로드. 4개 행 그룹(48행씩) 부분합을 scores에 임시 저장 후 고정 순서로 합산.
+    const int cg = t & 63, rg = t >> 6;
+    const uint4* bv = reinterpret_cast<const uint4*>(b16);
+    float acc[8] = {};
+#pragma unroll 8
+    for (int d = rg * 48; d < rg * 48 + 48; ++d) {
+      uint4 w = __ldg(bv + d * 64 + cg);
+      float qd = q[d];
+      acc[0] = fmaf(qd, __uint_as_float(w.x << 16), acc[0]);
+      acc[1] = fmaf(qd, __uint_as_float(w.x & 0xffff0000u), acc[1]);
+      acc[2] = fmaf(qd, __uint_as_float(w.y << 16), acc[2]);
+      acc[3] = fmaf(qd, __uint_as_float(w.y & 0xffff0000u), acc[3]);
+      acc[4] = fmaf(qd, __uint_as_float(w.z << 16), acc[4]);
+      acc[5] = fmaf(qd, __uint_as_float(w.z & 0xffff0000u), acc[5]);
+      acc[6] = fmaf(qd, __uint_as_float(w.w << 16), acc[6]);
+      acc[7] = fmaf(qd, __uint_as_float(w.w & 0xffff0000u), acc[7]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) scores[rg * 512 + 8 * cg + j] = acc[j];
+    __syncthreads();
+    aq[t] = scores[t] + scores[512 + t] + scores[1024 + t] + scores[1536 + t];
+    aq[t + 256] = scores[256 + t] + scores[768 + t] + scores[1280 + t] + scores[1792 + t];
+  } else {
+    float a0 = 0, a1 = 0;
 #pragma unroll 4
-  for (int d = 0; d < 192; ++d) {
-    a0 += q[d] * ld_b(d * 512 + t);
-    a1 += q[d] * ld_b(d * 512 + t + 256);
+    for (int d = 0; d < 192; ++d) {
+      a0 += q[d] * ld_b(d * 512 + t);
+      a1 += q[d] * ld_b(d * 512 + t + 256);
+    }
+    aq[t] = a0;
+    aq[t + 256] = a1;
   }
-  aq[t] = a0;
-  aq[t + 256] = a1;
   if (t < 64) aq[512 + t] = q[192 + t];
   __syncthreads();
 
@@ -195,10 +256,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const void* src = slot < 0 ? staged : cache;
     const __half* sc = slot < 0 ? staged_scales : scales;
     int j = (slot < 0 ? ~slot : slot) * 576;
-    float dot = 0;
-#pragma unroll
-    for (int d = 0; d < 576; d += 32)
-      dot += aq[d + lane] * read_kv(src, sc, mode, j + d + lane);
+    float dot = row_dot_any(aq, src, sc, mode, j, lane);
     float score = q4c_warp_sum(dot) * (1.f / 16.f);
     if (!lane) scores[i] = score;
     mx = fmaxf(mx, score);
@@ -217,23 +275,54 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
   float denom = q4c_block_sum<256>(sum, red) + expf(sink[h] - mx);
   for (int i = t; i < n; i += 256) scores[i] /= denom;
   __syncthreads();
-  float v0 = 0, v1 = 0;
-  for (int i = 0; i < n; ++i) {
+  // 값 합산: 워프가 i ≡ warp (mod 8) 위치, 레인이 lane+32j(j<16) 열을 맡아 독립 로드 16개를 겹친다
+  // (이전: 모든 스레드가 n개 위치를 직렬 순회해 위치당 ~1.1 us 증가). 워프 부분합은 고정 순서로 합산.
+  float acc[16] = {};
+  for (int i = warp; i < n; i += 8) {
     int slot = slots[i];
     const void* src = slot < 0 ? staged : cache;
     const __half* sc = slot < 0 ? staged_scales : scales;
-    int j = (slot < 0 ? ~slot : slot) * 576 + t;
-    v0 += scores[i] * read_kv(src, sc, mode, j);
-    v1 += scores[i] * read_kv(src, sc, mode, j + 256);
+    int j = (slot < 0 ? ~slot : slot) * 576 + lane;
+    row_acc_any(acc, scores[i], src, sc, mode, j);
   }
-  weighted[t] = v0;
-  weighted[t + 256] = v1;
+#pragma unroll
+  for (int c = 0; c < 16; ++c) vpart[warp][lane + 32 * c] = acc[c];
   __syncthreads();
+  {
+    float v0 = 0, v1 = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      v0 += vpart[w][t];
+      v1 += vpart[w][t + 256];
+    }
+    weighted[t] = v0;
+    weighted[t + 256] = v1;
+  }
+  __syncthreads();
+#pragma unroll 4
   for (int d = warp; d < 256; d += 8) {
     float y = 0;
+    if (kvb_bf16) {
+      const uint4* row = reinterpret_cast<const uint4*>(b16 + (192 + d) * 512);
 #pragma unroll
-    for (int i = 0; i < 512; i += 32)
-      y += weighted[i + lane] * ld_b((192 + d) * 512 + i + lane);
+      for (int p = 0; p < 2; ++p) {
+        uint4 w = __ldg(row + p * 32 + lane);
+        const float4* wv = reinterpret_cast<const float4*>(weighted + p * 256 + lane * 8);
+        float4 lo = wv[0], hi = wv[1];
+        y = fmaf(lo.x, __uint_as_float(w.x << 16), y);
+        y = fmaf(lo.y, __uint_as_float(w.x & 0xffff0000u), y);
+        y = fmaf(lo.z, __uint_as_float(w.y << 16), y);
+        y = fmaf(lo.w, __uint_as_float(w.y & 0xffff0000u), y);
+        y = fmaf(hi.x, __uint_as_float(w.z << 16), y);
+        y = fmaf(hi.y, __uint_as_float(w.z & 0xffff0000u), y);
+        y = fmaf(hi.z, __uint_as_float(w.w << 16), y);
+        y = fmaf(hi.w, __uint_as_float(w.w & 0xffff0000u), y);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 512; i += 32)
+        y += weighted[i + lane] * ld_b((192 + d) * 512 + i + lane);
+    }
     y = q4c_warp_sum(y);
     if (!lane) out[offset + d] = y * q4c_sigmoid(gate[offset + d]);
   }
@@ -253,13 +342,18 @@ extern "C" __global__ void hy41_swiglu_clamped_kernel(
 }
 
 // grid=M, block=512. 보정 편향은 선택에만 쓰고 원래 sigmoid 값을 정규화한다.
+// Cache-Aware Routing: resident_mask[512](층별 VRAM 상주 1/0, nullable)인 전문가에 cache_bias를
+// 선택 점수에만 더한다. 출력 가중치는 원본 sigmoid 정규화 그대로(가중치 왜곡 0).
+// resident_mask==nullptr 또는 cache_bias==0이면 기존과 비트 동일.
 extern "C" __global__ void hy41_router_topk16_kernel(
-    const float* logits, const float* bias, int* top_ids, float* top_w) {
+    const float* logits, const float* bias, int* top_ids, float* top_w,
+    const uint8_t* resident_mask, float cache_bias) {
   __shared__ float peaks[16], val[16];
   __shared__ int ids[16];
   int m = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
   float score = q4c_sigmoid(logits[m * 512 + t]);
   float choice = score + bias[t];
+  if (resident_mask && cache_bias != 0.0f && resident_mask[t]) choice += cache_bias;
   for (int k = 0; k < 16; ++k) {
     float peak = q4c_warp_max(choice);
     int id = __reduce_min_sync(0xffffffffu, choice == peak ? t : 512);

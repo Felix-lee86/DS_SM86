@@ -25,8 +25,8 @@ mod linux_impl {
     pub const HY41_DEFAULT_CTX: usize = 8192;
     /// 컨텍스트 상한 최소값.
     pub const HY41_MIN_CTX: usize = 128;
-    /// 컨텍스트 상한 최대값.
-    pub const HY41_MAX_CTX: usize = 65_536;
+    /// 컨텍스트 상한 최대값(DSA KV INT8 기본: 256K에서 KV 1.83 GiB, FP32 대비 -4.96 GiB).
+    pub const HY41_MAX_CTX: usize = 262_144;
     /// 기본 투기 드래프트 토큰 수.
     pub const HY41_DEFAULT_DFLY_K: usize = 4;
     /// DFly2.1 최대 드래프트 토큰 수.
@@ -158,7 +158,7 @@ mod linux_impl {
                 .total_vram_bytes()
                 .saturating_add(exec.dfly_arena_bytes() as u64);
             eprintln!(
-                "[hy41] 적재 완료 {:.1}s dir={} ctx={} spec={} dfly_k={} engram={} vram_weights={:.1} MiB budget={:.2} GiB",
+                "[hy41] 적재 완료 {:.1}s dir={} ctx={} spec={} dfly_k={} engram={} vram_weights={:.1} MiB budget={:.2} GiB cache_bias={} kv={}",
                 t0.elapsed().as_secs_f64(),
                 dir.display(),
                 ctx,
@@ -167,6 +167,8 @@ mod linux_impl {
                 engram,
                 vram_weights as f64 / 1_048_576.0,
                 budget as f64 / 1_073_741_824.0,
+                exec.cache_bias(),
+                exec.kv_dtype_name(),
             );
             Ok(Self {
                 drv,

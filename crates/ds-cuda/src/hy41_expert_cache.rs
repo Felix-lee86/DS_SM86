@@ -3,7 +3,7 @@
 //! 실제 down 부호는 전문가마다 다르므로 두 경로 모두 역회전 후 가중합한다.
 
 use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
-use crate::driver::{CudaDriver, CudaModule, CudaStream, DeviceBuf, PinnedBuf};
+use crate::driver::{CudaDriver, CudaEvent, CudaModule, CudaStream, DeviceBuf, PinnedBuf};
 use crate::hy41_cpu_avx2::*;
 use crate::hy41_weights::Hy41ResolvedProj;
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ const TOP: usize = 16;
 const MAX: usize = TOP * HY41_MAX_M;
 const OUT: usize = HY41_MAX_M * D * 4;
 const NONE: usize = usize::MAX;
+/// 상주 마스크 대상 MoE 층 수(L1..=L41)와 바이트 수(41×512 = 20,992 B).
+const RESIDENT_LAYERS: usize = 41;
+const RESIDENT_BYTES: usize = RESIDENT_LAYERS * 512;
 type Key = (u16, u16);
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -174,7 +177,12 @@ impl Lru {
         self.slots[i].next = self.first;
         self.first = i;
     }
+    #[cfg(test)]
     fn reserve(&mut self) -> usize {
+        self.reserve_evict().0
+    }
+    /// 슬롯을 확보하고 교체로 밀려난 키를 함께 돌려준다.
+    fn reserve_evict(&mut self) -> (usize, Option<Key>) {
         let i = if self.slots.len() < self.capacity {
             self.slots.push(Slot {
                 prev: NONE,
@@ -185,11 +193,12 @@ impl Lru {
         } else {
             self.last
         };
-        if let Some(old) = self.slots[i].key.take() {
+        let old = self.slots[i].key.take();
+        if let Some(old) = old {
             self.index.remove(&old);
         }
         self.touch(i);
-        i
+        (i, old)
     }
 }
 
@@ -252,6 +261,8 @@ pub struct Hy41ExpertCache<'d> {
     driver: &'d CudaDriver,
     st: CudaStream<'d>,
     copy_st: CudaStream<'d>,
+    /// 장치 경로(`run_device`) 완료 이벤트. 소비 스트림이 GPU에서 대기해 층별 호스트 동기화를 없앤다.
+    done: CudaEvent<'d>,
     module: CudaModule<'d>,
     pool: Hy41CpuExpertPool<'d>,
     tiers: Vec<Tier<'d>>,
@@ -259,6 +270,12 @@ pub struct Hy41ExpertCache<'d> {
     pending: Option<PendingPromote>,
     threshold: u32,
     counts: HashMap<Key, u32>,
+    /// 진단 전용 `HY41_SKIP_CPU_MISS=1`: 미스 전문가를 CPU로 보내지 않고 버린다(VRAM-Only 실측).
+    skip_cpu_miss: bool,
+    /// Cache-Aware Routing 상주 마스크 `[41][512]` 핀 미러(1=GPU 슬롯 공개됨) + 장치 사본 + 층별 dirty.
+    resident: PinnedBuf<'d>,
+    resident_dev: DeviceBuf<'d>,
+    resident_dirty: Vec<bool>,
     pub stats: CacheStats,
     upload: PinnedBuf<'d>,
     input: PinnedBuf<'d>,
@@ -324,10 +341,13 @@ impl<'d> Hy41ExpertCache<'d> {
         }
         let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT;
         let image = embedded_cubin(Hy41MoeProject.artifact_stem()).ok_or("Hy41 MoE cubin 누락")?;
+        let st0 = d.stream_create(1).map_err(err)?;
         Ok(Self {
             driver: d,
             st: d.stream_create(1).map_err(err)?,
             copy_st: d.stream_create(1).map_err(err)?,
+            // CU_EVENT_DISABLE_TIMING(0x2): 순서 보장 전용.
+            done: d.event_create(0x2).map_err(err)?,
             module: d.module_load_data(image).map_err(err)?,
             pool: Hy41CpuExpertPool::pinned(d)?,
             tiers,
@@ -335,6 +355,19 @@ impl<'d> Hy41ExpertCache<'d> {
             pending: None,
             threshold,
             counts: HashMap::new(),
+            skip_cpu_miss: std::env::var("HY41_SKIP_CPU_MISS").is_ok_and(|v| v == "1"),
+            resident: {
+                let mut p = pin(RESIDENT_BYTES)?;
+                p.as_mut_slice().fill(0);
+                p
+            },
+            resident_dev: {
+                let buf = mem(RESIDENT_BYTES)?;
+                buf.copy_from_host(&[0u8; RESIDENT_BYTES], &st0).map_err(err)?;
+                st0.synchronize().map_err(err)?;
+                buf
+            },
+            resident_dirty: vec![false; RESIDENT_LAYERS],
             stats: CacheStats::default(),
             upload: pin(max_len)?,
             input: pin(space)?,
@@ -376,8 +409,43 @@ impl<'d> Hy41ExpertCache<'d> {
             tier.lru.slots[p.slot_idx].key = Some(p.key);
             tier.lru.index.insert(p.key, p.slot_idx);
             self.counts.remove(&p.key);
+            self.set_resident(p.key, 1);
         }
         Ok(())
+    }
+
+    /// 상주 마스크 1바이트를 갱신하고 해당 층을 dirty로 표시한다(층 1..=41만 대상).
+    fn set_resident(&mut self, (layer, id): Key, v: u8) {
+        let (l, e) = (layer as usize, id as usize);
+        if !(1..=RESIDENT_LAYERS).contains(&l) || e >= 512 {
+            return;
+        }
+        let i = (l - 1) * 512 + e;
+        if self.resident.as_slice()[i] != v {
+            self.resident.as_mut_slice()[i] = v;
+            self.resident_dirty[l - 1] = true;
+        }
+    }
+
+    /// `layer`(1..=41)의 장치 상주 마스크 주소. dirty면 해당 층 512 B만 `st`에 비동기 H2D로 갱신한다.
+    /// 핀 미러는 같은 `st`의 다음 동기화(E2E: 라우터 D2H 동기화) 전까지 이 층 행을 수정하지 않는다.
+    pub fn resident_mask_for(&mut self, layer: usize, st: &CudaStream<'_>) -> Result<u64> {
+        if !(1..=RESIDENT_LAYERS).contains(&layer) {
+            return Err(format!("상주 마스크 층 범위 오류: {layer}"));
+        }
+        let off = (layer - 1) * 512;
+        let dev = self.resident_dev.as_raw() + off as u64;
+        if std::mem::take(&mut self.resident_dirty[layer - 1]) {
+            self.driver
+                .memcpy_h2d_async_at(dev, &self.resident.as_slice()[off..off + 512], st)
+                .map_err(err)?;
+        }
+        Ok(dev)
+    }
+
+    /// 호스트 미러 기준 상주 전문가 수(진단).
+    pub fn resident_count(&self) -> usize {
+        self.resident.as_slice().iter().filter(|&&b| b != 0).count()
     }
 
     fn admit_inner(&mut self, layer: u16, id: u16, ex: Expert<'_>, sync_now: bool) -> Result<()> {
@@ -395,7 +463,7 @@ impl<'d> Hy41ExpertCache<'d> {
         if tier.lru.slots.len() >= tier.lru.capacity {
             self.st.synchronize().map_err(err)?;
         }
-        let i = tier.lru.reserve();
+        let (i, evicted) = tier.lru.reserve_evict();
         let base = tier.slots.as_raw() + (i * tier.slot_len) as u64;
         let mut offset = 0;
         let mut pack = |p: Projection<'_>| {
@@ -423,6 +491,9 @@ impl<'d> Hy41ExpertCache<'d> {
             slot_idx: i,
             key,
         });
+        if let Some(old) = evicted {
+            self.set_resident(old, 0);
+        }
         self.stats.promotions += 1;
         if sync_now {
             self.flush_promotions()?;
@@ -545,6 +616,9 @@ impl<'d> Hy41ExpertCache<'d> {
 
     /// GPU에 이미 준비된 FITQ2 A8 스크래치를 재사용한다. CPU에는 같은 값의
     /// 호스트 뷰를 넘긴다. 결과는 GPU에 유지되며 유효 범위는 앞쪽 M×1536개다.
+    /// 호스트 동기화 없이 반환하고 `consumer` 스트림이 완료 이벤트를 GPU에서 대기한다.
+    /// 핀 버퍼(`input`/`result`) 재사용은 다음 호출 전 소비 스트림 동기화가 보장해야 한다
+    /// (E2E는 다음 층 라우터 D2H 직전 동기화로 충족).
     pub fn run_device<'a>(
         &mut self,
         b: &RoutedBatch<'_>,
@@ -552,6 +626,7 @@ impl<'d> Hy41ExpertCache<'d> {
         a8: &DeviceBuf<'_>,
         max_rows: usize,
         max_k: usize,
+        consumer: &CudaStream<'_>,
     ) -> Result<&DeviceBuf<'d>> {
         let (_, s, u, need) = crate::fitq2_exec::fitq2_a8_scratch_layout(max_rows, max_k)?;
         if max_rows < b.rows()? || max_k < D || a8.len() < need {
@@ -559,6 +634,7 @@ impl<'d> Hy41ExpertCache<'d> {
         }
         let x = a8.as_raw();
         self.execute(b, resolve, None, Some([x, x + s, x + u]), false)?;
+        consumer.wait_event(&self.done).map_err(err)?;
         Ok(&self.y)
     }
 
@@ -595,6 +671,8 @@ impl<'d> Hy41ExpertCache<'d> {
             if let Some(slot) = self.lookup_slot(key) {
                 active.push(slot, &w[..m]);
                 self.stats.hits += 1;
+            } else if self.skip_cpu_miss {
+                self.stats.misses += 1;
             } else {
                 let ex = resolve(id as usize)?;
                 ex.validate()?;
@@ -650,8 +728,13 @@ impl<'d> Hy41ExpertCache<'d> {
             }
             Ok::<(), String>(())
         })();
-        // 중간 오류 때에도 핀 버퍼를 재사용하기 전에 발행된 DMA를 마친다.
-        self.st.synchronize().map_err(err)?;
+        // 중간 오류·호스트 출력 때는 핀 버퍼 재사용 전에 발행된 DMA를 마친다.
+        // 장치 출력은 완료 이벤트만 기록하고 소비 스트림이 GPU에서 대기한다.
+        if compute.is_err() || y.is_some() {
+            self.st.synchronize().map_err(err)?;
+        } else {
+            self.done.record(&self.st).map_err(err)?;
+        }
         compute?;
         if let Some(y) = y {
             y.copy_from_slice(unsafe {
@@ -1087,7 +1170,7 @@ mod tests {
             let dev = driver.mem_alloc(size).unwrap();
             dev.copy_from_host(&data, &st).unwrap();
             st.synchronize().unwrap();
-            let ans = cache.run_device(&b, resolve, &dev, 16, D).unwrap();
+            let ans = cache.run_device(&b, resolve, &dev, 16, D, &st).unwrap();
             let mut raw = vec![0u8; OUT];
             ans.copy_to_host(&mut raw, &st).unwrap();
             st.synchronize().unwrap();

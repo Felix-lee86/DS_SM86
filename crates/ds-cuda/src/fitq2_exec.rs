@@ -1165,7 +1165,7 @@ impl<'d> Fitq2Kernels<'d> {
         Ok(true)
     }
 
-    fn splitk_finish(
+    pub(crate) fn splitk_finish(
         &self,
         stream: &CudaStream<'_>,
         proj: &Fitq2ProjBinding,

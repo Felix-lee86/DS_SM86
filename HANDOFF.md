@@ -1,30 +1,26 @@
-# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷 (2026-12-27)
+# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷 (2026-12-27 19:50)
 
 ## 1. 현재 상태
-- **`DS_SM86 v3.0.1` 공식 릴리스·배포 완료 (`main` `b3776cd`, 태그 `v3.0.1`).**
-- **잉클링 라인업 제거 & HDD 이관 완료:** `lineup.sh`·`sync_pi_8096.py`·`~/.pi/agent/models.json` 제거(0건), `inkling-fitq-2.89bpw`(9.5G)·`dflash2`(478M)·부속(9.7M) SHA-256 검증 후 `/mnt/data/archive-models/` 이관(`/projects/scratch` 가용 `138G`), `4.70bpw`(15G)는 12:48 자원돌쇠 정리로 기삭제 확인.
-- **`Hy4.1-flash (220.2B + Engram 126.7 GB + DFly2.1 5층 + Zero-VRAM SigLIP2 비전)` (`feat/hy41-flash`) Phase 0~3-D 전체 완성!**
-  - **빌드·테스트:** `release` 경고 0, `CUDA_VISIBLE_DEVICES="" cargo test --workspace` **553 PASS / 0 FAIL / 14 ignored** (기존 Muse/Qwen4 회귀 0).
-  - **Phase 3-D 완료 (비전 HTTP 배선 + `HY41_HOT_PRELOAD`):**
-    - `hy41_exec.rs` (`embed_tokens_with_overrides`, `forward_prefill_with_vision`, 순차 정렬 `HY41_HOT_PRELOAD`), `hy41_expert_cache.rs` (`has_free_slot_for`), `hy41/gpu_runtime.rs`, `engine.rs`, `ds-server/src/main.rs` (`120118~120120` 공식 placeholder).
-    - **실기 512×512 멀티모달 2회 PASS (`/health vision=true`):**
-      · 영: `'The left half is red and the right half is blue.'`
-      · 한: `'왼쪽은 빨간색, 오른쪽은 파란색입니다.'`
-      · **`RUN1 → RUN2` VRAM 델타 `0 B`** (`weights delta = 0 B`, 최초 cuBLAS 로드 4 MiB만), 종료 후 GPU0 `1 MiB` 클린.
-  - **Phase 4 `fitq plan` 비용 $0 시뮬레이션 완료 (`tencent/Hy4.1-flash`):**
-    - `2.0~2.5 bpw`: GPU 가중치 `42.74~52.40 GB` + Engram exact `126.72 GB` (`DFly2.1`은 `1.70 GB` exact 유지로 현 `hy41_dfly.rs` 100% 호환).
-    - `2x RTX 3090` 기준 `~9h45m (fast)` → `Modal H100:2` 시 `~2~2.5h ($16~20)`로 잔여 크레딧(`~$21`) 아슬아슬 → `Modal A100-80GB:1` 또는 로컬 `$0` 변환 옵션 비교 보고 대기.
+- `main` `v3.0.1` 배포 유지. `feat/hy41-flash` HEAD `58f716d` 위에 **[H4-실탄①] 미커밋 변경 7파일** (팀장 검수 후 커밋 대기).
+- **과제1 VRAM-Only(`HY41_SKIP_CPU_MISS=1`, 4bpw, HOT_PRELOAD) 1토큰: 38.84 ms → 19.82 ms (25.8 → 50.5 tok/s, -49%)**, 토큰열 동일·M=1×4 vs M=4 비트 동일.
+  - nsys 근본 원인: 코어 선형(plain8 [N,K])이 `N/128`=12~24 CTA·split-K 없음(`target_ctas=0`)으로 `fitq2_mma_s8_b128` 21.75 ms/step.
+  - 조치: ① Muse 동일 split-K 체인 이식 ② plain8 병합 로드 GEMV 신규 ③ MLA 디코드 원소별 런타임 모드 분기 제거(위치당 +1.1 us 직렬 로드) + BF16 kv_b 16B 로드 + 값 합산 워프 병렬 ④ iHC 1024스레드 ⑤ 캐시 스트림 층말 동기화 → 이벤트 대기 ⑥ 라우터 D2H 핀 버퍼.
+  - 잔여(nsys, 19.9 ms): 커널 17.1(plain8 5.3·MLA 2.1·fq6 2.0·소형 커널 ~3.5), Engram L1 NVMe 대기 ~1.5–2.3, 호스트 갭 ~1.
+- **과제2 Cache-Aware Bias:** 라우터 선택 점수에만 δ(가중치 무왜곡, δ=0/nullptr 비트 동일), 상주 마스크 41×512 핀+장치(dirty 층만 512 B H2D). `HY41_CACHE_BIAS`(0..=0.1).
+  - 실AR 4프롬프트: δ=0 130.1 ms/60.4% → δ=0.015 109.2/69.0% → δ=0.02 103.6/71.3%, 출력 정상.
+- **과제3 DSA KV INT8(`kv_mode=0`) 기본:** `HY41_KV_DTYPE=int8|fp32`. 4프롬프트 INT8=FP32 출력 문자 동일. 256K: KV 6.783→1.826 GiB, 슬롯 1650→2986. DFly 스테이지도 타깃 형식 일치. `HY41_MAX_CTX` 65536→262144, ds-server 262144 기동·응답 확인.
+- 게이트: nvcc 2파일 경고 0·15함수 spill 0·LDL/STL 0, ds-server 경고 0, 워크스페이스 553 PASS·0 FAIL·15 ignored, GPU 테스트 golden/Engram/캐시 3종/비전/DFly PASS, GPU0 1 MiB.
 
 ## 2. 확정된 결정
-- `Hy4.1` 텍스트·Engram 4L `O_DIRECT`·내장 `DFly2.1` 5층 Spec·Zero-VRAM SigLIP2 비전·`PreTokenizerKind::Hy41`(HF 20/20)·`HY41_HOT_PRELOAD`까지 엔진 전 기능 완성.
-- 히트맵 실측(`/projects/scratch/ds_hy41_build/hy41_heatmap_4bpw.json`): 4bpw 호출 56.4%가 무거운 `code 11~13`; `~2.4 bpw` (`fq2/fq3`) 전환 시 GPU `~6,500+` 슬롯(`Hit 70%+`) + CPU `pair_gemv` `1.6×` 가속으로 `20~28 tok/s` 도달 가능.
-- 워커 정책: 고난이도 Claude Opus 5.5 / Codex, 일반 Pi `deepseek-v4.1-flash`, Gemini Neon 금지.
+- plain8 GEMV S=(N,K)만으로 결정(`8192/N`, 청크 ≥2블록) → AR==Spec 비트 동일. `HY41_SPLITK_CTAS=0`이면 구 경로.
+- KV INT8은 DSA 절대 위치 캐시만, SWA 링·스테이지는 FP32(디코드 커널 mode 공용 제약).
+- `HY41_SKIP_CPU_MISS=1`은 진단 전용(미스 버림).
 
 ## 3. 실패한 시도 (재시도 금지)
-- `POSTMORTEM.md` C1~C14/A1~A5/H1~H5 준수. 로컬 `DS_SM86` untracked `16이면` 절대 무접촉 (`git add -A` 금지).
-- `HY41_HOT_PRELOAD`에서 빈도순 랜덤 샤드 점프 `admit` 시 90초 초과 → 반드시 `(layer, id)` 순차 정렬 후 적재.
-- 자원돌쇠 대용량 `sha256sum` 등으로 페이지캐시가 밀린 중엔 `MADV_RANDOM` 디스크 폴트 발생 → 정상 벤치 시 `shard 00..22` RAM 상주 확인.
+- Engram pread 16스레드(QD16): L1 대기 1.6 → 층당 2.6 ms로 악화 → 4스레드 원복.
+- ncu는 서버 권한 없음(`ERR_NVGPUCTRPERM`) → nsys 위치별 실측으로 판별.
 
-## 4. 다음 할 일 (Phase 4: 24GB 전용 1방 변환 → `DS_SM86 v3.1.0`)
-1. 대표님 승인 후 **Phase 4 24GB 전용 `Hy4.1-flash` FITQ 2.0 (`~2.4 bpw`) 1방 변환** 방식 확정(`Modal` vs 로컬 `$0` 밤샘 vs 비용 최소 GPU) 및 실행.
-2. 2.4bpw 실측 벤치마크(목표 `20~28 tok/s`, `HY41_HOT_PRELOAD`, 비전/Engram/DFly 통합) → `main` 머지 & `DS_SM86 v3.1.0` 릴리스·배포.
+## 4. 다음 할 일
+1. 팀장 검수·커밋(`crates/ds-cuda/src/{hy41_exec,hy41_expert_cache,hy41_dfly,fitq2_exec}.rs`, `kernels/sm86/hy41_{mla,moe}_sm86.cu`, `crates/ds-models/src/models/hy41/gpu_runtime.rs`, HANDOFF).
+2. ≤14 ms 잔여: 소형 커널 융합(rmsnorm→iHC pre/post, finish→plain8 S=1), MLA 1.0 ms 초과분, fq6 fused 66% BW.
+3. 실AR 병목 = CPU 미스(~0.34 ms/전문가, DDR ~6 GB/s): 3-Way/2.4bpw에서 해결.
