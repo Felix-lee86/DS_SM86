@@ -138,13 +138,23 @@ struct Slot {
     next: usize,
     gate: [u64; 6],
     down: [u64; 6],
+    /// 노후화 사용 빈도(관여 토큰 수 누적, `HY41_DECAY_TOKENS`마다 반감).
+    freq: u32,
+    /// 마지막 사용 시각(캐시 틱 = 층 호출 단위).
+    last: u64,
 }
+/// 최근 사용 보호 창(틱): 약 2토큰(41 MoE 층 × 2).
+const PROTECT_TICKS: u64 = 2 * RESIDENT_LAYERS as u64;
 struct Lru {
     slots: Vec<Slot>,
     index: HashMap<Key, usize>,
     first: usize,
     last: usize,
     capacity: usize,
+    /// `HY41_EVICT_POLICY=lfu`: 보호 창 밖에서 (freq, last) 최소 슬롯 퇴거. 기본 `lru`: 꼬리 퇴거.
+    lfu: bool,
+    /// 현재 틱(캐시가 호출마다 갱신).
+    now: u64,
 }
 impl Lru {
     fn new(capacity: usize) -> Self {
@@ -154,9 +164,12 @@ impl Lru {
             first: NONE,
             last: NONE,
             capacity,
+            lfu: false,
+            now: 0,
         }
     }
     fn touch(&mut self, i: usize) {
+        self.slots[i].last = self.now;
         if self.first == i {
             return;
         }
@@ -179,11 +192,35 @@ impl Lru {
         self.slots[i].next = self.first;
         self.first = i;
     }
+    /// 꽉 찬 티어의 퇴거 대상 슬롯. LFU는 보호 창 밖 (freq, last) 최소(전부 보호면 LRU 꼬리).
+    fn victim(&self) -> usize {
+        if !self.lfu {
+            return self.last;
+        }
+        let now = self.now;
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.key.is_some() && s.last.saturating_add(PROTECT_TICKS) < now)
+            .min_by_key(|(_, s)| (s.freq, s.last))
+            .map_or(self.last, |(i, _)| i)
+    }
+    /// 교체 없이 들어갈 수 있으면 None, 아니면 퇴거 대상의 빈도.
+    fn victim_freq(&self) -> Option<u32> {
+        (self.slots.len() >= self.capacity).then(|| self.slots[self.victim()].freq)
+    }
+    /// 전 슬롯 빈도 반감(노후화).
+    fn decay(&mut self, times: u32) {
+        let sh = times.min(31);
+        for s in &mut self.slots {
+            s.freq >>= sh;
+        }
+    }
     #[cfg(test)]
     fn reserve(&mut self) -> usize {
         self.reserve_evict().0
     }
-    /// 슬롯을 확보하고 교체로 밀려난 키를 함께 돌려준다.
+    /// 슬롯을 확보하고 교체로 밀려난 키를 함께 돌려준다(새 슬롯 빈도 0).
     fn reserve_evict(&mut self) -> (usize, Option<Key>) {
         let i = if self.slots.len() < self.capacity {
             self.slots.push(Slot {
@@ -193,12 +230,13 @@ impl Lru {
             });
             self.slots.len() - 1
         } else {
-            self.last
+            self.victim()
         };
         let old = self.slots[i].key.take();
         if let Some(old) = old {
             self.index.remove(&old);
         }
+        self.slots[i].freq = 0;
         self.touch(i);
         (i, old)
     }
@@ -490,6 +528,8 @@ pub struct PrefillStats {
     pub bus_ns: u64,
     pub cpu_ns: u64,
     pub drain_ns: u64,
+    /// PCW(프리필 PCIe 링 → VRAM 슬롯 D2D 승격) 횟수.
+    pub pcw: u64,
 }
 
 /// 그룹별 전문가 항목: gate/down 테이블 열 + 그룹 행 가중치.
@@ -596,6 +636,12 @@ pub struct Hy41ExpertCache<'d> {
     resident_dev: DeviceBuf<'d>,
     resident_dirty: Vec<bool>,
     pub stats: CacheStats,
+    /// 캐시 틱(층 호출마다 +1)과 처리 토큰 수(L1 기준). `decay_tokens`마다 빈도 반감.
+    tick: u64,
+    tokens: u64,
+    decay_tokens: u64,
+    /// PCW 층당 최대 승격 수(`HY41_PCW=1`일 때만 `HY41_PCW_K`, 기본 8. 기본은 끔 = 0).
+    pcw_k: usize,
     /// 대배치 프리필 전용 버퍼(최초 `run_prefill_layer`에서 지연 할당).
     pf: Option<PrefillBufs<'d>>,
     pub pf_stats: PrefillStats,
@@ -681,6 +727,20 @@ impl<'d> Hy41ExpertCache<'d> {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, BUS_SHARE_MAX));
+        // 실측(4bpw, δ=0.02 4프롬프트 AR): LFU+PCW 기본 시 Hit 71.6→62.2% 회귀 → 기본은 LRU·PCW 끔(opt-in).
+        let lfu = std::env::var("HY41_EVICT_POLICY").ok().as_deref() == Some("lfu");
+        for t in &mut tiers {
+            t.lru.lfu = lfu;
+        }
+        let env_usize = |k: &str, d: usize| {
+            std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(d)
+        };
+        let pcw_k = if std::env::var("HY41_PCW").ok().as_deref() == Some("1") {
+            env_usize("HY41_PCW_K", 8).min(64)
+        } else {
+            0
+        };
+        let decay_tokens = env_usize("HY41_DECAY_TOKENS", 512).max(16) as u64;
         let image = embedded_cubin(Hy41MoeProject.artifact_stem()).ok_or("Hy41 MoE cubin 누락")?;
         let st0 = d.stream_create(1).map_err(err)?;
         Ok(Self {
@@ -729,6 +789,10 @@ impl<'d> Hy41ExpertCache<'d> {
             },
             resident_dirty: vec![false; RESIDENT_LAYERS],
             stats: CacheStats::default(),
+            tick: 0,
+            tokens: 0,
+            decay_tokens,
+            pcw_k,
             pf: None,
             pf_stats: PrefillStats::default(),
             sparse: SparseScratch::default(),
@@ -802,11 +866,32 @@ impl<'d> Hy41ExpertCache<'d> {
         self.tiers.iter().position(|t| size <= t.slot_len)
     }
 
-    fn lookup_slot(&mut self, key: Key) -> Option<Slot> {
+    /// 층 호출 1회 진입: 틱 증가, L1에서 토큰 수 누적·경계 통과 시 빈도 반감.
+    fn advance(&mut self, layer: u16, m: usize) {
+        self.tick += 1;
+        if layer == 1 {
+            let before = self.tokens / self.decay_tokens;
+            self.tokens += m as u64;
+            let n = (self.tokens / self.decay_tokens - before) as u32;
+            if n > 0 {
+                for t in &mut self.tiers {
+                    t.lru.decay(n);
+                }
+            }
+        }
+        for t in &mut self.tiers {
+            t.lru.now = self.tick;
+        }
+    }
+
+    /// 슬롯 조회(히트 시 최근 사용 갱신 + 빈도 `uses` 가산).
+    fn lookup_slot(&mut self, key: Key, uses: u32) -> Option<Slot> {
         for tier in &mut self.tiers {
             if let Some(&i) = tier.lru.index.get(&key) {
                 tier.lru.touch(i);
-                return Some(tier.lru.slots[i]);
+                let s = &mut tier.lru.slots[i];
+                s.freq = s.freq.saturating_add(uses);
+                return Some(*s);
             }
         }
         None
@@ -898,7 +983,7 @@ impl<'d> Hy41ExpertCache<'d> {
         self.flush_promotions()?;
         self.stats.admit_sync_ns += t_sync.elapsed().as_nanos() as u64;
         let key = (layer, id);
-        if self.lookup_slot(key).is_some() {
+        if self.lookup_slot(key, 0).is_some() {
             return Ok(());
         }
         ex.validate()?;
@@ -921,6 +1006,7 @@ impl<'d> Hy41ExpertCache<'d> {
         let slot = &mut tier.lru.slots[i];
         slot.gate = lay.gate;
         slot.down = lay.down;
+        slot.freq = 1;
         self.stats.admit_copy_ns += t_copy.elapsed().as_nanos() as u64;
         self.driver
             .memcpy_h2d_async_at(base, &self.upload.as_slice()[..lay.len], &self.copy_st)
@@ -1134,11 +1220,13 @@ impl<'d> Hy41ExpertCache<'d> {
         for (i, (&id, &w)) in b.ids.iter().zip(b.weights).enumerate() {
             routes.entry(id as u16).or_insert([0f32; HY41_MAX_M])[i / TOP] += w;
         }
+        self.advance(b.layer, m);
         let mut active = ActiveExpertTable::default();
         let mut misses: Vec<MissExpert<'a>> = Vec::new();
         for (id, w) in routes {
             let key = (b.layer, id);
-            if let Some(slot) = self.lookup_slot(key) {
+            let uses = w[..m].iter().filter(|&&v| v != 0.0).count().max(1) as u32;
+            if let Some(slot) = self.lookup_slot(key, uses) {
                 active.push(slot, &w[..m]);
                 self.stats.hits += 1;
             } else if self.skip_cpu_miss {
@@ -1467,9 +1555,14 @@ impl<'d> Hy41ExpertCache<'d> {
         // CPU 쪽 후보는 풀이 채운 업로드 버퍼를 copy_st로 H2D(교체 슬롯 보호는 GPU 이벤트 대기).
         let promote = (|| -> Result<()> {
             compute.clone()?;
-            let (key, src_ex, bus_g) = match (promo, ext_promo) {
-                (Some(i), _) => ((b.layer, misses[i].id), misses[i].ex, bus_idx.iter().position(|&x| x == i)),
-                (None, Some((k, ex))) => (k, ex, None),
+            let (key, src_ex, bus_g, cnt) = match (promo, ext_promo) {
+                (Some(i), _) => (
+                    (b.layer, misses[i].id),
+                    misses[i].ex,
+                    bus_idx.iter().position(|&x| x == i),
+                    misses[i].cnt,
+                ),
+                (None, Some((k, ex))) => (k, ex, None, self.threshold),
                 _ => return Ok(()),
             };
             let t_adm = Instant::now();
@@ -1483,11 +1576,13 @@ impl<'d> Hy41ExpertCache<'d> {
                 self.scr_ev.record(&self.st).map_err(err)?;
                 let tier = &mut self.tiers[ti];
                 tier.lru.slots[si].key = Some(key);
+                tier.lru.slots[si].freq = cnt;
                 tier.lru.index.insert(key, si);
                 self.counts.remove(&key);
                 self.set_resident(key, 1);
             } else {
                 let (ti, si, base, n) = self.reserve_promote_slot(src_ex)?;
+                self.tiers[ti].lru.slots[si].freq = cnt;
                 if n != promo_upload_len {
                     return Err("승격 업로드 길이 불일치".into());
                 }
@@ -1658,7 +1753,8 @@ impl<'d> Hy41ExpertCache<'d> {
     /// 대배치 프리필 1개 층 MoE: 청크 전체(그룹 G개 × 16행)의 Top-16을 전문가별로 묶어
     /// ① VRAM 상주 전문가는 GPU 일괄, ② 비상주 고빈도(관여 그룹 수 > 임계)는 PCIe 링으로
     /// 전문가당 1회 H2D 후 GPU 일괄, ③ 저빈도 꼬리는 CPU 풀이 그룹별로 처리한다.
-    /// 승격·LRU 교체 없음(핫 슬롯 보존). 반환: 장치 출력 `[G][16×1536]` FP32 기준 주소
+    /// PCW(`HY41_PCW=1` opt-in, 층당 `HY41_PCW_K`=8): 링에 올라온 비상주 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가
+    /// 높은 것만 D2D 승격(추가 전송 0 B). 산출값은 승격 여부와 무관(같은 가중치·같은 커널 경로). 반환: 장치 출력 `[G][16×1536]` FP32 기준 주소
     /// (그룹 g는 `+ g×16×1536×4`). `consumer`는 완료 이벤트를 GPU에서 대기한다.
     pub fn run_prefill_layer<'a>(
         &mut self,
@@ -1702,10 +1798,15 @@ impl<'d> Hy41ExpertCache<'d> {
                 v.last_mut().unwrap().1[i / TOP] += w;
             }
         }
+        let total_rows: usize = groups.iter().map(|g| g.ids.len() / TOP).sum();
+        self.advance(layer, total_rows);
+        let uses = |v: &Vec<(usize, [f32; HY41_MAX_M])>| -> u32 {
+            v.iter().map(|(_, w)| w.iter().filter(|&&x| x != 0.0).count() as u32).sum()
+        };
         let mut hits: Vec<(Slot, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
         let mut misses: Vec<(u16, Expert<'a>, usize, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
         for (&id, v) in &routes {
-            if let Some(slot) = self.lookup_slot((layer, id)) {
+            if let Some(slot) = self.lookup_slot((layer, id), uses(v)) {
                 hits.push((slot, v));
             } else {
                 let ex = resolve(id as usize)?;
@@ -1813,6 +1914,7 @@ impl<'d> Hy41ExpertCache<'d> {
                     .unwrap_or(8)
                     .clamp(1, 64);
                 let bank_slots = self.pf.as_ref().map_or(1, |p| p.bank_slots);
+                let mut pcw_done = 0usize;
                 for (r, chunk) in bus.chunks(bank_slots).enumerate() {
                     let bank = r & 1;
                     let (ring, stage) = {
@@ -1850,6 +1952,32 @@ impl<'d> Hy41ExpertCache<'d> {
                         .map_err(err)?;
                     let per = per_group(ng, slots.iter().map(|(s, v)| (*s, v.as_slice())));
                     self.pf_pass(groups, &per, &mut init)?;
+                    // PCW: 링에 이미 올라온 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가 높은 것을
+                    // 같은 스트림 D2D로 VRAM 슬롯에 승격(추가 PCIe·DRAM 0 B, 링 재사용 전 순서 보장).
+                    for (k, &mi) in chunk.iter().enumerate() {
+                        if pcw_done >= self.pcw_k {
+                            break;
+                        }
+                        let (id, ex, _, v) = misses[mi];
+                        let nt = uses(v);
+                        let Some(ti) = self.tier_for_size(expert_bytes(ex)) else { continue };
+                        if self.tiers[ti].lru.victim_freq().is_some_and(|f| nt <= f) {
+                            continue;
+                        }
+                        let key = (layer, id);
+                        let (ti, si, base, n) = self.reserve_promote_slot(ex)?;
+                        self.driver
+                            .memcpy_dtod_async_at(base, ring + (k * slot_len) as u64, n, &self.st)
+                            .map_err(err)?;
+                        let t = &mut self.tiers[ti];
+                        t.lru.slots[si].key = Some(key);
+                        t.lru.slots[si].freq = nt;
+                        t.lru.index.insert(key, si);
+                        self.counts.remove(&key);
+                        self.set_resident(key, 1);
+                        self.pf_stats.pcw += 1;
+                        pcw_done += 1;
+                    }
                     let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
                     pb.bank_ev[bank].record(&self.st).map_err(err)?;
                     pb.bank_used[bank] = true;
@@ -1950,6 +2078,28 @@ mod tests {
                 assert_eq!(decode_tile(c, &raw).unwrap(), reference, "코덱 {c}");
             }
         }
+    }
+
+    #[test]
+    fn evict_lfu_protects_recent() {
+        let mut l = Lru::new(3);
+        l.lfu = true;
+        for id in 0..3 {
+            let i = l.reserve();
+            l.slots[i].key = Some((1, id));
+            l.slots[i].freq = [5, 1, 9][id as usize];
+            l.index.insert((1, id), i);
+        }
+        // 모두 보호 창 안: LRU 꼬리(0번) 퇴거로 폴백.
+        assert_eq!(l.victim(), 0);
+        l.now = 1000;
+        assert_eq!(l.victim_freq(), Some(1));
+        l.touch(1); // 1번이 최근 사용 → 보호, 다음 최저 빈도 0번(5).
+        assert_eq!(l.victim(), 0);
+        l.decay(1);
+        assert_eq!(l.slots[2].freq, 4);
+        assert_eq!(l.reserve(), 0);
+        assert!(!l.index.contains_key(&(1, 0)));
     }
 
     #[test]

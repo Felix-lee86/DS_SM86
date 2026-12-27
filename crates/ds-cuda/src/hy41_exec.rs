@@ -1436,13 +1436,13 @@ fn decode_route(raw: &[u8], m: usize, layer: usize) -> Result<MoeRoute> {
     })
 }
 
-/// `HY41_PREFILL_CHUNK`(기본 512, 16..=1024, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
+/// `HY41_PREFILL_CHUNK`(기본 512, 16..=2048, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
 pub fn hy41_prefill_chunk() -> usize {
     std::env::var("HY41_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(512)
-        .clamp(ROWS, 1024)
+        .clamp(ROWS, 2048)
         / ROWS
         * ROWS
 }
@@ -4056,13 +4056,17 @@ dump('l2',sub(h,2,True))
         let set = |v: &str| std::env::set_var("HY41_PREFILL_CHUNK", v);
         let argmax = |l: &[f32]| argmax_row(l, 0);
 
-        // ① M=16 구 경로 vs M=512 신 경로.
+        let chunk = std::env::var("HY41_PF_CHUNK").unwrap_or_else(|_| "512".into());
+        let skip_parity = std::env::var("HY41_PF_SKIP_PARITY").is_ok_and(|v| v == "1");
+        let (mut gate1, mut gate2) = (true, true);
+        if !skip_parity {
+        // ① M=16 구 경로 vs M=chunk 신 경로.
         set("16");
         e2e.reset_session();
         let t = Instant::now();
         let (old, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
         let old_s = t.elapsed().as_secs_f64();
-        set("512");
+        set(&chunk);
         e2e.reset_session();
         let t = Instant::now();
         let (new, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
@@ -4075,7 +4079,7 @@ dump('l2',sub(h,2,True))
             par_n as f64 / new_s
         );
         // 구 경로 자체가 실행마다 상태(승격·분배) 의존으로 변동(구↔구 cos 0.92~0.999) → Top-1 일치를 게이트로, cos는 보고.
-        let gate1 = ta == tb;
+        gate1 = ta == tb;
         if std::env::var("HY41_PF_CONTROL").is_ok_and(|v| v == "1") {
             // 대조군: 구 경로 반복(상태 의존 변동) / 층 우선+기존 MoE(오케스트레이션 분리).
             set("16");
@@ -4106,31 +4110,55 @@ dump('l2',sub(h,2,True))
         let (cos64, maxd64) = metrics(&big, &one);
         let (t64a, t64b) = (argmax(&big), argmax(&one));
         eprintln!("HY41_PF_PARITY64 cos={cos64:.6} max_abs={maxd64:.4} top1_big={t64a} top1_m1={t64b}");
-        let gate2 = t64a == t64b;
+        gate2 = t64a == t64b;
+        }
 
-        // ③ 콜드 프리필 벤치 + 16토큰 생성.
-        let chunk = std::env::var("HY41_PF_CHUNK").unwrap_or_else(|_| "512".into());
+        // ③ 콜드 프리필 벤치 + `HY41_PF_DECODE`(기본 15)토큰 생성(디코드 Hit%·ms/tok, PCW 효과).
+        let n_dec = env_num("HY41_PF_DECODE", 15.0) as usize;
+        // `HY41_PF_TF=1`: 디코드 입력을 고정 토큰열로 강제(정책 A/B에서 생성 궤적 교란 제거).
+        let forced: Option<Vec<u32>> = std::env::var("HY41_PF_TF").is_ok_and(|v| v == "1").then(|| {
+            let t = "Tomorrow the committee will review the budget, the hospital schedule, and a short \
+                proof that every bounded monotone sequence converges. 내일 회의에서는 예산과 일정, 그리고 \
+                새 프로젝트의 위험 요인을 검토한다. ";
+            let one = tok.encode(t).unwrap_or_default();
+            one.iter().copied().cycle().take(n_dec).collect()
+        });
         for &n in &bench {
             set(&chunk);
             e2e.reset_session();
             let (free0, total) = driver.mem_get_info().map_err(err)?;
+            let p0 = e2e.profile_snapshot();
             let t = Instant::now();
             let (logits, _) = e2e.forward_prefill_chunked(&ids[..n])?;
             let pf_s = t.elapsed().as_secs_f64();
+            let pd = e2e.profile_snapshot().delta(&p0);
+            eprintln!(
+                "HY41_PF_PHASE n={n} mla_attn={:.0}ms shared_mlp={:.0}ms router_down_up={:.0}ms ihc_norm={:.0}ms embed={:.0}ms (HY41_PROFILE_SYNC=1일 때 정확)",
+                pd.mla_attn_ms, pd.shared_mlp_ms, pd.router_down_up_ms, pd.ihc_norm_ms, pd.embed_ms
+            );
             let (free1, _) = driver.mem_get_info().map_err(err)?;
             let mut next = argmax(&logits);
             let mut out = vec![next];
+            let (h0, m0) = (e2e.cache_stats().hits, e2e.cache_stats().misses);
             let t = Instant::now();
-            for _ in 0..15 {
+            for i in 0..n_dec {
                 let l = e2e.forward_tokens(&[next])?;
-                next = argmax(&l);
+                next = forced.as_ref().map_or_else(|| argmax(&l), |f| f[i]);
                 out.push(next);
             }
             let dec_s = t.elapsed().as_secs_f64();
+            let (dh, dm) = (e2e.cache_stats().hits - h0, e2e.cache_stats().misses - m0);
+            eprintln!(
+                "HY41_PF_DECODE n={n} tokens={n_dec} hit_pct={:.2} ms_per_tok={:.1} tok_s={:.2} pcw_total={}",
+                dh as f64 * 100.0 / (dh + dm).max(1) as f64,
+                dec_s * 1e3 / n_dec.max(1) as f64,
+                n_dec as f64 / dec_s,
+                e2e.cache.pf_stats.pcw
+            );
             eprintln!(
                 "HY41_PF_BENCH n={n} chunk={chunk} wall_sec={pf_s:.2} prefill_tps={:.1} decode_tps={:.2} vram_used_gib={:.2} (free {:.0}->{:.0} MiB) gen={:?}",
                 n as f64 / pf_s,
-                15.0 / dec_s,
+                n_dec as f64 / dec_s,
                 (total - free1.min(free0)) as f64 / 1073741824.0,
                 free0 as f64 / 1048576.0,
                 free1 as f64 / 1048576.0,
