@@ -2337,26 +2337,33 @@ impl Fitq2Pack {
     /// 오픈된 전 샤드의 매핑 페이지를 놓고(`MADV_DONTNEED`) 파일 페이지캐시를 버린다
     /// (`POSIX_FADV_DONTNEED`). 저-RAM 모드에서 로드 중 만든 캐시를 반납한다. 반환: 처리 샤드 수.
     pub fn release_page_cache(&self) -> usize {
+        (0..self.shards.len()).filter(|&i| self.release_shard_cache(i)).count()
+    }
+
+    /// 샤드 `idx` 하나의 매핑 페이지·파일 페이지캐시를 반납한다(재접근 시 파일에서 다시 읽힘).
+    /// 반환: 처리 여부(미오픈·비 Linux는 false).
+    pub fn release_shard_cache(&self, idx: usize) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let mut n = 0;
-            for s in self.shards.iter().flatten() {
-                // SAFETY: 읽기 전용 공유 파일 매핑이라 DONTNEED 후 재접근 시 파일에서 다시 읽힌다.
-                let _ = unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
-                if let Ok(f) = File::open(self.dir.join(&s.meta.file)) {
-                    use std::os::unix::io::AsRawFd;
-                    extern "C" {
-                        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-                    }
-                    unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) };
-                    n += 1;
-                }
+            let Some(s) = self.shards.get(idx).and_then(|s| s.as_ref()) else {
+                return false;
+            };
+            // SAFETY: 읽기 전용 공유 파일 매핑이라 DONTNEED 후 재접근 시 파일에서 다시 읽힌다.
+            let _ = unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+            let Ok(f) = File::open(self.dir.join(&s.meta.file)) else {
+                return false;
+            };
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
             }
-            n
+            unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) };
+            true
         }
         #[cfg(not(target_os = "linux"))]
         {
-            0
+            let _ = idx;
+            false
         }
     }
 

@@ -2613,6 +2613,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let gib = 1073741824.0;
         let ranked = Self::heatmap_ranked().unwrap_or_default();
         let mut report = Vec::new();
+        let mut t2_warm = 0usize;
         if self.cache.tier2().is_some() {
             let t = Instant::now();
             let mut items: Vec<((u16, u16), Expert<'_>)> = Vec::new();
@@ -2632,6 +2633,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             }
             let t2 = self.cache.tier2_mut().ok_or("Tier 2 누락")?;
             let n = t2.prefill(&items)?;
+            t2_warm = n;
             let released = self.pack.release_page_cache();
             let t2 = self.cache.tier2().ok_or("Tier 2 누락")?;
             report.push(format!(
@@ -2643,53 +2645,112 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 t.elapsed().as_secs_f64()
             ));
         }
-        // 슬랩 순증 비율: 전량 RAM 모드는 변환 후 원본 스트림을 회수하므로 슬롯 - 평균 스트림(보수적 80%).
+        // 슬랩 예산(1차 원리): MemAvailable은 프리폴트한 샤드 페이지를 회수 가능 캐시로 포함하므로
+        // 반드시 남길 페이지만 정확히 한 번 뺀다. 남길 페이지 = 전문가 구간(비전문가 샤드 0·1은 GPU
+        // 업로드 후 호스트 재접근이 없어 제외). 순증 = 선택 포맷 슬롯 - 후보 평균 원본 스트림(정확값).
         let release = self.cache.tier2().is_none()
             && std::env::var("HY41_CPU_FAST_RELEASE").ok().as_deref() != Some("0");
-        let slot = crate::hy41_cpu_avx2::fast_expert_bytes(crate::hy41_cpu_avx2::HY41_CODE_Q6G32) as f64;
-        let avg_stream = 0.8 * self.prefault_bytes as f64 / (41.0 * 512.0);
-        let net = if release { (1.0 - avg_stream / slot).clamp(0.1, 1.0) } else { 1.0 };
-        let (fmt, bytes) = fast_config(self.prefault_bytes, net);
+        // 코어 샤드(0·1, 전문가 0 B·8.9 GiB)는 GPU 업로드 후 호스트 재접근이 없다: 두 매핑(E2E·코어)을
+        // 모두 놓은 뒤 페이지캐시를 버려 그만큼 슬랩 실여유(MemFree)로 돌린다.
+        let mut core_released = 0usize;
+        if release {
+            for &i in &HY41_CORE_SHARDS {
+                self.pack.release_shard_cache(i);
+            }
+            core_released = self.exec.w.pack().release_page_cache();
+        }
+        let mut keep = 0u64;
+        type Tensor = crate::hy41_cpu_avx2::Hy41Avx2Tensor;
+        let mut cand: Vec<((u16, u16), Tensor, Tensor, u64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let all = (1..HY41_NUM_LAYERS).flat_map(|l| (0..HY41_NUM_EXPERTS).map(move |e| (l, e)));
+        for (rank, (layer, id)) in ranked.iter().copied().chain(all).enumerate() {
+            if !seen.insert((layer, id)) {
+                continue;
+            }
+            let Some(table) = self.index.layer(layer) else {
+                continue;
+            };
+            let Ok(r) = table.resolve(&self.pack, id) else {
+                continue;
+            };
+            let (Ok(g), Ok(d)) = (Projection::try_from(r.gate_up), Projection::try_from(r.down)) else {
+                continue;
+            };
+            let s = (g.streams.len() + d.streams.len()) as u64;
+            keep += s + (g.rows.len() + d.rows.len()) as u64;
+            // 슬랩 후보: GPU 미상주 + 히트맵 순위(히트맵 밖은 후보 제외, Lazy가 담당).
+            if rank < ranked.len() && !self.cache.contains(layer as u16, id as u16) {
+                cand.push(((layer as u16, id as u16), g.cpu(2 * HY41_INTER), d.cpu(HY41_INTER), s));
+            }
+        }
+        let keep = if self.prefault_bytes > 0 { keep.min(self.prefault_bytes) } else { 0 };
+        let stream = if release && !cand.is_empty() {
+            cand.iter().map(|c| c.3).sum::<u64>() as f64 / cand.len() as f64
+        } else {
+            0.0
+        };
+        // 슬롯 상한: 전량 RAM은 전 전문가(Lazy가 강등 전문가도 변환), 저-RAM은 Lazy 대상인 Warm 수.
+        let max_slots = if self.cache.tier2().is_some() { t2_warm } else { (HY41_NUM_LAYERS - 1) * HY41_NUM_EXPERTS };
+        let (fmt, bytes) = fast_config(keep, stream, max_slots.max(1));
+        let explicit = std::env::var("HY41_CPU_FAST_GIB").ok().is_some_and(|v| !v.trim().is_empty());
         match FastSlab::new(fmt, bytes)? {
             Some(mut slab) => {
                 let want = std::env::var("HY41_CPU_FAST_PREWARM")
                     .ok()
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .unwrap_or(slab.capacity());
-                let mut items = Vec::new();
                 // 저-RAM 모드의 Cold 전문가는 mmap을 건드리면 안 되므로 선변환은 전량 RAM 모드에서만.
-                if self.cache.tier2().is_none() {
-                    for &(layer, id) in &ranked {
-                        if items.len() >= want.min(slab.capacity()) {
-                            break;
-                        }
-                        if self.cache.contains(layer as u16, id as u16) {
-                            continue;
-                        }
-                        let Some(table) = self.index.layer(layer) else {
-                            continue;
-                        };
-                        let Ok(r) = table.resolve(&self.pack, id) else {
-                            continue;
-                        };
-                        if let (Ok(g), Ok(d)) = (Projection::try_from(r.gate_up), Projection::try_from(r.down)) {
-                            items.push(((layer as u16, id as u16), g.cpu(2 * HY41_INTER), d.cpu(HY41_INTER)));
-                        }
-                    }
-                }
+                let items: Vec<_> = if self.cache.tier2().is_none() {
+                    cand.iter().take(want.min(slab.capacity())).map(|c| (c.0, c.1, c.2)).collect()
+                } else {
+                    Vec::new()
+                };
                 // 전량 RAM(mmap) 모드에서만 원본 스트림 회수: 슬랩 전문가는 CPU 고정이라 재접근 없음.
                 slab.set_release(release);
                 let threads = crate::hy41_cpu_avx2::default_thread_count();
-                let n = unsafe { slab.prewarm(&items, threads) };
+                // 실측 RAM 가드(auto 예산만): 청크마다 `MemFree`(커널 회수 없이 쓸 수 있는 실여유)를 재고,
+                // 직전 청크 실측 순증으로 다음 청크가 FAST_RESERVE를 침범하지 않게 자른다. MemAvailable은
+                // 필요한 모델 페이지(s_row·부호·GPU 전문가 스트림)까지 회수 가능으로 세어, 그 기준으로 채우면
+                // 커널이 그 페이지를 내쫓아 디코드 중 major fault가 난다(실측 majflt 628~742/tok).
+                use ds_core::fitq2_pack::meminfo_bytes;
+                let real_free = || meminfo_bytes("MemFree").unwrap_or(0) as i64;
+                let reserve = crate::hy41_fast_cache::FAST_RESERVE as i64;
+                let (mut n, mut per) = (0usize, slab.slot_len() as f64);
+                while n < items.len() {
+                    let f0 = real_free();
+                    let room = ((f0 - reserve) as f64 / per.max(1.0)).floor().max(0.0) as usize;
+                    let step = if explicit { items.len() - n } else { room.min(1024).min(items.len() - n) };
+                    if step == 0 {
+                        break;
+                    }
+                    let done = unsafe { slab.prewarm(&items[n..n + step], threads) };
+                    n += step;
+                    if done == 0 {
+                        break;
+                    }
+                    per = ((f0 - real_free()) as f64 / done as f64).max(slab.slot_len() as f64 * 0.1);
+                }
+                if !explicit {
+                    let room = ((real_free() - reserve) as f64 / slab.slot_len() as f64).max(0.0) as usize;
+                    slab.limit(slab.assigned() + room);
+                }
+                let (avail_end, free_end) = (meminfo_bytes("MemAvailable").unwrap_or(0), real_free());
                 let st = slab.stats;
                 report.push(format!(
-                    "cpu_fast fmt={} budget_gib={:.2} net_ratio={net:.2} release={release} cap={} prewarm={} prewarm_s={:.2} lossy_pct={:.3}",
+                    "cpu_fast fmt={} core_released={core_released} budget_gib={:.2} keep_gib={:.2} stream_mib={:.3} net_mib={:.3} release={release} cand={} cap={} prewarm={} prewarm_s={:.2} lossy_pct={:.3} mem_avail_gib={:.2} real_free_gib={:.2}",
                     fmt.name(),
                     bytes as f64 / gib,
+                    keep as f64 / gib,
+                    stream / 1048576.0,
+                    per / 1048576.0,
+                    cand.len(),
                     slab.capacity(),
-                    n,
+                    slab.len(),
                     st.prewarm_ns as f64 / 1e9,
-                    st.lossy_groups as f64 * 100.0 / st.total_groups.max(1) as f64
+                    st.lossy_groups as f64 * 100.0 / st.total_groups.max(1) as f64,
+                    avail_end as f64 / gib,
+                    free_end as f64 / gib
                 ));
                 let fetch = if release {
                     Some(crate::hy41_fast_cache::PromoteFetcher::new(
@@ -4861,7 +4922,12 @@ dump('l2',sub(h,2,True))
         let cu = driver.primary_ctx_retain(0).map_err(err)?;
         driver.ctx_set_current(cu).map_err(err)?;
         let w = Hy41CoreWeights::load_core_only(dir, &driver, cu)?;
-        let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, ctx, budget, 2)?;
+        // 승격 임계치(기본 2, `HY41_GATE_PROMOTE`로 스윕; 0이면 승격 끔).
+        let promote = match env_f("HY41_GATE_PROMOTE", 2.0) as u32 {
+            0 => u32::MAX,
+            v => v.max(2),
+        };
+        let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, ctx, budget, promote)?;
         eprintln!(
             "HY41_DYN_LOAD ctx={ctx} kv={} engram={} slots={} resident={} host={}",
             e2e.kv_dtype_name(),

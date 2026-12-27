@@ -25,8 +25,8 @@ type Result<T> = std::result::Result<T, String>;
 const GIB: u64 = 1 << 30;
 /// OS·타 프로세스용 여유 RAM.
 pub const RAM_RESERVE: u64 = 16 * GIB;
-/// `auto` 고속 슬랩 상한.
-const FAST_AUTO_MAX: u64 = 28 * GIB;
+/// `auto` 고속 슬랩 판정 후 남길 실여유(예산 추정은 모델 상주 페이지 제외, 선변환 가드는 `MemFree` 기준).
+pub const FAST_RESERVE: u64 = 12 * GIB;
 
 fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty())
@@ -164,23 +164,24 @@ impl FastFmt {
 }
 
 /// `HY41_CPU_FAST_FMT=off|q6|q5|auto`(기본 auto) + `HY41_CPU_FAST_GIB` → (포맷, 슬랩 바이트).
-/// `resident`: 반드시 RAM에 남아야 하는 샤드 페이지(프리폴트 바이트; MemAvailable에 회수 가능
-/// 캐시로 잡혀 있으므로 빼야 실여유가 된다). auto: 실여유 ≥ 16 GiB면 q6, 예산 = min(28, 실여유-16).
-/// 명시 GiB는 실여유 - 2 GiB로 상한(OOM 방지). `net`: 슬랩 바이트당 실 RAM 순증 비율
-/// (원본 스트림 회수 시 ~0.4, 아니면 1.0) — 예산 판정은 순증 기준이다.
-pub fn fast_config(resident: u64, net: f64) -> (FastFmt, u64) {
+/// `keep`: 반드시 RAM에 남아야 하는 전문가 샤드 페이지 바이트. `MemAvailable`은 이 페이지를 회수
+/// 가능 캐시로 포함하므로 정확히 한 번 빼야 실여유(`free`)가 된다(비전문가 샤드는 GPU 업로드 후
+/// 불필요라 `keep`에서 제외). `stream`: 슬랩 전문가 1개 변환 시 회수되는 원본 스트림 바이트
+/// (회수 없으면 0). `max_slots`: 슬랩 후보 전문가 수(이보다 큰 슬랩은 무의미).
+pub fn fast_config(keep: u64, stream: f64, max_slots: usize) -> (FastFmt, u64) {
     let avail = meminfo_bytes("MemAvailable").unwrap_or(0);
     fast_config_decide(
         env("HY41_CPU_FAST_FMT").as_deref(),
         env("HY41_CPU_FAST_GIB").and_then(|v| v.parse::<f64>().ok()),
-        avail.saturating_sub(resident),
-        net,
+        avail.saturating_sub(keep),
+        stream,
+        max_slots,
     )
 }
 
-pub fn fast_config_decide(fmt: Option<&str>, gib: Option<f64>, free: u64, net: f64) -> (FastFmt, u64) {
-    let net = net.clamp(0.1, 1.0);
-    let scale = |b: u64| (b as f64 / net) as u64;
+/// 순증 비율 `net = 1 - stream/slot(fmt)`(선택 포맷의 실제 슬롯 크기). auto: 실여유 ≥ 16 GiB면 q6,
+/// 예산 = min(후보 전량, (실여유 - 12 GiB)/net). 명시 GiB는 (실여유 - 2 GiB)/net 상한(OOM 방지).
+pub fn fast_config_decide(fmt: Option<&str>, gib: Option<f64>, free: u64, stream: f64, max_slots: usize) -> (FastFmt, u64) {
     let fmt = match fmt.unwrap_or("auto") {
         "off" | "0" => return (FastFmt::Off, 0),
         "q6" => FastFmt::Q6,
@@ -188,12 +189,15 @@ pub fn fast_config_decide(fmt: Option<&str>, gib: Option<f64>, free: u64, net: f
         _ if free >= RAM_RESERVE => FastFmt::Q6,
         _ => return (FastFmt::Off, 0),
     };
-    let auto = scale(free.saturating_sub(RAM_RESERVE)).min(FAST_AUTO_MAX);
+    let slot = fast_expert_bytes(fmt.code().unwrap_or(0)).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+    let net = (1.0 - stream.max(0.0) / slot as f64).clamp(0.1, 1.0);
+    let scale = |b: u64| (b as f64 / net) as u64;
+    let auto = scale(free.saturating_sub(FAST_RESERVE)).min((max_slots * slot) as u64);
     let bytes = gib
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map_or(auto, |g| (g * GIB as f64) as u64)
         .min(scale(free.saturating_sub(2 * GIB)));
-    if bytes < fast_expert_bytes(fmt.code().unwrap_or(0)) as u64 {
+    if bytes < slot as u64 {
         return (FastFmt::Off, 0);
     }
     (fmt, bytes)
@@ -312,6 +316,14 @@ impl FastSlab {
 
     pub fn capacity(&self) -> usize {
         self.cap
+    }
+    /// 슬롯 상한을 `n`(이미 배정한 슬롯 이상)으로 줄인다(실측 RAM 가드).
+    pub fn limit(&mut self, n: usize) {
+        self.cap = self.cap.min(n.max(self.next));
+    }
+    /// 배정된 슬롯 수(선변환 + Lazy 대기 포함).
+    pub fn assigned(&self) -> usize {
+        self.next
     }
     /// 원본 스트림 회수 여부 설정(소스가 mmap일 때만 켠다).
     pub fn set_release(&mut self, on: bool) {
@@ -846,16 +858,26 @@ mod tests {
 
     #[test]
     fn fast_config_rules() {
-        assert_eq!(fast_config_decide(Some("off"), None, 100 * GIB, 1.0), (FastFmt::Off, 0));
-        assert_eq!(fast_config_decide(None, None, 20 * GIB, 1.0), (FastFmt::Q6, 4 * GIB));
-        assert_eq!(fast_config_decide(Some("auto"), None, 60 * GIB, 1.0), (FastFmt::Q6, 28 * GIB));
-        assert_eq!(fast_config_decide(None, None, 10 * GIB, 1.0).0, FastFmt::Off);
-        assert_eq!(fast_config_decide(Some("q5"), Some(20.0), 60 * GIB, 1.0), (FastFmt::Q5, 20 * GIB));
-        // 명시 예산은 실여유 - 2 GiB 상한.
-        assert_eq!(fast_config_decide(Some("q6"), Some(20.0), 12 * GIB, 1.0), (FastFmt::Q6, 10 * GIB));
-        // 순증 0.5(스트림 회수): auto = (20-16)/0.5 = 8 GiB, 명시 28은 (20-2)/0.5=36 상한 안.
-        assert_eq!(fast_config_decide(None, None, 20 * GIB, 0.5), (FastFmt::Q6, 8 * GIB));
-        assert_eq!(fast_config_decide(Some("q6"), Some(28.0), 20 * GIB, 0.5), (FastFmt::Q6, 28 * GIB));
+        let q5 = fast_expert_bytes(HY41_CODE_Q5G32).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+        let q6 = fast_expert_bytes(HY41_CODE_Q6G32).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+        let all = 1 << 20; // 후보 상한 비활성
+        assert_eq!(fast_config_decide(Some("off"), None, 100 * GIB, 0.0, all), (FastFmt::Off, 0));
+        // auto: 실여유 - 12 GiB, 28 GiB 상한 없음.
+        assert_eq!(fast_config_decide(None, None, 20 * GIB, 0.0, all), (FastFmt::Q6, 8 * GIB));
+        assert_eq!(fast_config_decide(Some("auto"), None, 60 * GIB, 0.0, all), (FastFmt::Q6, 48 * GIB));
+        assert_eq!(fast_config_decide(None, None, 10 * GIB, 0.0, all).0, FastFmt::Off);
+        // 후보 전량 상한.
+        assert_eq!(fast_config_decide(Some("q5"), None, 60 * GIB, 0.0, 100), (FastFmt::Q5, (100 * q5) as u64));
+        // 명시 예산 보존(실여유 - 2 GiB 상한).
+        assert_eq!(fast_config_decide(Some("q5"), Some(20.0), 60 * GIB, 0.0, all), (FastFmt::Q5, 20 * GIB));
+        assert_eq!(fast_config_decide(Some("q6"), Some(20.0), 12 * GIB, 0.0, all), (FastFmt::Q6, 10 * GIB));
+        // 순증은 선택 포맷 슬롯 기준: stream = slot/2 → net 0.5.
+        let h6 = q6 as f64 / 2.0;
+        assert_eq!(fast_config_decide(None, None, 20 * GIB, h6, all), (FastFmt::Q6, 16 * GIB));
+        assert_eq!(fast_config_decide(Some("q6"), Some(28.0), 20 * GIB, h6, all), (FastFmt::Q6, 28 * GIB));
+        let (_, b5) = fast_config_decide(Some("q5"), None, 20 * GIB, h6, all);
+        let (_, b6) = fast_config_decide(Some("q6"), None, 20 * GIB, h6, all);
+        assert!(b5 > b6, "같은 스트림이면 Q5 순증이 작아 예산이 커야 한다");
     }
 
     #[test]
