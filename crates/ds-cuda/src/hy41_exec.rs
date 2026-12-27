@@ -6,18 +6,13 @@ use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
 use crate::driver::{CudaDriver, CudaModule, CudaStream, DeviceBuf};
 use crate::fitq2_exec::{fitq2_a8_scratch_layout, Fitq2Kernels};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::hy41_cpu_avx2::{
-    ColdBatchRequest, ColdExpertJob, Hy41Avx2Tensor, Hy41CpuExpertPool, HY41_A8_BLOCKS,
-    HY41_INTER, HY41_MAX_M,
-};
+use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_expert_cache::{
     slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache, Projection, RoutedBatch,
 };
 use crate::hy41_weights::*;
 use ds_core::fitq2_pack::{decode_fq_matrix, dequant_fq_matrix, Fitq2Pack, Fitq2Storage};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use ds_core::fitq2_pack::FqCode;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::time::Instant;
@@ -82,43 +77,6 @@ impl Hy41Profile {
             self.gpu_hits as f64 * 100.0 / total as f64
         }
     }
-}
-
-/// 라우티드 전문가 투영을 CPU AVX2 엔진 설명자로 변환한다(코덱 0..15 전부).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn avx2_tensor_from_proj(p: &Hy41ResolvedProj<'_>) -> Result<Hy41Avx2Tensor> {
-    let m = p.meta;
-    if m.rot_in != 128 || m.rot_out != 128 || m.a8_block_size != 128 {
-        return Err(format!(
-            "Hy41 CPU 대체 전문가 형식 오류({}): rot_in={}, rot_out={}, a8_block={}",
-            m.tensor_name, m.rot_in, m.rot_out, m.a8_block_size
-        ));
-    }
-    let code = FqCode::from_code_id(m.code_id)
-        .ok_or_else(|| format!("Hy41 CPU 대체 전문가 코덱 오류: {}", m.code_id))?;
-    let streams_b = (m.k as usize / 16) * (m.n as usize / 16) * code.words_per_tile() * 4;
-    if p.streams.len() != streams_b
-        || p.s_row.len() != m.n as usize * 4
-        || p.out_signs.len() != ((m.n as usize + 31) / 32) * 4
-        || p.sign_in.len() != ((m.k as usize + 31) / 32) * 4
-    {
-        return Err(format!("Hy41 CPU 대체 전문가 파트 길이 오류: {}", m.tensor_name));
-    }
-    let sign = if p.sign_in.is_empty() {
-        std::ptr::null()
-    } else {
-        p.sign_in.as_ptr().cast::<u32>()
-    };
-    Ok(Hy41Avx2Tensor::new(
-        m.code_id,
-        m.n,
-        m.k,
-        m.unit,
-        p.streams.as_ptr().cast(),
-        p.s_row.as_ptr().cast::<f32>(),
-        p.out_signs.as_ptr().cast::<u32>(),
-        sign,
-    ))
 }
 
 fn check_rows(m: usize) -> Result<()> {
@@ -532,15 +490,14 @@ fn upload<'d>(d: &'d CudaDriver, st: &CudaStream<'_>, data: &[u8]) -> Result<Dev
     Ok(buf)
 }
 impl<'d> Cache<'d> {
-    fn new(
+    fn from_kv_b(
         d: &'d CudaDriver,
         st: &CudaStream<'_>,
-        pack: &Fitq2Pack,
         l: &Hy41LayerCore,
         cap: usize,
+        b: &[f32],
     ) -> Result<Self> {
-        let b = unpack_kv(pack, &l.attn.kv_b_proj, if l.is_dsa { 32 } else { 64 })?;
-        let kv_b = upload(d, st, bytes(&b))?;
+        let kv_b = upload(d, st, bytes(b))?;
         let kv = d
             .mem_alloc(4 * 576 * if l.is_dsa { cap } else { 512 })
             .map_err(err)?;
@@ -559,6 +516,16 @@ impl<'d> Cache<'d> {
             pools,
             end: 0,
         })
+    }
+    fn new(
+        d: &'d CudaDriver,
+        st: &CudaStream<'_>,
+        pack: &Fitq2Pack,
+        l: &Hy41LayerCore,
+        cap: usize,
+    ) -> Result<Self> {
+        let b = unpack_kv(pack, &l.attn.kv_b_proj, if l.is_dsa { 32 } else { 64 })?;
+        Self::from_kv_b(d, st, l, cap, &b)
     }
 }
 /// 같은 CUDA 스트림에서 다음 연산 전까지 유효한 전문가 입력과 공유 출력의 디바이스 주소.
@@ -609,6 +576,7 @@ pub struct Hy41Exec<'w, 'd> {
     weights: DeviceBuf<'d>,
     logits: DeviceBuf<'d>,
     profile: RefCell<Hy41Profile>,
+    profile_sync: bool,
 }
 impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn new(driver: &'d CudaDriver, w: &'w Hy41CoreWeights<'d>, cap: usize) -> Result<Self> {
@@ -662,7 +630,52 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             weights: buf(16)?,
             logits: buf(VOCAB)?,
             profile: RefCell::new(Hy41Profile::default()),
+            profile_sync: std::env::var("HY41_PROFILE_SYNC").is_ok_and(|v| v == "1"),
         })
+    }
+    /// 42층 kv_b 역회전을 `threads`개 호스트 스레드로 병렬 수행한 뒤 순서대로 GPU에 업로드한다.
+    pub fn prewarm_kv_caches(&mut self, threads: usize) -> Result<()> {
+        let pack = self.w.pack().as_ref();
+        let layers = &self.w.layers;
+        let chunk = threads.max(1);
+        let mut next = 0usize;
+        while next < layers.len() {
+            let end = (next + chunk).min(layers.len());
+            let batch: Vec<_> = (next..end).collect();
+            let unpacked: Vec<Result<Vec<f32>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&i| {
+                        let l = &layers[i];
+                        s.spawn(move || {
+                            unpack_kv(
+                                pack,
+                                &l.attn.kv_b_proj,
+                                if l.is_dsa { 32 } else { 64 },
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("Hy41 kv_b 병렬 언팩 패닉".into())))
+                    .collect()
+            });
+            for (offset, b) in unpacked.into_iter().enumerate() {
+                let i = next + offset;
+                let b = b?;
+                let cache = Cache::from_kv_b(self.driver, &self.k.st, &layers[i], self.cap, &b)?;
+                self.cache[i] = Some(cache);
+            }
+            next = end;
+        }
+        Ok(())
+    }
+    fn profile_sync(&self) -> Result<()> {
+        if self.profile_sync {
+            self.k.st.synchronize().map_err(err)?;
+        }
+        Ok(())
     }
     pub fn stream(&self) -> &CudaStream<'d> {
         &self.k.st
@@ -721,7 +734,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             args![self.streams(), f, b, s, self.x.as_raw(), self.post.as_raw()],
         )?;
         self.k.norm(norm, self.x.as_raw(), m, D)?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().ihc_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
@@ -735,7 +748,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             256,
             args![self.streams(), y, self.post.as_raw()],
         )?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().ihc_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
@@ -914,7 +927,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             append(kv, ring)?
         }
         k.exec_linear(&w.o_proj, out, x, m, D, h * 256)?;
-        k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().mla_attn_ms += t_attn.elapsed().as_secs_f64() * 1e3;
         self.post(x, &w.post_proj_norm, m)?;
         self.cache[layer_idx].as_mut().unwrap().end = start + m;
@@ -949,7 +962,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.pre(&l.hc_mlp, &l.post_attention_layernorm, m)?;
         let t_mlp = Instant::now();
         self.swiglu(&w.gate_proj, &w.up_proj, &w.down_proj, m, 13824)?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().shared_mlp_ms += t_mlp.elapsed().as_secs_f64() * 1e3;
         self.post(self.shared.as_raw(), &w.post_fc2_norm, m)
     }
@@ -986,12 +999,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             512,
             args![logits, bias, ids, weights],
         )?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().router_down_up_ms += t_router.elapsed().as_secs_f64() * 1e3;
         let s = &w.shared_experts;
         let t_shared = Instant::now();
         self.swiglu(&s.gate_proj, &s.up_proj, &s.down_proj, m, 1536)?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().shared_mlp_ms += t_shared.elapsed().as_secs_f64() * 1e3;
         Ok(Hy41Routing {
             routed_in: self.routed.as_raw(),
@@ -1018,12 +1031,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             args![self.streams(), f, b, s, x],
         )?;
         self.k.norm(&self.w.final_norm, x, m, D)?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().ihc_norm_ms += t_norm.elapsed().as_secs_f64() * 1e3;
         let t_head = Instant::now();
         self.k
             .exec_linear(&self.w.lm_head, x, self.logits.as_raw(), m, VOCAB, D)?;
-        self.k.st.synchronize().map_err(err)?;
+        self.profile_sync()?;
         self.profile.borrow_mut().lm_head_ms += t_head.elapsed().as_secs_f64() * 1e3;
         Ok(self.logits.as_raw())
     }
@@ -1043,12 +1056,11 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     a8_scale_off: u64,
     a8_sum_off: u64,
     sign_in_dev: Vec<DeviceBuf<'d>>,
-    supported: Vec<Vec<bool>>,
-    layer_dummy: Vec<u16>,
-    fallback_pool: Option<Hy41CpuExpertPool<'d>>,
+    kv_init_s: f64,
     pos: usize,
     cap: usize,
     budget_bytes: usize,
+    budget_requested: usize,
     slot_bytes: usize,
     slot_capacity: usize,
     max_supported_code: u32,
@@ -1079,15 +1091,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 index.layers().len()
             ));
         }
-        let mut supported = vec![Vec::new(); HY41_NUM_LAYERS];
-        let mut layer_dummy = vec![u16::MAX; HY41_NUM_LAYERS];
-        let mut max_code_opt: Option<u32> = None;
         for layer in 1..HY41_NUM_LAYERS {
             let table = index
                 .layer(layer)
                 .ok_or_else(|| format!("Hy41 전문가 테이블 누락: L{layer}"))?;
-            let mut flags = vec![false; table.num_experts];
-            let mut dummy = u16::MAX;
             for e in 0..table.num_experts {
                 let d = &table.down[e];
                 let g = &table.gate_up[e];
@@ -1101,29 +1108,42 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                         d.n, d.k, g.n, g.k
                     ));
                 }
-                // Hy41ExpertCache/hy41_moe_sm86은 코드 6..=12(fq2..fq5)만 GPU 실행한다.
-                let ok = (6..=12).contains(&d.code_id) && (6..=12).contains(&g.code_id);
-                if ok {
-                    flags[e] = true;
-                    if dummy == u16::MAX {
-                        dummy = e as u16;
-                    }
-                    max_code_opt = Some(max_code_opt.map_or(d.code_id.max(g.code_id), |m: u32| {
-                        m.max(d.code_id).max(g.code_id)
-                    }));
+                if !(5..=13).contains(&d.code_id) || !(5..=13).contains(&g.code_id) {
+                    return Err(format!(
+                        "Hy41 전문가 코덱 오류 L{layer}E{e}: down={} gate_up={} (지원 5..=13)",
+                        d.code_id, g.code_id
+                    ));
                 }
             }
-            supported[layer] = flags;
-            layer_dummy[layer] = dummy;
         }
-        let max_supported_code =
-            max_code_opt.ok_or_else(|| "Hy41 E2E GPU 캐시 가능한 전문가가 없음".to_string())?;
-        let exec = Hy41Exec::new(driver, w, cap)?;
-        let cache =
-            Hy41ExpertCache::new(driver, vram_budget_bytes, max_supported_code, threshold)?;
-        let slot_bytes = hy41_expert_slot_bytes(max_supported_code)?;
-        let slot_capacity = (vram_budget_bytes / slot_bytes)
-            .min((HY41_NUM_LAYERS - 1) * HY41_NUM_EXPERTS);
+        const MAX_CODE: u32 = 13;
+        let mut exec = Hy41Exec::new(driver, w, cap)?;
+        let budget_requested = vram_budget_bytes;
+        // 전문가 슬롯之外의 42층 kv_b/cache와 1 GiB 안전 여유를 먼저 예약해 24 GB 카드에서도 OOM을 막는다.
+        let kv_bytes: usize = w
+            .layers
+            .iter()
+            .map(|l| {
+                let heads = if l.is_dsa { 32 } else { 64 };
+                let kv_b = heads * 448 * 512 * 4;
+                let kv = 4 * 576 * if l.is_dsa { cap } else { 512 };
+                let pools = if l.is_dsa {
+                    (ROWS + 3) * 128 * 4 * 2 + cap.div_ceil(4) * 128 * 4
+                } else {
+                    0
+                };
+                kv_b + kv + pools
+            })
+            .sum();
+        let (free_before, _) = driver.mem_get_info().map_err(err)?;
+        let reserve = kv_bytes
+            .saturating_add(192 * 1024 * 1024)
+            .saturating_add(1024 * 1024 * 1024);
+        let safe_budget = (free_before as usize).saturating_sub(reserve);
+        let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
+        let cache = Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?;
+        let slot_bytes = hy41_expert_slot_bytes(MAX_CODE)?;
+        let slot_capacity = cache.total_capacity();
         let (a8_off, scale_off, sum_off, a8_len) =
             fitq2_a8_scratch_layout(ROWS, HY41_INTER)?;
         if a8_off != 0 {
@@ -1151,15 +1171,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             sign_in_dev.push(buf);
         }
         exec.stream().synchronize().map_err(err)?;
+        let t_kv = Instant::now();
+        exec.prewarm_kv_caches(12)?;
+        let kv_init_s = t_kv.elapsed().as_secs_f64();
         let finish_mod = module(driver, Hy41MoeFinish.artifact_stem())?;
-        let any_unsupported = supported[1..]
-            .iter()
-            .any(|v| v.iter().any(|&ok| !ok));
-        let fallback_pool = if any_unsupported {
-            Some(Hy41CpuExpertPool::new()?)
-        } else {
-            None
-        };
         Ok(Self {
             driver,
             pack,
@@ -1171,16 +1186,19 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             a8_scale_off: scale_off,
             a8_sum_off: sum_off,
             sign_in_dev,
-            supported,
-            layer_dummy,
-            fallback_pool,
+            kv_init_s,
             pos: 0,
             cap,
             budget_bytes: vram_budget_bytes,
+            budget_requested,
             slot_bytes,
             slot_capacity,
-            max_supported_code,
+            max_supported_code: MAX_CODE,
         })
+    }
+
+    pub fn kv_init_seconds(&self) -> f64 {
+        self.kv_init_s
     }
 
     pub fn position(&self) -> usize {
@@ -1188,6 +1206,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
+    }
+    pub fn budget_requested_bytes(&self) -> usize {
+        self.budget_requested
     }
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
@@ -1242,13 +1263,13 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 e.weights.as_raw()
             ],
         )?;
-        e.k.st.synchronize().map_err(err)?;
+        e.profile_sync()?;
         e.profile.borrow_mut().router_down_up_ms += t_router.elapsed().as_secs_f64() * 1e3;
 
         let t_shared = Instant::now();
         let s = &w.shared_experts;
         e.swiglu(&s.gate_proj, &s.up_proj, &s.down_proj, m, HY41_INTER)?;
-        e.k.st.synchronize().map_err(err)?;
+        e.profile_sync()?;
         e.profile.borrow_mut().shared_mlp_ms += t_shared.elapsed().as_secs_f64() * 1e3;
 
         // 1) 층 공용 sign_in + FWHT128 A8 양자화(GPU)와 라우터 결과 D2H를 한 번만 동기화한다.
@@ -1304,148 +1325,53 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .collect();
 
-        // 2) GPU 캐시 지원 코드(6..=12)와 CPU AVX2 대체 코드를 분리한다.
-        //    대체 전문가는 같은 배치의 지원 ID에 가중치 0으로 치환해 캐시 라우트 통계를 오염시키지 않는다.
-        let sup = &self.supported[layer];
-        let mut dummy = u16::MAX;
-        for &id in &ids {
-            if sup[id as usize] {
-                dummy = id as u16;
-                break;
-            }
-        }
-        if dummy == u16::MAX {
-            dummy = self.layer_dummy[layer];
-        }
-        let mut cache_ids = Vec::with_capacity(m * 16);
-        let mut cache_w = Vec::with_capacity(m * 16);
-        let mut fallback: std::collections::BTreeMap<u16, [f32; HY41_MAX_M]> =
-            std::collections::BTreeMap::new();
-        let mut supported_count = 0usize;
-        for t in 0..m {
-            for k in 0..16 {
-                let i = t * 16 + k;
-                let id = ids[i];
-                let wt = weights[i];
-                if sup[id as usize] {
-                    cache_ids.push(id);
-                    cache_w.push(wt);
-                    supported_count += 1;
-                } else {
-                    fallback.entry(id as u16).or_insert([0.0; HY41_MAX_M])[t] += wt;
-                    cache_ids.push(if dummy == u16::MAX { 0 } else { dummy as u32 });
-                    cache_w.push(0.0);
-                }
-            }
-        }
-
+        // 2) 전량 Top-16을 GPU Hot-LRU 캐시 단일 경로로 실행한다(코덱 5..=13 3단 티어).
         let hits0 = self.cache.stats.hits;
         let miss0 = self.cache.stats.misses;
         let prom0 = self.cache.stats.promotions;
-        let mut routed_addr = 0u64;
-        if supported_count > 0 {
-            let batch = RoutedBatch {
-                layer: layer as u16,
-                ids: &cache_ids,
-                weights: &cache_w,
-                x: &x_i8,
-                scales: &scales,
-                sums: &sums,
-                residual: None,
-            };
-            let pack = &self.pack;
-            let table = self
-                .index
-                .layer(layer)
-                .ok_or("Hy41 전문가 테이블 누락")?;
-            let cache = &mut self.cache;
-            let resolve = |id: usize| -> Result<Expert<'_>> {
-                let r = table.resolve(pack, id)?;
-                let gate_up = Projection::try_from(r.gate_up)?;
-                let down = Projection::try_from(r.down)?;
-                Ok(Expert { gate_up, down })
-            };
-            routed_addr = {
-                let out = cache.run_device(&batch, resolve, &self.a8_scratch, ROWS, HY41_INTER)?;
-                out.as_raw()
-            };
-        }
+        let batch = RoutedBatch {
+            layer: layer as u16,
+            ids: &ids,
+            weights: &weights,
+            x: &x_i8,
+            scales: &scales,
+            sums: &sums,
+            residual: None,
+        };
+        let pack = &self.pack;
+        let table = self
+            .index
+            .layer(layer)
+            .ok_or("Hy41 전문가 테이블 누락")?;
+        let cache = &mut self.cache;
+        let resolve = |id: usize| -> Result<Expert<'_>> {
+            let r = table.resolve(pack, id)?;
+            let gate_up = Projection::try_from(r.gate_up)?;
+            let down = Projection::try_from(r.down)?;
+            Ok(Expert { gate_up, down })
+        };
+        let routed_addr = {
+            let out = cache.run_device(&batch, resolve, &self.a8_scratch, ROWS, HY41_INTER)?;
+            out.as_raw()
+        };
         {
             let mut p = e.profile.borrow_mut();
             p.gpu_hits += self.cache.stats.hits - hits0;
             p.cpu_misses += self.cache.stats.misses - miss0;
             p.promotions += self.cache.stats.promotions - prom0;
         }
-
-        let mut routed_x = routed_addr;
-        if !fallback.is_empty() {
-            let pack = &self.pack;
-            let table = self
-                .index
-                .layer(layer)
-                .ok_or("Hy41 전문가 테이블 누락")?;
-            let mut jobs = Vec::with_capacity(fallback.len());
-            for (id, wvec) in &fallback {
-                let r = table.resolve(pack, *id as usize)?;
-                let gate_up = avx2_tensor_from_proj(&r.gate_up)?;
-                let down = avx2_tensor_from_proj(&r.down)?;
-                jobs.push(ColdExpertJob::new(gate_up, down).with_weights(&wvec[..m]));
-            }
-            let mut fb = vec![0f32; m * HY41_INTER];
-            {
-                let pool = self
-                    .fallback_pool
-                    .as_mut()
-                    .ok_or("Hy41 CPU 대체 전문가 풀 누락")?;
-                let mut req = ColdBatchRequest {
-                    m_tokens: m,
-                    experts: &jobs,
-                    x_i8: &x_i8,
-                    scale_a: &scales,
-                    sum_a: &sums,
-                    y_out: &mut fb,
-                };
-                unsafe { pool.run_layer(layer as u32, &mut req)? };
-            }
-            e.routed.copy_from_host(bytes(&fb), e.stream()).map_err(err)?;
-            if supported_count > 0 {
-                let f = self
-                    .finish_mod
-                    .function(Hy41MoeFinish.symbol())
-                    .map_err(err)?;
-                let hit = routed_addr;
-                let miss = e.routed.as_raw();
-                let residual = 0u64;
-                let y = e.routed.as_raw();
-                let p = args![hit, miss, residual, y];
-                unsafe {
-                    f.launch_raw(
-                        [(m * HY41_INTER / 128) as u32, 1, 1],
-                        [128, 1, 1],
-                        0,
-                        e.stream(),
-                        p.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                    )
-                }
-                .map_err(err)?;
-            }
-            e.k.st.synchronize().map_err(err)?;
-            routed_x = e.routed.as_raw();
-            e.profile.borrow_mut().fallback_experts += fallback.len() as u64;
-        }
         e.profile.borrow_mut().routed_hybrid_moe_ms += t_moe.elapsed().as_secs_f64() * 1e3;
 
         let t_up = Instant::now();
         e.k.exec_linear(
             &w.routed_expert_up_proj,
-            routed_x,
+            routed_addr,
             e.out.as_raw(),
             m,
             D,
             HY41_INTER,
         )?;
-        e.k.st.synchronize().map_err(err)?;
+        e.profile_sync()?;
         e.profile.borrow_mut().router_down_up_ms += t_up.elapsed().as_secs_f64() * 1e3;
 
         let t_add = Instant::now();
@@ -1471,7 +1397,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             }
             .map_err(err)?;
         }
-        e.k.st.synchronize().map_err(err)?;
+        e.profile_sync()?;
         e.profile.borrow_mut().routed_hybrid_moe_ms += t_add.elapsed().as_secs_f64() * 1e3;
 
         e.post(e.out.as_raw(), &w.combine_output_norm, m)?;
@@ -1510,6 +1436,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .memcpy_d2h_async_at(&mut raw, logits_addr, self.exec.stream())
             .map_err(err)?;
         self.exec.stream().synchronize().map_err(err)?;
+        self.cache.flush_promotions()?;
         self.pos += m;
         self.exec.profile.borrow_mut().forward_wall_ms +=
             t_all.elapsed().as_secs_f64() * 1e3;
@@ -1875,7 +1802,12 @@ dump('l2',sub(h,2,True))
         let budget_gib: f64 = std::env::var("HY41_VRAM_BUDGET_GIB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(13.5);
+            .unwrap_or(15.8);
+        let gen_tokens: usize = std::env::var("HY41_GEN_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16)
+            .clamp(2, 4096);
         let budget = (budget_gib * 1024.0 * 1024.0 * 1024.0) as usize;
 
         let driver = CudaDriver::load().map_err(err)?;
@@ -1892,16 +1824,18 @@ dump('l2',sub(h,2,True))
         let (free, total) = driver.mem_get_info().map_err(err)?;
         let gib = 1024.0 * 1024.0 * 1024.0;
         eprintln!(
-            "HY41_E2E_LOAD core_s={core_secs:.3} e2e_s={e2e_secs:.3} total_s={:.3}",
+            "HY41_E2E_LOAD core_s={core_secs:.3} kv_init_s={:.3} e2e_s={e2e_secs:.3} total_s={:.3}",
+            e2e.kv_init_seconds(),
             core_secs + e2e_secs
         );
         eprintln!(
-            "HY41_E2E_VRAM total_gib={:.2} used_gib={:.2} free_gib={:.2} core_arena_gib={:.2} budget_gib={:.2} slot_bytes={} slot_capacity={} max_code={}",
+            "HY41_E2E_VRAM total_gib={:.2} used_gib={:.2} free_gib={:.2} core_arena_gib={:.2} budget_gib={:.2} budget_requested_gib={:.2} slot_bytes={} total_capacity={} max_code={}",
             total as f64 / gib,
             (total - free) as f64 / gib,
             free as f64 / gib,
             w.total_vram_bytes() as f64 / gib,
             e2e.budget_bytes() as f64 / gib,
+            e2e.budget_requested_bytes() as f64 / gib,
             e2e.slot_bytes(),
             e2e.slot_capacity(),
             e2e.max_supported_code()
@@ -1932,11 +1866,13 @@ dump('l2',sub(h,2,True))
         );
 
         let mut next = argmax_row(&logits, prompt_ids.len() - 1);
-        let mut generated = Vec::with_capacity(16);
+        let mut generated = Vec::with_capacity(gen_tokens);
         generated.push(next);
         let mut prev = prof_pf.clone();
-        let mut decode_ms = Vec::with_capacity(15);
-        for step in 0..15 {
+        let mut decode_ms = Vec::with_capacity(gen_tokens - 1);
+        // (토큰 번호, ms, hits, misses, fb)
+        let mut steps: Vec<(usize, f64, u64, u64, u64)> = Vec::with_capacity(gen_tokens - 1);
+        for step in 1..gen_tokens {
             let t = Instant::now();
             let l = e2e.forward_tokens(&[next])?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -1947,9 +1883,11 @@ dump('l2',sub(h,2,True))
             next = argmax_row(&l, 0);
             generated.push(next);
             decode_ms.push(ms);
+            let token_idx = step + 1;
+            steps.push((token_idx, ms, d.gpu_hits, d.cpu_misses, d.fallback_experts));
             eprintln!(
                 "HY41_E2E_STEP idx={} token={} ms={:.2} tok_s={:.2} mla={:.2} shared={:.2} router_du={:.2} routed={:.2} ihc={:.2} lm={:.2} hits={} misses={} hit_pct={:.2} fb={} prom={}",
-                step + 2,
+                token_idx,
                 next,
                 ms,
                 1000.0 / ms,
@@ -1971,16 +1909,21 @@ dump('l2',sub(h,2,True))
             .map_err(|e| format!("Hy41 생성 토큰 디코드 실패: {e}"))?;
         eprintln!("HY41_E2E_TOKENS ids={:?} text={:?}", generated, text);
         let d_decode_agg = prev.delta(&prof_pf);
-        let cold4: f64 = decode_ms[..4].iter().sum::<f64>() / 4.0;
-        let warm7: f64 = decode_ms[8..].iter().sum::<f64>() / 7.0;
         let decode_sum: f64 = decode_ms.iter().sum();
+        let decode_n = decode_ms.len() as f64;
+        let best_step = steps
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or("Hy41 디코드 스텝 없음")?;
         eprintln!(
-            "HY41_E2E_SUMMARY decode15_ms={:.2} avg_ms={:.2} tok_s={:.2} cold2_5_avg_ms={:.2} warm10_16_avg_ms={:.2} decode_hits={} decode_misses={} decode_hit_pct={:.2} decode_fb={} decode_prom={} total_hits={} total_misses={} total_hit_pct={:.2} total_prom={}",
+            "HY41_E2E_SUMMARY decode_n={} decode_ms={:.2} avg_ms={:.2} tok_s={:.2} best_tok={} best_ms={:.2} best_tok_s={:.2} decode_hits={} decode_misses={} decode_hit_pct={:.2} decode_fb={} decode_prom={} total_hits={} total_misses={} total_hit_pct={:.2} total_prom={}",
+            decode_n as usize,
             decode_sum,
-            decode_sum / 15.0,
-            15000.0 / decode_sum,
-            cold4,
-            warm7,
+            decode_sum / decode_n,
+            decode_n * 1000.0 / decode_sum,
+            best_step.0,
+            best_step.1,
+            1000.0 / best_step.1,
             d_decode_agg.gpu_hits,
             d_decode_agg.cpu_misses,
             d_decode_agg.hit_rate(),
@@ -1991,6 +1934,28 @@ dump('l2',sub(h,2,True))
             prev.hit_rate(),
             prev.promotions
         );
+        for (lo, hi) in [(2usize, 16usize), (17, 32), (33, 48), (49, 64)] {
+            let win: Vec<_> = steps.iter().filter(|s| s.0 >= lo && s.0 <= hi).collect();
+            if win.is_empty() {
+                continue;
+            }
+            let sum: f64 = win.iter().map(|s| s.1).sum();
+            let hits: u64 = win.iter().map(|s| s.2).sum();
+            let misses: u64 = win.iter().map(|s| s.3).sum();
+            let fb: u64 = win.iter().map(|s| s.4).sum();
+            let total = hits + misses;
+            let hit_pct = if total == 0 {
+                0.0
+            } else {
+                hits as f64 * 100.0 / total as f64
+            };
+            eprintln!(
+                "HY41_E2E_WINDOW tok={lo}..{hi} n={} avg_ms={:.2} tok_s={:.2} hits={hits} misses={misses} hit_pct={hit_pct:.2} fb={fb}",
+                win.len(),
+                sum / win.len() as f64,
+                win.len() as f64 * 1000.0 / sum
+            );
+        }
         let max_code = e2e.max_supported_code();
         drop(e2e);
 

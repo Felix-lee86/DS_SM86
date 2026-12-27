@@ -41,7 +41,7 @@ FQ2_INLINE void mma(int4& d, u32 a, u32 b, u32 c, u32 e, u32 f, u32 g) {
 }
 
 union Shared {
-    alignas(16) u32 packed[2][8 * (8 * 40 + 4)];
+    alignas(16) u32 packed[2][8 * (8 * 44 + 4)];
     float ep[16][128];
 };
 
@@ -54,10 +54,19 @@ FQ2_INLINE void project(Table tab, const int8_t* a, const float* scales, const i
     auto issue = [&](int b) {
         const u32* src = tab.ptr<u32>(0) + ((8*b + warp) * (n/16) + start/16)*W;
         u32* dst = sm.packed[b&1] + warp*stride;
-        #pragma unroll
-        for (int i = lane*4; i < W*8; i += 128) {
-            u32 s = __cvta_generic_to_shared(dst + i);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(s), "l"(src+i));
+        if constexpr (W % 4 == 0) {
+            #pragma unroll
+            for (int i = lane*4; i < W*8; i += 128) {
+                u32 s = __cvta_generic_to_shared(dst + i);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(s), "l"(src+i));
+            }
+        } else {
+            // W=14(fq1p75) 등 8B 정렬 코덱: 8B cp.async.ca로 안전 비동기 복사.
+            #pragma unroll
+            for (int i = lane*2; i < W*8; i += 64) {
+                u32 s = __cvta_generic_to_shared(dst + i);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(s), "l"(src+i));
+            }
         }
         asm volatile("cp.async.commit_group;");
     };
@@ -134,7 +143,7 @@ extern "C" __global__ void hy41_moe_project_kernel(
     Table tab{table, int(gridDim.y), e};
     #define RUN(C) case C: project<C>(tab, a+offset*D, scales+offset*12, sums+offset*12, out+e*m*n, m, n, sm); break
     switch (tab.val(4)) {
-        RUN(6); RUN(7); RUN(8); RUN(9); RUN(10); RUN(11); RUN(12);
+        RUN(5); RUN(6); RUN(7); RUN(8); RUN(9); RUN(10); RUN(11); RUN(12); RUN(13);
     }
     #undef RUN
 }

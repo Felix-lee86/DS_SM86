@@ -25,8 +25,11 @@ fn err(e: impl std::fmt::Display) -> String {
 fn bytes<T>(s: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), size_of_val(s)) }
 }
-fn stream_len(n: usize, code: u32) -> usize {
-    n * D / 16 * (code as usize - 2)
+fn stream_len(n: usize, code: u32) -> Result<usize> {
+    let w = ds_core::fitq2_pack::FqCode::from_code_id(code)
+        .ok_or_else(|| format!("지원하지 않는 FITQ2 코덱 {code}"))?
+        .words_per_tile();
+    Ok((n / 16) * (D / 16) * w * 4)
 }
 
 #[derive(Clone, Copy)]
@@ -58,9 +61,10 @@ impl<'a> TryFrom<Hy41ResolvedProj<'a>> for Projection<'a> {
 }
 impl Projection<'_> {
     fn validate(&self, n: usize) -> Result<()> {
-        if !(6..=12).contains(&self.code)
+        let want = stream_len(n, self.code)?;
+        if !(5..=13).contains(&self.code)
             || !self.unit.is_finite()
-            || self.streams.len() != stream_len(n, self.code)
+            || self.streams.len() != want
             || self.rows.len() != n * 4
             || self.out_signs.len() != n / 8
             || self.in_signs.len() != D / 8
@@ -97,12 +101,29 @@ impl Expert<'_> {
     }
 }
 
-/// 상한 코덱에 맞춘 고정 슬롯 크기. 더 작은 혼합 코덱은 같은 슬롯에 그대로 들어간다.
+/// 상한 코덱에 맞춘 고정 슬롯 크기 (`fq1p75(5)..=fq5p5(13)` 지원).
 pub fn slot_bytes(max_code: u32) -> Result<usize> {
-    if !(6..=12).contains(&max_code) {
-        return Err("슬롯 코덱은 fq2~fq5만 지원".into());
+    if !(5..=13).contains(&max_code) {
+        return Err("슬롯 코덱은 fq1p75(5)~fq5p5(13)만 지원".into());
     }
-    Ok(stream_len(3 * D, max_code) + 3 * D * 4 + 5 * D / 8)
+    Ok(stream_len(3 * D, max_code)? + 3 * D * 4 + 5 * D / 8)
+}
+
+/// 전문가 1개의 실소요 VRAM 바이트 수.
+fn expert_bytes(ex: Expert<'_>) -> usize {
+    ex.gate_up.streams.len() + ex.down.streams.len() + 3 * D * 4 + 5 * D / 8
+}
+
+struct Tier<'d> {
+    slots: DeviceBuf<'d>,
+    slot_len: usize,
+    lru: Lru,
+}
+
+struct PendingPromote {
+    tier: usize,
+    slot_idx: usize,
+    key: Key,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -230,11 +251,12 @@ macro_rules! args{
 pub struct Hy41ExpertCache<'d> {
     driver: &'d CudaDriver,
     st: CudaStream<'d>,
+    copy_st: CudaStream<'d>,
     module: CudaModule<'d>,
     pool: Hy41CpuExpertPool<'d>,
-    slots: DeviceBuf<'d>,
-    slot_len: usize,
-    lru: Lru,
+    tiers: Vec<Tier<'d>>,
+    max_slot_len: usize,
+    pending: Option<PendingPromote>,
     threshold: u32,
     counts: HashMap<Key, u32>,
     pub stats: CacheStats,
@@ -251,28 +273,70 @@ pub struct Hy41ExpertCache<'d> {
 }
 impl<'d> Hy41ExpertCache<'d> {
     /// budget은 슬롯 전용 바이트 예산. threshold는 서로 다른 배치에서의 최소 관측 횟수.
+    /// `max_code >= 12`이고 예산이 충분하면 3단 코덱 계층(fq3p5 28% / fq5 67% / fq5p5 5%)으로
+    /// VRAM 낭비를 줄여 동일 예산에 더 많은 전문가를 상주시킨다.
     pub fn new(d: &'d CudaDriver, budget: usize, max_code: u32, threshold: u32) -> Result<Self> {
-        let len = slot_bytes(max_code)?;
-        let cap = (budget / len).min(41 * 512);
-        if cap == 0 || threshold < 2 {
+        let max_len = slot_bytes(max_code)?;
+        if budget < max_len || threshold < 2 {
             return Err("슬롯 1개 이상, 승격 임계치 2 이상 필요".into());
         }
-        let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT;
         let mem = |n| d.mem_alloc(n).map_err(err);
         let pin = |n| d.mem_host_alloc(n).map_err(err);
+        let mut tiers = Vec::new();
+        if max_code >= 13 && budget >= max_len * 32 {
+            let s_len = slot_bytes(9)?; // fq1p75..fq3p5 (3.12 MiB)
+            let m_len = slot_bytes(12)?; // fq4..fq5 (4.44 MiB)
+            let l_len = max_len; // fq5p5 (4.89 MiB)
+            let s_cap = ((budget * 28 / 100) / s_len).min(41 * 512);
+            let l_cap = ((budget * 5 / 100) / l_len).max(1).min(41 * 512);
+            let rem = budget.saturating_sub(s_cap * s_len + l_cap * l_len);
+            let m_cap = (rem / m_len).min(41 * 512);
+            for (len, cap) in [(s_len, s_cap), (m_len, m_cap), (l_len, l_cap)] {
+                if cap > 0 {
+                    tiers.push(Tier {
+                        slots: mem(cap * len)?,
+                        slot_len: len,
+                        lru: Lru::new(cap),
+                    });
+                }
+            }
+        } else if max_code >= 10 && budget >= max_len * 32 {
+            let s_len = slot_bytes(9)?;
+            let s_cap = ((budget * 30 / 100) / s_len).min(41 * 512);
+            let rem = budget.saturating_sub(s_cap * s_len);
+            let l_cap = (rem / max_len).max(1).min(41 * 512);
+            for (len, cap) in [(s_len, s_cap), (max_len, l_cap)] {
+                if cap > 0 {
+                    tiers.push(Tier {
+                        slots: mem(cap * len)?,
+                        slot_len: len,
+                        lru: Lru::new(cap),
+                    });
+                }
+            }
+        } else {
+            let cap = (budget / max_len).min(41 * 512);
+            tiers.push(Tier {
+                slots: mem(cap * max_len)?,
+                slot_len: max_len,
+                lru: Lru::new(cap),
+            });
+        }
+        let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT;
         let image = embedded_cubin(Hy41MoeProject.artifact_stem()).ok_or("Hy41 MoE cubin 누락")?;
         Ok(Self {
             driver: d,
             st: d.stream_create(1).map_err(err)?,
+            copy_st: d.stream_create(1).map_err(err)?,
             module: d.module_load_data(image).map_err(err)?,
             pool: Hy41CpuExpertPool::pinned(d)?,
-            slots: mem(cap * len)?,
-            slot_len: len,
-            lru: Lru::new(cap),
+            tiers,
+            max_slot_len: max_len,
+            pending: None,
             threshold,
             counts: HashMap::new(),
             stats: CacheStats::default(),
-            upload: pin(len)?,
+            upload: pin(max_len)?,
             input: pin(space)?,
             result: pin(OUT)?,
             data: mem(space)?,
@@ -285,21 +349,54 @@ impl<'d> Hy41ExpertCache<'d> {
         })
     }
 
-    /// 워밍업 또는 승격. DMA가 끝나기 전에는 같은 고정 호스트 슬롯을 덮어쓰지 않는다.
-    pub fn admit(&mut self, layer: u16, id: u16, ex: Expert<'_>) -> Result<()> {
+    /// 전체 계층 합산 GPU 슬롯 수용량.
+    pub fn total_capacity(&self) -> usize {
+        self.tiers.iter().map(|t| t.lru.capacity).sum()
+    }
+
+    fn tier_for_size(&self, size: usize) -> Option<usize> {
+        self.tiers.iter().position(|t| size <= t.slot_len)
+    }
+
+    fn lookup_slot(&mut self, key: Key) -> Option<Slot> {
+        for tier in &mut self.tiers {
+            if let Some(&i) = tier.lru.index.get(&key) {
+                tier.lru.touch(i);
+                return Some(tier.lru.slots[i]);
+            }
+        }
+        None
+    }
+
+    /// 비동기 copy_st에서 진행 중인 직전 승격 H2D를 확정해 LRU 인덱스에 공개한다.
+    pub fn flush_promotions(&mut self) -> Result<()> {
+        if let Some(p) = self.pending.take() {
+            self.copy_st.synchronize().map_err(err)?;
+            let tier = &mut self.tiers[p.tier];
+            tier.lru.slots[p.slot_idx].key = Some(p.key);
+            tier.lru.index.insert(p.key, p.slot_idx);
+            self.counts.remove(&p.key);
+        }
+        Ok(())
+    }
+
+    fn admit_inner(&mut self, layer: u16, id: u16, ex: Expert<'_>, sync_now: bool) -> Result<()> {
+        // 직전 승격 H2D(약 0.38 ms)는 다음 층 계산(수 ms) 중 이미 완료됨 → upload 핀 버퍼 안전 회수.
+        self.flush_promotions()?;
         let key = (layer, id);
-        if let Some(&i) = self.lru.index.get(&key) {
-            self.lru.touch(i);
+        if self.lookup_slot(key).is_some() {
             return Ok(());
         }
         ex.validate()?;
-        let size = ex.gate_up.streams.len() + ex.down.streams.len() + 3 * D * 4 + 5 * D / 8;
-        if size > self.slot_len {
-            return Err("전문가 슬롯 크기 초과".into());
+        let size = expert_bytes(ex);
+        let ti = self.tier_for_size(size).ok_or("전문가 슬롯 크기 초과")?;
+        let tier = &mut self.tiers[ti];
+        // 티어가 꽉 차 교체가 발생할 때만 컴퓨트 스트림의 구 슬롯 읽기가 끝났음을 보장.
+        if tier.lru.slots.len() >= tier.lru.capacity {
+            self.st.synchronize().map_err(err)?;
         }
-        self.st.synchronize().map_err(err)?;
-        let i = self.lru.reserve();
-        let base = self.slots.as_raw() + (i * self.slot_len) as u64;
+        let i = tier.lru.reserve();
+        let base = tier.slots.as_raw() + (i * tier.slot_len) as u64;
         let mut offset = 0;
         let mut pack = |p: Projection<'_>| {
             let mut cols = [0u64; 6];
@@ -315,17 +412,27 @@ impl<'d> Hy41ExpertCache<'d> {
             cols[5] = p.unit.to_bits() as u64;
             cols
         };
-        let slot = &mut self.lru.slots[i];
+        let slot = &mut tier.lru.slots[i];
         slot.gate = pack(ex.gate_up);
         slot.down = pack(ex.down);
         self.driver
-            .memcpy_h2d_async_at(base, &self.upload.as_slice()[..offset], &self.st)
+            .memcpy_h2d_async_at(base, &self.upload.as_slice()[..offset], &self.copy_st)
             .map_err(err)?;
-        slot.key = Some(key);
-        self.lru.index.insert(key, i);
-        self.counts.remove(&key);
+        self.pending = Some(PendingPromote {
+            tier: ti,
+            slot_idx: i,
+            key,
+        });
         self.stats.promotions += 1;
+        if sync_now {
+            self.flush_promotions()?;
+        }
         Ok(())
+    }
+
+    /// 동기 워밍업/승격(호출 즉시 GPU LRU에서 히트 가능).
+    pub fn admit(&mut self, layer: u16, id: u16, ex: Expert<'_>) -> Result<()> {
+        self.admit_inner(layer, id, ex, true)
     }
 
     fn launch(
@@ -461,6 +568,10 @@ impl<'d> Hy41ExpertCache<'d> {
         if y.as_ref().is_some_and(|v| v.len() != m * D) {
             return Err("Hy41 출력 크기 오류".into());
         }
+        // 직전 승격이 동일 층(단일 층 반복·다음 토큰 진입)이면 H2D 완료를 확정해 즉시 히트 반영.
+        if self.pending.as_ref().is_some_and(|p| p.key.0 == b.layer) {
+            self.flush_promotions()?;
+        }
         // 같은 전문가가 여러 토큰에 등장해도 디코드는 한 번. 토큰 간 합산 순서는 불변.
         let mut routes = std::collections::BTreeMap::new();
         for (i, (&id, &w)) in b.ids.iter().zip(b.weights).enumerate() {
@@ -475,9 +586,8 @@ impl<'d> Hy41ExpertCache<'d> {
         let mut promote = None;
         for (id, w) in routes {
             let key = (b.layer, id);
-            if let Some(&i) = self.lru.index.get(&key) {
-                self.lru.touch(i);
-                active.push(self.lru.slots[i], &w[..m]);
+            if let Some(slot) = self.lookup_slot(key) {
+                active.push(slot, &w[..m]);
                 self.stats.hits += 1;
             } else {
                 let ex = resolve(id as usize)?;
@@ -490,8 +600,7 @@ impl<'d> Hy41ExpertCache<'d> {
                 *c = c.saturating_add(1);
                 // 배치당 최대 한 명만 승격한다. 한 배치 안의 중복 선택은 한 표로 센다.
                 if *c >= self.threshold
-                    && ex.gate_up.streams.len() + ex.down.streams.len() + 3 * D * 4 + 5 * D / 8
-                        <= self.slot_len
+                    && expert_bytes(ex) <= self.max_slot_len
                     && promote.as_ref().is_none_or(|&(_, _, best)| *c > best)
                 {
                     promote = Some((id, ex, *c));
@@ -547,13 +656,15 @@ impl<'d> Hy41ExpertCache<'d> {
             });
         }
         if let Some((id, ex, _)) = promote {
-            self.admit(b.layer, id, ex)?;
+            // 전용 copy_st에서 비동기 H2D 승격 → 다음 층 연산과 100% 오버랩(동일 층 재진입은 다음 토큰).
+            self.admit_inner(b.layer, id, ex, false)?;
         }
         Ok(())
     }
 }
 impl Drop for Hy41ExpertCache<'_> {
     fn drop(&mut self) {
+        let _ = self.copy_st.synchronize();
         let _ = self.st.synchronize();
     }
 }
@@ -865,7 +976,7 @@ mod tests {
         driver.ctx_set_current(ctx).unwrap();
         let mut seed = 9937;
         let mut models: Vec<_> = (0..16)
-            .map(|i| Model::new(&mut seed, 6 + i % 7, 12 - i % 7))
+            .map(|i| Model::new(&mut seed, 5 + i % 9, 13 - i % 9))
             .collect();
         let signs = models[0].gate.input.clone();
         for model in &mut models {
@@ -892,9 +1003,9 @@ mod tests {
         }
         let mut gpu_ref = vec![];
         let mut hybrid_ref = vec![];
-        let len = slot_bytes(12).unwrap();
+        let len = slot_bytes(13).unwrap();
         for h in [16, 10, 0] {
-            let mut cache = Hy41ExpertCache::new(&driver, 16 * len, 12, u32::MAX).unwrap();
+            let mut cache = Hy41ExpertCache::new(&driver, 16 * len, 13, u32::MAX).unwrap();
             for i in 0..h {
                 cache.admit(1, i as u16, models[i].view()).unwrap();
             }
@@ -953,7 +1064,7 @@ mod tests {
         }
         // 입력 복사 없이 장치에 있는 A8을 재사용하고 희소 경로별 누적 순서를 확인한다.
         {
-            let mut cache = Hy41ExpertCache::new(&driver, 10 * len, 12, u32::MAX).unwrap();
+            let mut cache = Hy41ExpertCache::new(&driver, 10 * len, 13, u32::MAX).unwrap();
             for id in 0..10 {
                 cache.admit(1, id, models[id as usize].view()).unwrap();
             }
@@ -992,7 +1103,7 @@ mod tests {
         }
         // 실제 승격, 교체, 다음 배치의 혼합 히트를 확인한다.
         {
-            let mut cache = Hy41ExpertCache::new(&driver, len, 12, 2).unwrap();
+            let mut cache = Hy41ExpertCache::new(&driver, len, 13, 2).unwrap();
             let mut y = vec![0.; D];
             for n in 0..3 {
                 cache.run(&input.batch(0, 1), resolve, &mut y).unwrap();
