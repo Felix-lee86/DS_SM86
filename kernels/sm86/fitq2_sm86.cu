@@ -1121,19 +1121,19 @@ FQ2_INLINE void m16_fused_body(
     const void* streams, const float* rows, const u32* out_signs,
     const int8_t* a, const float* scales, const int* sums,
     float* y, float* part, u32* counters,
-    u32 N, u32 K, u32 M, float unit, u32 rot_out, u32 S, M16FusedSmem& sm) {
+    u32 N, u32 K, u32 M, float unit, u32 rot_out, u32 S, u32 local_bx, u32 global_bx, M16FusedSmem& sm) {
     if constexpr (C == FQ2_CODE_PLAIN8 || fq2_words(C) % 4 != 0) {
         return;
     } else {
         u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-        u32 s = blockIdx.y, n0 = blockIdx.x * 128;
+        u32 s = blockIdx.y, n0 = local_bx * 128;
         u32 nb = K / 128, per = (nb + S - 1) / S, b0 = s * per, b1 = min(nb, b0 + per);
         constexpr float centre = fq2_centre_s8(C);
         constexpr u32 W = fq2_words(C);
         constexpr u32 NQ = 8 * (W / 4);
         constexpr u32 KB_STRIDE = 8 * W + 4;
         const size_t stride_kb = size_t(N >> 4) * W;
-        const u32* wbase_cta = static_cast<const u32*>(streams) + size_t(blockIdx.x * 8) * W;
+        const u32* wbase_cta = static_cast<const u32*>(streams) + size_t(local_bx * 8) * W;
         const u32 arow = tid >> 3, achunk = tid & 7;
         const bool a_valid = (tid < 128) && (arow < M);
         const u32 a_src_bytes = a_valid ? 16u : 0u;
@@ -1233,7 +1233,7 @@ FQ2_INLINE void m16_fused_body(
         }
 
         // S >= 2: 타일별 연속 [S, M, 128] L2 친화 레이아웃에 기록 후 마지막 도착 블록이 sp=0..S-1 고정순서 합산+에필로그.
-        float* ws = part + size_t(blockIdx.x) * S * M * 128;
+        float* ws = part + size_t(global_bx) * S * M * 128;
         if (g < M) {
             float* dst0 = ws + (s * M + g) * 128 + c_local;
             dst0[0] = v0.x; dst0[1] = v0.y; dst0[8] = v1.x; dst0[9] = v1.y;
@@ -1246,7 +1246,7 @@ FQ2_INLINE void m16_fused_body(
         if (tid == 0) {
             u32 old;
             asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
-                : "=r"(old) : "l"(counters + blockIdx.x), "r"(S - 1) : "memory");
+                : "=r"(old) : "l"(counters + global_bx), "r"(S - 1) : "memory");
             sm.end.is_last = (old == S - 1) ? 1u : 0u;
         }
         __syncthreads();
@@ -1267,6 +1267,31 @@ FQ2_INLINE void m16_fused_body(
         }
     }
 }
+struct Fitq2GroupDesc {
+    const void* streams;
+    const float* rows;
+    const u32* out_signs;
+    float* y;
+    u32 N;
+    u32 tile_begin;
+    u32 code_id;
+    float unit;
+    u32 rot_out;
+    u32 pad;
+};
+
+struct Fitq2GroupArgs {
+    const int8_t* a;
+    const float* scales;
+    const int* sums;
+    float* part;
+    u32* counters;
+    u32 K;
+    u32 M;
+    u32 count;
+    u32 S;
+    Fitq2GroupDesc d[4];
+};
 } // namespace fq2
 
 // grid(N/128, S, 1), block(256), M=1..16 공용, W%4==0, N%128==0, K%128==0.
@@ -1277,23 +1302,54 @@ extern "C" __global__ void __launch_bounds__(256, 3) fitq2_mma_m16_fused_kernel(
     u32 N, u32 K, u32 M, u32 code_id, float unit, u32 rot_out, u32 S) {
     __shared__ fq2::M16FusedSmem sm;
     FQ2_DISPATCH(code_id, fq2::m16_fused_body,
-        streams, rows, out_signs, a, scales, sums, y, part, counters, N, K, M, unit, rot_out, S, sm);
+        streams, rows, out_signs, a, scales, sums, y, part, counters, N, K, M, unit, rot_out, S, blockIdx.x, blockIdx.x, sm);
+}
+
+// 혼합 비트율 FITQ 2.0 그룹 융합 m16 (Q+G+K+V 4개→1런치, Gate+Up 2개→1런치, M=1..16 공용 → AR==Spec).
+// 블록마다 소속 투영의 code_id로 1회 FQ2_DISPATCH → 워프 분기 0, K/V 저-N tail effect 제거.
+extern "C" __global__ void __launch_bounds__(256, 3) fitq2_mma_m16_fused_group_kernel(fq2::Fitq2GroupArgs args) {
+    __shared__ fq2::M16FusedSmem sm;
+    u32 gx = blockIdx.x;
+    u32 p = args.count - 1;
+    for (u32 i = 0; i + 1 < args.count; ++i) {
+        if (gx < args.d[i + 1].tile_begin) { p = i; break; }
+    }
+    const fq2::Fitq2GroupDesc& desc = args.d[p];
+    u32 local_bx = gx - desc.tile_begin;
+    FQ2_DISPATCH(desc.code_id, fq2::m16_fused_body,
+        desc.streams, desc.rows, desc.out_signs,
+        args.a, args.scales, args.sums,
+        desc.y, args.part, args.counters,
+        desc.N, args.K, args.M, desc.unit, desc.rot_out, args.S, local_bx, gx, sm);
 }
 
 // FITQ 2.0 plain8 LM-head 전용 고속 MMA (M=1..16 공용 → AR==Spec 비트 동일).
 // 128행 × M(<=16)토큰, W 1회 읽기 + 2단 cp.async(sb 36KiB + sa 4KiB = 40KiB < 48KiB) +
-// block-128 A8 스케일(centre=0, sums 불필요) + s_row F32 + scale/softcap 1-Pass 융합.
+// block-128 A8 스케일(centre=0, sums 불필요) + s_row F32 + scale/softcap + 선택적 block_argmax 1-Pass 융합.
+// out==nullptr && bmax_v!=nullptr이면 12.9MB 로짓 쓰기/읽기 왕복 완전 생략.
 // grid(N/128, 1, 1), block(256).
 extern "C" __global__ void __launch_bounds__(256, 2) fitq2_plain8_lmhead_m16_kernel(
     const uint8_t* __restrict__ u8, const float* __restrict__ s_row,
     const int8_t* __restrict__ a, const float* __restrict__ scales,
     float* __restrict__ out,
-    u32 M, u32 N, u32 K, float logit_scale, float logit_cap) {
+    float* __restrict__ bmax_v, int* __restrict__ bmax_i,
+    u32 M, u32 N, u32 K, u32 scan_vocab, float logit_scale, float logit_cap) {
     using namespace fq2;
     constexpr u32 B_STRIDE = 144; // 128B + 16B 패딩 (16B 정렬 유지 + 뱅크 분산)
     constexpr u32 A_STRIDE = 144;
-    __shared__ alignas(16) uint8_t sb[2][128 * B_STRIDE];
-    __shared__ alignas(16) int8_t sa[2][16 * A_STRIDE];
+    union LmHeadSmem {
+        struct {
+            alignas(16) uint8_t sb[2][128 * B_STRIDE];
+            alignas(16) int8_t sa[2][16 * A_STRIDE];
+        } p;
+        struct {
+            float v[16][8];
+            int i[16][8];
+        } red;
+    };
+    __shared__ LmHeadSmem sm;
+    auto& sb = sm.p.sb;
+    auto& sa = sm.p.sa;
 
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     u32 g = lane >> 2, t = lane & 3;
@@ -1396,21 +1452,54 @@ extern "C" __global__ void __launch_bounds__(256, 2) fitq2_plain8_lmhead_m16_ker
         else y *= logit_scale;
         return y;
     };
-    if (m < M) {
-        out[size_t(m) * N + r0] = finalize(v0.x, s0);
-        out[size_t(m) * N + r1] = finalize(v0.z, s1);
+    float y00 = (m < M) ? finalize(v0.x, s0) : -INFINITY;
+    float y01 = (m < M) ? finalize(v0.z, s1) : -INFINITY;
+    float y10 = (m + 1 < M) ? finalize(v0.y, s0) : -INFINITY;
+    float y11 = (m + 1 < M) ? finalize(v0.w, s1) : -INFINITY;
+    float y20 = (m + 8 < M) ? finalize(v1.x, s0) : -INFINITY;
+    float y21 = (m + 8 < M) ? finalize(v1.z, s1) : -INFINITY;
+    float y30 = (m + 9 < M) ? finalize(v1.y, s0) : -INFINITY;
+    float y31 = (m + 9 < M) ? finalize(v1.w, s1) : -INFINITY;
+    if (out != nullptr) {
+        if (m < M) { out[size_t(m) * N + r0] = y00; out[size_t(m) * N + r1] = y01; }
+        if (m + 1 < M) { out[size_t(m + 1) * N + r0] = y10; out[size_t(m + 1) * N + r1] = y11; }
+        if (m + 8 < M) { out[size_t(m + 8) * N + r0] = y20; out[size_t(m + 8) * N + r1] = y21; }
+        if (m + 9 < M) { out[size_t(m + 9) * N + r0] = y30; out[size_t(m + 9) * N + r1] = y31; }
     }
-    if (m + 1 < M) {
-        out[size_t(m + 1) * N + r0] = finalize(v0.y, s0);
-        out[size_t(m + 1) * N + r1] = finalize(v0.w, s1);
-    }
-    if (m + 8 < M) {
-        out[size_t(m + 8) * N + r0] = finalize(v1.x, s0);
-        out[size_t(m + 8) * N + r1] = finalize(v1.z, s1);
-    }
-    if (m + 9 < M) {
-        out[size_t(m + 9) * N + r0] = finalize(v1.y, s0);
-        out[size_t(m + 9) * N + r1] = finalize(v1.w, s1);
+    if (bmax_v != nullptr) {
+        __syncthreads(); // sb/sa 수명 종료 후 union red 안전 사용
+        auto reduce_tok = [&](u32 tok, float a0, float a1) {
+            // 모든 32레인이 __shfl_xor_sync(0xffffffffu)에 수렴해야 한다(t=lane&3별로 tok이 달라 조기 return 시 SM86 데드락).
+            // off=16,8,4는 g(bits 2..4)만 교환해 동일 t(동일 tok) 8레인끼리만 리덕션한다.
+            float bv = (tok < M && r0 < scan_vocab) ? a0 : -INFINITY;
+            int bi = (tok < M && r0 < scan_vocab) ? int(r0) : 0x7fffffff;
+            if (tok < M && r1 < scan_vocab && (a1 > bv || (a1 == bv && int(r1) < bi))) { bv = a1; bi = int(r1); }
+            #pragma unroll
+            for (int off = 16; off >= 4; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (g == 0 && tok < M) { sm.red.v[tok][warp] = bv; sm.red.i[tok][warp] = bi; }
+        };
+        reduce_tok(m, y00, y01);
+        reduce_tok(m + 1, y10, y11);
+        reduce_tok(m + 8, y20, y21);
+        reduce_tok(m + 9, y30, y31);
+        __syncthreads();
+        if (tid < M) {
+            float bv = sm.red.v[tid][0];
+            int bi = sm.red.i[tid][0];
+            #pragma unroll
+            for (u32 w = 1; w < 8; ++w) {
+                float ov = sm.red.v[tid][w];
+                int oi = sm.red.i[tid][w];
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            size_t idx = size_t(tid) * gridDim.x + blockIdx.x;
+            bmax_v[idx] = bv;
+            bmax_i[idx] = bi;
+        }
     }
 }
 

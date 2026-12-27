@@ -34,6 +34,8 @@ pub(crate) const VOCAB: usize = 248_320;
 pub(crate) const PLE_DIM: usize = 2048;
 /// Full-Attn 층의 KV 헤드 수 × 헤드 차원(INT8 KV 한 토큰 바이트 = 2×256).
 pub(crate) const KV_TOK_BYTES: usize = 2 * 256;
+// 층·토큰당 K 또는 V 한쪽의 32원소 블록별 FP16 스케일.
+pub(crate) const KV_SCALE_BYTES: usize = (KV_TOK_BYTES / 32) * 2;
 
 macro_rules! kargs {
     ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut ::std::ffi::c_void ),*] };
@@ -433,9 +435,9 @@ impl<'d> Qwen4Exec<'d> {
             gdn_s: a(ng * 32 * 16384 * 4)?,
             gdn_ring: a(ng * GDN_RING_SLOTS * WIDE * 4)?,
             kq: a(na * ctx * KV_TOK_BYTES * kvb)?,
-            ks: a(na * ctx * 2 * 8 * 4)?,
+            ks: a(na * ctx * KV_SCALE_BYTES)?,
             vq: a(na * ctx * KV_TOK_BYTES * kvb)?,
-            vs: a(na * ctx * 2 * 8 * 4)?,
+            vs: a(na * ctx * KV_SCALE_BYTES)?,
             rope_delta: a(16)?,
         };
         let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
@@ -786,7 +788,7 @@ impl<'d> Qwen4Exec<'d> {
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * max_ctx * 2 * 8 * 4) as u64;
+        let so = (ai * max_ctx * KV_SCALE_BYTES) as u64;
         let (kq, ks, vq, vs) = (b.kq + kvo, b.ks + so, b.vq + kvo, b.vs + so);
         let (zero_ptr, rd) = (0u64, b.rope_delta);
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];

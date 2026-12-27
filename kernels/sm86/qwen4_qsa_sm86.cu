@@ -405,8 +405,8 @@ qwen4_attn_qsa_gate_f32(const float* __restrict__ q_in, const float* __restrict_
 // n_kv ≤ 2051이면 `qwen4_attn_decode_gate_f32`(kv_mode 0)과 동일한 방문 순서·수식. grid = (16, M), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
-                           const int8_t* __restrict__ kq, const float* __restrict__ ks,
-                           const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                           const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+                           const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                            const int* __restrict__ meta, const int* __restrict__ sel, float* __restrict__ out) {
   __shared__ float s_m[8], s_l[8];
   __shared__ float s_acc[8][256];
@@ -443,8 +443,8 @@ qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restri
       kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
       vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
     }
-    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
-    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
+    const float ksc = __half2float(__ldg(ks + tk_h * 8 + (lane >> 2)));
+    const float vsc0 = __half2float(__ldg(vs + tk_h * 8 + (lane >> 2)));
     float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) dot = fmaf(q8[i], kf[i], dot);
@@ -484,8 +484,8 @@ qwen4_attn_qsa_gate_i8_f32(const float* __restrict__ q_in, const float* __restri
 
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_qsa_gqa_i8_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
-                           const float* __restrict__ ks, const int8_t* __restrict__ vq,
-                           const float* __restrict__ vs, const int* __restrict__ meta,
+                           const __half* __restrict__ ks, const int8_t* __restrict__ vq,
+                           const __half* __restrict__ vs, const int* __restrict__ meta,
                            const int* __restrict__ sel, float* __restrict__ part_ml,
                            float* __restrict__ part_acc) {
   __shared__ float sK[4][256];
@@ -519,7 +519,7 @@ qwen4_attn_qsa_gqa_i8_part(const float* __restrict__ q_in, const int8_t* __restr
       const size_t tk_h = (size_t)tk * 2 + kh;
       const size_t row_off = tk_h * 256 + lane * 8;
       const uint2 raw = __ldg(reinterpret_cast<const uint2*>((load_v ? vq : kq) + row_off));
-      const float sc = __ldg((load_v ? vs : ks) + tk_h * 8 + (lane >> 2));
+      const float sc = __half2float(__ldg((load_v ? vs : ks) + tk_h * 8 + (lane >> 2)));
       float4 f0, f1;
       f0.x = (float)(int8_t)(raw.x & 0xFFu) * sc;
       f0.y = (float)(int8_t)((raw.x >> 8) & 0xFFu) * sc;
@@ -783,8 +783,8 @@ qwen4_qsa_score_tc_f16(const float* __restrict__ qidx, const __half* __restrict_
 
 template <bool FP16_KV>
 __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, const void* __restrict__ kq_v,
-                                                const float* __restrict__ ks, const void* __restrict__ vq_v,
-                                                const float* __restrict__ vs, const int* __restrict__ meta,
+                                                const __half* __restrict__ ks, const void* __restrict__ vq_v,
+                                                const __half* __restrict__ vs, const int* __restrict__ meta,
                                                 const int* __restrict__ sel, float* __restrict__ part_ml,
                                                 float* __restrict__ part_acc) {
   __shared__ __align__(16) uint16_t sQ[8][264];
@@ -857,8 +857,8 @@ __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, 
         } else {
           const uint2 kb = __ldg(reinterpret_cast<const uint2*>(kq8 + row_off));
           const uint2 vb = __ldg(reinterpret_cast<const uint2*>(vq8 + row_off));
-          const float ksc = __ldg(ks + tk_h * 8 + (l >> 2));
-          const float vsc = __ldg(vs + tk_h * 8 + (l >> 2));
+          const float ksc = __half2float(__ldg(ks + tk_h * 8 + (l >> 2)));
+          const float vsc = __half2float(__ldg(vs + tk_h * 8 + (l >> 2)));
           __half2 kh2[4];
           uint16_t vh[8];
 #pragma unroll
@@ -975,8 +975,8 @@ __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, 
 
 extern "C" __global__ void __launch_bounds__(128)
 qwen4_attn_qsa_gqa_i8_tc_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
-                              const float* __restrict__ ks, const int8_t* __restrict__ vq,
-                              const float* __restrict__ vs, const int* __restrict__ meta,
+                              const __half* __restrict__ ks, const int8_t* __restrict__ vq,
+                              const __half* __restrict__ vs, const int* __restrict__ meta,
                               const int* __restrict__ sel, float* __restrict__ part_ml,
                               float* __restrict__ part_acc) {
   q4q_gqa_tc_body<false>(q_in, kq, ks, vq, vs, meta, sel, part_ml, part_acc);
@@ -1142,10 +1142,10 @@ qwen4_qsa_select_tree_f16(const uint16_t* __restrict__ scores, const int* __rest
 // grid = (2, M, Q4Q_SPLIT), block = 128. merge는 기존 qwen4_attn_qsa_gqa_merge_f32 (grid=(16, M)) 그대로 재사용.
 template <bool FP16_KV>
 __device__ __forceinline__ void q4q_gqa_tc_tree_body(const float* __restrict__ q_in,
-                                                     const void* __restrict__ kq_v, const float* __restrict__ ks,
-                                                     const void* __restrict__ vq_v, const float* __restrict__ vs,
-                                                     const void* __restrict__ tkq_v, const float* __restrict__ tks,
-                                                     const void* __restrict__ tvq_v, const float* __restrict__ tvs,
+                                                     const void* __restrict__ kq_v, const __half* __restrict__ ks,
+                                                     const void* __restrict__ vq_v, const __half* __restrict__ vs,
+                                                     const void* __restrict__ tkq_v, const __half* __restrict__ tks,
+                                                     const void* __restrict__ tvq_v, const __half* __restrict__ tvs,
                                                      const int* __restrict__ tmeta, const int* __restrict__ sel,
                                                      float* __restrict__ part_ml, float* __restrict__ part_acc) {
   __shared__ __align__(16) uint16_t sQ[8][264];
@@ -1226,8 +1226,8 @@ __device__ __forceinline__ void q4q_gqa_tc_tree_body(const float* __restrict__ q
         } else {
           const uint2 kb = __ldg(reinterpret_cast<const uint2*>((is_tree ? tkq8 : kq8) + row_off));
           const uint2 vb = __ldg(reinterpret_cast<const uint2*>((is_tree ? tvq8 : vq8) + row_off));
-          const float ksc = __ldg((is_tree ? tks : ks) + tk_h * 8 + (l >> 2));
-          const float vsc = __ldg((is_tree ? tvs : vs) + tk_h * 8 + (l >> 2));
+          const float ksc = __half2float(__ldg((is_tree ? tks : ks) + tk_h * 8 + (l >> 2)));
+          const float vsc = __half2float(__ldg((is_tree ? tvs : vs) + tk_h * 8 + (l >> 2)));
           __half2 kh2[4];
           uint16_t vh[8];
 #pragma unroll
@@ -1327,10 +1327,10 @@ __device__ __forceinline__ void q4q_gqa_tc_tree_body(const float* __restrict__ q
 
 extern "C" __global__ void __launch_bounds__(128)
 qwen4_attn_qsa_gqa_i8_tc_tree_part(const float* __restrict__ q_in,
-                                   const int8_t* __restrict__ kq, const float* __restrict__ ks,
-                                   const int8_t* __restrict__ vq, const float* __restrict__ vs,
-                                   const int8_t* __restrict__ tkq, const float* __restrict__ tks,
-                                   const int8_t* __restrict__ tvq, const float* __restrict__ tvs,
+                                   const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+                                   const int8_t* __restrict__ vq, const __half* __restrict__ vs,
+                                   const int8_t* __restrict__ tkq, const __half* __restrict__ tks,
+                                   const int8_t* __restrict__ tvq, const __half* __restrict__ tvs,
                                    const int* __restrict__ tmeta, const int* __restrict__ sel,
                                    float* __restrict__ part_ml, float* __restrict__ part_acc) {
   q4q_gqa_tc_tree_body<false>(q_in, kq, ks, vq, vs, tkq, tks, tvq, tvs, tmeta, sel, part_ml, part_acc);

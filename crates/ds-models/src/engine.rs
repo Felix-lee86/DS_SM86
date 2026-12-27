@@ -197,11 +197,18 @@ struct ImageEmbedSpan {
     embeds: Vec<f32>,
 }
 
-struct VisionState {
+struct VisionLoaded {
     weights: ds_cuda::vision::VisionWeights,
     exec: ds_cuda::vision::VisionExecutor<'static>,
+}
+
+struct VisionState {
+    path: std::path::PathBuf,
+    slots: usize,
     norm: ds_cuda::vision::VisionNorm,
     max_tokens: usize,
+    /// 지연 로딩(Lazy-load): 텍스트 전용 부팅 시 `fq6` 304텐서 CPU 역양자화(+10s)를 건너뛰고 첫 이미지 요청 시 1회 로드한다.
+    loaded: Option<VisionLoaded>,
 }
 
 /// 저-VRAM 단일 슬롯 모드의 출력 토큰 상한(패치 2048개 = 토큰 512).
@@ -1426,8 +1433,12 @@ impl InferenceEngine {
             .muse_gpu
             .as_deref_mut()
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
-        let weights = ds_cuda::vision::VisionWeights::load(path)
-            .map_err(|e| EngineError::Gpu(format!("비전 가중치 적재 실패: {e}")))?;
+        if !path.is_file() {
+            return Err(EngineError::Gpu(format!(
+                "비전 가중치 파일을 찾을 수 없음: {}",
+                path.display()
+            )));
+        }
         // 스크래치 분할(24GB=2슬롯 Ping-Pong / 저-VRAM=1슬롯 스트리밍)을 먼저 결정한다.
         let plan = match &self.runtime {
             ModelRuntime::Muse { plan, .. } => plan,
@@ -1436,15 +1447,11 @@ impl InferenceEngine {
             }
         };
         let sp = vision_scratch_plan(gpu, plan)?;
-        let exec = gpu
-            .session
-            .vision_open(sp.slots)
-            .map_err(|e| EngineError::Gpu(format!("비전 실행기 열기 실패: {e}")))?;
         let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
         if !sp.low_vram() {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, false);
             eprintln!(
-                "[vision] 활성화 {} B → 이미지 수용 상한 {fit} 패치, vision_image_tokens {}→{} (텍스트 출력 max_tokens와 무관)",
+                "[vision] 활성화 {} B → 이미지 수용 상한 {fit} 패치, vision_image_tokens {}→{} (지연 로딩 · 텍스트 출력 max_tokens와 무관)",
                 sp.act_bytes, max_tokens, max_tokens.min(fit.max(1))
             );
             max_tokens = max_tokens.min(fit.max(1));
@@ -1453,16 +1460,17 @@ impl InferenceEngine {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
             let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
             eprintln!(
-                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, vision_image_tokens {}→{} (이미지 패치 상한 {fit}, 텍스트 출력 max_tokens와 무관)",
+                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, vision_image_tokens {}→{} (지연 로딩 · 이미지 패치 상한 {fit}, 텍스트 출력 max_tokens와 무관)",
                 sp.w_bytes, sp.act_bytes, max_tokens, max_tokens.min(cap)
             );
             max_tokens = max_tokens.min(cap);
         }
         gpu.vision = Some(VisionState {
-            weights,
-            exec,
+            path: path.to_path_buf(),
+            slots: sp.slots,
             norm: vision_norm_from(std::env::var("DS_VISION_NORM").ok().as_deref()),
             max_tokens,
+            loaded: None,
         });
         Ok(())
     }
@@ -1502,7 +1510,33 @@ impl InferenceEngine {
         }
         let sp = vision_scratch_plan(gpu, plan)?;
         let (act, act_bytes, wts, w_bytes) = (sp.act, sp.act_bytes, sp.wts, sp.w_bytes);
+        let need_load = gpu
+            .vision
+            .as_ref()
+            .is_some_and(|v| v.loaded.is_none());
+        if need_load {
+            let (vpath, vslots) = {
+                let v = gpu.vision.as_ref().expect("위에서 확인");
+                (v.path.clone(), v.slots)
+            };
+            let t_load = std::time::Instant::now();
+            let weights = ds_cuda::vision::VisionWeights::load(&vpath)
+                .map_err(|e| EngineError::Gpu(format!("비전 가중치 지연 적재 실패: {e}")))?;
+            let exec = gpu
+                .session
+                .vision_open(vslots)
+                .map_err(|e| EngineError::Gpu(format!("비전 실행기 지연 열기 실패: {e}")))?;
+            eprintln!(
+                "[vision] 첫 이미지 요청으로 지연 적재 완료 ({:.2}s): {}",
+                t_load.elapsed().as_secs_f64(),
+                vpath.display()
+            );
+            if let Some(v) = gpu.vision.as_mut() {
+                v.loaded = Some(VisionLoaded { weights, exec });
+            }
+        }
         let vision = gpu.vision.as_ref().expect("위에서 확인");
+        let loaded = vision.loaded.as_ref().expect("위에서 지연 적재 완료");
         let mut out = Vec::with_capacity(images.len());
         for img in images {
             let (h, w) = (img.height, img.width);
@@ -1526,13 +1560,13 @@ impl InferenceEngine {
                 &img.rgb,
                 h,
                 w,
-                vision.weights.pos_table(),
+                loaded.weights.pos_table(),
                 &vision.norm,
             )
             .map_err(|e| EngineError::InvalidConfig(format!("이미지 전처리 실패: {e}")))?;
             let o = gpu
                 .session
-                .vision_encode(&vision.exec, &vision.weights, &input, act, act_bytes, wts, w_bytes)
+                .vision_encode(&loaded.exec, &loaded.weights, &input, act, act_bytes, wts, w_bytes)
                 .map_err(|e| EngineError::Gpu(format!("비전 인코딩 실패: {e}")))?;
             if o.projected_norm.len() != input.n_out * ds_cuda::vision::VISION_OUT_DIM {
                 return Err(EngineError::Gpu("비전 출력 크기 불일치".into()));

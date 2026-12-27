@@ -29,6 +29,7 @@ pub const SYM_GEMV_SPLITK_PARTIAL: &str = "fitq2_gemv_splitk_partial_kernel";
 pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
 pub const SYM_MMA_M16_SPLITK_PARTIAL: &str = "fitq2_mma_m16_splitk_partial_kernel";
 pub const SYM_MMA_M16_FUSED: &str = "fitq2_mma_m16_fused_kernel";
+pub const SYM_MMA_M16_FUSED_GROUP: &str = "fitq2_mma_m16_fused_group_kernel";
 pub const SYM_PLAIN8_LMHEAD_M16: &str = "fitq2_plain8_lmhead_m16_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
@@ -1193,22 +1194,157 @@ impl<'d> Fitq2Kernels<'d> {
         };
         self.launch(SYM_GEMV_SPLITK_FINISH, cfg2, stream, &mut p2)
     }
+}
 
-    /// 3c) `fitq2_plain8_lmhead_m16_kernel`: FITQ 2.0 `plain8` LM-head 전용 고속 MMA (`M=1..16` 공용 → `AR==Spec`).
-    /// W 1회 읽기 + 2단 `cp.async` + `block-128` A8 + `s_row` F32 + scale/softcap 1-Pass 융합.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Fitq2GroupDescC {
+    streams: u64,
+    rows: u64,
+    out_signs: u64,
+    y: u64,
+    n: u32,
+    tile_begin: u32,
+    code_id: u32,
+    unit: f32,
+    rot_out: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fitq2GroupArgsC {
+    a: u64,
+    scales: u64,
+    sums: u64,
+    part: u64,
+    counters: u64,
+    k: u32,
+    m: u32,
+    count: u32,
+    s: u32,
+    d: [Fitq2GroupDescC; 4],
+}
+
+impl Fitq2Kernels<'_> {
+    /// 3b-2) 혼합 비트율 FITQ 2.0 그룹 융합 m16 (`Q+G+K+V` 4개→1런치, `Gate+Up` 2개→1런치, `M=1..16` 공용 → `AR==Spec`).
     #[allow(clippy::too_many_arguments)]
-    pub fn plain8_lmhead_m16(
+    pub fn mma_m16_fused_group(
+        &self,
+        stream: &CudaStream<'_>,
+        projs: &[(Fitq2ProjBinding, u64)],
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        m: u32,
+        ws: u64,
+        ws_bytes: usize,
+        counters: u64,
+        counters_tiles: u32,
+        target_ctas: u32,
+        gate_s1: bool,
+    ) -> Result<bool, String> {
+        if projs.is_empty() || projs.len() > 4 || m == 0 || m > 16 {
+            return Ok(false);
+        }
+        let k = projs[0].0.k;
+        if k == 0 || k % 128 != 0 {
+            return Ok(false);
+        }
+        let mut total_tiles = 0u32;
+        let mut d = [Fitq2GroupDescC::default(); 4];
+        for (slot, (p, out)) in d.iter_mut().zip(projs.iter()) {
+            if p.k != k
+                || p.n == 0
+                || p.n % 128 != 0
+                || !matches!(p.rot_out, 1 | 128)
+                || p.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                || ds_core::fitq2_pack::FqCode::from_code_id(p.code_id)
+                    .map_or(true, |c| c.words_per_tile() % 4 != 0)
+                || p.streams == 0
+                || p.s_row == 0
+                || *out == 0
+            {
+                return Ok(false);
+            }
+            *slot = Fitq2GroupDescC {
+                streams: p.streams,
+                rows: p.s_row,
+                out_signs: p.out_signs,
+                y: *out,
+                n: p.n,
+                tile_begin: total_tiles,
+                code_id: p.code_id,
+                unit: p.unit,
+                rot_out: p.rot_out,
+                pad: 0,
+            };
+            total_tiles += p.n / 128;
+        }
+        let nb = k / 128;
+        let s = if gate_s1 && total_tiles >= 128 {
+            1
+        } else {
+            let max_s = (nb / 2).max(1);
+            let want = target_ctas.div_ceil(total_tiles).max(1);
+            want.min(max_s).min(16)
+        };
+        if s >= 2 {
+            let need = s as usize * m as usize * (total_tiles as usize * 128) * 4;
+            if ws == 0 || need > ws_bytes || counters == 0 || total_tiles > counters_tiles {
+                return Ok(false);
+            }
+        }
+        if a_i8 == 0 || a_scale == 0 || a_sum == 0 {
+            return Err("FITQ2 mma_m16_fused_group: 입력 포인터 0".into());
+        }
+        let mut args = Fitq2GroupArgsC {
+            a: a_i8,
+            scales: a_scale,
+            sums: a_sum,
+            part: ws,
+            counters,
+            k,
+            m,
+            count: projs.len() as u32,
+            s,
+            d,
+        };
+        let mut params: [*mut c_void; 1] = [(&mut args as *mut Fitq2GroupArgsC).cast()];
+        let cfg = Fitq2LaunchConfig {
+            grid: [total_tiles, s, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.launch(SYM_MMA_M16_FUSED_GROUP, cfg, stream, &mut params)?;
+        Ok(true)
+    }
+}
+
+impl Fitq2Kernels<'_> {
+    /// 3c) `fitq2_plain8_lmhead_m16_kernel`: FITQ 2.0 `plain8` LM-head 전용 고속 MMA (`M=1..16` 공용 → `AR==Spec`).
+    /// `out_logits == 0 && bmax_v != 0`이면 12.9MB 로짓 쓰기 생략 + 블록 최댓값만 기록(1-Pass argmax).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plain8_lmhead_m16_ext(
         &self,
         stream: &CudaStream<'_>,
         proj: &Fitq2ProjBinding,
         a_i8: u64,
         a_scale: u64,
         out_logits: u64,
+        bmax_v: u64,
+        bmax_i: u64,
+        scan_vocab: u32,
         m: u32,
         logit_scale: f32,
         logit_cap: f32,
     ) -> Result<(), String> {
-        if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || out_logits == 0 {
+        if proj.streams == 0
+            || proj.s_row == 0
+            || a_i8 == 0
+            || a_scale == 0
+            || (out_logits == 0 && (bmax_v == 0 || bmax_i == 0))
+        {
             return Err("FITQ2 plain8_lmhead_m16: 디바이스 포인터 0".into());
         }
         if proj.code_id != ds_core::fitq2_pack::FQ2_CODE_PLAIN8
@@ -1230,22 +1366,54 @@ impl<'d> Fitq2Kernels<'d> {
             block: [256, 1, 1],
             shared_mem_bytes: 0,
         };
-        let (mut u8p, mut sr, mut ai, mut sc, mut out) =
-            (proj.streams, proj.s_row, a_i8, a_scale, out_logits);
-        let (mut mm, mut n, mut k, mut lscale, mut lcap) = (m, proj.n, proj.k, logit_scale, logit_cap);
-        let mut params: [*mut c_void; 10] = [
+        let (mut u8p, mut sr, mut ai, mut sc, mut out, mut bv, mut bi) =
+            (proj.streams, proj.s_row, a_i8, a_scale, out_logits, bmax_v, bmax_i);
+        let (mut mm, mut n, mut k, mut sv, mut lscale, mut lcap) =
+            (m, proj.n, proj.k, scan_vocab, logit_scale, logit_cap);
+        let mut params: [*mut c_void; 13] = [
             (&mut u8p as *mut u64).cast(),
             (&mut sr as *mut u64).cast(),
             (&mut ai as *mut u64).cast(),
             (&mut sc as *mut u64).cast(),
             (&mut out as *mut u64).cast(),
+            (&mut bv as *mut u64).cast(),
+            (&mut bi as *mut u64).cast(),
             (&mut mm as *mut u32).cast(),
             (&mut n as *mut u32).cast(),
             (&mut k as *mut u32).cast(),
+            (&mut sv as *mut u32).cast(),
             (&mut lscale as *mut f32).cast(),
             (&mut lcap as *mut f32).cast(),
         ];
         self.launch(SYM_PLAIN8_LMHEAD_M16, cfg, stream, &mut params)
+    }
+
+    /// 기존 호환 래퍼(로짓 전체 기록).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plain8_lmhead_m16(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        out_logits: u64,
+        m: u32,
+        logit_scale: f32,
+        logit_cap: f32,
+    ) -> Result<(), String> {
+        self.plain8_lmhead_m16_ext(
+            stream,
+            proj,
+            a_i8,
+            a_scale,
+            out_logits,
+            0,
+            0,
+            proj.n,
+            m,
+            logit_scale,
+            logit_cap,
+        )
     }
 
     /// 4) `fitq2_mma_s8_b128_kernel` 직접 실행.

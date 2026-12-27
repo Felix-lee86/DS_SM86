@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::driver::{CudaEvent, CudaGraphExec, DeviceBuf, PinnedBuf, StreamCaptureMode};
 use crate::qwen4_fitq_gpu::{packed_nw, rows_wpr};
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, zero_fill, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_TOK_BYTES, PIN_RING, PLE_DIM, VOCAB, WIDE,
+    dev_alloc, kargs, zero_fill, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PIN_RING, PLE_DIM, VOCAB, WIDE,
 };
 use crate::qwen4_weights::{
     ExpertSet, GpuExact, GpuLinear, LinearKind, Qwen4Gdn, Qwen4Hc, Qwen4Layer, Qwen4Mixer, QWEN4_NUM_EXPERTS,
@@ -483,7 +483,7 @@ impl<'d> Qwen4Exec<'d> {
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * max_ctx * 2 * 8 * 4) as u64;
+        let so = (ai * max_ctx * KV_SCALE_BYTES) as u64;
         let (kq, ks, vq, vs) = (self.b.kq + kvo, self.b.ks + so, self.b.vq + kvo, self.b.vs + so);
         let (zero_ptr, rd) = (0u64, self.b.rope_delta);
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];

@@ -1511,14 +1511,14 @@ __device__ __forceinline__ void q4l_rope64(float* v256, int pos, int t) {
 // q_proj([q256|gate256]×16, 회전 기저) 역회전 → q RMSNorm(1+w)+RoPE → q_out, gate → g_out.
 // 블록 16,17은 KV 헤드: k RMSNorm(1+w)+RoPE, v → per-token per-head **32차원 그룹별** absmax INT8로 KV 캐시에 기록(+스케일).
 // (헤드 전체 1스케일은 RoPE 후 K의 outlier 때문에 오차가 커서 8그룹 스케일로 세분화. kv_mode 1 = FP16 대조.)
-// grid = 18, block = 256. KV 레이아웃: kq[(pos*2+kh)*256 + d] int8, ks[(pos*2+kh)*8 + d/32] fp32.
+// grid = 18, block = 256. KV 레이아웃: kq[(pos*2+kh)*256 + d] int8, ks[(pos*2+kh)*8 + d/32] fp16.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_prep_kv_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
                        const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                        const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
                        const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
-                       int8_t* __restrict__ kq, float* __restrict__ ks, int8_t* __restrict__ vq,
-                       float* __restrict__ vs, int kv_mode) {
+                       int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
+                       __half* __restrict__ vs, int kv_mode) {
   __shared__ float sx[256];
   __shared__ float sg[256];
   __shared__ float red[8];
@@ -1570,7 +1570,7 @@ qwen4_attn_prep_kv_f32(const float* __restrict__ q_rot, const uint32_t* __restri
       int q = __float2int_rn(kval / scale);
       q = max(-127, min(127, q));
       kq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
     __syncthreads();
   }
@@ -1584,7 +1584,7 @@ qwen4_attn_prep_kv_f32(const float* __restrict__ q_rot, const uint32_t* __restri
       int q = __float2int_rn(vval / scale);
       q = max(-127, min(127, q));
       vq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
   }
 }
@@ -1607,8 +1607,8 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
                              const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                              const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
                              const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
-                             int8_t* __restrict__ kq, float* __restrict__ ks, int8_t* __restrict__ vq,
-                             float* __restrict__ vs, int kv_mode,
+                             int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
+                             __half* __restrict__ vs, int kv_mode,
                              const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
   __shared__ float sx[256];
   __shared__ float sg[256];
@@ -1672,7 +1672,7 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
       int q = __float2int_rn(kval / scale);
       q = max(-127, min(127, q));
       kq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
     __syncthreads();
   }
@@ -1686,7 +1686,7 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
       int q = __float2int_rn(vval / scale);
       q = max(-127, min(127, q));
       vq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
   }
 }
@@ -1695,8 +1695,8 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
 // out[h*256 + d] = softmax(q·k/16)·v · sigmoid(gate). grid = 16, block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_decode_gate_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
-                           const int8_t* __restrict__ kq, const float* __restrict__ ks,
-                           const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                           const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+                           const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                            const int* __restrict__ meta, float* __restrict__ out, int kv_mode) {
   __shared__ float s_m[8], s_l[8];
   __shared__ float s_acc[8][256];
@@ -1737,8 +1737,8 @@ qwen4_attn_decode_gate_f32(const float* __restrict__ q_in, const float* __restri
         kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
         vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
       }
-      ksc = ks[((size_t)tk * 2 + kh) * 8 + (lane >> 2)];
-      vsc0 = vs[((size_t)tk * 2 + kh) * 8 + (lane >> 2)];
+      ksc = __half2float(__ldg(ks + ((size_t)tk * 2 + kh) * 8 + (lane >> 2)));
+      vsc0 = __half2float(__ldg(vs + ((size_t)tk * 2 + kh) * 8 + (lane >> 2)));
     }
     float dot = 0.f;
 #pragma unroll
@@ -1866,8 +1866,8 @@ qwen4_attn_decode_gate_m_f32(const float* __restrict__ q_in, const float* __rest
 // grid = 16, block = 256.
 extern "C" __global__ void __launch_bounds__(256)
 qwen4_attn_decode_gate_m_i8_f32(const float* __restrict__ q_in, const float* __restrict__ g_in,
-                                const int8_t* __restrict__ kq, const float* __restrict__ ks,
-                                const int8_t* __restrict__ vq, const float* __restrict__ vs,
+                                const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+                                const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                                 const int* __restrict__ meta, float* __restrict__ out, int M) {
   __shared__ float s_m[8], s_l[8];
   __shared__ float s_acc[8][256];
@@ -1902,8 +1902,8 @@ qwen4_attn_decode_gate_m_i8_f32(const float* __restrict__ q_in, const float* __r
       kf[i] = (float)(int8_t)((wk >> (8 * (i & 3))) & 0xFFu);
       vf[i] = (float)(int8_t)((wv >> (8 * (i & 3))) & 0xFFu);
     }
-    const float ksc = __ldg(ks + tk_h * 8 + (lane >> 2));
-    const float vsc0 = __ldg(vs + tk_h * 8 + (lane >> 2));
+    const float ksc = __half2float(__ldg(ks + tk_h * 8 + (lane >> 2)));
+    const float vsc0 = __half2float(__ldg(vs + tk_h * 8 + (lane >> 2)));
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
       if (m < M && tk <= pos + m) {
@@ -3238,8 +3238,8 @@ qwen4_attn_prep_kv_tree_f32(const float* __restrict__ q_rot, const uint32_t* __r
                             const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                             const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
                             const int* __restrict__ tmeta, float* __restrict__ q_out, float* __restrict__ g_out,
-                            int8_t* __restrict__ tmp_kq, float* __restrict__ tmp_ks,
-                            int8_t* __restrict__ tmp_vq, float* __restrict__ tmp_vs, int kv_mode) {
+                            int8_t* __restrict__ tmp_kq, __half* __restrict__ tmp_ks,
+                            int8_t* __restrict__ tmp_vq, __half* __restrict__ tmp_vs, int kv_mode) {
   __shared__ float sx[256];
   __shared__ float sg[256];
   __shared__ float red[8];
@@ -3287,7 +3287,7 @@ qwen4_attn_prep_kv_tree_f32(const float* __restrict__ q_rot, const uint32_t* __r
       const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
       int q = max(-127, min(127, __float2int_rn(kval / scale)));
       tmp_kq[((size_t)row * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) tmp_ks[((size_t)row * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) tmp_ks[((size_t)row * 2 + kh) * 8 + warp] = __float2half(scale);
     }
     __syncthreads();
   }
@@ -3300,7 +3300,7 @@ qwen4_attn_prep_kv_tree_f32(const float* __restrict__ q_rot, const uint32_t* __r
       const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
       int q = max(-127, min(127, __float2int_rn(vval / scale)));
       tmp_vq[((size_t)row * 2 + kh) * 256 + t] = (int8_t)q;
-      if (lane == 0) tmp_vs[((size_t)row * 2 + kh) * 8 + warp] = scale;
+      if (lane == 0) tmp_vs[((size_t)row * 2 + kh) * 8 + warp] = __float2half(scale);
     }
   }
 }
@@ -3308,10 +3308,10 @@ qwen4_attn_prep_kv_tree_f32(const float* __restrict__ q_rot, const uint32_t* __r
 // 7) FullAttn 트리 KV 커밋: 10층 × 수락 경로 path[0..kacc]의 tmp KV → 정규 KV 위치 pos..pos+kacc-1 복사.
 // grid = (n_attn, 8), block = 256.
 extern "C" __global__ void __launch_bounds__(256)
-qwen4_attn_kv_commit_tree_f32(const int8_t* __restrict__ tmp_kq, const float* __restrict__ tmp_ks,
-                              const int8_t* __restrict__ tmp_vq, const float* __restrict__ tmp_vs,
-                              int8_t* __restrict__ kq, float* __restrict__ ks,
-                              int8_t* __restrict__ vq, float* __restrict__ vs,
+qwen4_attn_kv_commit_tree_f32(const int8_t* __restrict__ tmp_kq, const __half* __restrict__ tmp_ks,
+                              const int8_t* __restrict__ tmp_vq, const __half* __restrict__ tmp_vs,
+                              int8_t* __restrict__ kq, __half* __restrict__ ks,
+                              int8_t* __restrict__ vq, __half* __restrict__ vs,
                               const int* __restrict__ pmeta, int max_ctx, int kv_mode) {
   const int ai = blockIdx.x, d = blockIdx.y, t = threadIdx.x;
   const int kacc = pmeta[1];

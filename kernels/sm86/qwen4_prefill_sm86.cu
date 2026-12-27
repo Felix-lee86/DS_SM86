@@ -1998,10 +1998,10 @@ __device__ __forceinline__ uint2 pf_i8x4_to_h2x2(uint32_t w, float sc) {
 }
 
 // V 8원소(단일 32차원 그룹 vg = warp*2 + (g>>2)) INT8 8B + 4B 스케일 → FP16 uint4.
-__device__ __forceinline__ uint4 pf_load_v8_i8(const int8_t* __restrict__ vq, const float* __restrict__ vs,
+__device__ __forceinline__ uint4 pf_load_v8_i8(const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                                                size_t tk_h, int dbase, int vg) {
   const uint2 q = __ldg(reinterpret_cast<const uint2*>(vq + tk_h * 256 + dbase));
-  const float s = __ldg(vs + tk_h * 8 + vg);
+  const float s = __half2float(__ldg(vs + tk_h * 8 + vg));
   const uint2 a = pf_i8x4_to_h2x2(q.x, s);
   const uint2 b = pf_i8x4_to_h2x2(q.y, s);
   return make_uint4(a.x, a.y, b.x, b.y);
@@ -2012,8 +2012,8 @@ __device__ __forceinline__ uint4 pf_load_v8_i8(const int8_t* __restrict__ vq, co
 // grid = (M, 2): KV 헤드 kh별로 M행 전체를 연속 스케줄링해 L2 캐시 공유율 2배 극대화. block = 128.
 extern "C" __global__ void __launch_bounds__(128)
 pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
-               const int8_t* __restrict__ kq, const float* __restrict__ ks,
-               const int8_t* __restrict__ vq, const float* __restrict__ vs,
+               const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+               const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                const int* __restrict__ meta, const int* __restrict__ sel,
                float* __restrict__ out) {
   __shared__ int sTk[2112];
@@ -2060,21 +2060,15 @@ pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
     const size_t tk_hi = (size_t)sTk[c0 + k_hi] * 2 + kh;
     const int8_t* kr_lo = kq + tk_lo * 256 + 4 * t;
     const int8_t* kr_hi = kq + tk_hi * 256 + 4 * t;
-    const float* ks_lo = ks + tk_lo * 8;
-    const float* ks_hi = ks + tk_hi * 8;
+    const __half* ks_lo = ks + tk_lo * 8;
+    const __half* ks_hi = ks + tk_hi * 8;
     const int src0 = (g << 2) | (t >> 1);
     const int src1 = (g << 2) | (2 + (t >> 1));
     const int hi16 = (t & 1) << 4;
-    const float4 ksl0 = __ldg(reinterpret_cast<const float4*>(ks_lo));
-    const float4 ksl1 = __ldg(reinterpret_cast<const float4*>(ks_lo + 4));
-    const float4 ksh0 = __ldg(reinterpret_cast<const float4*>(ks_hi));
-    const float4 ksh1 = __ldg(reinterpret_cast<const float4*>(ks_hi + 4));
-    const float sl_arr[8] = {ksl0.x, ksl0.y, ksl0.z, ksl0.w, ksl1.x, ksl1.y, ksl1.z, ksl1.w};
-    const float sh_arr[8] = {ksh0.x, ksh0.y, ksh0.z, ksh0.w, ksh1.x, ksh1.y, ksh1.z, ksh1.w};
     float sc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int g32 = 0; g32 < 8; ++g32) {
-      const float slo = sl_arr[g32], shi = sh_arr[g32];
+      const float slo = __half2float(__ldg(ks_lo + g32)), shi = __half2float(__ldg(ks_hi + g32));
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
         const int s = 2 * g32 + sub;

@@ -15,7 +15,7 @@ use std::time::Instant;
 use crate::driver::{CudaEvent, CudaGraphExec, DeviceBuf, PinnedBuf, StreamCaptureMode};
 use crate::qwen4_fitq_gpu::packed_nw;
 use crate::qwen4_gpu_exec::{
-    copy_f32_le, dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, KV_TOK_BYTES, PIN_RING, PLE_DIM, VOCAB, WIDE,
+    copy_f32_le, dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, KV_SCALE_BYTES, KV_TOK_BYTES, PIN_RING, PLE_DIM, VOCAB, WIDE,
 };
 use crate::qwen4_qsa::{QSA_TOPK, QWEN4_QSA_STEM};
 use crate::qwen4_verify::{TAP_LAYERS, TAP_STRIDE};
@@ -366,9 +366,9 @@ impl<'d> TreeState<'d> {
             gdn_s_snap: a(SNAP_SLOTS * 32 * 16384 * 4)?,
             p8_part: a(8 * TM * 256 * 4)?,
             tmp_kq: a(na * TM * KV_TOK_BYTES * kvb)?,
-            tmp_ks: a(na * TM * 16 * 4)?,
+            tmp_ks: a(na * TM * KV_SCALE_BYTES)?,
             tmp_vq: a(na * TM * KV_TOK_BYTES * kvb)?,
-            tmp_vs: a(na * TM * 16 * 4)?,
+            tmp_vs: a(na * TM * KV_SCALE_BYTES)?,
             qsa_idx_proj: a(TM * 640 * 4)?,
             qsa_qidx: a(TM * 512 * 4)?,
             qsa_scores_f16: a(TM * qsa_stride * 2)?,
@@ -627,7 +627,7 @@ impl<'d> Qwen4Exec<'d> {
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let tkvo = (ai * TM * KV_TOK_BYTES * kvb) as u64;
-        let tso = (ai * TM * 16 * 4) as u64;
+        let tso = (ai * TM * KV_SCALE_BYTES) as u64;
         let (tkq, tks, tvq, tvs) = (v.tmp_kq + tkvo, v.tmp_ks + tso, v.tmp_vq + tkvo, v.tmp_vs + tso);
         {
             let (qr, qo, kr, vr, qn, kn, qb, gb) =
@@ -660,7 +660,7 @@ impl<'d> Qwen4Exec<'d> {
             let mut p = kargs![qi, kq, vq, tkq, tvq, tmeta, sel, pml, pacc];
             unsafe { qk_mod.launch("qwen4_attn_qsa_gqa_f16_tc_tree_part", [2, TM as u32, 8], 128, 0, &self.stream, &mut p)? };
         } else {
-            let so = (ai * ctx * 16 * 4) as u64;
+            let so = (ai * ctx * KV_SCALE_BYTES) as u64;
             let (ks, vs) = (self.b.ks + so, self.b.vs + so);
             let mut p = kargs![qi, kq, ks, vq, vs, tkq, tks, tvq, tvs, tmeta, sel, pml, pacc];
             unsafe { qk_mod.launch("qwen4_attn_qsa_gqa_i8_tc_tree_part", [2, TM as u32, 8], 128, 0, &self.stream, &mut p)? };
