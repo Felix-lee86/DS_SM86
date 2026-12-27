@@ -28,6 +28,7 @@ pub mod fitq_weights;
 pub mod fitq2_exec;
 pub mod fitq2_weights;
 pub mod hy41_weights;
+pub mod hy41_exec;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;

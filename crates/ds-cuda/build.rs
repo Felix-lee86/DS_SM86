@@ -34,6 +34,10 @@ fn main() {
         finish_mock(&out_dir);
         return;
     }
+    // 전체 .cu 자동 수집을 유지하되, 부분 복사로 Hy41 모듈이 빠지면 빌드 단계에서 알린다.
+    for source in ["hy41_mla_sm86.cu", "hy41_indexer_sm86.cu"] {
+        assert!(cu_files.contains(&kernel_dir.join(source)), "필수 커널 누락: {source}");
+    }
     let stems: Vec<String> = cu_files
         .iter()
         .map(|cu| cu.file_stem().unwrap().to_string_lossy().into_owned())

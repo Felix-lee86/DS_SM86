@@ -53,10 +53,21 @@ pub enum KernelId {
     FlashAttn2PrefillBf16 = 10,
     LmHeadSampleTopkpF32 = 11,
     LmHeadTopkpFinalize = 12,
+    Hy41IhcPre = 13,
+    Hy41IhcPost = 14,
+    Hy41IhcHeadCollapse = 15,
+    Hy41RmsnormF32 = 16,
+    Hy41GptjRopeF32 = 17,
+    Hy41MlaKvAppendI8 = 18,
+    Hy41GatedMlaDecode = 19,
+    Hy41SwigluClamped = 20,
+    Hy41RouterTopk16 = 21,
+    Hy41IdxPoolKey = 22,
+    Hy41IdxScoreSelect = 23,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 13;
+pub const KERNEL_COUNT: usize = 24;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -151,6 +162,72 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "embed_lmhead",
         symbol: "lm_head_topkp_finalize_kernel",
     },
+    KernelSpec {
+        id: KernelId::Hy41IhcPre,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_pre_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IhcPost,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_post_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IhcHeadCollapse,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_head_collapse_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41RmsnormF32,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_rmsnorm_f32_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41GptjRopeF32,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_gptj_rope_f32_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MlaKvAppendI8,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_mla_kv_append_i8_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41GatedMlaDecode,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_gated_mla_decode_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41SwigluClamped,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_swiglu_clamped_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41RouterTopk16,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_router_topk16_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IdxPoolKey,
+        source_file: "hy41_indexer_sm86.cu",
+        artifact_stem: "hy41_indexer_sm86",
+        symbol: "hy41_idx_pool_key_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IdxScoreSelect,
+        source_file: "hy41_indexer_sm86.cu",
+        artifact_stem: "hy41_indexer_sm86",
+        symbol: "hy41_idx_score_select_kernel",
+    },
 ];
 
 impl KernelId {
@@ -169,6 +246,17 @@ impl KernelId {
         KernelId::FlashAttn2PrefillBf16,
         KernelId::LmHeadSampleTopkpF32,
         KernelId::LmHeadTopkpFinalize,
+        KernelId::Hy41IhcPre,
+        KernelId::Hy41IhcPost,
+        KernelId::Hy41IhcHeadCollapse,
+        KernelId::Hy41RmsnormF32,
+        KernelId::Hy41GptjRopeF32,
+        KernelId::Hy41MlaKvAppendI8,
+        KernelId::Hy41GatedMlaDecode,
+        KernelId::Hy41SwigluClamped,
+        KernelId::Hy41RouterTopk16,
+        KernelId::Hy41IdxPoolKey,
+        KernelId::Hy41IdxScoreSelect,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
