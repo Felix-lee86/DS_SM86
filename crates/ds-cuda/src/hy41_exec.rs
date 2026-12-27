@@ -1383,6 +1383,37 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     }
 }
 
+/// MoE 층 전반부 결과(호스트): Top-16 ID·가중치와 A8 입력.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct MoeRoute {
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    x: Vec<i8>,
+    scales: Vec<f32>,
+    sums: Vec<i32>,
+}
+
+/// 대배치 프리필 그룹별 층간 상태(iHC 스트림·post 계수·공유 출력·A8 사본).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct PrefillState<'d> {
+    groups: usize,
+    streams: DeviceBuf<'d>,
+    post: DeviceBuf<'d>,
+    shared: DeviceBuf<'d>,
+    a8: DeviceBuf<'d>,
+}
+
+/// `HY41_PREFILL_CHUNK`(기본 512, 16..=1024, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
+pub fn hy41_prefill_chunk() -> usize {
+    std::env::var("HY41_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512)
+        .clamp(ROWS, 1024)
+        / ROWS
+        * ROWS
+}
+
 /// 42층 실모델 하이브리드 추론 실행기.
 /// 코어는 GPU 아레나에, 라우티드 전문가는 GPU Hot-LRU + CPU AVX2 오버랩으로 실행한다.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1421,6 +1452,8 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     prefault_bytes: u64,
     /// 호스트 RAM 계층(고속 슬랩·Tier 2) 초기화 요약.
     host_report: String,
+    /// 대배치 프리필 그룹 상태(지연 할당).
+    pf: Option<PrefillState<'d>>,
 }
 
 /// `HY41_KV_DTYPE` 파싱: 기본 `int8`(DSA `kv_mode=0`), `fp32`(`kv_mode=3`) 폴백. 그 외 값은 오류.
@@ -1645,6 +1678,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             cache_bias: hy41_cache_bias_from_env(),
             prefault_bytes,
             host_report: String::new(),
+            pf: None,
         };
         executor.preload_hot();
         executor.setup_host_tiers()?;
@@ -1995,30 +2029,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
     /// 임의 길이 프롬프트를 16토큰 청크로 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
     pub fn forward_prefill_chunked(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
-        if token_ids.is_empty() {
-            return Err("Hy41 빈 프롬프트는 프리필 불가".into());
-        }
-        if self.pos + token_ids.len() > self.cap {
-            return Err(format!(
-                "Hy41 프리필 컨텍스트 초과: pos={} + len={} > cap={}",
-                self.pos,
-                token_ids.len(),
-                self.cap
-            ));
-        }
-        let n_chunks = token_ids.len().div_ceil(ROWS);
-        let mut last_logits = Vec::new();
-        let mut last_hidden = Vec::new();
-        for (ci, chunk) in token_ids.chunks(ROWS).enumerate() {
-            let is_last = ci + 1 == n_chunks;
-            let (logits, hidden) = self.forward_tokens_impl(chunk, false, is_last, &[])?;
-            if is_last {
-                let row = chunk.len() - 1;
-                last_logits = logits[row * VOCAB..(row + 1) * VOCAB].to_vec();
-                last_hidden = hidden[row * D..(row + 1) * D].to_vec();
-            }
-        }
-        Ok((last_logits, last_hidden))
+        self.forward_prefill_with_vision(token_ids, &[])
     }
     /// 임의 길이 프롬프트를 16토큰 청크로 프리필하되, `vision_spans`의 `(시작 토큰 인덱스,
     /// [n_vis*3072] f32)` 구간은 토큰 임베딩 대신 비전 임베딩으로 주입한다.
@@ -2052,6 +2063,27 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 ));
             }
         }
+        let big = hy41_prefill_chunk();
+        if big > ROWS && token_ids.len() > ROWS && self.cache.tier2().is_none() {
+            let n_big = token_ids.len().div_ceil(big);
+            let mut last = (Vec::new(), Vec::new());
+            for (ci, chunk) in token_ids.chunks(big).enumerate() {
+                let c0 = ci * big;
+                let mut overrides: Vec<(usize, &[f32])> = Vec::new();
+                for &(span_start, emb) in vision_spans {
+                    let span_end = span_start + emb.len() / D;
+                    for g in span_start.max(c0)..span_end.min(c0 + chunk.len()) {
+                        let off = (g - span_start) * D;
+                        overrides.push((g - c0, &emb[off..off + D]));
+                    }
+                }
+                let r = self.forward_superchunk(chunk, &overrides, ci + 1 == n_big)?;
+                if ci + 1 == n_big {
+                    last = r;
+                }
+            }
+            return Ok(last);
+        }
         let n_chunks = token_ids.len().div_ceil(ROWS);
         let mut last_logits = Vec::new();
         let mut last_hidden = Vec::new();
@@ -2079,6 +2111,247 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         Ok((last_logits, last_hidden))
     }
+    /// 그룹 상태 버퍼를 `groups`개 이상으로 보장한다.
+    fn ensure_prefill_state(&mut self, groups: usize) -> Result<()> {
+        if self.pf.as_ref().is_some_and(|p| p.groups >= groups) {
+            return Ok(());
+        }
+        self.pf = None;
+        let mem = |n| self.driver.mem_alloc(n).map_err(err);
+        self.pf = Some(PrefillState {
+            groups,
+            streams: mem(groups * ROWS * 4 * D * 4)?,
+            post: mem(groups * ROWS * 4 * 4)?,
+            shared: mem(groups * ROWS * D * 4)?,
+            a8: mem(groups * self.a8_scratch.len())?,
+        });
+        Ok(())
+    }
+
+    /// 그룹 상태 저장(`save=true`: exec → pf) 또는 복원. `what`: 0=streams, 1=post, 2=shared.
+    fn pf_move(&self, g: usize, m: usize, what: &[usize], save: bool) -> Result<()> {
+        let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+        for &w in what {
+            let (dev, buf, width) = match w {
+                0 => (self.exec.streams.as_raw(), pf.streams.as_raw(), 4 * D),
+                1 => (self.exec.post.as_raw(), pf.post.as_raw(), 4),
+                _ => (self.exec.shared.as_raw(), pf.shared.as_raw(), D),
+            };
+            let slot = buf + (g * ROWS * width * 4) as u64;
+            let (to, from) = if save { (slot, dev) } else { (dev, slot) };
+            self.exec.copy(to, from, m * width)?;
+        }
+        Ok(())
+    }
+
+    /// 대배치 프리필(층 우선): 청크를 16행 그룹으로 나눠 층마다 모든 그룹의 어텐션·라우터를
+    /// 기존 검증 경로(M<=16)로 실행하고, MoE는 청크 전체를 전문가별로 묶어 1회 실행한다.
+    /// 반환: 마지막 토큰의 `(logits[VOCAB], hidden[D])`(`want_last=false`면 빈 벡터).
+    fn forward_superchunk(
+        &mut self,
+        tokens: &[u32],
+        overrides: &[(usize, &[f32])],
+        want_last: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let n = tokens.len();
+        if self.pos + n > self.cap {
+            return Err(format!("Hy41 프리필 컨텍스트 초과: pos={} n={n} cap={}", self.pos, self.cap));
+        }
+        if tokens.iter().any(|&t| t as usize >= VOCAB) {
+            return Err("Hy41 프리필 토큰 ID 범위 오류".into());
+        }
+        let t_all = Instant::now();
+        let ng = n.div_ceil(ROWS);
+        self.ensure_prefill_state(ng)?;
+        let spans: Vec<(usize, usize)> = (0..ng).map(|g| (g * ROWS, ROWS.min(n - g * ROWS))).collect();
+        let start = self.pos;
+        self.token_history.truncate(start);
+        self.token_history.extend_from_slice(tokens);
+        if let Some(eng) = self.engram.as_mut() {
+            // 프리페치는 M<=16 단일 배치 전용 → 비활성화하고 그룹별 동기 조회를 쓴다.
+            eng.begin_prefetch(&[], &[], 0);
+        }
+        let a8_len = self.a8_scratch.len();
+        let (mut t_a, mut t_moe, mut t_c) = (0f64, 0f64, 0f64);
+        for (g, &(o, m)) in spans.iter().enumerate() {
+            let ov: Vec<(usize, &[f32])> = overrides
+                .iter()
+                .filter(|(r, _)| (o..o + m).contains(r))
+                .map(|&(r, e)| (r - o, e))
+                .collect();
+            self.exec.embed_tokens_with_overrides(&tokens[o..o + m], &ov)?;
+            self.pf_move(g, m, &[0], true)?;
+        }
+        for layer in 0..HY41_NUM_LAYERS {
+            let moe = layer != 0;
+            let t0 = Instant::now();
+            let mut routes = Vec::with_capacity(if moe { ng } else { 0 });
+            for (g, &(o, m)) in spans.iter().enumerate() {
+                self.pf_move(g, m, &[0], false)?;
+                self.exec.m = m;
+                if let Some(eng) = self.engram.as_mut() {
+                    if let Some(ew) = self.exec.w.layers[layer].engram.as_ref() {
+                        eng.apply_layer(
+                            layer,
+                            &mut self.exec,
+                            ew,
+                            &self.token_history,
+                            &tokens[o..o + m],
+                            start + o,
+                        )?;
+                    }
+                }
+                self.exec.run_attn_block(layer, start + o, m)?;
+                if moe {
+                    routes.push(self.moe_route(layer, m)?);
+                    self.pf_move(g, m, &[0, 1, 2], true)?;
+                    let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+                    self.driver
+                        .memcpy_dtod_async_at(
+                            pf.a8.as_raw() + (g * a8_len) as u64,
+                            self.a8_scratch.as_raw(),
+                            a8_len,
+                            self.exec.stream(),
+                        )
+                        .map_err(err)?;
+                } else {
+                    self.exec.run_l0_dense_mlp(m)?;
+                    self.pf_move(g, m, &[0], true)?;
+                }
+            }
+            self.exec.stream().synchronize().map_err(err)?;
+            t_a += t0.elapsed().as_secs_f64();
+            if !moe {
+                continue;
+            }
+            let t1 = Instant::now();
+            if std::env::var("HY41_PF_LEGACY_MOE").is_ok_and(|v| v == "1") {
+                // 진단: 층 우선 순서는 유지하고 MoE만 기존 그룹별 경로(run_device)로 실행.
+                for (g, &(_, m)) in spans.iter().enumerate() {
+                    self.pf_move(g, m, &[0, 1, 2], false)?;
+                    self.exec.m = m;
+                    let src = self.pf.as_ref().ok_or("프리필 상태 미할당")?.a8.as_raw()
+                        + (g * a8_len) as u64;
+                    self.driver
+                        .memcpy_dtod_async_at(self.a8_scratch.as_raw(), src, a8_len, self.exec.stream())
+                        .map_err(err)?;
+                    self.exec.stream().synchronize().map_err(err)?;
+                    let r = &routes[g];
+                    let batch = RoutedBatch {
+                        layer: layer as u16,
+                        ids: &r.ids,
+                        weights: &r.weights,
+                        x: &r.x,
+                        scales: &r.scales,
+                        sums: &r.sums,
+                        residual: None,
+                    };
+                    let pack = &self.pack;
+                    let table = self.index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
+                    let resolve = |id: usize| -> Result<Expert<'_>> {
+                        let r = table.resolve(pack, id)?;
+                        let gate_up = Projection::try_from(r.gate_up)?;
+                        let down = Projection::try_from(r.down)?;
+                        Ok(Expert { gate_up, down })
+                    };
+                    let out = self
+                        .cache
+                        .run_device(&batch, resolve, &self.a8_scratch, ROWS, HY41_INTER, self.exec.stream())?
+                        .as_raw();
+                    self.moe_combine(layer, m, out)?;
+                    self.pf_move(g, m, &[0], true)?;
+                }
+                t_moe += t1.elapsed().as_secs_f64();
+                continue;
+            }
+            let y = {
+                let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+                let base = pf.a8.as_raw();
+                let (so, uo) = (self.a8_scale_off, self.a8_sum_off);
+                let groups: Vec<_> = routes
+                    .iter()
+                    .enumerate()
+                    .map(|(g, r)| {
+                        let a = base + (g * a8_len) as u64;
+                        crate::hy41_expert_cache::PrefillGroup {
+                            ids: &r.ids,
+                            weights: &r.weights,
+                            x: &r.x,
+                            scales: &r.scales,
+                            sums: &r.sums,
+                            a8: [a, a + so, a + uo],
+                        }
+                    })
+                    .collect();
+                let pack = &self.pack;
+                let table = self.index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
+                let resolve = |id: usize| -> Result<Expert<'_>> {
+                    let r = table.resolve(pack, id)?;
+                    let gate_up = Projection::try_from(r.gate_up)?;
+                    let down = Projection::try_from(r.down)?;
+                    Ok(Expert { gate_up, down })
+                };
+                self.cache
+                    .run_prefill_layer(layer as u16, &groups, resolve, self.exec.stream())?
+            };
+            t_moe += t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
+            for (g, &(_, m)) in spans.iter().enumerate() {
+                self.pf_move(g, m, &[0, 1, 2], false)?;
+                self.exec.m = m;
+                self.moe_combine(layer, m, y + (g * ROWS * HY41_INTER * 4) as u64)?;
+                self.pf_move(g, m, &[0], true)?;
+            }
+            t_c += t2.elapsed().as_secs_f64();
+        }
+        self.pos = start + n;
+        if !want_last {
+            self.exec.stream().synchronize().map_err(err)?;
+            self.exec.profile.borrow_mut().forward_wall_ms += t_all.elapsed().as_secs_f64() * 1e3;
+            self.log_superchunk(n, t_all, t_a, t_moe, t_c);
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (_, m) = spans[ng - 1];
+        self.pf_move(ng - 1, m, &[0], false)?;
+        self.exec.m = m;
+        let logits_addr = self.exec.run_head(m)?;
+        let row = m - 1;
+        let mut lraw = vec![0u8; VOCAB * 4];
+        let mut hraw = vec![0u8; D * 4];
+        self.driver
+            .memcpy_d2h_async_at(&mut lraw, logits_addr + (row * VOCAB * 4) as u64, self.exec.stream())
+            .map_err(err)?;
+        self.driver
+            .memcpy_d2h_async_at(&mut hraw, self.exec.x.as_raw() + (row * D * 4) as u64, self.exec.stream())
+            .map_err(err)?;
+        self.exec.stream().synchronize().map_err(err)?;
+        self.exec.profile.borrow_mut().forward_wall_ms += t_all.elapsed().as_secs_f64() * 1e3;
+        self.log_superchunk(n, t_all, t_a, t_moe, t_c);
+        Ok((fp32(&lraw), fp32(&hraw)))
+    }
+
+    fn log_superchunk(&self, n: usize, t_all: Instant, t_a: f64, t_moe: f64, t_c: f64) {
+        let wall = t_all.elapsed().as_secs_f64();
+        let s = &self.cache.pf_stats;
+        eprintln!(
+            "[hy41-prefill] n={n} wall={wall:.3}s tps={:.1} attn_route={t_a:.3}s moe={t_moe:.3}s combine={t_c:.3}s | 누적 hit={} bus={} ({:.2} GiB) cpu={} plan={:.3}s bus_host={:.3}s cpu={:.3}s drain={:.3}s scratch={:.1} MiB",
+            n as f64 / wall,
+            s.hit_experts,
+            s.bus_experts,
+            s.bus_bytes as f64 / 1073741824.0,
+            s.cpu_experts,
+            s.plan_ns as f64 * 1e-9,
+            s.bus_ns as f64 * 1e-9,
+            s.cpu_ns as f64 * 1e-9,
+            s.drain_ns as f64 * 1e-9,
+            (self.cache.prefill_bytes()
+                + self.pf.as_ref().map_or(0, |p| {
+                    p.streams.len() + p.post.len() + p.shared.len() + p.a8.len()
+                })) as f64
+                / 1048576.0
+        );
+    }
+
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
     }
@@ -2098,7 +2371,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.exec.profile_snapshot()
     }
 
-    fn run_moe_layer(&mut self, layer: usize, m: usize) -> Result<()> {
+    /// MoE 층 전반부: iHC pre → 라우터 down/게이트 → Top-16 → 공유 전문가 → A8 양자화 → 호스트 디코드.
+    fn moe_route(&mut self, layer: usize, m: usize) -> Result<MoeRoute> {
         let core = self.exec.w;
         let l = core.layers.get(layer).ok_or("Hy41 층 범위 오류")?;
         let Hy41LayerMlp::Moe(w) = &l.mlp else {
@@ -2211,6 +2485,20 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .collect();
+        e.profile.borrow_mut().routed_hybrid_moe_ms += t_moe.elapsed().as_secs_f64() * 1e3;
+        Ok(MoeRoute {
+            ids,
+            weights,
+            x: x_i8,
+            scales,
+            sums,
+        })
+    }
+
+    fn run_moe_layer(&mut self, layer: usize, m: usize) -> Result<()> {
+        let r = self.moe_route(layer, m)?;
+        let t_moe = Instant::now();
+        let e = &mut self.exec;
 
         // 2) 전량 Top-16을 GPU Hot-LRU 캐시 단일 경로로 실행한다(코덱 5..=13 3단 티어).
         let hits0 = self.cache.stats.hits;
@@ -2218,11 +2506,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let prom0 = self.cache.stats.promotions;
         let batch = RoutedBatch {
             layer: layer as u16,
-            ids: &ids,
-            weights: &weights,
-            x: &x_i8,
-            scales: &scales,
-            sums: &sums,
+            ids: &r.ids,
+            weights: &r.weights,
+            x: &r.x,
+            scales: &r.scales,
+            sums: &r.sums,
             residual: None,
         };
         let pack = &self.pack;
@@ -2256,6 +2544,17 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         e.profile.borrow_mut().routed_hybrid_moe_ms += t_moe.elapsed().as_secs_f64() * 1e3;
 
+        self.moe_combine(layer, m, routed_addr)
+    }
+
+    /// MoE 층 후반부: 라우팅 출력 up-proj → 공유 합산 → combine norm + iHC post.
+    fn moe_combine(&mut self, layer: usize, m: usize, routed_addr: u64) -> Result<()> {
+        let core = self.exec.w;
+        let l = core.layers.get(layer).ok_or("Hy41 층 범위 오류")?;
+        let Hy41LayerMlp::Moe(w) = &l.mlp else {
+            return Err("MoE 층만 지원".into());
+        };
+        let e = &mut self.exec;
         let t_up = Instant::now();
         e.k.exec_linear(
             &w.routed_expert_up_proj,
@@ -3428,6 +3727,150 @@ dump('l2',sub(h,2,True))
         drop(w);
         driver.primary_ctx_release(0).map_err(err)?;
         eprintln!("HY41_DFLY_DONE");
+        Ok(())
+    }
+
+    /// 대배치 프리필 정합·벤치: ① 동일 프롬프트 `HY41_PREFILL_CHUNK=16` vs 512 마지막 로짓 cos·Top-1,
+    /// ② 64토큰 대배치 vs 토큰별(M=1×64), ③ `HY41_PF_BENCH`(기본 512,2048,8192) 콜드 프리필 + 16토큰 생성.
+    /// 실행 예: flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 cargo test -p ds-cuda --release --lib
+    /// hy41_prefill_superchunk -- --ignored --nocapture
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 42층·전 샤드·GPU0/CPU 필요"]
+    fn hy41_prefill_superchunk() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = Path::new(&root);
+        let tok = ds_core::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| format!("토크나이저 로드 실패: {e}"))?;
+        let env_num = |k: &str, d: f64| -> f64 {
+            std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
+        };
+        let budget = (env_num("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
+        let bench: Vec<usize> = std::env::var("HY41_PF_BENCH")
+            .unwrap_or_else(|_| "512,2048,8192".into())
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        let par_n = env_num("HY41_PF_PARITY_N", 384.0) as usize;
+        let max_n = bench.iter().copied().max().unwrap_or(0).max(par_n).max(64);
+        let cap = max_n + 64;
+        let text = "In the early morning the harbor town woke slowly. Fishermen checked their nets, \
+            bakers pulled bread from stone ovens, and children ran along the sea wall toward school. \
+            The mayor had announced a plan to rebuild the old lighthouse, which had been dark for \
+            thirty years, and opinions in the market were sharply divided between nostalgia and cost. \
+            def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\
+            서울의 겨울은 건조하고 바람이 차다. 사람들은 두꺼운 외투를 입고 지하철역으로 서둘러 걸어간다. \
+            The quarterly report showed revenue growth of 12 percent, driven by cloud services. ";
+        let base = tok.encode(text).map_err(|e| format!("encode 실패: {e}"))?;
+        let mut ids = Vec::with_capacity(max_n);
+        let mut k = 0u32;
+        while ids.len() < max_n {
+            ids.extend_from_slice(&base);
+            // 반복 구간마다 숫자 토큰을 섞어 완전 반복을 피한다.
+            ids.extend(tok.encode(&format!(" Section {k}: ")).unwrap_or_default());
+            k += 1;
+        }
+        ids.truncate(max_n);
+
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let ctx = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(ctx).map_err(err)?;
+        let w = Hy41CoreWeights::load_core_only(dir, &driver, ctx)?;
+        let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, cap, budget, 2)?;
+        eprintln!("HY41_PF_LOAD cap={cap} resident={} host={}", e2e.resident_experts(), e2e.host_tier_status());
+        let set = |v: &str| std::env::set_var("HY41_PREFILL_CHUNK", v);
+        let argmax = |l: &[f32]| argmax_row(l, 0);
+
+        // ① M=16 구 경로 vs M=512 신 경로.
+        set("16");
+        e2e.reset_session();
+        let t = Instant::now();
+        let (old, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
+        let old_s = t.elapsed().as_secs_f64();
+        set("512");
+        e2e.reset_session();
+        let t = Instant::now();
+        let (new, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
+        let new_s = t.elapsed().as_secs_f64();
+        let (cos, maxd) = metrics(&old, &new);
+        let (ta, tb) = (argmax(&old), argmax(&new));
+        eprintln!(
+            "HY41_PF_PARITY n={par_n} cos={cos:.6} max_abs={maxd:.4} top1_old={ta} top1_new={tb} old_s={old_s:.2} ({:.1} tok/s) new_s={new_s:.2} ({:.1} tok/s)",
+            par_n as f64 / old_s,
+            par_n as f64 / new_s
+        );
+        // 구 경로 자체가 실행마다 상태(승격·분배) 의존으로 변동(구↔구 cos 0.92~0.999) → Top-1 일치를 게이트로, cos는 보고.
+        let gate1 = ta == tb;
+        if std::env::var("HY41_PF_CONTROL").is_ok_and(|v| v == "1") {
+            // 대조군: 구 경로 반복(상태 의존 변동) / 층 우선+기존 MoE(오케스트레이션 분리).
+            set("16");
+            e2e.reset_session();
+            let (old2, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
+            let (c, _) = metrics(&old, &old2);
+            eprintln!("HY41_PF_CTRL old_vs_old cos={c:.6} top1={}", argmax(&old2));
+            set("512");
+            std::env::set_var("HY41_PF_LEGACY_MOE", "1");
+            e2e.reset_session();
+            let (lm, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
+            std::env::remove_var("HY41_PF_LEGACY_MOE");
+            let (c, _) = metrics(&old, &lm);
+            eprintln!("HY41_PF_CTRL old_vs_layermajor_legacymoe cos={c:.6} top1={}", argmax(&lm));
+            let (c, _) = metrics(&lm, &new);
+            eprintln!("HY41_PF_CTRL layermajor_legacymoe_vs_new cos={c:.6}");
+        }
+
+        // ② 64토큰 대배치 vs 토큰별 M=1×64.
+        set("64");
+        e2e.reset_session();
+        let (big, _) = e2e.forward_prefill_chunked(&ids[..64])?;
+        e2e.reset_session();
+        let mut one = Vec::new();
+        for &t in &ids[..64] {
+            one = e2e.forward_tokens(&[t])?;
+        }
+        let (cos64, maxd64) = metrics(&big, &one);
+        let (t64a, t64b) = (argmax(&big), argmax(&one));
+        eprintln!("HY41_PF_PARITY64 cos={cos64:.6} max_abs={maxd64:.4} top1_big={t64a} top1_m1={t64b}");
+        let gate2 = t64a == t64b;
+
+        // ③ 콜드 프리필 벤치 + 16토큰 생성.
+        let chunk = std::env::var("HY41_PF_CHUNK").unwrap_or_else(|_| "512".into());
+        for &n in &bench {
+            set(&chunk);
+            e2e.reset_session();
+            let (free0, total) = driver.mem_get_info().map_err(err)?;
+            let t = Instant::now();
+            let (logits, _) = e2e.forward_prefill_chunked(&ids[..n])?;
+            let pf_s = t.elapsed().as_secs_f64();
+            let (free1, _) = driver.mem_get_info().map_err(err)?;
+            let mut next = argmax(&logits);
+            let mut out = vec![next];
+            let t = Instant::now();
+            for _ in 0..15 {
+                let l = e2e.forward_tokens(&[next])?;
+                next = argmax(&l);
+                out.push(next);
+            }
+            let dec_s = t.elapsed().as_secs_f64();
+            eprintln!(
+                "HY41_PF_BENCH n={n} chunk={chunk} wall_sec={pf_s:.2} prefill_tps={:.1} decode_tps={:.2} vram_used_gib={:.2} (free {:.0}->{:.0} MiB) gen={:?}",
+                n as f64 / pf_s,
+                15.0 / dec_s,
+                (total - free1.min(free0)) as f64 / 1073741824.0,
+                free0 as f64 / 1048576.0,
+                free1 as f64 / 1048576.0,
+                tok.decode(&out, false).unwrap_or_default()
+            );
+        }
+        drop(e2e);
+        drop(w);
+        driver.primary_ctx_release(0).map_err(err)?;
+        eprintln!("HY41_PF_GATES gate1={gate1} gate2={gate2}");
+        if !(gate1 && gate2) {
+            return Err(format!("프리필 정합 게이트 실패: gate1={gate1} gate2={gate2}"));
+        }
         Ok(())
     }
 }

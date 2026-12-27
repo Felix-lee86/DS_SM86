@@ -467,6 +467,97 @@ fn moe_reduce(module: &CudaModule<'_>, st: &CudaStream<'_>, a: &MoeAddrs) -> Res
 }
 
 
+/// 대배치 프리필 그룹 1개(`M<=16` 행)의 Top-16 라우팅과 A8 입력(호스트 뷰 + 장치 주소).
+pub struct PrefillGroup<'a> {
+    pub ids: &'a [u32],
+    pub weights: &'a [f32],
+    pub x: &'a [i8],
+    pub scales: &'a [f32],
+    pub sums: &'a [i32],
+    /// 장치 A8 `[x, scales, sums]` 주소(그룹 전용 사본).
+    pub a8: [u64; 3],
+}
+
+/// 대배치 프리필 실행 통계(누적).
+#[derive(Default, Debug, Clone)]
+pub struct PrefillStats {
+    pub layers: u64,
+    pub hit_experts: u64,
+    pub bus_experts: u64,
+    pub cpu_experts: u64,
+    pub bus_bytes: u64,
+    pub plan_ns: u64,
+    pub bus_ns: u64,
+    pub cpu_ns: u64,
+    pub drain_ns: u64,
+}
+
+/// 그룹별 전문가 항목: gate/down 테이블 열 + 그룹 행 가중치.
+type PfItem = ([u64; 6], [u64; 6], [f32; HY41_MAX_M]);
+
+/// 대배치 프리필 전용 장치·핀 버퍼. PCIe 링은 2뱅크 교대(호스트 복사 ↔ H2D·GEMM 중첩).
+struct PrefillBufs<'d> {
+    groups: usize,
+    bank_slots: usize,
+    ring: DeviceBuf<'d>,
+    stage: PinnedBuf<'d>,
+    bank_ev: [CudaEvent<'d>; 2],
+    bank_used: [bool; 2],
+    tab_in: PinnedBuf<'d>,
+    tab_dev: DeviceBuf<'d>,
+    tab_half: usize,
+    tab_ev: [CudaEvent<'d>; 2],
+    tab_used: [bool; 2],
+    pass: usize,
+    y: DeviceBuf<'d>,
+    cpu: PinnedBuf<'d>,
+    cpu_dev: DeviceBuf<'d>,
+    cpu_ev: CudaEvent<'d>,
+    cpu_used: bool,
+}
+
+/// `HY41_PREFILL_SLOTS`(기본 24, 2뱅크 합계, 4..=64): 프리필 PCIe 링 슬롯 수.
+fn prefill_slots() -> usize {
+    std::env::var("HY41_PREFILL_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(4, 64)
+        & !1
+}
+
+/// 전문가 목록(슬롯, [(그룹, 행 가중치)])을 그룹별 항목 목록으로 전치한다.
+fn per_group<'v>(
+    ng: usize,
+    list: impl Iterator<Item = (Slot, &'v [(usize, [f32; HY41_MAX_M])])>,
+) -> Vec<Vec<PfItem>> {
+    let mut per: Vec<Vec<PfItem>> = (0..ng).map(|_| Vec::new()).collect();
+    for (s, v) in list {
+        for &(g, w) in v {
+            per[g].push((s.gate, s.down, w));
+        }
+    }
+    per
+}
+
+/// 그룹 단위 병렬 호스트 복사(스테이징 핀 버퍼 채우기).
+fn parallel_copy(tasks: &[CopyTask], threads: usize) {
+    if tasks.is_empty() {
+        return;
+    }
+    let n = threads.clamp(1, tasks.len());
+    std::thread::scope(|s| {
+        for t in 0..n {
+            s.spawn(move || {
+                for c in tasks.iter().skip(t).step_by(n) {
+                    // SAFETY: 각 조각의 dst 구간은 서로 겹치지 않고 src는 호출 동안 유효하다.
+                    unsafe { std::ptr::copy_nonoverlapping(c.src, c.dst, c.len) };
+                }
+            });
+        }
+    });
+}
+
 pub struct Hy41ExpertCache<'d> {
     driver: &'d CudaDriver,
     st: CudaStream<'d>,
@@ -505,6 +596,9 @@ pub struct Hy41ExpertCache<'d> {
     resident_dev: DeviceBuf<'d>,
     resident_dirty: Vec<bool>,
     pub stats: CacheStats,
+    /// 대배치 프리필 전용 버퍼(최초 `run_prefill_layer`에서 지연 할당).
+    pf: Option<PrefillBufs<'d>>,
+    pub pf_stats: PrefillStats,
     /// CPU 고속 포맷 예산 슬랩(`enable_fast`, 기본 없음).
     fast: Option<FastSlab>,
     /// 저-RAM Tier 2 저장소(`enable_tier2`, 기본 없음 = mmap 직접 참조).
@@ -633,6 +727,8 @@ impl<'d> Hy41ExpertCache<'d> {
             },
             resident_dirty: vec![false; RESIDENT_LAYERS],
             stats: CacheStats::default(),
+            pf: None,
+            pf_stats: PrefillStats::default(),
             fast: None,
             t2: None,
             fetch: None,
@@ -1425,6 +1521,356 @@ impl<'d> Hy41ExpertCache<'d> {
             });
         }
         Ok(())
+    }
+}
+
+impl<'d> Hy41ExpertCache<'d> {
+    /// 프리필 버퍼를 `groups`개 그룹 이상으로 보장한다(작으면 재할당).
+    fn ensure_prefill(&mut self, groups: usize) -> Result<()> {
+        if self.pf.as_ref().is_some_and(|p| p.groups >= groups) {
+            return Ok(());
+        }
+        self.pf = None;
+        let d = self.driver;
+        let slots = prefill_slots();
+        let slot_len = self.max_slot_len;
+        // 그룹당 테이블 상한: 활성 256개 × (열 96 B + 가중치 64 B) + 정렬 여유.
+        let tab_half = groups * (MAX * (96 + 4 * HY41_MAX_M) + 64);
+        let mem = |n| d.mem_alloc(n).map_err(err);
+        let pin = |n| d.mem_host_alloc(n).map_err(err);
+        let ev = || d.event_create(0x2).map_err(err);
+        self.pf = Some(PrefillBufs {
+            groups,
+            bank_slots: slots / 2,
+            ring: mem(slots * slot_len)?,
+            stage: pin(slots * slot_len)?,
+            bank_ev: [ev()?, ev()?],
+            bank_used: [false; 2],
+            tab_in: pin(2 * tab_half)?,
+            tab_dev: mem(2 * tab_half)?,
+            tab_half,
+            tab_ev: [ev()?, ev()?],
+            tab_used: [false; 2],
+            pass: 0,
+            y: mem(groups * OUT)?,
+            cpu: pin(groups * OUT)?,
+            cpu_dev: mem(groups * OUT)?,
+            cpu_ev: ev()?,
+            cpu_used: false,
+        });
+        Ok(())
+    }
+
+    /// 프리필 전용 장치 버퍼 총 바이트(진단).
+    pub fn prefill_bytes(&self) -> usize {
+        self.pf.as_ref().map_or(0, |p| {
+            p.ring.len() + p.tab_dev.len() + p.y.len() + p.cpu_dev.len()
+        })
+    }
+
+    /// GPU 패스 1회: 그룹별 활성 전문가 테이블을 한 번에 업로드하고 그룹마다
+    /// gate_up → mid → down → reduce 후 `y[g]`에 누적(최초 기록은 덮어쓰기)한다.
+    fn pf_pass(&mut self, groups: &[PrefillGroup<'_>], per: &[Vec<PfItem>], init: &mut [bool]) -> Result<()> {
+        let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+        let half = pb.pass & 1;
+        if pb.tab_used[half] {
+            pb.tab_ev[half].synchronize().map_err(err)?;
+        }
+        let off = half * pb.tab_half;
+        let dev = pb.tab_dev.as_raw() + off as u64;
+        let buf = &mut pb.tab_in.as_mut_slice()[off..off + pb.tab_half];
+        let mut pos = 0usize;
+        let mut put = |v: &[u8], pos: &mut usize| {
+            buf[*pos..*pos + v.len()].copy_from_slice(v);
+            *pos += v.len();
+        };
+        let mut launches = Vec::new();
+        for (g, items) in per.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let m = groups[g].ids.len() / TOP;
+            pos = (pos + 7) & !7;
+            let tab = pos;
+            for j in 0..6 {
+                for it in items {
+                    put(&it.0[j].to_le_bytes(), &mut pos);
+                }
+            }
+            for j in 0..6 {
+                for it in items {
+                    put(&it.1[j].to_le_bytes(), &mut pos);
+                }
+            }
+            let wts = pos;
+            for it in items {
+                put(bytes(&it.2[..m]), &mut pos);
+            }
+            launches.push((g, tab, wts, items.len() as u32, m));
+        }
+        if launches.is_empty() {
+            return Ok(());
+        }
+        self.driver
+            .memcpy_h2d_async_at(dev, &buf[..pos], &self.st)
+            .map_err(err)?;
+        for (g, tab, wts, count, m) in launches {
+            let grp = &groups[g];
+            let a = MoeAddrs {
+                hit_tab: dev + tab as u64,
+                bus_tab: 0,
+                weights: dev + wts as u64,
+                x: grp.a8[0],
+                sc: grp.a8[1],
+                su: grp.a8[2],
+                gu: self.gu.as_raw(),
+                mid: self.mid.as_raw(),
+                down: self.down.as_raw(),
+                hit: self.hit.as_raw(),
+                m: m as u32,
+                h: count,
+                s: 0,
+                residual: 0,
+            };
+            moe_chain(&self.module, &self.st, &a, a.hit_tab, count, 0)?;
+            moe_reduce(&self.module, &self.st, &a)?;
+            let y = pb.y.as_raw() + (g * OUT) as u64;
+            let res = if init[g] { y } else { 0u64 };
+            init[g] = true;
+            launch_on(
+                &self.module,
+                &self.st,
+                Hy41MoeFinish,
+                [(m * 12) as u32, 1, 1],
+                128,
+                args![a.hit, 0u64, res, y],
+            )?;
+        }
+        pb.tab_ev[half].record(&self.st).map_err(err)?;
+        pb.tab_used[half] = true;
+        pb.pass += 1;
+        Ok(())
+    }
+
+    /// 대배치 프리필 1개 층 MoE: 청크 전체(그룹 G개 × 16행)의 Top-16을 전문가별로 묶어
+    /// ① VRAM 상주 전문가는 GPU 일괄, ② 비상주 고빈도(관여 그룹 수 > 임계)는 PCIe 링으로
+    /// 전문가당 1회 H2D 후 GPU 일괄, ③ 저빈도 꼬리는 CPU 풀이 그룹별로 처리한다.
+    /// 승격·LRU 교체 없음(핫 슬롯 보존). 반환: 장치 출력 `[G][16×1536]` FP32 기준 주소
+    /// (그룹 g는 `+ g×16×1536×4`). `consumer`는 완료 이벤트를 GPU에서 대기한다.
+    pub fn run_prefill_layer<'a>(
+        &mut self,
+        layer: u16,
+        groups: &[PrefillGroup<'_>],
+        mut resolve: impl FnMut(usize) -> Result<Expert<'a>>,
+        consumer: &CudaStream<'_>,
+    ) -> Result<u64> {
+        let t_plan = Instant::now();
+        let ng = groups.len();
+        if ng == 0 {
+            return Err("프리필 그룹 없음".into());
+        }
+        if self.t2.is_some() {
+            return Err("프리필 대배치: Tier 2 미지원".into());
+        }
+        for gr in groups {
+            let m = gr.ids.len() / TOP;
+            if !(1..=HY41_MAX_M).contains(&m)
+                || gr.ids.len() != m * TOP
+                || gr.weights.len() != m * TOP
+                || gr.x.len() != m * D
+                || gr.scales.len() != m * 12
+                || gr.sums.len() != m * 12
+                || gr.ids.iter().any(|&i| i >= 512)
+            {
+                return Err("프리필 그룹 배치 오류".into());
+            }
+        }
+        self.ensure_prefill(ng)?;
+        self.flush_promotions()?;
+        // 전문가 ID → [(그룹, 행 가중치)] (BTreeMap: ID 오름차순 결정론).
+        let mut routes: std::collections::BTreeMap<u16, Vec<(usize, [f32; HY41_MAX_M])>> =
+            std::collections::BTreeMap::new();
+        for (g, gr) in groups.iter().enumerate() {
+            for (i, (&id, &w)) in gr.ids.iter().zip(gr.weights).enumerate() {
+                let v = routes.entry(id as u16).or_default();
+                if v.last().map_or(true, |x| x.0 != g) {
+                    v.push((g, [0f32; HY41_MAX_M]));
+                }
+                v.last_mut().unwrap().1[i / TOP] += w;
+            }
+        }
+        let mut hits: Vec<(Slot, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
+        let mut misses: Vec<(u16, Expert<'a>, usize, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
+        for (&id, v) in &routes {
+            if let Some(slot) = self.lookup_slot((layer, id)) {
+                hits.push((slot, v));
+            } else {
+                let ex = resolve(id as usize)?;
+                ex.validate()?;
+                misses.push((id, ex, expert_bytes(ex), v));
+            }
+        }
+        // cpu_split: 관여 그룹 수가 임계 이하(꼬리)면 CPU, 나머지는 관여 그룹 수 내림차순으로 PCIe.
+        let cpu_groups = std::env::var("HY41_PREFILL_CPU_GROUPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(if self.fast.is_some() { 2 } else { 1 });
+        let (mut bus, mut cpu): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (i, x) in misses.iter().enumerate() {
+            // 고속 슬랩 전문가는 원본 스트림이 회수됐을 수 있어 CPU 고정(기존 3-Way와 동일 규칙).
+            let slab = self.fast.as_ref().is_some_and(|f| f.contains((layer, x.0)));
+            if slab || x.3.len() <= cpu_groups || x.2 > self.max_slot_len {
+                cpu.push(i);
+            } else {
+                bus.push(i);
+            }
+        }
+        bus.sort_by(|&a, &b| misses[b].3.len().cmp(&misses[a].3.len()).then(a.cmp(&b)));
+        self.stats.hits += hits.len() as u64;
+        self.stats.misses += misses.len() as u64;
+        self.pf_stats.layers += 1;
+        self.pf_stats.hit_experts += hits.len() as u64;
+        self.pf_stats.bus_experts += bus.len() as u64;
+        self.pf_stats.cpu_experts += cpu.len() as u64;
+        self.pf_stats.plan_ns += t_plan.elapsed().as_nanos() as u64;
+
+        let mut init = vec![false; ng];
+        // ① 상주 전문가.
+        let per = per_group(ng, hits.iter().map(|(s, v)| (*s, v.as_slice())));
+        self.pf_pass(groups, &per, &mut init)?;
+
+        // ② PCIe 링 라운드(2뱅크 교대).
+        let t_bus = Instant::now();
+        let slot_len = self.max_slot_len;
+        let threads = std::env::var("HY41_PREFILL_COPY_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, 64);
+        let bank_slots = self.pf.as_ref().map_or(1, |p| p.bank_slots);
+        for (r, chunk) in bus.chunks(bank_slots).enumerate() {
+            let bank = r & 1;
+            let (ring, stage) = {
+                let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+                if pb.bank_used[bank] {
+                    pb.bank_ev[bank].synchronize().map_err(err)?;
+                }
+                let o = bank * bank_slots * slot_len;
+                (
+                    pb.ring.as_raw() + o as u64,
+                    unsafe { pb.stage.as_mut_ptr().cast::<u8>().add(o) },
+                )
+            };
+            let mut tasks = Vec::new();
+            let mut slots = Vec::with_capacity(chunk.len());
+            let mut total = 0usize;
+            for (k, &mi) in chunk.iter().enumerate() {
+                let lay = Self::slot_layout(misses[mi].1, ring + (k * slot_len) as u64);
+                push_copies(&mut tasks, &lay, unsafe { stage.add(k * slot_len) }, 0);
+                total = k * slot_len + lay.len;
+                slots.push((
+                    Slot {
+                        gate: lay.gate,
+                        down: lay.down,
+                        ..Slot::default()
+                    },
+                    misses[mi].3,
+                ));
+                self.pf_stats.bus_bytes += lay.len as u64;
+            }
+            parallel_copy(&tasks, threads);
+            let src = unsafe { std::slice::from_raw_parts(stage.cast_const(), total) };
+            self.driver
+                .memcpy_h2d_async_at(ring, src, &self.st)
+                .map_err(err)?;
+            let per = per_group(ng, slots.iter().map(|(s, v)| (*s, v.as_slice())));
+            self.pf_pass(groups, &per, &mut init)?;
+            let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+            pb.bank_ev[bank].record(&self.st).map_err(err)?;
+            pb.bank_used[bank] = true;
+        }
+        self.pf_stats.bus_ns += t_bus.elapsed().as_nanos() as u64;
+
+        // ③ CPU 꼬리(그룹별 M<=16 배치, GPU 잔여 작업과 중첩).
+        let t_cpu = Instant::now();
+        if !cpu.is_empty() {
+            if let Some(f) = self.fast.as_mut() {
+                f.poll();
+            }
+            let mut jobs: Vec<Vec<ColdExpertJob>> = (0..ng).map(|_| Vec::new()).collect();
+            for &mi in &cpu {
+                let (id, ex, _, v) = &misses[mi];
+                let (gu, dn) = (ex.gate_up.cpu(2 * D), ex.down.cpu(D));
+                let (gu, dn) = match self.fast.as_mut() {
+                    Some(f) => f.lookup((layer, *id), &gu, &dn).unwrap_or((gu, dn)),
+                    None => (gu, dn),
+                };
+                for &(g, w) in v.iter() {
+                    let m = groups[g].ids.len() / TOP;
+                    jobs[g].push(ColdExpertJob::new(gu, dn).with_weights(&w[..m]));
+                }
+            }
+            let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+            if pb.cpu_used {
+                pb.cpu_ev.synchronize().map_err(err)?;
+            }
+            let mut last = 0usize;
+            for (g, js) in jobs.iter().enumerate() {
+                if js.is_empty() {
+                    continue;
+                }
+                let gr = &groups[g];
+                let m = gr.ids.len() / TOP;
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        pb.cpu.as_mut_ptr().cast::<u8>().add(g * OUT).cast::<f32>(),
+                        m * D,
+                    )
+                };
+                let mut req = ColdBatchRequest {
+                    m_tokens: m,
+                    experts: js,
+                    x_i8: gr.x,
+                    scale_a: gr.scales,
+                    sum_a: gr.sums,
+                    y_out: out,
+                };
+                unsafe { self.pool.run_layer(layer as u32, &mut req) }?;
+                last = g + 1;
+            }
+            self.driver
+                .memcpy_h2d_async_at(pb.cpu_dev.as_raw(), &pb.cpu.as_slice()[..last * OUT], &self.st)
+                .map_err(err)?;
+            for (g, js) in jobs.iter().enumerate() {
+                if js.is_empty() {
+                    continue;
+                }
+                let m = groups[g].ids.len() / TOP;
+                let y = pb.y.as_raw() + (g * OUT) as u64;
+                let res = if init[g] { y } else { 0u64 };
+                init[g] = true;
+                launch_on(
+                    &self.module,
+                    &self.st,
+                    Hy41MoeFinish,
+                    [(m * 12) as u32, 1, 1],
+                    128,
+                    args![pb.cpu_dev.as_raw() + (g * OUT) as u64, 0u64, res, y],
+                )?;
+            }
+            pb.cpu_ev.record(&self.st).map_err(err)?;
+            pb.cpu_used = true;
+        }
+        self.pf_stats.cpu_ns += t_cpu.elapsed().as_nanos() as u64;
+        if init.iter().any(|&v| !v) {
+            return Err("프리필 그룹 출력 누락".into());
+        }
+        let t_drain = Instant::now();
+        self.done.record(&self.st).map_err(err)?;
+        self.done.synchronize().map_err(err)?;
+        consumer.wait_event(&self.done).map_err(err)?;
+        self.pf_stats.drain_ns += t_drain.elapsed().as_nanos() as u64;
+        Ok(self.pf.as_ref().map_or(0, |p| p.y.as_raw()))
     }
 }
 impl Drop for Hy41ExpertCache<'_> {
