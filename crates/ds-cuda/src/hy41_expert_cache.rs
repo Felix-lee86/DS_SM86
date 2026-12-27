@@ -625,6 +625,8 @@ pub struct Hy41ExpertCache<'d> {
     /// Spec 검증창(M>=4) LRU 보호(`HY41_PROTECT_LRU=1`, 기본 0). 실측(K=4, δ=0.02): 보호 시 승격
     /// 852→283회, Hit 46.8→40.9%, 라운드당 검증 269→300 ms로 역효과라 기본 비활성.
     protect_lru: bool,
+    /// 디코드 중 승격/LRU 교체 활성 여부(`HY41_PROMOTE_DURING_DECODE=0`으로 정적 Hot 집합 고정).
+    promote_during_decode: bool,
     /// Scratch H2D 완료(copy_st) / Scratch 소비 완료(st) / 승격 교체 보호(st) 이벤트.
     fetch_ev: CudaEvent<'d>,
     scr_ev: CudaEvent<'d>,
@@ -771,6 +773,8 @@ impl<'d> Hy41ExpertCache<'d> {
             bus_share: fixed_share.unwrap_or(0.40),
             bus_auto: fixed_share.is_none(),
             protect_lru: std::env::var("HY41_PROTECT_LRU").is_ok_and(|v| v == "1"),
+            promote_during_decode: !std::env::var("HY41_PROMOTE_DURING_DECODE")
+                .is_ok_and(|v| v.trim() == "0"),
             fetch_ev: d.event_create(0x2).map_err(err)?,
             scr_ev: d.event_create(0x2).map_err(err)?,
             evict_ev: d.event_create(0x2).map_err(err)?,
@@ -1032,6 +1036,19 @@ impl<'d> Hy41ExpertCache<'d> {
             .is_some_and(|ti| self.tiers[ti].lru.slots.len() < self.tiers[ti].lru.capacity)
     }
 
+    /// 티어별 잔여 빈 슬롯 수(`preload_hot` 빈도순 사전 선별용).
+    pub fn tier_free_counts(&self) -> Vec<usize> {
+        self.tiers
+            .iter()
+            .map(|t| t.lru.capacity.saturating_sub(t.lru.slots.len()))
+            .collect()
+    }
+
+    /// 전문가 바이트 크기에 대응하는 티어 인덱스(메타 전용, 데이터 접근 없음).
+    pub fn tier_index_for(&self, ex: Expert<'_>) -> Option<usize> {
+        self.tier_for_size(expert_bytes(ex))
+    }
+
     /// 동기 워밍업/승격(호출 즉시 GPU LRU에서 히트 가능).
     pub fn admit(&mut self, layer: u16, id: u16, ex: Expert<'_>) -> Result<()> {
         self.admit_inner(layer, id, ex, true)
@@ -1102,6 +1119,7 @@ impl<'d> Hy41ExpertCache<'d> {
         tab: &ActiveExpertTable,
         bus: &ActiveExpertTable,
         device_a8: Option<[u64; 3]>,
+        direct: bool,
     ) -> Result<MoeAddrs> {
         let h = tab.gate[0].len() as u32;
         let s = bus.gate[0].len() as u32;
@@ -1149,7 +1167,7 @@ impl<'d> Hy41ExpertCache<'d> {
             gu: self.gu.as_raw(),
             mid: self.mid.as_raw(),
             down: self.down.as_raw(),
-            hit: self.hit.as_raw(),
+            hit: if direct { self.y.as_raw() } else { self.hit.as_raw() },
             m: m as u32,
             h,
             s,
@@ -1194,7 +1212,18 @@ impl<'d> Hy41ExpertCache<'d> {
             return Err("A8 장치 버퍼 크기 오류".into());
         }
         let x = a8.as_raw();
-        self.execute(b, resolve, None, Some([x, x + s, x + u]), false)?;
+        self.run_device_a8(b, resolve, [x, x + s, x + u], consumer)
+    }
+
+    /// 라우팅 D2H 완료 후 같은 A8을 재사용한다. 주소 수명은 run_device와 같다.
+    pub(crate) fn run_device_a8<'a>(
+        &mut self,
+        b: &RoutedBatch<'_>,
+        resolve: impl FnMut(usize) -> Result<Expert<'a>>,
+        a8: [u64; 3],
+        consumer: &CudaStream<'_>,
+    ) -> Result<&DeviceBuf<'d>> {
+        self.execute(b, resolve, None, Some(a8), false)?;
         consumer.wait_event(&self.done).map_err(err)?;
         Ok(&self.y)
     }
@@ -1218,6 +1247,9 @@ impl<'d> Hy41ExpertCache<'d> {
         // 같은 전문가가 여러 토큰에 등장해도 디코드는 한 번. 토큰 간 합산 순서는 불변.
         let mut routes = std::collections::BTreeMap::new();
         for (i, (&id, &w)) in b.ids.iter().zip(b.weights).enumerate() {
+            if w == 0.0 {
+                continue;
+            }
             routes.entry(id as u16).or_insert([0f32; HY41_MAX_M])[i / TOP] += w;
         }
         self.advance(b.layer, m);
@@ -1283,16 +1315,20 @@ impl<'d> Hy41ExpertCache<'d> {
         // 승격 후보 1개: 높은 빈도 우선, 동률 시 낮은 ID(결정론적). Spec 검증창(M>=4)은
         // LRU 보호: 빈 슬롯이 있을 때만 승격해 burst 미스가 따뜻한 슬롯을 밀어내지 않게 한다.
         let lru_ok = !(self.protect_lru && m >= 4);
-        let mut promo = misses
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| {
-                x.cnt >= self.threshold
-                    && x.bytes <= self.max_slot_len
-                    && (lru_ok || self.has_free_slot_for(x.ex))
-            })
-            .min_by(|(_, a), (_, b)| b.cnt.cmp(&a.cnt).then_with(|| a.id.cmp(&b.id)))
-            .map(|(i, _)| i);
+        let mut promo = if self.promote_during_decode {
+            misses
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| {
+                    x.cnt >= self.threshold
+                        && x.bytes <= self.max_slot_len
+                        && (lru_ok || self.has_free_slot_for(x.ex))
+                })
+                .min_by(|(_, a), (_, b)| b.cnt.cmp(&a.cnt).then_with(|| a.id.cmp(&b.id)))
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
 
         // 원본 스트림을 회수한 슬랩 전문가는 이번에 승격하지 않고 비동기 재조회를 건다. 이번 호출에
         // 승격이 없으면 완료된 재조회 1건을 기존 업로드 경로로 승격한다(층 무관, 키 명시).
@@ -1304,7 +1340,7 @@ impl<'d> Hy41ExpertCache<'d> {
                 promo = None;
             }
         }
-        if promo.is_none() {
+        if self.promote_during_decode && promo.is_none() {
             while let Some((k, reg, ex)) = self.fetch.as_mut().and_then(|f| f.take()) {
                 if self.contains(k.0, k.1) || expert_bytes(ex) > self.max_slot_len {
                     if let Some(f) = self.fetch.as_ref() {
@@ -1427,7 +1463,9 @@ impl<'d> Hy41ExpertCache<'d> {
         self.stats.fast_cpu += n_fast;
 
         let compute = (|| {
-            let addrs = self.hits(b, m, &active, &bus, device_a8)?;
+            // CPU 합산과 잔차가 없으면 최종 버퍼에 직접 축약한다.
+            let direct = cold.is_empty() && b.residual.is_none();
+            let addrs = self.hits(b, m, &active, &bus, device_a8, direct)?;
             if serial {
                 self.st.synchronize().map_err(err)?;
             }
@@ -1538,12 +1576,14 @@ impl<'d> Hy41ExpertCache<'d> {
                     miss = self.miss.as_raw();
                 }
             }
-            self.launch(
-                Hy41MoeFinish,
-                [(m * 12) as u32, 1, 1],
-                128,
-                args![self.hit.as_raw(), miss, addrs.residual, self.y.as_raw()],
-            )?;
+            if !direct {
+                self.launch(
+                    Hy41MoeFinish,
+                    [(m * 12) as u32, 1, 1],
+                    128,
+                    args![self.hit.as_raw(), miss, addrs.residual, self.y.as_raw()],
+                )?;
+            }
             if y.is_some() {
                 self.y
                     .copy_to_host(&mut self.result.as_mut_slice()[..len], &self.st)
@@ -1791,6 +1831,9 @@ impl<'d> Hy41ExpertCache<'d> {
             std::collections::BTreeMap::new();
         for (g, gr) in groups.iter().enumerate() {
             for (i, (&id, &w)) in gr.ids.iter().zip(gr.weights).enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
                 let v = routes.entry(id as u16).or_default();
                 if v.last().map_or(true, |x| x.0 != g) {
                     v.push((g, [0f32; HY41_MAX_M]));

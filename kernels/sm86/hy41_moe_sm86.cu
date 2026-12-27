@@ -211,18 +211,24 @@ extern "C" __global__ void hy41_moe_finish_kernel(
 // 8레인이 한 행의 128-K 블록(128 B)을 병합 로드하고 한 번 읽은 가중치를 M토큰이 공유한다.
 // 블록 내 정수 내적은 정확하고 블록·청크 합산 순서가 M과 무관해 AR==Spec 비트 동일.
 // part[(m*S+s)*N + r] → fitq2_gemv_splitk_finish_kernel이 rows·unit·역회전을 적용한다.
-extern "C" __global__ void __launch_bounds__(256) hy41_plain8_gemv_partial_kernel(
+// 단일 토큰은 누산기 하나만 사용하고 내부 M 루프와 분기를 완전히 제거한다.
+template<int M, int Blocks = 0>
+__device__ __forceinline__ void plain8_partial(
     const uint4* w, const int8_t* a, const float* scales, const int* sums, float* part,
-    int n, int k, int m, int s_count) {
+    int n, int k, int m, int s_count, int s) {
     using hy41::u32;
     constexpr u32 flip = 0x80808080u;
     int t = threadIdx.x, sub = t & 7;
-    int r = blockIdx.x * 32 + (t >> 3), s = blockIdx.y;
+    int r = (blockIdx.x * blockDim.x + t) >> 3;
     int nb = k >> 7, per = (nb + s_count - 1) / s_count, b0 = s * per, b1 = min(nb, b0 + per);
+    if constexpr (Blocks > 0) {
+        b0 = s * Blocks;
+        b1 = b0 + Blocks;
+    }
     const uint4* row = w + size_t(r) * (k >> 4);
-    float v[16];
+    float v[M];
     #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = 0.f;
+    for (int i = 0; i < M; ++i) v[i] = 0.f;
     #pragma unroll 1
     for (int b = b0; b < b1; b += 4) {
         uint4 q[4];
@@ -234,8 +240,8 @@ extern "C" __global__ void __launch_bounds__(256) hy41_plain8_gemv_partial_kerne
             if (b + u >= b1) break;
             int bb = b + u;
             #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                if (i >= m) break;
+            for (int i = 0; i < M; ++i) {
+                if constexpr (M > 1) if (i >= m) break;
                 int4 x = reinterpret_cast<const int4*>(a + size_t(i) * k)[8 * bb + sub];
                 int dot = __dp4a(int(q[u].x ^ flip), x.x, 0);
                 dot = __dp4a(int(q[u].y ^ flip), x.y, dot);
@@ -252,7 +258,121 @@ extern "C" __global__ void __launch_bounds__(256) hy41_plain8_gemv_partial_kerne
     (void)sums;
     if (sub == 0) {
         #pragma unroll
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < M; ++i)
             if (i < m) part[(size_t(i) * s_count + s) * n + r] = v[i];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) hy41_plain8_gemv_partial_kernel(
+    const uint4* w, const int8_t* a, const float* scales, const int* sums, float* part,
+    int n, int k, int m, int s_count) {
+    plain8_partial<16>(w, a, scales, sums, part, n, k, m, s_count, blockIdx.y);
+}
+
+// M=1 전용으로 레지스터 점유를 분리한다. 같은 부호의 gate/up은 A8을 공유한다.
+extern "C" __global__ void __launch_bounds__(256) hy41_plain8_single_kernel(
+    const uint4* w, const uint4* up, const int8_t* a, const float* scales, float* part,
+    int n, int k, int splits) {
+    int s = blockIdx.y;
+    if (s >= splits) {
+        w = up;
+        part += n * splits;
+        s -= splits;
+    }
+    if (k == 512 * splits)
+        plain8_partial<1, 4>(w, a, scales, nullptr, part, n, k, 1, splits, s);
+    else
+        plain8_partial<1>(w, a, scales, nullptr, part, n, k, 1, splits, s);
+}
+
+namespace hy41 {
+// 워프 하나가 128행을 역회전한다. 같은 타일의 4개 행은 레지스터에서 변환한다.
+FQ2_INLINE float4 finish(const float4* part, const float4* rows, const u32* signs,
+                         int n4, int splits, int r) {
+    float4 x = {};
+    #pragma unroll 3
+    for (int s = 0; s < splits; ++s) {
+        float4 f = part[s * n4 + r];
+        x.x += f.x; x.y += f.y; x.z += f.z; x.w += f.w;
+    }
+    float4 w = rows[r];
+    // 기존 공유 메모리 저장 시점의 반올림을 유지한다. 첫 나비 연산과 FFMA 결합 금지.
+    x.x = __fmul_rn(x.x, w.x); x.y = __fmul_rn(x.y, w.y);
+    x.z = __fmul_rn(x.z, w.z); x.w = __fmul_rn(x.w, w.w);
+    pair(x.x,x.y); pair(x.z,x.w); pair(x.x,x.z); pair(x.y,x.w);
+    x.x = inverse(x.x, signs, 4*r);   x.y = inverse(x.y, signs, 4*r+1);
+    x.z = inverse(x.z, signs, 4*r+2); x.w = inverse(x.w, signs, 4*r+3);
+    return x;
+}
+} // namespace hy41
+
+// grid=(N/128), block=32. 두 투영이 들어오면 공유 전문가의 무제한 SwiGLU까지 완료한다.
+// M=1, splits=1 전용: 128행을 CTA 하나(256스레드=8워프)에서 계산 후 공유메모리로 바로 역회전(ws 왕복 0).
+extern "C" __global__ void __launch_bounds__(256) hy41_plain8_s1_fused_kernel(
+    const uint4* w, const int8_t* a, const float* scales,
+    const float4* rows, const uint32_t* signs, float4* out, int k) {
+    using hy41::u32;
+    constexpr u32 flip = 0x80808080u;
+    __shared__ float sm[128];
+    int t = threadIdx.x, sub = t & 7, row32 = t >> 3;
+    int nb = k >> 7;
+    int base_r = blockIdx.x * 128;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int r = base_r + p * 32 + row32;
+        const uint4* row = w + size_t(r) * (k >> 4);
+        float v = 0.f;
+        #pragma unroll 1
+        for (int b = 0; b < nb; b += 4) {
+            uint4 q[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u)
+                q[u] = b + u < nb ? __ldg(row + 8 * (b + u) + sub) : uint4{};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (b + u >= nb) break;
+                int bb = b + u;
+                int4 x = reinterpret_cast<const int4*>(a)[8 * bb + sub];
+                int dot = __dp4a(int(q[u].x ^ flip), x.x, 0);
+                dot = __dp4a(int(q[u].y ^ flip), x.y, dot);
+                dot = __dp4a(int(q[u].z ^ flip), x.z, dot);
+                dot = __dp4a(int(q[u].w ^ flip), x.w, dot);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                v = fmaf(scales[bb], float(dot), v);
+            }
+        }
+        if (sub == 0) sm[p * 32 + row32] = v;
+    }
+    __syncthreads();
+    if (t < 32) {
+        int r4 = blockIdx.x * 32 + t;
+        float4 x = reinterpret_cast<const float4*>(sm)[t];
+        float4 rw = rows[r4];
+        x.x = __fmul_rn(x.x, rw.x); x.y = __fmul_rn(x.y, rw.y);
+        x.z = __fmul_rn(x.z, rw.z); x.w = __fmul_rn(x.w, rw.w);
+        hy41::pair(x.x, x.y); hy41::pair(x.z, x.w);
+        hy41::pair(x.x, x.z); hy41::pair(x.y, x.w);
+        x.x = hy41::inverse(x.x, signs, 4 * r4);
+        x.y = hy41::inverse(x.y, signs, 4 * r4 + 1);
+        x.z = hy41::inverse(x.z, signs, 4 * r4 + 2);
+        x.w = hy41::inverse(x.w, signs, 4 * r4 + 3);
+        out[r4] = x;
+    }
+}
+
+extern "C" __global__ void hy41_plain8_finish_kernel(
+    const float4* part, const float4* rows, const uint32_t* signs,
+    const float4* up_rows, const uint32_t* up_signs, float4* out, int splits) {
+    int r = blockIdx.x * 32 + threadIdx.x, n4 = gridDim.x * 32;
+    float4 x = hy41::finish(part, rows, signs, n4, splits, r);
+    if (up_rows) {
+        float4 u = hy41::finish(part + splits*n4, up_rows, up_signs, n4, splits, r);
+        x.x = (x.x / (1.f + expf(-x.x))) * u.x;
+        x.y = (x.y / (1.f + expf(-x.y))) * u.y;
+        x.z = (x.z / (1.f + expf(-x.z))) * u.z;
+        x.w = (x.w / (1.f + expf(-x.w))) * u.w;
+    }
+    out[r] = x;
 }

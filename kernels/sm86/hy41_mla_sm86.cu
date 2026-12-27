@@ -7,71 +7,114 @@
 namespace {
 constexpr int D = 3072, F = 4 * D;
 
-// 한 행의 제곱합과 4/8개 내적에 같은 입력을 사용한다. block=1024(단일 CTA 지연 은닉 4배).
-template<int N>
-__device__ __forceinline__ void ihc(const float* streams, const float* fn,
-                                    const float* base, const float* scale,
-                                    float* out, float* post) {
-  __shared__ float red[N + 1][32], pre[4];
-  const int m = blockIdx.x, t = threadIdx.x, lane = t & 31;
-  streams += m * F;
-  float sum[N + 1] = {};
-#pragma unroll 4
-  for (int i = t; i < F; i += 1024) {
-    float x = streams[i];
-    sum[N] += x * x;
+// 입력은 CTA가 공유하고, 256레인별 누적과 8개 워프 합산 순서는 독립 RMSNorm과 같다.
+__device__ __forceinline__ float ihc_inv(const float* v) {
+  __shared__ float red[8];
+  int t = threadIdx.x;
+  __syncthreads();
+  if (t < 256) {
+    float ss = 0;
 #pragma unroll
-    for (int j = 0; j < N; ++j) sum[j] += x * fn[j * F + i];
-  }
-#pragma unroll
-  for (int j = 0; j <= N; ++j) {
-    float r = q4c_warp_sum(sum[j]);
-    if (!lane) red[j][t >> 5] = r;
+    for (int i = t; i < D; i += 256) ss += v[i] * v[i];
+    ss = q4c_warp_sum(ss);
+    if (!(t & 31)) red[t >> 5] = ss;
   }
   __syncthreads();
-  if (t < N) {
-    float dot = 0, ss = 0;
+  float total = 0;
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-      dot += red[t][i];
-      ss += red[N][i];
-    }
-    float mix = dot * rsqrtf(ss / F + 1e-5f);
+  for (int i = 0; i < 8; ++i) total += red[i];
+  return rsqrtf(total / D + 1e-5f);
+}
+} // namespace
+
+// grid=(N+1,M), block=1024. N개 내적과 제곱합을 서로 다른 SM으로 분산한다.
+// 원래의 스레드별 12개 값과 워프별 32개 부분합 순서를 유지한다.
+extern "C" __global__ void hy41_ihc_dot_kernel(
+    const float* streams, const float* fn, float* dots) {
+  int m = blockIdx.y, j = blockIdx.x, t = threadIdx.x;
+  const float* x = streams + m * F;
+  const float* w = j + 1 == gridDim.x ? x : fn + j * F;
+  float v = 0;
+#pragma unroll
+  for (int i = t; i < F; i += 1024) v += x[i] * w[i];
+  __shared__ float red[32];
+  v = q4c_warp_sum(v);
+  if (!(t & 31)) red[t >> 5] = v;
+  __syncthreads();
+  if (!t) {
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) sum += red[i];
+    dots[m * gridDim.x + j] = sum;
+  }
+}
+
+namespace {
+template<int N>
+__device__ __forceinline__ void ihc(const float* streams, const float* dots,
+                                    const float* base, const float* scale,
+                                    float* out, float* post, const void* norm, int bf) {
+  __shared__ float pre[4], collapsed[D];
+  int m = blockIdx.x, t = threadIdx.x;
+  streams += m * F;
+  dots += m * (N + 1);
+  if (t < N) {
+    float mix = dots[t] * rsqrtf(dots[N] / F + 1e-5f);
     float s = q4c_sigmoid(__fmul_rn(mix, scale[t / 4]) + base[t]);
     if (t < 4) pre[t] = s + 1e-6f;
     else post[m * 4 + t - 4] = 2.f * s + 1e-6f;
   }
   __syncthreads();
+#pragma unroll
   for (int d = t; d < D; d += 1024) {
     float y = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) y += __fmul_rn(pre[i], streams[i * D + d]);
-    out[m * D + d] = y;
+    collapsed[d] = y;
+  }
+  float inv = ihc_inv(collapsed);
+#pragma unroll
+  for (int d = t; d < D; d += 1024) {
+    float w = bf ? q4c_bf16((const uint16_t*)norm, d) : ((const float*)norm)[d];
+    out[m * D + d] = collapsed[d] * inv * w;
   }
 }
 } // namespace
 
-// grid=M, block=1024. streams[M,4,3072], fn[8,12288], base[8], scale[2].
+// grid=M, block=1024. streams[M,4,3072], dots[M,9], base[8], scale[2].
 extern "C" __global__ void hy41_ihc_pre_kernel(
-    const float* streams, const float* hc_fn, const float* hc_base, const float* hc_scale,
-    float* collapsed, float* post_w) {
-  ihc<8>(streams, hc_fn, hc_base, hc_scale, collapsed, post_w);
+    const float* streams, const float* dots, const float* hc_base, const float* hc_scale,
+    float* collapsed, float* post_w, const void* norm, int bf) {
+  ihc<8>(streams, dots, hc_base, hc_scale, collapsed, post_w, norm, bf);
 }
 
-// grid=(12,M), block=256. sub_out[M,3072], post_w[M,4].
+// grid=M, block=1024. 선택적 공유 전문가 합산 → RMSNorm → 4개 잔차 갱신.
 extern "C" __global__ void hy41_ihc_post_kernel(
-    float* streams, const float* sub_out, const float* post_w) {
-  int m = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-  float y = sub_out[m * D + d];
+    float* streams, const float* sub_out, const float* post_w,
+    const void* norm, int bf, const float* shared) {
+  __shared__ float v[D];
+  int m = blockIdx.x, t = threadIdx.x;
 #pragma unroll
-  for (int i = 0; i < 4; ++i)
-    streams[m * F + i * D + d] += __fmul_rn(post_w[4 * m + i], y);
+  for (int d = t; d < D; d += 1024) {
+    int idx = m * D + d;
+    v[d] = shared ? sub_out[idx] + shared[idx] : sub_out[idx];
+  }
+  float inv = ihc_inv(v);
+#pragma unroll
+  for (int d = t; d < D; d += 1024) {
+    float w = bf ? q4c_bf16((const uint16_t*)norm, d) : ((const float*)norm)[d];
+    float y = v[d] * inv * w;
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+      streams[m * F + h * D + d] += __fmul_rn(post_w[4 * m + h], y);
+  }
 }
 
-// grid=M, block=1024. fn[4,12288], base[4], scale[1].
+// grid=M, block=1024. dots[M,5], base[4], scale[1].
 extern "C" __global__ void hy41_ihc_head_collapse_kernel(
-    const float* streams, const float* fn, const float* base, const float* scale, float* out) {
-  ihc<4>(streams, fn, base, scale, out, nullptr);
+    const float* streams, const float* dots, const float* base, const float* scale,
+    float* out, const void* norm, int bf) {
+  ihc<4>(streams, dots, base, scale, out, nullptr, norm, bf);
 }
 
 // grid=M, block=256. x와 out은 같은 주소도 허용한다.
@@ -219,7 +262,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const int cg = t & 63, rg = t >> 6;
     const uint4* bv = reinterpret_cast<const uint4*>(b16);
     float acc[8] = {};
-#pragma unroll 8
+#pragma unroll 16
     for (int d = rg * 48; d < rg * 48 + 48; ++d) {
       uint4 w = __ldg(bv + d * 64 + cg);
       float qd = q[d];
@@ -299,7 +342,14 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     weighted[t + 256] = v1;
   }
   __syncthreads();
-#pragma unroll 4
+  // 각 레인이 재사용할 가중합 16개를 레지스터에 올린다.
+  float4 vals[4];
+  if (kvb_bf16) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      vals[j] = reinterpret_cast<const float4*>(weighted)[(j / 2) * 64 + 2 * lane + j % 2];
+  }
+#pragma unroll 16
   for (int d = warp; d < 256; d += 8) {
     float y = 0;
     if (kvb_bf16) {
@@ -307,8 +357,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
 #pragma unroll
       for (int p = 0; p < 2; ++p) {
         uint4 w = __ldg(row + p * 32 + lane);
-        const float4* wv = reinterpret_cast<const float4*>(weighted + p * 256 + lane * 8);
-        float4 lo = wv[0], hi = wv[1];
+        float4 lo = vals[2 * p], hi = vals[2 * p + 1];
         y = fmaf(lo.x, __uint_as_float(w.x << 16), y);
         y = fmaf(lo.y, __uint_as_float(w.x & 0xffff0000u), y);
         y = fmaf(lo.z, __uint_as_float(w.y << 16), y);
