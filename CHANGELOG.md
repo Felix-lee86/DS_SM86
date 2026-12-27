@@ -8,6 +8,12 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.0.1] - 2026-12-27 (패치 업데이트 — FITQ 2.0 드래프터 `plain8` 폴백 고속화 · 비전 로그 명확화)
+
+### 수정 (Fixed)
+- **FITQ 2.0 드래프터 `plain8` 폴백 고속화 (`crates/ds-cuda/src/muse_gpu_exec.rs` `fitq_linear_from_bf16`)**: `DS_DRAFT_SVD_HEAD=0`·`lmhead_svd512.bin` 미적재·`topkp=true` 폴백 경로에서 느린 `fitq2_mma_s8_b128_kernel` (`7.33 ms`) 대신 고속 `fitq2_plain8_lmhead_m16_kernel` (`1.58 ms`, `scale=1.0, softcap=0.0`)을 직결해 `round_ms` `+6.6 ms` 회귀를 제거했습니다 (`POSTMORTEM.md` C13).
+- **비전 부팅 로그 문구 명확화 (`crates/ds-models/src/engine.rs`)**: 이미지 패치 상한 로그의 `max_tokens 1024→863`을 `vision_image_tokens 1024→863 (이미지 패치 상한, 텍스트 출력 max_tokens와 무관)`으로 변경해 텍스트 생성 출력 상한과의 오해 소지를 제거했습니다.
+
 ## [3.0.0] - 2026-12-27 (메이저 업데이트 — FITQ 2.0 16종 통합 엔진 · Muse 3.8bpw 7/7 ALL PASS · Qwen4 3.75/1.75bpw)
 
 ### 추가 (Added)

@@ -1444,7 +1444,7 @@ impl InferenceEngine {
         if !sp.low_vram() {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, false);
             eprintln!(
-                "[vision] 활성화 {} B → 수용 상한 {fit} 토큰, max_tokens {}→{}",
+                "[vision] 활성화 {} B → 이미지 수용 상한 {fit} 패치, vision_image_tokens {}→{} (텍스트 출력 max_tokens와 무관)",
                 sp.act_bytes, max_tokens, max_tokens.min(fit.max(1))
             );
             max_tokens = max_tokens.min(fit.max(1));
@@ -1453,7 +1453,7 @@ impl InferenceEngine {
             let fit = ds_cuda::vision::vision_max_out_tokens_for(sp.act_bytes, true);
             let cap = fit.min(VISION_LOW_VRAM_MAX_TOKENS).max(1);
             eprintln!(
-                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, max_tokens {}→{} (가용 상한 {fit})",
+                "[vision] 저-VRAM 단일 슬롯 스트리밍: 가중치 {} B + 활성화 {} B, vision_image_tokens {}→{} (이미지 패치 상한 {fit}, 텍스트 출력 max_tokens와 무관)",
                 sp.w_bytes, sp.act_bytes, max_tokens, max_tokens.min(cap)
             );
             max_tokens = max_tokens.min(cap);

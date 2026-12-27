@@ -10242,6 +10242,25 @@ impl<'a> DflashGpuState<'a> {
                     v2.rot_in,
                 )
                 .map_err(MuseExecError::InvalidConfig)?;
+            if v2.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8
+                && v2.rot_out == 1
+                && (v2.k & 127) == 0
+                && (v2.n & 127) == 0
+                && rows <= 16
+            {
+                return fitq2
+                    .plain8_lmhead_m16(
+                        &session.stream,
+                        &v2,
+                        a,
+                        v2_scale,
+                        out,
+                        rows as u32,
+                        1.0,
+                        0.0,
+                    )
+                    .map_err(MuseExecError::InvalidConfig);
+            }
             return fitq2
                 .linear_f32(&session.stream, &v2, a, v2_scale, v2_sum, out, rows as u32)
                 .map_err(MuseExecError::InvalidConfig);
