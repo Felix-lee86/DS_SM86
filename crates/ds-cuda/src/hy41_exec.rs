@@ -1458,6 +1458,16 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         if opened.len() != 23 {
             return Err(format!("Hy41 E2E 샤드 23개 필요, 실제 {}개", opened.len()));
         }
+        // 전문가 mmap(MADV_RANDOM)은 첫 접근이 4KB마다 폴트 → 로드 시 페이지 테이블을 선채움(`HY41_PREFAULT=0`이면 끔).
+        if std::env::var("HY41_PREFAULT").ok().as_deref() != Some("0") {
+            let t = Instant::now();
+            let bytes = pack.populate_read();
+            eprintln!(
+                "[hy41] prefault: {:.1} GiB {:.2}s",
+                bytes as f64 / 1073741824.0,
+                t.elapsed().as_secs_f64()
+            );
+        }
         let index = Hy41HostExpertIndex::from_manifest(pack.manifest())?;
         if index.layers().len() != HY41_NUM_LAYERS - 1 {
             return Err(format!(
@@ -1731,6 +1741,18 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 적용 중인 Cache-Aware Routing δ.
     pub fn cache_bias(&self) -> f32 {
         self.cache_bias
+    }
+    /// 현재 동적 PCIe 분배율.
+    pub fn bus_share(&self) -> f32 {
+        self.cache.bus_share()
+    }
+    /// 3-Way(PCIe Scratch) 활성 여부.
+    pub fn three_way(&self) -> bool {
+        self.cache.three_way()
+    }
+    /// 전문가 캐시 누적 통계(미스 경로 계측 포함).
+    pub fn cache_stats(&self) -> &crate::hy41_expert_cache::CacheStats {
+        &self.cache.stats
     }
     /// GPU 상주(공개) 전문가 수.
     pub fn resident_experts(&self) -> usize {
@@ -2881,6 +2903,7 @@ dump('l2',sub(h,2,True))
             e2e.resident_experts()
         );
         let (mut all_ms, mut all_n, mut all_h, mut all_m) = (0f64, 0usize, 0u64, 0u64);
+        let mut prof = [0u64; 18];
         for (tag, text) in prompts {
             let rendered = ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(text)], &[], &opts)
                 .map_err(|e| format!("채팅 템플릿 실패: {e}"))?;
@@ -2890,6 +2913,7 @@ dump('l2',sub(h,2,True))
             let mut next = argmax_row(&logits, 0);
             let mut out = vec![next];
             let prev = e2e.profile_snapshot();
+            let cs0 = e2e.cache_stats().prof();
             let (mut ms, mut n) = (0f64, 0usize);
             while out.len() < gen && next != EOS {
                 let t = Instant::now();
@@ -2900,6 +2924,9 @@ dump('l2',sub(h,2,True))
                 out.push(next);
             }
             let d = e2e.profile_snapshot().delta(&prev);
+            for (a, (now, before)) in prof.iter_mut().zip(e2e.cache_stats().prof().iter().zip(cs0)) {
+                *a += now - before;
+            }
             let txt = tok.decode(&out, true).unwrap_or_default();
             eprintln!(
                 "HY41_GATE_PROMPT tag={tag} prompt_tok={} gen={} ms_tok={:.2} tok_s={:.2} hit_pct={:.2} prom={} text={:?}",
@@ -2915,6 +2942,35 @@ dump('l2',sub(h,2,True))
             all_n += n;
             all_h += d.gpu_hits;
             all_m += d.cpu_misses;
+        }
+        {
+            // 토큰당 미스 경로 분해(ms/tok): 풀 wall·busy 평균 활성 스레드·승격 동기화/복사·페이지폴트.
+            let n = all_n.max(1) as f64;
+            let ms = |v: u64| v as f64 / 1e6 / n;
+            let [miss, prom, res, pool, busy, bar, wake, adm, adm_sync, adm_copy, minf, majf, ml, mb, bus, cpu, early, late] =
+                prof;
+            eprintln!(
+                "HY41_GATE_MISSPROF miss_tok={:.1} prom_tok={:.1} miss_layers_tok={:.1} resolve_ms={:.2} pool_ms={:.2} busy_thr_avg={:.2} barrier_ms_thr={:.3} wake_ms={:.3} admit_ms={:.2} admit_sync_ms={:.2} admit_copy_ms={:.2} minflt_tok={:.0} majflt_tok={:.1} miss_gbps={:.2} us_per_miss={:.1} bus_tok={:.1} cpu_tok={:.1} fetch_early={early} fetch_late={late} bus_share={:.3} three_way={}",
+                miss as f64 / n,
+                prom as f64 / n,
+                ml as f64 / n,
+                ms(res),
+                ms(pool),
+                busy as f64 / pool.max(1) as f64,
+                ms(bar) / 12.0,
+                ms(wake),
+                ms(adm),
+                ms(adm_sync),
+                ms(adm_copy),
+                minf as f64 / n,
+                majf as f64 / n,
+                mb as f64 / pool.max(1) as f64,
+                pool as f64 / 1e3 / miss.max(1) as f64,
+                bus as f64 / n,
+                cpu as f64 / n,
+                e2e.bus_share(),
+                e2e.three_way()
+            );
         }
         let (free2, _) = driver.mem_get_info().map_err(err)?;
         eprintln!(

@@ -305,6 +305,23 @@ pub struct ColdBatchRequest<'a> {
     pub y_out: &'a mut [f32],
 }
 
+/// 풀 워커가 계산보다 먼저 처리하는 호스트 복사 조각(mmap → Pinned 스테이징).
+///
+/// PCIe Scratch 스트리밍·승격 업로드용. `group`별 남은 조각 수가 0이 되면
+/// 메인 스레드가 해당 그룹의 H2D를 즉시 발행한다(전문가 단위 파이프라인).
+#[derive(Clone, Copy, Debug)]
+pub struct CopyTask {
+    pub src: *const u8,
+    pub dst: *mut u8,
+    pub len: usize,
+    pub group: usize,
+}
+unsafe impl Send for CopyTask {}
+unsafe impl Sync for CopyTask {}
+
+/// 복사 그룹 최대 수(Scratch 슬롯 + 승격 업로드 1).
+pub const HY41_MAX_COPY_GROUPS: usize = 33;
+
 /// 풀 실행 1회 통계.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hy41PoolStats {
@@ -316,6 +333,10 @@ pub struct Hy41PoolStats {
     pub n_threads: usize,
     /// 처리한 전문가 수.
     pub n_experts: usize,
+    /// 워커 스레드 실작업(깨어남~완료) 누적 ns(합/wall = 평균 활성 스레드 수).
+    pub busy_ns: u64,
+    /// 행-분할 Stage1→2 배리어 스핀 누적 ns(전 스레드 합).
+    pub barrier_ns: u64,
 }
 
 /// GPU Pinned Doorbell 공유 슬롯 레이아웃(64B 정렬, 128B).
@@ -465,6 +486,8 @@ struct JobDesc {
     a_dn: *mut i8,
     sc_dn: *mut f32,
     sum_dn: *mut i32,
+    copies: *const CopyTask,
+    n_copies: usize,
     submit_instant: Instant,
     first_wake: AtomicU32,
     wake_ns: AtomicU64,
@@ -482,6 +505,10 @@ struct Shared {
     stage1_done: AtomicUsize,
     stage2_next: AtomicUsize,
     threads_done: AtomicUsize,
+    copy_next: AtomicUsize,
+    group_left: [AtomicUsize; HY41_MAX_COPY_GROUPS],
+    busy_ns: AtomicU64,
+    barrier_ns: AtomicU64,
     parked: AtomicUsize,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
@@ -581,6 +608,10 @@ impl<'d> Hy41CpuExpertPool<'d> {
             stage1_done: AtomicUsize::new(0),
             stage2_next: AtomicUsize::new(0),
             threads_done: AtomicUsize::new(0),
+            copy_next: AtomicUsize::new(0),
+            group_left: std::array::from_fn(|_| AtomicUsize::new(0)),
+            busy_ns: AtomicU64::new(0),
+            barrier_ns: AtomicU64::new(0),
             parked: AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -630,7 +661,25 @@ impl<'d> Hy41CpuExpertPool<'d> {
         layer: u32,
         req: &mut ColdBatchRequest<'_>,
     ) -> Result<Hy41PoolStats, String> {
+        self.run_layer_with(layer, req, &[], |_| {})
+    }
+
+    /// `run_layer` + 복사 태스크. 워커는 `copies`를 계산보다 먼저 처리하고, 메인 스레드는
+    /// 완료 대기 스핀 중 `poll(group_done)`을 반복 호출한다(`group_done(g)` = 그룹 g 복사 완료).
+    /// 풀 반환 전 `poll`을 마지막으로 한 번 더 호출하므로 모든 그룹 완료가 관측된다.
+    /// # Safety
+    /// 전문가 포인터와 복사 `src/dst`는 반환까지 유효해야 하고 `dst` 구간은 서로 겹치지 않아야 한다.
+    pub(crate) unsafe fn run_layer_with(
+        &mut self,
+        layer: u32,
+        req: &mut ColdBatchRequest<'_>,
+        copies: &[CopyTask],
+        mut poll: impl FnMut(&dyn Fn(usize) -> bool),
+    ) -> Result<Hy41PoolStats, String> {
         let m = req.m_tokens;
+        if copies.iter().any(|c| c.group >= HY41_MAX_COPY_GROUPS) {
+            return Err("run_layer_with: 복사 그룹 범위 초과".into());
+        }
         if !(1..=HY41_MAX_M).contains(&m) {
             return Err(format!("run_batch: m_tokens {m} 범위 초과(1..=16)"));
         }
@@ -667,13 +716,15 @@ impl<'d> Hy41CpuExpertPool<'d> {
                 ));
             }
         }
-        if req.experts.is_empty() {
+        if req.experts.is_empty() && copies.is_empty() {
             req.y_out.fill(0.0);
             return Ok(Hy41PoolStats {
                 wall_ns: 0,
                 wakeup_ns: 0,
                 n_threads: self.shared.n_threads,
                 n_experts: 0,
+                busy_ns: 0,
+                barrier_ns: 0,
             });
         }
 
@@ -683,11 +734,20 @@ impl<'d> Hy41CpuExpertPool<'d> {
         self.shared.stage1_done.store(0, Ordering::SeqCst);
         self.shared.stage2_next.store(0, Ordering::SeqCst);
         self.shared.threads_done.store(0, Ordering::SeqCst);
+        self.shared.busy_ns.store(0, Ordering::SeqCst);
+        self.shared.barrier_ns.store(0, Ordering::SeqCst);
+        self.shared.copy_next.store(0, Ordering::SeqCst);
+        for g in &self.shared.group_left {
+            g.store(0, Ordering::Relaxed);
+        }
+        for c in copies {
+            self.shared.group_left[c.group].fetch_add(1, Ordering::Relaxed);
+        }
 
         let len = m * HY41_INTER;
         let n_exp = req.experts.len();
         let split_mode = row_split_enabled() && self.shared.n_threads > 1 && n_exp < self.shared.n_threads;
-        self.partial.resize(len * n_exp, 0.0);
+        self.partial.resize((len * n_exp).max(1), 0.0);
         if split_mode {
             let need_a = len * n_exp;
             let need_b = m * HY41_A8_BLOCKS * n_exp;
@@ -714,6 +774,8 @@ impl<'d> Hy41CpuExpertPool<'d> {
             a_dn: self.stage_a_dn.as_mut_ptr(),
             sc_dn: self.stage_sc_dn.as_mut_ptr(),
             sum_dn: self.stage_sum_dn.as_mut_ptr(),
+            copies: copies.as_ptr(),
+            n_copies: copies.len(),
             submit_instant: Instant::now(),
             first_wake: AtomicU32::new(0),
             wake_ns: AtomicU64::new(0),
@@ -741,8 +803,11 @@ impl<'d> Hy41CpuExpertPool<'d> {
             self.shared.wake_cv.notify_all();
         }
 
+        let shared = Arc::clone(&self.shared);
+        let group_done = |g: usize| shared.group_left[g].load(Ordering::Acquire) == 0;
         let mut spins: u64 = 0;
         while self.shared.threads_done.load(Ordering::Acquire) != self.shared.n_threads {
+            poll(&group_done);
             if spins < 2_000_000 {
                 spins += 1;
                 std::hint::spin_loop();
@@ -750,6 +815,7 @@ impl<'d> Hy41CpuExpertPool<'d> {
                 thread::yield_now();
             }
         }
+        poll(&group_done);
         // fetch_add로 고른 워커 번호와 무관하게 항상 동일한 순서로 더한다.
         req.y_out.fill(0.);
         for (ex, part) in req.experts.iter().zip(self.partial.chunks_exact(len)) {
@@ -774,6 +840,8 @@ impl<'d> Hy41CpuExpertPool<'d> {
             wakeup_ns,
             n_threads: self.shared.n_threads,
             n_experts: req.experts.len(),
+            busy_ns: self.shared.busy_ns.load(Ordering::Relaxed),
+            barrier_ns: self.shared.barrier_ns.load(Ordering::Relaxed),
         })
     }
 }
@@ -846,6 +914,7 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
             continue;
         }
         let job = unsafe { &*job_ptr };
+        let t_busy = Instant::now();
         if job
             .first_wake
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -853,6 +922,16 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
         {
             let ns = job.submit_instant.elapsed().as_nanos() as u64;
             job.wake_ns.store(ns, Ordering::Relaxed);
+        }
+        // PCIe Scratch/승격 스테이징 복사를 계산보다 먼저 처리해 H2D가 일찍 시작되게 한다.
+        loop {
+            let t = shared.copy_next.fetch_add(1, Ordering::AcqRel);
+            if t >= job.n_copies {
+                break;
+            }
+            let c = unsafe { *job.copies.add(t) };
+            unsafe { std::ptr::copy_nonoverlapping(c.src, c.dst, c.len) };
+            shared.group_left[c.group].fetch_sub(1, Ordering::Release);
         }
 
         if job.split_mode {
@@ -925,9 +1004,13 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
                 }
             }
             shared.stage1_done.fetch_add(1, Ordering::AcqRel);
+            let t_bar = Instant::now();
             while shared.stage1_done.load(Ordering::Acquire) != shared.n_threads {
                 std::hint::spin_loop();
             }
+            shared
+                .barrier_ns
+                .fetch_add(t_bar.elapsed().as_nanos() as u64, Ordering::Relaxed);
             loop {
                 let t = shared.stage2_next.fetch_add(1, Ordering::AcqRel);
                 if t >= total_blks {
@@ -1059,6 +1142,9 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
                 }
             }
         }
+        shared
+            .busy_ns
+            .fetch_add(t_busy.elapsed().as_nanos() as u64, Ordering::Relaxed);
         shared.threads_done.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -1238,5 +1324,185 @@ mod tests {
         for (i, (a, b)) in y_ref.iter().zip(&y_pool).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at {i}: {a} vs {b}");
         }
+    }
+
+    /// 랜덤 혼합 코덱 전문가 n개(소유 버퍼 + 잡) 생성.
+    #[allow(clippy::type_complexity)]
+    fn make_jobs(
+        n: usize,
+        m: usize,
+        next_u32: &mut dyn FnMut() -> u32,
+    ) -> (Vec<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<u32>, Vec<u32>, Vec<u32>)>, Vec<ColdExpertJob>) {
+        let wpt = [4usize, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 64];
+        let codes = [5u32, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut bufs = Vec::new();
+        for _ in 0..n {
+            let cid = codes[(next_u32() as usize) % codes.len()];
+            let gu_w = (HY41_INTER / 16) * (HY41_HIDDEN / 16) * wpt[cid as usize];
+            let dn_w = (HY41_INTER / 16) * (HY41_INTER / 16) * wpt[cid as usize];
+            bufs.push((
+                (0..gu_w).map(|_| next_u32()).collect::<Vec<u32>>(),
+                (0..dn_w).map(|_| next_u32()).collect::<Vec<u32>>(),
+                (0..HY41_HIDDEN).map(|i| 0.01 + (i % 7) as f32 * 0.002).collect::<Vec<f32>>(),
+                (0..HY41_INTER).map(|i| 0.02 + (i % 5) as f32 * 0.003).collect::<Vec<f32>>(),
+                (0..HY41_HIDDEN / 32).map(|_| next_u32()).collect::<Vec<u32>>(),
+                (0..HY41_INTER / 32).map(|_| next_u32()).collect::<Vec<u32>>(),
+                (0..HY41_INTER / 32).map(|_| next_u32()).collect::<Vec<u32>>(),
+            ));
+            let _ = cid;
+        }
+        let mut jobs = Vec::new();
+        for (ei, (gu_s, dn_s, gu_r, dn_r, gu_os, dn_os, dn_is)) in bufs.iter().enumerate() {
+            let cid = [5u32, 6, 7, 8, 9, 10, 11, 12, 13]
+                .into_iter()
+                .find(|&c| gu_s.len() == (HY41_INTER / 16) * (HY41_HIDDEN / 16) * wpt[c as usize])
+                .unwrap();
+            let gu = Hy41Avx2Tensor::new(
+                cid,
+                HY41_HIDDEN as u32,
+                HY41_INTER as u32,
+                0.125,
+                gu_s.as_ptr().cast(),
+                gu_r.as_ptr(),
+                gu_os.as_ptr(),
+                std::ptr::null(),
+            );
+            let dn = Hy41Avx2Tensor::new(
+                cid,
+                HY41_INTER as u32,
+                HY41_INTER as u32,
+                0.125,
+                dn_s.as_ptr().cast(),
+                dn_r.as_ptr(),
+                dn_os.as_ptr(),
+                dn_is.as_ptr(),
+            );
+            // 토큰 일부 비활성(희소 압축 경로)과 전체 활성을 섞는다.
+            let w: Vec<f32> = (0..m)
+                .map(|t| if m > 1 && (t + ei) % 3 == 1 { 0.0 } else { 0.05 + 0.01 * (t + ei) as f32 })
+                .collect();
+            jobs.push(ColdExpertJob::new(gu, dn).with_weights(&w));
+        }
+        (bufs, jobs)
+    }
+
+    /// 게이트: 단일 스레드 기준 vs 12스레드 풀(행 분할 n<12 / 전문가 단위) 비트 일치.
+    /// Miss 1, 2, 4, 6, 11 × M 1, 4, 8.
+    #[test]
+    fn row_split_matrix_bit_exact() {
+        if !avx2_available() {
+            return;
+        }
+        let mut rng: u64 = 0x1234_5678_9abc_def1;
+        let mut next_u32 = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let mut pool = Hy41CpuExpertPool::with_threads(12).unwrap();
+        for &m in &[1usize, 4, 8] {
+            let mut x = vec![0i8; m * HY41_INTER];
+            for v in &mut x {
+                *v = ((next_u32() % 251) as i32 - 125) as i8;
+            }
+            let mut sc = vec![0f32; m * HY41_A8_BLOCKS];
+            let mut sm = vec![0i32; m * HY41_A8_BLOCKS];
+            for t in 0..m {
+                for b in 0..HY41_A8_BLOCKS {
+                    sc[t * HY41_A8_BLOCKS + b] = 0.01 + 0.001 * ((t + b) % 9) as f32;
+                    let base = t * HY41_INTER + b * 128;
+                    sm[t * HY41_A8_BLOCKS + b] = x[base..base + 128].iter().map(|&v| v as i32).sum();
+                }
+            }
+            for &n in &[1usize, 2, 4, 6, 11] {
+                let (_bufs, jobs) = make_jobs(n, m, &mut next_u32);
+                let mut y_ref = vec![0f32; m * HY41_INTER];
+                let mut y_one = vec![0f32; m * HY41_INTER];
+                let mut scratch = vec![0u8; scratch_bytes(m)];
+                for job in &jobs {
+                    unsafe {
+                        run_expert_batch(
+                            &job.gate_up, &job.down, &x, &sc, &sm, m, &job.router_w, &mut y_one,
+                            &mut scratch,
+                        )
+                    }
+                    .unwrap();
+                    for t in 0..m {
+                        if job.router_w[t] == 0.0 {
+                            continue;
+                        }
+                        let r = t * HY41_INTER..(t + 1) * HY41_INTER;
+                        for (d, s) in y_ref[r.clone()].iter_mut().zip(&y_one[r]) {
+                            *d += *s;
+                        }
+                    }
+                }
+                let mut y_pool = vec![0f32; m * HY41_INTER];
+                let mut req = ColdBatchRequest {
+                    m_tokens: m,
+                    experts: &jobs,
+                    x_i8: &x,
+                    scale_a: &sc,
+                    sum_a: &sm,
+                    y_out: &mut y_pool,
+                };
+                unsafe { pool.run_batch(&mut req) }.unwrap();
+                let bad = y_ref
+                    .iter()
+                    .zip(&y_pool)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(bad, 0, "n={n} m={m}: 비트 불일치 {bad}개");
+            }
+        }
+    }
+
+    /// 복사 태스크는 계산 전 처리되고, 그룹 완료가 poll로 관측되며, 결과 계산과 공존한다.
+    #[test]
+    fn copy_tasks_complete_and_poll() {
+        let mut pool = match Hy41CpuExpertPool::with_threads(4) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let src: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        let mut copies = Vec::new();
+        let chunk = 256 * 1024;
+        let mut off = 0;
+        while off < src.len() {
+            let n = (src.len() - off).min(chunk);
+            copies.push(CopyTask {
+                src: unsafe { src.as_ptr().add(off) },
+                dst: unsafe { dst.as_mut_ptr().add(off) },
+                len: n,
+                group: (off / chunk) % 3,
+            });
+            off += n;
+        }
+        let x = [0i8; HY41_INTER];
+        let sc = [0.0f32; HY41_A8_BLOCKS];
+        let sm = [0i32; HY41_A8_BLOCKS];
+        let mut y = [1.0f32; HY41_INTER];
+        let mut req = ColdBatchRequest {
+            m_tokens: 1,
+            experts: &[],
+            x_i8: &x,
+            scale_a: &sc,
+            sum_a: &sm,
+            y_out: &mut y,
+        };
+        let mut seen = [false; 3];
+        unsafe {
+            pool.run_layer_with(0, &mut req, &copies, |done| {
+                for (g, s) in seen.iter_mut().enumerate() {
+                    *s |= done(g);
+                }
+            })
+        }
+        .unwrap();
+        assert!(seen.iter().all(|&s| s), "그룹 완료 미관측");
+        assert_eq!(src, dst);
+        assert!(y.iter().all(|v| *v == 0.0));
     }
 }

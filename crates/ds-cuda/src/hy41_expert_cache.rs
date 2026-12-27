@@ -7,6 +7,7 @@ use crate::driver::{CudaDriver, CudaEvent, CudaModule, CudaStream, DeviceBuf, Pi
 use crate::hy41_cpu_avx2::*;
 use crate::hy41_weights::Hy41ResolvedProj;
 use std::collections::HashMap;
+use std::time::Instant;
 use std::ffi::c_void;
 use std::mem::size_of_val;
 
@@ -202,11 +203,70 @@ impl Lru {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub promotions: u64,
+    /// 미스 경로 계측(ns): 해석/검증, CPU 풀 wall, 워커 busy 합, 배리어 합, 첫 깨어남.
+    pub resolve_ns: u64,
+    pub pool_ns: u64,
+    pub pool_busy_ns: u64,
+    pub pool_barrier_ns: u64,
+    pub pool_wake_ns: u64,
+    /// 승격 계측(ns): 전체, 동기화(flush+컴퓨트 스트림), 핀 업로드 memcpy.
+    pub admit_ns: u64,
+    pub admit_sync_ns: u64,
+    pub admit_copy_ns: u64,
+    /// 풀 실행 중 프로세스 페이지폴트(minor/major).
+    pub pool_minflt: u64,
+    pub pool_majflt: u64,
+    /// 미스가 있었던 층 수, CPU가 처리한 전문가 스트림 바이트.
+    pub miss_layers: u64,
+    pub miss_bytes: u64,
+    /// 3-Way 분배: PCIe Scratch / CPU 처리 전문가 수, CPU 완료 시 PCIe 완료(early)/미완(late) 층 수.
+    pub bus_experts: u64,
+    pub cpu_experts: u64,
+    pub fetch_early: u64,
+    pub fetch_late: u64,
+}
+
+impl CacheStats {
+    /// 미스 경로 계측 필드 묶음(진단 출력/델타 계산용).
+    pub fn prof(&self) -> [u64; 18] {
+        [
+            self.misses,
+            self.promotions,
+            self.resolve_ns,
+            self.pool_ns,
+            self.pool_busy_ns,
+            self.pool_barrier_ns,
+            self.pool_wake_ns,
+            self.admit_ns,
+            self.admit_sync_ns,
+            self.admit_copy_ns,
+            self.pool_minflt,
+            self.pool_majflt,
+            self.miss_layers,
+            self.miss_bytes,
+            self.bus_experts,
+            self.cpu_experts,
+            self.fetch_early,
+            self.fetch_late,
+        ]
+    }
+}
+
+/// 프로세스 누적 (minor, major) 페이지폴트.
+fn faults() -> (u64, u64) {
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut i64) -> i32;
+    }
+    let mut r = [0i64; 18];
+    if unsafe { getrusage(0, r.as_mut_ptr()) } != 0 {
+        return (0, 0);
+    }
+    (r[8] as u64, r[9] as u64)
 }
 
 /// 한 층의 Top-16과 층 공용 sign_in + FWHT128 적용을 마친 A8 입력.
@@ -239,6 +299,7 @@ impl RoutedBatch<'_> {
 }
 
 // 연속한 투영별 6열 다음에 [활성 수,M] 가중치가 온다.
+#[derive(Default)]
 struct ActiveExpertTable {
     gate: [Vec<u64>; 6],
     down: [Vec<u64>; 6],
@@ -257,6 +318,142 @@ macro_rules! args{
     ($($x:expr),* $(,)?)=>{&mut [$( &$x as *const _ as *mut c_void ),*]}
 }
 
+/// 미스 전문가 1개(3-Way 분배 입력).
+struct MissExpert<'a> {
+    id: u16,
+    ex: Expert<'a>,
+    w: [f32; HY41_MAX_M],
+    /// 이 전문가를 공유하는 활성 토큰 수.
+    nt: u32,
+    bytes: usize,
+    cnt: u32,
+}
+
+/// 슬롯 1개 배치: gate/down 테이블 열 + (원본 파트, 슬롯 내 오프셋) 8개 + 총 길이.
+struct SlotLayout<'e> {
+    gate: [u64; 6],
+    down: [u64; 6],
+    parts: [(&'e [u8], usize); 8],
+    len: usize,
+}
+
+/// 한 층 MoE 장치 주소(Hit 테이블 h개 + Scratch 테이블 s개, 가중치 [h+s][M]).
+struct MoeAddrs {
+    hit_tab: u64,
+    bus_tab: u64,
+    weights: u64,
+    x: u64,
+    sc: u64,
+    su: u64,
+    gu: u64,
+    mid: u64,
+    down: u64,
+    hit: u64,
+    m: u32,
+    h: u32,
+    s: u32,
+    residual: u64,
+}
+
+/// 동적 `bus_share` 상한.
+const BUS_SHARE_MAX: f32 = 0.85;
+/// 스테이징 복사 조각 크기(워커 간 균등 분배·그룹 완료 지연 최소화).
+const COPY_CHUNK: usize = 256 * 1024;
+
+/// 층당 미스 `m`개 중 PCIe Scratch로 보낼 개수(`round(m × share)`).
+fn adaptive_bus_count(m: usize, share: f32) -> usize {
+    ((m as f32) * share.clamp(0.0, BUS_SHARE_MAX)).round() as usize
+}
+
+/// 슬롯 배치의 각 파트를 `dst_base + 오프셋`으로 옮기는 복사 조각을 추가한다.
+fn push_copies(out: &mut Vec<CopyTask>, lay: &SlotLayout<'_>, dst_base: *mut u8, group: usize) {
+    for &(src, off) in &lay.parts {
+        let mut done = 0usize;
+        while done < src.len() {
+            let n = (src.len() - done).min(COPY_CHUNK);
+            out.push(CopyTask {
+                src: unsafe { src.as_ptr().add(done) },
+                dst: unsafe { dst_base.add(off + done) },
+                len: n,
+                group,
+            });
+            done += n;
+        }
+    }
+}
+
+fn launch_on(
+    module: &CudaModule<'_>,
+    st: &CudaStream<'_>,
+    id: KernelId,
+    grid: [u32; 3],
+    threads: u32,
+    p: &mut [*mut c_void],
+) -> Result<()> {
+    let f = module.function(id.symbol()).map_err(err)?;
+    unsafe { f.launch_raw(grid, [threads, 1, 1], 0, st, p.as_mut_ptr(), std::ptr::null_mut()) }
+        .map_err(err)
+}
+
+/// 테이블 `tab`의 전문가 `count`개를 [Hit|Scratch] 통합 버퍼의 `off`번째 위치부터 실행한다
+/// (gate_up → mid → down). `off=0, count=h`(Scratch 없음)이면 기존 단일 경로와 주소가 같다.
+fn moe_chain(
+    module: &CudaModule<'_>,
+    st: &CudaStream<'_>,
+    a: &MoeAddrs,
+    tab: u64,
+    count: u32,
+    off: u32,
+) -> Result<()> {
+    let (m, total) = (a.m as u64, (a.h + a.s) as u64);
+    let o = off as u64;
+    let down_tab = tab + 48 * count as u64;
+    let gu = a.gu + o * m * 3072 * 4;
+    let mid = a.mid + o * m * 1536;
+    let scales = a.mid + total * m * 1536 + o * m * 48;
+    let sums = a.mid + total * m * (1536 + 48) + o * m * 48;
+    let down = a.down + o * m * 1536 * 4;
+    let mm = a.m;
+    launch_on(
+        module,
+        st,
+        Hy41MoeProject,
+        [24, count, 1],
+        256,
+        args![tab, a.x, a.sc, a.su, gu, mm, 3072i32],
+    )?;
+    launch_on(
+        module,
+        st,
+        Hy41MoeMid,
+        [12, a.m, count],
+        128,
+        args![down_tab, gu, mid, scales, sums],
+    )?;
+    launch_on(
+        module,
+        st,
+        Hy41MoeProject,
+        [12, count, 1],
+        256,
+        args![down_tab, mid, scales, sums, down, mm, 1536i32],
+    )
+}
+
+/// [Hit|Scratch] 전 전문가를 고정 순서로 가중 합산해 `hit` 버퍼에 쓴다.
+fn moe_reduce(module: &CudaModule<'_>, st: &CudaStream<'_>, a: &MoeAddrs) -> Result<()> {
+    let total = a.h + a.s;
+    launch_on(
+        module,
+        st,
+        Hy41MoeReduce,
+        [12, a.m, 1],
+        128,
+        args![a.down, a.weights, a.hit, total],
+    )
+}
+
+
 pub struct Hy41ExpertCache<'d> {
     driver: &'d CudaDriver,
     st: CudaStream<'d>,
@@ -272,6 +469,24 @@ pub struct Hy41ExpertCache<'d> {
     counts: HashMap<Key, u32>,
     /// 진단 전용 `HY41_SKIP_CPU_MISS=1`: 미스 전문가를 CPU로 보내지 않고 버린다(VRAM-Only 실측).
     skip_cpu_miss: bool,
+    /// 3-Way PCIe Scratch(`HY41_PCIE_3WAY`, 기본 1): 장치 슬롯 S개 + 동일 크기 Pinned 스테이징.
+    /// 층마다 라우터 D2H 동기화가 직전 층 GPU 작업 완료를 보장하므로 1뱅크로 충분하다
+    /// (전문가별 그룹 단위 H2D가 복사·전송을 파이프라인한다).
+    scratch: Option<DeviceBuf<'d>>,
+    staging: Option<PinnedBuf<'d>>,
+    scratch_slots: usize,
+    /// 동적 PCIe 분배율(`HY41_BUS_SHARE`=auto(기본, 시작 0.40) 또는 고정값 0..=0.85).
+    bus_share: f32,
+    bus_auto: bool,
+    /// Spec 검증창(M>=4) LRU 보호(`HY41_PROTECT_LRU=1`, 기본 0). 실측(K=4, δ=0.02): 보호 시 승격
+    /// 852→283회, Hit 46.8→40.9%, 라운드당 검증 269→300 ms로 역효과라 기본 비활성.
+    protect_lru: bool,
+    /// Scratch H2D 완료(copy_st) / Scratch 소비 완료(st) / 승격 교체 보호(st) 이벤트.
+    fetch_ev: CudaEvent<'d>,
+    scr_ev: CudaEvent<'d>,
+    evict_ev: CudaEvent<'d>,
+    fetch_pending: bool,
+    scratch_used: bool,
     /// Cache-Aware Routing 상주 마스크 `[41][512]` 핀 미러(1=GPU 슬롯 공개됨) + 장치 사본 + 층별 dirty.
     resident: PinnedBuf<'d>,
     resident_dev: DeviceBuf<'d>,
@@ -339,7 +554,18 @@ impl<'d> Hy41ExpertCache<'d> {
                 lru: Lru::new(cap),
             });
         }
-        let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT;
+        let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT + 64;
+        let three_way = std::env::var("HY41_PCIE_3WAY").ok().as_deref() != Some("0");
+        let scratch_slots = std::env::var("HY41_PCIE_SCRATCH_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, HY41_MAX_COPY_GROUPS - 1);
+        let fixed_share = std::env::var("HY41_BUS_SHARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, BUS_SHARE_MAX));
         let image = embedded_cubin(Hy41MoeProject.artifact_stem()).ok_or("Hy41 MoE cubin 누락")?;
         let st0 = d.stream_create(1).map_err(err)?;
         Ok(Self {
@@ -356,6 +582,25 @@ impl<'d> Hy41ExpertCache<'d> {
             threshold,
             counts: HashMap::new(),
             skip_cpu_miss: std::env::var("HY41_SKIP_CPU_MISS").is_ok_and(|v| v == "1"),
+            scratch: if three_way {
+                Some(mem(scratch_slots * max_len)?)
+            } else {
+                None
+            },
+            staging: if three_way {
+                Some(pin(scratch_slots * max_len)?)
+            } else {
+                None
+            },
+            scratch_slots,
+            bus_share: fixed_share.unwrap_or(0.40),
+            bus_auto: fixed_share.is_none(),
+            protect_lru: std::env::var("HY41_PROTECT_LRU").is_ok_and(|v| v == "1"),
+            fetch_ev: d.event_create(0x2).map_err(err)?,
+            scr_ev: d.event_create(0x2).map_err(err)?,
+            evict_ev: d.event_create(0x2).map_err(err)?,
+            fetch_pending: false,
+            scratch_used: false,
             resident: {
                 let mut p = pin(RESIDENT_BYTES)?;
                 p.as_mut_slice().fill(0);
@@ -448,9 +693,44 @@ impl<'d> Hy41ExpertCache<'d> {
         self.resident.as_slice().iter().filter(|&&b| b != 0).count()
     }
 
+    /// 승격 대상 슬롯(또는 Scratch 슬롯) `base`에 전문가를 배치할 때의 테이블 열과 복사 파트.
+    /// 배치 순서는 gate(streams, rows, out_signs, in_signs) → down(동일)이며 승격 슬롯·Scratch 공용이다.
+    fn slot_layout<'e>(ex: Expert<'e>, base: u64) -> SlotLayout<'e> {
+        let mut parts = [(&[][..], 0usize); 8];
+        let mut offset = 0usize;
+        let mut cols = [[0u64; 6]; 2];
+        for (pi, p) in [ex.gate_up, ex.down].into_iter().enumerate() {
+            for (col, src) in [p.streams, p.rows, p.out_signs, p.in_signs]
+                .into_iter()
+                .enumerate()
+            {
+                cols[pi][col] = base + offset as u64;
+                parts[pi * 4 + col] = (src, offset);
+                offset += src.len();
+            }
+            cols[pi][4] = p.code as u64;
+            cols[pi][5] = p.unit.to_bits() as u64;
+        }
+        SlotLayout {
+            gate: cols[0],
+            down: cols[1],
+            parts,
+            len: offset,
+        }
+    }
+
     fn admit_inner(&mut self, layer: u16, id: u16, ex: Expert<'_>, sync_now: bool) -> Result<()> {
+        let t_admit = Instant::now();
+        let r = self.admit_body(layer, id, ex, sync_now);
+        self.stats.admit_ns += t_admit.elapsed().as_nanos() as u64;
+        r
+    }
+
+    fn admit_body(&mut self, layer: u16, id: u16, ex: Expert<'_>, sync_now: bool) -> Result<()> {
         // 직전 승격 H2D(약 0.38 ms)는 다음 층 계산(수 ms) 중 이미 완료됨 → upload 핀 버퍼 안전 회수.
+        let t_sync = Instant::now();
         self.flush_promotions()?;
+        self.stats.admit_sync_ns += t_sync.elapsed().as_nanos() as u64;
         let key = (layer, id);
         if self.lookup_slot(key).is_some() {
             return Ok(());
@@ -461,30 +741,23 @@ impl<'d> Hy41ExpertCache<'d> {
         let tier = &mut self.tiers[ti];
         // 티어가 꽉 차 교체가 발생할 때만 컴퓨트 스트림의 구 슬롯 읽기가 끝났음을 보장.
         if tier.lru.slots.len() >= tier.lru.capacity {
+            let t_sync = Instant::now();
             self.st.synchronize().map_err(err)?;
+            self.stats.admit_sync_ns += t_sync.elapsed().as_nanos() as u64;
         }
+        let t_copy = Instant::now();
         let (i, evicted) = tier.lru.reserve_evict();
         let base = tier.slots.as_raw() + (i * tier.slot_len) as u64;
-        let mut offset = 0;
-        let mut pack = |p: Projection<'_>| {
-            let mut cols = [0u64; 6];
-            for (col, src) in [p.streams, p.rows, p.out_signs, p.in_signs]
-                .iter()
-                .enumerate()
-            {
-                cols[col] = base + offset as u64;
-                self.upload.as_mut_slice()[offset..offset + src.len()].copy_from_slice(src);
-                offset += src.len();
-            }
-            cols[4] = p.code as u64;
-            cols[5] = p.unit.to_bits() as u64;
-            cols
-        };
+        let lay = Self::slot_layout(ex, base);
+        for (src, off) in lay.parts {
+            self.upload.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+        }
         let slot = &mut tier.lru.slots[i];
-        slot.gate = pack(ex.gate_up);
-        slot.down = pack(ex.down);
+        slot.gate = lay.gate;
+        slot.down = lay.down;
+        self.stats.admit_copy_ns += t_copy.elapsed().as_nanos() as u64;
         self.driver
-            .memcpy_h2d_async_at(base, &self.upload.as_slice()[..offset], &self.copy_st)
+            .memcpy_h2d_async_at(base, &self.upload.as_slice()[..lay.len], &self.copy_st)
             .map_err(err)?;
         self.pending = Some(PendingPromote {
             tier: ti,
@@ -512,6 +785,54 @@ impl<'d> Hy41ExpertCache<'d> {
         self.admit_inner(layer, id, ex, true)
     }
 
+    /// 현재 동적 PCIe 분배율 `bus_share`(0.0..=0.85).
+    pub fn bus_share(&self) -> f32 {
+        self.bus_share
+    }
+
+    /// 3-Way(GPU Hit ∥ PCIe Scratch ∥ CPU) 활성 여부.
+    pub fn three_way(&self) -> bool {
+        self.scratch.is_some()
+    }
+
+    /// PCIe 정책 변경: `enabled=false`면 Scratch를 해제해 순수 CPU 행 분할로 고정,
+    /// `fixed_share=Some(v)`면 동적 피드백을 끄고 분배율을 고정한다(A/B·정합 검증용).
+    pub fn set_pcie_policy(&mut self, enabled: bool, fixed_share: Option<f32>) -> Result<()> {
+        self.copy_st.synchronize().map_err(err)?;
+        self.st.synchronize().map_err(err)?;
+        self.fetch_pending = false;
+        self.scratch_used = false;
+        if !enabled {
+            self.scratch = None;
+            self.staging = None;
+        } else if self.scratch.is_none() {
+            return Err("PCIe Scratch가 생성 시 비활성(HY41_PCIE_3WAY=0)".into());
+        }
+        if let Some(v) = fixed_share {
+            self.bus_share = v.clamp(0.0, BUS_SHARE_MAX);
+            self.bus_auto = false;
+        }
+        Ok(())
+    }
+
+    /// 승격 슬롯을 확보하고(교체 키 비공개 처리) 슬롯 테이블 열을 기록한다. 반환: (티어, 슬롯, 주소, 길이).
+    fn reserve_promote_slot(&mut self, ex: Expert<'_>) -> Result<(usize, usize, u64, usize)> {
+        let ti = self
+            .tier_for_size(expert_bytes(ex))
+            .ok_or("전문가 슬롯 크기 초과")?;
+        let tier = &mut self.tiers[ti];
+        let (i, evicted) = tier.lru.reserve_evict();
+        let base = tier.slots.as_raw() + (i * tier.slot_len) as u64;
+        let lay = Self::slot_layout(ex, base);
+        tier.lru.slots[i].gate = lay.gate;
+        tier.lru.slots[i].down = lay.down;
+        if let Some(old) = evicted {
+            self.set_resident(old, 0);
+        }
+        self.stats.promotions += 1;
+        Ok((ti, i, base, lay.len))
+    }
+
     fn launch(
         &self,
         id: KernelId,
@@ -519,18 +840,7 @@ impl<'d> Hy41ExpertCache<'d> {
         threads: u32,
         p: &mut [*mut c_void],
     ) -> Result<()> {
-        let f = self.module.function(id.symbol()).map_err(err)?;
-        unsafe {
-            f.launch_raw(
-                grid,
-                [threads, 1, 1],
-                0,
-                &self.st,
-                p.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        }
-        .map_err(err)
+        launch_on(&self.module, &self.st, id, grid, threads, p)
     }
 
     fn hits(
@@ -538,9 +848,11 @@ impl<'d> Hy41ExpertCache<'d> {
         b: &RoutedBatch<'_>,
         m: usize,
         tab: &ActiveExpertTable,
+        bus: &ActiveExpertTable,
         device_a8: Option<[u64; 3]>,
-    ) -> Result<u64> {
+    ) -> Result<MoeAddrs> {
         let h = tab.gate[0].len() as u32;
+        let s = bus.gate[0].len() as u32;
         let mut pos = 0usize;
         let base = self.data.as_raw();
         let mut append = |v: &[u8], align: usize| {
@@ -553,8 +865,14 @@ impl<'d> Hy41ExpertCache<'d> {
         for col in tab.gate.iter().chain(&tab.down) {
             append(bytes(col), 8);
         }
+        let bus_tab = base + 96 * h as u64;
+        for col in bus.gate.iter().chain(&bus.down) {
+            append(bytes(col), 8);
+        }
+        // 가중치는 [Hit h | Scratch s][M] 연속 배치 → reduce 1회가 고정 순서로 합산한다.
         let weights = append(bytes(&tab.weights), 4);
-        let [x, sc, su] = if h == 0 {
+        append(bytes(&bus.weights), 4);
+        let [x, sc, su] = if h + s == 0 {
             [0; 3]
         } else {
             device_a8.unwrap_or_else(|| {
@@ -569,38 +887,29 @@ impl<'d> Hy41ExpertCache<'d> {
         self.data
             .copy_from_host(&self.input.as_slice()[..pos], &self.st)
             .map_err(err)?;
-        let m = m as u32;
-        let down = base + 48 * h as u64;
+        let addrs = MoeAddrs {
+            hit_tab: base,
+            bus_tab,
+            weights,
+            x,
+            sc,
+            su,
+            gu: self.gu.as_raw(),
+            mid: self.mid.as_raw(),
+            down: self.down.as_raw(),
+            hit: self.hit.as_raw(),
+            m: m as u32,
+            h,
+            s,
+            residual,
+        };
         if h > 0 {
-            self.launch(
-                Hy41MoeProject,
-                [24, h, 1],
-                256,
-                args![base, x, sc, su, self.gu.as_raw(), m, 3072i32],
-            )?;
-            let a = self.mid.as_raw();
-            let scales = a + u64::from(h * m) * 1536;
-            let sums = scales + u64::from(h * m) * 48;
-            self.launch(
-                Hy41MoeMid,
-                [12, m, h],
-                128,
-                args![down, self.gu.as_raw(), a, scales, sums],
-            )?;
-            self.launch(
-                Hy41MoeProject,
-                [12, h, 1],
-                256,
-                args![down, a, scales, sums, self.down.as_raw(), m, 1536i32],
-            )?;
+            moe_chain(&self.module, &self.st, &addrs, addrs.hit_tab, h, 0)?;
         }
-        self.launch(
-            Hy41MoeReduce,
-            [12, m, 1],
-            128,
-            args![self.down.as_raw(), weights, self.hit.as_raw(), h],
-        )?;
-        Ok(residual)
+        if s == 0 {
+            moe_reduce(&self.module, &self.st, &addrs)?;
+        }
+        Ok(addrs)
     }
 
     /// resolve는 캐시 미스에 대해서만 호출한다. 예를 들어 층별 테이블의
@@ -659,13 +968,8 @@ impl<'d> Hy41ExpertCache<'d> {
         for (i, (&id, &w)) in b.ids.iter().zip(b.weights).enumerate() {
             routes.entry(id as u16).or_insert([0f32; HY41_MAX_M])[i / TOP] += w;
         }
-        let mut active = ActiveExpertTable {
-            gate: Default::default(),
-            down: Default::default(),
-            weights: Vec::new(),
-        };
-        let mut cold = Vec::new();
-        let mut promote_cands: Vec<(u16, Expert<'a>, u32)> = Vec::new();
+        let mut active = ActiveExpertTable::default();
+        let mut misses: Vec<MissExpert<'a>> = Vec::new();
         for (id, w) in routes {
             let key = (b.layer, id);
             if let Some(slot) = self.lookup_slot(key) {
@@ -674,30 +978,136 @@ impl<'d> Hy41ExpertCache<'d> {
             } else if self.skip_cpu_miss {
                 self.stats.misses += 1;
             } else {
+                let t_res = Instant::now();
                 let ex = resolve(id as usize)?;
                 ex.validate()?;
-                cold.push(
-                    ColdExpertJob::new(ex.gate_up.cpu(2 * D), ex.down.cpu(D)).with_weights(&w[..m]),
-                );
+                let bytes = expert_bytes(ex);
                 self.stats.misses += 1;
-                let tok_hits = w[..m].iter().filter(|&&v| v != 0.0).count() as u32;
+                self.stats.miss_bytes += bytes as u64;
+                let nt = w[..m].iter().filter(|&&v| v != 0.0).count() as u32;
                 let c = self.counts.entry(key).or_default();
-                *c = c.saturating_add(tok_hits.max(1));
-                if *c >= self.threshold && expert_bytes(ex) <= self.max_slot_len {
-                    promote_cands.push((id, ex, *c));
-                }
+                *c = c.saturating_add(nt.max(1));
+                misses.push(MissExpert {
+                    id,
+                    ex,
+                    w,
+                    nt,
+                    bytes,
+                    cnt: *c,
+                });
+                self.stats.resolve_ns += t_res.elapsed().as_nanos() as u64;
             }
         }
+
+        // 승격 후보 1개: 높은 빈도 우선, 동률 시 낮은 ID(결정론적). Spec 검증창(M>=4)은
+        // LRU 보호: 빈 슬롯이 있을 때만 승격해 burst 미스가 따뜻한 슬롯을 밀어내지 않게 한다.
+        let lru_ok = !(self.protect_lru && m >= 4);
+        let promo = misses
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| {
+                x.cnt >= self.threshold
+                    && x.bytes <= self.max_slot_len
+                    && (lru_ok || self.has_free_slot_for(x.ex))
+            })
+            .min_by(|(_, a), (_, b)| b.cnt.cmp(&a.cnt).then_with(|| a.id.cmp(&b.id)))
+            .map(|(i, _)| i);
+
+        // 3-Way 분배: 우선순위(승격 후보 → 공유 토큰 수↓ → blob 크기↑ → 빈도↓ → ID↑) 앞쪽
+        // adaptive_bus_count개를 PCIe Scratch로, 나머지를 CPU 행 분할로 보낸다.
+        let mut on_bus = vec![false; misses.len()];
+        let mut bus_idx: Vec<usize> = Vec::new();
+        if self.scratch.is_some() {
+            let want = adaptive_bus_count(misses.len(), self.bus_share).min(self.scratch_slots);
+            let mut order: Vec<usize> = (0..misses.len()).collect();
+            order.sort_by(|&i, &j| {
+                let (a, b) = (&misses[i], &misses[j]);
+                (promo != Some(i))
+                    .cmp(&(promo != Some(j)))
+                    .then(b.nt.cmp(&a.nt))
+                    .then(a.bytes.cmp(&b.bytes))
+                    .then(b.cnt.cmp(&a.cnt))
+                    .then(a.id.cmp(&b.id))
+            });
+            for i in order {
+                if bus_idx.len() >= want {
+                    break;
+                }
+                if misses[i].bytes <= self.max_slot_len {
+                    on_bus[i] = true;
+                    bus_idx.push(i);
+                }
+            }
+            // 선택은 우선순위, 실행·합산 순서는 ID 순(misses는 ID 오름차순)으로 고정한다.
+            bus_idx.sort_unstable();
+        }
+        let mut bus = ActiveExpertTable::default();
+        let mut bus_lens: Vec<usize> = Vec::new();
+        let mut copies: Vec<CopyTask> = Vec::new();
+        let slot_len = self.max_slot_len;
+        if !bus_idx.is_empty() {
+            // 직전 층 스테이징 H2D 완료 확인(정상 흐름에선 이미 완료 → 비차단).
+            if self.fetch_pending {
+                self.fetch_ev.synchronize().map_err(err)?;
+                self.fetch_pending = false;
+            }
+            let scr = self.scratch.as_ref().map_or(0, |s| s.as_raw());
+            let stage = self
+                .staging
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |p| p.as_mut_ptr().cast::<u8>());
+            for (g, &i) in bus_idx.iter().enumerate() {
+                let lay = Self::slot_layout(misses[i].ex, scr + (g * slot_len) as u64);
+                bus.push(
+                    Slot {
+                        gate: lay.gate,
+                        down: lay.down,
+                        ..Slot::default()
+                    },
+                    &misses[i].w[..m],
+                );
+                push_copies(&mut copies, &lay, unsafe { stage.add(g * slot_len) }, g);
+                bus_lens.push(lay.len);
+            }
+            self.stats.bus_experts += bus_idx.len() as u64;
+        }
+        // 승격 후보가 CPU 쪽이면 스테이징 업로드 복사도 풀 워커가 병렬 처리한다.
+        let mut promo_upload_len = 0usize;
+        if let Some(i) = promo.filter(|&i| !on_bus[i]) {
+            self.flush_promotions()?;
+            let lay = Self::slot_layout(misses[i].ex, 0);
+            push_copies(
+                &mut copies,
+                &lay,
+                self.upload.as_mut_ptr().cast::<u8>(),
+                HY41_MAX_COPY_GROUPS - 1,
+            );
+            promo_upload_len = lay.len;
+        }
+        let cold: Vec<ColdExpertJob> = misses
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !on_bus[*i])
+            .map(|(_, x)| {
+                ColdExpertJob::new(x.ex.gate_up.cpu(2 * D), x.ex.down.cpu(D))
+                    .with_weights(&x.w[..m])
+            })
+            .collect();
+        self.stats.cpu_experts += cold.len() as u64;
+
         let compute = (|| {
-            let residual = self.hits(b, m, &active, device_a8)?;
+            let addrs = self.hits(b, m, &active, &bus, device_a8)?;
             if serial {
                 self.st.synchronize().map_err(err)?;
             }
             let len = m * D * 4;
             let mut miss = 0u64;
-            if !cold.is_empty() {
-                // GPU 발행 직후 핀 메모리의 세대 번호를 올린다. 여기서 CPU만 기다린다.
-                // 포인터는 검증한 mmap 슬라이스에서 왔고 풀의 마지막 워커까지 유효하다.
+            let s = bus_idx.len();
+            if !cold.is_empty() || !copies.is_empty() {
+                if s > 0 && self.scratch_used {
+                    // 직전 Scratch 소비(GPU) 완료 후에만 덮어쓴다(GPU 측 대기, 호스트 무차단).
+                    self.copy_st.wait_event(&self.scr_ev).map_err(err)?;
+                }
                 let out = unsafe {
                     std::slice::from_raw_parts_mut(self.result.as_mut_ptr().cast::<f32>(), m * D)
                 };
@@ -709,17 +1119,99 @@ impl<'d> Hy41ExpertCache<'d> {
                     sum_a: b.sums,
                     y_out: out,
                 };
-                unsafe { self.pool.run_layer(b.layer as u32, &mut req) }?;
-                self.miss
-                    .copy_from_host(&self.result.as_slice()[..len], &self.st)
-                    .map_err(err)?;
-                miss = self.miss.as_raw();
+                let Self {
+                    ref mut pool,
+                    driver,
+                    ref st,
+                    ref copy_st,
+                    ref fetch_ev,
+                    ref scr_ev,
+                    ref module,
+                    ref staging,
+                    ref scratch,
+                    ref mut stats,
+                    ..
+                } = *self;
+                let mut next_g = 0usize;
+                let mut launched = s == 0;
+                let mut fail: Option<String> = None;
+                let poll = |done: &dyn Fn(usize) -> bool| {
+                    if launched || fail.is_some() {
+                        return;
+                    }
+                    let r = (|| -> Result<()> {
+                        let (Some(stg), Some(scr)) = (staging.as_ref(), scratch.as_ref()) else {
+                            return Err("PCIe Scratch 미할당".into());
+                        };
+                        while next_g < s && done(next_g) {
+                            let off = next_g * slot_len;
+                            // 워커가 다른 그룹 구간을 쓰는 중이므로 완료된 구간만 슬라이스로 만든다.
+                            let src = unsafe {
+                                std::slice::from_raw_parts(stg.as_ptr().cast::<u8>().add(off), bus_lens[next_g])
+                            };
+                            driver
+                                .memcpy_h2d_async_at(scr.as_raw() + off as u64, src, copy_st)
+                                .map_err(err)?;
+                            next_g += 1;
+                        }
+                        if next_g == s {
+                            fetch_ev.record(copy_st).map_err(err)?;
+                            st.wait_event(fetch_ev).map_err(err)?;
+                            moe_chain(module, st, &addrs, addrs.bus_tab, addrs.s, addrs.h)?;
+                            moe_reduce(module, st, &addrs)?;
+                            scr_ev.record(st).map_err(err)?;
+                            launched = true;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        fail = Some(e);
+                    }
+                };
+                let f0 = faults();
+                let t_pool = Instant::now();
+                let ps = unsafe { pool.run_layer_with(b.layer as u32, &mut req, &copies, poll) }?;
+                stats.pool_ns += t_pool.elapsed().as_nanos() as u64;
+                let f1 = faults();
+                stats.pool_minflt += f1.0.saturating_sub(f0.0);
+                stats.pool_majflt += f1.1.saturating_sub(f0.1);
+                stats.pool_busy_ns += ps.busy_ns;
+                stats.pool_barrier_ns += ps.barrier_ns;
+                stats.pool_wake_ns += ps.wakeup_ns;
+                stats.miss_layers += 1;
+                if let Some(e) = fail {
+                    return Err(e);
+                }
+                if !launched {
+                    return Err("PCIe Scratch 발행 누락".into());
+                }
+                if s > 0 {
+                    self.scratch_used = true;
+                    self.fetch_pending = true;
+                    // 동적 bus_share(zero-sync): CPU 완료 시점에 PCIe가 아직 복사 중이면 PCIe가 느림.
+                    let ready = self.fetch_ev.query().map_err(err)?;
+                    if ready {
+                        self.stats.fetch_early += 1;
+                    } else {
+                        self.stats.fetch_late += 1;
+                    }
+                    if self.bus_auto {
+                        let d = if ready { 0.01 } else { -0.01 };
+                        self.bus_share = (self.bus_share + d).clamp(0.0, BUS_SHARE_MAX);
+                    }
+                }
+                if !cold.is_empty() {
+                    self.miss
+                        .copy_from_host(&self.result.as_slice()[..len], &self.st)
+                        .map_err(err)?;
+                    miss = self.miss.as_raw();
+                }
             }
             self.launch(
                 Hy41MoeFinish,
                 [(m * 12) as u32, 1, 1],
                 128,
-                args![self.hit.as_raw(), miss, residual, self.y.as_raw()],
+                args![self.hit.as_raw(), miss, addrs.residual, self.y.as_raw()],
             )?;
             if y.is_some() {
                 self.y
@@ -728,25 +1220,60 @@ impl<'d> Hy41ExpertCache<'d> {
             }
             Ok::<(), String>(())
         })();
+        // 승격: Scratch에 이미 올라온 전문가는 st에서 D2D로 슬롯에 복사해 즉시 공개(호스트 복사 0),
+        // CPU 쪽 후보는 풀이 채운 업로드 버퍼를 copy_st로 H2D(교체 슬롯 보호는 GPU 이벤트 대기).
+        let promote = (|| -> Result<()> {
+            compute.clone()?;
+            let Some(i) = promo else {
+                return Ok(());
+            };
+            let key = (b.layer, misses[i].id);
+            let t_adm = Instant::now();
+            if let Some(g) = bus_idx.iter().position(|&x| x == i) {
+                let src = self.scratch.as_ref().map_or(0, |s| s.as_raw()) + (g * slot_len) as u64;
+                let (ti, si, base, n) = self.reserve_promote_slot(misses[i].ex)?;
+                self.driver
+                    .memcpy_dtod_async_at(base, src, n, &self.st)
+                    .map_err(err)?;
+                // 다음 층 Scratch 덮어쓰기가 이 D2D 읽기 뒤에 오도록 소비 이벤트를 다시 기록한다.
+                self.scr_ev.record(&self.st).map_err(err)?;
+                let tier = &mut self.tiers[ti];
+                tier.lru.slots[si].key = Some(key);
+                tier.lru.index.insert(key, si);
+                self.counts.remove(&key);
+                self.set_resident(key, 1);
+            } else {
+                let (ti, si, base, n) = self.reserve_promote_slot(misses[i].ex)?;
+                if n != promo_upload_len {
+                    return Err("승격 업로드 길이 불일치".into());
+                }
+                self.evict_ev.record(&self.st).map_err(err)?;
+                self.copy_st.wait_event(&self.evict_ev).map_err(err)?;
+                self.driver
+                    .memcpy_h2d_async_at(base, &self.upload.as_slice()[..n], &self.copy_st)
+                    .map_err(err)?;
+                self.pending = Some(PendingPromote {
+                    tier: ti,
+                    slot_idx: si,
+                    key,
+                });
+            }
+            self.stats.admit_ns += t_adm.elapsed().as_nanos() as u64;
+            Ok(())
+        })();
         // 중간 오류·호스트 출력 때는 핀 버퍼 재사용 전에 발행된 DMA를 마친다.
         // 장치 출력은 완료 이벤트만 기록하고 소비 스트림이 GPU에서 대기한다.
-        if compute.is_err() || y.is_some() {
+        if compute.is_err() || promote.is_err() || y.is_some() {
             self.st.synchronize().map_err(err)?;
         } else {
             self.done.record(&self.st).map_err(err)?;
         }
         compute?;
+        promote?;
         if let Some(y) = y {
             y.copy_from_slice(unsafe {
                 std::slice::from_raw_parts(self.result.as_ptr().cast::<f32>(), m * D)
             });
-        }
-        if !promote_cands.is_empty() {
-            // 높은 빈도 우선, 동률 시 낮은 ID 우선(결정론적).
-            // 층당 1개만 비동기 발행해 copy_st H2D(0.4ms)를 다음 층 연산과 100% 오버랩(0-blocking).
-            promote_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            let (id, ex, _) = promote_cands[0];
-            self.admit_inner(b.layer, id, ex, false)?;
         }
         Ok(())
     }
@@ -1095,6 +1622,8 @@ mod tests {
         let len = slot_bytes(13).unwrap();
         for h in [16, 10, 0] {
             let mut cache = Hy41ExpertCache::new(&driver, 16 * len, 13, u32::MAX).unwrap();
+            // AR==Spec 비트 동일 단언은 순수 CPU 미스 경로(3-Way 끔) 계약이다.
+            cache.set_pcie_policy(false, None).unwrap();
             for i in 0..h {
                 cache.admit(1, i as u16, models[i].view()).unwrap();
             }
@@ -1154,6 +1683,8 @@ mod tests {
         // 입력 복사 없이 장치에 있는 A8을 재사용하고 희소 경로별 누적 순서를 확인한다.
         {
             let mut cache = Hy41ExpertCache::new(&driver, 10 * len, 13, u32::MAX).unwrap();
+            // AR==Spec 비트 동일 단언은 순수 CPU 미스 경로(3-Way 끔) 계약이다.
+            cache.set_pcie_policy(false, None).unwrap();
             for id in 0..10 {
                 cache.admit(1, id, models[id as usize].view()).unwrap();
             }
@@ -1193,6 +1724,8 @@ mod tests {
         // 실제 승격, 교체, 다음 배치의 혼합 히트를 확인한다.
         {
             let mut cache = Hy41ExpertCache::new(&driver, len, 13, 2).unwrap();
+            // AR==Spec 비트 동일 단언은 순수 CPU 미스 경로(3-Way 끔) 계약이다.
+            cache.set_pcie_policy(false, None).unwrap();
             let mut y = vec![0.; D];
             for n in 0..3 {
                 cache.run(&input.batch(0, 1), resolve, &mut y).unwrap();
@@ -1202,6 +1735,173 @@ mod tests {
             assert_eq!(cache.stats.hits, 1);
         }
         driver.primary_ctx_release(gpu).unwrap();
+    }
+
+    /// 게이트: 3-Way(PCIe Scratch GPU 실행) vs 순수 CPU 행 분할 층 출력 정합(cos ≥ 0.999999).
+    /// 실모델 L1/10/21/41 × M=1,4, 승격 없음(Hit 0) → 미스 전량이 분배 대상.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 모델 파일 + GPU0 필요"]
+    fn real_model_three_way_parity() {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = std::path::Path::new(&root);
+        let shards: Vec<usize> = (0..23).collect();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
+        let driver = CudaDriver::load().unwrap();
+        driver.init().unwrap();
+        let ctx = driver.primary_ctx_retain(0).unwrap();
+        driver.ctx_set_current(ctx).unwrap();
+        let len = slot_bytes(13).unwrap();
+        let mut cpu = Hy41ExpertCache::new(&driver, len, 13, u32::MAX).unwrap();
+        cpu.set_pcie_policy(false, None).unwrap();
+        let mut worst = 1.0f64;
+        let mut worst_abs = 0.0f64;
+        let mut n = 0usize;
+        for share in [0.5f32, 0.85] {
+            let mut bus = Hy41ExpertCache::new(&driver, len, 13, u32::MAX).unwrap();
+            bus.set_pcie_policy(true, Some(share)).unwrap();
+            let mut seed = 99u32;
+            for m in [1usize, 4] {
+                let input = Inputs::new(&mut seed, m);
+                for layer in [1usize, 10, 21, 41] {
+                    let table = index.layer(layer).unwrap();
+                    let mut ids = Vec::with_capacity(m * TOP);
+                    for t in 0..m {
+                        let mut used = std::collections::HashSet::new();
+                        while used.len() < TOP {
+                            // 토큰 간 일부 공유(nt>1)가 생기도록 0..48 범위에서 고른다.
+                            let id = (rnd(&mut seed) % 48) as u32 + (t as u32 % 2) * 8;
+                            if used.insert(id) {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                    let ws: Vec<f32> = (0..m * TOP).map(|i| 0.02 + (i % TOP) as f32 * 0.005).collect();
+                    let batch = RoutedBatch {
+                        layer: layer as u16,
+                        ids: &ids,
+                        weights: &ws,
+                        x: &input.x,
+                        scales: &input.sc,
+                        sums: &input.su,
+                        residual: None,
+                    };
+                    let resolve = |id: usize| -> Result<Expert<'_>> {
+                        let r = table.resolve(&pack, id)?;
+                        Ok(Expert {
+                            gate_up: Projection::try_from(r.gate_up)?,
+                            down: Projection::try_from(r.down)?,
+                        })
+                    };
+                    let mut y_cpu = vec![0f32; m * D];
+                    let mut y_bus = vec![0f32; m * D];
+                    let b0 = bus.stats.bus_experts;
+                    cpu.run(&batch, resolve, &mut y_cpu).unwrap();
+                    bus.run(&batch, resolve, &mut y_bus).unwrap();
+                    assert!(bus.stats.bus_experts > b0, "PCIe 분배 0건");
+                    let c = cos(&y_cpu, &y_bus);
+                    let a = y_cpu
+                        .iter()
+                        .zip(&y_bus)
+                        .map(|(p, q)| (*p as f64 - *q as f64).abs())
+                        .fold(0.0, f64::max);
+                    worst = worst.min(c);
+                    worst_abs = worst_abs.max(a);
+                    n += 1;
+                }
+            }
+            eprintln!(
+                "THREE_WAY_PARITY share={share} bus={} cpu={} early={} late={}",
+                bus.stats.bus_experts, bus.stats.cpu_experts, bus.stats.fetch_early, bus.stats.fetch_late
+            );
+        }
+        eprintln!("THREE_WAY_PARITY cases={n} worst_cos={worst:.10} worst_abs={worst_abs:.3e}");
+        drop(cpu);
+        driver.primary_ctx_release(0).unwrap();
+        assert!(worst >= 0.999999, "3-Way vs CPU 정합 미달: {worst}");
+    }
+
+    /// CPU 전용 실모델 전문가 풀 벤치(GPU 불필요): 층별 무작위 Cold 전문가 n개 × M 토큰.
+    /// `HY41_CPU_BENCH_N`(쉼표 목록, 기본 1,2,4,6,8,11,12,24), `HY41_CPU_BENCH_M`(기본 1).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실제 Hy41 샤드 00..22 필요(GPU 불필요)"]
+    fn real_cpu_pool_bench() {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
+        let dir = std::path::Path::new(&root);
+        let shards: Vec<usize> = (0..23).collect();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
+        if std::env::var("HY41_PREFAULT").ok().as_deref() != Some("0") {
+            let t = std::time::Instant::now();
+            let b = pack.populate_read();
+            eprintln!(
+                "HY41_CPU_BENCH prefault {:.1} GiB {:.2}s",
+                b as f64 / 1073741824.0,
+                t.elapsed().as_secs_f64()
+            );
+        }
+        let ns: Vec<usize> = std::env::var("HY41_CPU_BENCH_N")
+            .unwrap_or_else(|_| "1,2,4,6,8,11,12,24".into())
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        let m: usize = std::env::var("HY41_CPU_BENCH_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let mut pool = Hy41CpuExpertPool::new().unwrap();
+        let mut seed = 4242u32;
+        let input = Inputs::new(&mut seed, m);
+        let mut y = vec![0f32; m * D];
+        for &n in &ns {
+            let (mut wall, mut busy, mut bytes, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+            for rep in 0..82usize {
+                let layer = 1 + rep % 41;
+                let table = index.layer(layer).unwrap();
+                let mut jobs = Vec::new();
+                let mut used = std::collections::HashSet::new();
+                while jobs.len() < n {
+                    let id = (rnd(&mut seed) % 512) as usize;
+                    if !used.insert(id) {
+                        continue;
+                    }
+                    let r = table.resolve(&pack, id).unwrap();
+                    let ex = Expert {
+                        gate_up: Projection::try_from(r.gate_up).unwrap(),
+                        down: Projection::try_from(r.down).unwrap(),
+                    };
+                    bytes += expert_bytes(ex) as u64;
+                    jobs.push(
+                        ColdExpertJob::new(ex.gate_up.cpu(2 * D), ex.down.cpu(D))
+                            .with_weights(&vec![0.1f32; m]),
+                    );
+                }
+                let mut req = ColdBatchRequest {
+                    m_tokens: m,
+                    experts: &jobs,
+                    x_i8: &input.x,
+                    scale_a: &input.sc,
+                    sum_a: &input.su,
+                    y_out: &mut y,
+                };
+                let st = unsafe { pool.run_batch(&mut req) }.unwrap();
+                wall += st.wall_ns;
+                busy += st.busy_ns;
+                cnt += n as u64;
+            }
+            eprintln!(
+                "HY41_CPU_BENCH n={n} m={m} thr={} us_per_layer={:.1} us_per_exp={:.1} gbps={:.2} busy_thr={:.2}",
+                pool.num_threads(),
+                wall as f64 / 1e3 / 82.0,
+                wall as f64 / 1e3 / cnt as f64,
+                bytes as f64 / wall as f64,
+                busy as f64 / wall as f64
+            );
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

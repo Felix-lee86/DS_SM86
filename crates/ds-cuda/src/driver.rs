@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 36] = [
+pub const REQUIRED_SYMBOLS: [&str; 37] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -169,6 +169,7 @@ pub const REQUIRED_SYMBOLS: [&str; 36] = [
     "cuEventCreate",
     "cuEventRecord",
     "cuEventSynchronize",
+    "cuEventQuery",
     "cuModuleLoadData",
     "cuModuleGetFunction",
     "cuLaunchKernel",
@@ -212,6 +213,7 @@ type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult;
 type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> CUresult;
 type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
+type FnCuEventQuery = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult;
 type FnCuModuleGetFunction =
@@ -265,6 +267,7 @@ struct DriverSymbols {
     cu_event_create: FnCuEventCreate,
     cu_event_record: FnCuEventRecord,
     cu_event_synchronize: FnCuEventSynchronize,
+    cu_event_query: FnCuEventQuery,
     cu_event_destroy_v2: FnCuEventDestroy,
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
@@ -379,6 +382,7 @@ impl DriverSymbols {
                 "cuEventSynchronize",
                 FnCuEventSynchronize
             ),
+            cu_event_query: load_symbol!(library, "cuEventQuery", FnCuEventQuery),
             cu_event_destroy_v2: load_symbol!(
                 library,
                 "cuEventDestroy_v2",
@@ -1176,6 +1180,15 @@ impl<'a> CudaEvent<'a> {
             unsafe { (self.driver.symbols.cu_event_synchronize)(self.handle) },
         )
     }
+
+    /// `cuEventQuery` — 비차단 완료 확인(`true` = 완료, `false` = `CUDA_ERROR_NOT_READY`).
+    pub fn query(&self) -> CudaResult<bool> {
+        const CUDA_ERROR_NOT_READY: CUresult = 600;
+        match unsafe { (self.driver.symbols.cu_event_query)(self.handle) } {
+            CUDA_ERROR_NOT_READY => Ok(false),
+            code => check("cuEventQuery", code).map(|()| true),
+        }
+    }
 }
 
 impl Drop for CudaEvent<'_> {
@@ -1365,7 +1378,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 36);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 37);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

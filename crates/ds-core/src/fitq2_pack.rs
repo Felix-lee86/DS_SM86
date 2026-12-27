@@ -2285,6 +2285,35 @@ impl Fitq2Pack {
         self.shards.get(idx).map(Option::is_some).unwrap_or(false)
     }
 
+    /// 오픈된 전 샤드의 페이지 테이블을 미리 채운다(Linux `MADV_POPULATE_READ`, 샤드별 병렬).
+    ///
+    /// 샤드는 `MADV_RANDOM`(readahead·fault-around 없음)이라 첫 접근이 4KB마다 폴트를 낸다.
+    /// 무작위 전문가 스트리밍(CPU 디코드·승격 복사) 핫패스에서 폴트를 없애 로드 시점으로 옮긴다.
+    /// 반환: 채운 바이트 수. 실패 샤드는 건너뛴다(정확성 영향 없음).
+    pub fn populate_read(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = self
+                    .shards
+                    .iter()
+                    .flatten()
+                    .map(|s| {
+                        sc.spawn(move || match s.mmap.advise(memmap2::Advice::PopulateRead) {
+                            Ok(()) => s.mmap.len() as u64,
+                            Err(_) => 0,
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     /// 현재 mmap 오픈된 샤드 인덱스 목록(오름차순).
     pub fn opened_shards(&self) -> Vec<usize> {
         self.shards

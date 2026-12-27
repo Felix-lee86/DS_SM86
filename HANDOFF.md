@@ -1,26 +1,26 @@
-# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷 (2026-12-27 19:50)
+# HANDOFF.md — 돌쇠엔진 (`DS_SM86`) 현재 상태 스냅샷 (2026-12-27 23:10)
 
 ## 1. 현재 상태
-- `main` `v3.0.1` 배포 유지. `feat/hy41-flash` HEAD `58f716d` 위에 **[H4-실탄①] 미커밋 변경 7파일** (팀장 검수 후 커밋 대기).
-- **과제1 VRAM-Only(`HY41_SKIP_CPU_MISS=1`, 4bpw, HOT_PRELOAD) 1토큰: 38.84 ms → 19.82 ms (25.8 → 50.5 tok/s, -49%)**, 토큰열 동일·M=1×4 vs M=4 비트 동일.
-  - nsys 근본 원인: 코어 선형(plain8 [N,K])이 `N/128`=12~24 CTA·split-K 없음(`target_ctas=0`)으로 `fitq2_mma_s8_b128` 21.75 ms/step.
-  - 조치: ① Muse 동일 split-K 체인 이식 ② plain8 병합 로드 GEMV 신규 ③ MLA 디코드 원소별 런타임 모드 분기 제거(위치당 +1.1 us 직렬 로드) + BF16 kv_b 16B 로드 + 값 합산 워프 병렬 ④ iHC 1024스레드 ⑤ 캐시 스트림 층말 동기화 → 이벤트 대기 ⑥ 라우터 D2H 핀 버퍼.
-  - 잔여(nsys, 19.9 ms): 커널 17.1(plain8 5.3·MLA 2.1·fq6 2.0·소형 커널 ~3.5), Engram L1 NVMe 대기 ~1.5–2.3, 호스트 갭 ~1.
-- **과제2 Cache-Aware Bias:** 라우터 선택 점수에만 δ(가중치 무왜곡, δ=0/nullptr 비트 동일), 상주 마스크 41×512 핀+장치(dirty 층만 512 B H2D). `HY41_CACHE_BIAS`(0..=0.1).
-  - 실AR 4프롬프트: δ=0 130.1 ms/60.4% → δ=0.015 109.2/69.0% → δ=0.02 103.6/71.3%, 출력 정상.
-- **과제3 DSA KV INT8(`kv_mode=0`) 기본:** `HY41_KV_DTYPE=int8|fp32`. 4프롬프트 INT8=FP32 출력 문자 동일. 256K: KV 6.783→1.826 GiB, 슬롯 1650→2986. DFly 스테이지도 타깃 형식 일치. `HY41_MAX_CTX` 65536→262144, ds-server 262144 기동·응답 확인.
-- 게이트: nvcc 2파일 경고 0·15함수 spill 0·LDL/STL 0, ds-server 경고 0, 워크스페이스 553 PASS·0 FAIL·15 ignored, GPU 테스트 golden/Engram/캐시 3종/비전/DFly PASS, GPU0 1 MiB.
+- `feat/hy41-flash` HEAD `a6d6194` 위에 **[H4-실탄②-A] 미커밋 5파일** (팀장 검수 후 커밋 대기). `hy41_avx2.c`는 변경 없음(행 분할 Stage1/2는 Phase 2-C부터 존재).
+- **1차 병목 분해(δ=0.02, a6d6194 웜):** 미스 189개/tok. 풀 63.0 ms(활성 11.1스레드 → "코어 유휴" 가설 기각), 승격 memcpy 13.5 ms(메인 스레드 직렬), 해석 1.8 ms. CPU 전용 실모델 벤치: 새 프로세스 mmap(MADV_RANDOM)은 4KB마다 폴트 → 996 µs/exp, 선매핑 뒤 222 µs/exp(15.7 GB/s).
+- **조치:** ① `Fitq2Pack::populate_read`(MADV_POPULATE_READ, 77.4 GiB, 웜 5~7 s, `HY41_PREFAULT=0`이면 끔) ② 승격 복사를 풀 워커 병렬 복사 태스크로(13.5→0.5 ms) + 교체 보호를 `st.synchronize` 대신 GPU 이벤트 대기로 ③ 3-Way: 미스를 PCIe Scratch(S=8 슬롯, Pinned 스테이징, 전문가별 H2D 파이프라인 → 기존 MoE 커널) ∥ CPU 행 분할로 분배, 동적 `bus_share`(cuEventQuery zero-sync, 0.40→0.54~0.57 수렴), Scratch 전문가 승격은 D2D.
+- **실측(4프롬프트 64tok, HOT_PRELOAD, KV INT8, Engram ON):** 기준 δ0 130.1 / δ0.02 103.6 ms → CPU만(`HY41_PCIE_3WAY=0`) 90.4 / 76.3 → 3-Way 78.2 / **66.8 ms (14.98 tok/s)**. K=4 DFly: 8.69 t/s, 2.25 tok/rnd, Hit 49.9%, 라운드 검증 254 ms(구동작 근사 305 ms).
+- 게이트: ds-cuda/ds-server 경고 0, .cu 변경 없음, CPU 풀 테스트 7/7(행분할 Miss 1/2/4/6/11 × M 1/4/8 비트 일치), 3-Way 정합 worst cos 0.9999999991, GPU 9종 PASS, GPU0 1 MiB, SHA-256 6/6.
 
 ## 2. 확정된 결정
-- plain8 GEMV S=(N,K)만으로 결정(`8192/N`, 청크 ≥2블록) → AR==Spec 비트 동일. `HY41_SPLITK_CTAS=0`이면 구 경로.
-- KV INT8은 DSA 절대 위치 캐시만, SWA 링·스테이지는 FP32(디코드 커널 mode 공용 제약).
-- `HY41_SKIP_CPU_MISS=1`은 진단 전용(미스 버림).
+- `cudaHostRegister` 직접 DMA 불가(이 GPU READ_ONLY 등록 미지원, 801) → memcpy(9.25 GB/s)+Pinned H2D(12.09 GB/s). 코어당 효율: PCIe 복사 0.39 core-ms/exp vs CPU 디코드 2.66.
+- Scratch 1뱅크: 층마다 라우터 D2H 동기화가 직전 층 GPU 완료를 보장 → 2뱅크는 사장 메모리.
+- 분배 선택은 우선순위(승격 후보→nt↓→크기↑→빈도↓), 실행·합산은 ID 순.
+- `HY41_PROTECT_LRU` 기본 끔: 켜면 승격 852→283, Hit 46.8→40.9%, 라운드 269→300 ms(역효과).
+- AR==Spec 비트 동일은 `HY41_PCIE_3WAY=0`에서만 보장(3-Way는 배정이 M·타이밍 의존, cos≥0.9999999991). `hybrid` 테스트는 3-Way 끔으로 실행.
+- ENV: `HY41_PCIE_3WAY`(1), `HY41_BUS_SHARE`(auto|0..0.85), `HY41_PCIE_SCRATCH_SLOTS`(8), `HY41_PROTECT_LRU`(0), `HY41_PREFAULT`(1).
 
 ## 3. 실패한 시도 (재시도 금지)
-- Engram pread 16스레드(QD16): L1 대기 1.6 → 층당 2.6 ms로 악화 → 4스레드 원복.
-- ncu는 서버 권한 없음(`ERR_NVGPUCTRPERM`) → nsys 위치별 실측으로 판별.
+- `DS_HY41_CPU_THREADS=11`(메인 스레드용 코어 비움): 풀 63.0→68.9 ms 악화.
+- NT 스토어(`_mm256_stream`) 스테이징 복사: 67.4→70.9 ms 악화 → 원복.
+- 3WAY=0 첫 측정 2건은 페이지캐시 워밍 중 majflt 1,290~1,476/tok로 오염 → 웜 재측정값만 유효.
 
 ## 4. 다음 할 일
-1. 팀장 검수·커밋(`crates/ds-cuda/src/{hy41_exec,hy41_expert_cache,hy41_dfly,fitq2_exec}.rs`, `kernels/sm86/hy41_{mla,moe}_sm86.cu`, `crates/ds-models/src/models/hy41/gpu_runtime.rs`, HANDOFF).
-2. ≤14 ms 잔여: 소형 커널 융합(rmsnorm→iHC pre/post, finish→plain8 S=1), MLA 1.0 ms 초과분, fq6 fused 66% BW.
-3. 실AR 병목 = CPU 미스(~0.34 ms/전문가, DDR ~6 GB/s): 3-Way/2.4bpw에서 해결.
+1. 팀장 검수·커밋(`crates/ds-core/src/fitq2_pack.rs`, `crates/ds-cuda/src/{driver,hy41_cpu_avx2,hy41_exec,hy41_expert_cache}.rs`, HANDOFF).
+2. AR(14.98 t/s)이 K=4 Spec(8.69)보다 빠름 → 서빙 기본은 AR 권장, Spec은 수락률 개선 후 재평가.
+3. 잔여 66.8 ms = GPU 19.8 + 풀 39.0(결합 17.7 GB/s, DDR 트래픽 ~35 GB/s 추정) + 기타 ~8: 다음 레버는 2.4bpw(바이트 감소) 또는 Scratch 슬롯/분배 미세조정.
