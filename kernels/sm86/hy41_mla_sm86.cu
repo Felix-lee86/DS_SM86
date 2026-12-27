@@ -134,6 +134,25 @@ extern "C" __global__ void hy41_rmsnorm_f32_kernel(
   }
 }
 
+// 대배치 프리필: kv_a[M,576] → latent[M,512](RMSNorm) + pe[M,64]. grid=M, block=256.
+// 행별 memcpy 2회 + hy41_rmsnorm_f32_kernel(width=512)과 같은 연산·같은 합산 순서(비트 동일).
+extern "C" __global__ void hy41_kv_split_norm_kernel(
+    const float* kv_a, const void* weight, float* latent, float* pe, int w_is_bf16, float eps) {
+  __shared__ float red[8];
+  const float* x = kv_a + blockIdx.x * 576;
+  float ss = 0;
+  for (int d = threadIdx.x; d < 512; d += 256) {
+    float v = x[d];
+    ss += v * v;
+  }
+  float inv = rsqrtf(q4c_block_sum<256>(ss, red) / 512 + eps);
+  for (int d = threadIdx.x; d < 512; d += 256) {
+    float w = w_is_bf16 ? q4c_bf16((const uint16_t*)weight, d) : ((const float*)weight)[d];
+    latent[blockIdx.x * 512 + d] = x[d] * inv * w;
+  }
+  if (threadIdx.x < 64) pe[blockIdx.x * 64 + threadIdx.x] = x[512 + threadIdx.x];
+}
+
 // grid=(H + (k_rope != nullptr), M), block=32. q[M,H,width=256 또는 128], k_rope[M,64].
 // pos[M] 또는 pos[M,3]. 인터리브 [12,10,10]은 THW 10회 뒤 TT.
 // _common.py와 같이 FP32 양의 지수 거듭제곱의 역수를 먼저 구한 후 위치를 곱한다.
@@ -374,6 +393,305 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     }
     y = q4c_warp_sum(y);
     if (!lane) out[offset + d] = y * q4c_sigmoid(gate[offset + d]);
+  }
+}
+
+// ───────── 대배치 프리필 어텐션(밀집 구간 전용: SWA ring=512 또는 DSA pos<2048) ─────────
+// 디코드 커널은 (헤드, 토큰)마다 kv_b(448×512)와 창 전체 KV 행을 다시 읽는다. 프리필은 연속 16토큰이
+// 같은 헤드의 kv_b·KV 행을 공유하므로 CTA 하나가 16토큰을 맡아 한 번만 읽는다(온라인 softmax, KC행 청크).
+// 점수 내적·워프 합산 순서는 디코드와 같고, softmax/값 합산은 청크 재스케일로 순서만 다르다(FP32 근사 동일).
+namespace {
+template <int MODE>
+__device__ __forceinline__ float kv_at(const void* cache, const __half* scales, const float* staged,
+                                       int slot, int j) {
+  return slot < 0 ? staged[(~slot) * 576 + j] : read_kv(cache, scales, MODE, slot * 576 + j);
+}
+constexpr int PF_TQ = 16, PF_KC = 128;
+struct PfSmem {
+  float aq[PF_TQ][576];  // q 스테이징 → aq → weighted[TQ][512]로 재사용
+  float pr[PF_KC][PF_TQ];  // 키 우선(값 단계 float4 브로드캐스트)
+  float mrun[PF_TQ], lrun[PF_TQ], alpha[PF_TQ];
+};
+// 레인별 32개 부분합을 31회 셔플로 reduce-scatter: 종료 시 레인 L이 인덱스 L의 워프 합을 갖는다.
+template <int S>
+__device__ __forceinline__ void rs_step(float (&v)[32], int lane) {
+  const bool up = lane & S;
+#pragma unroll
+  for (int i = 0; i < S; ++i) {
+    const float send = up ? v[i] : v[i + S];
+    const float keep = up ? v[i + S] : v[i];
+    v[i] = keep + __shfl_xor_sync(0xffffffffu, send, S);
+  }
+}
+__device__ __forceinline__ float warp_reduce_scatter32(float (&v)[32]) {
+  const int lane = threadIdx.x & 31;
+  rs_step<16>(v, lane);
+  rs_step<8>(v, lane);
+  rs_step<4>(v, lane);
+  rs_step<2>(v, lane);
+  rs_step<1>(v, lane);
+  return v[0];
+}
+// SP=false(밀집): CTA = (헤드 1, 연속 토큰 16), 행 = 토큰. SP=true(DSA 희소, 전 토큰 pos>=2048):
+// CTA = (헤드 16, 토큰 1), 행 = 헤드 — 같은 토큰의 16헤드가 선택 풀 KV 2048행을 공유해 읽는다.
+template <int MODE, bool SP>
+__device__ __forceinline__ void mla_prefill(
+    PfSmem& sm, const float* q, const float* gate, const float* kv_b, const float* sink,
+    const void* cache, const __half* scales, const float* staged, const int* sel,
+    const int* pos, float* out, int M, int kv_mode, int ring) {
+  constexpr int TQ = PF_TQ, KC = PF_KC;
+  auto& aq = sm.aq;
+  auto& pr = sm.pr;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int H = SP ? gridDim.x * TQ : gridDim.x;
+  const int r0 = SP ? blockIdx.y : blockIdx.y * TQ, mg = SP ? TQ : min(TQ, M - r0);
+  const bool kvb_bf16 = (kv_mode & 8) != 0;
+  auto head = [&](int r) { return SP ? blockIdx.x * TQ + r : blockIdx.x; };
+  const float* b = kv_b + head(0) * 448 * 512;
+  const uint16_t* b16 = reinterpret_cast<const uint16_t*>(kv_b) + head(0) * 448 * 512;
+  auto ld_b = [&](int idx) -> float {
+    return kvb_bf16 ? __uint_as_float(uint32_t(b16[idx]) << 16) : b[idx];
+  };
+  auto row = [&](int r) {
+    return SP ? (r0 * H + head(r)) * 256 : (min(r0 + r, M - 1) * H + head(0)) * 256;
+  };
+  // 1) q[r][0..256) 스테이징 후 aq[r][c] = Σ_d q[r][d]·B[d][c] (c<512), aq[r][512+j] = q[r][192+j]
+  for (int i = t; i < TQ * 256; i += 256) aq[i >> 8][i & 255] = __ldg(q + row(i >> 8) + (i & 255));
+  if (t < TQ) {
+    sm.mrun[t] = sink[head(t)];
+    sm.lrun[t] = 0.f;
+  }
+  __syncthreads();
+  {
+    float a0[TQ], a1[TQ];
+#pragma unroll
+    for (int r = 0; r < TQ; ++r) a0[r] = a1[r] = 0.f;
+    if constexpr (SP) {
+      // 행마다 헤드(kv_b 슬라이스)가 다르다: 행 r의 B_k는 h=head(r)에서 오프셋 r·448·512.
+#pragma unroll
+      for (int r = 0; r < TQ; ++r) {
+        const int hb = r * 448 * 512;
+#pragma unroll 4
+        for (int d = 0; d < 192; ++d) {
+          const float qd = aq[r][d];
+          a0[r] = fmaf(qd, ld_b(hb + d * 512 + t), a0[r]);
+          a1[r] = fmaf(qd, ld_b(hb + d * 512 + t + 256), a1[r]);
+        }
+      }
+    } else {
+#pragma unroll 2
+      for (int d = 0; d < 192; ++d) {
+        const float w0 = ld_b(d * 512 + t), w1 = ld_b(d * 512 + t + 256);
+#pragma unroll
+        for (int r = 0; r < TQ; ++r) {
+          const float qd = aq[r][d];
+          a0[r] = fmaf(qd, w0, a0[r]);
+          a1[r] = fmaf(qd, w1, a1[r]);
+        }
+      }
+    }
+    float rp[TQ];
+#pragma unroll
+    for (int r = 0; r < TQ; ++r) rp[r] = t < 64 ? aq[r][192 + t] : 0.f;
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < TQ; ++r) {
+      aq[r][t] = a0[r];
+      aq[r][t + 256] = a1[r];
+      if (t < 64) aq[r][512 + t] = rp[r];
+    }
+  }
+  __syncthreads();
+  const int p0 = pos[0], pfirst = pos[r0], plast = pos[r0 + mg - 1];
+  const int klo = ring ? max(0, pfirst - (ring - 1)) : 0;
+  // 키 열거: 밀집은 [klo, plast] 연속, 희소는 디코드와 같은 순서(선택 풀 511개 ×4 + 현재 풀 인과 구간).
+  const int nkeys = SP ? 2045 + (pfirst & 3) : plast - klo + 1;
+  const int* srow = sel + (SP ? r0 * 512 : 0);
+  auto key_of = [&](int i) {
+    if constexpr (SP) return i < 511 * 4 ? 4 * srow[i >> 2] + (i & 3) : pfirst + 1 - nkeys + i;
+    else return klo + i;
+  };
+  auto slot_of = [&](int k) {
+    if constexpr (SP) return k;
+    else return staged && k >= p0 ? ~(k - p0) : (ring ? k % ring : k);
+  };
+  float acc0[TQ], acc1[TQ];
+#pragma unroll
+  for (int r = 0; r < TQ; ++r) acc0[r] = acc1[r] = 0.f;
+  for (int kc = 0; kc < nkeys; kc += KC) {
+    const int kn = min(KC, nkeys - kc);
+    // 2) 점수: 워프가 키 2개 행을 레지스터에 올려 16토큰 aq와 내적(aq 1회 읽기당 FMA 2회).
+#pragma unroll 1
+    for (int jb = warp * 2; jb < KC; jb += 16) {
+      float v[2][18];
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const bool in = jb + e < kn;
+        const int slot = in ? slot_of(key_of(kc + jb + e)) : 0;
+#pragma unroll
+        for (int d = 0; d < 18; ++d)
+          v[e][d] = in ? kv_at<MODE>(cache, scales, staged, slot, d * 32 + lane) : 0.f;
+      }
+      float part[32];
+#pragma unroll
+      for (int r = 0; r < TQ; ++r) {
+        float d0 = 0, d1 = 0;
+#pragma unroll
+        for (int d = 0; d < 18; ++d) {
+          const float a = aq[r][d * 32 + lane];
+          d0 = fmaf(a, v[0][d], d0);
+          d1 = fmaf(a, v[1][d], d1);
+        }
+        part[2 * r] = d0;
+        part[2 * r + 1] = d1;
+      }
+      const float sc = warp_reduce_scatter32(part) * (1.f / 16.f);
+      const int r = lane >> 1, j = jb + (lane & 1);
+      bool ok = j < kn;
+      if constexpr (!SP) {
+        const int k = key_of(kc + j), pk = pos[r0 + min(r, mg - 1)];
+        ok = ok && r < mg && k <= pk && (!ring || k > pk - ring);
+      }
+      pr[j][r] = ok ? sc : -INFINITY;
+    }
+    __syncthreads();
+    // 3) 온라인 softmax(토큰별 러닝 max·합, sink로 초기화)
+    for (int r = warp; r < TQ; r += 8) {
+      float mx = -INFINITY;
+      for (int j = lane; j < KC; j += 32) mx = fmaxf(mx, pr[j][r]);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      const float mo = sm.mrun[r], mn = fmaxf(mo, mx);
+      float sum = 0;
+      for (int j = lane; j < KC; j += 32) {
+        const float e = expf(pr[j][r] - mn);
+        pr[j][r] = e;
+        sum += e;
+      }
+      sum = q4c_warp_sum(sum);
+      if (!lane) {
+        const float al = expf(mo - mn);
+        sm.alpha[r] = al;
+        sm.lrun[r] = sm.lrun[r] * al + sum;
+        sm.mrun[r] = mn;
+      }
+    }
+    __syncthreads();
+    // 4) 값: 스레드가 열 t, t+256을 16토큰 누적(키당 확률 float4 4회 브로드캐스트)
+#pragma unroll
+    for (int r = 0; r < TQ; ++r) {
+      acc0[r] *= sm.alpha[r];
+      acc1[r] *= sm.alpha[r];
+    }
+#pragma unroll 2
+    for (int j = 0; j < kn; ++j) {
+      const int slot = slot_of(key_of(kc + j));
+      const float v0 = kv_at<MODE>(cache, scales, staged, slot, t);
+      const float v1 = kv_at<MODE>(cache, scales, staged, slot, t + 256);
+      const float4* p4 = reinterpret_cast<const float4*>(pr[j]);
+#pragma unroll
+      for (int g = 0; g < TQ / 4; ++g) {
+        const float4 p = p4[g];
+        acc0[4 * g] = fmaf(p.x, v0, acc0[4 * g]);
+        acc1[4 * g] = fmaf(p.x, v1, acc1[4 * g]);
+        acc0[4 * g + 1] = fmaf(p.y, v0, acc0[4 * g + 1]);
+        acc1[4 * g + 1] = fmaf(p.y, v1, acc1[4 * g + 1]);
+        acc0[4 * g + 2] = fmaf(p.z, v0, acc0[4 * g + 2]);
+        acc1[4 * g + 2] = fmaf(p.z, v1, acc1[4 * g + 2]);
+        acc0[4 * g + 3] = fmaf(p.w, v0, acc0[4 * g + 3]);
+        acc1[4 * g + 3] = fmaf(p.w, v1, acc1[4 * g + 3]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < TQ; ++r) {
+    const float inv = 1.f / (sm.lrun[r] + expf(sink[head(r)] - sm.mrun[r]));
+    aq[r][t] = acc0[r] * inv;
+    aq[r][t + 256] = acc1[r] * inv;
+  }
+  __syncthreads();
+  if constexpr (SP) {
+    // 5') 희소: 행(헤드)마다 B_v가 다르다. 워프 w가 출력 32차원(32w..)을 맡아 32개 부분합 reduce-scatter.
+#pragma unroll 1
+    for (int r = 0; r < TQ; ++r) {
+      const int hb = r * 448 * 512 + (192 + 32 * warp) * 512;
+      float a[16];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) a[i] = aq[r][i * 32 + lane];
+      float part[32];
+#pragma unroll
+      for (int dd = 0; dd < 32; ++dd) {
+        float y = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) y = fmaf(a[i], ld_b(hb + dd * 512 + i * 32 + lane), y);
+        part[dd] = y;
+      }
+      const float y = warp_reduce_scatter32(part);
+      const int o = row(r) + 32 * warp + lane;
+      out[o] = y * q4c_sigmoid(gate[o]);
+    }
+    return;
+  }
+  // 5) 출력 B_v: 워프가 행 2개(d, d+8)를 맡아 16토큰 부분합 32개를 reduce-scatter.
+#pragma unroll 1
+  for (int d = warp; d < 256; d += 16) {
+    float w0[16], w1[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      w0[i] = ld_b((192 + d) * 512 + i * 32 + lane);
+      w1[i] = ld_b((200 + d) * 512 + i * 32 + lane);
+    }
+    float part[32];
+#pragma unroll
+    for (int r = 0; r < TQ; ++r) {
+      float y0 = 0, y1 = 0;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float a = aq[r][i * 32 + lane];
+        y0 = fmaf(a, w0[i], y0);
+        y1 = fmaf(a, w1[i], y1);
+      }
+      part[2 * r] = y0;
+      part[2 * r + 1] = y1;
+    }
+    const float y = warp_reduce_scatter32(part);
+    const int r = lane >> 1, dd = d + 8 * (lane & 1);
+    if (r < mg) {
+      const int o = row(r) + dd;
+      out[o] = y * q4c_sigmoid(gate[o]);
+    }
+  }
+}
+} // namespace
+
+// grid=(H, ceil(M/16)), block=256. q/gate/out[M,H,256], pos[M] 연속. staged[M,576] FP32는 pos[0]..pos[0]+M-1
+// 위치의 이번 타일 행(SWA). DSA(ring=0)는 staged=nullptr이고 모든 pos<2048(밀집)이어야 한다.
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_gated_mla_prefill_kernel(
+    const float* q, const float* gate, const float* kv_b, const float* sink,
+    const void* cache, const __half* scales, const float* staged,
+    const int* pos, float* out, int M, int kv_mode, int ring) {
+  __shared__ __align__(16) PfSmem sm;
+  switch (kv_mode & 7) {
+    case 0: mla_prefill<0, false>(sm, q, gate, kv_b, sink, cache, scales, staged, nullptr, pos, out, M, kv_mode, ring); break;
+    case 1: mla_prefill<1, false>(sm, q, gate, kv_b, sink, cache, scales, staged, nullptr, pos, out, M, kv_mode, ring); break;
+    case 2: mla_prefill<2, false>(sm, q, gate, kv_b, sink, cache, scales, staged, nullptr, pos, out, M, kv_mode, ring); break;
+    default: mla_prefill<3, false>(sm, q, gate, kv_b, sink, cache, scales, staged, nullptr, pos, out, M, kv_mode, ring); break;
+  }
+}
+
+// grid=(H/16, M), block=256. DSA 희소 구간(모든 pos>=2048, ring=0) 프리필: sel[M,512]는 인덱서 선택 풀.
+// KV(타일 행 포함)는 실행 전에 캐시에 기록돼 있어야 한다(디코드 커널 staged=0 경로와 같은 키 집합).
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_gated_mla_sparse_prefill_kernel(
+    const float* q, const float* gate, const float* kv_b, const float* sink,
+    const void* cache, const __half* scales, const int* pos, const int* sel, float* out,
+    int M, int kv_mode) {
+  __shared__ __align__(16) PfSmem sm;
+  switch (kv_mode & 7) {
+    case 0: mla_prefill<0, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
+    case 1: mla_prefill<1, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
+    case 2: mla_prefill<2, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
+    default: mla_prefill<3, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
   }
 }
 

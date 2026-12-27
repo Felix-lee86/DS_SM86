@@ -633,7 +633,7 @@ struct EngramLayerGpu<'d> {
     hc_scales_4: DeviceBuf<'d>,
 }
 
-type PrefetchItem = Result<(Vec<f32>, Vec<u8>, u64)>;
+pub(crate) type PrefetchItem = Result<(Vec<f32>, Vec<u8>, u64)>;
 
 struct PrefetchState {
     gen: u64,
@@ -653,7 +653,7 @@ struct PrefetchShared {
     done_cv: Condvar,
 }
 
-fn layer_slot_idx(layer_id: usize) -> Option<usize> {
+pub(crate) fn layer_slot_idx(layer_id: usize) -> Option<usize> {
     ENGRAM_LAYERS.iter().position(|&l| l == layer_id)
 }
 
@@ -1105,9 +1105,9 @@ impl<'d> Hy41EngramRuntime<'d> {
         let Some(slot) = layer_slot_idx(layer_id) else {
             return Ok(());
         };
-        let Some(lg) = self.gpu_layers.get(&layer_id) else {
+        if !self.gpu_layers.contains_key(&layer_id) {
             return Ok(());
-        };
+        }
         let m = cur_tokens.len();
         if m == 0 || m > MAX_M {
             return Err(format!("Engram M 범위 오류: {m}"));
@@ -1141,8 +1141,73 @@ impl<'d> Hy41EngramRuntime<'d> {
                 cur_tokens,
             )?
         };
-        self.total_rows_read += n_uniq;
         self.lookup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        self.apply_lookup(layer_id, exec, ew, (emb_host, keep, n_uniq), m)
+    }
+
+    /// 프리필 대배치: Engram 층 × 16행 그룹 조회를 스레드 병렬로 미리 계산한다. 조회는 토큰 ID에만
+    /// 의존하므로(활성값 무관) 그룹별 동기 조회와 같은 결과다. 반환 `[슬롯][그룹]`.
+    pub(crate) fn prefill_lookups(
+        &mut self,
+        history: &[u32],
+        start: usize,
+        spans: &[(usize, usize)],
+    ) -> Vec<Vec<PrefetchItem>> {
+        let t0 = std::time::Instant::now();
+        let sh = &self.shared;
+        let slots = sh.host_layers.len();
+        let jobs: Vec<(usize, usize)> = (0..slots).flat_map(|s| (0..spans.len()).map(move |g| (s, g))).collect();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(1, 16).min(jobs.len().max(1));
+        let one = |(slot, g): (usize, usize)| -> PrefetchItem {
+            let (o, m) = spans[g];
+            let p = start + o;
+            let prev = |d: usize| (p >= d).then(|| history.get(p - d).copied()).flatten();
+            compute_layer_lookup(
+                &sh.host_layers[slot],
+                slot,
+                &sh.lru,
+                sh.pad_id,
+                sh.image_token_id,
+                [prev(2), prev(1)],
+                &history[p..p + m],
+            )
+        };
+        let mut flat: Vec<Option<PrefetchItem>> = (0..jobs.len()).map(|_| None).collect();
+        std::thread::scope(|sc| {
+            let per = jobs.len().div_ceil(threads);
+            for (ch, out) in jobs.chunks(per).zip(flat.chunks_mut(per)) {
+                sc.spawn(move || {
+                    for (j, o) in ch.iter().zip(out.iter_mut()) {
+                        *o = Some(one(*j));
+                    }
+                });
+            }
+        });
+        self.lookup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let mut it = flat.into_iter().map(|x| x.unwrap_or_else(|| Err("Engram 프리필 조회 누락".into())));
+        (0..slots).map(|_| it.by_ref().take(spans.len()).collect()).collect()
+    }
+
+    /// 조회 결과(`apply_layer` 또는 [`Self::prefill_lookups`])로 GPU H2D + 선형 5종 + 융합 커널을 실행한다.
+    pub(crate) fn apply_lookup(
+        &mut self,
+        layer_id: usize,
+        exec: &mut Hy41Exec<'_, 'd>,
+        ew: &Hy41EngramLayerWeights,
+        item: (Vec<f32>, Vec<u8>, u64),
+        m: usize,
+    ) -> Result<()> {
+        let (emb_host, keep, n_uniq) = item;
+        let Some(slot) = layer_slot_idx(layer_id) else {
+            return Ok(());
+        };
+        let Some(lg) = self.gpu_layers.get(&layer_id) else {
+            return Ok(());
+        };
+        if m == 0 || m > MAX_M {
+            return Err(format!("Engram M 범위 오류: {m}"));
+        }
+        self.total_rows_read += n_uniq;
 
         // GPU H2D + 5개 plain8 선형(key_projs[0..4], value_proj) + 융합 커널 1회
         let t1 = std::time::Instant::now();

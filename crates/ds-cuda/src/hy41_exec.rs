@@ -4,7 +4,7 @@
 
 use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
 use crate::driver::{CudaDriver, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode};
-use crate::fitq2_exec::{fitq2_a8_scratch_layout, Fitq2Kernels};
+use crate::fitq2_exec::{fitq2_a8_scratch_layout, Fitq2Kernels, Fitq2PrefillKernels};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -309,6 +309,8 @@ struct Kernels<'d> {
     bf: CudaModule<'d>,
     fp: Fp32Gemv,
     fit: Fitq2Kernels<'d>,
+    /// `fitq2_prefill_sm86` Tensor Core 대배치 GEMM(`M > 16` 프리필 전용).
+    pf: Fitq2PrefillKernels<'d>,
     st: CudaStream<'d>,
     a: DeviceBuf<'d>,
     scale: u64,
@@ -337,6 +339,12 @@ fn splitk_target_ctas() -> u32 {
             .unwrap_or(136)
     })
 }
+/// 진단 A/B(`HY41_PLAIN8_MMA=1`): M=2..16 plain8을 GEMV 대신 Tensor Core 융합 m16 MMA로 보낸다.
+/// M=1(GEMV)과 합산 순서가 달라져 AR==Spec 비트 동일이 깨지므로 기본은 끔(측정 전용).
+fn plain8_mma_ab() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HY41_PLAIN8_MMA").is_ok_and(|v| v.trim() == "1"))
+}
 /// plain8 GEMV K 분할 수: 워프(4행) 수 ≥ 2048이 되도록 하되 청크당 128-K 블록 2개 이상.
 fn plain8_splits(n: usize, k: usize) -> usize {
     8192usize.div_ceil(n).clamp(1, (k / 256).max(1))
@@ -355,6 +363,7 @@ impl<'d> Kernels<'d> {
             bf: module(d, crate::qwen4_fitq_gpu::QWEN4_CUBIN_STEM)?,
             fp: Fp32Gemv::load(&st)?,
             fit: Fitq2Kernels::load(d)?,
+            pf: Fitq2PrefillKernels::load(d)?,
             st,
             scale: a.as_raw() + sc,
             sum: a.as_raw() + su,
@@ -465,7 +474,7 @@ impl<'d> Kernels<'d> {
                 if b.rot_out == 1 && matches!(w, Hy41Linear::Plain8 { .. }) {
                     return self.fit.plain8_lmhead_m16(&self.st, b, a, s, y, m, 1., 0.);
                 }
-                if b.code_id == FQ2_CODE_PLAIN8 && splitk_target_ctas() > 0 {
+                if b.code_id == FQ2_CODE_PLAIN8 && splitk_target_ctas() > 0 && !(m > 1 && plain8_mma_ab()) {
                     return self.plain8_gemv(b, None, a, s, u, y, m);
                 }
                 // 디코드 저-N 투영(N/128 = 12~24 CTA)의 SM 미점유를 split-K로 제거한다.
@@ -490,6 +499,48 @@ impl<'d> Kernels<'d> {
                     return Ok(());
                 }
                 self.fit.mma_s8_b128_f32(&self.st, b, a, s, u, y, m)
+            }
+        }
+    }
+    /// 프리필 대배치 선형(`M > 16`): FITQ2 `plain8`/`packed`는 A8 1회 양자화 + Tensor Core
+    /// `fitq2_pf_dense_packed_kernel`(패킹 스트림 직독, 128×64 타일), `exact`는 행 독립 GEMV(M 무관).
+    /// `a8 = [a_i8, scale, sum]`은 `M×K` 대배치 스크래치. 지원 형상이 아니면 16행 서브배치로 폴백.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_linear_wide(
+        &self,
+        w: &Hy41Linear,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        a8: [u64; 3],
+    ) -> Result<()> {
+        if m <= ROWS {
+            return self.exec_linear(w, x, y, m, n, k);
+        }
+        if w.n_k() != (n as u32, k as u32) || k > MAX_K {
+            return Err(format!("{}: 투영 차원 오류", w.tensor_name()));
+        }
+        match w {
+            Hy41Linear::Exact { ptr, dtype, shape, .. } => {
+                check_shape(w.tensor_name(), shape, &[n, k])?;
+                self.exact(*ptr, *dtype, x, y, m, n, k)
+            }
+            Hy41Linear::Plain8 { binding: b, .. } | Hy41Linear::Packed { binding: b, .. }
+                if n % 128 == 0 && k % 128 == 0 && matches!(b.rot_out, 1 | 128) =>
+            {
+                let [a, s, u] = a8;
+                let m32 = m as u32;
+                self.fit.quant_a8_b128_f32(&self.st, x, b.sign_in, a, s, u, m32, b.k, b.rot_in)?;
+                self.pf.dense_packed_f32(&self.st, b, a, s, u, y, m32)
+            }
+            _ => {
+                for r in (0..m).step_by(ROWS) {
+                    let mr = ROWS.min(m - r);
+                    self.exec_linear(w, x + (r * k * 4) as u64, y + (r * n * 4) as u64, mr, n, k)?;
+                }
+                Ok(())
             }
         }
     }
@@ -701,6 +752,57 @@ pub struct Hy41Routing {
     pub post_w: u64,
 }
 
+/// 대배치 프리필(`M > 16`) 전용 행 버퍼. M=1 CUDA Graph가 캡처한 기본 버퍼 주소와 분리해 최초 사용 시 1회 할당한다.
+struct Wide<'d> {
+    rows: usize,
+    x: DeviceBuf<'d>,
+    post: DeviceBuf<'d>,
+    qr: DeviceBuf<'d>,
+    q: DeviceBuf<'d>,
+    gate: DeviceBuf<'d>,
+    out: DeviceBuf<'d>,
+    kv_a: DeviceBuf<'d>,
+    latent: DeviceBuf<'d>,
+    pe: DeviceBuf<'d>,
+    /// SWA 타일 KV 임시 행 `[rows,576]` FP32(링 덮어쓰기 전 타일 전체 어텐션용).
+    stage: DeviceBuf<'d>,
+    /// DSA 희소 타일 인덱서 선택 풀 `[rows,512]` i32.
+    sel: DeviceBuf<'d>,
+    routed: DeviceBuf<'d>,
+    router: DeviceBuf<'d>,
+    /// `[a_i8, scale, sum]` (`rows × MAX_K` A8 스크래치)
+    a8s: [u64; 3],
+    _a8: DeviceBuf<'d>,
+}
+impl Wide<'_> {
+    fn bytes(&self) -> usize {
+        [&self.x, &self.post, &self.qr, &self.q, &self.gate, &self.out, &self.kv_a, &self.latent, &self.pe]
+            .iter()
+            .chain([&self.stage, &self.sel, &self.routed, &self.router, &self._a8].iter())
+            .map(|b| b.len())
+            .sum()
+    }
+}
+
+/// 프리필 선형 대배치 타일 행 수(`HY41_PF_WIDE`, 기본 256, `0`이면 기존 16행 그룹 경로).
+pub fn hy41_pf_wide() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("HY41_PF_WIDE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256);
+        // 타일 SWA 링 일괄 기록(슬롯 = pos % 512) 충돌을 막기 위해 512행 이하.
+        if v == 0 { 0 } else { v.clamp(2 * ROWS, 512) / ROWS * ROWS }
+    })
+}
+
+/// 프리필 밀집 어텐션 16토큰 공유 커널(`HY41_PF_ATTN`, 기본 켬, `0`이면 디코드 커널 그룹 반복).
+fn hy41_pf_attn() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("HY41_PF_ATTN").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// FP32 KV로 기준 정합을 측정하는 Phase 1 실행기. 층별 가중치 역회전과 캐시 할당은 최초 사용 시 한 번만 한다.
 pub struct Hy41Exec<'w, 'd> {
     driver: &'d CudaDriver,
@@ -747,6 +849,7 @@ pub struct Hy41Exec<'w, 'd> {
     g_attn_post: Vec<Option<CudaGraphExec<'d>>>,
     g_l0_mlp: Option<CudaGraphExec<'d>>,
     g_head: Option<CudaGraphExec<'d>>,
+    wide: Option<Wide<'d>>,
 }
 impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn new(driver: &'d CudaDriver, w: &'w Hy41CoreWeights<'d>, cap: usize) -> Result<Self> {
@@ -811,6 +914,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             g_attn_post: (0..w.layers.len()).map(|_| None).collect(),
             g_l0_mlp: None,
             g_head: None,
+            wide: None,
         })
     }
     fn sync_pos_cur(&mut self, start: usize) -> Result<u64> {
@@ -981,6 +1085,18 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         Ok(())
     }
     fn pre(&self, h: &Hy41HcPreWeights, norm: &Hy41ExactParam, m: usize) -> Result<()> {
+        self.pre_at(self.streams(), self.x.as_raw(), self.post.as_raw(), h, norm, m)
+    }
+    /// iHC pre(행 독립, M 무관): `streams[M,4,D]` → `x[M,D]`, `post[M,4]`.
+    fn pre_at(
+        &self,
+        streams: u64,
+        x: u64,
+        post: u64,
+        h: &Hy41HcPreWeights,
+        norm: &Hy41ExactParam,
+        m: usize,
+    ) -> Result<()> {
         let t0 = Instant::now();
         let f = f32_param(&h.hc_fn, 8 * 4 * D)?;
         let b = f32_param(&h.hc_base, 8)?;
@@ -993,20 +1109,32 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             9,
             m,
             1024,
-            args![self.streams(), f, dots],
+            args![streams, f, dots],
         )?;
         self.k.launch(
             Hy41IhcPre,
             m,
             1,
             1024,
-            args![self.streams(), dots, b, s, self.x.as_raw(), self.post.as_raw(), norm.ptr, bf],
+            args![streams, dots, b, s, x, post, norm.ptr, bf],
         )?;
         self.profile_sync()?;
         self.profile.borrow_mut().ihc_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
     fn post(&self, y: u64, shared: u64, norm: &Hy41ExactParam, m: usize) -> Result<()> {
+        self.post_at(self.streams(), self.post.as_raw(), y, shared, norm, m)
+    }
+    /// iHC post(행 독립, M 무관): `streams[M,4,D]`를 `y`(+`shared`)와 `post[M,4]`로 갱신.
+    fn post_at(
+        &self,
+        streams: u64,
+        post: u64,
+        y: u64,
+        shared: u64,
+        norm: &Hy41ExactParam,
+        m: usize,
+    ) -> Result<()> {
         let t0 = Instant::now();
         let bf = Kernels::norm_dtype(norm, D)?;
         self.k.launch(
@@ -1014,7 +1142,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             m,
             1,
             1024,
-            args![self.streams(), y, self.post.as_raw(), norm.ptr, bf, shared],
+            args![streams, y, post, norm.ptr, bf, shared],
         )?;
         self.profile_sync()?;
         self.profile.borrow_mut().ihc_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1033,12 +1161,22 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         m: usize,
         pos: u64,
     ) -> Result<()> {
-        let (x, q, t, h) = (
-            self.x.as_raw(),
-            self.iq.as_raw(),
-            self.ik.as_raw(),
-            self.iw.as_raw(),
-        );
+        self.index_at(w, pool, start, m, pos, self.x.as_raw(), self.qr.as_raw(), self.sel.as_raw())
+    }
+    /// `x`(iHC 출력)·`qr`(q_a 정규화 출력)의 `m<=16`행 그룹 주소를 받아 인덱서를 실행한다(선택 풀 → `sel[m,512]`).
+    #[allow(clippy::too_many_arguments)]
+    fn index_at(
+        &self,
+        w: &Hy41IndexerWeights,
+        pool: &Pools<'_>,
+        start: usize,
+        m: usize,
+        pos: u64,
+        x: u64,
+        qr: u64,
+        sel: u64,
+    ) -> Result<()> {
+        let (q, t, h) = (self.iq.as_raw(), self.ik.as_raw(), self.iw.as_raw());
         let (v, g) = (pool.value.as_raw(), pool.gate.as_raw());
         let offset = (start % 4 * 128 * 4) as u64;
         // 2048 이전은 밀집 MLA다. 향후 풀 키는 만들되 읽지 않는 점수만 생략한다.
@@ -1046,7 +1184,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         let sparse = start + m + ROWS > 2048;
         if sparse {
             self.k
-                .project(&w.query_projection, self.qr.as_raw(), q, m, 2048, 1024)?;
+                .project(&w.query_projection, qr, q, m, 2048, 1024)?;
             self.k.rope(q, 0, pos, m, 16, 128, 1e7)?;
             self.k.project(&w.head_weight_projection, x, h, m, 16, D)?;
         }
@@ -1100,7 +1238,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 h,
                 pos,
                 self.scores.as_raw(),
-                self.sel.as_raw(),
+                sel,
                 count as i32,
                 0i32
             ],
@@ -1340,6 +1478,213 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.post(x, 0, &w.post_proj_norm, m)?;
         self.cache[layer_idx].as_mut().unwrap().end = start + m;
         Ok(())
+    }
+    /// 대배치 버퍼를 `rows`행 이상으로 보장한다.
+    pub(crate) fn ensure_wide(&mut self, rows: usize) -> Result<()> {
+        if self.wide.as_ref().is_some_and(|w| w.rows >= rows) {
+            return Ok(());
+        }
+        self.wide = None;
+        let d = self.driver;
+        let buf = |width: usize| d.mem_alloc(rows * width * 4).map_err(err);
+        let (_, sc, su, len) = fitq2_a8_scratch_layout(rows, MAX_K)?;
+        let a8 = d.mem_alloc(len).map_err(err)?;
+        let base = a8.as_raw();
+        self.wide = Some(Wide {
+            rows,
+            x: buf(D)?,
+            post: buf(4)?,
+            qr: buf(1024)?,
+            q: buf(MAX_K)?,
+            gate: buf(MAX_K)?,
+            out: buf(MAX_K)?,
+            kv_a: buf(576)?,
+            latent: buf(512)?,
+            pe: buf(64)?,
+            stage: buf(576)?,
+            sel: buf(512)?,
+            routed: buf(1536)?,
+            router: buf(512)?,
+            a8s: [base, base + sc, base + su],
+            _a8: a8,
+        });
+        Ok(())
+    }
+    pub(crate) fn wide_bytes(&self) -> usize {
+        self.wide.as_ref().map_or(0, Wide::bytes)
+    }
+    /// 대배치 어텐션 블록(`m <= wide.rows`, 위치 연속). `streams`는 `[m,4,D]` 잔차 스트림(프리필 상태 직접).
+    /// 선형 5종(q_a·q_b·kv_a·linear_gate·o_proj)·iHC·정규화·RoPE는 M=m 일괄, 인덱서·KV 기록·어텐션 본체만
+    /// 기존 16행 그룹 순서로 실행한다(SWA 스테이지·DSA 풀 꼬리 처리 동일).
+    pub(crate) fn run_attn_wide(
+        &mut self,
+        layer_idx: usize,
+        start: usize,
+        m: usize,
+        streams: u64,
+    ) -> Result<()> {
+        let l = self.w.layers.get(layer_idx).ok_or("Hy41 층 범위 오류")?;
+        let end = self.cache[layer_idx].as_ref().map_or(0, |c| c.end);
+        if m == 0 || start + m > self.cap || (start != 0 && start != end) {
+            return Err(format!("L{layer_idx}: KV 위치 오류 pos={start}, M={m}, end={end}"));
+        }
+        if self.cache[layer_idx].is_none() {
+            let (bf16, int8) = (self.kv_b_bf16, self.kv_int8);
+            self.cache[layer_idx] = Some(Cache::new(
+                self.driver,
+                self.stream(),
+                self.w.pack(),
+                l,
+                self.cap,
+                bf16,
+                int8,
+            )?);
+        }
+        let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        if m > wd.rows {
+            return Err(format!("Hy41 대배치 행 초과 {m} > {}", wd.rows));
+        }
+        let c = self.cache[layer_idx].as_ref().unwrap();
+        let w = &l.attn;
+        let k = &self.k;
+        let h = if l.is_dsa { 32 } else { 64 };
+        let hw = h * 256;
+        let (x, post, qr, q, gate, out) =
+            (wd.x.as_raw(), wd.post.as_raw(), wd.qr.as_raw(), wd.q.as_raw(), wd.gate.as_raw(), wd.out.as_raw());
+        let (a, latent, pe, a8) = (wd.kv_a.as_raw(), wd.latent.as_raw(), wd.pe.as_raw(), wd.a8s);
+        self.pre_at(streams, x, post, &l.hc_attn, &l.input_layernorm, m)?;
+        let t_attn = Instant::now();
+        k.exec_linear_wide(&w.q_a_proj, x, qr, m, 1024, D, a8)?;
+        k.norm(&w.q_a_layernorm, qr, m, 1024)?;
+        k.exec_linear_wide(&w.q_b_proj, qr, q, m, hw, 1024, a8)?;
+        k.exec_linear_wide(&w.kv_a_proj_with_mqa, x, a, m, 576, D, a8)?;
+        let bf = Kernels::norm_dtype(&w.kv_a_layernorm, 512)?;
+        let ln = w.kv_a_layernorm.ptr;
+        k.raw(&k.mla, "hy41_kv_split_norm_kernel", m, 1, 256, args![a, ln, latent, pe, bf, 1e-5f32])?;
+        let pos0 = self.pos.as_raw() + start as u64 * 4;
+        k.rope(q, pe, pos0, m, h, 256, if l.is_dsa { 1e7 } else { 1e4 })?;
+        k.exec_linear_wide(&w.linear_gate, x, gate, m, hw, D, a8)?;
+        let ring = if l.is_dsa { 0i32 } else { 512 };
+        let kv = c.kv.as_raw();
+        let (mode, kv_sc) = c.kv_mode_scales();
+        let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+        let sink = f32_param(&w.learnable_sink_param, h)?;
+        // 밀집 타일(SWA, 또는 DSA 전 위치 < 2048): 타일 KV를 한 번에 기록하고 16토큰 공유 어텐션 1회 실행.
+        let dense = hy41_pf_attn() && m <= 512 && (ring != 0 || start + m <= 2048);
+        // DSA 희소 타일(전 위치 >= 2048): 그룹별 인덱서 선택을 대배치 sel에 모은 뒤 16헤드 공유 커널 1회.
+        let sparse = hy41_pf_attn() && m <= 512 && ring == 0 && start >= 2048;
+        if (dense && l.is_dsa) || sparse {
+            let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
+            for r0 in (0..m).step_by(ROWS) {
+                let (mg, off) = (ROWS.min(m - r0), r0 as u64 * 4);
+                let sel = wd.sel.as_raw() + off * 512;
+                self.index_at(ix, c.pools.as_ref().unwrap(), start + r0, mg, pos0 + off, x + off * D as u64, qr + off * 1024, sel)?;
+            }
+        }
+        if sparse {
+            k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos0, kv, kv_sc, mode, 0i32])?;
+            k.raw(
+                &k.mla,
+                "hy41_gated_mla_sparse_prefill_kernel",
+                h / ROWS,
+                m,
+                256,
+                args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, pos0, wd.sel.as_raw(), out, m as i32, kv_mode],
+            )?;
+        }
+        if dense {
+            let append = |dst: u64, sc: u64, md: i32, r: i32| {
+                k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos0, dst, sc, md, r])
+            };
+            let staged = if ring == 0 { 0u64 } else { wd.stage.as_raw() };
+            if ring == 0 {
+                append(kv, kv_sc, mode, 0)?;
+            } else {
+                append(staged, 0, 3, -1)?;
+            }
+            k.raw(
+                &k.mla,
+                "hy41_gated_mla_prefill_kernel",
+                h,
+                m.div_ceil(ROWS),
+                256,
+                args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
+            )?;
+            if ring != 0 {
+                append(kv, 0, 3, ring)?;
+            }
+        }
+        for r0 in (0..m).step_by(ROWS).filter(|_| !dense && !sparse) {
+            let mg = ROWS.min(m - r0);
+            let sg = start + r0;
+            let pos = self.pos.as_raw() + sg as u64 * 4;
+            let off = |width: usize| (r0 * width * 4) as u64;
+            if l.is_dsa {
+                let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
+                self.index_at(ix, c.pools.as_ref().unwrap(), sg, mg, pos, x + off(D), qr + off(1024), self.sel.as_raw())?;
+            }
+            let (lg, pg, qg, gg, og) = (latent + off(512), pe + off(64), q + off(hw), gate + off(hw), out + off(hw));
+            let stage = if ring == 0 || mg == 1 { 0u64 } else { self.stage.as_raw() };
+            let append = |dst: u64, sc: u64, md: i32, r: i32| {
+                k.launch(Hy41MlaKvAppendI8, 18, mg, 32, args![lg, pg, pos, dst, sc, md, r])
+            };
+            if stage == 0 {
+                append(kv, kv_sc, mode, ring)?
+            } else {
+                append(stage, 0, 3, -1)?
+            }
+            k.launch(
+                Hy41GatedMlaDecode,
+                h,
+                mg,
+                256,
+                args![qg, gg, c.kv_b.as_raw(), sink, kv, kv_sc, stage, 0u64, pos, self.sel.as_raw(), og, kv_mode, ring],
+            )?;
+            if stage != 0 {
+                append(kv, 0, 3, ring)?
+            }
+        }
+        k.exec_linear_wide(&w.o_proj, out, x, m, D, hw, a8)?;
+        self.profile_sync()?;
+        self.profile.borrow_mut().mla_attn_ms += t_attn.elapsed().as_secs_f64() * 1e3;
+        self.post_at(streams, post, x, 0, &w.post_proj_norm, m)?;
+        self.cache[layer_idx].as_mut().unwrap().end = start + m;
+        Ok(())
+    }
+    /// 대배치 SwiGLU(`x[m,D]` → gate/up `[m,n]` → down → `y[m,D]`). 기존 M>1 경로와 같은 커널 순서.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_wide(&self, g: &Hy41Linear, u: &Hy41Linear, d: &Hy41Linear, x: u64, y: u64, m: usize, n: usize) -> Result<()> {
+        let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        let (gate, up, a8) = (wd.gate.as_raw(), wd.out.as_raw(), wd.a8s);
+        if m * n > wd.rows * MAX_K {
+            return Err("Hy41 대배치 SwiGLU 버퍼 부족".into());
+        }
+        let t = Instant::now();
+        self.k.exec_linear_wide(g, x, gate, m, n, D, a8)?;
+        self.k.exec_linear_wide(u, x, up, m, n, D, a8)?;
+        self.k.launch(
+            Hy41SwigluClamped,
+            (n * m).div_ceil(256),
+            1,
+            256,
+            args![gate, up, gate, (m * n) as i32, 0f32],
+        )?;
+        self.k.exec_linear_wide(d, gate, y, m, D, n, a8)?;
+        self.profile_sync()?;
+        self.profile.borrow_mut().shared_mlp_ms += t.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+    /// L0 Dense MLP 대배치(`streams[m,4,D]` 직접 갱신).
+    pub(crate) fn run_l0_dense_wide(&mut self, m: usize, streams: u64) -> Result<()> {
+        let l = &self.w.layers[0];
+        let Hy41LayerMlp::Dense(w) = &l.mlp else {
+            return Err("L0 Dense 누락".into());
+        };
+        let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        let (x, post) = (wd.x.as_raw(), wd.post.as_raw());
+        self.pre_at(streams, x, post, &l.hc_mlp, &l.post_attention_layernorm, m)?;
+        self.swiglu_wide(&w.gate_proj, &w.up_proj, &w.down_proj, x, x, m, 13824)?;
+        self.post_at(streams, post, x, 0, &w.post_fc2_norm, m)
     }
     /// 검증 수락 후 DSA는 `end`만 전진시키고, SWA는 채택된 `1+acc`행만 스테이지에서 링으로 복사한다.
     pub fn commit_verify_accept(&mut self, start: usize, accepted_len: usize) -> Result<()> {
@@ -2495,6 +2840,17 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             eng.begin_prefetch(&[], &[], 0);
         }
         let a8_len = self.a8_scratch.len();
+        let wide = hy41_pf_wide().min(n.div_ceil(ROWS) * ROWS);
+        let tiles: Vec<(usize, usize)> = if wide > ROWS {
+            self.exec.ensure_wide(wide)?;
+            (0..n).step_by(wide).map(|o| (o, wide.min(n - o))).collect()
+        } else {
+            Vec::new()
+        };
+        let mut eng_pre = match self.engram.as_mut() {
+            Some(eng) if !tiles.is_empty() => eng.prefill_lookups(&self.token_history, start, &spans),
+            _ => Vec::new(),
+        };
         let (mut t_a, mut t_moe, mut t_c) = (0f64, 0f64, 0f64);
         for (g, &(o, m)) in spans.iter().enumerate() {
             let ov: Vec<(usize, &[f32])> = overrides
@@ -2509,7 +2865,36 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             let moe = layer != 0;
             let t0 = Instant::now();
             let mut routes = Vec::with_capacity(if moe { ng } else { 0 });
+            if !tiles.is_empty() {
+                // Engram은 16행 그룹별(실행기 스트림 경유, 조회는 층 루프 전 병렬 선계산), 나머지는 대배치
+                // 타일로 프리필 상태를 직접 갱신한다.
+                let slot = crate::hy41_engram::layer_slot_idx(layer);
+                if let (Some(ew), Some(slot)) = (self.exec.w.layers[layer].engram.as_ref(), slot) {
+                    if self.engram.is_some() {
+                        let items = std::mem::take(&mut eng_pre[slot]);
+                        for ((g, &(_, m)), item) in spans.iter().enumerate().zip(items) {
+                            self.pf_move(g, m, &[0], false)?;
+                            self.exec.m = m;
+                            let eng = self.engram.as_mut().unwrap();
+                            eng.apply_lookup(layer, &mut self.exec, ew, item?, m)?;
+                            self.pf_move(g, m, &[0], true)?;
+                        }
+                    }
+                }
+                for &(o, mt) in &tiles {
+                    let streams = self.pf.as_ref().ok_or("프리필 상태 미할당")?.streams.as_raw() + (o * 4 * D * 4) as u64;
+                    self.exec.run_attn_wide(layer, start + o, mt, streams)?;
+                    if moe {
+                        self.moe_route_wide(layer, o, mt)?;
+                    } else {
+                        self.exec.run_l0_dense_wide(mt, streams)?;
+                    }
+                }
+            }
             for (g, &(o, m)) in spans.iter().enumerate() {
+                if !tiles.is_empty() {
+                    break;
+                }
                 self.pf_move(g, m, &[0], false)?;
                 self.exec.m = m;
                 if let Some(eng) = self.engram.as_mut() {
@@ -2633,7 +3018,13 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             };
             t_moe += t1.elapsed().as_secs_f64();
             let t2 = Instant::now();
+            for &(o, mt) in &tiles {
+                self.moe_combine_wide(layer, o, mt, y + (o * HY41_INTER * 4) as u64)?;
+            }
             for (g, &(_, m)) in spans.iter().enumerate() {
+                if !tiles.is_empty() {
+                    break;
+                }
                 self.pf_move(g, m, &[0, 1, 2], false)?;
                 self.exec.m = m;
                 self.moe_combine(layer, m, y + (g * ROWS * HY41_INTER * 4) as u64)?;
@@ -2682,6 +3073,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             s.cpu_ns as f64 * 1e-9,
             s.drain_ns as f64 * 1e-9,
             (self.cache.prefill_bytes()
+                + self.exec.wide_bytes()
                 + self.pf.as_ref().map_or(0, |p| {
                     p.streams.len() + p.post.len() + p.shared.len() + p.a8.len()
                 })) as f64
@@ -2895,6 +3287,78 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         e.profile.borrow_mut().shared_mlp_ms += t_shared.elapsed().as_secs_f64() * 1e3;
 
         Ok(())
+    }
+
+    /// 대배치 MoE 라우팅(프리필 행 `o..o+m`, 16행 정렬): iHC pre·routed_down·라우터 게이트·공유 전문가는
+    /// M=m 일괄, top-16·A8 양자화·D2H만 16행 그룹별로 프리필 상태(`pf.a8`/`pf.pin`)에 직접 기록한다.
+    fn moe_route_wide(&mut self, layer: usize, o: usize, m: usize) -> Result<()> {
+        let core = self.exec.w;
+        let l = core.layers.get(layer).ok_or("Hy41 층 범위 오류")?;
+        let Hy41LayerMlp::Moe(w) = &l.mlp else {
+            return Err("MoE 층만 지원".into());
+        };
+        let a8_len = self.a8_scratch.len();
+        let (streams, post, shared, a8base) = {
+            let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+            (
+                pf.streams.as_raw() + (o * 4 * D * 4) as u64,
+                pf.post.as_raw() + (o * 4 * 4) as u64,
+                pf.shared.as_raw() + (o * D * 4) as u64,
+                pf.a8.as_raw(),
+            )
+        };
+        let cache_bias = self.prefill_cache_bias.unwrap_or(self.cache_bias);
+        let mask = if cache_bias != 0.0 {
+            self.cache.resident_mask_for(layer, self.exec.stream())?
+        } else {
+            0u64
+        };
+        let e = &self.exec;
+        let wd = e.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        let (x, routed, router, a8s) = (wd.x.as_raw(), wd.routed.as_raw(), wd.router.as_raw(), wd.a8s);
+        e.pre_at(streams, x, post, &l.hc_mlp, &l.post_attention_layernorm, m)?;
+        let t_router = Instant::now();
+        e.k.exec_linear_wide(&w.routed_expert_down_proj, x, routed, m, HY41_INTER, D, a8s)?;
+        e.k.project(&w.router.gate_weight, x, router, m, 512, D)?;
+        let bias = f32_param(&w.router.e_score_correction_bias, 512)?;
+        let sign_ptr = self.sign_in_dev[layer - 1].as_raw();
+        let pin = &mut self.pf.as_mut().ok_or("프리필 상태 미할당")?.pin;
+        for r0 in (0..m).step_by(ROWS) {
+            let mg = ROWS.min(m - r0);
+            let g = (o + r0) / ROWS;
+            let ids = a8base + (g * a8_len) as u64;
+            let weights = ids + (mg * 16 * 4) as u64;
+            let [a, sc, su] = route_a8(ids, mg);
+            let logits = router + (r0 * 512 * 4) as u64;
+            e.k.launch(Hy41RouterTopk16, mg, 1, 512, args![logits, bias, ids, weights, mask, cache_bias])?;
+            let rin = routed + (r0 * HY41_INTER * 4) as u64;
+            e.k.fit.quant_a8_b128_f32(&e.k.st, rin, sign_ptr, a, sc, su, mg as u32, HY41_INTER as u32, 128)?;
+            let off = g * route_bytes(ROWS);
+            let buf = &mut pin.as_mut_slice()[off..off + route_bytes(mg)];
+            self.driver.memcpy_d2h_async_at(buf, ids, e.stream()).map_err(err)?;
+        }
+        e.profile_sync()?;
+        e.profile.borrow_mut().router_down_up_ms += t_router.elapsed().as_secs_f64() * 1e3;
+        let s = &w.shared_experts;
+        e.swiglu_wide(&s.gate_proj, &s.up_proj, &s.down_proj, x, shared, m, HY41_INTER)
+    }
+
+    /// 대배치 combine: routed_up `[m,1536]→[m,D]` + iHC post(공유 전문가 합산), 프리필 상태 직접 갱신.
+    fn moe_combine_wide(&mut self, layer: usize, o: usize, m: usize, routed: u64) -> Result<()> {
+        let core = self.exec.w;
+        let l = core.layers.get(layer).ok_or("Hy41 층 범위 오류")?;
+        let Hy41LayerMlp::Moe(w) = &l.mlp else {
+            return Err("MoE 층만 지원".into());
+        };
+        let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
+        let streams = pf.streams.as_raw() + (o * 4 * D * 4) as u64;
+        let post = pf.post.as_raw() + (o * 4 * 4) as u64;
+        let shared = pf.shared.as_raw() + (o * D * 4) as u64;
+        let e = &self.exec;
+        let wd = e.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        let (out, a8s) = (wd.out.as_raw(), wd.a8s);
+        e.k.exec_linear_wide(&w.routed_expert_up_proj, routed, out, m, D, HY41_INTER, a8s)?;
+        e.post_at(streams, post, out, shared, &w.combine_output_norm, m)
     }
 
     /// 라우팅 빈도 집계(진단).
