@@ -297,16 +297,9 @@ impl<'a, 'd> Batch<'a, 'd> {
                     self.k.launch("fitq2_q4_hc_down_kernel", [256, 1, 1], 256, 0, self.st, &mut p)?;
                 }
             }
-            // 4) lo 역-FHT128 + SiLU(/4) + hc.up A8 양자화 1커널 융합
-            let (a_up, sc_up, sum_up) = self.buffers();
-            {
-                let (dos, usg) = (h.down.out_signs, h.up.sign_in);
-                let mut p = kargs![lo, dos, usg, a_up, sc_up, sum_up];
-                unsafe {
-                    self.k.launch("fitq2_hc_mid_quant_kernel", [1, m, 1], 64, 0, self.st, &mut p)?;
-                }
-            }
-            // 5) hc.up + 역-FHT128 + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화 1커널 융합
+            // 4) [lo 역-FHT128 + SiLU(/4) + hc.up A8 양자화(CTA 내 SMEM)] + hc.up + 역-FHT128
+            //    + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화 1커널 융합
+            let (dos, usg) = (h.down.out_signs, h.up.sign_in);
             let (a_out, sc_out, sum_out) = if rot_sign != 0 {
                 self.buffers_at(self.fq.blk)
             } else {
@@ -314,7 +307,7 @@ impl<'a, 'd> Batch<'a, 'd> {
             };
             {
                 let (wup, sup, uos, u) = (h.up.data, h.up.s_row, h.up.out_signs, h.up.unit);
-                let mut p = kargs![wup, sup, uos, a_up, sc_up, xn, blk, tap, rot_sign, a_out, sc_out, sum_out, u, m];
+                let mut p = kargs![wup, sup, uos, lo, dos, usg, xn, blk, tap, rot_sign, a_out, sc_out, sum_out, u, m];
                 unsafe {
                     self.k.launch("fitq2_hc_up_mix_quant_kernel", [16, 1, 1], 512, 0, self.st, &mut p)?;
                 }

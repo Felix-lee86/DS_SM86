@@ -1827,14 +1827,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) fitq2_hc_norm_quant_kernel(
     quant128(fht128(signs4(x1, dn_sign, soff + p1)), norm128, a_dn, sc_dn, sum_dn, row_off + p1);
 }
 
-// HC-2b 융합: lo_rot(256) 역-FHT128 + SiLU(/4) + hc.up용 RHT128+A8 양자화.
-// grid = (1, M, 1), block = 64 (2워프). SMEM 0 B, inv+mid+quant 240회 제거.
-extern "C" __global__ void __launch_bounds__(64, 8) fitq2_hc_mid_quant_kernel(
+// HC-2b: lo_rot(256) 역-FHT128 + SiLU(/4) + hc.up용 RHT128+A8 양자화(워프 1개 = 128열 구간 1개).
+FQ2_INLINE void hc_mid_quant128(
     const float* __restrict__ lo_rot, const u32* __restrict__ dn_osign, const u32* __restrict__ up_sign,
-    int8_t* __restrict__ a_up, float* __restrict__ sc_up, int* __restrict__ sum_up) {
+    int8_t* a_up, float* sc_up, int* sum_up, u32 r, u32 half, u32 lane) {
     using namespace fq2;
-    u32 r = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    u32 col = warp * 128 + lane * 4;
+    u32 col = half * 128 + lane * 4;
     size_t off = size_t(r) * 256 + col;
     float4 v = signs4(fht128(read4(lo_rot + off)), dn_osign, col);
     v.x *= norm128 * 0.25f; v.y *= norm128 * 0.25f; v.z *= norm128 * 0.25f; v.w *= norm128 * 0.25f;
@@ -1845,24 +1843,27 @@ extern "C" __global__ void __launch_bounds__(64, 8) fitq2_hc_mid_quant_kernel(
     quant128(fht128(signs4(v, up_sign, col)), norm128, a_up, sc_up, sum_up, off);
 }
 
-// HC-3 융합: hc.up(plain8 [8192,256]) + 역-FHT128 + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화.
-// grid = (16, 1, 1), block = 512 (16워프). gate_rot VRAM 왕복 및 up+inv+mix+quant 460+회 제거.
+// HC-3 융합: [HC-2b mid 양자화를 CTA마다 SMEM에서 직접 계산] + hc.up(plain8 [8192,256]) + 역-FHT128
+// + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화. mid는 M×256값이라 16 CTA 중복 계산이 런치 1회보다 싸다.
+// grid = (16, 1, 1), block = 512 (16워프 = M≤8행 × 128열 구간 2개). hc_mid_quant 80회/토큰 런치 제거.
 extern "C" __global__ void __launch_bounds__(512, 2) fitq2_hc_up_mix_quant_kernel(
     const uint4* __restrict__ wup, const float* __restrict__ s_up, const u32* __restrict__ up_osign,
-    const int8_t* __restrict__ a_up, const float* __restrict__ sc_up,
+    const float* __restrict__ lo_rot, const u32* __restrict__ dn_osign, const u32* __restrict__ up_sign,
     const float* __restrict__ xn, float* __restrict__ blk_in, float* __restrict__ tap,
     const u32* __restrict__ rot_sign, int8_t* __restrict__ a_out, float* __restrict__ sc_out,
     int* __restrict__ sum_out, float unit, u32 M) {
     using namespace fq2;
     __shared__ int8_t sa[8 * 256];
     __shared__ float ssc[8 * 2];
+    __shared__ int ssum[8 * 2];
     __shared__ float gate[4][8][128];
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     u32 c = blockIdx.x, c128 = c * 128;
-    {
-        u32 m_ld = tid >> 6;
-        reinterpret_cast<int*>(sa)[tid] = (m_ld < M) ? reinterpret_cast<const int*>(a_up)[tid] : 0;
-        if (tid < 16) ssc[tid] = ((tid >> 1) < M) ? sc_up[tid] : 0.f;
+    if ((warp >> 1) < M) {
+        hc_mid_quant128(lo_rot, dn_osign, up_sign, sa, ssc, ssum, warp >> 1, warp & 1, lane);
+    } else {
+        reinterpret_cast<int*>(sa)[tid] = 0;
+        if (!lane) ssc[warp] = 0.f;
     }
     __syncthreads();
     u32 g = lane >> 2, t = lane & 3;
