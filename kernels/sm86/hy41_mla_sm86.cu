@@ -284,3 +284,82 @@ extern "C" __global__ void hy41_router_topk16_kernel(
     if (t < 16) top_w[m * 16 + t] = v / (sum + 1e-20f) * 3.998f;
   }
 }
+
+// grid=(M, 4), block=256. Engram 4L(L1/11/21/31) 어텐션 직전 스트림 잔차 주입.
+// keys[4,M,3072], val[M,3072]는 plain8 선형 결과(바이어스 미포함). BF16 바이어스·정규화·게이트를 1커널 융합.
+extern "C" __global__ void hy41_engram_apply_kernel(
+    float* streams,
+    const float* keys,
+    const float* val,
+    const __nv_bfloat16* key_bias,
+    const __nv_bfloat16* val_bias,
+    const __nv_bfloat16* norm_key,
+    const __nv_bfloat16* norm_query,
+    const __nv_bfloat16* pre_gamma,
+    const __nv_bfloat16* hc_scales,
+    const unsigned char* keep,
+    int m) {
+  const int tok = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+  if (keep && keep[tok] == 0) return;
+
+  __shared__ float red[3][8];
+  const int lane = t & 31, warp = t >> 5;
+  float* st_row = streams + ((tok * 4 + s) * D);
+  const float* k_row = keys + ((s * m + tok) * D);
+  const float* v_row = val + (tok * D);
+  const __nv_bfloat16* kb = key_bias + (s * D);
+  const __nv_bfloat16* nk = norm_key + (s * D);
+  const __nv_bfloat16* nq = norm_query + (s * D);
+  const __nv_bfloat16* hs = hc_scales + (s * D);
+
+  constexpr float eps = 1.1920929e-7f;
+  float k_sq = 0.f, q_sq = 0.f, v_sq = 0.f;
+  for (int i = t; i < D; i += 256) {
+    float kv = k_row[i] + __bfloat162float(kb[i]);
+    float qv = st_row[i];
+    float vv = v_row[i] + __bfloat162float(val_bias[i]);
+    k_sq += kv * kv;
+    q_sq += qv * qv;
+    v_sq += vv * vv;
+  }
+  k_sq = q4c_warp_sum(k_sq);
+  q_sq = q4c_warp_sum(q_sq);
+  v_sq = q4c_warp_sum(v_sq);
+  if (!lane) {
+    red[0][warp] = k_sq;
+    red[1][warp] = q_sq;
+    red[2][warp] = v_sq;
+  }
+  __syncthreads();
+  float tk = 0.f, tq = 0.f, tv = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    tk += red[0][w];
+    tq += red[1][w];
+    tv += red[2][w];
+  }
+  const float k_inv = rsqrtf(tk * (1.f / 3072.f) + eps);
+  const float q_inv = rsqrtf(tq * (1.f / 3072.f) + eps);
+  const float v_inv = rsqrtf(tv * (1.f / 3072.f) + eps);
+
+  float dot = 0.f;
+  for (int i = t; i < D; i += 256) {
+    float kn = (k_row[i] + __bfloat162float(kb[i])) * k_inv * __bfloat162float(nk[i]);
+    float qn = st_row[i] * q_inv * __bfloat162float(nq[i]);
+    dot += qn * kn;
+  }
+  dot = q4c_warp_sum(dot);
+  if (!lane) red[0][warp] = dot;
+  __syncthreads();
+  float dsum = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) dsum += red[0][w];
+  const float scaled = dsum * rsqrtf(3072.f);
+  const float sroot = copysignf(sqrtf(fmaxf(fabsf(scaled), 1e-6f)), scaled);
+  const float gate = q4c_sigmoid(sroot);
+
+  for (int i = t; i < D; i += 256) {
+    float sig = (v_row[i] + __bfloat162float(val_bias[i])) * v_inv * __bfloat162float(pre_gamma[i]);
+    st_row[i] += (gate + __bfloat162float(hs[i])) * sig;
+  }
+}

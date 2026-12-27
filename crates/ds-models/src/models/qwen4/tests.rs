@@ -328,7 +328,7 @@ fn registry_static_dispatch_monomorphization() {
     assert_eq!(ModelKind::Qwen4.arch_id(), "Qwen4");
     assert_eq!(
         ModelKind::PLUGIN_MODULES,
-        &["muse_glimmer", "qwen4"]
+        &["muse_glimmer", "qwen4", "hy41"]
     );
     assert_eq!(Qwen4Moe::ARCH_ID, "Qwen4");
 

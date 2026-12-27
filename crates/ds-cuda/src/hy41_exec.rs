@@ -710,6 +710,33 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn stream(&self) -> &CudaStream<'d> {
         &self.k.st
     }
+    /// 요청 간 세션 초기화: 모든 층 KV 끝 위치를 0으로 되돌린다(`kv_b`·버퍼 재사용).
+    pub fn reset_session(&mut self) {
+        for c in self.cache.iter_mut().flatten() {
+            c.end = 0;
+        }
+        self.m = 0;
+    }
+    pub(crate) fn exec_linear(
+        &self,
+        l: &Hy41Linear,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.k.exec_linear(l, x, y, m, n, k)
+    }
+    pub(crate) fn launch_mla(
+        &self,
+        id: KernelId,
+        grid: [u32; 3],
+        threads: u32,
+        p: &mut [*mut c_void],
+    ) -> Result<()> {
+        self.k.launch(id, grid[0] as usize, grid[1] as usize, threads, p)
+    }
     /// 누적 프로파일 스냅샷과 초기화.
     pub fn profile_snapshot(&self) -> Hy41Profile {
         self.profile.borrow().clone()
@@ -1247,6 +1274,9 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     max_supported_code: u32,
     dfly: crate::hy41_dfly::Hy41Dfly<'d>,
     dfly_load_s: f64,
+    engram: Option<crate::hy41_engram::Hy41EngramRuntime<'d>>,
+    token_history: Vec<u32>,
+    pending_verify_tokens: Vec<u32>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1365,6 +1395,13 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let t_kv = Instant::now();
         exec.prewarm_kv_caches(12)?;
         let kv_init_s = t_kv.elapsed().as_secs_f64();
+        let engram = crate::hy41_engram::Hy41EngramRuntime::try_new(
+            driver,
+            exec.stream(),
+            w,
+            pack.manifest(),
+            model_dir,
+        )?;
         let finish_mod = module(driver, Hy41MoeFinish.artifact_stem())?;
         Ok(Self {
             driver,
@@ -1387,7 +1424,23 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             max_supported_code: MAX_CODE,
             dfly,
             dfly_load_s,
+            engram,
+            token_history: Vec::with_capacity(cap.min(4096)),
+            pending_verify_tokens: Vec::with_capacity(ROWS),
         })
+    }
+
+    pub fn engram_enabled(&self) -> bool {
+        self.engram.is_some()
+    }
+    pub fn engram_direct_io(&self) -> bool {
+        self.engram.as_ref().is_some_and(|e| e.is_direct_io())
+    }
+    pub fn engram_lookup_ms(&self) -> f64 {
+        self.engram.as_ref().map_or(0.0, |e| e.lookup_ms)
+    }
+    pub fn engram_apply_ms(&self) -> f64 {
+        self.engram.as_ref().map_or(0.0, |e| e.apply_ms)
     }
 
     pub fn dfly_load_seconds(&self) -> f64 {
@@ -1417,6 +1470,43 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
 
     pub fn position(&self) -> usize {
         self.pos
+    }
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+    /// 새 요청 시작 시 KV·토큰 히스토리만 초기화한다(GPU Hot-LRU 전문가 캐시는 유지).
+    pub fn reset_session(&mut self) {
+        self.exec.reset_session();
+        self.pos = 0;
+        self.token_history.clear();
+        self.pending_verify_tokens.clear();
+    }
+    /// 임의 길이 프롬프트를 16토큰 청크로 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
+    pub fn forward_prefill_chunked(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        if token_ids.is_empty() {
+            return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+        }
+        if self.pos + token_ids.len() > self.cap {
+            return Err(format!(
+                "Hy41 프리필 컨텍스트 초과: pos={} + len={} > cap={}",
+                self.pos,
+                token_ids.len(),
+                self.cap
+            ));
+        }
+        let n_chunks = token_ids.len().div_ceil(ROWS);
+        let mut last_logits = Vec::new();
+        let mut last_hidden = Vec::new();
+        for (ci, chunk) in token_ids.chunks(ROWS).enumerate() {
+            let is_last = ci + 1 == n_chunks;
+            let (logits, hidden) = self.forward_tokens_impl(chunk, false, is_last)?;
+            if is_last {
+                let row = chunk.len() - 1;
+                last_logits = logits[row * VOCAB..(row + 1) * VOCAB].to_vec();
+                last_hidden = hidden[row * D..(row + 1) * D].to_vec();
+            }
+        }
+        Ok((last_logits, last_hidden))
     }
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
@@ -1638,6 +1728,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 검증 수락 결과를 KV 캐시에 커밋하고 다음 앵커 위치로 `pos`를 전진시킨다.
     pub fn commit_verify(&mut self, start: usize, accepted_len: usize) -> Result<()> {
         self.exec.commit_verify_accept(start, accepted_len)?;
+        self.token_history.truncate(start);
+        if accepted_len <= self.pending_verify_tokens.len() {
+            self.token_history
+                .extend_from_slice(&self.pending_verify_tokens[..accepted_len]);
+        }
         self.pos = start + accepted_len;
         Ok(())
     }
@@ -1673,6 +1768,18 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let start = self.pos;
         self.exec.embed_tokens(token_ids)?;
         for layer in 0..HY41_NUM_LAYERS {
+            if let Some(eng) = self.engram.as_mut() {
+                if let Some(ew) = self.exec.w.layers[layer].engram.as_ref() {
+                    eng.apply_layer(
+                        layer,
+                        &mut self.exec,
+                        ew,
+                        &self.token_history,
+                        token_ids,
+                        start,
+                    )?;
+                }
+            }
             if defer {
                 self.exec.run_attn_block_defer(layer, start, m)?;
             } else {
@@ -1681,7 +1788,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             if layer == 0 {
                 self.exec.run_l0_dense_mlp(m)?;
             } else {
-                // Engram(L1/11/21/31)은 Phase 3에서 추가한다.
                 self.run_moe_layer(layer, m)?;
             }
         }
@@ -1702,7 +1808,12 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.exec.stream().synchronize().map_err(err)?;
         self.cache.flush_promotions()?;
         if !defer {
+            self.token_history.truncate(start);
+            self.token_history.extend_from_slice(token_ids);
             self.pos += m;
+        } else {
+            self.pending_verify_tokens.clear();
+            self.pending_verify_tokens.extend_from_slice(token_ids);
         }
         self.exec.profile.borrow_mut().forward_wall_ms +=
             t_all.elapsed().as_secs_f64() * 1e3;
@@ -2318,7 +2429,9 @@ dump('l2',sub(h,2,True))
             let e2e_s = t_e2e.elapsed().as_secs_f64();
             let (free, total) = driver.mem_get_info().map_err(err)?;
             eprintln!(
-                "HY41_DFLY_INIT mode={mode} total_gib={:.2} used_gib={:.2} free_gib={:.2} kv_init_s={:.3} dfly_load_s={:.3} dfly_arena_gib={:.3} dfly_scratch_gib={:.3} kv_b_bf16_gib={:.3} slots={} budget_gib={:.2} e2e_s={e2e_s:.3}",
+                "HY41_DFLY_INIT mode={mode} engram={} direct_io={} total_gib={:.2} used_gib={:.2} free_gib={:.2} kv_init_s={:.3} dfly_load_s={:.3} dfly_arena_gib={:.3} dfly_scratch_gib={:.3} kv_b_bf16_gib={:.3} slots={} budget_gib={:.2} e2e_s={e2e_s:.3}",
+                e2e.engram_enabled(),
+                e2e.engram_direct_io(),
                 total as f64 / gib,
                 (total - free) as f64 / gib,
                 free as f64 / gib,

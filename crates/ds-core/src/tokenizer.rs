@@ -1631,6 +1631,8 @@ pub enum ChatTemplate {
     Muse,
     /// 고전 Mistral: `<s>[INST] {system}\n\n{user} [/INST] ...`.
     Mistral,
+    /// Hy4.1-flash (`hy_v4_flash`) 공식 템플릿.
+    Hy41,
 }
 
 impl ChatTemplate {
@@ -1668,6 +1670,17 @@ impl ChatTemplate {
             Self::Muse => Self::format_muse(messages),
             Self::MuseGlimmer => Self::format_glimmer(messages, effort),
             Self::Mistral => Self::format_mistral(messages),
+            Self::Hy41 => crate::hy41_chat::render_hy41_chat(
+                messages,
+                messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]),
+                &crate::hy41_chat::Hy41ChatOptions {
+                    enable_thinking: effort != Some(ReasoningEffort::None),
+                    reasoning_effort: effort,
+                    add_generation_prompt: true,
+                    preserve_thinking: None,
+                },
+            )
+            .map_err(|e| tok_err(format!("chat template (Hy41): {e}"))),
         }
     }
 
@@ -1909,6 +1922,7 @@ impl ChatTemplate {
                 "[TOOL_CALLS]",
                 "[ARGS]",
             ],
+            Self::Hy41 => crate::hy41_chat::HY41_SPECIAL_TOKENS,
         }
     }
 
@@ -1922,6 +1936,10 @@ impl ChatTemplate {
 
     /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
     pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
+        if matches!(self, Self::Hy41) {
+            // Hy4.1-flash EOS(`<｜hy_end:opensource｜>`) 고정 ID.
+            return Ok(vec![crate::hy41_chat::HY41_EOS_ID]);
+        }
         if matches!(self, Self::MuseGlimmer) {
             // `<|eot|>`는 턴 종료, `<|end_of_text|>`는 EOS다. `<|eom|>`은 다음 메시지
             // 구분자이므로 Reasoning 채널 뒤 답변 생성을 계속하려면 stop에서 제외한다.
@@ -1957,7 +1975,7 @@ impl ChatTemplate {
         }
         let (required, optional): (&[&str], &[&str]) = match self {
             Self::ChatML => (&["<|im_end|>"], &["<|endoftext|>"]),
-            Self::Muse | Self::MuseGlimmer => unreachable!(),
+            Self::Muse | Self::MuseGlimmer | Self::Hy41 => unreachable!(),
             Self::Mistral => (&["</s>"], &[]),
         };
         let mut ids = Vec::new();

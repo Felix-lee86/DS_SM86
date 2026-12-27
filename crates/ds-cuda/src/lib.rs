@@ -28,6 +28,7 @@ pub mod fitq_weights;
 pub mod fitq2_exec;
 pub mod fitq2_weights;
 pub mod hy41_weights;
+pub mod hy41_engram;
 pub mod hy41_exec;
 pub mod hy41_dfly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

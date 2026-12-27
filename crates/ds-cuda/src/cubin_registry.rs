@@ -68,10 +68,11 @@ pub enum KernelId {
     Hy41MoeMid = 25,
     Hy41MoeReduce = 26,
     Hy41MoeFinish = 27,
+    Hy41EngramApply = 28,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 28;
+pub const KERNEL_COUNT: usize = 29;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -256,6 +257,12 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "hy41_moe_sm86",
         symbol: "hy41_moe_finish_kernel",
     },
+    KernelSpec {
+        id: KernelId::Hy41EngramApply,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_engram_apply_kernel",
+    },
 ];
 
 impl KernelId {
@@ -289,6 +296,7 @@ impl KernelId {
         KernelId::Hy41MoeMid,
         KernelId::Hy41MoeReduce,
         KernelId::Hy41MoeFinish,
+        KernelId::Hy41EngramApply,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
