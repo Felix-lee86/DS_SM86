@@ -229,29 +229,37 @@ static inline __m256i foldv(__m256i v) {
                             _mm256_and_si256(_mm256_srli_epi32(v, 4), nib));
 }
 
-#define DEFINE_DECODE_V4(NAME, C, S, FB, COMB, QMODE)                                              \
+/* PAIR=1: 행쌍 레이아웃 [행쌍][열 타일][2][16] 32B 저장(pair_gemv 직결, 단일 타일 stride=16이면
+ * [16][16] 행 우선과 동일). PAIR=0: 행 우선 [16][stride] (부호 코덱 13 → dot_signed_x).
+ * 창 워드: 순환 v[j] = w[imin-1+j] 한 번 로드 → prev = v[idx], cur = v[idx+1]
+ * (idx는 그룹 내 비감소, 최대 2). 타일 밖 읽기·순환 경계만 스칼라 조립. */
+#define DEFINE_DECODE_V4(NAME, C, S, FB, COMB, QMODE, PAIR)                                        \
     static inline void decode_tile_##NAME(const uint32_t* w, uint8_t* out, int out_stride,          \
                                           int col_off) {                                           \
-        enum { WW = 2 * (S) };                                                                     \
-        uint32_t wtmp[WW + 4];                                                                     \
-        wtmp[0] = w[WW - 1];                                                                       \
-        for (int i = 0; i < WW; ++i) wtmp[i + 1] = w[i];                                           \
-        wtmp[WW + 1] = w[0];                                                                       \
-        wtmp[WW + 2] = w[1];                                                                       \
-        wtmp[WW + 3] = w[2];                                                                       \
+        enum { WW = 2 * (S), WPT_ = 2 * (S) + 8 * (FB) };                                          \
         const uint32_t* fine = w + WW;                                                             \
         const __m256i kv0 = _mm256_loadu_si256((const __m256i*)(const void*)k_k0v_l);              \
         const __m256i kv1 = _mm256_loadu_si256((const __m256i*)(const void*)k_k1v_l);              \
         const __m256i nibv = _mm256_set1_epi32(0x0f0f0f0f);                                        \
+        _Pragma("GCC unroll 8")                                                                    \
         for (int k = 0; k < 8; ++k) {                                                              \
             const Hy41GrpTab* gt = &k_grp[(C) - 5][k];                                             \
-            __m256i cur = _mm256_broadcastsi128_si256(                                             \
-                _mm_loadu_si128((const __m128i*)(const void*)(wtmp + gt->imin + 1)));              \
-            __m256i prev = _mm256_broadcastsi128_si256(                                            \
-                _mm_loadu_si128((const __m128i*)(const void*)(wtmp + gt->imin)));                  \
+            const int im = gt->imin;                                                               \
+            __m128i v4;                                                                            \
+            if (im == 0)                                                                           \
+                v4 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)(const void*)w),              \
+                                     _mm_loadu_si128((const __m128i*)(const void*)(w + WW - 4)),   \
+                                     12);                                                          \
+            else if (im + 2 >= WPT_ || im + gt->idx[7] >= WW)                                      \
+                v4 = _mm_setr_epi32((int)w[(im - 1) % WW], (int)w[im % WW],                        \
+                                    (int)w[(im + 1) % WW], (int)w[(im + 2) % WW]);                 \
+            else                                                                                   \
+                v4 = _mm_loadu_si128((const __m128i*)(const void*)(w + im - 1));                   \
+            __m256i v8 = _mm256_broadcastsi128_si256(v4);                                          \
             __m256i idxv = _mm256_loadu_si256((const __m256i*)(const void*)gt->idx);               \
-            cur = _mm256_permutevar8x32_epi32(cur, idxv);                                          \
-            prev = _mm256_permutevar8x32_epi32(prev, idxv);                                        \
+            __m256i prev = _mm256_permutevar8x32_epi32(v8, idxv);                                  \
+            __m256i cur = _mm256_permutevar8x32_epi32(                                             \
+                v8, _mm256_add_epi32(idxv, _mm256_set1_epi32(1)));                                 \
             __m256i shv = _mm256_loadu_si256((const __m256i*)(const void*)gt->sh);                 \
             __m256i rshv = _mm256_sub_epi32(_mm256_set1_epi32(32), shv);                           \
             __m256i st = _mm256_or_si256(_mm256_sllv_epi32(prev, shv),                             \
@@ -320,10 +328,14 @@ static inline __m256i foldv(__m256i v) {
                                           _mm256_slli_epi32(fw, 2));                               \
                 }                                                                                  \
             }                                                                                      \
-            __m128i lo = _mm256_castsi256_si128(qv);                                               \
-            __m128i hi = _mm256_extracti128_si256(qv, 1);                                          \
-            _mm_storeu_si128((__m128i*)(void*)(out + (2 * k) * out_stride + col_off), lo);         \
-            _mm_storeu_si128((__m128i*)(void*)(out + (2 * k + 1) * out_stride + col_off), hi);     \
+            if (PAIR) {                                                                            \
+                _mm256_storeu_si256((__m256i*)(void*)(out + (2 * k) * out_stride + 2 * col_off), qv); \
+            } else {                                                                               \
+                __m128i lo = _mm256_castsi256_si128(qv);                                           \
+                __m128i hi = _mm256_extracti128_si256(qv, 1);                                      \
+                _mm_storeu_si128((__m128i*)(void*)(out + (2 * k) * out_stride + col_off), lo);     \
+                _mm_storeu_si128((__m128i*)(void*)(out + (2 * k + 1) * out_stride + col_off), hi); \
+            }                                                                                      \
         }                                                                                          \
     }
 
@@ -536,15 +548,15 @@ DEFINE_DECODE_V4_FAST8(12, 12, 3, 1, 3)
 DEFINE_DECODE_V4_FAST8(14, 14, 4, 2, 4)
 
 /* C=5 (fq1p75): S=7, fb=0 */
-DEFINE_DECODE_V4(5, 5, 7, 0, 0, 0)
+DEFINE_DECODE_V4(5, 5, 7, 0, 0, 0, 1)
 /* C=7 (fq2p5): S=10, fb=0 */
-DEFINE_DECODE_V4(7, 7, 10, 0, 1, 0)
+DEFINE_DECODE_V4(7, 7, 10, 0, 1, 0, 1)
 /* C=9 (fq3p5): S=6, fb=2 */
-DEFINE_DECODE_V4(9, 9, 6, 2, 0, 2)
+DEFINE_DECODE_V4(9, 9, 6, 2, 0, 2, 1)
 /* C=11 (fq4p5): S=10, fb=2 */
-DEFINE_DECODE_V4(11, 11, 10, 2, 1, 2)
-/* C=13 (fq5p5): S=6, fb=4 */
-DEFINE_DECODE_V4(13, 13, 6, 4, 1, 4)
+DEFINE_DECODE_V4(11, 11, 10, 2, 1, 2, 1)
+/* C=13 (fq5p5): S=6, fb=4 — 부호 코덱은 행 우선 유지 */
+DEFINE_DECODE_V4(13, 13, 6, 4, 1, 4, 0)
 
 /* ------------------------------------------------------------------------- */
 /* 8타일(128열) 블록 디코더 디스패치                                            */
@@ -1083,7 +1095,8 @@ static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
                 int32_t sm_i = sums[(size_t)m * (size_t)n_blocks + (size_t)b];
                 float sm = (float)sm_i;
                 float* ym = y + (size_t)m * y_stride + (size_t)local_off;
-                if (cid == 6 || cid == 8 || cid == 10) {
+                if (cid >= 5 && cid <= 11) {
+                    /* 행쌍 레이아웃 코덱(5..11, q<=57): 정수 내적 동일 → 비트 동일 */
                     pair_gemv(qbuf, xm, sc, centre * sm, ym);
                 } else if (!signed_mode) {
                     _Pragma("GCC unroll 4")
@@ -1110,6 +1123,14 @@ static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
 static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
                       const int32_t* sums, int m_tokens, float* y) {
     hy41_gemm_rows(t, a, scales, sums, m_tokens, 0, t->n >> 4, y, t->n);
+}
+
+/* 단일 텐서 GEMM y[M,N] 노출(스칼라 참조 대조 단위테스트용, hy41_gemm 그대로). */
+void hy41_avx2_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
+                    const int32_t* sums, int m_tokens, float* y) {
+    if (!t || !a || !scales || !sums || !y || m_tokens < 1 || m_tokens > 16) return;
+    if (t->code_id > HY41_CODE_Q5) return;
+    hy41_gemm(t, a, scales, sums, m_tokens, y);
 }
 
 /* ------------------------------------------------------------------------- */

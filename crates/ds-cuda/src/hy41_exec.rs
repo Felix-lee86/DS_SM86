@@ -30,6 +30,9 @@ const MAX_K: usize = 64 * 256;
 /// 전문가 슬롯 예산 산정 시 kv/DFly/wide(청크) 외 지연 할당(프리필 링·cuBLAS·Graph 등) 여유
 /// 기본값(MiB). `HY41_VRAM_SAFETY_MIB`로 재정의.
 const HY41_VRAM_SAFETY_MIB_DEFAULT: usize = 576;
+/// `HY41_VRAM_BUDGET_GIB` 기본값. 실제 예산은 `free_before - reserve`로 클램프되므로
+/// 장치 VRAM 이상으로 잡아 두면 4bpw·3.05bpw 모두 env 없이 최대 슬롯을 확보한다.
+pub const HY41_DEFAULT_VRAM_BUDGET_GIB: f64 = 24.0;
 type Result<T> = std::result::Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -4720,7 +4723,7 @@ dump('l2',sub(h,2,True))
         let budget_gib: f64 = std::env::var("HY41_VRAM_BUDGET_GIB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(15.8);
+            .unwrap_or(HY41_DEFAULT_VRAM_BUDGET_GIB);
         let gen_tokens: usize = std::env::var("HY41_GEN_TOKENS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -4936,7 +4939,7 @@ dump('l2',sub(h,2,True))
         };
         let ctx = env_f("HY41_CTX", 4096.0) as usize;
         let gen = env_f("HY41_GEN_TOKENS", 64.0) as usize;
-        let budget = (env_f("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
+        let budget = (env_f("HY41_VRAM_BUDGET_GIB", HY41_DEFAULT_VRAM_BUDGET_GIB) * 1073741824.0) as usize;
         const EOS: u32 = 120025;
         let mut prompts = vec![
             ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요."),
@@ -5140,7 +5143,7 @@ dump('l2',sub(h,2,True))
         let budget_gib: f64 = std::env::var("HY41_VRAM_BUDGET_GIB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(15.8);
+            .unwrap_or(HY41_DEFAULT_VRAM_BUDGET_GIB);
         let no_promote = std::env::var("HY41_DFLY_NO_PROMOTE").is_ok();
         let budget = if no_promote {
             crate::hy41_expert_cache::slot_bytes(13)? * 2
@@ -5385,7 +5388,7 @@ dump('l2',sub(h,2,True))
         let ctx = env_f("HY41_CTX", 4096.0) as usize;
         let gen = env_f("HY41_GEN_TOKENS", 64.0) as usize;
         let gen_long = env_f("HY41_GEN_LONG", 128.0) as usize;
-        let budget = (env_f("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
+        let budget = (env_f("HY41_VRAM_BUDGET_GIB", HY41_DEFAULT_VRAM_BUDGET_GIB) * 1073741824.0) as usize;
         const EOS: u32 = 120025;
         let mut prompts: Vec<(&str, String, usize)> = vec![
             ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요.".into(), gen),
@@ -5621,7 +5624,7 @@ dump('l2',sub(h,2,True))
         let env_num = |k: &str, d: f64| -> f64 {
             std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
         };
-        let budget = (env_num("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
+        let budget = (env_num("HY41_VRAM_BUDGET_GIB", HY41_DEFAULT_VRAM_BUDGET_GIB) * 1073741824.0) as usize;
         let bench: Vec<usize> = std::env::var("HY41_PF_BENCH")
             .unwrap_or_else(|_| "512,2048,8192".into())
             .split(',')

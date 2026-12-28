@@ -31,8 +31,8 @@ mod linux_impl {
     pub const HY41_DEFAULT_DFLY_K: usize = 4;
     /// DFly2.1 최대 드래프트 토큰 수.
     const HY41_MAX_DFLY_K: usize = 7;
-    /// 기본 VRAM 예산(GiB).
-    const HY41_DEFAULT_VRAM_BUDGET_GIB: f64 = 15.8;
+    // 기본 VRAM 예산(GiB): ds-cuda 단일 상수(클램프는 Hy41E2eExecutor::new).
+    use ds_cuda::hy41_exec::HY41_DEFAULT_VRAM_BUDGET_GIB;
     /// 승격 최소 관측 횟수.
     const HY41_PROMOTE_THRESHOLD: u32 = 2;
     const VOCAB: usize = 120_832;

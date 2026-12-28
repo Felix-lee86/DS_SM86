@@ -1425,6 +1425,95 @@ pub unsafe fn run_sparse_tokens(
 mod tests {
     use super::*;
 
+    extern "C" {
+        fn hy41_avx2_gemm(
+            t: *const Hy41Avx2Tensor,
+            a: *const i8,
+            scales: *const f32,
+            sums: *const i32,
+            m_tokens: i32,
+            y: *mut f32,
+        );
+    }
+
+    /// 게이트: V=4 무부호 코덱(fq1p75/fq2/fq2p5/fq3/fq3p5/fq4/fq4p5 = C5..11) AVX2 GEMM
+    /// == 스칼라 참조(ds-core `decode_fq_tile` + 정수 내적 + 동일 부동소수 순서) 비트 일치, M=1/3/5.
+    #[test]
+    fn fq_gemm_matches_scalar_reference_m135() {
+        if !avx2_available() {
+            return;
+        }
+        use ds_core::fitq2_pack::{decode_fq_tile, FqCode};
+        const CENTRE: [f32; 16] = [
+            1.5, 1.0, 7.5, 15.0, 15.0, 15.0, 22.5, 22.5, 19.0, 21.0, 28.5, 28.5, -13.5, -30.5,
+            -8.0, 0.0,
+        ];
+        let mut rng: u64 = 0x1234_5678_9abc_def1;
+        let mut next_u32 = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let (n, k) = (256usize, 384usize);
+        let (rows16, ktiles, nb) = (n / 16, k / 16, k / 128);
+        for cid in 5u32..=11 {
+            let code = FqCode::from_code_id(cid).unwrap();
+            let wpt = code.words_per_tile();
+            let streams: Vec<u32> = (0..rows16 * ktiles * wpt).map(|_| next_u32()).collect();
+            let s_row: Vec<f32> = (0..n).map(|i| 0.01 + (i % 13) as f32 * 0.003).collect();
+            let t = Hy41Avx2Tensor::new(
+                cid,
+                n as u32,
+                k as u32,
+                0.125,
+                streams.as_ptr().cast(),
+                s_row.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            let mut q = vec![0u8; n * k];
+            for ct in 0..ktiles {
+                for tr in 0..rows16 {
+                    let off = (ct * rows16 + tr) * wpt;
+                    let tile = decode_fq_tile(code, &streams[off..off + wpt]).unwrap();
+                    for r in 0..16 {
+                        let dst = (tr * 16 + r) * k + ct * 16;
+                        q[dst..dst + 16].copy_from_slice(&tile[r * 16..r * 16 + 16]);
+                    }
+                }
+            }
+            for m in [1usize, 3, 5] {
+                let x: Vec<i8> = (0..m * k).map(|_| ((next_u32() % 255) as i32 - 127) as i8).collect();
+                let sc: Vec<f32> = (0..m * nb).map(|i| 0.01 + 0.001 * i as f32).collect();
+                let sm: Vec<i32> = (0..m * nb)
+                    .map(|i| {
+                        let base = (i / nb) * k + (i % nb) * 128;
+                        x[base..base + 128].iter().map(|&v| v as i32).sum()
+                    })
+                    .collect();
+                let mut y = vec![0.0f32; m * n];
+                unsafe {
+                    hy41_avx2_gemm(&t, x.as_ptr(), sc.as_ptr(), sm.as_ptr(), m as i32, y.as_mut_ptr())
+                };
+                for tk in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f32;
+                        for b in 0..nb {
+                            let qa = &q[r * k + b * 128..r * k + b * 128 + 128];
+                            let xa = &x[tk * k + b * 128..tk * k + b * 128 + 128];
+                            let dot: i32 = qa.iter().zip(xa).map(|(&a, &b)| a as i32 * b as i32).sum();
+                            let bias = CENTRE[cid as usize] * sm[tk * nb + b] as f32;
+                            acc = sc[tk * nb + b].mul_add(dot as f32 - bias, acc);
+                        }
+                        acc *= s_row[r] * 0.125;
+                        assert_eq!(acc.to_bits(), y[tk * n + r].to_bits(), "C={cid} M={m} t={tk} r={r}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn scratch_bytes_grows_with_m() {
         let a = scratch_bytes(1);
