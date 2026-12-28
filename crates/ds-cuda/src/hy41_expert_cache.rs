@@ -3063,7 +3063,7 @@ mod tests {
         let mut seed = 2027u32;
         let input = Inputs::new(&mut seed, 1);
         let picks = [(1usize, 3usize), (5, 100), (11, 7), (21, 300), (33, 42), (41, 511)];
-        let mut worst = [1.0f64; 2];
+        let mut worst = [1.0f64; 3];
         let groups = ((3 * D * D) / 32) as u64;
         for &(layer, id) in &picks {
             let ex = resolve(layer, id);
@@ -3071,7 +3071,7 @@ mod tests {
             let mut scratch = vec![0u8; scratch_bytes(1)];
             let mut y0 = vec![0f32; D];
             unsafe { run_expert_batch(&orig.gate_up, &orig.down, &input.x[..D], &input.sc[..12], &input.su[..12], 1, &[1.0], &mut y0, &mut scratch) }.unwrap();
-            for (fi, code) in [HY41_CODE_Q6G32, HY41_CODE_Q5G32].into_iter().enumerate() {
+            for (fi, code) in [HY41_CODE_Q6G32, HY41_CODE_Q5G32, HY41_CODE_Q4G32].into_iter().enumerate() {
                 let tc = Instant::now();
                 let (_buf, job, lossy) = convert(ex, code);
                 let conv_ms = tc.elapsed().as_secs_f64() * 1e3;
@@ -3085,7 +3085,7 @@ mod tests {
                 );
             }
         }
-        eprintln!("FAST_REAL_COS worst_q6={:.6} worst_q5={:.6}", worst[0], worst[1]);
+        eprintln!("FAST_REAL_COS worst_q6={:.6} worst_q5={:.6} worst_q4={:.6}", worst[0], worst[1], worst[2]);
         // 2) Cold 벤치: 96전문가 × 4세트(서로 다른 전문가) → 12개씩 층 배치, 세트 순환.
         let mut pool = Hy41CpuExpertPool::new().unwrap();
         let mut rng = 99u32;
@@ -3095,7 +3095,7 @@ mod tests {
         }
         let keys: Vec<_> = keys.into_iter().collect();
         let mut y = vec![0f32; D];
-        for code in [0u32, HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
+        for code in [0u32, HY41_CODE_Q6G32, HY41_CODE_Q5G32, HY41_CODE_Q4G32] {
             let mut bufs = Vec::new();
             let mut jobs = Vec::new();
             let mut bytes_per = Vec::new();

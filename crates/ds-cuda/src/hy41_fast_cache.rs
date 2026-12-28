@@ -148,6 +148,7 @@ pub enum FastFmt {
     Off,
     Q6,
     Q5,
+    Q4,
 }
 
 impl FastFmt {
@@ -156,6 +157,7 @@ impl FastFmt {
             Self::Off => None,
             Self::Q6 => Some(HY41_CODE_Q6G32),
             Self::Q5 => Some(HY41_CODE_Q5G32),
+            Self::Q4 => Some(HY41_CODE_Q4G32),
         }
     }
     pub fn name(self) -> &'static str {
@@ -163,11 +165,12 @@ impl FastFmt {
             Self::Off => "off",
             Self::Q6 => "q6",
             Self::Q5 => "q5",
+            Self::Q4 => "q4",
         }
     }
 }
 
-/// `HY41_CPU_FAST_FMT=off|q6|q5|auto`(기본 auto) + `HY41_CPU_FAST_GIB` → (포맷, 슬랩 바이트).
+/// `HY41_CPU_FAST_FMT=off|q6|q5|q4|auto`(기본 auto) + `HY41_CPU_FAST_GIB` → (포맷, 슬랩 바이트).
 /// `keep`: 반드시 RAM에 남아야 하는 전문가 샤드 페이지 바이트. `MemAvailable`은 이 페이지를 회수
 /// 가능 캐시로 포함하므로 정확히 한 번 빼야 실여유(`free`)가 된다(비전문가 샤드는 GPU 업로드 후
 /// 불필요라 `keep`에서 제외). `stream`: 슬랩 전문가 1개 변환 시 회수되는 원본 스트림 바이트
@@ -190,6 +193,7 @@ pub fn fast_config_decide(fmt: Option<&str>, gib: Option<f64>, free: u64, stream
         "off" | "0" => return (FastFmt::Off, 0),
         "q6" => FastFmt::Q6,
         "q5" => FastFmt::Q5,
+        "q4" => FastFmt::Q4,
         _ if free >= RAM_RESERVE => FastFmt::Q6,
         _ => return (FastFmt::Off, 0),
     };

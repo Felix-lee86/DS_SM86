@@ -944,14 +944,14 @@ impl Wide<'_> {
     }
 }
 
-/// 프리필 선형 대배치 타일 행 수(`HY41_PF_WIDE`, 기본 256, `0`이면 기존 16행 그룹 경로).
+/// 프리필 선형 대배치 타일 행 수(`HY41_PF_WIDE`, 기본 512, `0`이면 기존 16행 그룹 경로).
 pub fn hy41_pf_wide() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         let v = std::env::var("HY41_PF_WIDE")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256);
+            .unwrap_or(512);
         // 타일 SWA 링 일괄 기록(슬롯 = pos % 512) 충돌을 막기 위해 512행 이하.
         if v == 0 { 0 } else { v.clamp(2 * ROWS, 512) / ROWS * ROWS }
     })

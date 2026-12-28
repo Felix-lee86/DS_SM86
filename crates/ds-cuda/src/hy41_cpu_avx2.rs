@@ -33,6 +33,8 @@ pub const HY41_MAX_DEFAULT_THREADS: usize = 12;
 pub const HY41_CODE_Q6G32: u32 = 16;
 /// CPU 고속 포맷 Q5_0 g32(5.5 bpw).
 pub const HY41_CODE_Q5G32: u32 = 17;
+/// CPU 초고속 포맷 Q4_0 g32(4.5 bpw, `[f16 d][16B nibbles]`; 3.05bpw 원본 2.5/3.0 bpw 전용).
+pub const HY41_CODE_Q4G32: u32 = 18;
 
 /// C ABI `Hy41Avx2Tensor`와 동일 레이아웃.
 #[repr(C)]
@@ -87,9 +89,9 @@ impl Hy41Avx2Tensor {
 
     /// Hy4.1 전문가 투영 계약(`N/K` 배수, code 범위, 필수 포인터)을 검증한다.
     pub fn validate(&self, label: &str) -> Result<(), String> {
-        if self.code_id > HY41_CODE_Q5G32 {
+        if self.code_id > HY41_CODE_Q4G32 {
             return Err(format!(
-                "{label}: code_id {} 범위 초과(0..=17)",
+                "{label}: code_id {} 범위 초과(0..=18)",
                 self.code_id
             ));
         }
@@ -1514,6 +1516,64 @@ mod tests {
         }
     }
 
+    /// 게이트: 3.05bpw 원본 코덱(C7 fq2p5 / C8 fq3 / C9 fq3p5) → Q4_0 g32 변환 GEMM이 원본
+    /// FITQ2 GEMM과 가깝다(M=1/3/5 출력 cos, 가중치 단위 cos·손실 그룹 비율 출력).
+    #[test]
+    fn q4g32_gemm_close_to_fitq2_m135() {
+        if !avx2_available() {
+            return;
+        }
+        let mut rng: u64 = 0x5151_a0a0_1234_9876;
+        let mut next_u32 = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let (n, k) = (256usize, HY41_INTER);
+        let nb = k / 128;
+        let wpt = [4usize, 6, 8, 10, 12, 14, 16, 20, 24, 28];
+        let cos = |a: &[f32], b: &[f32]| {
+            let d: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum();
+            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum();
+            d / (na.sqrt() * nb.sqrt()).max(1e-30)
+        };
+        for cid in [7u32, 8, 9] {
+            let streams: Vec<u32> = (0..(n / 16) * (k / 16) * wpt[cid as usize]).map(|_| next_u32()).collect();
+            let s_row: Vec<f32> = (0..n).map(|i| 0.01 + (i % 13) as f32 * 0.003).collect();
+            let t = Hy41Avx2Tensor::new(
+                cid, n as u32, k as u32, 0.125, streams.as_ptr().cast(), s_row.as_ptr(),
+                std::ptr::null(), std::ptr::null(),
+            );
+            let mut buf = vec![0u8; fast_row_bytes(HY41_CODE_Q4G32, k) * n];
+            let lossy = unsafe { fast_convert(&t, HY41_CODE_Q4G32, &mut buf) }.unwrap();
+            let tq = fast_tensor(&t, HY41_CODE_Q4G32, buf.as_ptr());
+            tq.validate("q4").unwrap();
+            for m in [1usize, 3, 5] {
+                let x: Vec<i8> = (0..m * k).map(|_| ((next_u32() % 255) as i32 - 127) as i8).collect();
+                let sc: Vec<f32> = (0..m * nb).map(|i| 0.01 + 0.001 * (i % 7) as f32).collect();
+                let sm: Vec<i32> = (0..m * nb)
+                    .map(|i| {
+                        let base = (i / nb) * k + (i % nb) * 128;
+                        x[base..base + 128].iter().map(|&v| v as i32).sum()
+                    })
+                    .collect();
+                let (mut y0, mut y1) = (vec![0.0f32; m * n], vec![0.0f32; m * n]);
+                unsafe {
+                    hy41_avx2_gemm(&t, x.as_ptr(), sc.as_ptr(), sm.as_ptr(), m as i32, y0.as_mut_ptr());
+                    hy41_avx2_gemm(&tq, x.as_ptr(), sc.as_ptr(), sm.as_ptr(), m as i32, y1.as_mut_ptr());
+                }
+                let c = cos(&y0, &y1);
+                eprintln!(
+                    "Q4G32_COS code={cid} M={m} cos={c:.6} lossy_groups={lossy}/{}",
+                    n * k / 32
+                );
+                assert!(c > 0.98, "code={cid} M={m}: Q4 cos {c}");
+            }
+        }
+    }
+
     #[test]
     fn scratch_bytes_grows_with_m() {
         let a = scratch_bytes(1);
@@ -1915,8 +1975,8 @@ mod tests {
             rng as u32
         };
         let mut pool = Hy41CpuExpertPool::with_threads(12).unwrap();
-        for &code in &[HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
-            for &m in &[1usize, 4, 8] {
+        for &code in &[HY41_CODE_Q6G32, HY41_CODE_Q5G32, HY41_CODE_Q4G32] {
+            for &m in &[1usize, 3, 4, 5, 8] {
                 let mut x = vec![0i8; m * HY41_INTER];
                 for v in &mut x {
                     *v = ((next_u32() % 251) as i32 - 125) as i8;
@@ -1994,7 +2054,10 @@ mod tests {
                     let na: f64 = y_fast1.iter().map(|a| (*a as f64).powi(2)).sum();
                     let nb: f64 = y_orig.iter().map(|a| (*a as f64).powi(2)).sum();
                     let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
-                    assert!(cos > 0.99, "code={code} n={n} m={m}: cos {cos}");
+                    // Q4는 합성 고비트 코덱(12/13)까지 섞인 가혹 조건이라 하한을 낮춘다(실모델 cos는 별도 게이트).
+                    let floor = if code == HY41_CODE_Q4G32 { 0.95 } else { 0.99 };
+                    eprintln!("FAST_SPLIT code={code} n={n} m={m} cos={cos:.6}");
+                    assert!(cos > floor, "code={code} n={n} m={m}: cos {cos}");
                 }
             }
         }
@@ -2025,7 +2088,7 @@ mod tests {
                 rows.as_ptr(), signs.as_ptr(), signs.as_ptr(),
             );
             let groups = (HY41_INTER * HY41_INTER / 32) as u64;
-            for fmt in [HY41_CODE_Q6G32, HY41_CODE_Q5G32] {
+            for fmt in [HY41_CODE_Q6G32, HY41_CODE_Q5G32, HY41_CODE_Q4G32] {
                 let mut buf = vec![0u8; fast_row_bytes(fmt, HY41_INTER) * HY41_INTER];
                 let lossy = unsafe { fast_convert(&t, fmt, &mut buf) }.unwrap();
                 eprintln!("FAST_LOSSLESS code={code} fmt={fmt} lossy_groups={lossy}/{groups}");

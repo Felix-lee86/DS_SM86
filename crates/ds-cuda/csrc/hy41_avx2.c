@@ -522,9 +522,13 @@ static inline __attribute__((always_inline)) void decode_pair_tile(
             q = _mm256_add_epi32(q, _mm256_and_si256(b, _mm256_set1_epi8(15)));
         }
         if (code == 8) {
-            __m256i f = _mm256_set1_epi32((int)w[16 + r/2]);
-            f = _mm256_srlv_epi32(f, _mm256_setr_epi32(0,1,2,3,4,5,6,7));
-            q = _mm256_add_epi32(q, _mm256_and_si256(_mm256_slli_epi32(f,3), _mm256_set1_epi8(8)));
+            /* 레인 l 바이트 e = fine 비트(8e+l): 가변 시프트(Haswell 2×p0) 대신 AND+비교(p0 0회). */
+            __m256i f = _mm256_and_si256(_mm256_set1_epi32((int)w[16 + r/2]),
+                                         _mm256_setr_epi32(0x01010101, 0x02020202, 0x04040404,
+                                                           0x08080808, 0x10101010, 0x20202020,
+                                                           0x40404040, (int)0x80808080));
+            q = _mm256_add_epi32(q, _mm256_andnot_si256(_mm256_cmpeq_epi8(f, _mm256_setzero_si256()),
+                                                        _mm256_set1_epi8(8)));
         } else if (code == 10) {
             __m256i f = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)(w + 16 + r)));
             f = _mm256_shuffle_epi8(f, _mm256_setr_epi32(
@@ -547,12 +551,81 @@ PAIR_TILE(10)
 DEFINE_DECODE_V4_FAST8(12, 12, 3, 1, 3)
 DEFINE_DECODE_V4_FAST8(14, 14, 4, 2, 4)
 
+/* lanes=rows 디코더(C7 S=10, C9 S=6): 64비트 레인 하나가 행 하나다.
+ * 행 r의 4스텝 창은 모두 스트림 바이트 R*r 근처 8바이트(BE) X 안에 있고, 행 간 오프셋이
+ * 바이트 정렬(S*4 비트 = 8의 배수)이라 스텝 P의 창 = X >> c_P (즉치, 행 공통)다.
+ * 레인 배치 [r0P0 r0P1 r1P0 r1P1 | r2P0 r2P1 r3P0 r3P1] / [.. P2 P3 ..] 두 벡터를 만들고
+ * 64비트 unpack + 128비트 교환으로 행쌍 [행 2k | 행 2k+1] 32B 저장(기존 PAIR 레이아웃 동일).
+ * vpermd·가변 시프트 0회. 스트림 바이트 s의 메모리 위치 = s ^ 3(워드 내 MSB 우선). */
+#define ROWS_KV(a, b) _mm256_setr_epi32((int)(a), (int)(b), (int)(a), (int)(b), \
+                                        (int)(a), (int)(b), (int)(a), (int)(b))
+static inline __attribute__((always_inline)) void rows_store(__m256i q01, __m256i q23, uint8_t* out,
+                                                             int stride, int col, int q) {
+    __m256i lo = _mm256_unpacklo_epi64(q01, q23), hi = _mm256_unpackhi_epi64(q01, q23);
+    _mm256_storeu_si256((__m256i*)(void*)(out + (4 * q) * stride + 2 * col),
+                        _mm256_permute2x128_si256(lo, hi, 0x20));
+    _mm256_storeu_si256((__m256i*)(void*)(out + (4 * q + 2) * stride + 2 * col),
+                        _mm256_permute2x128_si256(lo, hi, 0x31));
+}
+
+/* C=7 (fq2p5): S=10, fb=0, COMB=1. 행 r의 X = 스트림 바이트 [5r-3, 5r+5). */
+static inline void decode_tile_7(const uint32_t* w, uint8_t* out, int stride, int col) {
+    const __m256i shuf = _mm256_setr_epi8(11, 4, 5, 6, 7, 0, 1, 2, 14, 15, 8, 9, 10, 11, 4, 5,
+                                          9, 10, 11, 4, 5, 6, 7, 0, 12, 13, 14, 15, 8, 9, 10, 11);
+    const __m256i k0a = ROWS_KV(k_k0[0], k_k0[1]), k0b = ROWS_KV(k_k0[2], k_k0[3]);
+    const __m256i k1a = ROWS_KV(k_k1[0], k_k1[1]), k1b = ROWS_KV(k_k1[2], k_k1[3]);
+    const __m256i nib = _mm256_set1_epi8(15);
+    _Pragma("GCC unroll 4")
+    for (int q = 0; q < 4; ++q) {
+        __m128i lo = q ? _mm_loadu_si128((const __m128i*)(const void*)(w + 5 * q - 1))
+                       : _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)(const void*)w),
+                                         _mm_loadu_si128((const __m128i*)(const void*)(w + 16)), 12);
+        __m128i hi = _mm_loadu_si128((const __m128i*)(const void*)(w + 5 * q + 1));
+        __m256i x = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf);
+        __m256i v01 = _mm256_blend_epi32(_mm256_srli_epi64(x, 30), _mm256_slli_epi64(x, 12), 0xAA);
+        __m256i v23 = _mm256_blend_epi32(_mm256_srli_epi64(x, 10), _mm256_shuffle_epi32(x, 0xA0), 0xAA);
+        __m256i q01 = _mm256_add_epi32(foldv(_mm256_mullo_epi32(v01, k0a)),
+                                       _mm256_and_si256(_mm256_mullo_epi32(v01, k1a), nib));
+        __m256i q23 = _mm256_add_epi32(foldv(_mm256_mullo_epi32(v23, k0b)),
+                                       _mm256_and_si256(_mm256_mullo_epi32(v23, k1b), nib));
+        rows_store(q01, q23, out, stride, col, q);
+    }
+}
+
+/* C=9 (fq3p5): S=6(L=24), fb=2, QMODE=2. 행 r의 X = 스트림 바이트 [3r-3, 3r+5)
+ * (끝 2바이트는 창 밖이라 q=3에서 fine 워드를 읽어도 결과 무관). fine[r] 2비트×(P, 바이트). */
+static inline void decode_tile_9(const uint32_t* w, uint8_t* out, int stride, int col) {
+    const __m256i shuf = _mm256_setr_epi8(11, 4, 5, 6, 7, 0, 1, 2, 8, 9, 10, 11, 4, 5, 6, 7,
+                                          9, 10, 11, 4, 5, 6, 7, 0, 14, 15, 8, 9, 10, 11, 4, 5);
+    const __m256i k0a = ROWS_KV(k_k0[0], k_k0[1]), k0b = ROWS_KV(k_k0[2], k_k0[3]);
+    const __m256i m24 = _mm256_set1_epi32(0x00ffffff), c12 = _mm256_set1_epi8(12);
+    const uint32_t* fine = w + 12;
+    _Pragma("GCC unroll 4")
+    for (int q = 0; q < 4; ++q) {
+        __m128i lo = q ? _mm_loadu_si128((const __m128i*)(const void*)(w + 3 * q - 1))
+                       : _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)(const void*)w),
+                                         _mm_loadu_si128((const __m128i*)(const void*)(w + 8)), 12);
+        __m128i hi = _mm_loadu_si128((const __m128i*)(const void*)(w + 3 * q));
+        __m256i x = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf);
+        __m256i v01 = _mm256_and_si256(
+            _mm256_blend_epi32(_mm256_srli_epi64(x, 34), _mm256_slli_epi64(x, 4), 0xAA), m24);
+        __m256i v23 = _mm256_and_si256(
+            _mm256_blend_epi32(_mm256_srli_epi64(x, 22), _mm256_bslli_epi128(x, 2), 0xAA), m24);
+        __m256i f = _mm256_permutevar8x32_epi32(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(const void*)(fine + 4 * q))),
+            _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+        __m256i f01 = _mm256_and_si256(_mm256_blend_epi32(_mm256_slli_epi32(f, 2), f, 0xAA), c12);
+        __m256i f23 = _mm256_and_si256(
+            _mm256_blend_epi32(_mm256_srli_epi32(f, 2), _mm256_srli_epi32(f, 4), 0xAA), c12);
+        __m256i q01 = _mm256_add_epi32(foldv(_mm256_mullo_epi32(v01, k0a)), f01);
+        __m256i q23 = _mm256_add_epi32(foldv(_mm256_mullo_epi32(v23, k0b)), f23);
+        rows_store(q01, q23, out, stride, col, q);
+    }
+}
+#undef ROWS_KV
+
 /* C=5 (fq1p75): S=7, fb=0 */
 DEFINE_DECODE_V4(5, 5, 7, 0, 0, 0, 1)
-/* C=7 (fq2p5): S=10, fb=0 */
-DEFINE_DECODE_V4(7, 7, 10, 0, 1, 0, 1)
-/* C=9 (fq3p5): S=6, fb=2 */
-DEFINE_DECODE_V4(9, 9, 6, 2, 0, 2, 1)
 /* C=11 (fq4p5): S=10, fb=2 */
 DEFINE_DECODE_V4(11, 11, 10, 2, 1, 2, 1)
 /* C=13 (fq5p5): S=6, fb=4 — 부호 코덱은 행 우선 유지 */
@@ -790,6 +863,8 @@ static inline void pair_gemv(const uint8_t* buf, const int8_t* a, float sc, floa
  *    (활성 쪽 FWHT는 토큰당 O(n log n)라 가중치 바이트 대비 무시 가능). */
 #define HY41_CODE_Q6 16u
 #define HY41_CODE_Q5 17u
+/* Q4_0 g32(code 18, 4.5 bpw): [f16 d][16B nibbles], qh 없음. 3.05bpw(2.5/3.0 bpw 원본) 전용 초고속. */
+#define HY41_CODE_Q4 18u
 #define HY41_FAST_MAX_G 48u
 #define HY41_MAX_M_C 16
 /* 손실 폴백 클리핑 후보 수·간격(최소제곱 재적합과 병용). */
@@ -798,10 +873,15 @@ static inline void pair_gemv(const uint8_t* buf, const int8_t* a, float sc, floa
 #endif
 #define HY41_FAST_CSTEP 0.05f
 
-static inline uint32_t fast_qh_bytes(uint32_t code) { return code == HY41_CODE_Q6 ? 8u : 4u; }
+static inline uint32_t fast_qh_bytes(uint32_t code) {
+    return code == HY41_CODE_Q6 ? 8u : (code == HY41_CODE_Q5 ? 4u : 0u);
+}
+static inline int fast_off(uint32_t code) {
+    return code == HY41_CODE_Q6 ? 32 : (code == HY41_CODE_Q5 ? 16 : 8);
+}
 
 size_t hy41_fast_row_bytes(uint32_t code, uint32_t k) {
-    if ((code != HY41_CODE_Q6 && code != HY41_CODE_Q5) || k == 0 || (k & 127u) ||
+    if ((code != HY41_CODE_Q6 && code != HY41_CODE_Q5 && code != HY41_CODE_Q4) || k == 0 || (k & 127u) ||
         (k >> 5) > HY41_FAST_MAX_G)
         return 0;
     return (size_t)(k >> 5) * (2u + 16u + fast_qh_bytes(code));
@@ -818,12 +898,13 @@ static inline __m256i bytes_from_bits_32(const uint8_t* p) {
 }
 
 static inline __attribute__((always_inline)) __m256i fast_unpack(const uint8_t* qs,
-                                                                 const uint8_t* qh, int q6) {
+                                                                 const uint8_t* qh, int qhb) {
     __m128i t = _mm_loadu_si128((const __m128i*)(const void*)qs);
     __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(t), _mm_srli_epi16(t, 4), 1);
     v = _mm256_and_si256(v, _mm256_set1_epi8(0x0f));
+    if (qhb == 0) return v;
     v = _mm256_or_si256(v, _mm256_and_si256(bytes_from_bits_32(qh), _mm256_set1_epi8(0x10)));
-    if (q6)
+    if (qhb == 8)
         v = _mm256_or_si256(v,
                             _mm256_and_si256(bytes_from_bits_32(qh + 4), _mm256_set1_epi8(0x20)));
     return v;
@@ -838,10 +919,9 @@ static inline float hsum_ps(__m256 v) {
 
 /* 1행 × mc(1..4) 토큰: 가중치 언팩은 토큰 간 공유, 블록-128마다 A8 스케일을 곱한다. */
 static inline __attribute__((always_inline)) void fast_row_mc(
-    const uint8_t* row, uint32_t gsize, uint32_t qhb, int q6, uint32_t G,
+    const uint8_t* row, uint32_t gsize, uint32_t qhb, uint32_t G,
     const int8_t* a, uint32_t k, const float* sc, uint32_t nb, const __m256i* xo, int m0,
     const int mc, float rs, float* y, uint32_t y_stride, uint32_t local) {
-    (void)qhb;
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[4], blk[4];
     for (int j = 0; j < 4; ++j) acc[j] = _mm256_setzero_ps();
@@ -852,7 +932,7 @@ static inline __attribute__((always_inline)) void fast_row_mc(
             const uint8_t* grp = row + (size_t)g * gsize;
             uint16_t dh;
             memcpy(&dh, grp, 2);
-            __m256i w = fast_unpack(grp + 2, grp + 18, q6);
+            __m256i w = fast_unpack(grp + 2, grp + 18, (int)qhb);
             __m256 d = _mm256_set1_ps(_cvtsh_ss(dh));
             for (int j = 0; j < mc; ++j) {
                 int m = m0 + j;
@@ -874,11 +954,10 @@ static void fast_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
                            int m_tokens, uint32_t tr_begin, uint32_t tr_end, float* y,
                            uint32_t y_stride) {
     const uint32_t k = t->k, G = k >> 5, nb = k >> 7;
-    const int q6 = t->code_id == HY41_CODE_Q6;
     const uint32_t qhb = fast_qh_bytes(t->code_id);
     const size_t rb = hy41_fast_row_bytes(t->code_id, k);
     if (!rb || tr_begin >= tr_end) return;
-    const __m256i off = _mm256_set1_epi8(q6 ? 32 : 16);
+    const __m256i off = _mm256_set1_epi8((char)fast_off(t->code_id));
     const __m256i ones = _mm256_set1_epi16(1);
     __m256i xo[HY41_MAX_M_C * HY41_FAST_MAX_G];
     for (int m = 0; m < m_tokens; ++m)
@@ -895,10 +974,10 @@ static void fast_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
         uint32_t local = r - (tr_begin << 4);
         for (int m0 = 0; m0 < m_tokens; m0 += 4) {
             switch (m_tokens - m0) {
-                case 1: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 1, rs, y, y_stride, local); break;
-                case 2: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 2, rs, y, y_stride, local); break;
-                case 3: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 3, rs, y, y_stride, local); break;
-                default: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 4, rs, y, y_stride, local); break;
+                case 1: fast_row_mc(row, gsize, qhb, G, a, k, scales, nb, xo, m0, 1, rs, y, y_stride, local); break;
+                case 2: fast_row_mc(row, gsize, qhb, G, a, k, scales, nb, xo, m0, 2, rs, y, y_stride, local); break;
+                case 3: fast_row_mc(row, gsize, qhb, G, a, k, scales, nb, xo, m0, 3, rs, y, y_stride, local); break;
+                default: fast_row_mc(row, gsize, qhb, G, a, k, scales, nb, xo, m0, 4, rs, y, y_stride, local); break;
             }
         }
     }
@@ -930,7 +1009,7 @@ static inline __m256i pack_u8_32(const __m256i* u) {
  *  - 손실 폴백(make_qx_quants 방식): 클리핑 후보 HY41_FAST_CAND개마다 반올림 → 최소제곱 스케일 재적합
  *    → f16 반올림 스케일로 재반올림, 그룹 SSE 최소 스케일. 전 과정 AVX2. */
 static int fast_group(const uint8_t* q, int xor80, int c2, int off, uint16_t* d_out,
-                      uint8_t* qs, uint8_t* qh, int q6) {
+                      uint8_t* qs, uint8_t* qh, int qhb) {
     __m256i qb = _mm256_loadu_si256((const __m256i*)(const void*)q);
     if (xor80) qb = _mm256_xor_si256(qb, _mm256_set1_epi8((char)0x80));
     __m128i b0 = _mm256_castsi256_si128(qb), b1 = _mm256_extracti128_si256(qb, 1);
@@ -1013,9 +1092,10 @@ static int fast_group(const uint8_t* q, int xor80, int c2, int off, uint16_t* d_
     __m128i s16 = _mm_or_si128(_mm256_castsi256_si128(lo4),
                                _mm_slli_epi16(_mm256_extracti128_si256(lo4, 1), 4));
     _mm_storeu_si128((__m128i*)(void*)qs, s16);
+    if (qhb == 0) return exact;
     uint32_t p4 = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(ub, 3));
     memcpy(qh, &p4, 4);
-    if (q6) {
+    if (qhb == 8) {
         uint32_t p5 = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(ub, 2));
         memcpy(qh + 4, &p5, 4);
     }
@@ -1030,7 +1110,7 @@ long hy41_avx2_fast_convert(const Hy41Avx2Tensor* src, uint32_t code, uint8_t* d
     const uint32_t n = src->n, k = src->k, G = k >> 5;
     const size_t rb = hy41_fast_row_bytes(code, k);
     if (!rb || (n & 15u)) return -1;
-    const int off = code == HY41_CODE_Q6 ? 32 : 16;
+    const int off = fast_off(code);
     const uint32_t qhb = fast_qh_bytes(code);
     const int signed_x = src->code_id >= 12;
     const int c2 = (int)lrintf(2.0f * (k_centre[src->code_id] + (signed_x ? 128.0f : 0.0f)));
@@ -1053,7 +1133,7 @@ long hy41_avx2_fast_convert(const Hy41Avx2Tensor* src, uint32_t code, uint8_t* d
             for (uint32_t g = 0; g < G; ++g) {
                 uint8_t* grp = row + (size_t)g * gsize;
                 lossy += !fast_group(q + (size_t)r * k + g * 32u, signed_x, c2, off,
-                                     (uint16_t*)(void*)grp, grp + 2, grp + 18, qhb == 8);
+                                     (uint16_t*)(void*)grp, grp + 2, grp + 18, (int)qhb);
             }
         }
     }
@@ -1063,7 +1143,7 @@ long hy41_avx2_fast_convert(const Hy41Avx2Tensor* src, uint32_t code, uint8_t* d
 static void hy41_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
                            const int32_t* sums, int m_tokens, uint32_t tr_begin, uint32_t tr_end,
                            float* y, uint32_t y_stride) {
-    if (t->code_id == HY41_CODE_Q6 || t->code_id == HY41_CODE_Q5) {
+    if (t->code_id >= HY41_CODE_Q6 && t->code_id <= HY41_CODE_Q4) {
         fast_gemm_rows(t, a, scales, m_tokens, tr_begin, tr_end, y, y_stride);
         return;
     }
@@ -1129,7 +1209,7 @@ static void hy41_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* sca
 void hy41_avx2_gemm(const Hy41Avx2Tensor* t, const int8_t* a, const float* scales,
                     const int32_t* sums, int m_tokens, float* y) {
     if (!t || !a || !scales || !sums || !y || m_tokens < 1 || m_tokens > 16) return;
-    if (t->code_id > HY41_CODE_Q5) return;
+    if (t->code_id > HY41_CODE_Q4) return;
     hy41_gemm(t, a, scales, sums, m_tokens, y);
 }
 
@@ -1184,7 +1264,7 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
                                 int m_tokens, const float* router_w, float* y_exp, void* scratch) {
     if (!gate_up || !down || !x_i8 || !scale_a || !sum_a || !y_exp || !scratch) return;
     if (m_tokens < 1 || m_tokens > 16) return;
-    if (gate_up->code_id > HY41_CODE_Q5 || down->code_id > HY41_CODE_Q5) return;
+    if (gate_up->code_id > HY41_CODE_Q4 || down->code_id > HY41_CODE_Q4) return;
 
     uintptr_t base = ((uintptr_t)scratch + (HY41_SCRATCH_ALIGN - 1u)) &
                      ~(uintptr_t)(HY41_SCRATCH_ALIGN - 1u);
@@ -1276,7 +1356,7 @@ void hy41_avx2_run_expert_stage1_blk(const Hy41Avx2Tensor* gate_up, const Hy41Av
                                      int32_t* sum_dn) {
     if (!gate_up || !down || !x_i8 || !scale_a || !sum_a || !a_dn || !sc_dn || !sum_dn) return;
     if (m_tokens < 1 || m_tokens > 16 || blk < 0 || blk >= 12) return;
-    if (gate_up->code_id > HY41_CODE_Q5 || down->code_id > HY41_CODE_Q5) return;
+    if (gate_up->code_id > HY41_CODE_Q4 || down->code_id > HY41_CODE_Q4) return;
 
     float g_blk[16 * 128] __attribute__((aligned(32)));
     float u_blk[16 * 128] __attribute__((aligned(32)));
@@ -1340,7 +1420,7 @@ void hy41_avx2_run_expert_stage2_blk(const Hy41Avx2Tensor* down, const int8_t* a
                                      const float* router_w, int blk, float* y_exp) {
     if (!down || !a_dn || !sc_dn || !sum_dn || !y_exp) return;
     if (m_tokens < 1 || m_tokens > 16 || blk < 0 || blk >= 12) return;
-    if (down->code_id > HY41_CODE_Q5) return;
+    if (down->code_id > HY41_CODE_Q4) return;
 
     float y_blk[16 * 128] __attribute__((aligned(32)));
     uint32_t tr_d = (uint32_t)blk * 8u;
