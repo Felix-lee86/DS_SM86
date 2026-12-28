@@ -632,8 +632,28 @@ pub struct PrefillStats {
     pub pcw: u64,
 }
 
-/// 그룹별 전문가 항목: gate/down 테이블 열 + 그룹 행 가중치.
-type PfItem = ([u64; 6], [u64; 6], [f32; HY41_MAX_M]);
+// 기존 디코드 gu/mid/down 버퍼가 수용하는 행 수. 전문가 하나는 분할하지 않는다.
+const PF_ROWS: usize = MAX * HY41_MAX_M;
+
+#[derive(Default)]
+struct PfRoute {
+    groups: usize,
+    rows: Vec<(u32, f32)>,
+}
+
+type PfItem<'a> = (Slot, &'a PfRoute);
+
+/// 한 층의 메타데이터 상한. 전문가당 테이블 96B, 배치당 CSR 오프셋과 정렬,
+/// 배정당 (토큰, 전문가) 8B + (행, 가중치) 8B + 최대 타일 하나 12B.
+fn pf_plan_bytes(nt: usize) -> usize {
+    let experts = 512.min(nt * TOP);
+    nt.div_ceil(HY41_MAX_M) * 24 + experts * (96 + (nt + 1) * 4 + 16) + nt * TOP * 28
+}
+
+/// 지연 할당하는 링, 작업 목록, 출력과 CPU 부분합의 실제 장치 크기.
+pub(crate) fn pf_device_bytes(nt: usize, slot_len: usize) -> usize {
+    prefill_slots() * slot_len + pf_plan_bytes(nt) + 2 * nt * D * 4
+}
 
 /// 대배치 프리필 전용 장치·핀 버퍼. PCIe 링은 2뱅크 교대(호스트 복사 ↔ H2D·GEMM 중첩).
 struct PrefillBufs<'d> {
@@ -641,14 +661,12 @@ struct PrefillBufs<'d> {
     bank_slots: usize,
     ring: DeviceBuf<'d>,
     stage: PinnedBuf<'d>,
-    bank_ev: [CudaEvent<'d>; 2],
-    bank_used: [bool; 2],
+    bank_ready: [CudaEvent<'d>; 2],
+    bank_free: [CudaEvent<'d>; 2],
     tab_in: PinnedBuf<'d>,
     tab_dev: DeviceBuf<'d>,
-    tab_half: usize,
-    tab_ev: [CudaEvent<'d>; 2],
-    tab_used: [bool; 2],
-    pass: usize,
+    tab_pos: usize,
+    copy_pool: Option<Hy41CpuExpertPool<'d>>,
     y: DeviceBuf<'d>,
     cpu: PinnedBuf<'d>,
     cpu_dev: DeviceBuf<'d>,
@@ -664,38 +682,6 @@ fn prefill_slots() -> usize {
         .unwrap_or(24)
         .clamp(4, 64)
         & !1
-}
-
-/// 전문가 목록(슬롯, [(그룹, 행 가중치)])을 그룹별 항목 목록으로 전치한다.
-fn per_group<'v>(
-    ng: usize,
-    list: impl Iterator<Item = (Slot, &'v [(usize, [f32; HY41_MAX_M])])>,
-) -> Vec<Vec<PfItem>> {
-    let mut per: Vec<Vec<PfItem>> = (0..ng).map(|_| Vec::new()).collect();
-    for (s, v) in list {
-        for &(g, w) in v {
-            per[g].push((s.gate, s.down, w));
-        }
-    }
-    per
-}
-
-/// 그룹 단위 병렬 호스트 복사(스테이징 핀 버퍼 채우기).
-fn parallel_copy(tasks: &[CopyTask], threads: usize) {
-    if tasks.is_empty() {
-        return;
-    }
-    let n = threads.clamp(1, tasks.len());
-    std::thread::scope(|s| {
-        for t in 0..n {
-            s.spawn(move || {
-                for c in tasks.iter().skip(t).step_by(n) {
-                    // SAFETY: 각 조각의 dst 구간은 서로 겹치지 않고 src는 호출 동안 유효하다.
-                    unsafe { std::ptr::copy_nonoverlapping(c.src, c.dst, c.len) };
-                }
-            });
-        }
-    });
 }
 
 pub struct Hy41ExpertCache<'d> {
@@ -751,6 +737,8 @@ pub struct Hy41ExpertCache<'d> {
     sparse: SparseScratch,
     /// CPU 고속 포맷 예산 슬랩(`enable_fast`, 기본 없음).
     fast: Option<FastSlab>,
+    /// 슬랩 원본을 회수하지 않아 프리필 전송에 쓸 수 있는 경우만 참.
+    pub(crate) pf_keep_streams: bool,
     /// 저-RAM Tier 2 저장소(`enable_tier2`, 기본 없음 = mmap 직접 참조).
     t2: Option<Tier2Store>,
     /// 원본 스트림 회수 슬랩 전문가의 비동기 승격 재조회(`enable_fast`에 리더를 주면 생성).
@@ -915,6 +903,7 @@ impl<'d> Hy41ExpertCache<'d> {
             pf_stats: PrefillStats::default(),
             sparse: SparseScratch::default(),
             fast: None,
+            pf_keep_streams: false,
             t2: None,
             fetch: None,
             upload: pin(max_len)?,
@@ -1786,8 +1775,14 @@ impl<'d> Hy41ExpertCache<'d> {
         let d = self.driver;
         let slots = prefill_slots();
         let slot_len = self.max_slot_len;
-        // 그룹당 테이블 상한: 활성 256개 × (열 96 B + 가중치 64 B) + 정렬 여유.
-        let tab_half = groups * (MAX * (96 + 4 * HY41_MAX_M) + 64);
+        let tab_bytes = pf_plan_bytes(groups * HY41_MAX_M);
+        // 복사 전용 스레드 수를 따로 지정한 경우에만 별도 영속 풀을 둔다.
+        let copy_pool = std::env::var("HY41_PREFILL_COPY_THREADS")
+            .ok().and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .filter(|&n| n != self.pool.num_threads())
+            .map(Hy41CpuExpertPool::with_threads)
+            .transpose()?;
         let mem = |n| d.mem_alloc(n).map_err(err);
         let pin = |n| d.mem_host_alloc(n).map_err(err);
         let ev = || d.event_create(0x2).map_err(err);
@@ -1796,14 +1791,12 @@ impl<'d> Hy41ExpertCache<'d> {
             bank_slots: slots / 2,
             ring: mem(slots * slot_len)?,
             stage: pin(slots * slot_len)?,
-            bank_ev: [ev()?, ev()?],
-            bank_used: [false; 2],
-            tab_in: pin(2 * tab_half)?,
-            tab_dev: mem(2 * tab_half)?,
-            tab_half,
-            tab_ev: [ev()?, ev()?],
-            tab_used: [false; 2],
-            pass: 0,
+            bank_ready: [ev()?, ev()?],
+            bank_free: [ev()?, ev()?],
+            tab_in: pin(tab_bytes)?,
+            tab_dev: mem(tab_bytes)?,
+            tab_pos: 0,
+            copy_pool,
             y: mem(groups * OUT)?,
             cpu: pin(groups * OUT)?,
             cpu_dev: mem(groups * OUT)?,
@@ -1820,93 +1813,106 @@ impl<'d> Hy41ExpertCache<'d> {
         })
     }
 
-    /// GPU 패스 1회: 그룹별 활성 전문가 테이블을 한 번에 업로드하고 그룹마다
-    /// gate_up → mid → down → reduce 후 `y[g]`에 누적(최초 기록은 덮어쓰기)한다.
-    fn pf_pass(&mut self, groups: &[PrefillGroup<'_>], per: &[Vec<PfItem>], init: &mut [bool]) -> Result<()> {
+    /// 한 패스의 순서를 유지한 채 4096행 단위로 잘라 투영한다.
+    /// mid는 gather와 down 입력이 교대로, cpu_dev는 CPU 결과 업로드 전 부분합이 사용한다.
+    fn pf_pass(&mut self, items: &[PfItem<'_>], nt: usize, init: &mut bool) -> Result<()> {
         let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
-        let half = pb.pass & 1;
-        if pb.tab_used[half] {
-            pb.tab_ev[half].synchronize().map_err(err)?;
-        }
-        let off = half * pb.tab_half;
-        let dev = pb.tab_dev.as_raw() + off as u64;
-        let buf = &mut pb.tab_in.as_mut_slice()[off..off + pb.tab_half];
-        let mut pos = 0usize;
-        let mut put = |v: &[u8], pos: &mut usize| {
-            buf[*pos..*pos + v.len()].copy_from_slice(v);
-            *pos += v.len();
-        };
-        let mut launches = Vec::new();
-        for (g, items) in per.iter().enumerate() {
-            if items.is_empty() {
-                continue;
+        let src = pb.tab_dev.as_raw();
+        let mut begin = 0;
+        while begin < items.len() {
+            let mut end = begin;
+            let mut rows = 0;
+            while end < items.len() && rows + items[end].1.rows.len() <= PF_ROWS {
+                rows += items[end].1.rows.len();
+                end += 1;
             }
-            let m = groups[g].ids.len() / TOP;
-            pos = (pos + 7) & !7;
-            let tab = pos;
-            for j in 0..6 {
-                for it in items {
-                    put(&it.0[j].to_le_bytes(), &mut pos);
+            if rows == 0 {
+                return Err("프리필 전문가 행 범위 오류".into());
+            }
+            let batch = &items[begin..end];
+            let mut tiles = Vec::with_capacity(rows.div_ceil(16) + batch.len());
+            let mut assign = Vec::with_capacity(rows);
+            let mut entries = vec![[0u32; 2]; rows];
+            let mut offsets = vec![0u32; nt + 1];
+            for (e, (_, route)) in batch.iter().enumerate() {
+                let n = route.rows.len();
+                for r in (0..n).step_by(HY41_MAX_M) {
+                    tiles.push([e as u32, (assign.len() + r) as u32, (n-r).min(HY41_MAX_M) as u32]);
+                }
+                for &(tok, _) in &route.rows {
+                    assign.push([tok, e as u32]);
+                    offsets[tok as usize] += 1;
                 }
             }
-            for j in 0..6 {
-                for it in items {
-                    put(&it.1[j].to_le_bytes(), &mut pos);
+            // 끝 오프셋부터 역순으로 채워 시작 오프셋과 패스 내 순서를 동시에 얻는다.
+            for t in 1..=nt {
+                offsets[t] += offsets[t-1];
+            }
+            let mut row = rows;
+            for (_, route) in batch.iter().rev() {
+                for &(tok, w) in route.rows.iter().rev() {
+                    row -= 1;
+                    let cursor = &mut offsets[tok as usize];
+                    *cursor -= 1;
+                    entries[*cursor as usize] = [row as u32, w.to_bits()];
                 }
             }
-            let wts = pos;
-            for it in items {
-                put(bytes(&it.2[..m]), &mut pos);
-            }
-            launches.push((g, tab, wts, items.len() as u32, m));
-        }
-        if launches.is_empty() {
-            return Ok(());
-        }
-        self.driver
-            .memcpy_h2d_async_at(dev, &buf[..pos], &self.st)
-            .map_err(err)?;
-        for (g, tab, wts, count, m) in launches {
-            let grp = &groups[g];
-            let a = MoeAddrs {
-                hit_tab: dev + tab as u64,
-                bus_tab: 0,
-                weights: dev + wts as u64,
-                x: grp.a8[0],
-                sc: grp.a8[1],
-                su: grp.a8[2],
-                gu: self.gu.as_raw(),
-                mid: self.mid.as_raw(),
-                down: self.down.as_raw(),
-                hit: self.hit.as_raw(),
-                m: m as u32,
-                h: count,
-                s: 0,
-                residual: 0,
+            // 한 층 내에서는 업로드 영역을 덮어쓰지 않는다. 층 끝 done이 재사용을 보장한다.
+            let start = (pb.tab_pos + 7) & !7;
+            let mut pos = start;
+            let buf = pb.tab_in.as_mut_slice();
+            let mut put = |v: &[u8]| {
+                let addr = src + pos as u64;
+                buf[pos..pos+v.len()].copy_from_slice(v);
+                pos += v.len();
+                addr
             };
-            moe_chain(&self.module, &self.st, &a, a.hit_tab, count, 0)?;
-            moe_reduce(&self.module, &self.st, &a)?;
-            let y = pb.y.as_raw() + (g * OUT) as u64;
-            let res = if init[g] { y } else { 0u64 };
-            init[g] = true;
-            launch_on(
-                &self.module,
-                &self.st,
-                Hy41MoeFinish,
-                [(m * 12) as u32, 1, 1],
-                128,
-                args![a.hit, 0u64, res, y],
-            )?;
+            let tab = src + start as u64;
+            for down in [false, true] {
+                for j in 0..6 {
+                    for (slot, _) in batch {
+                        let col = if down { slot.down[j] } else { slot.gate[j] };
+                        put(&col.to_le_bytes());
+                    }
+                }
+            }
+            let a = put(bytes(&assign));
+            let ent = put(bytes(&entries));
+            let work = put(bytes(&tiles));
+            let csr = put(bytes(&offsets));
+            pb.tab_pos = pos;
+            self.driver.memcpy_h2d_async_at(tab, &buf[start..pos], &self.st).map_err(err)?;
+
+            let count = batch.len() as u32;
+            let down_tab = tab + 48 * count as u64;
+            let x = self.mid.as_raw();
+            let sc = x + (rows * D) as u64;
+            let su = sc + (rows * 48) as u64;
+            let gu = self.gu.as_raw();
+            let down = self.down.as_raw();
+            let tile_count = tiles.len() as u32;
+            let launch = |id, grid, threads, p: &mut [*mut c_void]| {
+                launch_on(&self.module, &self.st, id, grid, threads, p)
+            };
+            launch(Hy41PfMoeGatherA8, [rows as u32, 1, 1], 96, args![src, a, x, sc, su])?;
+            launch(Hy41PfMoeGemmGrouped, [24, tile_count, 1], 256,
+                args![tab, count, work, x, sc, su, gu, 3072i32])?;
+            launch(Hy41PfMoeMidGrouped, [12, rows as u32, 1], 128,
+                args![down_tab, count, a, gu, x, sc, su])?;
+            launch(Hy41PfMoeGemmGrouped, [12, tile_count, 1], 256,
+                args![down_tab, count, work, x, sc, su, down, 1536i32])?;
+            launch(Hy41PfMoeFinishBatch, [12, nt as u32, 1], 128,
+                args![down, csr, ent, pb.cpu_dev.as_raw(), pb.y.as_raw(),
+                      (begin == 0) as i32, (end == items.len()) as i32, *init as i32])?;
+            begin = end;
         }
-        pb.tab_ev[half].record(&self.st).map_err(err)?;
-        pb.tab_used[half] = true;
-        pb.pass += 1;
+        *init |= !items.is_empty();
         Ok(())
     }
 
     /// 대배치 프리필 1개 층 MoE: 청크 전체(그룹 G개 × 16행)의 Top-16을 전문가별로 묶어
     /// ① VRAM 상주 전문가는 GPU 일괄, ② 비상주 고빈도(관여 그룹 수 > 임계)는 PCIe 링으로
-    /// 전문가당 1회 H2D 후 GPU 일괄, ③ 저빈도 꼬리는 CPU 풀이 그룹별로 처리한다.
+    /// 전문가당 1회 H2D 후 GPU 일괄, ③ 저빈도 꼬리는 CPU가 전문가별로 처리한다.
     /// PCW(`HY41_PCW=1` opt-in, 층당 `HY41_PCW_K`=8): 링에 올라온 비상주 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가
     /// 높은 것만 D2D 승격(추가 전송 0 B). 산출값은 승격 여부와 무관(같은 가중치·같은 커널 경로). 반환: 장치 출력 `[G][16×1536]` FP32 기준 주소
     /// (그룹 g는 `+ g×16×1536×4`). `consumer`는 완료 이벤트를 GPU에서 대기한다.
@@ -1938,55 +1944,70 @@ impl<'d> Hy41ExpertCache<'d> {
                 return Err("프리필 그룹 배치 오류".into());
             }
         }
+        let nt = ng * HY41_MAX_M;
+        if nt > PF_ROWS {
+            return Err("프리필 청크 행 상한 초과".into());
+        }
         self.ensure_prefill(ng)?;
         self.flush_promotions()?;
-        // 전문가 ID → [(그룹, 행 가중치)] (BTreeMap: ID 오름차순 결정론).
-        let mut routes: std::collections::BTreeMap<u16, Vec<(usize, [f32; HY41_MAX_M])>> =
-            std::collections::BTreeMap::new();
+        // ID 순으로 순회하며 같은 토큰·전문가의 중복 가중치는 기존 순서로 병합한다.
+        let mut routes: Vec<PfRoute> = (0..512).map(|_| PfRoute::default()).collect();
         for (g, gr) in groups.iter().enumerate() {
             for (i, (&id, &w)) in gr.ids.iter().zip(gr.weights).enumerate() {
                 if w == 0.0 {
                     continue;
                 }
-                let v = routes.entry(id as u16).or_default();
-                if v.last().map_or(true, |x| x.0 != g) {
-                    v.push((g, [0f32; HY41_MAX_M]));
+                let tok = (g * HY41_MAX_M + i / TOP) as u32;
+                let route = &mut routes[id as usize];
+                if let Some((prev, sum)) = route.rows.last_mut() {
+                    if *prev == tok {
+                        *sum += w;
+                        continue;
+                    }
                 }
-                v.last_mut().unwrap().1[i / TOP] += w;
+                if route.rows.last().map_or(true, |x| x.0 as usize / HY41_MAX_M != g) {
+                    route.groups += 1;
+                }
+                route.rows.push((tok, w));
             }
         }
         let total_rows: usize = groups.iter().map(|g| g.ids.len() / TOP).sum();
         self.advance(layer, total_rows);
-        let uses = |v: &Vec<(usize, [f32; HY41_MAX_M])>| -> u32 {
-            v.iter().map(|(_, w)| w.iter().filter(|&&x| x != 0.0).count() as u32).sum()
-        };
-        let mut hits: Vec<(Slot, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
-        let mut misses: Vec<(u16, Expert<'a>, usize, &Vec<(usize, [f32; HY41_MAX_M])>)> = Vec::new();
-        for (&id, v) in &routes {
-            if let Some(slot) = self.lookup_slot((layer, id), uses(v)) {
-                hits.push((slot, v));
+        let mut hits = Vec::new();
+        let mut misses = Vec::new();
+        for (id, v) in routes.iter_mut().enumerate() {
+            v.rows.retain(|&(_, w)| w != 0.0);
+            if v.rows.is_empty() {
+                continue;
+            }
+            let id = id as u16;
+            if let Some(slot) = self.lookup_slot((layer, id), v.rows.len() as u32) {
+                hits.push((slot, &*v));
             } else {
                 let ex = resolve(id as usize)?;
                 ex.validate()?;
-                misses.push((id, ex, expert_bytes(ex), v));
+                misses.push((id, ex, expert_bytes(ex), &*v));
             }
         }
-        // cpu_split: 관여 그룹 수가 임계 이하(꼬리)면 CPU, 나머지는 관여 그룹 수 내림차순으로 PCIe.
+        if let Some(f) = self.fast.as_mut() {
+            f.poll();
+        }
+        // 관여 그룹 수가 적은 꼬리만 CPU로 보낸다. 회수된 슬랩 원본의 디스크 폴트는 피한다.
         let cpu_groups = std::env::var("HY41_PREFILL_CPU_GROUPS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if self.fast.is_some() { 2 } else { 1 });
         let (mut bus, mut cpu): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         for (i, x) in misses.iter().enumerate() {
-            // 고속 슬랩 전문가는 원본 스트림이 회수됐을 수 있어 CPU 고정(기존 3-Way와 동일 규칙).
             let slab = self.fast.as_ref().is_some_and(|f| f.contains((layer, x.0)));
-            if slab || x.3.len() <= cpu_groups || x.2 > self.max_slot_len {
+            let tail = if slab { x.3.rows.len() <= cpu_groups } else { x.3.groups <= cpu_groups };
+            if (slab && !self.pf_keep_streams) || tail || x.2 > self.max_slot_len {
                 cpu.push(i);
             } else {
                 bus.push(i);
             }
         }
-        bus.sort_by(|&a, &b| misses[b].3.len().cmp(&misses[a].3.len()).then(a.cmp(&b)));
+        bus.sort_by(|&a, &b| misses[b].3.groups.cmp(&misses[a].3.groups).then(a.cmp(&b)));
         self.stats.hits += hits.len() as u64;
         self.stats.misses += misses.len() as u64;
         self.pf_stats.layers += 1;
@@ -1995,13 +2016,9 @@ impl<'d> Hy41ExpertCache<'d> {
         self.pf_stats.cpu_experts += cpu.len() as u64;
         self.pf_stats.plan_ns += t_plan.elapsed().as_nanos() as u64;
 
-        let mut init = vec![false; ng];
+        let mut init = false;
         // ③ CPU 몫(고속 슬랩 + 저빈도 꼬리): 전문가별 관여 토큰을 청크 전역으로 모아
         // 가중치 1회 로드 희소 실행. 별도 스레드에서 ①②(GPU·PCIe 링)와 완전 중첩한다.
-        if let Some(f) = self.fast.as_mut() {
-            f.poll();
-        }
-        let nt = ng * HY41_MAX_M;
         let mut cpu_jobs: Vec<SparseExpertJob> = Vec::with_capacity(cpu.len());
         let mut cpu_grp = vec![false; ng];
         for &mi in &cpu {
@@ -2011,18 +2028,11 @@ impl<'d> Hy41ExpertCache<'d> {
                 Some(f) => f.lookup((layer, *id), &gu, &dn).unwrap_or((gu, dn)),
                 None => (gu, dn),
             };
-            let mut job = SparseExpertJob { gate_up: gu, down: dn, rows: Vec::new(), w: Vec::new() };
-            for &(g, w) in v.iter() {
-                let m = groups[g].ids.len() / TOP;
-                for (r, &wr) in w[..m].iter().enumerate() {
-                    if wr != 0.0 {
-                        job.rows.push((g * HY41_MAX_M + r) as u32);
-                        job.w.push(wr);
-                    }
-                }
-                cpu_grp[g] = true;
+            let (rows, w) = v.rows.iter().copied().unzip();
+            for &(tok, _) in &v.rows {
+                cpu_grp[tok as usize / HY41_MAX_M] = true;
             }
-            cpu_jobs.push(job);
+            cpu_jobs.push(SparseExpertJob { gate_up: gu, down: dn, rows, w });
         }
         let rows: Vec<A8Row> = (0..nt)
             .map(|t| {
@@ -2059,25 +2069,34 @@ impl<'d> Hy41ExpertCache<'d> {
                 })
             });
             let gpu = (|| -> Result<()> {
-                // ① 상주 전문가.
-                let per = per_group(ng, hits.iter().map(|(s, v)| (*s, v.as_slice())));
-                self.pf_pass(groups, &per, &mut init)?;
-                // ② PCIe 링 라운드(2뱅크 교대).
+                let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+                let src: Vec<_> = groups.iter().map(|g| g.a8).collect();
+                pb.tab_pos = bytes(&src).len();
+                let buf = &mut pb.tab_in.as_mut_slice()[..pb.tab_pos];
+                buf.copy_from_slice(bytes(&src));
+                self.driver.memcpy_h2d_async_at(pb.tab_dev.as_raw(), buf, &self.st).map_err(err)?;
+                if bus.is_empty() {
+                    self.pf_pass(&hits, nt, &mut init)?;
+                    return Ok(());
+                }
                 let t_bus = Instant::now();
                 let slot_len = self.max_slot_len;
-                let threads = std::env::var("HY41_PREFILL_COPY_THREADS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(8)
-                    .clamp(1, 64);
+                let mut unused = [0f32; D];
+                let mut req = ColdBatchRequest {
+                    m_tokens: 1, experts: &[], x_i8: &groups[0].x[..D],
+                    scale_a: &groups[0].scales[..12], sum_a: &groups[0].sums[..12],
+                    y_out: &mut unused,
+                };
                 let bank_slots = self.pf.as_ref().map_or(1, |p| p.bank_slots);
                 let mut pcw_done = 0usize;
                 for (r, chunk) in bus.chunks(bank_slots).enumerate() {
                     let bank = r & 1;
                     let (ring, stage) = {
                         let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
-                        if pb.bank_used[bank] {
-                            pb.bank_ev[bank].synchronize().map_err(err)?;
+                        // 핀 버퍼는 이전 H2D 직후 재사용한다. 장치 뱅크는 GEMM·PCW까지 보호한다.
+                        if r >= 2 {
+                            pb.bank_ready[bank].synchronize().map_err(err)?;
+                            self.copy_st.wait_event(&pb.bank_free[bank]).map_err(err)?;
                         }
                         let o = bank * bank_slots * slot_len;
                         (
@@ -2088,27 +2107,30 @@ impl<'d> Hy41ExpertCache<'d> {
                     let mut tasks = Vec::new();
                     let mut slots = Vec::with_capacity(chunk.len());
                     let mut total = 0usize;
-                    for (k, &mi) in chunk.iter().enumerate() {
-                        let lay = Self::slot_layout(misses[mi].1, ring + (k * slot_len) as u64);
-                        push_copies(&mut tasks, &lay, unsafe { stage.add(k * slot_len) }, 0);
-                        total = k * slot_len + lay.len;
+                    for &mi in chunk {
+                        // 실길이로 붙여 슬롯 패딩을 전송하지 않는다. 각 길이는 16B 배수다.
+                        let lay = Self::slot_layout(misses[mi].1, ring + total as u64);
+                        push_copies(&mut tasks, &lay, unsafe { stage.add(total) }, 0);
+                        total += lay.len;
                         slots.push((
-                            Slot {
-                                gate: lay.gate,
-                                down: lay.down,
-                                ..Slot::default()
-                            },
+                            Slot { gate: lay.gate, down: lay.down, ..Slot::default() },
                             misses[mi].3,
                         ));
-                        self.pf_stats.bus_bytes += lay.len as u64;
                     }
-                    parallel_copy(&tasks, threads);
+                    let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
+                    let pool = pb.copy_pool.as_mut().unwrap_or(&mut self.pool);
+                    // SAFETY: 뱅크 내 연속·비중첩 영역이며, 풀 반환 전까지 원본과 핀 버퍼 모두 유효하다.
+                    unsafe { pool.run_layer_with(layer as u32, &mut req, &tasks, |_| {}) }?;
                     let src = unsafe { std::slice::from_raw_parts(stage.cast_const(), total) };
-                    self.driver
-                        .memcpy_h2d_async_at(ring, src, &self.st)
-                        .map_err(err)?;
-                    let per = per_group(ng, slots.iter().map(|(s, v)| (*s, v.as_slice())));
-                    self.pf_pass(groups, &per, &mut init)?;
+                    self.driver.memcpy_h2d_async_at(ring, src, &self.copy_st).map_err(err)?;
+                    self.pf_stats.bus_bytes += total as u64;
+                    pb.bank_ready[bank].record(&self.copy_st).map_err(err)?;
+                    if r == 0 {
+                        self.pf_pass(&hits, nt, &mut init)?;
+                    }
+                    let pb = self.pf.as_ref().ok_or("프리필 버퍼 미할당")?;
+                    self.st.wait_event(&pb.bank_ready[bank]).map_err(err)?;
+                    self.pf_pass(&slots, nt, &mut init)?;
                     // PCW: 링에 이미 올라온 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가 높은 것을
                     // 같은 스트림 D2D로 VRAM 슬롯에 승격(추가 PCIe·DRAM 0 B, 링 재사용 전 순서 보장).
                     for (k, &mi) in chunk.iter().enumerate() {
@@ -2116,7 +2138,7 @@ impl<'d> Hy41ExpertCache<'d> {
                             break;
                         }
                         let (id, ex, _, v) = misses[mi];
-                        let nt = uses(v);
+                        let nt = v.rows.len() as u32;
                         let Some(ti) = self.tier_for_size(expert_bytes(ex)) else { continue };
                         if self.tiers[ti].lru.victim_freq().is_some_and(|f| nt <= f) {
                             continue;
@@ -2124,7 +2146,7 @@ impl<'d> Hy41ExpertCache<'d> {
                         let key = (layer, id);
                         let (ti, si, base, n) = self.reserve_promote_slot(ex)?;
                         self.driver
-                            .memcpy_dtod_async_at(base, ring + (k * slot_len) as u64, n, &self.st)
+                            .memcpy_dtod_async_at(base, slots[k].0.gate[0], n, &self.st)
                             .map_err(err)?;
                         let t = &mut self.tiers[ti];
                         t.lru.slots[si].key = Some(key);
@@ -2136,8 +2158,7 @@ impl<'d> Hy41ExpertCache<'d> {
                         pcw_done += 1;
                     }
                     let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
-                    pb.bank_ev[bank].record(&self.st).map_err(err)?;
-                    pb.bank_used[bank] = true;
+                    pb.bank_free[bank].record(&self.st).map_err(err)?;
                 }
                 self.pf_stats.bus_ns += t_bus.elapsed().as_nanos() as u64;
                 Ok(())
@@ -2161,8 +2182,7 @@ impl<'d> Hy41ExpertCache<'d> {
             for g in (0..ng).filter(|&g| cpu_grp[g]) {
                 let m = groups[g].ids.len() / TOP;
                 let y = pb.y.as_raw() + (g * OUT) as u64;
-                let res = if init[g] { y } else { 0u64 };
-                init[g] = true;
+                let res = if init { y } else { 0u64 };
                 launch_on(
                     &self.module,
                     &self.st,
@@ -2175,7 +2195,7 @@ impl<'d> Hy41ExpertCache<'d> {
             pb.cpu_ev.record(&self.st).map_err(err)?;
             pb.cpu_used = true;
         }
-        if init.iter().any(|&v| !v) {
+        if !init && cpu_grp.iter().any(|&v| !v) {
             return Err("프리필 그룹 출력 누락".into());
         }
         let t_drain = Instant::now();
@@ -2482,6 +2502,83 @@ mod tests {
                 .sum::<f64>()
         };
         dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+    }
+
+    #[test]
+    #[ignore = "SM86 실장치에서 기존 16행 투영과 그룹 프리필을 비트 대조"]
+    fn grouped_prefill_bits() -> Result<()> {
+        let d = CudaDriver::load().map_err(err)?;
+        d.init().map_err(err)?;
+        let ctx = d.primary_ctx_retain(0).map_err(err)?;
+        d.ctx_set_current(ctx).map_err(err)?;
+        let st = d.stream_create(1).map_err(err)?;
+        let mut seed = 937;
+        let models: Vec<_> = (0..TOP).map(|i| Model::new(&mut seed, 5 + i as u32 % 9, 13 - i as u32 % 9)).collect();
+        let resolve = |i: usize| Ok(models[i].view());
+        // 전부 상주하면 4096행을 넘고, 마지막 그룹은 3행이다.
+        let n = 275;
+        let mut input = Inputs::new(&mut seed, n);
+        for t in (1..n).step_by(2) {
+            input.w[t * TOP] = 0.;
+            input.ids[t * TOP + 1] = input.ids[t * TOP + 2];
+        }
+        let mut pin = d.mem_host_alloc(n * (D + 96)).map_err(err)?;
+        let dev = d.mem_alloc(pin.len()).map_err(err)?;
+        let mut pos = 0;
+        let mut groups = Vec::new();
+        for t in (0..n).step_by(HY41_MAX_M) {
+            let m = (n-t).min(HY41_MAX_M);
+            let b = input.batch(t, m);
+            let mut a8 = [0; 3];
+            for (dst, data) in a8.iter_mut().zip([bytes(b.x), bytes(b.scales), bytes(b.sums)]) {
+                *dst = dev.as_raw() + pos as u64;
+                pin.as_mut_slice()[pos..pos+data.len()].copy_from_slice(data);
+                pos += data.len();
+            }
+            groups.push(PrefillGroup { ids: b.ids, weights: b.weights, x: b.x, scales: b.scales, sums: b.sums, a8 });
+        }
+        d.memcpy_h2d_async_at(dev.as_raw(), pin.as_slice(), &st).map_err(err)?;
+        st.synchronize().map_err(err)?;
+        let mut reference = Hy41ExpertCache::new(&d, TOP * slot_bytes(13)?, 13, u32::MAX)?;
+        for (i, m) in models.iter().enumerate() {
+            reference.admit(1, i as u16, m.view())?;
+        }
+        let mut output = d.mem_host_alloc(n * D * 4).map_err(err)?;
+        for hot in [TOP, 4, 0] {
+            let mut cache = Hy41ExpertCache::new(&d, TOP * slot_bytes(13)?, 13, u32::MAX)?;
+            for (i, m) in models.iter().take(hot).enumerate() {
+                cache.admit(1, i as u16, m.view())?;
+            }
+            let y = cache.run_prefill_layer(1, &groups, resolve, &st)?;
+            d.memcpy_d2h_async_at(output.as_mut_slice(), y, &st).map_err(err)?;
+            st.synchronize().map_err(err)?;
+            let mut expected = vec![0f32; n * D];
+            let mut lo = 0;
+            while lo < TOP {
+                let hi = if lo == 0 && hot > 0 { hot } else { (lo + prefill_slots()/2).min(TOP) };
+                for t in (0..n).step_by(HY41_MAX_M) {
+                    let m = (n-t).min(HY41_MAX_M);
+                    let mut b = input.batch(t, m);
+                    let w: Vec<_> = b.ids.iter().zip(b.weights).map(|(&id,&v)| {
+                        if (lo..hi).contains(&(id as usize)) { v } else { 0. }
+                    }).collect();
+                    b.weights = &w;
+                    b.residual = None;
+                    let mut part = vec![0f32; m * D];
+                    reference.run(&b, resolve, &mut part)?;
+                    for (v, p) in expected[t*D..].iter_mut().zip(part) {
+                        *v += p;
+                    }
+                }
+                lo = hi;
+            }
+            let diff = bytes(&expected).chunks_exact(4).zip(output.as_slice().chunks_exact(4)).filter(|(a,b)| a != b).count();
+            eprintln!("상주={hot} 비트 차이={diff}/{}", n*D);
+            assert_eq!(diff, 0);
+        }
+        drop((reference, output, pin, dev, st));
+        d.primary_ctx_release(0).map_err(err)?;
+        Ok(())
     }
 
     #[test]

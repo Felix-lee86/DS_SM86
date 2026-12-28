@@ -148,13 +148,10 @@ extern "C" __global__ void hy41_moe_project_kernel(
     #undef RUN
 }
 
-// grid=(12,M,활성 수), block=128. 1 CTA가 128개 채널을 양자화한다.
-extern "C" __global__ void hy41_moe_mid_kernel(
-    const unsigned long long* down, const float* gu, int8_t* a, float* scales, int* sums) {
-    using namespace hy41;
-    int r = blockIdx.z*gridDim.y + blockIdx.y, j = blockIdx.x*128 + threadIdx.x;
+// 두 경로가 동일한 순서로 클램프·부호·FWHT·A8 양자화를 수행한다.
+namespace hy41 {
+FQ2_INLINE void quant_mid(Table tab, int r, int j, const float* gu, int8_t* a, float* scales, int* sums) {
     int i = r*D+j;
-    Table tab{down, int(gridDim.z), int(blockIdx.z)};
     float g = fminf(10.f, gu[2*r*D+j]);
     float u = fminf(10.f, fmaxf(-10.f, gu[2*r*D+D+j]));
     float x = (g / (1.f+expf(-g))) * u;
@@ -186,6 +183,67 @@ extern "C" __global__ void hy41_moe_mid_kernel(
         scales[i/128] = __fdiv_rn(peak,127.f);
         sums[i/128] = parts[0]+parts[1]+parts[2]+parts[3];
     }
+}
+
+} // namespace hy41
+
+// grid=(12,M,활성 수), block=128. 1 CTA가 128개 채널을 양자화한다.
+extern "C" __global__ void hy41_moe_mid_kernel(
+    const unsigned long long* down, const float* gu, int8_t* a, float* scales, int* sums) {
+    using namespace hy41;
+    int r = blockIdx.z*gridDim.y + blockIdx.y, j = blockIdx.x*128 + threadIdx.x;
+    quant_mid({down, int(gridDim.z), int(blockIdx.z)}, r, j, gu, a, scales, sums);
+}
+
+// 행마다 원래 그룹의 A8·scale·sum 주소를 찾아 16바이트씩 모은다.
+// gate_up 투영이 끝난 뒤 같은 공간을 down 입력으로 재사용한다.
+extern "C" __global__ void hy41_pf_moe_gather_a8(
+    const unsigned long long* src, const int2* assign, int4* a, int4* sc, int4* su) {
+    int row = blockIdx.x, tok = assign[row].x, lane = threadIdx.x;
+    src += 3*(tok/16);
+    int r = tok%16;
+    if (lane < 96) a[row*96+lane] = reinterpret_cast<const int4*>(src[0])[r*96+lane];
+    if (lane < 3) {
+        sc[row*3+lane] = reinterpret_cast<const int4*>(src[1])[r*3+lane];
+        su[row*3+lane] = reinterpret_cast<const int4*>(src[2])[r*3+lane];
+    }
+}
+
+// 타일마다 (전문가, 첫 행, 유효 행 수)를 지정한다. 마지막 타일도 패딩 없이 저장한다.
+extern "C" __global__ void hy41_pf_moe_gemm_grouped(
+    const unsigned long long* table, int count, const int3* tiles, const int8_t* a,
+    const float* scales, const int* sums, float* out, int n) {
+    using namespace hy41;
+    __shared__ Shared sm;
+    int3 work = tiles[blockIdx.y];
+    Table tab{table, count, work.x};
+    int off = work.y;
+    #define RUN(C) case C: project<C>(tab, a+off*D, scales+off*12, sums+off*12, out+off*n, work.z, n, sm); break
+    switch (tab.val(4)) {
+        RUN(5); RUN(6); RUN(7); RUN(8); RUN(9); RUN(10); RUN(11); RUN(12); RUN(13);
+    }
+    #undef RUN
+}
+
+extern "C" __global__ void hy41_pf_moe_mid_grouped(
+    const unsigned long long* down, int count, const int2* assign,
+    const float* gu, int8_t* a, float* scales, int* sums) {
+    int r = blockIdx.y;
+    hy41::quant_mid({down, count, assign[r].y}, r, blockIdx.x*128+threadIdx.x, gu, a, scales, sums);
+}
+
+// CSR 항목은 패스 내 원래 순서다. 분할된 패스는 마지막 배치에서만 이전 패스에 더한다.
+extern "C" __global__ void hy41_pf_moe_finish_batch(
+    const float* down, const int* offsets, const int2* entries, float* partial,
+    float* y, int first, int last, int accumulate) {
+    int tok = blockIdx.y, j = blockIdx.x*128+threadIdx.x, i = tok*1536+j;
+    float sum = first ? 0.f : partial[i];
+    for (int k = offsets[tok]; k < offsets[tok+1]; ++k) {
+        int2 e = entries[k];
+        sum += __fmul_rn(down[e.x*1536+j], __int_as_float(e.y));
+    }
+    if (!last) partial[i] = sum;
+    else y[i] = (sum + 0.f) + (accumulate ? y[i] : 0.f);
 }
 
 extern "C" __global__ void hy41_moe_reduce_kernel(

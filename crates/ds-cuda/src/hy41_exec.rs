@@ -2431,28 +2431,36 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(HY41_VRAM_SAFETY_MIB_DEFAULT);
-        // 대배치 프리필 wide 버퍼(행당 ~250 KB)는 설정 청크(`HY41_PREFILL_CHUNK`)에 비례해 정확히 예약한다.
-        let wide_reserve = Hy41Exec::wide_bytes_for(hy41_prefill_chunk())?;
-        let reserve = kv_bytes
-            .saturating_add(dfly_reserve)
-            .saturating_add(wide_reserve)
-            .saturating_add(safety_mib << 20);
-        let safe_budget = (free_before as usize).saturating_sub(reserve);
-        let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
         // `HY41_EXACT_TIERS`(기본 8, 0=구 3단 코덱 티어): 실측 크기 분포 DP 티어로 패딩 낭비 회수.
         let exact_tiers = std::env::var("HY41_EXACT_TIERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(8);
-        let mut cache = if exact_tiers > 0 {
-            Hy41ExpertCache::new_exact(driver, vram_budget_bytes, &size_hist, exact_tiers, threshold)?
-        } else {
-            Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?
-        };
         let slot_bytes = if exact_tiers > 0 {
             size_hist.last().map_or(0, |h| h.0)
         } else {
             hy41_expert_slot_bytes(MAX_CODE)?
+        };
+        // 지연 할당 여유에는 이미 프리필 링·메타데이터가 포함된다. 이중 차감해
+        // 디코드 상주 슬롯이 줄지 않도록, 실제 필요량을 여유의 하한으로 적용한다.
+        let rows = hy41_prefill_chunk();
+        let wide_reserve = Hy41Exec::wide_bytes_for(rows)?;
+        let pf_reserve = if rows > ROWS {
+            let state = rows * (4 * D * 4 + 4 * 4 + D * 4) + rows / ROWS * route_bytes(ROWS);
+            state + crate::hy41_expert_cache::pf_device_bytes(rows, slot_bytes)
+        } else {
+            0
+        };
+        let reserve = kv_bytes
+            .saturating_add(dfly_reserve)
+            .saturating_add(wide_reserve)
+            .saturating_add((safety_mib << 20).max(pf_reserve));
+        let safe_budget = (free_before as usize).saturating_sub(reserve);
+        let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
+        let mut cache = if exact_tiers > 0 {
+            Hy41ExpertCache::new_exact(driver, vram_budget_bytes, &size_hist, exact_tiers, threshold)?
+        } else {
+            Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?
         };
         if let RamPolicy::Budget(b) = ram {
             // 예산 중 고정 오버헤드(핀 스테이징·아레나·부호 캐시·런타임 힙) 3 GiB를 뺀 나머지가 Warm RAM.
@@ -2800,8 +2808,15 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 } else {
                     Vec::new()
                 };
-                // 전량 RAM(mmap) 모드에서만 원본 스트림 회수: 슬랩 전문가는 CPU 고정이라 재접근 없음.
-                slab.set_release(release);
+                // 명시 예산의 기존 2 GiB 여유를 실제 빈 RAM으로 확보할 때만 원본도 유지한다.
+                // 강제 회수 설정과 저메모리 모드는 그대로 둔다. 디코드 승격 경로는 변경하지 않는다.
+                let q5 = fmt == crate::hy41_fast_cache::FastFmt::Q5;
+                let keep_pf = q5 && explicit && keep > 0 && hy41_prefill_chunk() > ROWS
+                    && std::env::var_os("HY41_CPU_FAST_RELEASE").is_none()
+                    && meminfo_bytes("MemFree").unwrap_or(0) >= bytes.saturating_add(2 << 30);
+                let release_streams = release && !keep_pf;
+                slab.set_release(release_streams);
+                self.cache.pf_keep_streams = q5 && !release_streams;
                 let threads = crate::hy41_cpu_avx2::default_thread_count();
                 // 실측 RAM 가드(auto 예산만): 청크마다 `MemFree`(커널 회수 없이 쓸 수 있는 실여유)를 재고,
                 // 직전 청크 실측 순증으로 다음 청크가 FAST_RESERVE를 침범하지 않게 자른다. MemAvailable은
@@ -2832,7 +2847,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 let (avail_end, free_end) = (meminfo_bytes("MemAvailable").unwrap_or(0), real_free());
                 let st = slab.stats;
                 report.push(format!(
-                    "cpu_fast fmt={} core_released={core_released} budget_gib={:.2} keep_gib={:.2} stream_mib={:.3} net_mib={:.3} release={release} cand={} cap={} prewarm={} prewarm_s={:.2} lossy_pct={:.3} mem_avail_gib={:.2} real_free_gib={:.2}",
+                    "cpu_fast fmt={} core_released={core_released} budget_gib={:.2} keep_gib={:.2} stream_mib={:.3} net_mib={:.3} release={release_streams} cand={} cap={} prewarm={} prewarm_s={:.2} lossy_pct={:.3} mem_avail_gib={:.2} real_free_gib={:.2}",
                     fmt.name(),
                     bytes as f64 / gib,
                     keep as f64 / gib,
@@ -5330,14 +5345,23 @@ dump('l2',sub(h,2,True))
             let one = tok.encode(t).unwrap_or_default();
             one.iter().copied().cycle().take(n_dec).collect()
         });
+        // 모델 선적재·디코드를 제외하고 프리필 중 원본 재조회가 디스크를 건드리는지 확인한다.
+        let major_faults = || -> Option<u64> {
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+            stat.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()
+        };
         for &n in &bench {
             set(&chunk);
             e2e.reset_session();
             let (free0, total) = driver.mem_get_info().map_err(err)?;
             let p0 = e2e.profile_snapshot();
+            let faults = major_faults();
             let t = Instant::now();
             let (logits, _) = e2e.forward_prefill_chunked(&ids[..n])?;
             let pf_s = t.elapsed().as_secs_f64();
+            if let (Some(before), Some(after)) = (faults, major_faults()) {
+                eprintln!("HY41_PF_MAJFLT n={n} count={}", after.saturating_sub(before));
+            }
             let pd = e2e.profile_snapshot().delta(&p0);
             eprintln!(
                 "HY41_PF_PHASE n={n} mla_attn={:.0}ms shared_mlp={:.0}ms router_down_up={:.0}ms ihc_norm={:.0}ms embed={:.0}ms (HY41_PROFILE_SYNC=1일 때 정확)",

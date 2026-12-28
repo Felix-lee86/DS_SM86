@@ -69,10 +69,14 @@ pub enum KernelId {
     Hy41MoeReduce = 26,
     Hy41MoeFinish = 27,
     Hy41EngramApply = 28,
+    Hy41PfMoeGatherA8 = 29,
+    Hy41PfMoeGemmGrouped = 30,
+    Hy41PfMoeMidGrouped = 31,
+    Hy41PfMoeFinishBatch = 32,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 29;
+pub const KERNEL_COUNT: usize = 33;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -263,6 +267,30 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "hy41_mla_sm86",
         symbol: "hy41_engram_apply_kernel",
     },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeGatherA8,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_gather_a8",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeGemmGrouped,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_gemm_grouped",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeMidGrouped,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_mid_grouped",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeFinishBatch,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_finish_batch",
+    },
 ];
 
 impl KernelId {
@@ -297,6 +325,10 @@ impl KernelId {
         KernelId::Hy41MoeReduce,
         KernelId::Hy41MoeFinish,
         KernelId::Hy41EngramApply,
+        KernelId::Hy41PfMoeGatherA8,
+        KernelId::Hy41PfMoeGemmGrouped,
+        KernelId::Hy41PfMoeMidGrouped,
+        KernelId::Hy41PfMoeFinishBatch,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
@@ -415,9 +447,15 @@ pub fn parse_build_manifest(manifest: &str) -> Vec<(&str, &str)> {
 }
 
 /// 커널별 cubin 바이트를 보관하는 오프라인 레지스트리.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CubinRegistry {
     images: [Option<Vec<u8>>; KERNEL_COUNT],
+}
+
+impl Default for CubinRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CubinRegistry {
