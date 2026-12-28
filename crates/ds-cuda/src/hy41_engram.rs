@@ -1274,6 +1274,86 @@ impl<'d> Hy41EngramRuntime<'d> {
         self.apply_ms += t1.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
+
+    /// 프리필 대배치 타일(`m <= wide.rows`)의 Engram 잔차 주입: 타일 조회 결과를 합쳐 H2D 1회,
+    /// 5개 선형을 `exec.linear_wide`(A8 1회 + Tensor Core GEMM)로 일괄 실행한다.
+    pub(crate) fn apply_lookup_wide(
+        &mut self,
+        layer_id: usize,
+        exec: &mut Hy41Exec<'_, 'd>,
+        ew: &Hy41EngramLayerWeights,
+        items: Vec<PrefetchItem>,
+        m: usize,
+        streams: u64,
+    ) -> Result<()> {
+        let (Some(slot), Some(lg), true) = (
+            layer_slot_idx(layer_id),
+            self.gpu_layers.get(&layer_id),
+            self.gpu_layers.contains_key(&layer_id),
+        ) else {
+            return Ok(());
+        };
+        if m == 0 {
+            return Err("Engram 대배치 M=0".into());
+        }
+        let t1 = std::time::Instant::now();
+        let mut emb_host = vec![0f32; m * PLE_DIM];
+        let mut keep = vec![0u8; m];
+        let (mut off, mut n_uniq) = (0usize, 0u64);
+        for item in items {
+            let (emb, k, n) = item?;
+            let rows = emb.len() / PLE_DIM;
+            if emb.len() % PLE_DIM != 0 || rows != k.len() || off + rows > m {
+                return Err(format!("Engram 대배치 조회 형상 오류 rows={rows} keep={} off={off} M={m}", k.len()));
+            }
+            emb_host[off * PLE_DIM..(off + rows) * PLE_DIM].copy_from_slice(&emb);
+            keep[off..off + rows].copy_from_slice(&k);
+            off += rows;
+            n_uniq += n;
+        }
+        if off != m {
+            return Err(format!("Engram 대배치 행 수 불일치 {off} != {m}"));
+        }
+        self.total_rows_read += n_uniq;
+        let (emb_dev, keys_dev, val_dev, keep_dev) = exec.wide_engram_bufs()?;
+        let emb_bytes = unsafe {
+            std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4)
+        };
+        self.driver
+            .memcpy_h2d_async_at(emb_dev, emb_bytes, exec.stream())
+            .map_err(err)?;
+        self.driver
+            .memcpy_h2d_async_at(keep_dev, &keep, exec.stream())
+            .map_err(err)?;
+        let key_stride = (m * D * 4) as u64;
+        for h in 0..4 {
+            exec.linear_wide(
+                &ew.key_projs[h],
+                emb_dev,
+                keys_dev + (h as u64) * key_stride,
+                m,
+                D,
+                PLE_DIM,
+            )?;
+        }
+        exec.linear_wide(&ew.value_proj, emb_dev, val_dev, m, D, PLE_DIM)?;
+        let (kb_ptr, vb_ptr) = (lg.key_bias_4.as_raw(), ew.value_proj_bias.ptr);
+        let (nk_ptr, nq_ptr) = (lg.norm_key_4.as_raw(), lg.norm_query_4.as_raw());
+        let pg_ptr = ew.unified_pre_gamma.ptr;
+        let hs_ptr = lg.hc_scales_4.as_raw();
+        exec.launch_mla(
+            Hy41EngramApply,
+            [m as u32, 4, 1],
+            256,
+            args![
+                streams, keys_dev, val_dev, kb_ptr, vb_ptr, nk_ptr, nq_ptr, pg_ptr, hs_ptr,
+                keep_dev, m as i32
+            ],
+        )?;
+        let _ = self.shared.host_layers[slot].layer_id;
+        self.apply_ms += t1.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

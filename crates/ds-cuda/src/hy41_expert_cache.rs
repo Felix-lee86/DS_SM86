@@ -1816,6 +1816,26 @@ impl<'d> Hy41ExpertCache<'d> {
     /// 한 패스의 순서를 유지한 채 4096행 단위로 잘라 투영한다.
     /// mid는 gather와 down 입력이 교대로, cpu_dev는 CPU 결과 업로드 전 부분합이 사용한다.
     fn pf_pass(&mut self, items: &[PfItem<'_>], nt: usize, init: &mut bool) -> Result<()> {
+        // 청크가 PF_ROWS보다 크면 한 전문가에 PF_ROWS를 넘는 토큰이 몰릴 수 있다.
+        // 그런 경우에만 라우트 행을 PF_ROWS 이하로 잘라 같은 슬롯을 참조하는 가상 항목을 만든다.
+        let oversized = items.iter().any(|(_, r)| r.rows.len() > PF_ROWS);
+        let owned: Vec<(Slot, PfRoute)> = if oversized {
+            let mut v = Vec::new();
+            for &(slot, route) in items {
+                for ch in route.rows.chunks(PF_ROWS) {
+                    v.push((slot, PfRoute { groups: route.groups, rows: ch.to_vec() }));
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let flattened: Vec<PfItem<'_>> = if oversized {
+            owned.iter().map(|(s, r)| (*s, r)).collect()
+        } else {
+            items.to_vec()
+        };
+        let items = &flattened[..];
         let pb = self.pf.as_mut().ok_or("프리필 버퍼 미할당")?;
         let src = pb.tab_dev.as_raw();
         let mut begin = 0;
@@ -1945,9 +1965,6 @@ impl<'d> Hy41ExpertCache<'d> {
             }
         }
         let nt = ng * HY41_MAX_M;
-        if nt > PF_ROWS {
-            return Err("프리필 청크 행 상한 초과".into());
-        }
         self.ensure_prefill(ng)?;
         self.flush_promotions()?;
         // ID 순으로 순회하며 같은 토큰·전문가의 중복 가중치는 기존 순서로 병합한다.

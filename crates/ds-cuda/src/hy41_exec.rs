@@ -224,10 +224,27 @@ type Sgemv = unsafe extern "C" fn(
     *mut f32,
     i32,
 ) -> i32;
+type Sgemm = unsafe extern "C" fn(
+    Handle,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const f32,
+    *const f32,
+    i32,
+    *const f32,
+    i32,
+    *const f32,
+    *mut f32,
+    i32,
+) -> i32;
 struct Fp32Gemv {
     _lib: libloading::Library,
     handle: Handle,
     gemv: Sgemv,
+    gemm: Sgemm,
     destroy: unsafe extern "C" fn(Handle) -> i32,
 }
 impl Fp32Gemv {
@@ -246,6 +263,7 @@ impl Fp32Gemv {
                 .map_err(err)?;
             let destroy = *lib.get(b"cublasDestroy_v2").map_err(err)?;
             let gemv = *lib.get(b"cublasSgemv_v2").map_err(err)?;
+            let gemm = *lib.get(b"cublasSgemm_v2").map_err(err)?;
             let mut handle = std::ptr::null_mut();
             if create(&mut handle) != 0 {
                 return Err("cuBLAS 초기화 실패".into());
@@ -255,6 +273,7 @@ impl Fp32Gemv {
                 _lib: lib,
                 handle,
                 gemv,
+                gemm,
                 destroy,
             };
             if status != 0 {
@@ -264,7 +283,7 @@ impl Fp32Gemv {
         }
     }
     fn apply(&self, w: u64, x: u64, y: u64, m: usize, n: usize, k: usize) -> Result<()> {
-        for r in 0..m {
+        if m == 1 {
             // SAFETY: [N,K] 행렬을 열 우선 [K,N]의 전치로 읽는다. 각 행의 길이는 호출부에서 검증한다.
             let s = unsafe {
                 (self.gemv)(
@@ -275,18 +294,43 @@ impl Fp32Gemv {
                     &1.,
                     w as _,
                     k as i32,
-                    (x + 4 * (r * k) as u64) as _,
+                    x as _,
                     1,
                     &0.,
-                    (y + 4 * (r * n) as u64) as _,
+                    y as _,
                     1,
                 )
             };
-            if s != 0 {
-                return Err(format!("cuBLAS SGEMV 오류 {s}"));
-            }
+            return if s == 0 {
+                Ok(())
+            } else {
+                Err(format!("cuBLAS SGEMV 오류 {s}"))
+            };
         }
-        Ok(())
+        // SAFETY: W[N,K]·X[M,K] 행 우선을 열 우선 W^T(N,K)·X(K,M)로 읽어 Y^T(N,M)을 Y[M,N]에 쓴다.
+        let s = unsafe {
+            (self.gemm)(
+                self.handle,
+                1,
+                0,
+                n as i32,
+                m as i32,
+                k as i32,
+                &1.,
+                w as _,
+                k as i32,
+                x as _,
+                k as i32,
+                &0.,
+                y as _,
+                n as i32,
+            )
+        };
+        if s == 0 {
+            Ok(())
+        } else {
+            Err(format!("cuBLAS SGEMM 오류 {s}"))
+        }
     }
 }
 impl Drop for Fp32Gemv {
@@ -863,15 +907,29 @@ struct Wide<'d> {
     sel: DeviceBuf<'d>,
     routed: DeviceBuf<'d>,
     router: DeviceBuf<'d>,
+    /// Engram 대배치 임베딩 `[rows,1536]` FP32.
+    eng_emb: DeviceBuf<'d>,
+    /// Engram 대배치 4헤드 키 투영 `[4*rows,D]` FP32.
+    eng_keys: DeviceBuf<'d>,
+    /// Engram 대배치 밸류 투영 `[rows,D]` FP32.
+    eng_val: DeviceBuf<'d>,
+    /// Engram 대배치 keep 마스크 `[rows]` u8.
+    eng_keep: DeviceBuf<'d>,
     /// `[a_i8, scale, sum]` (`rows × MAX_K` A8 스크래치)
     a8s: [u64; 3],
     _a8: DeviceBuf<'d>,
 }
+/// Engram 입력 임베딩 폭(`16 heads × 96`).
+const ENGRAM_PLE_DIM: usize = 1536;
 impl Wide<'_> {
     fn bytes(&self) -> usize {
         [&self.x, &self.post, &self.qr, &self.q, &self.gate, &self.out, &self.kv_a, &self.latent, &self.pe]
             .iter()
-            .chain([&self.stage, &self.sel, &self.routed, &self.router, &self._a8].iter())
+            .chain([
+                &self.stage, &self.sel, &self.routed, &self.router, &self.eng_emb, &self.eng_keys,
+                &self.eng_val, &self.eng_keep, &self._a8,
+            ]
+            .iter())
             .map(|b| b.len())
             .sum()
     }
@@ -1125,6 +1183,29 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         k: usize,
     ) -> Result<()> {
         self.k.exec_linear(l, x, y, m, n, k)
+    }
+    /// 대배치 선형(`M > 16`). 대배치 스크래치가 할당되어 있어야 한다.
+    pub(crate) fn linear_wide(
+        &self,
+        l: &Hy41Linear,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        self.k.exec_linear_wide(l, x, y, m, n, k, wd.a8s)
+    }
+    /// Engram 대배치 버퍼 `(emb, keys, val, keep)` 주소.
+    pub(crate) fn wide_engram_bufs(&self) -> Result<(u64, u64, u64, u64)> {
+        let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
+        Ok((
+            wd.eng_emb.as_raw(),
+            wd.eng_keys.as_raw(),
+            wd.eng_val.as_raw(),
+            wd.eng_keep.as_raw(),
+        ))
     }
     pub(crate) fn launch_mla(
         &self,
@@ -1717,6 +1798,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             sel: buf(512)?,
             routed: buf(1536)?,
             router: buf(512)?,
+            eng_emb: buf(ENGRAM_PLE_DIM)?,
+            eng_keys: buf(4 * D)?,
+            eng_val: buf(D)?,
+            eng_keep: d.mem_alloc(rows).map_err(err)?,
             a8s: [base, base + sc, base + su],
             _a8: a8,
         });
@@ -1727,9 +1812,21 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     }
     /// `ensure_wide(rows)`가 할당할 바이트(VRAM 예산 산정용, 할당 없이 계산).
     pub(crate) fn wide_bytes_for(rows: usize) -> Result<usize> {
-        let widths = D + 4 + 1024 + 3 * MAX_K + 576 + 512 + 64 + 576 + 512 + 1536 + 512;
+        let widths = D
+            + 4
+            + 1024
+            + 3 * MAX_K
+            + 576
+            + 512
+            + 64
+            + 576
+            + 512
+            + 1536
+            + 512
+            + ENGRAM_PLE_DIM
+            + 5 * D;
         let (_, _, _, a8) = fitq2_a8_scratch_layout(rows, MAX_K)?;
-        Ok(rows * widths * 4 + a8)
+        Ok(rows * widths * 4 + a8 + rows)
     }
     /// 대배치 어텐션 블록(`m <= wide.rows`, 위치 연속). `streams`는 `[m,4,D]` 잔차 스트림(프리필 상태 직접).
     /// 선형 5종(q_a·q_b·kv_a·linear_gate·o_proj)·iHC·정규화·RoPE는 M=m 일괄, 인덱서·KV 기록·어텐션 본체만
@@ -1795,23 +1892,89 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
             let pool = c.pools.as_ref().unwrap();
             let count = (start + m) / 4;
-            // 16행 투영과 풀 생성 순서는 유지하고 점수 계산·선택만 전체 타일로 합친다.
-            // 아직 비어 있는 out에 Q, 헤드 가중치, 점수를 배치한다(행당 4112 <= 8192).
+            // 아직 비어 있는 out에 타일 투영(Q·H·T·V·G)과 점수를 순서대로 배치한다.
             let batch = sparse && hy41_pf_attn_tc() && count <= 2048;
-            let weights = out + (m * 2048 * 4) as u64;
+            let qbase = out;
+            let hbase = out + (m * 2048 * 4) as u64;
+            let tbase = hbase + (m * 16 * 4) as u64;
+            let vbase = tbase + (m * 128 * 4) as u64;
+            let gbase = vbase + (m * 128 * 4) as u64;
+            let sbase = gbase + (m * 128 * 4) as u64;
+            let need_bytes = (m * (2048 + 16 + 3 * 128) * 4) as u64
+                + if batch { (m * count * 4) as u64 } else { 0 };
+            if need_bytes > wd.out.len() as u64 {
+                return Err(format!("Hy41 인덱서 타일 버퍼 부족 {need_bytes} > {}", wd.out.len()));
+            }
+            let need_qh = start + m + ROWS > 2048;
+            let a8 = wd.a8s;
+            if need_qh {
+                k.project_wide(&ix.query_projection, qr, qbase, m, 2048, 1024, a8[0])?;
+                k.project_wide(&ix.head_weight_projection, x, hbase, m, 16, D, a8[0])?;
+                k.rope(qbase, 0, pos0, m, 16, 128, 1e7)?;
+            }
+            k.project_wide(&ix.token_key_projection, x, tbase, m, 128, D, a8[0])?;
+            k.norm(&ix.token_key_norm, tbase, m, 128)?;
+            k.project_wide(&ix.key_value_projection, tbase, vbase, m, 128, 128, a8[0])?;
+            k.project_wide(&ix.key_gate_projection, tbase, gbase, m, 128, 128, a8[0])?;
+            let keys = pool.keys.as_raw();
+            let ape = f32_param(&ix.intra_group_ape, 512)?;
+            let norm = f32_param(&ix.key_norm, 128)?;
             for r0 in (0..m).step_by(ROWS) {
-                let (mg, off) = (ROWS.min(m - r0), r0 as u64 * 4);
-                let sel = wd.sel.as_raw() + off * 512;
-                let defer = batch.then_some((out + off * 2048, weights + off * 16));
-                self.index_at(ix, pool, start + r0, mg, pos0 + off, x + off * D as u64, qr + off * 1024, sel, defer)?;
+                let mg = ROWS.min(m - r0);
+                let sg = start + r0;
+                let off = r0 as u64 * 4;
+                let sel = wd.sel.as_raw() + (r0 * 512 * 4) as u64;
+                let g_sparse = sg + mg + ROWS > 2048;
+                let (first, count_g) = (sg / 4, (sg + mg) / 4);
+                let vptr = vbase + (r0 * 128 * 4) as u64;
+                let gptr = gbase + (r0 * 128 * 4) as u64;
+                if count_g > first {
+                    k.raw(
+                        &k.idx, "hy41_idx_pool_key_kernel", count_g - first, 1, 128,
+                        args![vptr, gptr, ape, norm, self.freqs.as_raw(), 0u64, keys, first as i32, 0i32],
+                    )?;
+                }
+                let tail = (sg + mg) % 4;
+                if tail > 0 {
+                    let src_row = r0 + (mg / 4) * 4;
+                    for (dst, src) in [(pool.value.as_raw(), vbase), (pool.gate.as_raw(), gbase)] {
+                        self.driver
+                            .memcpy_dtod_async_at(
+                                dst,
+                                src + (src_row * 128 * 4) as u64,
+                                tail * 128 * 4,
+                                self.stream(),
+                            )
+                            .map_err(err)?;
+                    }
+                }
+                if g_sparse && !batch {
+                    k.launch(
+                        Hy41IdxScoreSelect,
+                        mg,
+                        1,
+                        512,
+                        args![
+                            qbase + (r0 * 2048 * 4) as u64,
+                            keys,
+                            hbase + (r0 * 16 * 4) as u64,
+                            pos0 + off,
+                            self.scores.as_raw(),
+                            sel,
+                            count_g as i32,
+                            0i32
+                        ],
+                    )?;
+                    self.save_index_group(ix, sg, mg, sel)?;
+                }
             }
             if batch {
-                let scores = weights + (m * 16 * 4) as u64;
+                let weights = hbase;
+                let scores = sbase;
                 let sel = wd.sel.as_raw();
-                let keys = pool.keys.as_raw();
                 k.raw(
                     &k.idx, "hy41_idx_pf_score_kernel", count.div_ceil(16), m, 128,
-                    args![out, keys, weights, pos0, scores, count as i32],
+                    args![qbase, keys, weights, pos0, scores, count as i32],
                 )?;
                 k.raw(
                     &k.idx, "hy41_idx_pf_select_kernel", m, 1, 512,
@@ -1826,7 +1989,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                         let off = o as u64 * 4;
                         let n = ((start + o + len) / 4) as i32;
                         k.launch(Hy41IdxScoreSelect, len, 1, 512, args![
-                            out + off * 2048, keys, weights + off * 16, pos0 + off,
+                            qbase + off * 2048, keys, weights + off * 16, pos0 + off,
                             self.scores.as_raw(), self.sel.as_raw(), n, 0i32,
                         ])?;
                         let old = tests::read(self, self.sel.as_raw(), len * 512);
@@ -2279,6 +2442,8 @@ struct MoeRoute {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct PrefillState<'d> {
     groups: usize,
+    /// 16행 그룹 기준으로 패딩한 청크 행 수(`groups * ROWS`).
+    rows: usize,
     streams: DeviceBuf<'d>,
     post: DeviceBuf<'d>,
     shared: DeviceBuf<'d>,
@@ -2299,6 +2464,45 @@ fn route_a8(base: u64, m: usize) -> [u64; 3] {
     let x = base + (m * 2 * 16 * 4) as u64;
     let sc = x + (m * HY41_INTER) as u64;
     [x, sc, sc + (m * HY41_A8_BLOCKS * 4) as u64]
+}
+
+/// 청크 연속 라우팅 레이아웃 `[ids, weights, x, scales, sums]`의 5개 베이스 주소.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn route_chunk_bases(base: u64, rows: usize) -> [u64; 5] {
+    let ids = base;
+    let weights = ids + (rows * 16 * 4) as u64;
+    let x = weights + (rows * 16 * 4) as u64;
+    let sc = x + (rows * HY41_INTER) as u64;
+    let su = sc + (rows * HY41_A8_BLOCKS * 4) as u64;
+    [ids, weights, x, sc, su]
+}
+
+/// 청크 연속 레이아웃의 `row0..row0+m` 행을 [`MoeRoute`]로 해석한다.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn decode_route_chunk(raw: &[u8], row0: usize, m: usize, rows: usize, layer: usize) -> Result<MoeRoute> {
+    let nblk = m * HY41_A8_BLOCKS;
+    let ids_off = row0 * 16 * 4;
+    let w_off = rows * 16 * 4 + row0 * 16 * 4;
+    let a_off = rows * 16 * 4 * 2 + row0 * HY41_INTER;
+    let sc_off = rows * 16 * 4 * 2 + rows * HY41_INTER + row0 * HY41_A8_BLOCKS * 4;
+    let su_off = sc_off + rows * HY41_A8_BLOCKS * 4;
+    let ids: Vec<u32> = raw[ids_off..ids_off + m * 16 * 4]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    if ids.iter().any(|&id| id as usize >= HY41_NUM_EXPERTS) {
+        return Err(format!("Hy41 L{layer} 라우터 ID 범위 오류"));
+    }
+    Ok(MoeRoute {
+        ids,
+        weights: fp32(&raw[w_off..w_off + m * 16 * 4]),
+        x: raw[a_off..a_off + m * HY41_INTER].iter().map(|&b| b as i8).collect(),
+        scales: fp32(&raw[sc_off..sc_off + nblk * 4]),
+        sums: raw[su_off..su_off + nblk * 4]
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
+    })
 }
 
 /// 핀 버퍼에 착지한 라우팅 바이트(`route_bytes(m)`)를 [`MoeRoute`]로 해석한다.
@@ -2327,13 +2531,13 @@ fn decode_route(raw: &[u8], m: usize, layer: usize) -> Result<MoeRoute> {
     })
 }
 
-/// `HY41_PREFILL_CHUNK`(기본 512, 16..=2048, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
+/// `HY41_PREFILL_CHUNK`(기본 512, 16..=8192, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
 pub fn hy41_prefill_chunk() -> usize {
     std::env::var("HY41_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(512)
-        .clamp(ROWS, 2048)
+        .clamp(ROWS, 8192)
         / ROWS
         * ROWS
 }
@@ -2539,17 +2743,22 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         // 지연 할당 여유에는 이미 프리필 링·메타데이터가 포함된다. 이중 차감해
         // 디코드 상주 슬롯이 줄지 않도록, 실제 필요량을 여유의 하한으로 적용한다.
         let rows = hy41_prefill_chunk();
-        let wide_reserve = Hy41Exec::wide_bytes_for(rows)?;
+        // wide 스크래치는 어텐션 타일(`HY41_PF_WIDE`, 최대 512행) 고정이며 MoE 청크와 분리한다.
+        let wide_rows = hy41_pf_wide().min(rows.div_ceil(ROWS) * ROWS);
+        let wide_reserve = if wide_rows > ROWS { Hy41Exec::wide_bytes_for(wide_rows)? } else { 0 };
         let pf_reserve = if rows > ROWS {
             let state = rows * (4 * D * 4 + 4 * 4 + D * 4) + rows / ROWS * route_bytes(ROWS);
             state + crate::hy41_expert_cache::pf_device_bytes(rows, slot_bytes)
         } else {
             0
         };
+        // 지연 할당(wide·프리필 상태·PCIe 링)은 실제 필요량을 전부 예약하고, 그 위에 안전
+        // 여유를 더해 프리필 후에도 free ≥ safety_mib를 유지한다(청크 8K에서도 OOM 방지).
         let reserve = kv_bytes
             .saturating_add(dfly_reserve)
             .saturating_add(wide_reserve)
-            .saturating_add((safety_mib << 20).max(pf_reserve));
+            .saturating_add(pf_reserve)
+            .saturating_add(safety_mib << 20);
         let safe_budget = (free_before as usize).saturating_sub(reserve);
         let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
         let mut cache = if exact_tiers > 0 {
@@ -3199,6 +3408,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let mem = |n| self.driver.mem_alloc(n).map_err(err);
         self.pf = Some(PrefillState {
             groups,
+            rows: groups * ROWS,
             streams: mem(groups * ROWS * 4 * D * 4)?,
             post: mem(groups * ROWS * 4 * 4)?,
             shared: mem(groups * ROWS * D * 4)?,
@@ -3278,29 +3488,33 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             let t0 = Instant::now();
             let mut routes = Vec::with_capacity(if moe { ng } else { 0 });
             if !tiles.is_empty() {
-                // Engram은 16행 그룹별(실행기 스트림 경유, 조회는 층 루프 전 병렬 선계산), 나머지는 대배치
-                // 타일로 프리필 상태를 직접 갱신한다.
+                // Engram은 타일 일괄 5투영(조회는 층 루프 전 병렬 선계산), 어텐션은 256행 타일,
+                // MoE는 청크 전체를 한 번에 처리한다(타일 버퍼와 청크 상태 분리).
                 let slot = crate::hy41_engram::layer_slot_idx(layer);
-                if let (Some(ew), Some(slot)) = (self.exec.w.layers[layer].engram.as_ref(), slot) {
-                    if self.engram.is_some() {
-                        let items = std::mem::take(&mut eng_pre[slot]);
-                        for ((g, &(_, m)), item) in spans.iter().enumerate().zip(items) {
-                            self.pf_move(g, m, &[0], false)?;
-                            self.exec.m = m;
-                            let eng = self.engram.as_mut().unwrap();
-                            eng.apply_lookup(layer, &mut self.exec, ew, item?, m)?;
-                            self.pf_move(g, m, &[0], true)?;
-                        }
-                    }
-                }
                 for &(o, mt) in &tiles {
                     let streams = self.pf.as_ref().ok_or("프리필 상태 미할당")?.streams.as_raw() + (o * 4 * D * 4) as u64;
+                    if let (Some(ew), Some(slot)) = (self.exec.w.layers[layer].engram.as_ref(), slot) {
+                        if self.engram.is_some() {
+                            let g_tile = mt.div_ceil(ROWS);
+                            let items: Vec<_> = eng_pre[slot].drain(0..g_tile).collect();
+                            let eng = self.engram.as_mut().unwrap();
+                            eng.apply_lookup_wide(layer, &mut self.exec, ew, items, mt, streams)?;
+                        }
+                    }
                     self.exec.run_attn_wide(layer, start + o, mt, streams)?;
                     if moe {
                         self.moe_route_wide(layer, o, mt)?;
                     } else {
                         self.exec.run_l0_dense_wide(mt, streams)?;
                     }
+                }
+                if moe {
+                    let pf = self.pf.as_mut().ok_or("프리필 상태 미할당")?;
+                    let rows = pf.rows;
+                    let buf = &mut pf.pin.as_mut_slice()[..route_bytes(rows)];
+                    self.driver
+                        .memcpy_d2h_async_at(buf, pf.a8.as_raw(), self.exec.stream())
+                        .map_err(err)?;
                 }
             }
             for (g, &(o, m)) in spans.iter().enumerate() {
@@ -3343,8 +3557,12 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             if moe {
                 for &(o, m) in &spans {
                     let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
-                    let off = (o / ROWS) * route_bytes(ROWS);
-                    let mut r = decode_route(&pf.pin.as_slice()[off..off + route_bytes(m)], m, layer)?;
+                    let mut r = if tiles.is_empty() {
+                        let off = (o / ROWS) * route_bytes(ROWS);
+                        decode_route(&pf.pin.as_slice()[off..off + route_bytes(m)], m, layer)?
+                    } else {
+                        decode_route_chunk(&pf.pin.as_slice()[..route_bytes(pf.rows)], o, m, pf.rows, layer)?
+                    };
                     self.count_route(layer, &r.ids, m);
                     self.apply_cold_rank_filter(layer, &mut r, m);
                     routes.push(r);
@@ -3402,18 +3620,29 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             let y = {
                 let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
                 let base = pf.a8.as_raw();
+                let cbase = route_chunk_bases(base, pf.rows);
                 let groups: Vec<_> = routes
                     .iter()
                     .enumerate()
                     .map(|(g, r)| {
-                        let a = base + (g * a8_len) as u64;
+                        let rows = r.ids.len() / 16;
+                        let a8 = if tiles.is_empty() {
+                            route_a8(base + (g * a8_len) as u64, rows)
+                        } else {
+                            let o = spans[g].0;
+                            [
+                                cbase[2] + (o * HY41_INTER) as u64,
+                                cbase[3] + (o * HY41_A8_BLOCKS * 4) as u64,
+                                cbase[4] + (o * HY41_A8_BLOCKS * 4) as u64,
+                            ]
+                        };
                         crate::hy41_expert_cache::PrefillGroup {
                             ids: &r.ids,
                             weights: &r.weights,
                             x: &r.x,
                             scales: &r.scales,
                             sums: &r.sums,
-                            a8: route_a8(a, r.ids.len() / 16),
+                            a8,
                         }
                     })
                     .collect();
@@ -3710,14 +3939,13 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let Hy41LayerMlp::Moe(w) = &l.mlp else {
             return Err("MoE 층만 지원".into());
         };
-        let a8_len = self.a8_scratch.len();
-        let (streams, post, shared, a8base) = {
+        let (streams, post, shared, route_bases) = {
             let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
             (
                 pf.streams.as_raw() + (o * 4 * D * 4) as u64,
                 pf.post.as_raw() + (o * 4 * 4) as u64,
                 pf.shared.as_raw() + (o * D * 4) as u64,
-                pf.a8.as_raw(),
+                route_chunk_bases(pf.a8.as_raw(), pf.rows),
             )
         };
         let cache_bias = self.prefill_cache_bias.unwrap_or(self.cache_bias);
@@ -3735,21 +3963,15 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         e.k.project_wide(&w.router.gate_weight, x, router, m, 512, D, a8s[0])?;
         let bias = f32_param(&w.router.e_score_correction_bias, 512)?;
         let sign_ptr = self.sign_in_dev[layer - 1].as_raw();
-        let pin = &mut self.pf.as_mut().ok_or("프리필 상태 미할당")?.pin;
-        for r0 in (0..m).step_by(ROWS) {
-            let mg = ROWS.min(m - r0);
-            let g = (o + r0) / ROWS;
-            let ids = a8base + (g * a8_len) as u64;
-            let weights = ids + (mg * 16 * 4) as u64;
-            let [a, sc, su] = route_a8(ids, mg);
-            let logits = router + (r0 * 512 * 4) as u64;
-            e.k.launch(Hy41RouterTopk16, mg, 1, 512, args![logits, bias, ids, weights, mask, cache_bias])?;
-            let rin = routed + (r0 * HY41_INTER * 4) as u64;
-            e.k.fit.quant_a8_b128_f32(&e.k.st, rin, sign_ptr, a, sc, su, mg as u32, HY41_INTER as u32, 128)?;
-            let off = g * route_bytes(ROWS);
-            let buf = &mut pin.as_mut_slice()[off..off + route_bytes(mg)];
-            self.driver.memcpy_d2h_async_at(buf, ids, e.stream()).map_err(err)?;
-        }
+        let ids = route_bases[0] + (o * 16 * 4) as u64;
+        let weights = route_bases[1] + (o * 16 * 4) as u64;
+        let a = route_bases[2] + (o * HY41_INTER) as u64;
+        let sc = route_bases[3] + (o * HY41_A8_BLOCKS * 4) as u64;
+        let su = route_bases[4] + (o * HY41_A8_BLOCKS * 4) as u64;
+        e.k.launch(Hy41RouterTopk16, m, 1, 512, args![router, bias, ids, weights, mask, cache_bias])?;
+        e.k.fit.quant_a8_b128_f32(
+            &e.k.st, routed, sign_ptr, a, sc, su, m as u32, HY41_INTER as u32, 128,
+        )?;
         e.profile_sync()?;
         e.profile.borrow_mut().router_down_up_ms += t_router.elapsed().as_secs_f64() * 1e3;
         let s = &w.shared_experts;
