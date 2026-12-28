@@ -36,7 +36,18 @@ const HY41_VRAM_SAFETY_MIB_DEFAULT: usize = 576;
 /// `HY41_VRAM_BUDGET_GIB` 기본값. 실제 예산은 `free_before - reserve`로 클램프되므로
 /// 장치 VRAM 이상으로 잡아 두면 4bpw·3.05bpw 모두 env 없이 최대 슬롯을 확보한다.
 pub const HY41_DEFAULT_VRAM_BUDGET_GIB: f64 = 24.0;
+/// 모델 디렉터리 기본 히트맵 파일명(`HY41_HOT_PRELOAD` 미지정 시 자동 사용).
+pub const HY41_HEATMAP_FILE: &str = "hy41_heatmap.json";
 type Result<T> = std::result::Result<T, String>;
+
+/// Hot 선적재 히트맵 경로: `HY41_HOT_PRELOAD`가 지정되면 그 값(빈 값 = 끔), 미지정이면
+/// `<model_dir>/hy41_heatmap.json`이 있을 때만 사용한다(파일 없는 모델은 기존 동작 그대로).
+pub fn hy41_hot_preload_path(model_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    match std::env::var("HY41_HOT_PRELOAD") {
+        Ok(v) => Some(std::path::PathBuf::from(v.trim())).filter(|p| !p.as_os_str().is_empty()),
+        Err(_) => Some(model_dir.join(HY41_HEATMAP_FILE)).filter(|p| p.is_file()),
+    }
+}
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -2615,6 +2626,8 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     token_history: Vec<u32>,
     pending_verify_tokens: Vec<u32>,
     heatmap_path: Option<String>,
+    /// Hot 선적재 히트맵 경로([`hy41_hot_preload_path`]).
+    hot_preload: Option<std::path::PathBuf>,
     routing_counts: Vec<[u64; HY41_NUM_EXPERTS]>,
     routing_tokens: u64,
     /// Cache-Aware Routing 선택 편향 δ(`HY41_CACHE_BIAS`, 0.0..=0.1, 기본 0 = 기존과 비트 동일).
@@ -2888,6 +2901,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             token_history: Vec::with_capacity(cap.min(4096)),
             pending_verify_tokens: Vec::with_capacity(ROWS),
             heatmap_path,
+            hot_preload: hy41_hot_preload_path(model_dir),
             routing_counts,
             routing_tokens: 0,
             cache_bias: hy41_cache_bias_from_env(),
@@ -2915,12 +2929,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
 
     /// `HY41_HOT_PRELOAD` 히트맵 JSON의 상위 빈도 전문가를 빈 GPU Hot-LRU 슬롯에
     /// 동기 선적재한다(교체 유발 없음, 전체 슬롯 용량의 90% 까지).
-    /// `HY41_HOT_PRELOAD` 히트맵 → (층, 전문가) 빈도 내림차순(동률: 층·ID 오름차순).
-    fn heatmap_ranked() -> Option<Vec<(usize, usize)>> {
-        let path = std::env::var("HY41_HOT_PRELOAD")
-            .ok()
-            .filter(|s| !s.trim().is_empty())?;
-        let path = std::path::Path::new(&path);
+    /// 히트맵([`hy41_hot_preload_path`]) → (층, 전문가) 빈도 내림차순(동률: 층·ID 오름차순).
+    fn heatmap_ranked(&self) -> Option<Vec<(usize, usize)>> {
+        let path = self.hot_preload.as_deref()?;
         if !path.is_file() {
             eprintln!("[hy41] hot-preload: 파일 없음 {}", path.display());
             return None;
@@ -2968,7 +2979,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
 
     fn preload_hot(&mut self) {
-        let Some(cand) = Self::heatmap_ranked() else {
+        let Some(cand) = self.heatmap_ranked() else {
             return;
         };
         let t0 = Instant::now();
@@ -3049,7 +3060,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let min_l = per_layer[1..].iter().copied().min().unwrap_or(0);
         let max_l = per_layer[1..].iter().copied().max().unwrap_or(0);
         eprintln!(
-            "[hy41] hot-preload: loaded={} slots (pct={}%, layers={}/41 min={} max={}) in {:.2}s",
+            "[hy41] hot-preload: src={} loaded={} slots (pct={}%, layers={}/41 min={} max={}) in {:.2}s",
+            self.hot_preload.as_deref().map_or_else(String::new, |p| p.display().to_string()),
             loaded,
             pct,
             active_layers,
@@ -3063,7 +3075,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 슬랩(`HY41_CPU_FAST_FMT`) 생성 및 Warm 선변환(`HY41_CPU_FAST_PREWARM`, 기본 슬랩 용량).
     fn setup_host_tiers(&mut self) -> Result<()> {
         let gib = 1073741824.0;
-        let ranked = Self::heatmap_ranked().unwrap_or_default();
+        let ranked = self.heatmap_ranked().unwrap_or_default();
         let mut report = Vec::new();
         let mut t2_warm = 0usize;
         if self.cache.tier2().is_some() {
@@ -5446,6 +5458,24 @@ dump('l2',sub(h,2,True))
                 prompts.clear();
             }
             prompts.push(("long", doc, gen));
+        }
+        // `HY41_DYN_DOCS=파일`: `<<<DOC 태그>>>` 줄로 구분한 문서들을 기본 프롬프트 대신 사용한다
+        // (다도메인 히트맵 캘리브레이션·장문 프리필 직후 디코드 측정용).
+        if let Ok(path) = std::env::var("HY41_DYN_DOCS") {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("HY41_DYN_DOCS 읽기 실패: {e}"))?;
+            prompts.clear();
+            for line in text.lines() {
+                if let Some(tag) = line.strip_prefix("<<<DOC ").and_then(|s| s.strip_suffix(">>>")) {
+                    prompts.push((Box::leak(tag.trim().to_string().into_boxed_str()), String::new(), gen));
+                } else if let Some(last) = prompts.last_mut() {
+                    last.1.push_str(line);
+                    last.1.push('\n');
+                }
+            }
+            prompts.retain(|p| !p.1.trim().is_empty());
+            if prompts.is_empty() {
+                return Err(format!("HY41_DYN_DOCS 문서 없음: {path}"));
+            }
         }
         let modes: Vec<String> = std::env::var("HY41_DYN_MODES")
             .unwrap_or_else(|_| "ar,fix:4,dyn:5:0.58".into())

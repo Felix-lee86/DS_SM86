@@ -311,6 +311,15 @@ impl Lru {
     fn victim_freq(&self) -> Option<u32> {
         (self.slots.len() >= self.capacity).then(|| self.slots[self.victim()].freq)
     }
+    /// 꽉 찬 티어의 퇴거 대상이 보호 창(`PROTECT_TICKS`) 안에 실제 사용된 슬롯인지(선적재 후 미사용 = `last` 0 제외).
+    /// 층 루프(1→41)는 순환 접근이라 LRU 꼬리가 곧 다음 층에서 다시 쓸 전문가일 수 있다 → 추가 승격(PCW·bus D2D)
+    /// 퇴거를 막아 thrashing을 방지한다(S24: PCW가 직전 청크의 다음 층 전문가를 밀어내 8K 프리필 bus +1,001).
+    fn victim_recent(&self) -> bool {
+        self.slots.len() >= self.capacity && {
+            let last = self.slots[self.victim()].last;
+            last > 0 && last.saturating_add(PROTECT_TICKS) >= self.now
+        }
+    }
     /// 전 슬롯 빈도 반감(노후화).
     fn decay(&mut self, times: u32) {
         let sh = times.min(31);
@@ -510,6 +519,11 @@ struct MoeAddrs {
 
 /// 동적 `bus_share` 상한.
 const BUS_SHARE_MAX: f32 = 0.85;
+/// PCW(프리필 링 D2D 승격) 층당 기본 상한(`HY41_PCW_K`).
+const PCW_K_DEFAULT: usize = 32;
+/// 디코드 bus 공짜 D2D 추가 승격 기본값: 층 호출당 상한(`HY41_BUS_PROMOTE_K`, 0=끔)과 최소 관측 수(`HY41_BUS_PROMOTE_MIN`).
+const BUS_PROMOTE_K_DEFAULT: usize = 4;
+const BUS_PROMOTE_MIN_DEFAULT: usize = 2;
 /// 스테이징 복사 조각 크기(워커 간 균등 분배·그룹 완료 지연 최소화).
 const COPY_CHUNK: usize = 256 * 1024;
 
@@ -805,8 +819,16 @@ pub struct Hy41ExpertCache<'d> {
     tick: u64,
     tokens: u64,
     decay_tokens: u64,
-    /// PCW 층당 최대 승격 수(`HY41_PCW=1`일 때만 `HY41_PCW_K`, 기본 8. 기본은 끔 = 0).
+    /// PCW 층당 최대 승격 수(`HY41_PCW_K`, 기본 32. `HY41_PCW=0`이면 끔 = 0).
     pcw_k: usize,
+    /// 디코드 bus 공짜 D2D 추가 승격: 층 호출당 최대 수(`HY41_BUS_PROMOTE_K`)와 bus 후보 최소 관측 수
+    /// (`HY41_BUS_PROMOTE_MIN`), 기본 4 / 2. 이미 Scratch에 올라온 전문가라 추가 PCIe 0 B.
+    bus_promote_k: usize,
+    bus_promote_min: u32,
+    /// 승격 후보를 항상 bus(Scratch)에 태운다(`HY41_PROMO_BUS=1` opt-in). S24 실측: 기본 bus auto에선
+    /// 분배율이 후보를 이미 태워 이득 0(AR5 PB on 32.2/33.5 vs off 34.3/33.5 t/s, Hit 동일)이고
+    /// fetch_late만 +34%라 기본은 끔. 고정 bus 분배율(예 0.2)에서만 pool −5%.
+    promo_bus: bool,
     /// 대배치 프리필 전용 버퍼(최초 `run_prefill_layer`에서 지연 할당).
     pf: Option<PrefillBufs<'d>>,
     pub pf_stats: PrefillStats,
@@ -908,7 +930,7 @@ impl<'d> Hy41ExpertCache<'d> {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, BUS_SHARE_MAX));
-        // 실측(4bpw, δ=0.02 4프롬프트 AR): LFU+PCW 기본 시 Hit 71.6→62.2% 회귀 → 기본은 LRU·PCW 끔(opt-in).
+        // 실측(4bpw, δ=0.02 4프롬프트 AR): LFU+PCW 기본 시 Hit 71.6→62.2% 회귀 → 기본 퇴거는 LRU(LFU opt-in).
         let lfu = std::env::var("HY41_EVICT_POLICY").ok().as_deref() == Some("lfu");
         for t in &mut tiers {
             t.lru.lfu = lfu;
@@ -916,11 +938,17 @@ impl<'d> Hy41ExpertCache<'d> {
         let env_usize = |k: &str, d: usize| {
             std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(d)
         };
-        let pcw_k = if std::env::var("HY41_PCW").ok().as_deref() == Some("1") {
-            env_usize("HY41_PCW_K", 8).min(64)
-        } else {
+        // PCW 기본 활성(S24 실측, 3.05bpw AR5 δ0.02: K 0→16→32 Hit 83.42→83.62→84.07%, 첫 프롬프트
+        // ko 77.95→83.30%). `HY41_PCW=0`으로 끄고 `HY41_PCW_K`(기본 32, 최대 64)로 층당 상한을 바꾼다.
+        let pcw_k = if std::env::var("HY41_PCW").is_ok_and(|v| v.trim() == "0") {
             0
+        } else {
+            env_usize("HY41_PCW_K", PCW_K_DEFAULT).min(64)
         };
+        // bus 공짜 D2D 추가 승격 기본 활성(S24 실측, 정식 히트맵 AR5 δ0.02 bus 0.2: Hit 83.42→84.91%,
+        // pool 17.51→16.19 ms/tok, 27.5→29.6 t/s). K=2와 8이 동일(층당 bus 여분 ≈1)해 K=4, MIN=1은 Hit 동일이라 MIN=2.
+        let bus_promote_k = env_usize("HY41_BUS_PROMOTE_K", BUS_PROMOTE_K_DEFAULT).min(HY41_MAX_COPY_GROUPS);
+        let bus_promote_min = env_usize("HY41_BUS_PROMOTE_MIN", BUS_PROMOTE_MIN_DEFAULT).max(1) as u32;
         let decay_tokens = env_usize("HY41_DECAY_TOKENS", 512).max(16) as u64;
         let image = embedded_cubin(Hy41MoeProject.artifact_stem()).ok_or("Hy41 MoE cubin 누락")?;
         let st0 = d.stream_create(1).map_err(err)?;
@@ -976,6 +1004,9 @@ impl<'d> Hy41ExpertCache<'d> {
             tokens: 0,
             decay_tokens,
             pcw_k,
+            bus_promote_k,
+            bus_promote_min,
+            promo_bus: std::env::var("HY41_PROMO_BUS").is_ok_and(|v| v.trim() == "1"),
             pf: None,
             pf_stats: PrefillStats::default(),
             sparse: SparseScratch::default(),
@@ -1485,7 +1516,10 @@ impl<'d> Hy41ExpertCache<'d> {
         let mut on_bus = vec![false; misses.len()];
         let mut bus_idx: Vec<usize> = Vec::new();
         if self.scratch.is_some() {
-            let want = adaptive_bus_count(misses.len(), self.bus_share).min(self.scratch_slots);
+            // 승격 후보는 어차피 PCIe로 같은 바이트를 올리므로 bus에 태워 GPU가 계산하고 D2D로 승격한다
+            // (`HY41_PROMO_BUS=1` opt-in: CPU 계산 + 별도 H2D 업로드 이중 지불 제거).
+            let floor = usize::from(self.promo_bus && promo.is_some());
+            let want = adaptive_bus_count(misses.len(), self.bus_share).max(floor).min(self.scratch_slots);
             let mut order: Vec<usize> = (0..misses.len()).collect();
             order.sort_by(|&i, &j| {
                 let (a, b) = (&misses[i], &misses[j]);
@@ -1751,6 +1785,43 @@ impl<'d> Hy41ExpertCache<'d> {
         // CPU 쪽 후보는 풀이 채운 업로드 버퍼를 copy_st로 H2D(교체 슬롯 보호는 GPU 이벤트 대기).
         let promote = (|| -> Result<()> {
             compute.clone()?;
+            let t_adm = Instant::now();
+            // bus 공짜 D2D 추가 승격(`HY41_BUS_PROMOTE_K`>0): 주 승격 외 Scratch 전문가 중 관측 수가
+            // `bus_promote_min` 이상인 것을 빈도순으로 D2D 승격한다. 퇴거 대상이 최근 사용(보호 창)이면
+            // 건너뛰어 thrashing을 막는다. 산출값은 승격 여부와 무관(이번 층 계산은 이미 발행됨).
+            if self.bus_promote_k > 0 && self.promote_during_decode && !bus_idx.is_empty() {
+                let mut extra: Vec<usize> = (0..bus_idx.len())
+                    .filter(|&g| promo != Some(bus_idx[g]) && misses[bus_idx[g]].cnt >= self.bus_promote_min)
+                    .collect();
+                extra.sort_by(|&a, &c| misses[bus_idx[c]].cnt.cmp(&misses[bus_idx[a]].cnt).then(a.cmp(&c)));
+                let scr = self.scratch.as_ref().map_or(0, |s| s.as_raw());
+                let mut done = 0usize;
+                for g in extra {
+                    if done >= self.bus_promote_k {
+                        break;
+                    }
+                    let x = &misses[bus_idx[g]];
+                    let Some(ti) = self.tier_for_size(x.bytes) else { continue };
+                    if self.tiers[ti].lru.victim_recent() {
+                        continue;
+                    }
+                    let key = (b.layer, x.id);
+                    let (ti, si, base, n) = self.reserve_promote_slot(x.ex)?;
+                    self.driver
+                        .memcpy_dtod_async_at(base, scr + (g * slot_len) as u64, n, &self.st)
+                        .map_err(err)?;
+                    let tier = &mut self.tiers[ti];
+                    tier.lru.slots[si].key = Some(key);
+                    tier.lru.slots[si].freq = x.cnt;
+                    tier.lru.index.insert(key, si);
+                    self.counts.remove(&key);
+                    self.set_resident(key, 1);
+                    done += 1;
+                }
+                if done > 0 {
+                    self.scr_ev.record(&self.st).map_err(err)?;
+                }
+            }
             let (key, src_ex, bus_g, cnt) = match (promo, ext_promo) {
                 (Some(i), _) => (
                     (b.layer, misses[i].id),
@@ -1759,9 +1830,11 @@ impl<'d> Hy41ExpertCache<'d> {
                     misses[i].cnt,
                 ),
                 (None, Some((k, ex))) => (k, ex, None, self.threshold),
-                _ => return Ok(()),
+                _ => {
+                    self.stats.admit_ns += t_adm.elapsed().as_nanos() as u64;
+                    return Ok(());
+                }
             };
-            let t_adm = Instant::now();
             if let Some(g) = bus_g {
                 let src = self.scratch.as_ref().map_or(0, |s| s.as_raw()) + (g * slot_len) as u64;
                 let (ti, si, base, n) = self.reserve_promote_slot(src_ex)?;
@@ -1986,7 +2059,7 @@ impl<'d> Hy41ExpertCache<'d> {
     /// 대배치 프리필 1개 층 MoE: 청크 전체(그룹 G개 × 16행)의 Top-16을 전문가별로 묶어
     /// ① VRAM 상주 전문가는 GPU 일괄, ② 비상주 고빈도(관여 그룹 수 > 임계)는 PCIe 링으로
     /// 전문가당 1회 H2D 후 GPU 일괄, ③ 저빈도 꼬리는 CPU가 전문가별로 처리한다.
-    /// PCW(`HY41_PCW=1` opt-in, 층당 `HY41_PCW_K`=8): 링에 올라온 비상주 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가
+    /// PCW(기본 활성, 층당 `HY41_PCW_K`=32, `HY41_PCW=0`이면 끔): 링에 올라온 비상주 전문가 중 퇴거 대상보다 프롬프트 사용 빈도가
     /// 높은 것만 D2D 승격(추가 전송 0 B). 산출값은 승격 여부와 무관(같은 가중치·같은 커널 경로). 반환: 장치 출력 `[G][16×1536]` FP32 기준 주소
     /// (그룹 g는 `+ g×16×1536×4`). `consumer`는 완료 이벤트를 GPU에서 대기한다.
     pub fn run_prefill_layer<'a>(
@@ -2210,7 +2283,8 @@ impl<'d> Hy41ExpertCache<'d> {
                         let (id, ex, _, v) = misses[mi];
                         let nt = v.rows.len() as u32;
                         let Some(ti) = self.tier_for_size(expert_bytes(ex)) else { continue };
-                        if self.tiers[ti].lru.victim_freq().is_some_and(|f| nt <= f) {
+                        let lru = &self.tiers[ti].lru;
+                        if lru.victim_freq().is_some_and(|f| nt <= f) || lru.victim_recent() {
                             continue;
                         }
                         let key = (layer, id);
