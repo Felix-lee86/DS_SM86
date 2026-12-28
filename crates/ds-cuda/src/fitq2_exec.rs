@@ -387,6 +387,28 @@ impl<'d> Fitq2PrefillKernels<'d> {
     pub const DENSE: &'static str = "fitq2_pf_dense_kernel";
     /// 패킹 스트림 직독 Dense(언팩 DRAM 사본 없음, C6). 인자 순서는 `DENSE`와 같고 `w`만 패킹 스트림이다.
     pub const DENSE_PACKED: &'static str = "fitq2_pf_dense_packed_kernel";
+    /// `DENSE_PACKED`와 같은 본문·비트의 SM당 2블록 판(fq4=10·fq5=12 전용, [`Self::b2_ok`]).
+    pub const DENSE_PACKED_B2: &'static str = "fitq2_pf_dense_packed_b2_kernel";
+
+    /// [`Self::DENSE_PACKED_B2`]가 처리하는 코드인가(그 외 코드는 `DENSE_PACKED`로 실행).
+    pub fn b2_ok(proj: &Fitq2ProjBinding) -> bool {
+        matches!(proj.code_id, 10 | 12)
+    }
+
+    /// [`Self::dense_packed_f32`]의 SM당 2블록 판. 호출자는 [`Self::b2_ok`]를 먼저 확인한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_packed_b2_f32(
+        &self,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        a_i8: u64,
+        a_scale: u64,
+        a_sum: u64,
+        y: u64,
+        m: u32,
+    ) -> Result<(), String> {
+        self.launch(Self::DENSE_PACKED_B2, stream, proj, proj.streams, a_i8, a_scale, a_sum, y, m)
+    }
 
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
         let image = embedded_cubin("fitq2_prefill_sm86")

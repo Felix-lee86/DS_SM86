@@ -2342,23 +2342,33 @@ impl Fitq2Pack {
         self.shards.get(idx).map(Option::is_some).unwrap_or(false)
     }
 
-    /// 오픈된 전 샤드의 페이지 테이블을 미리 채운다(Linux `MADV_POPULATE_READ`, 샤드별 병렬).
+    /// 오픈된 전 샤드의 페이지 테이블을 미리 채운다(Linux `MADV_POPULATE_READ`, 최대 4스레드).
     ///
     /// 샤드는 `MADV_RANDOM`(readahead·fault-around 없음)이라 첫 접근이 4KB마다 폴트를 낸다.
     /// 무작위 전문가 스트리밍(CPU 디코드·승격 복사) 핫패스에서 폴트를 없애 로드 시점으로 옮긴다.
-    /// 반환: 채운 바이트 수. 실패 샤드는 건너뛴다(정확성 영향 없음).
+    /// RANDOM 상태로 전 샤드를 동시에 채우면 4KB 랜덤 읽기 폭격이 된다(실측 rareq 4 KB·96 MB/s, 52.8 GiB 498 s).
+    /// 그래서 샤드마다 잠시 `Sequential`(readahead 256 KB)로 채운 뒤 `Random`을 복원한다(실측 콜드 4병렬 1.2 GB/s).
+    /// 큰 샤드부터 처리해 꼬리를 줄인다. 반환: 채운 바이트 수. 실패 샤드는 건너뛴다(정확성 영향 없음).
     pub fn populate_read(&self) -> u64 {
         #[cfg(target_os = "linux")]
         {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let mut shards: Vec<_> = self.shards.iter().flatten().collect();
+            shards.sort_by_key(|s| std::cmp::Reverse(s.mmap.len()));
+            let next = AtomicUsize::new(0);
             std::thread::scope(|sc| {
-                let hs: Vec<_> = self
-                    .shards
-                    .iter()
-                    .flatten()
-                    .map(|s| {
-                        sc.spawn(move || match s.mmap.advise(memmap2::Advice::PopulateRead) {
-                            Ok(()) => s.mmap.len() as u64,
-                            Err(_) => 0,
+                let hs: Vec<_> = (0..shards.len().min(4))
+                    .map(|_| {
+                        sc.spawn(|| {
+                            let mut done = 0u64;
+                            while let Some(s) = shards.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                let _ = s.mmap.advise(memmap2::Advice::Sequential);
+                                if s.mmap.advise(memmap2::Advice::PopulateRead).is_ok() {
+                                    done += s.mmap.len() as u64;
+                                }
+                                let _ = s.mmap.advise(memmap2::Advice::Random);
+                            }
+                            done
                         })
                     })
                     .collect();

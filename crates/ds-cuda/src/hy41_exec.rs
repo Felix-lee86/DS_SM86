@@ -393,6 +393,36 @@ struct Kernels<'d> {
     /// split-K 부분합 작업 공간과 융합 m16 `S>=2` 원자 카운터(기동 시 1회 0 초기화, atom.inc 자동 래핑).
     splitk_ws: DeviceBuf<'d>,
     splitk_counters: DeviceBuf<'d>,
+    /// 융합 m16 상주 슬롯(SM 수 × 3, `__launch_bounds__(256, 3)`). 0이면 웨이브 규칙 끔.
+    m16_slots: u32,
+}
+/// 융합 m16 분할 S가 상주 슬롯을 넘겨 꼬리 웨이브를 만들면 타일 수를 목표로 넘겨 S=1로 낮춘다.
+/// 예: N=16384(128타일)은 S=2 → 256 CTA > 246 슬롯 → 10 CTA가 2번째 웨이브에서 혼자 돈다.
+/// S는 (N, K, 목표)만으로 정해져 M=1과 M=2..16이 같은 S를 쓴다(AR==Spec 유지). `HY41_M16_WAVE=0`이면 끔.
+fn m16_wave_ctas(n: u32, ctas: u32, slots: u32) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("HY41_M16_WAVE").is_ok_and(|v| v.trim() == "0"));
+    let tiles = n / 128;
+    if !on || tiles == 0 || slots == 0 || ctas == 0 {
+        return ctas;
+    }
+    let s = ctas.div_ceil(tiles);
+    if s >= 2 && tiles * s > slots { tiles } else { ctas }
+}
+/// 대배치 프리필 MLA(DSA 희소·밀집) TC 커널 심볼: 기본은 int8 KV gather 선행 로드 판(비트 동일),
+/// `HY41_PF_TC_PRE=0`이면 기존 판.
+fn pf_tc_sym() -> &'static str {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *V.get_or_init(|| !std::env::var("HY41_PF_TC_PRE").is_ok_and(|v| v.trim() == "0")) {
+        "hy41_pf_tc_pre_kernel"
+    } else {
+        "hy41_pf_tc_kernel"
+    }
+}
+/// 대배치 프리필 Dense를 SM당 2블록 판으로 실행(`HY41_PF_DENSE_B2=0`이면 기본 1블록 판).
+fn pf_dense_b2() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("HY41_PF_DENSE_B2").is_ok_and(|v| v.trim() == "0"))
 }
 /// split-K 부분합 작업 공간(`S·M·N·4` ≤ 16 MiB).
 const SPLITK_WS_BYTES: usize = 16 << 20;
@@ -453,6 +483,7 @@ impl<'d> Kernels<'d> {
             a,
             splitk_ws,
             splitk_counters,
+            m16_slots: d.device(0).and_then(|dev| d.device_sm_count(dev)).map_or(0, |sm| sm * 3),
         })
     }
     fn launch(
@@ -546,7 +577,7 @@ impl<'d> Kernels<'d> {
                 continue;
             }
             self.raw(
-                &self.mla, "hy41_pf_tc_kernel", gx, gy, 256,
+                &self.mla, pf_tc_sym(), gx, gy, 256,
                 args![aq, q0, sink0, kv, sc, staged, pos, sel, m as i32, h as i32, nh as i32, ring, mode],
             )?;
         }
@@ -663,7 +694,7 @@ impl<'d> Kernels<'d> {
                 // 디코드 저-N 투영(N/128 = 12~24 CTA)의 SM 미점유를 split-K로 제거한다.
                 // 융합 m16(W%4==0)과 m16_splitk/gemv_splitk는 M=1과 M=2..16이 같은 S를 써 AR==Spec 비트 동일.
                 let (ws, wl) = (self.splitk_ws.as_raw(), self.splitk_ws.len());
-                let ctas = splitk_target_ctas();
+                let ctas = m16_wave_ctas(b.n, splitk_target_ctas(), self.m16_slots);
                 if ctas > 0 {
                     let cnt = self.splitk_counters.as_raw();
                     let tiles = SPLITK_COUNTER_TILES as u32;
@@ -716,6 +747,9 @@ impl<'d> Kernels<'d> {
                 let [a, s, u] = a8;
                 let m32 = m as u32;
                 self.fit.quant_a8_b128_f32(&self.st, x, b.sign_in, a, s, u, m32, b.k, b.rot_in)?;
+                if pf_dense_b2() && Fitq2PrefillKernels::b2_ok(b) {
+                    return self.pf.dense_packed_b2_f32(&self.st, b, a, s, u, y, m32);
+                }
                 self.pf.dense_packed_f32(&self.st, b, a, s, u, y, m32)
             }
             _ => {

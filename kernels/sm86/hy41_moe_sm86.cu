@@ -227,6 +227,149 @@ extern "C" __global__ void hy41_pf_moe_gemm_grouped(
     #undef RUN
 }
 
+// 대배치 프리필 전용 다행 타일(16·TM 토큰 × 128행). 한 번 푼 가중치 행 2개(w0,w1)를 TM개 16토큰 그룹이
+// 레지스터에서 재사용한다 → 전문가당 16행마다 반복되던 언팩(ALU, 8K 병목)이 1/TM로 준다.
+// 토큰·행별 정수 내적은 정확하고 b 순서 fmaf 누산도 project<C>와 같아 비트 동일(16행 타일과 0 차이).
+namespace hy41 {
+template<int TM>
+union SharedW {
+    alignas(16) u32 packed[2][8 * (8 * 44 + 4)];
+    float ep[16 * TM][128];
+};
+
+template<int C, int TM>
+FQ2_INLINE void project_w(Table tab, const int8_t* a, const float* scales, const int* sums,
+                          float* out, int m, int n, SharedW<TM>& sm) {
+    constexpr int W = fq2_words(C), stride = 8 * W + 4;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int start = blockIdx.x * 128;
+    auto issue = [&](int b) {
+        const u32* src = tab.ptr<u32>(0) + ((8*b + warp) * (n/16) + start/16)*W;
+        u32* dst = sm.packed[b&1] + warp*stride;
+        if constexpr (W % 4 == 0) {
+            #pragma unroll
+            for (int i = lane*4; i < W*8; i += 128) {
+                u32 s = __cvta_generic_to_shared(dst + i);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(s), "l"(src+i));
+            }
+        } else {
+            #pragma unroll
+            for (int i = lane*2; i < W*8; i += 64) {
+                u32 s = __cvta_generic_to_shared(dst + i);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(s), "l"(src+i));
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    const int groups = (m + 15) >> 4;   // CTA 균일 → 워프 분기 0
+    float4 v[TM][2] = {};
+    issue(0);
+    #pragma unroll 1
+    for (int b = 0; b < 12; ++b) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (b < 11) issue(b+1);
+        int4 d[TM][2] = {};
+        #pragma unroll
+        for (int j = t; j < 8; j += 4) {
+            const uint4* x = reinterpret_cast<const uint4*>(a) + b*8 + j;
+            const u32* tile = sm.packed[b&1] + j*stride + warp*W;
+            uint4 w0 = fq2::tile_row<C>(tile, g);
+            uint4 w1 = fq2::tile_row<C>(tile, g+8);
+            #pragma unroll
+            for (int q = 0; q < TM; ++q) {
+                if (q < groups) {
+                    int r0 = q*16 + g, r1 = r0 + 8;
+                    uint4 lo = r0 < m ? x[r0*96] : uint4{};
+                    uint4 hi = r1 < m ? x[r1*96] : uint4{};
+                    mma(d[q][0], lo.x, hi.x, lo.y, hi.y, w0.x, w0.y);
+                    mma(d[q][0], lo.z, hi.z, lo.w, hi.w, w0.z, w0.w);
+                    mma(d[q][1], lo.x, hi.x, lo.y, hi.y, w1.x, w1.y);
+                    mma(d[q][1], lo.z, hi.z, lo.w, hi.w, w1.z, w1.w);
+                }
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < TM; ++q) {
+            int r0 = q*16 + g, r1 = r0 + 8;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (r0 < m) {
+                    int i = r0*12 + b;
+                    float bias = fq2_centre_s8(C) * sums[i];
+                    v[q][h].x = fmaf(scales[i], float(d[q][h].x)-bias, v[q][h].x);
+                    v[q][h].y = fmaf(scales[i], float(d[q][h].y)-bias, v[q][h].y);
+                }
+                if (r1 < m) {
+                    int i = r1*12 + b;
+                    float bias = fq2_centre_s8(C) * sums[i];
+                    v[q][h].z = fmaf(scales[i], float(d[q][h].z)-bias, v[q][h].z);
+                    v[q][h].w = fmaf(scales[i], float(d[q][h].w)-bias, v[q][h].w);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int q = 0; q < TM; ++q) {
+        if (q < groups) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int col = warp*16 + 2*t + 8*h;
+                sm.ep[q*16+g][col] = v[q][h].x;
+                sm.ep[q*16+g][col+1] = v[q][h].y;
+                sm.ep[q*16+g+8][col] = v[q][h].z;
+                sm.ep[q*16+g+8][col+1] = v[q][h].w;
+            }
+        }
+    }
+    __syncthreads();
+    int i = start + lane*4;
+    float4 r = *reinterpret_cast<const float4*>(tab.ptr<float>(1)+i);
+    float unit = __uint_as_float(tab.val(5));
+    for (int tok = warp; tok < m; tok += 8) {
+        float4 x = reinterpret_cast<float4*>(sm.ep[tok])[lane];
+        x.x *= r.x * unit; x.y *= r.y * unit;
+        x.z *= r.z * unit; x.w *= r.w * unit;
+        if (const u32* s = tab.ptr<u32>(2)) {
+            pair(x.x,x.y); pair(x.z,x.w); pair(x.x,x.z); pair(x.y,x.w);
+            x.x = inverse(x.x,s,i);   x.y = inverse(x.y,s,i+1);
+            x.z = inverse(x.z,s,i+2); x.w = inverse(x.w,s,i+3);
+        }
+        *reinterpret_cast<float4*>(out+tok*n+i) = x;
+    }
+}
+
+template<int TM>
+FQ2_INLINE void grouped_w(const unsigned long long* table, int count, const int3* tiles, const int8_t* a,
+                          const float* scales, const int* sums, float* out, int n, SharedW<TM>& sm) {
+    int3 work = tiles[blockIdx.y];
+    Table tab{table, count, work.x};
+    int off = work.y;
+    #define RUN(C) case C: project_w<C, TM>(tab, a+off*D, scales+off*12, sums+off*12, out+off*n, work.z, n, sm); break
+    switch (tab.val(4)) {
+        RUN(5); RUN(6); RUN(7); RUN(8); RUN(9); RUN(10); RUN(11); RUN(12); RUN(13);
+    }
+    #undef RUN
+}
+} // namespace hy41
+
+// 타일 = (전문가, 첫 행, 유효 행 수 ≤ 32). SM당 2블록.
+extern "C" __global__ void __launch_bounds__(256, 2) hy41_pf_moe_gemm_grouped_m32(
+    const unsigned long long* table, int count, const int3* tiles, const int8_t* a,
+    const float* scales, const int* sums, float* out, int n) {
+    __shared__ hy41::SharedW<2> sm;
+    hy41::grouped_w<2>(table, count, tiles, a, scales, sums, out, n, sm);
+}
+
+// 타일 = (전문가, 첫 행, 유효 행 수 ≤ 64). SM당 1블록(누산기 64 레지스터).
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_moe_gemm_grouped_m64(
+    const unsigned long long* table, int count, const int3* tiles, const int8_t* a,
+    const float* scales, const int* sums, float* out, int n) {
+    __shared__ hy41::SharedW<4> sm;
+    hy41::grouped_w<4>(table, count, tiles, a, scales, sums, out, n, sm);
+}
+
 extern "C" __global__ void hy41_pf_moe_mid_grouped(
     const unsigned long long* down, int count, const int2* assign,
     const float* gu, int8_t* a, float* scales, int* sums) {

@@ -562,6 +562,38 @@ fn launch_on(
         .map_err(err)
 }
 
+/// 대배치 프리필 그룹 GEMM 타일 행 수(`HY41_PF_MOE_TILE` = 16 | 32 | 64, 기본 32).
+/// 다행 타일은 한 번 푼 가중치를 16·TM 토큰이 공유해 16행마다 반복되던 언팩을 없앤다(비트 동일).
+/// 32행(119 regs)은 SM당 2블록이라 블록 간 언팩·MMA가 겹친다(64행은 155 regs·1블록).
+fn pf_moe_tile() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        match std::env::var("HY41_PF_MOE_TILE").ok().and_then(|v| v.trim().parse().ok()) {
+            Some(16) => 16,
+            Some(64) => 64,
+            _ => 32,
+        }
+    })
+}
+
+/// [`pf_moe_tile`] 행 수에 맞는 그룹 GEMM 커널을 발행한다.
+fn launch_grouped(
+    module: &CudaModule<'_>,
+    st: &CudaStream<'_>,
+    rows: usize,
+    grid: [u32; 3],
+    p: &mut [*mut c_void],
+) -> Result<()> {
+    let sym = match rows {
+        16 => Hy41PfMoeGemmGrouped.symbol(),
+        32 => "hy41_pf_moe_gemm_grouped_m32",
+        _ => "hy41_pf_moe_gemm_grouped_m64",
+    };
+    let f = module.function(sym).map_err(err)?;
+    unsafe { f.launch_raw(grid, [256, 1, 1], 0, st, p.as_mut_ptr(), std::ptr::null_mut()) }
+        .map_err(err)
+}
+
 /// Hit 전문가 GPU 디스패치: 활성 표를 핀 `input`에 모아 `data`로 H2D 1회, gate_up→mid→down 체인 발행.
 /// `bufs = [gu, mid, down, hit, y]`. 풀 실행 중(워커 기상 후) 메인 스레드 poll에서도 호출된다.
 #[allow(clippy::too_many_arguments)]
@@ -1976,14 +2008,20 @@ impl<'d> Hy41ExpertCache<'d> {
                 return Err("프리필 전문가 행 범위 오류".into());
             }
             let batch = &items[begin..end];
-            let mut tiles = Vec::with_capacity(rows.div_ceil(16) + batch.len());
+            // 16행 이하 전문가만 있는 배치(짧은 프롬프트)는 다행 타일 이득이 없고 16행 커널이 빠르다(실측 +23%).
+            let tile_rows = if batch.iter().any(|(_, r)| r.rows.len() > HY41_MAX_M) {
+                pf_moe_tile()
+            } else {
+                HY41_MAX_M
+            };
+            let mut tiles = Vec::with_capacity(rows.div_ceil(tile_rows) + batch.len());
             let mut assign = Vec::with_capacity(rows);
             let mut entries = vec![[0u32; 2]; rows];
             let mut offsets = vec![0u32; nt + 1];
             for (e, (_, route)) in batch.iter().enumerate() {
                 let n = route.rows.len();
-                for r in (0..n).step_by(HY41_MAX_M) {
-                    tiles.push([e as u32, (assign.len() + r) as u32, (n-r).min(HY41_MAX_M) as u32]);
+                for r in (0..n).step_by(tile_rows) {
+                    tiles.push([e as u32, (assign.len() + r) as u32, (n-r).min(tile_rows) as u32]);
                 }
                 for &(tok, _) in &route.rows {
                     assign.push([tok, e as u32]);
@@ -2041,11 +2079,11 @@ impl<'d> Hy41ExpertCache<'d> {
                 launch_on(&self.module, &self.st, id, grid, threads, p)
             };
             launch(Hy41PfMoeGatherA8, [rows as u32, 1, 1], 96, args![src, a, x, sc, su])?;
-            launch(Hy41PfMoeGemmGrouped, [24, tile_count, 1], 256,
+            launch_grouped(&self.module, &self.st, tile_rows, [24, tile_count, 1],
                 args![tab, count, work, x, sc, su, gu, 3072i32])?;
             launch(Hy41PfMoeMidGrouped, [12, rows as u32, 1], 128,
                 args![down_tab, count, a, gu, x, sc, su])?;
-            launch(Hy41PfMoeGemmGrouped, [12, tile_count, 1], 256,
+            launch_grouped(&self.module, &self.st, tile_rows, [12, tile_count, 1],
                 args![down_tab, count, work, x, sc, su, down, 1536i32])?;
             launch(Hy41PfMoeFinishBatch, [12, nt as u32, 1], 128,
                 args![down, csr, ent, pb.cpu_dev.as_raw(), pb.y.as_raw(),

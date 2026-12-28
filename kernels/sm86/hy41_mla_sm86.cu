@@ -901,7 +901,7 @@ __device__ __forceinline__ uint4 pf_load8(const void* cache, const __half* sc, c
   return v;
 }
 
-template<int MODE, bool SP>
+template<int MODE, bool SP, bool PRE = false>
 __device__ __forceinline__ void pf_tc(
     PfTcSmem& sm, const float* aq, float* q, const float* sink, const void* cache,
     const __half* sc, const float* stage, const int* pos, const int* sel,
@@ -933,17 +933,57 @@ __device__ __forceinline__ void pf_tc(
   float mx[2], denom[2] = {};
 #pragma unroll
   for (int y = 0; y < 2; ++y) mx[y] = sink[h0 + (SP ? w + 8*y : 0)];
+  // MODE 0(int8 KV): 다음 32키 타일의 원시 int8·스케일을 레지스터로 선행 로드해 gather 지연을
+  // 현재 타일의 QK/softmax/PV 뒤로 숨긴다. 변환식(float(int8)·s → RN bf16)은 pf_load8<0>과 같다(비트 동일).
+  auto slot_of = [&](int j) {
+    if constexpr (SP) {
+      return j < 2044 ? (sel[m0 * 512 + j / 4] * 4 + j % 4) : (first + 1 - nk + j);
+    } else {
+      int p = lo + j;
+      return ring ? (p >= start ? ~(p - start) : p % ring) : p;
+    }
+  };
+  uint2 pre_b[10];
+  float pre_s[10];
+  auto fetch = [&](int k) {
+#pragma unroll
+    for (int e = 0; e < 10; ++e) {
+      if (e >= 8 && !half) break;
+      const int key = e < 8 ? g * 8 + e : g * 8 + (e - 8) * 4 + lane / 8;
+      const int d = e < 8 ? half * 256 + lane * 8 : 512 + lane % 8 * 8;
+      const int j = k + key;
+      if (j < nk) {
+        const int i = slot_of(j) * 576 + d;
+        pre_b[e] = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(cache) + i);
+        pre_s[e] = __half2float(sc[i / 32]);
+      } else {
+        pre_b[e] = make_uint2(0, 0);
+        pre_s[e] = 0.f;
+      }
+    }
+  };
+  if constexpr (MODE == 0 && PRE) fetch(0);
 #pragma unroll 1
   for (int k = 0; k < nk; k += 32) {
     // 전반 워프는 KV 0..255, 후반은 256..511과 RoPE. 8원소 연속 벡터 로드.
-    auto load = [&](int key, int d) {
-      int j = k + key, slot;
-      if constexpr (SP) {
-        slot = j < 2044 ? (sel[m0 * 512 + j / 4] * 4 + j % 4) : (first + 1 - nk + j);
-      } else {
-        int p = lo + j;
-        slot = ring ? (p >= start ? ~(p - start) : p % ring) : p;
+    if constexpr (MODE == 0 && PRE) {
+#pragma unroll
+      for (int e = 0; e < 10; ++e) {
+        if (e >= 8 && !half) break;
+        const int key = e < 8 ? g * 8 + e : g * 8 + (e - 8) * 4 + lane / 8;
+        const int d = e < 8 ? half * 256 + lane * 8 : 512 + lane % 8 * 8;
+        const uint2 b = pre_b[e];
+        const float s = pre_s[e];
+        auto cv = [=](unsigned x) {
+          return pf_pair(float(int8_t(x)) * s, float(int8_t(x >> 8)) * s);
+        };
+        *reinterpret_cast<uint4*>(&sm.kv[key][d]) =
+            k + key < nk ? make_uint4(cv(b.x), cv(b.x >> 16), cv(b.y), cv(b.y >> 16)) : make_uint4(0,0,0,0);
       }
+      if (k + 32 < nk) fetch(k + 32);
+    } else {
+    auto load = [&](int key, int d) {
+      int j = k + key, slot = slot_of(j);
       *reinterpret_cast<uint4*>(&sm.kv[key][d]) = j < nk ? pf_load8<MODE>(cache,sc,stage,slot,d)
                                                         : make_uint4(0,0,0,0);
     };
@@ -952,6 +992,7 @@ __device__ __forceinline__ void pf_tc(
     if (half) {
       load(g * 8 + lane / 8, 512 + lane % 8 * 8);
       load(g * 8 + 4 + lane / 8, 512 + lane % 8 * 8);
+    }
     }
     __syncwarp();
     float s[4] = {};
@@ -1028,6 +1069,22 @@ extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_tc_kernel(
     const float* stage, const int* pos, const int* sel, int m, int h, int nh, int ring, int mode) {
   __shared__ __align__(16) PfTcSmem sm;
 #define PF_RUN(md,sp) pf_tc<md,sp>(sm,aq,q,sink,cache,sc,stage,pos,sel,m,h,nh,ring)
+  if (sel) {
+    if (mode == 0) PF_RUN(0,true);
+    else PF_RUN(3,true);
+  } else {
+    if (mode == 0) PF_RUN(0,false);
+    else PF_RUN(3,false);
+  }
+#undef PF_RUN
+}
+
+// hy41_pf_tc_kernel과 같은 인자·비트. MODE 0(int8 KV)에서 다음 타일 gather를 레지스터로 선행 로드한다.
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_tc_pre_kernel(
+    const float* aq, float* q, const float* sink, const void* cache, const __half* sc,
+    const float* stage, const int* pos, const int* sel, int m, int h, int nh, int ring, int mode) {
+  __shared__ __align__(16) PfTcSmem sm;
+#define PF_RUN(md,sp) pf_tc<md,sp,true>(sm,aq,q,sink,cache,sc,stage,pos,sel,m,h,nh,ring)
   if (sel) {
     if (mode == 0) PF_RUN(0,true);
     else PF_RUN(3,true);
