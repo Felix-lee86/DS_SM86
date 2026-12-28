@@ -426,6 +426,49 @@ impl<'d> Kernels<'d> {
         }
         .map_err(|e| format!("{name}: {e}"))
     }
+    // q와 out을 교대로 사용한다. out의 BF16 q는 B_k 직후 수명이 끝나고,
+    // q의 FP32 RoPE는 해당 CTA가 모두 읽은 뒤 같은 행의 BF16 latent로 바뀐다.
+    #[allow(clippy::too_many_arguments)]
+    fn pf_attention_tc(
+        &self, cb: &crate::cublas_bf16::CublasBf16, q: u64, gate: u64, b: u64,
+        sink: u64, kv: u64, sc: u64, staged: u64, pos: u64, sel: u64, out: u64,
+        m: usize, h: usize, ring: i32, mode: i32,
+    ) -> Result<()> {
+        let n = m * h * 256;
+        self.raw(&self.cast, "dflash_f32_to_bf16_kernel", n.div_ceil(256), 1, 256, args![q, out, n as i32])?;
+        let aq = self.splitk_ws.as_raw();
+        let heads = self.splitk_ws.len() / (m * 512 * 4 * ROWS) * ROWS;
+        let stream = self.st.handle() as _;
+        // 열 우선 cuBLAS에서 B_k[512,192] × Q[192,M], B_vᵀ[256,512] × latent[512,M].
+        // 헤드당 B 간격은 448×512. 타일 전체가 각 헤드의 같은 가중치를 사용한다.
+        for first in (0..h).step_by(heads) {
+            let nh = heads.min(h - first);
+            let qb = out + (first * 256 * 2) as u64;
+            let bk = b + (first * 448 * 512 * 2) as u64;
+            // SAFETY: M<=512, heads>=16이며 FP32 출력은 split-K 버퍼 이내다.
+            unsafe {
+                cb.gemm_strided_batched(
+                    0, 0, 512, m, 192, 1., bk as _, 512, 448 * 512,
+                    qb as _, h * 256, 256, 0., aq as _, nh * 512, 512, nh, stream,
+                )
+            }.map_err(err)?;
+            let q0 = q + (first * 256 * 4) as u64;
+            let sink0 = sink + (first * 4) as u64;
+            let (gx, gy) = if sel == 0 { (m.div_ceil(16), nh) } else { (nh / 16, m) };
+            self.raw(
+                &self.mla, "hy41_pf_tc_kernel", gx, gy, 256,
+                args![aq, q0, sink0, kv, sc, staged, pos, sel, m as i32, h as i32, nh as i32, ring, mode],
+            )?;
+        }
+        // SAFETY: latent와 out은 행당 각각 BF16 512개, FP32 256개로 크기가 같다.
+        unsafe {
+            cb.gemm_strided_batched(
+                1, 0, 256, m, 512, 1., (b + 192 * 512 * 2) as _, 512, 448 * 512,
+                q as _, h * 512, 512, 0., out as _, h * 256, 256, h, stream,
+            )
+        }.map_err(err)?;
+        self.raw(&self.mla, "hy41_pf_apply_gate_kernel", n.div_ceil(256), 1, 256, args![out, gate, n as i32])
+    }
     fn exact(
         &self,
         w: u64,
@@ -858,6 +901,12 @@ fn hy41_pf_attn() -> bool {
     *V.get_or_init(|| !std::env::var("HY41_PF_ATTN").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// 대배치 전용 텐서 코어 및 FP32 인덱서 분할. 디코드와 검증창에는 적용하지 않는다.
+fn hy41_pf_attn_tc() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("HY41_PF_ATTN_TC").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// FP32 KV로 기준 정합을 측정하는 Phase 1 실행기. 층별 가중치 역회전과 캐시 할당은 최초 사용 시 한 번만 한다.
 pub struct Hy41Exec<'w, 'd> {
     driver: &'d CudaDriver,
@@ -1225,7 +1274,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         m: usize,
         pos: u64,
     ) -> Result<()> {
-        self.index_at(w, pool, start, m, pos, self.x.as_raw(), self.qr.as_raw(), self.sel.as_raw())
+        self.index_at(w, pool, start, m, pos, self.x.as_raw(), self.qr.as_raw(), self.sel.as_raw(), None)
     }
     /// `x`(iHC 출력)·`qr`(q_a 정규화 출력)의 `m<=16`행 그룹 주소를 받아 인덱서를 실행한다(선택 풀 → `sel[m,512]`).
     #[allow(clippy::too_many_arguments)]
@@ -1239,8 +1288,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         x: u64,
         qr: u64,
         sel: u64,
+        defer: Option<(u64, u64)>,
     ) -> Result<()> {
-        let (q, t, h) = (self.iq.as_raw(), self.ik.as_raw(), self.iw.as_raw());
+        let (q, h) = defer.unwrap_or((self.iq.as_raw(), self.iw.as_raw()));
+        let t = self.ik.as_raw();
         let (v, g) = (pool.value.as_raw(), pool.gate.as_raw());
         let offset = (start % 4 * 128 * 4) as u64;
         // 2048 이전은 밀집 MLA다. 향후 풀 키는 만들되 읽지 않는 점수만 생략한다.
@@ -1291,22 +1342,16 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         if !sparse {
             return Ok(());
         }
+        if defer.is_some() {
+            return Ok(());
+        }
         self.k.launch(
-            Hy41IdxScoreSelect,
-            m,
-            1,
-            512,
-            args![
-                q,
-                keys,
-                h,
-                pos,
-                self.scores.as_raw(),
-                sel,
-                count as i32,
-                0i32
-            ],
+            Hy41IdxScoreSelect, m, 1, 512,
+            args![q, keys, h, pos, self.scores.as_raw(), sel, count as i32, 0i32],
         )?;
+        self.save_index_group(w, start, m, sel)
+    }
+    fn save_index_group(&self, w: &Hy41IndexerWeights, start: usize, m: usize, sel: u64) -> Result<()> {
         // 그룹 전 행을 보관하고 드래프트 시 앵커 직전 행(검증창이면 마지막 수락 행)을 고른다.
         if let Some(d) = self.dfly_sel_slot(w) {
             self.copy(self.dfly_sel.as_raw() + (d * ROWS * 512 * 4) as u64, sel, m * 512)?;
@@ -1748,24 +1793,53 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         let sparse = hy41_pf_attn() && m <= 512 && ring == 0 && start >= 2048;
         if (dense && l.is_dsa) || sparse {
             let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
+            let pool = c.pools.as_ref().unwrap();
+            let count = (start + m) / 4;
+            // 16행 투영과 풀 생성 순서는 유지하고 점수 계산·선택만 전체 타일로 합친다.
+            // 아직 비어 있는 out에 Q, 헤드 가중치, 점수를 배치한다(행당 4112 <= 8192).
+            let batch = sparse && hy41_pf_attn_tc() && count <= 2048;
+            let weights = out + (m * 2048 * 4) as u64;
             for r0 in (0..m).step_by(ROWS) {
                 let (mg, off) = (ROWS.min(m - r0), r0 as u64 * 4);
                 let sel = wd.sel.as_raw() + off * 512;
-                self.index_at(ix, c.pools.as_ref().unwrap(), start + r0, mg, pos0 + off, x + off * D as u64, qr + off * 1024, sel)?;
+                let defer = batch.then_some((out + off * 2048, weights + off * 16));
+                self.index_at(ix, pool, start + r0, mg, pos0 + off, x + off * D as u64, qr + off * 1024, sel, defer)?;
+            }
+            if batch {
+                let scores = weights + (m * 16 * 4) as u64;
+                let sel = wd.sel.as_raw();
+                let keys = pool.keys.as_raw();
+                k.raw(
+                    &k.idx, "hy41_idx_pf_score_kernel", count.div_ceil(16), m, 128,
+                    args![out, keys, weights, pos0, scores, count as i32],
+                )?;
+                k.raw(
+                    &k.idx, "hy41_idx_pf_select_kernel", m, 1, 512,
+                    args![scores, pos0, sel, count as i32],
+                )?;
+                #[cfg(test)]
+                if std::env::var_os("HY41_PF_ATTN_COMPARE").is_some() && matches!(start, 2048 | 7936) {
+                    let got = tests::read(self, sel, m * 512);
+                    let mut diff = 0;
+                    for o in (0..m).step_by(ROWS) {
+                        let len = ROWS.min(m - o);
+                        let off = o as u64 * 4;
+                        let n = ((start + o + len) / 4) as i32;
+                        k.launch(Hy41IdxScoreSelect, len, 1, 512, args![
+                            out + off * 2048, keys, weights + off * 16, pos0 + off,
+                            self.scores.as_raw(), self.sel.as_raw(), n, 0i32,
+                        ])?;
+                        let old = tests::read(self, self.sel.as_raw(), len * 512);
+                        diff += old.iter().zip(&got[o*512..]).filter(|(a,b)| a.to_bits() != b.to_bits()).count();
+                    }
+                    eprintln!("HY41_PF_IDX_AB layer={layer_idx} start={start} diff={diff}/{}", got.len());
+                    assert_eq!(diff, 0);
+                }
+                let last = (m - 1) / ROWS * ROWS;
+                self.save_index_group(ix, start + last, m - last, sel + (last * 512 * 4) as u64)?;
             }
         }
-        if sparse {
-            k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos0, kv, kv_sc, mode, 0i32])?;
-            k.raw(
-                &k.mla,
-                "hy41_gated_mla_sparse_prefill_kernel",
-                h / ROWS,
-                m,
-                256,
-                args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, pos0, wd.sel.as_raw(), out, m as i32, kv_mode],
-            )?;
-        }
-        if dense {
+        if sparse || dense {
             let append = |dst: u64, sc: u64, md: i32, r: i32| {
                 k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos0, dst, sc, md, r])
             };
@@ -1775,14 +1849,35 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             } else {
                 append(staged, 0, 3, -1)?;
             }
-            k.raw(
-                &k.mla,
-                "hy41_gated_mla_prefill_kernel",
-                m.div_ceil(ROWS),
-                h,
-                256,
-                args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
-            )?;
+            let sel = if sparse { wd.sel.as_raw() } else { 0 };
+            let original = || {
+                if sparse {
+                    k.raw(
+                        &k.mla, "hy41_gated_mla_sparse_prefill_kernel", h / ROWS, m, 256,
+                        args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, pos0, sel, out, m as i32, kv_mode],
+                    )
+                } else {
+                    k.raw(
+                        &k.mla, "hy41_gated_mla_prefill_kernel", m.div_ceil(ROWS), h, 256,
+                        args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
+                    )
+                }
+            };
+            if let Some(cb) = k.cb.as_ref().filter(|_| hy41_pf_attn_tc() && c.kv_b_bf16 && matches!(mode, 0 | 3)) {
+                #[cfg(test)]
+                let reference = if std::env::var_os("HY41_PF_ATTN_COMPARE").is_some() && matches!(start, 0 | 1792 | 2048 | 7936) {
+                    original()?;
+                    Some(tests::read(self, out, m * hw))
+                } else { None };
+                k.pf_attention_tc(cb, q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, sel, out, m, h, ring, mode)?;
+                #[cfg(test)]
+                if let Some(old) = reference {
+                    let (cos, max) = tests::metrics(&old, &tests::read(self, out, m * hw));
+                    eprintln!("HY41_PF_MLA_AB layer={layer_idx} start={start} ring={ring} sparse={sparse} cos={cos:.9} max={max:.7}");
+                }
+            } else {
+                original()?;
+            }
             if ring != 0 {
                 append(kv, 0, 3, ring)?;
             }
@@ -1794,7 +1889,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             let off = |width: usize| (r0 * width * 4) as u64;
             if l.is_dsa {
                 let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
-                self.index_at(ix, c.pools.as_ref().unwrap(), sg, mg, pos, x + off(D), qr + off(1024), self.sel.as_raw())?;
+                self.index_at(ix, c.pools.as_ref().unwrap(), sg, mg, pos, x + off(D), qr + off(1024), self.sel.as_raw(), None)?;
             }
             let (lg, pg, qg, gg, og) = (latent + off(512), pe + off(64), q + off(hw), gate + off(hw), out + off(hw));
             let stage = if ring == 0 || mg == 1 { 0u64 } else { self.stage.as_raw() };
@@ -4012,7 +4107,7 @@ mod tests {
             }
         }
     }
-    fn read(e: &Hy41Exec<'_, '_>, addr: u64, n: usize) -> Vec<f32> {
+    pub(super) fn read(e: &Hy41Exec<'_, '_>, addr: u64, n: usize) -> Vec<f32> {
         let mut b = vec![0; n * 4];
         e.driver
             .memcpy_d2h_async_at(&mut b, addr, e.stream())
@@ -4109,7 +4204,7 @@ mod tests {
         driver.primary_ctx_release(0).map_err(err)?;
         Ok(())
     }
-    fn metrics(a: &[f32], b: &[f32]) -> (f64, f64) {
+    pub(super) fn metrics(a: &[f32], b: &[f32]) -> (f64, f64) {
         assert_eq!(a.len(), b.len());
         let (mut dot, mut x2, mut y2, mut max) = (0., 0., 0., 0f64);
         for (&x, &y) in a.iter().zip(b) {

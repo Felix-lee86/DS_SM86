@@ -135,3 +135,136 @@ extern "C" __global__ void hy41_idx_score_select_kernel(
   }
   sel_pools[t] = top[t] ? int(~unsigned(top[t])) : -1;
 }
+
+// 프리필용 FP32 점수. 한 워프가 4개 풀의 Q를 공유한다. lane별 4항 FMA와
+// XOR(16,8,4,2,1), 헤드 0..15의 순서를 그대로 유지한다.
+extern "C" __global__ void hy41_idx_pf_score_kernel(
+    const float* q, const float* keys, const float* weights, const int* pos,
+    float* scores, int n) {
+  const int m = blockIdx.y, lane = threadIdx.x & 31;
+  const int base = blockIdx.x * 16 + (threadIdx.x >> 5) * 4;
+  const int visible = min(n, pos[m] / 4);
+  if (base >= n) return;
+  float k[4][4], s[4] = {};
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      k[p][j] = base + p < visible ? keys[(base + p) * 128 + j * 32 + lane] : 0.f;
+#pragma unroll 4
+  for (int h = 0; h < 16; ++h) {
+    float dot[4] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float x = q[m * 2048 + h * 128 + j * 32 + lane];
+#pragma unroll
+      for (int p = 0; p < 4; ++p) dot[p] += x * k[p][j];
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p)
+      s[p] += (weights[m * 16 + h] * 0.25f) * fmaxf(q4c_warp_sum(dot[p]) * 0.08838834764831845f, 0.f);
+  }
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    if (!lane && base + p < n) scores[m * n + base + p] = base + p < visible ? s[p] : -CUDART_INF_F;
+}
+
+// 2048개 이하의 풀을 레지스터에 보유하고 512등의 점수 비트를 4회에 나누어 결정한다.
+// 같은 점수는 풀 번호 순으로 잘라서 별도 ID radix가 필요 없다.
+extern "C" __global__ void hy41_idx_pf_select_kernel(
+    const float* scores, const int* pos, int* sel, int n) {
+  __shared__ int hist[256], rank, count;
+  __shared__ unsigned prefix;
+  __shared__ Key top[512];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.x;
+  const int visible = min(n, pos[m] / 4);
+  unsigned key[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int p = t + j * 512;
+    key[j] = p < visible ? unsigned(order_key(scores[m * n + p], p) >> 32) : 0;
+  }
+  if (!t) { prefix = 0; rank = 512; count = 0; }
+  top[t] = 0;
+  __syncthreads();
+  unsigned mask = 0, cut = 0;
+  if (visible > 512) {
+#pragma unroll
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      if (t < 256) hist[t] = 0;
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if ((key[j] & mask) == cut && t + j * 512 < visible)
+          atomicAdd(hist + ((key[j] >> shift) & 255), 1);
+      __syncthreads();
+      // 레인마다 8개씩 연속 빈도를 더해 워프 누적합에서 순위를 찾는다.
+      if (warp == 0) {
+        int base = 255 - lane * 8, sum = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum += hist[base - i];
+        int scan = sum;
+#pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+          int v = __shfl_up_sync(0xffffffff, scan, d);
+          if (lane >= d) scan += v;
+        }
+        const int r = rank;
+        __syncwarp();
+        if (scan >= r && scan - sum < r) {
+          int rem = r - (scan - sum);
+          while (rem > hist[base]) rem -= hist[base--];
+          prefix = cut | (unsigned(base) << shift);
+          rank = rem;
+        }
+      }
+      mask |= 255u << shift;
+      __syncthreads();
+      cut = prefix;
+    }
+  }
+  // 4개 구간의 동점 원소 수를 풀 ID 순(구간, 워프, 레인)으로 스캔한다.
+  int before[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const unsigned eq = __ballot_sync(0xffffffff, t + 512 * j < visible && key[j] == cut);
+    before[j] = __popc(eq & ((1u << lane) - 1));
+    if (!lane) hist[j * 16 + warp] = __popc(eq);
+  }
+  __syncthreads();
+  if (!t) {
+    int run = 0;
+#pragma unroll 4
+    for (int i = 0; i < 64; ++i) {
+      const int c = hist[i];
+      hist[i] = run;
+      run += c;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int p = t + 512 * j;
+    if (p < visible && (key[j] > cut || (key[j] == cut && hist[j * 16 + warp] + before[j] < rank)))
+      top[atomicAdd(&count, 1)] = (Key(key[j]) << 32) | ~unsigned(p);
+  }
+  __syncthreads();
+  Key a = top[t];
+#pragma unroll
+  for (int size = 2; size <= 512; size *= 2) {
+#pragma unroll
+    for (int step = size / 2; step; step /= 2) {
+      Key b;
+      if (step < 32) b = __shfl_xor_sync(0xffffffff, a, step);
+      else {
+        __syncthreads();
+        top[t] = a;
+        __syncthreads();
+        b = top[t ^ step];
+      }
+      const bool want_max = bool(t & size) == bool(t & step);
+      if ((a < b) == want_max) a = b;
+    }
+  }
+  sel[m * 512 + t] = a ? int(~unsigned(a)) : -1;
+}

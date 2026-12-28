@@ -841,3 +841,199 @@ extern "C" __global__ void hy41_engram_apply_kernel(
     st_row[i] += (gate + __bfloat162float(hs[i])) * sig;
   }
 }
+
+namespace {
+// 대배치 전용. B_k/B_v는 cuBLAS로 분리하고 16행 × 32키의 온라인 softmax만 여기서 수행한다.
+// 8개 워프 = 8키씩 4개 그룹 × 채널 전반/후반. 같은 KV 타일을 QK와 PV가 공유한다.
+using Bf = __nv_bfloat16;
+__device__ __forceinline__ unsigned pf_pair(float x, float y) {
+  unsigned v;
+  asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(v) : "f"(x), "f"(y));
+  return v;
+}
+__device__ __forceinline__ void pf_mma(float* c, const uint4 a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+template<bool TRANS>
+__device__ __forceinline__ uint4 pf_ld4(const Bf* ptr) {
+  uint4 v;
+  unsigned a = __cvta_generic_to_shared(ptr);
+  if constexpr (TRANS)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
+  else
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
+  return v;
+}
+struct PfTcSmem {
+  Bf kv[32][584];
+  float score[2][16][34];
+  Bf prob[16][40];
+  float alpha[16], inv[16];
+};
+template<int MODE>
+__device__ __forceinline__ uint4 pf_load8(const void* cache, const __half* sc, const float* stage,
+                                         int slot, int d) {
+  int i = slot * 576 + d;
+  uint4 v;
+  if constexpr (MODE == 0) {
+    const uint2 b = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(cache) + i);
+    const float s = __half2float(sc[i / 32]);
+    auto cv = [=](unsigned x) {
+      return pf_pair(float(int8_t(x)) * s, float(int8_t(x >> 8)) * s);
+    };
+    v = make_uint4(cv(b.x), cv(b.x >> 16), cv(b.y), cv(b.y >> 16));
+  } else {
+    const float* p = slot < 0 ? stage + (~slot) * 576 + d : static_cast<const float*>(cache) + i;
+    const float4 u = *reinterpret_cast<const float4*>(p);
+    const float4 w = *reinterpret_cast<const float4*>(p + 4);
+    v = make_uint4(pf_pair(u.x,u.y), pf_pair(u.z,u.w), pf_pair(w.x,w.y), pf_pair(w.z,w.w));
+  }
+  return v;
+}
+
+template<int MODE, bool SP>
+__device__ __forceinline__ void pf_tc(
+    PfTcSmem& sm, const float* aq, float* q, const float* sink, const void* cache,
+    const __half* sc, const float* stage, const int* pos, const int* sel,
+    int m, int h, int nh, int ring) {
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int half = w >> 2, g = w & 3, r = lane / 4, c = lane % 4;
+  const int m0 = SP ? blockIdx.y : blockIdx.x * 16;
+  const int h0 = SP ? blockIdx.x * 16 : blockIdx.y;
+  auto row = [&](int a, int stride) {
+    return SP ? m0 * stride + h0 + a : min(m0 + a, m - 1) * stride + h0;
+  };
+  const int first = pos[m0], start = pos[0];
+  const int lo = ring ? max(0, first - ring + 1) : 0;
+  const int nk = SP ? 2045 + (first & 3) : pos[min(m0 + 15,m - 1)] - lo + 1;
+  // R0..R7/8..15의 MMA A 조각. 모든 q 로드는 같은 CTA의 최종 latent 쓰기 전에 끝난다.
+  uint4 a[20];
+#pragma unroll
+  for (int j = 0; j < 20; ++j) {
+    if (j >= 16 && !half) break;
+    auto get = [&](int y, int x) {
+      const float* p = j < 16 ? aq + row(y, nh) * 512 + half * 256 + j * 16
+                             : q + row(y, h) * 256 + 192 + (j - 16) * 16;
+      const float2 z = *reinterpret_cast<const float2*>(p + 2 * c + x);
+      return pf_pair(z.x, z.y);
+    };
+    a[j] = make_uint4(get(r,0), get(r+8,0), get(r,8), get(r+8,8));
+  }
+  float acc[8][4] = {};
+  float mx[2], denom[2] = {};
+#pragma unroll
+  for (int y = 0; y < 2; ++y) mx[y] = sink[h0 + (SP ? w + 8*y : 0)];
+#pragma unroll 1
+  for (int k = 0; k < nk; k += 32) {
+    // 전반 워프는 KV 0..255, 후반은 256..511과 RoPE. 8원소 연속 벡터 로드.
+    auto load = [&](int key, int d) {
+      int j = k + key, slot;
+      if constexpr (SP) {
+        slot = j < 2044 ? (sel[m0 * 512 + j / 4] * 4 + j % 4) : (first + 1 - nk + j);
+      } else {
+        int p = lo + j;
+        slot = ring ? (p >= start ? ~(p - start) : p % ring) : p;
+      }
+      *reinterpret_cast<uint4*>(&sm.kv[key][d]) = j < nk ? pf_load8<MODE>(cache,sc,stage,slot,d)
+                                                        : make_uint4(0,0,0,0);
+    };
+#pragma unroll
+    for (int j = 0; j < 8; ++j) load(g * 8 + j, half * 256 + lane * 8);
+    if (half) {
+      load(g * 8 + lane / 8, 512 + lane % 8 * 8);
+      load(g * 8 + 4 + lane / 8, 512 + lane % 8 * 8);
+    }
+    __syncwarp();
+    float s[4] = {};
+#pragma unroll
+    for (int j = 0; j < 10; ++j) {
+      if (j >= 8 && !half) break;
+      uint4 b = pf_ld4<false>(&sm.kv[g * 8 + lane % 8][half * 256 + 32 * j + lane / 8 * 8]);
+      pf_mma(s, a[j * 2], b.x, b.y);
+      pf_mma(s, a[j * 2 + 1], b.z, b.w);
+    }
+#pragma unroll
+    for (int y = 0; y < 2; ++y)
+      *reinterpret_cast<float2*>(&sm.score[half][r + 8*y][g*8 + c*2]) = make_float2(s[y*2], s[y*2+1]);
+    __syncthreads();
+#pragma unroll
+    for (int y = 0; y < 2; ++y) {
+      const int u = w + y * 8;
+      float z = (sm.score[0][u][lane] + sm.score[1][u][lane]) * (1.f/16.f);
+      bool valid = k + lane < nk;
+      if constexpr (!SP) {
+        int p = pos[min(m0 + u, m - 1)], key = lo + k + lane;
+        valid = valid && m0 + u < m && key <= p && (!ring || key > p - ring);
+      }
+      if (!valid) z = -CUDART_INF_F;
+      float next = fmaxf(mx[y], q4c_warp_max(z));
+      float alpha = __expf(mx[y] - next), e = __expf(z - next);
+      denom[y] = denom[y] * alpha + q4c_warp_sum(e);
+      mx[y] = next;
+      if (!lane) sm.alpha[u] = alpha;
+      sm.prob[u][lane] = __float2bfloat16_rn(e);
+    }
+    __syncthreads();
+    const float a0 = sm.alpha[r], a1 = sm.alpha[r+8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc[j][0] *= a0; acc[j][1] *= a0;
+      acc[j][2] *= a1; acc[j][3] *= a1;
+    }
+#pragma unroll
+    for (int b = 0; b < 32; b += 16) {
+      uint4 p = pf_ld4<false>(&sm.prob[lane % 16][b + lane / 16 * 8]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        uint4 v = pf_ld4<true>(&sm.kv[b + lane % 16][w * 64 + j * 16 + lane / 16 * 8]);
+        pf_mma(acc[j*2], p, v.x, v.y);
+        pf_mma(acc[j*2+1], p, v.z, v.w);
+      }
+    }
+    __syncthreads();
+  }
+  if (!lane) {
+#pragma unroll
+    for (int y = 0; y < 2; ++y) {
+      int u = w + y*8;
+      sm.inv[u] = 1.f / (denom[y] + __expf(sink[h0 + (SP ? u : 0)] - mx[y]));
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int y = 0; y < 2; ++y) {
+    const int u = r + 8*y;
+    if (!SP && m0 + u >= m) continue;
+    unsigned* dst = reinterpret_cast<unsigned*>(q) + row(u,h) * 256 + w * 32 + c;
+    const float inv = sm.inv[u];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      dst[j*4] = pf_pair(acc[j][y*2] * inv, acc[j][y*2+1] * inv);
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_tc_kernel(
+    const float* aq, float* q, const float* sink, const void* cache, const __half* sc,
+    const float* stage, const int* pos, const int* sel, int m, int h, int nh, int ring, int mode) {
+  __shared__ __align__(16) PfTcSmem sm;
+#define PF_RUN(md,sp) pf_tc<md,sp>(sm,aq,q,sink,cache,sc,stage,pos,sel,m,h,nh,ring)
+  if (sel) {
+    if (mode == 0) PF_RUN(0,true);
+    else PF_RUN(3,true);
+  } else {
+    if (mode == 0) PF_RUN(0,false);
+    else PF_RUN(3,false);
+  }
+#undef PF_RUN
+}
+
+extern "C" __global__ void hy41_pf_apply_gate_kernel(float* out, const float* gate, int n) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) out[t] *= q4c_sigmoid(gate[t]);
+}
