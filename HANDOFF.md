@@ -1,28 +1,27 @@
-# HANDOFF — Hy4.1-flash SM86 & Qwen4 최적화 (2026-12-28 08:52 KST)
+# HANDOFF — Hy4.1-flash SM86 & Qwen4 최적화 (2026-12-28 09:47 KST)
 
 ## 1. 현재 상태
-- **완료(로컬 `feat/hy41-flash`, 0 warn / 0 spill / 0 LDL·STL / workspace 565/565 PASS, GPU0 `1 MiB` 클린):**
-  - **Hy4.1 `[H4-S10-LL]`(이번 커밋 — `Q5/Q6 auto` 100% 커버 + 코어 샤드 캐시 반납):**
-    - `FAST_AUTO_MAX 28GiB` 상한 제거, 포맷 실제 슬롯 기준 순증 계산, 코어 샤드 0·1(8.9 GiB) 페이지캐시 반납, `MemFree` 12 GiB 실측 가드.
-    - 4.0 bpw 무손실(`r=16, δ=0.02, Q5 auto 17,399/17,399, thr=4`): `17.47 → 18.52 t/s` (`54.00 ms`, 5프롬프트 `18.76 t/s`, `majflt=0`, 선변환 89s).
-    - 4.0 bpw 고속(`r=4, K=2`): `40.78 → 42.88 tok/s` (**4.0 bpw로 chonk 2.7 bpw 41.8 t/s 디코드까지 추월!**).
-    - 실측 판명: Q5 98% 커버인데도 `pool_ms=33.7 ms` (`183 µs/exp`, `23 GB/s` vs 단독 `100 µs / 48.5 GB/s`). 무손실 `r=16` `DFly K=2/3`은 `verify 143/184 ms`로 AR 미역전(`15.88 / 14.36 t/s`).
-  - **Hy4.1 `[H4-AUDIT]` 전수 감사 완료(1차 매니페스트 실측 교정):**
-    - P0 #1: 프리필 MoE `pf_pass` 16토큰 그룹 루프 → **가중치 12.6~50배 재독**(2048청크 3.75 TB/청크) — 무손실 프리필 126 vs 3060×2 632 t/s의 1순위 원인.
-    - P0 #2: 8K DSA sparse `kv_b` 토큰당 14.7 MB 재독 + 인덱서 16행 GEMV → `attn_route 0.53→1.13s`.
-    - P0/P1 #3: VRAM `+700~1,070 슬롯 (+23~30%)` 회수 가능(다단 정확 티어 `+400~480`, 클램프 `1.09→0.30 GiB` `+200~240`, `kv_b` packed 중복 제거 `+100~150`, DFly Q8 `+240`).
-    - P1 치명 버그 3건: `PromoteFetcher` 실패 시 6회 후 영구 데드락, `DFly pos≥2048` sparse `exec.sel` stale, `gpu_runtime` 경계 `k` 미클램프.
-- **진행 중:** `[H4-S11-VRAM]` (Opus 5.5 high, detached) — **무손실(`r=16`) 중심** VRAM `+700~870 슬롯` 100% 무손실 회수 + P1 버그 3건 수정 + CPU `183 µs (23 GB/s)` 병목 계측·타격.
+- **완료(로컬 `feat/hy41-flash`, 0 warn / 0 spill / 0 LDL·STL / workspace 566/566 PASS, GPU0 `1 MiB` 클린):**
+  - **Hy4.1 `[H4-S11-VRAM]`(이번 커밋 — 무손실 VRAM +701슬롯 + P1 버그 3건 + 워커 스핀 3ms):**
+    - DP 8티어(`HY41_EXACT_TIERS=8`, 패딩 낭비 `14.5%→2.0%`, `+~465슬롯`) + `kv_b` packed 사본 코어 VRAM 제외(`-481.8 MiB`, `+125슬롯`) + 청크 인지 예약(`HY41_VRAM_SAFETY_MIB=576`, `+~110슬롯`) → **슬롯 `3,578 → 4,279 (+19.6%)`**, 8K+chunk2048 최소 free `579 MiB` PASS.
+    - `HY41_POOL_SPIN_US=3000`: 층 사이 워커 `park/condvar` 순차 기상 제거(`wake 0.39→0.02ms`, `barrier 2.83→1.69ms`, `pool 33.7→27.3ms`).
+    - P1 치명 버그 3건 수정: `PromoteFetcher` 실패 시 반납·inflight 해제, `DFly pos≥2048` sparse `sel` 스냅샷, `gpu_runtime` 경계 `k` 클램프+AR 폴백.
+    - **실측 (4.0 bpw 무손실 `r=16`, `Q5 auto`, `thr=4`, `BUS=0.2`):**
+      - 4프롬프트 `δ=0.02`: `18.54 → 20.72 t/s` (`53.95 → 48.27 ms`, +11.8%); 5프롬프트 AR **`21.03 t/s`** (`47.55 ms`, 3060×2대 Basalt `22.1` 근접).
+      - `δ=0` 완전 순수: `15.56 → 16.86 t/s` (**출력 MD5 100% 바이트 동일 `920cc53e`**), `golden AR diff=0/483328` PASS.
+      - 보너스 `r=4 K=2`: `42.88 → 47.56 tok/s` (`r=4 AR` `37.94 t/s`).
+    - 미해결 단서: `pool 27.3 ms` 중 스레드당 `busy 11.4 ms` → 잔여 `~14 ms` 꼬리 불균형/선점(상시 백그라운드 부하 ~1.5코어 확인됨) 계측 필요.
+- **진행 중:** `[H4-S12-PFMOE]` (Opus 5.5 high, detached) — P0 무손실 프리필 MoE `12.6~50배` 재독 제거 + 8K DSA `kv_b` 공유 & 인덱서 wide TC.
 
 ## 2. 확정된 결정
-- **무손실(`r=16`) 성능을 최우선 기준으로 삼고**, 손실 옵션(`r=4`/`B1`) 숫자로 무손실 결함을 가리지 않는다.
-- 모든 수정은 1차 실측/코드 근거로 확정된 병목만 타격. `/projects/DS_SM86`, GPU1, 로컬 `16이면` 무접촉.
+- **무손실(`r=16`) 성능 최우선.** 문제 발생 시 줄기 시작점부터 앞뒤를 확인해 틀어진 지점만 정밀 수정(과도한 갈아엎기 금지).
+- `/projects/DS_SM86`, GPU1(`dolsoe-gpu1`), 로컬 `16이면` 절대 무접촉.
 
 ## 3. 실패한 시도 (재시도 금지)
-- Hy4.1: SVD, Q2~Q4 CPU 재양자화, `cuMemHostRegister` READ_ONLY(801), LFU, `HY41_PROTECT_LRU=1`, `HY41_PROMOTE_DURING_DECODE=0`, `A2/A0`, MLA 3커널 분할, `plain8_gemv_partial` 8레인 셔플, `HY41_PLAIN8_MMA=1`, MLA `launch_bounds(256,2)`, **`MemAvailable` 기준 Q5 98% 가드**(커널이 s_row·부호 회수 → `majflt 628~742/tok`, 70~74 ms 악화).
+- Hy4.1: SVD, Q2~Q4 CPU 재양자화, `cuMemHostRegister` READ_ONLY(801), LFU, `HY41_PROTECT_LRU=1`, `HY41_PROMOTE_DURING_DECODE=0`, `A2/A0`, MLA 3커널 분할, `plain8_gemv_partial` 8레인 셔플, `HY41_PLAIN8_MMA=1`, MLA `launch_bounds(256,2)`, `MemAvailable` 기준 Q5 98% 가드(`majflt 742/tok`), 플랫 VRAM safety 320 MiB(종료 free `0.05 GiB` 위험).
 - Qwen4: side-stream 직렬화, `b64→b16x`, 2CTA/SM.
 
 ## 4. 다음 할 일
-1. **`[H4-S11-VRAM]` (실행 중, Opus 5.5):** VRAM 다단 티어 + 클램프 축소 + `kv_b` 중복 제거(`3,578 → ~4,400 슬롯`) + P1 버그 3건 + CPU `183 µs` 계측·타격 → **무손실(`r=16`) 디코드 3060×2대(`22.1 t/s`) 추월**.
-2. **`[H4-S12-PFMOE]` (직후 연속 투입):** P0 프리필 MoE `12.6~50배` 재독 제거(전문가별 청크 전역 TC GEMM) + 8K DSA `kv_b` 공유 & 인덱서 wide TC → **무손실 프리필 `126 → 300~500+ t/s`**.
-3. **실서빙(`ds-server`) 기본값 정리** + 대표님 결정(서빙 프리셋 / 290W 파워캡 / 2.4bpw Modal).
+1. **`[H4-S12-PFMOE]` (실행 중, Opus 5.5):** P0 프리필 MoE `pf_pass` 16행 그룹 루프(12.6~50배 재독) → 전문가별 청크 전역 그룹 TC GEMM + 8K DSA `kv_b` 공유 & 인덱서 wide TC (`무손실 126 → 250~400+ t/s`).
+2. **무손실 디코드 `pool 27.3 ms` vs `busy 11.4 ms` (`14 ms` 꼬리) 1차 계측·해소:** 스레드별 종료시각 max-min 계측 → 백그라운드 부하/스레드 수/stage2 불균형 핀포인트 타격(`21.0 → 26~30+ t/s` 무손실 AR).
+3. **실서빙(`ds-server`) 기본값 정리** + 대표님 결정(프리셋 / 290W 파워캡 / 2.4bpw Modal).

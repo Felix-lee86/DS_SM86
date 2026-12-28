@@ -333,6 +333,55 @@ fn linear(pack: &Fitq2Pack, arena: &Fitq2GpuArena<'_>, name: &str) -> Result<Hy4
     }
 }
 
+/// 코어 VRAM에 올리지 않는 호스트 전용 선형(`kv_b_proj`). 형상·코덱 메타만 담고 디바이스 주소는 0이다.
+/// 소비자는 `unpack_kv`(호스트 팩 언팩)뿐이며 커널 바인딩으로 쓰지 않는다.
+fn host_linear(pack: &Fitq2Pack, name: &str) -> Result<Hy41Linear, String> {
+    let meta = pack
+        .tensor(name)
+        .ok_or_else(|| format!("Hy41 필수 텐서 메타 누락: {name}"))?;
+    let [n, k] = meta.shape[..] else {
+        return Err(format!("Hy41 {name}: 선형 shape 랭크 오류 {:?}", meta.shape));
+    };
+    let (n, k) = (
+        u32::try_from(n).map_err(|_| format!("{name}: N u32 초과"))?,
+        u32::try_from(k).map_err(|_| format!("{name}: K u32 초과"))?,
+    );
+    let binding = |code_id, unit, centre_s8, rot_in: u64, rot_out: u64| Fitq2ProjBinding {
+        streams: 0,
+        s_row: 0,
+        out_signs: 0,
+        sign_in: 0,
+        n,
+        k,
+        code_id,
+        unit,
+        centre_s8,
+        rot_in: rot_in as u32,
+        rot_out: rot_out as u32,
+        a8_block_size: 0,
+    };
+    let tensor = name.to_string();
+    match &meta.storage {
+        Fitq2Storage::Packed {
+            code,
+            unit,
+            rot_in,
+            rot_out,
+            ..
+        } => Ok(Hy41Linear::Packed {
+            tensor,
+            binding: binding(code.code_id(), *unit, code.centre_s8(), *rot_in, *rot_out),
+        }),
+        Fitq2Storage::Plain8 { rot_in, rot_out, .. } => Ok(Hy41Linear::Plain8 {
+            tensor,
+            binding: binding(FQ2_CODE_PLAIN8, 1.0, 0.0, *rot_in, *rot_out),
+        }),
+        other => Err(format!(
+            "Hy41 {name}: 호스트 선형은 packed/plain8만 허용(실제 {other:?})"
+        )),
+    }
+}
+
 fn exact_meta_nbytes(rec: &Fitq2TensorRecord) -> Result<u64, String> {
     let Fitq2Storage::Exact { dtype } = &rec.storage else {
         return Err("exact 텐서가 아님".into());
@@ -361,6 +410,10 @@ pub fn is_hy41_core_vram_tensor(name: &str, meta: &Fitq2TensorRecord) -> bool {
         return false;
     }
     if name == "model.embed_tokens.weight" {
+        return false;
+    }
+    // kv_b는 prewarm이 호스트 팩에서 직접 언팩해 BF16/FP32 `Cache.kv_b`로 올리므로 packed 사본은 VRAM 중복.
+    if name.ends_with(".self_attn.kv_b_proj.weight") {
         return false;
     }
     name == "lm_head.weight"
@@ -538,7 +591,7 @@ fn build_attn(
         q_b_proj: linear(pack, arena, &format!("{p}.q_b_proj.weight"))?,
         kv_a_proj_with_mqa: linear(pack, arena, &format!("{p}.kv_a_proj_with_mqa.weight"))?,
         kv_a_layernorm: exact_param(pack, arena, &format!("{p}.kv_a_layernorm.weight"))?,
-        kv_b_proj: linear(pack, arena, &format!("{p}.kv_b_proj.weight"))?,
+        kv_b_proj: host_linear(pack, &format!("{p}.kv_b_proj.weight"))?,
         linear_gate: linear(pack, arena, &format!("{p}.linear_gate.weight"))?,
         o_proj: linear(pack, arena, &format!("{p}.o_proj.weight"))?,
         learnable_sink_param: exact_param(pack, arena, &format!("{p}.learnable_sink_param"))?,
@@ -1416,6 +1469,8 @@ mod tests {
         assert!(!is_hy41_core_vram_tensor("vit.layers.0.input_layernorm.weight", &mk(1)));
         assert!(!is_hy41_core_vram_tensor("model.dfly_layers.0.input_layernorm.weight", &mk(0)));
         assert!(!is_hy41_core_vram_tensor("model.layers.1.mlp.experts.0.down", &mk(2)));
+        assert!(!is_hy41_core_vram_tensor("model.layers.3.self_attn.kv_b_proj.weight", &mk(0)));
+        assert!(is_hy41_core_vram_tensor("model.layers.3.self_attn.kv_a_proj_with_mqa.weight", &mk(0)));
         assert!(!is_hy41_core_vram_tensor("L1.in.mlp.experts.gate_up", &mk(2)));
         assert!(!is_hy41_core_vram_tensor(
             "model.layers.1.engram_layer.multi_head_embedding.embedding.weight",

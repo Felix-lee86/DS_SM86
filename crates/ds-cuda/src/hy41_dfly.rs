@@ -589,7 +589,8 @@ impl<'d> Hy41Dfly<'d> {
         let mlp_g_ptr = self.mlp_g.as_raw();
         let mlp_u_ptr = self.mlp_u.as_raw();
         let pos_ptr = exec.pos_ptr_at(start);
-        let sel_ptr = exec.sel_ptr();
+        // `pos>=2048` sparse 드래프트는 타깃층 자신의 최근 인덱서 선택(스냅샷)을 쓴다(타층·구창 stale 방지).
+        let sparse = start + k > 2048;
         let n_act = k * DFLY_INTER;
         for d in 0..DFLY_LAYERS {
             let lw = &self.layers[d];
@@ -643,6 +644,7 @@ impl<'d> Hy41Dfly<'d> {
                 kargs![latent_ptr, pe_ptr, pos_ptr, stage_ptr, stage_sc, mode, -1i32],
             )?;
             let sink_ptr = self.sinks.as_raw() + (d * 32 * 4) as u64;
+            let sel_ptr = if sparse { exec.dfly_sel_rows(d, k)? } else { 0u64 };
             exec.launch_id(
                 Hy41GatedMlaDecode,
                 32,

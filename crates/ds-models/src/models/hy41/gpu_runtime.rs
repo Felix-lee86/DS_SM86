@@ -353,6 +353,13 @@ mod linux_impl {
             }
             self.bind_ctx()?;
             let start = self.exec.position();
+            // 검증창 `1 + k`행이 컨텍스트 끝을 넘지 않도록 클램프하고, 여유가 없으면 AR로 폴백한다.
+            let k = k.min(self.exec.capacity().saturating_sub(start + 1));
+            if k == 0 {
+                let mut logits = self.step_ar(anchor)?;
+                let token = sampler.sample(&mut logits);
+                return Ok((vec![token], hidden.to_vec()));
+            }
             let draft = self
                 .exec
                 .draft_dfly_dynamic(anchor, hidden, k, self.dfly_floor)

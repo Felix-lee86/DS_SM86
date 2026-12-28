@@ -116,7 +116,107 @@ pub fn slot_bytes(max_code: u32) -> Result<usize> {
 
 /// 전문가 1개의 실소요 VRAM 바이트 수.
 fn expert_bytes(ex: Expert<'_>) -> usize {
-    ex.gate_up.streams.len() + ex.down.streams.len() + 3 * D * 4 + 5 * D / 8
+    expert_bytes_from_streams(ex.gate_up.streams.len(), ex.down.streams.len())
+}
+
+/// 매니페스트 `streams` 바이트 길이로 계산한 전문가 슬롯 실소요 바이트(행 스케일·부호 포함).
+pub fn expert_bytes_from_streams(gate_up_streams: usize, down_streams: usize) -> usize {
+    gate_up_streams + down_streams + 3 * D * 4 + 5 * D / 8
+}
+
+/// 오름차순 히스토그램을 패딩 낭비 `Σ 개수×(구간 최대−크기)` 최소인 `k`개 이하 연속 구간으로 묶는다.
+/// 반환: 오름차순 `(구간 슬롯 크기 = 구간 최대 크기, 소속 전문가 수)`.
+pub fn exact_tier_groups(hist: &[(usize, usize)], k: usize) -> Vec<(usize, usize)> {
+    let mut h: Vec<(usize, usize)> = hist.iter().copied().filter(|x| x.1 > 0).collect();
+    h.sort_unstable();
+    h.dedup_by(|b, a| {
+        if a.0 == b.0 {
+            a.1 += b.1;
+            true
+        } else {
+            false
+        }
+    });
+    let n = h.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = k.clamp(1, n);
+    // 구간 [i, j]의 낭비 = cnt(i..=j)×size_j − Σ cnt×size.
+    let mut pc = vec![0u128; n + 1];
+    let mut ps = vec![0u128; n + 1];
+    for (i, &(sz, c)) in h.iter().enumerate() {
+        pc[i + 1] = pc[i] + c as u128;
+        ps[i + 1] = ps[i] + (c as u128) * (sz as u128);
+    }
+    let cost = |i: usize, j: usize| (pc[j + 1] - pc[i]) * h[j].0 as u128 - (ps[j + 1] - ps[i]);
+    // dp[g][j]: 앞 j+1개를 g+1개 구간으로 묶은 최소 낭비, cut[g][j]: 마지막 구간 시작.
+    let mut dp = vec![vec![u128::MAX; n]; k];
+    let mut cut = vec![vec![0usize; n]; k];
+    for j in 0..n {
+        dp[0][j] = cost(0, j);
+    }
+    for g in 1..k {
+        for j in g..n {
+            for i in g..=j {
+                let v = dp[g - 1][i - 1].saturating_add(cost(i, j));
+                if v < dp[g][j] {
+                    dp[g][j] = v;
+                    cut[g][j] = i;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(k);
+    let (mut g, mut j) = (k - 1, n - 1);
+    loop {
+        let i = if g == 0 { 0 } else { cut[g][j] };
+        out.push((h[j].0, (pc[j + 1] - pc[i]) as usize));
+        if g == 0 {
+            break;
+        }
+        j = i - 1;
+        g -= 1;
+    }
+    out.reverse();
+    out
+}
+
+/// 정확 티어 `(슬롯 크기, 용량)` 명세. 용량은 소속 전문가 수에 비례(동일 상주율)하며 구간 인원을
+/// 넘지 않고, 내림 잔여 예산은 상주율이 가장 낮은 구간부터 1슬롯씩 채운다.
+/// 예산이 최대 슬롯 32개 미만이면 최대 크기 단일 티어로 둔다.
+pub fn exact_tier_spec(hist: &[(usize, usize)], max_tiers: usize, budget: usize) -> Vec<(usize, usize)> {
+    let groups = exact_tier_groups(hist, max_tiers);
+    let Some(&(max_len, _)) = groups.last() else {
+        return Vec::new();
+    };
+    if budget < max_len * 32 || groups.len() == 1 {
+        let total: usize = groups.iter().map(|g| g.1).sum();
+        return vec![(max_len, (budget / max_len).min(total))];
+    }
+    let weight: u128 = groups.iter().map(|&(l, c)| (l * c) as u128).sum();
+    let mut spec: Vec<(usize, usize)> = groups
+        .iter()
+        .map(|&(l, c)| (l, ((budget as u128 * c as u128 / weight) as usize).min(c)))
+        .collect();
+    let mut left = budget.saturating_sub(spec.iter().map(|&(l, c)| l * c).sum());
+    loop {
+        let pick = spec
+            .iter()
+            .zip(&groups)
+            .enumerate()
+            .filter(|(_, ((l, cap), (_, n)))| cap < n && *l <= left)
+            .min_by(|a, b| {
+                let ra = (a.1).0 .1 as u128 * (b.1).1 .1 as u128;
+                let rb = (b.1).0 .1 as u128 * (a.1).1 .1 as u128;
+                ra.cmp(&rb)
+            })
+            .map(|(i, _)| i);
+        let Some(i) = pick else { break };
+        spec[i].1 += 1;
+        left -= spec[i].0;
+    }
+    spec
 }
 
 struct Tier<'d> {
@@ -672,12 +772,7 @@ impl<'d> Hy41ExpertCache<'d> {
     /// VRAM 낭비를 줄여 동일 예산에 더 많은 전문가를 상주시킨다.
     pub fn new(d: &'d CudaDriver, budget: usize, max_code: u32, threshold: u32) -> Result<Self> {
         let max_len = slot_bytes(max_code)?;
-        if budget < max_len || threshold < 2 {
-            return Err("슬롯 1개 이상, 승격 임계치 2 이상 필요".into());
-        }
-        let mem = |n| d.mem_alloc(n).map_err(err);
-        let pin = |n| d.mem_host_alloc(n).map_err(err);
-        let mut tiers = Vec::new();
+        let mut spec = Vec::new();
         if max_code >= 13 && budget >= max_len * 32 {
             let s_len = slot_bytes(9)?; // fq1p75..fq3p5 (3.12 MiB)
             let m_len = slot_bytes(12)?; // fq4..fq5 (4.44 MiB)
@@ -686,36 +781,55 @@ impl<'d> Hy41ExpertCache<'d> {
             let l_cap = ((budget * 5 / 100) / l_len).max(1).min(41 * 512);
             let rem = budget.saturating_sub(s_cap * s_len + l_cap * l_len);
             let m_cap = (rem / m_len).min(41 * 512);
-            for (len, cap) in [(s_len, s_cap), (m_len, m_cap), (l_len, l_cap)] {
-                if cap > 0 {
-                    tiers.push(Tier {
-                        slots: mem(cap * len)?,
-                        slot_len: len,
-                        lru: Lru::new(cap),
-                    });
-                }
-            }
+            spec.extend([(s_len, s_cap), (m_len, m_cap), (l_len, l_cap)]);
         } else if max_code >= 10 && budget >= max_len * 32 {
             let s_len = slot_bytes(9)?;
             let s_cap = ((budget * 30 / 100) / s_len).min(41 * 512);
             let rem = budget.saturating_sub(s_cap * s_len);
             let l_cap = (rem / max_len).max(1).min(41 * 512);
-            for (len, cap) in [(s_len, s_cap), (max_len, l_cap)] {
-                if cap > 0 {
-                    tiers.push(Tier {
-                        slots: mem(cap * len)?,
-                        slot_len: len,
-                        lru: Lru::new(cap),
-                    });
-                }
-            }
+            spec.extend([(s_len, s_cap), (max_len, l_cap)]);
         } else {
-            let cap = (budget / max_len).min(41 * 512);
-            tiers.push(Tier {
-                slots: mem(cap * max_len)?,
-                slot_len: max_len,
-                lru: Lru::new(cap),
-            });
+            spec.push((max_len, (budget / max_len).min(41 * 512)));
+        }
+        Self::with_tiers(d, budget, &spec, max_len, threshold)
+    }
+
+    /// 실측 전문가 바이트 히스토그램 `(크기, 개수)`로 정확 다단 티어를 구성한다.
+    /// `max_tiers`개 이하 연속 구간으로 패딩 낭비를 최소화하고(DP), 티어 용량은 소속 전문가 수에
+    /// 비례(모든 티어 동일 상주율)시킨다. 슬롯·Scratch 상한은 모델 실측 최대 전문가 크기다.
+    pub fn new_exact(
+        d: &'d CudaDriver,
+        budget: usize,
+        hist: &[(usize, usize)],
+        max_tiers: usize,
+        threshold: u32,
+    ) -> Result<Self> {
+        let max_len = hist.iter().map(|h| h.0).max().ok_or("전문가 크기 히스토그램 비어 있음")?;
+        let spec = exact_tier_spec(hist, max_tiers, budget);
+        Self::with_tiers(d, budget, &spec, max_len, threshold)
+    }
+
+    fn with_tiers(
+        d: &'d CudaDriver,
+        budget: usize,
+        spec: &[(usize, usize)],
+        max_len: usize,
+        threshold: u32,
+    ) -> Result<Self> {
+        if budget < max_len || threshold < 2 {
+            return Err("슬롯 1개 이상, 승격 임계치 2 이상 필요".into());
+        }
+        let mem = |n| d.mem_alloc(n).map_err(err);
+        let pin = |n| d.mem_host_alloc(n).map_err(err);
+        let mut tiers = Vec::new();
+        for &(len, cap) in spec {
+            if cap > 0 {
+                tiers.push(Tier {
+                    slots: mem(cap * len)?,
+                    slot_len: len,
+                    lru: Lru::new(cap),
+                });
+            }
         }
         let space = 16 + MAX * (12 * 8 + 4 * HY41_MAX_M) + HY41_MAX_M * (D + 96) + OUT + 64;
         let three_way = std::env::var("HY41_PCIE_3WAY").ok().as_deref() != Some("0");
@@ -2093,6 +2207,27 @@ mod tests {
     }
     fn words(c: u32) -> usize {
         FqCode::from_code_id(c).map_or(64, |f| f.words_per_tile())
+    }
+
+    #[test]
+    fn exact_tier_groups_dp() {
+        // 4bpw 실측 히스토그램 축약: 크기 오름차순, 낭비 최소 구간 분할·인원 보존·예산 비례 검증.
+        let h = [(100, 10), (110, 2), (200, 30), (210, 30), (300, 5)];
+        assert_eq!(exact_tier_groups(&h, 5), h.to_vec());
+        assert_eq!(exact_tier_groups(&h, 3), vec![(110, 12), (210, 60), (300, 5)]);
+        assert_eq!(exact_tier_groups(&h, 1), vec![(300, 77)]);
+        assert_eq!(exact_tier_groups(&[(5, 2), (5, 3)], 4), vec![(5, 5)]);
+        assert!(exact_tier_groups(&[], 4).is_empty());
+        let spec = exact_tier_spec(&h, 3, 300 * 40);
+        let used: usize = spec.iter().map(|&(l, c)| l * c).sum();
+        assert!(used <= 300 * 40 && 300 * 40 - used < 110, "{spec:?}");
+        for (&(_, cap), &(_, n)) in spec.iter().zip(&exact_tier_groups(&h, 3)) {
+            assert!(cap <= n);
+        }
+        // 예산이 전원 수용보다 크면 각 구간 인원으로 포화.
+        assert_eq!(exact_tier_spec(&h, 3, 1 << 30), vec![(110, 12), (210, 60), (300, 5)]);
+        // 작은 예산(최대 슬롯 32개 미만)은 최대 크기 단일 티어.
+        assert_eq!(exact_tier_spec(&h, 3, 300 * 10), vec![(300, 10)]);
     }
 
     #[test]

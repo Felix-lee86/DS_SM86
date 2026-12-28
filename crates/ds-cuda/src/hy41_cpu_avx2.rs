@@ -583,6 +583,10 @@ impl Shared {
     }
 }
 
+/// 워커 유휴 스핀 시간 기본값(µs, 0=스핀 횟수 2만 회 후 park). 실측(4bpw r=16 δ=0.02 4프롬프트):
+/// 0→3000 µs에서 pool 30.5→27.3 ms/tok, 첫 기상 0.37→0.02 ms, 50.76→48.27 ms/tok.
+const HY41_POOL_SPIN_US_DEFAULT: u64 = 3000;
+
 /// 기본 스레드 수: `DS_HY41_CPU_THREADS` 우선, 없으면 `min(물리코어, 12)`.
 pub fn default_thread_count() -> usize {
     if let Ok(raw) = std::env::var("DS_HY41_CPU_THREADS") {
@@ -672,6 +676,12 @@ impl<'d> Hy41CpuExpertPool<'d> {
             shutdown: AtomicU32::new(0),
         });
         let spin_limit: u32 = 20_000;
+        // 층 사이 GPU 구간(~0.5 ms) 동안 워커가 park되면 condvar 순차 기상으로 층마다 수백 µs가 샌다.
+        // `HY41_POOL_SPIN_US`>0이면 마지막 작업 후 해당 시간 동안 park 없이 스핀 대기한다.
+        let spin_us = std::env::var("HY41_POOL_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(HY41_POOL_SPIN_US_DEFAULT);
         let mut pool = Self {
             shared,
             _pin: pin,
@@ -688,7 +698,7 @@ impl<'d> Hy41CpuExpertPool<'d> {
             let cpu = cpus.get(tid).copied();
             let handle = thread::Builder::new()
                 .name(format!("hy41-cpu-{tid}"))
-                .spawn(move || worker_main(sh, cpu, spin_limit))
+                .spawn(move || worker_main(sh, cpu, spin_limit, spin_us))
                 .map_err(|e| format!("Hy41CpuExpertPool: 워커 {tid} 생성 실패: {e}"))?;
             pool.workers.push(handle);
         }
@@ -914,7 +924,8 @@ impl Drop for Hy41CpuExpertPool<'_> {
     }
 }
 
-fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
+fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32, spin_us: u64) {
+    let spin_dur = Duration::from_micros(spin_us);
     if let Some(i) = cpu {
         extern "C" {
             fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
@@ -933,6 +944,7 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
     let mut last_gen: u32 = 0;
     loop {
         let mut spin: u32 = 0;
+        let t_spin = Instant::now();
         let gen = loop {
             if shared.shutdown.load(Ordering::Acquire) != 0 {
                 return;
@@ -943,6 +955,10 @@ fn worker_main(shared: Arc<Shared>, cpu: Option<usize>, spin_limit: u32) {
             }
             if spin < spin_limit {
                 spin += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if spin_us > 0 && t_spin.elapsed() < spin_dur {
                 std::hint::spin_loop();
                 continue;
             }

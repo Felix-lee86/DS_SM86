@@ -743,7 +743,8 @@ pub struct PromoteFetcher {
     tx: Option<SyncSender<FetchJob>>,
     /// 사용 끝난 버퍼 반납(선폴트된 고정 6개 순환 → 페이지 폴트·mmap 0).
     give_back: std::sync::mpsc::Sender<AnonRegion>,
-    rx: Receiver<(Key, AnonRegion, Expert<'static>)>,
+    /// 완료(`Some`) 또는 읽기 실패(`None`, 버퍼는 워커가 이미 반납) 통지.
+    rx: Receiver<(Key, Option<(AnonRegion, Expert<'static>)>)>,
     worker: Option<JoinHandle<()>>,
     inflight: HashSet<Key>,
     /// 요청 / 완료(승격에 사용) / 버림 수.
@@ -757,6 +758,7 @@ impl PromoteFetcher {
         let (tx, jobs) = sync_channel::<FetchJob>(4);
         let (done, rx) = channel();
         let (give_back, free) = channel::<AnonRegion>();
+        let back = give_back.clone();
         let slot_len = (slot_len + 4 * DIRECT_ALIGN).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
         for _ in 0..6 {
             let r = AnonRegion::new(slot_len)?;
@@ -771,6 +773,11 @@ impl PromoteFetcher {
                     let Ok(reg) = free.recv() else { break };
                     let buf = unsafe { std::slice::from_raw_parts_mut(reg.ptr(), reg.len()) };
                     let Ok(off) = reader.read_span(src, len, buf) else {
+                        // 실패 시 버퍼를 즉시 반납하고 inflight 해제를 통지한다(누수·영구 데드락 방지).
+                        let _ = back.send(reg);
+                        if done.send((j.key, None)).is_err() {
+                            break;
+                        }
                         continue;
                     };
                     let placed = Placed { src, dst: reg.ptr() as usize + off };
@@ -779,7 +786,7 @@ impl PromoteFetcher {
                     let ex = unsafe {
                         rebase(e, placed, [e.gate_up.out_signs, e.down.out_signs, e.down.in_signs, e.gate_up.in_signs])
                     };
-                    if done.send((j.key, reg, ex)).is_err() {
+                    if done.send((j.key, Some((reg, ex)))).is_err() {
                         break;
                     }
                 }
@@ -817,9 +824,14 @@ impl PromoteFetcher {
 
     /// 완료된 재조회 1건(영역은 업로드 복사가 끝날 때까지 호출자가 보관).
     pub fn take(&mut self) -> Option<(Key, AnonRegion, Expert<'static>)> {
-        let r = self.rx.try_recv().ok()?;
-        self.inflight.remove(&r.0);
-        Some(r)
+        loop {
+            let (key, r) = self.rx.try_recv().ok()?;
+            self.inflight.remove(&key);
+            match r {
+                Some((reg, ex)) => return Some((key, reg, ex)),
+                None => self.dropped += 1,
+            }
+        }
     }
 
     /// 업로드 복사가 끝난 버퍼를 반납한다.

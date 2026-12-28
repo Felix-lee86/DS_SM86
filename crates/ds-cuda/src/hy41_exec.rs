@@ -11,7 +11,8 @@ use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
 use crate::hy41_fast_cache::{fast_config, FastSlab, RamPolicy, Tier2Store};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_expert_cache::{
-    slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache, Projection, RoutedBatch,
+    expert_bytes_from_streams, slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache,
+    Projection, RoutedBatch,
 };
 use crate::hy41_weights::*;
 use crate::ops_ref::f32_to_bf16_rne;
@@ -26,6 +27,9 @@ const D: usize = HY41_HIDDEN_SIZE as usize;
 const ROWS: usize = 16;
 const VOCAB: usize = 120832;
 const MAX_K: usize = 64 * 256;
+/// 전문가 슬롯 예산 산정 시 kv/DFly/wide(청크) 외 지연 할당(프리필 링·cuBLAS·Graph 등) 여유
+/// 기본값(MiB). `HY41_VRAM_SAFETY_MIB`로 재정의.
+const HY41_VRAM_SAFETY_MIB_DEFAULT: usize = 576;
 type Result<T> = std::result::Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -880,6 +884,9 @@ pub struct Hy41Exec<'w, 'd> {
     iw: DeviceBuf<'d>,
     scores: DeviceBuf<'d>,
     sel: DeviceBuf<'d>,
+    /// DFly 타깃 DSA층(`DFLY_TARGET_KV_LAYERS`)별 마지막 인덱서 선택의 그룹 행0 스냅샷 `[5][512]`
+    /// + 드래프트 행 브로드캐스트 영역 `[ROWS][512]`(`pos>=2048` sparse 드래프트의 stale `sel` 방지).
+    dfly_sel: DeviceBuf<'d>,
     shared: DeviceBuf<'d>,
     routed: DeviceBuf<'d>,
     router: DeviceBuf<'d>,
@@ -948,6 +955,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             iw: buf(16)?,
             scores: buf(cap.div_ceil(4))?,
             sel: buf(512)?,
+            dfly_sel: buf(1024)?,
             shared: buf(D)?,
             routed: buf(1536)?,
             router: buf(512)?,
@@ -1294,7 +1302,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 count as i32,
                 0i32
             ],
-        )
+        )?;
+        // 그룹 행0은 이미 확정된 토큰(검증창 첫 행)이라 선택 블록이 모두 다음 드래프트 시작 이전이다.
+        if let Some(d) = self.dfly_sel_slot(w) {
+            self.copy(self.dfly_sel.as_raw() + (d * 512 * 4) as u64, sel, 512)?;
+        }
+        Ok(())
     }
     /// 연속 위치의 M개 토큰을 처리한 뒤 KV를 확정한다. SWA는 읽기가 끝난 뒤 링에 기록한다.
     pub fn run_attn_block(&mut self, layer_idx: usize, start: usize, m: usize) -> Result<()> {
@@ -1660,6 +1673,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub(crate) fn wide_bytes(&self) -> usize {
         self.wide.as_ref().map_or(0, Wide::bytes)
     }
+    /// `ensure_wide(rows)`가 할당할 바이트(VRAM 예산 산정용, 할당 없이 계산).
+    pub(crate) fn wide_bytes_for(rows: usize) -> Result<usize> {
+        let widths = D + 4 + 1024 + 3 * MAX_K + 576 + 512 + 64 + 576 + 512 + 1536 + 512;
+        let (_, _, _, a8) = fitq2_a8_scratch_layout(rows, MAX_K)?;
+        Ok(rows * widths * 4 + a8)
+    }
     /// 대배치 어텐션 블록(`m <= wide.rows`, 위치 연속). `streams`는 `[m,4,D]` 잔차 스트림(프리필 상태 직접).
     /// 선형 5종(q_a·q_b·kv_a·linear_gate·o_proj)·iHC·정규화·RoPE는 M=m 일괄, 인덱서·KV 기록·어텐션 본체만
     /// 기존 16행 그룹 순서로 실행한다(SWA 스테이지·DSA 풀 꼬리 처리 동일).
@@ -1931,8 +1950,26 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             (c.kv.as_raw(), sc, mode)
         })
     }
-    pub(crate) fn sel_ptr(&self) -> u64 {
-        self.sel.as_raw()
+    fn dfly_sel_slot(&self, w: &Hy41IndexerWeights) -> Option<usize> {
+        crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.iter().position(|&l| {
+            self.w
+                .layers
+                .get(l)
+                .and_then(|x| x.attn.indexer.as_ref())
+                .is_some_and(|x| std::ptr::eq(x, w))
+        })
+    }
+    /// DFly 드래프트 `k`행 sparse 선택: 타깃층 `d` 스냅샷 행을 `k`행에 브로드캐스트한 주소.
+    pub(crate) fn dfly_sel_rows(&self, d: usize, k: usize) -> Result<u64> {
+        if d >= crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len() || k > ROWS {
+            return Err(format!("DFly sel 범위 오류: d={d} k={k}"));
+        }
+        let base = self.dfly_sel.as_raw();
+        let rows = base + (ROWS * 512 * 4) as u64;
+        for r in 0..k {
+            self.copy(rows + (r * 512 * 4) as u64, base + (d * 512 * 4) as u64, 512)?;
+        }
+        Ok(rows)
     }
     pub(crate) fn launch_id(
         &self,
@@ -2324,6 +2361,19 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             }
         }
         const MAX_CODE: u32 = 13;
+        // 실측 전문가 바이트 히스토그램(정확 다단 티어 + 실측 최대 슬롯 크기).
+        let mut size_hist = std::collections::BTreeMap::<usize, usize>::new();
+        for layer in 1..HY41_NUM_LAYERS {
+            let table = index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
+            for e in 0..table.num_experts {
+                let b = expert_bytes_from_streams(
+                    table.gate_up[e].streams_range.len as usize,
+                    table.down[e].streams_range.len as usize,
+                );
+                *size_hist.entry(b).or_insert(0) += 1;
+            }
+        }
+        let size_hist: Vec<(usize, usize)> = size_hist.into_iter().collect();
         let kv_int8 = hy41_kv_int8_from_env()?;
         let mut exec = Hy41Exec::new(driver, w, cap)?;
         exec.set_kv_int8(kv_int8);
@@ -2352,14 +2402,34 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let dfly_meta_bytes = collect_dfly_meta(pack.manifest())?.total_bytes as usize;
         let dfly_reserve = dfly_meta_bytes.saturating_add(64 * 1024 * 1024);
         let (free_before, _) = driver.mem_get_info().map_err(err)?;
+        // 로드 후 지연 할당(프리필 버퍼·cuBLAS 작업공간·CUDA Graph·wide) 여유(`HY41_VRAM_SAFETY_MIB`).
+        let safety_mib = std::env::var("HY41_VRAM_SAFETY_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(HY41_VRAM_SAFETY_MIB_DEFAULT);
+        // 대배치 프리필 wide 버퍼(행당 ~250 KB)는 설정 청크(`HY41_PREFILL_CHUNK`)에 비례해 정확히 예약한다.
+        let wide_reserve = Hy41Exec::wide_bytes_for(hy41_prefill_chunk())?;
         let reserve = kv_bytes
             .saturating_add(dfly_reserve)
-            .saturating_add(192 * 1024 * 1024)
-            .saturating_add(1024 * 1024 * 1024);
+            .saturating_add(wide_reserve)
+            .saturating_add(safety_mib << 20);
         let safe_budget = (free_before as usize).saturating_sub(reserve);
         let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
-        let mut cache = Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?;
-        let slot_bytes = hy41_expert_slot_bytes(MAX_CODE)?;
+        // `HY41_EXACT_TIERS`(기본 8, 0=구 3단 코덱 티어): 실측 크기 분포 DP 티어로 패딩 낭비 회수.
+        let exact_tiers = std::env::var("HY41_EXACT_TIERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8);
+        let mut cache = if exact_tiers > 0 {
+            Hy41ExpertCache::new_exact(driver, vram_budget_bytes, &size_hist, exact_tiers, threshold)?
+        } else {
+            Hy41ExpertCache::new(driver, vram_budget_bytes, MAX_CODE, threshold)?
+        };
+        let slot_bytes = if exact_tiers > 0 {
+            size_hist.last().map_or(0, |h| h.0)
+        } else {
+            hy41_expert_slot_bytes(MAX_CODE)?
+        };
         if let RamPolicy::Budget(b) = ram {
             // 예산 중 고정 오버헤드(핀 스테이징·아레나·부호 캐시·런타임 힙) 3 GiB를 뺀 나머지가 Warm RAM.
             let warm = b.saturating_sub(3 << 30);
