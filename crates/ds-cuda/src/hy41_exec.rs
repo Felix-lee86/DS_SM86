@@ -2582,6 +2582,11 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     host_report: String,
     /// 대배치 프리필 그룹 상태(지연 할당).
     pf: Option<PrefillState<'d>>,
+    /// 생성 시 스크래치(`pf_reserve`)를 예약한 프리필 청크 행 수. 실행 중 청크는 이 값을 넘지 않는다(OOM 방지).
+    pf_chunk: usize,
+    /// `(층, 전문가)`별 미스 해석 결과 메모(`층 × 512 + id`). `part_bytes` 문자열 해시 조회 8회/전문가를
+    /// 풀 시작 전 임계경로에서 제거한다. 슬라이스는 실행기 수명 동안 해제되지 않는 pack mmap을 가리킨다.
+    expert_memo: Vec<Option<Expert<'static>>>,
     /// `M<=GRAPH_MAX_M` MoE 고정 구간 CUDA Graph 캐시(route / shared는 [`graph_idx`] 색인, combine은 층별 `(M, 출력 주소)`).
     g_moe_route: Vec<Option<(u32, u64, CudaGraphExec<'d>)>>,
     g_combine: Vec<Vec<(usize, u64, CudaGraphExec<'d>)>>,
@@ -2857,6 +2862,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             prefault_bytes,
             host_report: String::new(),
             pf: None,
+            pf_chunk: rows,
+            expert_memo: vec![None; HY41_NUM_LAYERS * HY41_NUM_EXPERTS],
             g_moe_route: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
             g_combine: (0..HY41_NUM_LAYERS).map(|_| Vec::new()).collect(),
         };
@@ -3349,7 +3356,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 ));
             }
         }
-        let big = hy41_prefill_chunk();
+        // 예약(pf_reserve)보다 큰 청크는 지연 할당이 안전 여유를 잠식하므로 생성 시 청크로 상한한다.
+        let big = hy41_prefill_chunk().min(self.pf_chunk);
         if big > ROWS && token_ids.len() > ROWS && self.cache.tier2().is_none() {
             let n_big = token_ids.len().div_ceil(big);
             let mut last = (Vec::new(), Vec::new());
@@ -3827,9 +3835,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                     // route D2H + route_ready 이벤트 + 공유 MLP를 한 그래프 세그먼트로 융합:
                     // 호스트는 route_ready(그래프 내 event record 노드)만 기다리고 CPU Cold를 시작,
                     // GPU는 같은 그래프 안에서 곧바로 공유 MLP를 이어 실행한다(그래프 launch 41회·API 123회/토큰 절감).
+                    // route_ready는 반드시 외부 이벤트 노드(CU_EVENT_RECORD_EXTERNAL)로 캡처해야 그래프 실행 후
+                    // 호스트 cuEventSynchronize가 유효하다(일반 record는 캡처 내부 의존성 → code 1).
                     let buf = unsafe { std::slice::from_raw_parts_mut(pin_ptr, rlen) };
                     driver.memcpy_d2h_async_at(buf, ids, e.stream()).map_err(err)?;
-                    route_ready.record(e.stream()).map_err(err)?;
+                    route_ready.record_external(e.stream()).map_err(err)?;
                     e.swiglu(&s.gate_proj, &s.up_proj, &s.down_proj, m, HY41_INTER)?;
                     Ok(())
                 })();
@@ -4029,11 +4039,21 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             .layer(layer)
             .ok_or("Hy41 전문가 테이블 누락")?;
         let cache = &mut self.cache;
+        let memo = &mut self.expert_memo[layer * HY41_NUM_EXPERTS..(layer + 1) * HY41_NUM_EXPERTS];
         let resolve = |id: usize| -> Result<Expert<'_>> {
+            if let Some(ex) = memo.get(id).copied().flatten() {
+                // SAFETY: 메모는 같은 pack mmap 슬라이스(실행기 수명 동안 매핑 유지)를 그대로 재사용한다.
+                return Ok(unsafe { std::mem::transmute::<Expert<'static>, Expert<'_>>(ex) });
+            }
             let r = table.resolve(pack, id)?;
             let gate_up = Projection::try_from(r.gate_up)?;
             let down = Projection::try_from(r.down)?;
-            Ok(Expert { gate_up, down })
+            let ex = Expert { gate_up, down };
+            if let Some(slot) = memo.get_mut(id) {
+                // SAFETY: 위와 같음(수명만 지우고 포인터·길이는 불변).
+                *slot = Some(unsafe { std::mem::transmute::<Expert<'_>, Expert<'static>>(ex) });
+            }
+            Ok(ex)
         };
         let routed_addr = {
             let out = cache.run_device_a8(
@@ -5587,12 +5607,15 @@ dump('l2',sub(h,2,True))
         let ctx = driver.primary_ctx_retain(0).map_err(err)?;
         driver.ctx_set_current(ctx).map_err(err)?;
         let w = Hy41CoreWeights::load_core_only(dir, &driver, ctx)?;
+        let set = |v: &str| std::env::set_var("HY41_PREFILL_CHUNK", v);
+        let chunk = std::env::var("HY41_PF_CHUNK").unwrap_or_else(|_| "512".into());
+        // 실행기 생성 시점의 청크로 프리필 스크래치(pf_reserve)를 예약하므로, 벤치 최대 청크를 생성 전에 설정한다
+        // (생성 후 변경 시 기본 512 기준 예약 → chunk=8192 OOM의 근본 원인).
+        set(&chunk);
         let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, cap, budget, 2)?;
         eprintln!("HY41_PF_LOAD cap={cap} resident={} host={}", e2e.resident_experts(), e2e.host_tier_status());
-        let set = |v: &str| std::env::set_var("HY41_PREFILL_CHUNK", v);
         let argmax = |l: &[f32]| argmax_row(l, 0);
 
-        let chunk = std::env::var("HY41_PF_CHUNK").unwrap_or_else(|_| "512".into());
         let skip_parity = std::env::var("HY41_PF_SKIP_PARITY").is_ok_and(|v| v == "1");
         let (mut gate1, mut gate2) = (true, true);
         if !skip_parity {

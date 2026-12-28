@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 37] = [
+pub const REQUIRED_SYMBOLS: [&str; 38] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -168,6 +168,7 @@ pub const REQUIRED_SYMBOLS: [&str; 37] = [
     "cuStreamSynchronize",
     "cuEventCreate",
     "cuEventRecord",
+    "cuEventRecordWithFlags",
     "cuEventSynchronize",
     "cuEventQuery",
     "cuModuleLoadData",
@@ -212,6 +213,7 @@ type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult;
 type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> CUresult;
+type FnCuEventRecordWithFlags = unsafe extern "C" fn(CUevent, CUstream, c_uint) -> CUresult;
 type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventQuery = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
@@ -266,6 +268,7 @@ struct DriverSymbols {
     cu_stream_destroy_v2: FnCuStreamDestroy,
     cu_event_create: FnCuEventCreate,
     cu_event_record: FnCuEventRecord,
+    cu_event_record_with_flags: FnCuEventRecordWithFlags,
     cu_event_synchronize: FnCuEventSynchronize,
     cu_event_query: FnCuEventQuery,
     cu_event_destroy_v2: FnCuEventDestroy,
@@ -377,6 +380,11 @@ impl DriverSymbols {
             ),
             cu_event_create: load_symbol!(library, "cuEventCreate", FnCuEventCreate),
             cu_event_record: load_symbol!(library, "cuEventRecord", FnCuEventRecord),
+            cu_event_record_with_flags: load_symbol!(
+                library,
+                "cuEventRecordWithFlags",
+                FnCuEventRecordWithFlags
+            ),
             cu_event_synchronize: load_symbol!(
                 library,
                 "cuEventSynchronize",
@@ -1173,6 +1181,22 @@ impl<'a> CudaEvent<'a> {
         )
     }
 
+    /// `cuEventRecordWithFlags(CU_EVENT_RECORD_EXTERNAL)`.
+    /// 스트림 캡처 중에는 그래프에 **외부 이벤트 기록 노드**로 들어가, 그래프 실행 후
+    /// 호스트 `cuEventSynchronize`/`cuEventQuery`로 대기할 수 있다(일반 `cuEventRecord`는 캡처
+    /// 내부 의존성으로만 기록되어 그래프 밖 동기화가 `CUDA_ERROR_INVALID_VALUE`).
+    pub fn record_external(&self, stream: &CudaStream<'_>) -> CudaResult<()> {
+        const CU_EVENT_RECORD_EXTERNAL: c_uint = 0x1;
+        self.driver.ensure_same_driver(stream.driver)?;
+        check("cuEventRecordWithFlags", unsafe {
+            (self.driver.symbols.cu_event_record_with_flags)(
+                self.handle,
+                stream.handle,
+                CU_EVENT_RECORD_EXTERNAL,
+            )
+        })
+    }
+
     /// `cuEventSynchronize`.
     pub fn synchronize(&self) -> CudaResult<()> {
         check(
@@ -1378,7 +1402,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 37);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 38);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

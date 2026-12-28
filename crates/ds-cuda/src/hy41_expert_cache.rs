@@ -546,6 +546,81 @@ fn launch_on(
         .map_err(err)
 }
 
+/// Hit 전문가 GPU 디스패치: 활성 표를 핀 `input`에 모아 `data`로 H2D 1회, gate_up→mid→down 체인 발행.
+/// `bufs = [gu, mid, down, hit, y]`. 풀 실행 중(워커 기상 후) 메인 스레드 poll에서도 호출된다.
+#[allow(clippy::too_many_arguments)]
+fn hits_impl(
+    input: &mut PinnedBuf<'_>,
+    data: &DeviceBuf<'_>,
+    st: &CudaStream<'_>,
+    module: &CudaModule<'_>,
+    bufs: [u64; 5],
+    b: &RoutedBatch<'_>,
+    m: usize,
+    tab: &ActiveExpertTable,
+    bus: &ActiveExpertTable,
+    device_a8: Option<[u64; 3]>,
+    direct: bool,
+) -> Result<MoeAddrs> {
+    let h = tab.gate[0].len() as u32;
+    let s = bus.gate[0].len() as u32;
+    let mut pos = 0usize;
+    let base = data.as_raw();
+    let mut append = |v: &[u8], align: usize| {
+        pos = (pos + align - 1) & !(align - 1);
+        let addr = base + pos as u64;
+        input.as_mut_slice()[pos..pos + v.len()].copy_from_slice(v);
+        pos += v.len();
+        addr
+    };
+    for col in tab.gate.iter().chain(&tab.down) {
+        append(bytes(col), 8);
+    }
+    let bus_tab = base + 96 * h as u64;
+    for col in bus.gate.iter().chain(&bus.down) {
+        append(bytes(col), 8);
+    }
+    // 가중치는 [Hit h | Scratch s][M] 연속 배치 → reduce 1회가 고정 순서로 합산한다.
+    let weights = append(bytes(&tab.weights), 4);
+    append(bytes(&bus.weights), 4);
+    let [x, sc, su] = if h + s == 0 {
+        [0; 3]
+    } else {
+        device_a8.unwrap_or_else(|| {
+            [
+                append(bytes(b.x), 16),
+                append(bytes(b.scales), 4),
+                append(bytes(b.sums), 4),
+            ]
+        })
+    };
+    let residual = b.residual.map_or(0, |r| append(bytes(r), 4));
+    data.copy_from_host(&input.as_slice()[..pos], st).map_err(err)?;
+    let addrs = MoeAddrs {
+        hit_tab: base,
+        bus_tab,
+        weights,
+        x,
+        sc,
+        su,
+        gu: bufs[0],
+        mid: bufs[1],
+        down: bufs[2],
+        hit: if direct { bufs[4] } else { bufs[3] },
+        m: m as u32,
+        h,
+        s,
+        residual,
+    };
+    if h > 0 {
+        moe_chain(module, st, &addrs, addrs.hit_tab, h, 0)?;
+    }
+    if s == 0 {
+        moe_reduce(module, st, &addrs)?;
+    }
+    Ok(addrs)
+}
+
 /// 테이블 `tab`의 전문가 `count`개를 [Hit|Scratch] 통합 버퍼의 `off`번째 위치부터 실행한다
 /// (gate_up → mid → down). `off=0, count=h`(Scratch 없음)이면 기존 단일 경로와 주소가 같다.
 fn moe_chain(
@@ -1224,65 +1299,8 @@ impl<'d> Hy41ExpertCache<'d> {
         device_a8: Option<[u64; 3]>,
         direct: bool,
     ) -> Result<MoeAddrs> {
-        let h = tab.gate[0].len() as u32;
-        let s = bus.gate[0].len() as u32;
-        let mut pos = 0usize;
-        let base = self.data.as_raw();
-        let mut append = |v: &[u8], align: usize| {
-            pos = (pos + align - 1) & !(align - 1);
-            let addr = base + pos as u64;
-            self.input.as_mut_slice()[pos..pos + v.len()].copy_from_slice(v);
-            pos += v.len();
-            addr
-        };
-        for col in tab.gate.iter().chain(&tab.down) {
-            append(bytes(col), 8);
-        }
-        let bus_tab = base + 96 * h as u64;
-        for col in bus.gate.iter().chain(&bus.down) {
-            append(bytes(col), 8);
-        }
-        // 가중치는 [Hit h | Scratch s][M] 연속 배치 → reduce 1회가 고정 순서로 합산한다.
-        let weights = append(bytes(&tab.weights), 4);
-        append(bytes(&bus.weights), 4);
-        let [x, sc, su] = if h + s == 0 {
-            [0; 3]
-        } else {
-            device_a8.unwrap_or_else(|| {
-                [
-                    append(bytes(b.x), 16),
-                    append(bytes(b.scales), 4),
-                    append(bytes(b.sums), 4),
-                ]
-            })
-        };
-        let residual = b.residual.map_or(0, |r| append(bytes(r), 4));
-        self.data
-            .copy_from_host(&self.input.as_slice()[..pos], &self.st)
-            .map_err(err)?;
-        let addrs = MoeAddrs {
-            hit_tab: base,
-            bus_tab,
-            weights,
-            x,
-            sc,
-            su,
-            gu: self.gu.as_raw(),
-            mid: self.mid.as_raw(),
-            down: self.down.as_raw(),
-            hit: if direct { self.y.as_raw() } else { self.hit.as_raw() },
-            m: m as u32,
-            h,
-            s,
-            residual,
-        };
-        if h > 0 {
-            moe_chain(&self.module, &self.st, &addrs, addrs.hit_tab, h, 0)?;
-        }
-        if s == 0 {
-            moe_reduce(&self.module, &self.st, &addrs)?;
-        }
-        Ok(addrs)
+        let bufs = [self.gu.as_raw(), self.mid.as_raw(), self.down.as_raw(), self.hit.as_raw(), self.y.as_raw()];
+        hits_impl(&mut self.input, &self.data, &self.st, &self.module, bufs, b, m, tab, bus, device_a8, direct)
     }
 
     /// resolve는 캐시 미스에 대해서만 호출한다. 예를 들어 층별 테이블의
@@ -1570,14 +1588,21 @@ impl<'d> Hy41ExpertCache<'d> {
         let compute = (|| {
             // CPU 합산과 잔차가 없으면 최종 버퍼에 직접 축약한다.
             let direct = cold.is_empty() && b.residual.is_none();
-            let addrs = self.hits(b, m, &active, &bus, device_a8, direct)?;
+            let pooled = !cold.is_empty() || !copies.is_empty();
+            // 풀이 돌면 Hit GPU 디스패치(표 H2D + gate_up/mid/down 런치)를 워커 기상 직후 첫 poll에서
+            // 발행해 호스트 API 시간을 CPU Cold 계산 뒤로 숨긴다(직렬·풀 미사용 시 기존 순서, 스트림 순서 동일).
+            let mut addrs_opt = if !pooled || serial {
+                Some(self.hits(b, m, &active, &bus, device_a8, direct)?)
+            } else {
+                None
+            };
             if serial {
                 self.st.synchronize().map_err(err)?;
             }
             let len = m * D * 4;
             let mut miss = 0u64;
             let s = bus_idx.len();
-            if !cold.is_empty() || !copies.is_empty() {
+            if pooled {
                 if s > 0 && self.scratch_used {
                     // 직전 Scratch 소비(GPU) 완료 후에만 덮어쓴다(GPU 측 대기, 호스트 무차단).
                     self.copy_st.wait_event(&self.scr_ev).map_err(err)?;
@@ -1604,15 +1629,38 @@ impl<'d> Hy41ExpertCache<'d> {
                     ref staging,
                     ref scratch,
                     ref mut stats,
+                    ref mut input,
+                    ref data,
+                    ref gu,
+                    ref mid,
+                    ref down,
+                    ref hit,
+                    y: ref y_dev,
                     ..
                 } = *self;
+                let bufs = [gu.as_raw(), mid.as_raw(), down.as_raw(), hit.as_raw(), y_dev.as_raw()];
                 let mut next_g = 0usize;
                 let mut launched = s == 0;
                 let mut fail: Option<String> = None;
                 let poll = |done: &dyn Fn(usize) -> bool| {
-                    if launched || fail.is_some() {
+                    if fail.is_some() {
                         return;
                     }
+                    if addrs_opt.is_none() {
+                        match hits_impl(input, data, st, module, bufs, b, m, &active, &bus, device_a8, direct) {
+                            Ok(a) => addrs_opt = Some(a),
+                            Err(e) => {
+                                fail = Some(e);
+                                return;
+                            }
+                        }
+                    }
+                    if launched {
+                        return;
+                    }
+                    let Some(addrs) = addrs_opt.as_ref() else {
+                        return;
+                    };
                     let r = (|| -> Result<()> {
                         let (Some(stg), Some(scr)) = (staging.as_ref(), scratch.as_ref()) else {
                             return Err("PCIe Scratch 미할당".into());
@@ -1631,8 +1679,8 @@ impl<'d> Hy41ExpertCache<'d> {
                         if next_g == s {
                             fetch_ev.record(copy_st).map_err(err)?;
                             st.wait_event(fetch_ev).map_err(err)?;
-                            moe_chain(module, st, &addrs, addrs.bus_tab, addrs.s, addrs.h)?;
-                            moe_reduce(module, st, &addrs)?;
+                            moe_chain(module, st, addrs, addrs.bus_tab, addrs.s, addrs.h)?;
+                            moe_reduce(module, st, addrs)?;
                             scr_ev.record(st).map_err(err)?;
                             launched = true;
                         }
@@ -1681,6 +1729,7 @@ impl<'d> Hy41ExpertCache<'d> {
                     miss = self.miss.as_raw();
                 }
             }
+            let addrs = addrs_opt.ok_or("Hit GPU 디스패치 누락")?;
             if !direct {
                 self.launch(
                     Hy41MoeFinish,
