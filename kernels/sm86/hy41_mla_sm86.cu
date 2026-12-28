@@ -257,10 +257,14 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const float* q, const float* gate, const float* kv_b, const float* sink,
     const void* cache, const __half* scales, const void* staged, const __half* staged_scales,
     const int* pos, const int* sel, float* out, int kv_mode, int ring) {
-  __shared__ float aq[576], scores[HY41_DEC_KEYS], red[8];
+  __shared__ float aq[576], red[8];
   __shared__ __align__(16) float weighted[512];
-  __shared__ float vpart[8][512];
-  __shared__ int slots[HY41_DEC_KEYS];
+  // vpart[8][512]는 값 합산 뒤에만 쓰므로 수명이 끝난 scores+slots 자리에 겹친다(37.2→20.8KB).
+  // SM당 2→3 CTA: 검증창 M=3(64헤드×3=192 CTA)이 1.17웨이브 꼬리 없이 1웨이브에 들어간다.
+  __shared__ __align__(16) float sbuf[2 * HY41_DEC_KEYS];
+  float* scores = sbuf;
+  int* slots = reinterpret_cast<int*>(sbuf + HY41_DEC_KEYS);
+  float (*vpart)[512] = reinterpret_cast<float (*)[512]>(sbuf);
   int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.y, h = blockIdx.x;
   int offset = (m * gridDim.x + h) * 256, p = pos[m];
   bool kvb_bf16 = (kv_mode & 8) != 0, dfly = (kv_mode & 16) != 0;
@@ -351,6 +355,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     int j = (slot < 0 ? ~slot : slot) * 576 + lane;
     row_acc_any(acc, scores[i], src, sc, mode, j);
   }
+  __syncthreads();  // 모든 워프의 scores/slots 읽기 종료 후 같은 자리에 vpart 기록
 #pragma unroll
   for (int c = 0; c < 16; ++c) vpart[warp][lane + 32 * c] = acc[c];
   __syncthreads();
@@ -1031,6 +1036,145 @@ extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_tc_kernel(
     else PF_RUN(3,false);
   }
 #undef PF_RUN
+}
+
+// ───────── SWA 밀집 프리필: BF16 창 + cp.async 2단 파이프라인 ─────────
+// 창 [wbase, wbase+rows)를 한 번 BF16 연속 버퍼로 바꾼다. 값은 pf_load8<3>의 RN 변환과 비트 동일.
+// grid=rows, block=72(행 576원소를 8개씩).
+extern "C" __global__ void hy41_pf_win_bf16_kernel(
+    const float* stage, const float* ring_cache, Bf* win, int wbase, int start, int ring) {
+  const int r = blockIdx.x, c = threadIdx.x, p = wbase + r;
+  const float* src = p >= start ? stage + (p - start) * 576 : ring_cache + (p % ring) * 576;
+  const float4 u = reinterpret_cast<const float4*>(src)[2 * c];
+  const float4 w = reinterpret_cast<const float4*>(src)[2 * c + 1];
+  reinterpret_cast<uint4*>(win + r * 576)[c] =
+      make_uint4(pf_pair(u.x, u.y), pf_pair(u.z, u.w), pf_pair(w.x, w.y), pf_pair(w.z, w.w));
+}
+
+namespace {
+struct PfWinSmem {
+  Bf kv[2][32][584];
+  float score[2][16][34];
+  Bf prob[16][40];
+  float alpha[16], inv[16];
+};
+} // namespace
+
+// hy41_pf_tc_kernel(밀집, MODE 3)과 같은 수식·누적 순서. KV 타일만 BF16 창에서 cp.async로
+// 다음 타일을 미리 받아 L2 지연을 QK/softmax/PV 뒤로 숨긴다. 동적 smem = sizeof(PfWinSmem).
+extern "C" __global__ void __launch_bounds__(256, 1) hy41_pf_tc_win_kernel(
+    const float* aq, float* q, const float* sink, const Bf* win, const int* pos,
+    int m, int h, int nh, int ring, int wbase) {
+  extern __shared__ __align__(16) unsigned char pf_dyn[];
+  PfWinSmem& sm = *reinterpret_cast<PfWinSmem*>(pf_dyn);
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int half = w >> 2, g = w & 3, r = lane / 4, c = lane % 4;
+  const int m0 = blockIdx.x * 16, h0 = blockIdx.y;
+  auto row = [&](int a, int stride) { return min(m0 + a, m - 1) * stride + h0; };
+  const int first = pos[m0];
+  const int lo = max(0, first - ring + 1);
+  const int nk = pos[min(m0 + 15, m - 1)] - lo + 1;
+  auto issue = [&](int k, int b) {
+#pragma unroll
+    for (int i = threadIdx.x; i < 32 * 72; i += 256) {
+      const int key = i / 72, ch = i - key * 72, j = k + key;
+      const bool ok = j < nk;
+      const Bf* src = win + (ok ? (lo + j - wbase) * 576 + ch * 8 : 0);
+      const unsigned s = __cvta_generic_to_shared(&sm.kv[b][key][ch * 8]);
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(s), "l"(src), "r"(ok ? 16 : 0));
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+  issue(0, 0);
+  uint4 a[20];
+#pragma unroll
+  for (int j = 0; j < 20; ++j) {
+    if (j >= 16 && !half) break;
+    auto get = [&](int y, int x) {
+      const float* p = j < 16 ? aq + row(y, nh) * 512 + half * 256 + j * 16
+                             : q + row(y, h) * 256 + 192 + (j - 16) * 16;
+      const float2 z = *reinterpret_cast<const float2*>(p + 2 * c + x);
+      return pf_pair(z.x, z.y);
+    };
+    a[j] = make_uint4(get(r,0), get(r+8,0), get(r,8), get(r+8,8));
+  }
+  float acc[8][4] = {};
+  float mx[2], denom[2] = {};
+#pragma unroll
+  for (int y = 0; y < 2; ++y) mx[y] = sink[h0];
+  int b = 0;
+#pragma unroll 1
+  for (int k = 0; k < nk; k += 32, b ^= 1) {
+    if (k + 32 < nk) {
+      issue(k + 32, b ^ 1);
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __syncthreads();
+    float s[4] = {};
+#pragma unroll
+    for (int j = 0; j < 10; ++j) {
+      if (j >= 8 && !half) break;
+      uint4 bb = pf_ld4<false>(&sm.kv[b][g * 8 + lane % 8][half * 256 + 32 * j + lane / 8 * 8]);
+      pf_mma(s, a[j * 2], bb.x, bb.y);
+      pf_mma(s, a[j * 2 + 1], bb.z, bb.w);
+    }
+#pragma unroll
+    for (int y = 0; y < 2; ++y)
+      *reinterpret_cast<float2*>(&sm.score[half][r + 8*y][g*8 + c*2]) = make_float2(s[y*2], s[y*2+1]);
+    __syncthreads();
+#pragma unroll
+    for (int y = 0; y < 2; ++y) {
+      const int u = w + y * 8;
+      float z = (sm.score[0][u][lane] + sm.score[1][u][lane]) * (1.f/16.f);
+      const int p = pos[min(m0 + u, m - 1)], key = lo + k + lane;
+      const bool valid = k + lane < nk && m0 + u < m && key <= p && key > p - ring;
+      if (!valid) z = -CUDART_INF_F;
+      float next = fmaxf(mx[y], q4c_warp_max(z));
+      float alpha = __expf(mx[y] - next), e = __expf(z - next);
+      denom[y] = denom[y] * alpha + q4c_warp_sum(e);
+      mx[y] = next;
+      if (!lane) sm.alpha[u] = alpha;
+      sm.prob[u][lane] = __float2bfloat16_rn(e);
+    }
+    __syncthreads();
+    const float a0 = sm.alpha[r], a1 = sm.alpha[r+8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc[j][0] *= a0; acc[j][1] *= a0;
+      acc[j][2] *= a1; acc[j][3] *= a1;
+    }
+#pragma unroll
+    for (int bk = 0; bk < 32; bk += 16) {
+      uint4 p = pf_ld4<false>(&sm.prob[lane % 16][bk + lane / 16 * 8]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        uint4 v = pf_ld4<true>(&sm.kv[b][bk + lane % 16][w * 64 + j * 16 + lane / 16 * 8]);
+        pf_mma(acc[j*2], p, v.x, v.y);
+        pf_mma(acc[j*2+1], p, v.z, v.w);
+      }
+    }
+    __syncthreads();
+  }
+  if (!lane) {
+#pragma unroll
+    for (int y = 0; y < 2; ++y) {
+      int u = w + y*8;
+      sm.inv[u] = 1.f / (denom[y] + __expf(sink[h0] - mx[y]));
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int y = 0; y < 2; ++y) {
+    const int u = r + 8*y;
+    if (m0 + u >= m) continue;
+    unsigned* dst = reinterpret_cast<unsigned*>(q) + row(u,h) * 256 + w * 32 + c;
+    const float inv = sm.inv[u];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      dst[j*4] = pf_pair(acc[j][y*2] * inv, acc[j][y*2+1] * inv);
+  }
 }
 
 extern "C" __global__ void hy41_pf_apply_gate_kernel(float* out, const float* gate, int n) {

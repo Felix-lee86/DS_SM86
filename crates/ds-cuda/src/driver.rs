@@ -221,6 +221,7 @@ type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> 
 type FnCuModuleGetFunction =
     unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
 type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
+type FnCuFuncSetAttribute = unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult;
 type FnCuLaunchKernel = unsafe extern "C" fn(
     CUfunction,
     c_uint,
@@ -275,6 +276,7 @@ struct DriverSymbols {
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
     cu_module_unload: FnCuModuleUnload,
+    cu_func_set_attribute: FnCuFuncSetAttribute,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_stream_begin_capture_v2: FnCuStreamBeginCapture,
     cu_stream_end_capture: FnCuStreamEndCapture,
@@ -410,6 +412,11 @@ impl DriverSymbols {
                 library,
                 "cuModuleUnload",
                 FnCuModuleUnload
+            ),
+            cu_func_set_attribute: load_symbol!(
+                library,
+                "cuFuncSetAttribute",
+                FnCuFuncSetAttribute
             ),
             cu_launch_kernel: load_symbol!(
                 library,
@@ -1281,6 +1288,14 @@ impl<'m, 'd> CudaFunc<'m, 'd> {
     /// 원시 함수 핸들.
     pub fn handle(&self) -> CUfunction {
         self.handle
+    }
+
+    /// `cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)` — 48 KiB 초과 동적 smem 허용.
+    pub fn set_max_dynamic_smem(&self, bytes: c_int) -> CudaResult<()> {
+        check(
+            "cuFuncSetAttribute",
+            unsafe { (self.module.driver.symbols.cu_func_set_attribute)(self.handle, 8, bytes) },
+        )
     }
 
     /// `cuLaunchKernel` — 원시 커널 인자 배열로 커널 실행.

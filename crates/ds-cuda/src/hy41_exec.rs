@@ -25,6 +25,9 @@ use std::time::Instant;
 
 const D: usize = HY41_HIDDEN_SIZE as usize;
 const ROWS: usize = 16;
+/// `hy41_pf_tc_win_kernel` 동적 smem = sizeof(PfWinSmem): kv 2×32×584 BF16 + score 2×16×34 f32
+/// + prob 16×40 BF16 + alpha/inv 32 f32.
+const PF_WIN_SMEM: u32 = 2 * 32 * 584 * 2 + 2 * 16 * 34 * 4 + 16 * 40 * 2 + 32 * 4;
 const VOCAB: usize = 120832;
 const MAX_K: usize = 64 * 256;
 /// 전문가 슬롯 예산 산정 시 kv/DFly/wide(청크) 외 지연 할당(프리필 링·cuBLAS·Graph 등) 여유
@@ -485,10 +488,18 @@ impl<'d> Kernels<'d> {
     fn pf_attention_tc(
         &self, cb: &crate::cublas_bf16::CublasBf16, q: u64, gate: u64, b: u64,
         sink: u64, kv: u64, sc: u64, staged: u64, pos: u64, sel: u64, out: u64,
-        m: usize, h: usize, ring: i32, mode: i32,
+        m: usize, h: usize, ring: i32, mode: i32, win: Option<(u64, usize, usize)>,
     ) -> Result<()> {
         let n = m * h * 256;
         self.raw(&self.cast, "dflash_f32_to_bf16_kernel", n.div_ceil(256), 1, 256, args![q, out, n as i32])?;
+        // SWA 밀집(win=(버퍼, wbase, start)): 창 [wbase, start+m)을 BF16 연속 버퍼로 한 번 변환해
+        // cp.async 2단 커널에 넘긴다(값은 기존 타일 로드의 RN 변환과 비트 동일).
+        if let Some((wb, wbase, start)) = win {
+            self.raw(
+                &self.mla, "hy41_pf_win_bf16_kernel", start + m - wbase, 1, 72,
+                args![staged, kv, wb, wbase as i32, start as i32, ring],
+            )?;
+        }
         let aq = self.splitk_ws.as_raw();
         let heads = self.splitk_ws.len() / (m * 512 * 4 * ROWS) * ROWS;
         let stream = self.st.handle() as _;
@@ -508,6 +519,21 @@ impl<'d> Kernels<'d> {
             let q0 = q + (first * 256 * 4) as u64;
             let sink0 = sink + (first * 4) as u64;
             let (gx, gy) = if sel == 0 { (m.div_ceil(16), nh) } else { (nh / 16, m) };
+            if let Some((wb, wbase, _)) = win {
+                let f = self.mla.function("hy41_pf_tc_win_kernel").map_err(err)?;
+                f.set_max_dynamic_smem(PF_WIN_SMEM as i32).map_err(err)?;
+                // SAFETY: 인자 순서는 hy41_pf_tc_win_kernel 시그니처와 같고 창 버퍼는 rows×576 BF16 이상이다.
+                // 인자 임시값은 이 문장 끝까지 살아 있다.
+                unsafe {
+                    f.launch_raw(
+                        [gx as u32, gy as u32, 1], [256, 1, 1], PF_WIN_SMEM, &self.st,
+                        args![aq, q0, sink0, wb, pos, m as i32, h as i32, nh as i32, ring, wbase as i32].as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                }
+                .map_err(|e| format!("hy41_pf_tc_win_kernel: {e}"))?;
+                continue;
+            }
             self.raw(
                 &self.mla, "hy41_pf_tc_kernel", gx, gy, 256,
                 args![aq, q0, sink0, kv, sc, staged, pos, sel, m as i32, h as i32, nh as i32, ring, mode],
@@ -972,6 +998,11 @@ fn hy41_pf_attn() -> bool {
 fn hy41_pf_attn_tc() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("HY41_PF_ATTN_TC").is_ok_and(|v| v.trim() == "0"))
+}
+/// SWA 밀집 프리필의 BF16 창 + cp.async 2단 커널. `HY41_PF_WIN=0`이면 기존 타일 로드(A/B용).
+fn hy41_pf_win() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("HY41_PF_WIN").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// FP32 KV로 기준 정합을 측정하는 Phase 1 실행기. 층별 가중치 역회전과 캐시 할당은 최초 사용 시 한 번만 한다.
@@ -2041,7 +2072,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                     original()?;
                     Some(tests::read(self, out, m * hw))
                 } else { None };
-                k.pf_attention_tc(cb, q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, sel, out, m, h, ring, mode)?;
+                // SWA(FP32 링): 창 [wbase, start+m)을 수명이 끝난 kv_a 자리에 BF16로 둔다(자리 부족 시 기존 경로).
+                let wbase = start.saturating_sub((ring.max(1) - 1) as usize);
+                let win = (ring != 0 && mode == 3 && !sparse && hy41_pf_win()
+                    && (start + m - wbase) * 576 * 2 <= wd.kv_a.len())
+                    .then_some((a, wbase, start));
+                k.pf_attention_tc(cb, q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, sel, out, m, h, ring, mode, win)?;
                 #[cfg(test)]
                 if let Some(old) = reference {
                     let (cos, max) = tests::metrics(&old, &tests::read(self, out, m * hw));
