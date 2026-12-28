@@ -2676,6 +2676,8 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     pf: Option<PrefillState<'d>>,
     /// 생성 시 스크래치(`pf_reserve`)를 예약한 프리필 청크 행 수. 실행 중 청크는 이 값을 넘지 않는다(OOM 방지).
     pf_chunk: usize,
+    /// 프리필 선행 H2D 후보 순서: 층별 히트맵 빈도 내림차순, 이어서 나머지 ID 오름차순.
+    pf_order: Vec<Vec<u16>>,
     /// `(층, 전문가)`별 미스 해석 결과 메모(`층 × 512 + id`). `part_bytes` 문자열 해시 조회 8회/전문가를
     /// 풀 시작 전 임계경로에서 제거한다. 슬라이스는 실행기 수명 동안 해제되지 않는 pack mmap을 가리킨다.
     expert_memo: Vec<Option<Expert<'static>>>,
@@ -2952,11 +2954,25 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             host_report: String::new(),
             pf: None,
             pf_chunk: rows,
+            pf_order: Vec::new(),
             expert_memo: vec![None; HY41_NUM_LAYERS * HY41_NUM_EXPERTS],
             g_moe_route: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
             g_combine: (0..HY41_NUM_LAYERS).map(|_| Vec::new()).collect(),
         };
         executor.preload_hot();
+        // 선행 H2D 후보 순서: 층별 히트맵 빈도 내림차순, 이어서 나머지 ID 오름차순(층마다 512개 전부).
+        let mut order = vec![Vec::with_capacity(HY41_NUM_EXPERTS); HY41_NUM_LAYERS];
+        for (l, i) in executor.heatmap_ranked().unwrap_or_default() {
+            if l < HY41_NUM_LAYERS && i < HY41_NUM_EXPERTS {
+                order[l].push(i as u16);
+            }
+        }
+        for ids in &mut order {
+            let mut seen = [false; HY41_NUM_EXPERTS];
+            ids.retain(|&i| !std::mem::replace(&mut seen[i as usize], true));
+            ids.extend((0..HY41_NUM_EXPERTS as u16).filter(|&i| !seen[i as usize]));
+        }
+        executor.pf_order = order;
         executor.setup_host_tiers()?;
         Ok(executor)
     }
@@ -3450,24 +3466,12 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         // 예약(pf_reserve)보다 큰 청크는 지연 할당이 안전 여유를 잠식하므로 생성 시 청크로 상한한다.
         let big = hy41_prefill_chunk().min(self.pf_chunk);
         if big > ROWS && token_ids.len() > ROWS && self.cache.tier2().is_none() {
-            let n_big = token_ids.len().div_ceil(big);
-            let mut last = (Vec::new(), Vec::new());
-            for (ci, chunk) in token_ids.chunks(big).enumerate() {
-                let c0 = ci * big;
-                let mut overrides: Vec<(usize, &[f32])> = Vec::new();
-                for &(span_start, emb) in vision_spans {
-                    let span_end = span_start + emb.len() / D;
-                    for g in span_start.max(c0)..span_end.min(c0 + chunk.len()) {
-                        let off = (g - span_start) * D;
-                        overrides.push((g - c0, &emb[off..off + D]));
-                    }
-                }
-                let r = self.forward_superchunk(chunk, &overrides, ci + 1 == n_big)?;
-                if ci + 1 == n_big {
-                    last = r;
-                }
-            }
-            return Ok(last);
+            let r = self.prefill_superchunks(token_ids, vision_spans, big);
+            // 선행 장치 버퍼는 프리필 동안만 보유한다(디코드 VRAM 여유 원복, 오류 경로 포함).
+            let rel = self.cache.release_prefetch();
+            let out = r?;
+            rel?;
+            return Ok(out);
         }
         let n_chunks = token_ids.len().div_ceil(ROWS);
         let mut last_logits = Vec::new();
@@ -3496,6 +3500,33 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         Ok((last_logits, last_hidden))
     }
+    /// 대배치 프리필: `big` 토큰 청크마다 [`Self::forward_superchunk`]. 반환은 마지막 청크 결과.
+    fn prefill_superchunks(
+        &mut self,
+        token_ids: &[u32],
+        vision_spans: &[(usize, &[f32])],
+        big: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let n_big = token_ids.len().div_ceil(big);
+        let mut last = (Vec::new(), Vec::new());
+        for (ci, chunk) in token_ids.chunks(big).enumerate() {
+            let c0 = ci * big;
+            let mut overrides: Vec<(usize, &[f32])> = Vec::new();
+            for &(span_start, emb) in vision_spans {
+                let span_end = span_start + emb.len() / D;
+                for g in span_start.max(c0)..span_end.min(c0 + chunk.len()) {
+                    let off = (g - span_start) * D;
+                    overrides.push((g - c0, &emb[off..off + D]));
+                }
+            }
+            let r = self.forward_superchunk(chunk, &overrides, ci + 1 == n_big)?;
+            if ci + 1 == n_big {
+                last = r;
+            }
+        }
+        Ok(last)
+    }
+
     /// 그룹 상태 버퍼를 `groups`개 이상으로 보장한다.
     fn ensure_prefill_state(&mut self, groups: usize) -> Result<()> {
         if self.pf.as_ref().is_some_and(|p| p.groups >= groups) {
@@ -3571,6 +3602,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             _ => Vec::new(),
         };
         let (mut t_a, mut t_moe, mut t_c) = (0f64, 0f64, 0f64);
+        let legacy_moe = std::env::var("HY41_PF_LEGACY_MOE").is_ok_and(|v| v == "1");
         for (g, &(o, m)) in spans.iter().enumerate() {
             let ov: Vec<(usize, &[f32])> = overrides
                 .iter()
@@ -3649,6 +3681,17 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                     self.exec.run_l0_dense_mlp(m)?;
                     self.pf_move(g, m, &[0], true)?;
                 }
+            }
+            if moe && !legacy_moe {
+                // 어텐션·라우터가 GPU에서 도는 동안(호스트 대기·PCIe 유휴) 이 층 비상주 전문가를 선행 H2D한다.
+                let pack = &self.pack;
+                let table = self.index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
+                let resolve = |id: usize| -> Result<Expert<'_>> {
+                    let r = table.resolve(pack, id)?;
+                    Ok(Expert { gate_up: Projection::try_from(r.gate_up)?, down: Projection::try_from(r.down)? })
+                };
+                let order = self.pf_order.get(layer).map_or(&[][..], |v| &v[..]);
+                self.cache.prefetch_layer(layer as u16, ng, order, resolve)?;
             }
             self.exec.stream().synchronize().map_err(err)?;
             if moe {
@@ -3800,7 +3843,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let wall = t_all.elapsed().as_secs_f64();
         let s = &self.cache.pf_stats;
         eprintln!(
-            "[hy41-prefill] n={n} wall={wall:.3}s tps={:.1} attn_route={t_a:.3}s moe={t_moe:.3}s combine={t_c:.3}s | 누적 hit={} bus={} ({:.2} GiB) cpu={} plan={:.3}s bus_host={:.3}s cpu={:.3}s drain={:.3}s scratch={:.1} MiB",
+            "[hy41-prefill] n={n} wall={wall:.3}s tps={:.1} attn_route={t_a:.3}s moe={t_moe:.3}s combine={t_c:.3}s | 누적 hit={} bus={} ({:.2} GiB) cpu={} plan={:.3}s bus_host={:.3}s cpu={:.3}s drain={:.3}s pre={}MiB(free {}MiB) pre_n={} ({:.2} GiB) pre_used={} pre_host={:.3}s scratch={:.1} MiB",
             n as f64 / wall,
             s.hit_experts,
             s.bus_experts,
@@ -3810,6 +3853,12 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             s.bus_ns as f64 * 1e-9,
             s.cpu_ns as f64 * 1e-9,
             s.drain_ns as f64 * 1e-9,
+            s.pre_mib,
+            s.pre_free_mib,
+            s.pre_experts,
+            s.pre_bytes as f64 / 1073741824.0,
+            s.pre_used,
+            s.pre_ns as f64 * 1e-9,
             (self.cache.prefill_bytes()
                 + self.exec.wide_bytes()
                 + self.pf.as_ref().map_or(0, |p| {
