@@ -2518,8 +2518,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 kv_b + kv + pools
             })
             .sum();
-        let dfly_meta_bytes = collect_dfly_meta(pack.manifest())?.total_bytes as usize;
-        let dfly_reserve = dfly_meta_bytes.saturating_add(64 * 1024 * 1024);
+        let dfly_arena_bytes = crate::hy41_dfly::dfly_arena_bytes_for_env(&pack)?;
+        let dfly_reserve = dfly_arena_bytes.saturating_add(64 * 1024 * 1024);
         let (free_before, _) = driver.mem_get_info().map_err(err)?;
         // 로드 후 지연 할당(프리필 버퍼·cuBLAS 작업공간·CUDA Graph·wide) 여유(`HY41_VRAM_SAFETY_MIB`).
         let safety_mib = std::env::var("HY41_VRAM_SAFETY_MIB")
@@ -4796,7 +4796,7 @@ dump('l2',sub(h,2,True))
                 ms(res),
                 ms(pool),
                 busy as f64 / pool.max(1) as f64,
-                ms(bar) / 12.0,
+                ms(bar) / crate::hy41_cpu_avx2::default_thread_count().max(1) as f64,
                 ms(wake),
                 ms(adm),
                 ms(adm_sync),
