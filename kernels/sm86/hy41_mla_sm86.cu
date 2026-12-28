@@ -250,17 +250,20 @@ __device__ __forceinline__ void row_acc_any(float* acc, float pr, const void* sr
 // q_nope·(B_k c) = (q_nope B_k)·c, Σ p B_v c = B_v(Σ p c). 576열 캐시만 유지한다.
 // SWA는 ring=512, DSA는 0. staged!=nullptr이면 연속 pos[0..M)에 해당하는 임시 캐시를 우선한다.
 // DSA는 pos<2048이면 밀집, 그 뒤에는 점수순 sel[M,512] 중 과거 511풀 + 현재 풀의 인과 구간.
+// kv_mode&16(DFly): 앵커 a=pos[0]의 직전 행 a-1 기준 — a-1<2048이면 밀집, 아니면 sel(a-1)의 511풀 +
+// [pool(a-1) 시작 .. p] 연속 꼬리(공식 "타깃 a-1행 선택 ∪ 블록 a..a+j"). 키 수 최대 2044+11=2055.
+#define HY41_DEC_KEYS 2056
 extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const float* q, const float* gate, const float* kv_b, const float* sink,
     const void* cache, const __half* scales, const void* staged, const __half* staged_scales,
     const int* pos, const int* sel, float* out, int kv_mode, int ring) {
-  __shared__ float aq[576], scores[2048], red[8];
+  __shared__ float aq[576], scores[HY41_DEC_KEYS], red[8];
   __shared__ __align__(16) float weighted[512];
   __shared__ float vpart[8][512];
-  __shared__ int slots[2048];
+  __shared__ int slots[HY41_DEC_KEYS];
   int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.y, h = blockIdx.x;
   int offset = (m * gridDim.x + h) * 256, p = pos[m];
-  bool kvb_bf16 = (kv_mode & 8) != 0;
+  bool kvb_bf16 = (kv_mode & 8) != 0, dfly = (kv_mode & 16) != 0;
   int mode = kv_mode & 7;
   const float* b = kv_b + h * 448 * 512;
   const uint16_t* b16 = reinterpret_cast<const uint16_t*>(kv_b) + h * 448 * 512;
@@ -268,8 +271,9 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     return kvb_bf16 ? __uint_as_float(uint32_t(b16[idx]) << 16) : b[idx];
   };
   q += offset;
-  bool sparse = !ring && p >= 2048;
-  int n = ring ? min(p + 1, 512) : (sparse ? 2045 + (p & 3) : p + 1);
+  bool sparse = !ring && (dfly ? pos[0] - 1 >= 2048 : p >= 2048);
+  int tail0 = dfly ? ((pos[0] - 1) & ~3) : (p & ~3);
+  int n = ring ? min(p + 1, 512) : (sparse ? 2045 + (p - tail0) : p + 1);
   for (int i = t; i < n; i += 256) {
     int k = p + 1 - n + i;
     if (sparse && i < 511 * 4) k = 4 * sel[m * 512 + i / 4] + i % 4;
@@ -694,6 +698,18 @@ extern "C" __global__ void __launch_bounds__(256, 1) hy41_gated_mla_sparse_prefi
     case 2: mla_prefill<2, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
     default: mla_prefill<3, true>(sm, q, gate, kv_b, sink, cache, scales, nullptr, sel, pos, out, M, kv_mode, 0); break;
   }
+}
+
+// DFly fuse012: grid=(ceil(n/256), rows), block=256. x[r,i] += g[r,i]*f[i] (곱·합 각각 반올림, 호스트 f32와 비트 동일).
+extern "C" __global__ void hy41_dfly_gate_add_kernel(float* x, const float* g, const float* f, int n) {
+  int i = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+  if (i < n) x[r * n + i] = __fadd_rn(x[r * n + i], __fmul_rn(g[r * n + i], f[i]));
+}
+
+// DFly logit_correction slot_scale: y[i] *= s[0] (호스트 f32 곱과 비트 동일). grid=ceil(n/256), block=256.
+extern "C" __global__ void hy41_scale_f32_kernel(float* y, const float* s, int n) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n) y[i] = __fmul_rn(y[i], s[0]);
 }
 
 // grid=ceil(n/256), block=256. n은 전체 원소 수. 공유 전문가와 L0는 limit<=0.

@@ -884,9 +884,11 @@ pub struct Hy41Exec<'w, 'd> {
     iw: DeviceBuf<'d>,
     scores: DeviceBuf<'d>,
     sel: DeviceBuf<'d>,
-    /// DFly 타깃 DSA층(`DFLY_TARGET_KV_LAYERS`)별 마지막 인덱서 선택의 그룹 행0 스냅샷 `[5][512]`
-    /// + 드래프트 행 브로드캐스트 영역 `[ROWS][512]`(`pos>=2048` sparse 드래프트의 stale `sel` 방지).
+    /// DFly 타깃 DSA층(`DFLY_TARGET_KV_LAYERS`)별 마지막 인덱서 그룹 전 행 선택 스냅샷 `[5][ROWS][512]`
+    /// + 드래프트 행 브로드캐스트 영역 `[ROWS][512]`. 드래프트는 앵커 직전 행(a-1)의 선택을 쓴다(공식 Index Share).
     dfly_sel: DeviceBuf<'d>,
+    /// 층별 스냅샷 `(그룹 행0 절대 위치, 행 수)`.
+    dfly_sel_span: std::cell::Cell<[(usize, usize); crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len()]>,
     shared: DeviceBuf<'d>,
     routed: DeviceBuf<'d>,
     router: DeviceBuf<'d>,
@@ -955,7 +957,8 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             iw: buf(16)?,
             scores: buf(cap.div_ceil(4))?,
             sel: buf(512)?,
-            dfly_sel: buf(1024)?,
+            dfly_sel: buf(512 * (crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len() + 1))?,
+            dfly_sel_span: std::cell::Cell::new([(0, 0); crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len()]),
             shared: buf(D)?,
             routed: buf(1536)?,
             router: buf(512)?,
@@ -1061,6 +1064,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             c.end = 0;
         }
         self.m = 0;
+        self.dfly_sel_span.set(Default::default());
     }
     pub(crate) fn exec_linear(
         &self,
@@ -1303,9 +1307,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 0i32
             ],
         )?;
-        // 그룹 행0은 이미 확정된 토큰(검증창 첫 행)이라 선택 블록이 모두 다음 드래프트 시작 이전이다.
+        // 그룹 전 행을 보관하고 드래프트 시 앵커 직전 행(검증창이면 마지막 수락 행)을 고른다.
         if let Some(d) = self.dfly_sel_slot(w) {
-            self.copy(self.dfly_sel.as_raw() + (d * 512 * 4) as u64, sel, 512)?;
+            self.copy(self.dfly_sel.as_raw() + (d * ROWS * 512 * 4) as u64, sel, m * 512)?;
+            let mut span = self.dfly_sel_span.get();
+            span[d] = (start, m);
+            self.dfly_sel_span.set(span);
         }
         Ok(())
     }
@@ -1959,17 +1966,34 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 .is_some_and(|x| std::ptr::eq(x, w))
         })
     }
-    /// DFly 드래프트 `k`행 sparse 선택: 타깃층 `d` 스냅샷 행을 `k`행에 브로드캐스트한 주소.
-    pub(crate) fn dfly_sel_rows(&self, d: usize, k: usize) -> Result<u64> {
-        if d >= crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len() || k > ROWS {
+    /// DFly 드래프트 `k`행 sparse 선택: 타깃층 `d`의 앵커 직전 행(`anchor_pos-1`) 선택을 `k`행에 브로드캐스트한 주소.
+    pub(crate) fn dfly_sel_rows(&self, d: usize, k: usize, anchor_pos: usize) -> Result<u64> {
+        let n = crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len();
+        if d >= n || k > ROWS {
             return Err(format!("DFly sel 범위 오류: d={d} k={k}"));
         }
-        let base = self.dfly_sel.as_raw();
-        let rows = base + (ROWS * 512 * 4) as u64;
+        let (s0, m) = self.dfly_sel_span.get()[d];
+        let row = anchor_pos
+            .checked_sub(1 + s0)
+            .filter(|&r| r < m)
+            .ok_or_else(|| format!("DFly sel 스냅샷 불일치: L{d} a={anchor_pos} span={s0}+{m}"))?;
+        let src = self.dfly_sel.as_raw() + ((d * ROWS + row) * 512 * 4) as u64;
+        let rows = self.dfly_sel.as_raw() + (n * ROWS * 512 * 4) as u64;
         for r in 0..k {
-            self.copy(rows + (r * 512 * 4) as u64, base + (d * 512 * 4) as u64, 512)?;
+            self.copy(rows + (r * 512 * 4) as u64, src, 512)?;
         }
         Ok(rows)
+    }
+    /// MLA 모듈의 이름 지정 커널(DFly 보조 원소 커널).
+    pub(crate) fn launch_mla_named(
+        &self,
+        name: &str,
+        gx: usize,
+        gy: usize,
+        block: u32,
+        p: &mut [*mut c_void],
+    ) -> Result<()> {
+        self.k.raw(&self.k.mla, name, gx, gy, block, p)
     }
     pub(crate) fn launch_id(
         &self,
@@ -4968,13 +4992,27 @@ dump('l2',sub(h,2,True))
         let gen_long = env_f("HY41_GEN_LONG", 128.0) as usize;
         let budget = (env_f("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
         const EOS: u32 = 120025;
-        let prompts = [
-            ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요.", gen),
-            ("py", "Write a Python function that returns the n-th Fibonacci number iteratively.", gen),
-            ("math", "12 × 17 + 35는 얼마인가요? 풀이 과정을 단계별로 보여 주세요.", gen),
-            ("en", "Explain in two sentences why the sky is blue.", gen),
-            ("json", "Output a JSON array of 6 user objects with fields id, name, email, age, city, active. Only JSON, no explanation.", gen_long),
+        let mut prompts: Vec<(&str, String, usize)> = vec![
+            ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요.".into(), gen),
+            ("py", "Write a Python function that returns the n-th Fibonacci number iteratively.".into(), gen),
+            ("math", "12 × 17 + 35는 얼마인가요? 풀이 과정을 단계별로 보여 주세요.".into(), gen),
+            ("en", "Explain in two sentences why the sky is blue.".into(), gen),
+            ("json", "Output a JSON array of 6 user objects with fields id, name, email, age, city, active. Only JSON, no explanation.".into(), gen_long),
         ];
+        // `HY41_DYN_LONG=문단반복수`: pos>=2048 DFly sparse 검증용 긴 문서 요약 프롬프트(~2.5K 토큰 ≈ 24).
+        let long_n = env_f("HY41_DYN_LONG", 0.0) as usize;
+        if long_n > 0 {
+            let para = "In the early morning the harbor town woke slowly. Fishermen checked their nets, bakers pulled bread from stone ovens, and children ran along the sea wall toward school. The mayor had announced a plan to rebuild the old lighthouse, which had been dark for thirty years, and opinions in the market were sharply divided between nostalgia and cost. ";
+            let mut doc = String::new();
+            for i in 0..long_n {
+                doc.push_str(&format!("Section {i}: {para}"));
+            }
+            doc.push_str("\n\nSummarize the document above in five bullet points, then list three risks of the lighthouse plan.");
+            if std::env::var("HY41_DYN_ONLY_LONG").is_ok() {
+                prompts.clear();
+            }
+            prompts.push(("long", doc, gen));
+        }
         let modes: Vec<String> = std::env::var("HY41_DYN_MODES")
             .unwrap_or_else(|_| "ar,fix:4,dyn:5:0.58".into())
             .split(',')
@@ -5009,7 +5047,7 @@ dump('l2',sub(h,2,True))
         let mut encoded = Vec::new();
         for (tag, text, g) in prompts {
             let rendered =
-                ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(text)], &[], &opts)
+                ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(&text)], &[], &opts)
                     .map_err(|e| format!("채팅 템플릿 실패: {e}"))?;
             let ids = tok.encode(&rendered).map_err(|e| format!("인코드 실패: {e}"))?;
             encoded.push((tag, ids, g));
@@ -5025,6 +5063,8 @@ dump('l2',sub(h,2,True))
             };
             // 슬롯별 보정: (conf 합, 제시 수, 실제 채택 수).
             let mut cal = [(0f64, 0u64, 0u64); 8];
+            // (누적 conf 합, 조건부 비교 수(acc>=i), 조건부 채택 수(acc>i)).
+            let mut calx = [(0f64, 0u64, 0u64); 8];
             let (mut cut_n, mut cut_conf) = (0u64, 0f64);
             let (mut m_ms, mut m_n, mut m_r, mut m_k, mut m_dm, mut m_vm) =
                 (0f64, 0usize, 0usize, 0usize, 0f64, 0f64);
@@ -5068,11 +5108,18 @@ dump('l2',sub(h,2,True))
                         while acc < n && argmax_row(&vlog, acc) == dr.drafts[acc] {
                             acc += 1;
                         }
+                        let mut cumc = 1f64;
                         for (i, &c) in dr.confidences.iter().enumerate() {
                             cal[i].0 += c as f64;
                             cal[i].1 += 1;
                             if i < acc {
                                 cal[i].2 += 1;
+                            }
+                            cumc *= c as f64;
+                            calx[i].0 += cumc;
+                            if i <= acc {
+                                calx[i].1 += 1;
+                                calx[i].2 += u64::from(i < acc);
                             }
                         }
                         if let Some(c) = dr.stop_conf {
@@ -5130,10 +5177,13 @@ dump('l2',sub(h,2,True))
                 .enumerate()
                 .filter(|(_, c)| c.1 > 0)
                 .map(|(i, c)| {
+                    let x = calx[i];
                     format!(
-                        "s{i}:n={},conf={:.3},acc={:.3}",
+                        "s{i}:n={},conf={:.3},cacc={:.3},cum_conf={:.3},acc={:.3}",
                         c.1,
                         c.0 / c.1 as f64,
+                        x.2 as f64 / x.1.max(1) as f64,
+                        x.0 / c.1 as f64,
                         c.2 as f64 / c.1 as f64
                     )
                 })

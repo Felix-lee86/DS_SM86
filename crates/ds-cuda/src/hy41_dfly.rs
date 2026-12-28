@@ -51,6 +51,35 @@ fn parse_f32(raw: &[u8]) -> Vec<f32> {
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect()
 }
+/// `HY41_DFLY_DUMP=<dir>`: 처음 `HY41_DFLY_DUMP_N`(기본 2)회 드래프트의 입력·중간·출력을 덤프(골든 대조용).
+static DUMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn dump_dir() -> Option<String> {
+    let dir = std::env::var("HY41_DFLY_DUMP").ok()?;
+    let n = std::env::var("HY41_DFLY_DUMP_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2usize);
+    let i = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (i < n).then(|| format!("{dir}/r{i}"))
+}
+fn dump_dev(
+    driver: &CudaDriver,
+    st: &CudaStream<'_>,
+    pre: &Option<String>,
+    tag: &str,
+    ptr: u64,
+    bytes: usize,
+) -> Result<()> {
+    let Some(pre) = pre else { return Ok(()) };
+    let mut raw = vec![0u8; bytes];
+    driver.memcpy_d2h_async_at(&mut raw, ptr, st).map_err(err)?;
+    st.synchronize().map_err(err)?;
+    std::fs::write(format!("{pre}_{tag}.bin"), raw).map_err(err)
+}
+fn dump_host(pre: &Option<String>, tag: &str, raw: &[u8]) -> Result<()> {
+    let Some(pre) = pre else { return Ok(()) };
+    std::fs::write(format!("{pre}_{tag}.bin"), raw).map_err(err)
+}
 macro_rules! kargs {
     ($($x:expr),* $(,)?) => {
         &mut [$( &$x as *const _ as *mut c_void ),*]
@@ -102,8 +131,6 @@ pub struct DflyFusion {
     enorm: Hy41ExactParam,
     hnorm: Hy41ExactParam,
     eh_proj: Hy41ExactParam,
-    /// `gate`, `gate1`, `gate2`를 호스트 FP32로 변환해 보관.
-    gates: [Vec<f32>; 3],
 }
 
 pub struct DflyCorrection {
@@ -113,7 +140,6 @@ pub struct DflyCorrection {
     up_proj: Hy41ExactParam,
     down_proj: Hy41ExactParam,
     out_proj: Hy41ExactParam,
-    slot_scale: Vec<f32>,
     conf_w: Vec<f32>,
     conf_b: f32,
 }
@@ -121,13 +147,13 @@ pub struct DflyCorrection {
 #[derive(Debug, Clone)]
 pub struct DflyDraft {
     pub drafts: Vec<u32>,
-    /// 채택된 드래프트 슬롯별 `sigmoid(confidence_head(cat(h, low)))`.
+    /// 채택된 드래프트 슬롯별 `sigmoid(confidence_head(cat(h, low)))` = 앞 슬롯 수락 조건부 수락률 추정.
     pub confidences: Vec<f32>,
-    /// 동적 K로 절단됐다면 절단 슬롯의 confidence(`< floor`).
+    /// 동적 K로 절단됐다면 절단 슬롯까지의 누적 수락률 `Π conf`(`< floor`).
     pub stop_conf: Option<f32>,
 }
 
-/// 동적 K `auto` 기본 floor(CPU 오프로드 비중이 큰 4.0bpw 기준).
+/// 동적 K `auto` 기본 floor: 누적 수락률 `Π conf` 하한(CPU 오프로드 비중이 큰 4.0bpw 기준).
 pub const DFLY_FLOOR_AUTO: f32 = 0.58;
 /// 동적 K 기본 최대 슬롯 수.
 pub const DFLY_DEFAULT_MAX_K: usize = 5;
@@ -163,6 +189,10 @@ pub struct Hy41Dfly<'d> {
     scratch_bytes: usize,
     // GPU 작업 버퍼
     sinks: DeviceBuf<'d>,
+    /// fuse012 `gate/gate1/gate2` FP32 `[3,D]`.
+    gates: DeviceBuf<'d>,
+    /// logit_correction `slot_scale` FP32 `[7]`.
+    slot_scale: DeviceBuf<'d>,
     stages: Vec<DeviceBuf<'d>>,
     /// 타깃층 KV가 INT8(`kv_mode=0`)일 때 스테이지 FP16 블록 스케일 `[행,18]`.
     stage_scales: Vec<DeviceBuf<'d>>,
@@ -341,8 +371,8 @@ impl<'d> Hy41Dfly<'d> {
             enorm: get("model.dfly_layers.mtp_fusion.enorm.weight")?,
             hnorm: get("model.dfly_layers.mtp_fusion.hnorm.weight")?,
             eh_proj: get("model.dfly_layers.mtp_fusion.eh_proj.weight")?,
-            gates: [gate0, gate1, gate2],
         };
+        let gates_host: Vec<f32> = [gate0, gate1, gate2].concat();
         let slot_scale = read_host("model.dfly_layers.logit_correction.slot_scale")?;
         if slot_scale.len() != 7 {
             return Err(format!("Hy41 DFly slot_scale 길이 오류 {}", slot_scale.len()));
@@ -363,7 +393,6 @@ impl<'d> Hy41Dfly<'d> {
             up_proj: get("model.dfly_layers.logit_correction.up_proj.weight")?,
             down_proj: get("model.dfly_layers.logit_correction.down_proj.weight")?,
             out_proj: get("model.dfly_layers.logit_correction.out_proj.weight")?,
-            slot_scale,
             conf_w,
             conf_b: conf_b_vec[0],
         };
@@ -381,6 +410,12 @@ impl<'d> Hy41Dfly<'d> {
         let sinks = alloc(sinks_host.len() * 4)?;
         sinks
             .copy_from_host(f32_bytes(&sinks_host), stream)
+            .map_err(err)?;
+        let gates = alloc(gates_host.len() * 4)?;
+        gates.copy_from_host(f32_bytes(&gates_host), stream).map_err(err)?;
+        let slot_scale_dev = alloc(slot_scale.len() * 4)?;
+        slot_scale_dev
+            .copy_from_host(f32_bytes(&slot_scale), stream)
             .map_err(err)?;
         let mut stages = Vec::with_capacity(DFLY_LAYERS);
         let mut stage_scales = Vec::with_capacity(DFLY_LAYERS);
@@ -425,6 +460,8 @@ impl<'d> Hy41Dfly<'d> {
             arena_bytes: off,
             scratch_bytes,
             sinks,
+            gates,
+            slot_scale: slot_scale_dev,
             stages,
             stage_scales,
             h,
@@ -491,7 +528,7 @@ impl<'d> Hy41Dfly<'d> {
         self.draft_dynamic(exec, core, anchor, target_hidden, start, k, 0.0)
     }
 
-    /// 동적 K 드래프트: 슬롯 `i`의 `confidence < floor`가 나오는 순간 그 슬롯부터 버린다.
+    /// 동적 K 드래프트: 누적 수락률 `Π_{j<=i} conf_j < floor`가 되는 슬롯 `i`부터 버린다.
     /// 반환 `drafts.len()`이 실제 `k`(`0..=max_k`). `floor<=0`이면 고정 `max_k`.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_dynamic(
@@ -530,6 +567,9 @@ impl<'d> Hy41Dfly<'d> {
                 &mut blocks_host[r * D..(r + 1) * D],
             )?;
         }
+        let dump = dump_dir();
+        dump_host(&dump, "x0", f32_bytes(&blocks_host))?;
+        dump_host(&dump, "th", f32_bytes(target_hidden))?;
         let h_ptr = self.h.as_raw();
         self.h
             .copy_from_host(f32_bytes(&blocks_host), st)
@@ -550,33 +590,15 @@ impl<'d> Hy41Dfly<'d> {
             D,
         )?;
         exec.exact_proj(&self.fusion.eh_proj, cat_ptr, tmp_ptr, 1, D, CORR_DIM)?;
-        let nr = k.min(3);
-        let mut blocks_raw = vec![0u8; nr * D * 4];
-        let mut fused_raw = vec![0u8; D * 4];
-        driver
-            .memcpy_d2h_async_at(&mut blocks_raw, h_ptr, st)
-            .map_err(err)?;
-        driver
-            .memcpy_d2h_async_at(&mut fused_raw, tmp_ptr, st)
-            .map_err(err)?;
-        st.synchronize().map_err(err)?;
-        let fused_host = parse_f32(&fused_raw);
-        for r in 0..nr {
-            let row = &mut blocks_host[r * D..(r + 1) * D];
-            let gate = &self.fusion.gates[r];
-            for i in 0..D {
-                row[i] += gate[i] * fused_host[i];
-            }
-        }
-        for r in 0..nr {
-            driver
-                .memcpy_h2d_async_at(
-                    h_ptr + (r * D * 4) as u64,
-                    f32_bytes(&blocks_host[r * D..(r + 1) * D]),
-                    st,
-                )
-                .map_err(err)?;
-        }
+        // slot r<3: h[r] += gate_r ⊙ fused (곱·합 각각 반올림 = 기존 호스트 f32 경로와 비트 동일, 왕복 0회).
+        let gates_ptr = self.gates.as_raw();
+        exec.launch_mla_named(
+            "hy41_dfly_gate_add_kernel",
+            D.div_ceil(256),
+            k.min(3),
+            256,
+            kargs![h_ptr, gates_ptr, tmp_ptr, D as i32],
+        )?;
 
         // 2) 5층 Dense Gated-MLA + Dense SwiGLU.
         let a1024_ptr = self.a1024.as_raw();
@@ -589,8 +611,8 @@ impl<'d> Hy41Dfly<'d> {
         let mlp_g_ptr = self.mlp_g.as_raw();
         let mlp_u_ptr = self.mlp_u.as_raw();
         let pos_ptr = exec.pos_ptr_at(start);
-        // `pos>=2048` sparse 드래프트는 타깃층 자신의 최근 인덱서 선택(스냅샷)을 쓴다(타층·구창 stale 방지).
-        let sparse = start + k > 2048;
+        // 공식 Index Share: 앵커 직전 행(a-1)이 `>=2048`이면 그 행의 타깃층 선택 + 블록 인과 꼬리(커널 kv_mode&16).
+        let sparse = start > 2048;
         let n_act = k * DFLY_INTER;
         for d in 0..DFLY_LAYERS {
             let lw = &self.layers[d];
@@ -599,25 +621,15 @@ impl<'d> Hy41Dfly<'d> {
             exec.norm_out(&lw.q_a_layernorm, a1024_ptr, a1024_ptr, k, 1024)?;
             exec.exact_proj(&lw.q_b_proj, a1024_ptr, q_ptr, k, 8192, 1024)?;
             exec.exact_proj(&lw.kv_a_proj_with_mqa, tmp_ptr, kv_a_ptr, k, 576, D)?;
-            for r in 0..k as u64 {
-                driver
-                    .memcpy_dtod_async_at(
-                        latent_ptr + r * 512 * 4,
-                        kv_a_ptr + r * 576 * 4,
-                        512 * 4,
-                        st,
-                    )
-                    .map_err(err)?;
-                driver
-                    .memcpy_dtod_async_at(
-                        pe_ptr + r * 64 * 4,
-                        kv_a_ptr + (r * 576 + 512) * 4,
-                        64 * 4,
-                        st,
-                    )
-                    .map_err(err)?;
-            }
-            exec.norm_out(&lw.kv_a_layernorm, latent_ptr, latent_ptr, k, 512)?;
+            // kv_a[k,576] → latent(RMSNorm, BF16 가중치)+pe: 행별 memcpy 2회+norm과 비트 동일(1커널).
+            let kv_ln = lw.kv_a_layernorm.ptr;
+            exec.launch_mla_named(
+                "hy41_kv_split_norm_kernel",
+                k,
+                1,
+                256,
+                kargs![kv_a_ptr, kv_ln, latent_ptr, pe_ptr, 1i32, 1e-5f32],
+            )?;
             exec.exact_proj(&lw.linear_gate, tmp_ptr, gate_ptr, k, 8192, D)?;
             exec.rope_at(q_ptr, pe_ptr, start, k, 32, 256, ROPE_THETA)?;
             let stage_ptr = self.stages[d].as_raw();
@@ -635,7 +647,14 @@ impl<'d> Hy41Dfly<'d> {
             } else {
                 0u64
             };
-            let kv_mode = mode | 8;
+            let kv_mode = mode | 8 | 16;
+            if dump.is_some() {
+                let esz = if mode == 0 { 1 } else { 4 };
+                dump_dev(driver, st, &dump, &format!("kv{d}"), cache_ptr, start * 576 * esz)?;
+                if mode == 0 {
+                    dump_dev(driver, st, &dump, &format!("kvs{d}"), cache_sc, start * 18 * 2)?;
+                }
+            }
             exec.launch_id(
                 Hy41MlaKvAppendI8,
                 18,
@@ -644,7 +663,7 @@ impl<'d> Hy41Dfly<'d> {
                 kargs![latent_ptr, pe_ptr, pos_ptr, stage_ptr, stage_sc, mode, -1i32],
             )?;
             let sink_ptr = self.sinks.as_raw() + (d * 32 * 4) as u64;
-            let sel_ptr = if sparse { exec.dfly_sel_rows(d, k)? } else { 0u64 };
+            let sel_ptr = if sparse { exec.dfly_sel_rows(d, k, start)? } else { 0u64 };
             exec.launch_id(
                 Hy41GatedMlaDecode,
                 32,
@@ -681,20 +700,18 @@ impl<'d> Hy41Dfly<'d> {
             )?;
             exec.exact_proj(&lw.mlp_down_proj, mlp_g_ptr, tmp_ptr, k, D, DFLY_INTER)?;
             self.add_inplace(exec, h_ptr, tmp_ptr, k * D)?;
+            dump_dev(driver, st, &dump, &format!("h{d}"), h_ptr, k * D * 4)?;
         }
 
         // 3) 최종 정규화 + 타깃 lm_head 기저 로짓.
         let hf_ptr = self.hf.as_raw();
         exec.norm_out(&self.final_norm, h_ptr, hf_ptr, k, D)?;
         exec.any_linear(&core.lm_head, hf_ptr, self.base_logits.as_raw(), k, VOCAB, D)?;
-        let mut hf_raw = vec![0u8; k * D * 4];
-        driver
-            .memcpy_d2h_async_at(&mut hf_raw, hf_ptr, st)
-            .map_err(err)?;
-        st.synchronize().map_err(err)?;
-        let hf_host = parse_f32(&hf_raw);
+        dump_dev(driver, st, &dump, "base", self.base_logits.as_raw(), k * VOCAB * 4)?;
 
-        // 4) logit_correction + 순차 K토큰 드래프트.
+        // 4) logit_correction + 순차 K토큰 드래프트. 슬롯당 호스트 대기 1회(low·id 일괄 D2H).
+        // confidence는 슬롯별 "앞 슬롯 수락 조건부" 수락률(AngelSpec teacher-forced Σmin(p,q))이므로
+        // 동적 K는 누적곱 Π conf 로 절단한다(Strata DflyConfidenceGate와 동일 정의).
         let mut ec_host = vec![0f32; D];
         core.host_tables().read_row_f32(
             "model.embed_tokens.weight",
@@ -711,9 +728,13 @@ impl<'d> Hy41Dfly<'d> {
         let delta_ptr = self.delta_logits.as_raw();
         let base_ptr = self.base_logits.as_raw();
         let id_ptr = self.id_buf.as_raw();
+        let mut hf_host: Vec<f32> = Vec::new();
+        let mut dump_ec: Vec<f32> = Vec::new();
+        let mut dump_low: Vec<f32> = Vec::new();
         let mut drafts = Vec::with_capacity(k);
         let mut confidences = Vec::with_capacity(k);
         let mut stop_conf = None;
+        let mut cum = 1f32;
         for step in 0..k {
             let h_row_ptr = hf_ptr + (step * D * 4) as u64;
             exec.norm_out(&self.corr.hidden_norm, h_row_ptr, cat_ptr, 1, D)?;
@@ -741,34 +762,15 @@ impl<'d> Hy41Dfly<'d> {
                 CORR_RANK,
                 D,
             )?;
-            let mut low_raw = vec![0u8; CORR_RANK * 4];
-            driver
-                .memcpy_d2h_async_at(&mut low_raw, low_ptr, st)
-                .map_err(err)?;
-            st.synchronize().map_err(err)?;
-            let mut low_vals = parse_f32(&low_raw);
-            let scale = self.corr.slot_scale[step];
-            for v in &mut low_vals {
-                *v *= scale;
-            }
-            // confidence_head(cat(h[step], low)) 통계(정확도 검증용).
-            let hrow = &hf_host[step * D..(step + 1) * D];
-            let mut dot = self.corr.conf_b;
-            for i in 0..D {
-                dot += self.corr.conf_w[i] * hrow[i];
-            }
-            for i in 0..CORR_RANK {
-                dot += self.corr.conf_w[D + i] * low_vals[i];
-            }
-            let conf = 1.0 / (1.0 + (-dot).exp());
-            if floor > 0.0 && conf < floor {
-                stop_conf = Some(conf);
-                break;
-            }
-            confidences.push(conf);
-            self.low
-                .copy_from_host(f32_bytes(&low_vals), st)
-                .map_err(err)?;
+            // low *= slot_scale[step] (호스트 f32 곱과 비트 동일).
+            let scale_ptr = self.slot_scale.as_raw() + (step * 4) as u64;
+            exec.launch_mla_named(
+                "hy41_scale_f32_kernel",
+                CORR_RANK.div_ceil(256),
+                1,
+                256,
+                kargs![low_ptr, scale_ptr, CORR_RANK as i32],
+            )?;
             exec.exact_proj(
                 &self.corr.out_proj,
                 low_ptr,
@@ -799,11 +801,44 @@ impl<'d> Hy41Dfly<'d> {
                 st,
                 kargs![base_row, ld, vocab, id_ptr, rows],
             )?;
+            if step == 0 {
+                let mut hf_raw = vec![0u8; k * D * 4];
+                driver
+                    .memcpy_d2h_async_at(&mut hf_raw, hf_ptr, st)
+                    .map_err(err)?;
+                dump_host(&dump, "hf", &hf_raw)?;
+                hf_host = parse_f32(&hf_raw);
+            }
+            let mut low_raw = vec![0u8; CORR_RANK * 4];
             let mut id_raw = [0u8; 4];
+            driver
+                .memcpy_d2h_async_at(&mut low_raw, low_ptr, st)
+                .map_err(err)?;
             driver
                 .memcpy_d2h_async_at(&mut id_raw, id_ptr, st)
                 .map_err(err)?;
             st.synchronize().map_err(err)?;
+            let low_vals = parse_f32(&low_raw);
+            if dump.is_some() {
+                dump_ec.extend_from_slice(&ec_host);
+                dump_low.extend_from_slice(&low_vals);
+            }
+            // confidence_head(cat(h[step], low)).
+            let hrow = &hf_host[step * D..(step + 1) * D];
+            let mut dot = self.corr.conf_b;
+            for i in 0..D {
+                dot += self.corr.conf_w[i] * hrow[i];
+            }
+            for i in 0..CORR_RANK {
+                dot += self.corr.conf_w[D + i] * low_vals[i];
+            }
+            let conf = 1.0 / (1.0 + (-dot).exp());
+            cum *= conf;
+            if floor > 0.0 && cum < floor {
+                stop_conf = Some(cum);
+                break;
+            }
+            confidences.push(conf);
             let tok = u32::from_le_bytes(id_raw);
             drafts.push(tok);
             if step + 1 < k {
@@ -816,6 +851,16 @@ impl<'d> Hy41Dfly<'d> {
                     .copy_from_host(f32_bytes(&ec_host), st)
                     .map_err(err)?;
             }
+        }
+        if dump.is_some() {
+            let meta = format!(
+                "anchor={anchor} start={start} k={k} sparse={} drafts={drafts:?} conf={confidences:?}\n",
+                start + k > 2048
+            );
+            dump_host(&dump, "meta", meta.as_bytes())?;
+            dump_host(&dump, "ec", f32_bytes(&dump_ec))?;
+            dump_host(&dump, "low", f32_bytes(&dump_low))?;
+            dump_host(&dump, "conf", f32_bytes(&confidences))?;
         }
         Ok(DflyDraft {
             drafts,

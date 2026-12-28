@@ -1,27 +1,27 @@
-# HANDOFF — Hy4.1-flash SM86 & Qwen4 최적화 (2026-12-28 09:47 KST)
+# HANDOFF — Hy4.1-flash SM86 & Qwen4 최적화 (2026-12-28 11:35 KST)
 
 ## 1. 현재 상태
 - **완료(로컬 `feat/hy41-flash`, 0 warn / 0 spill / 0 LDL·STL / workspace 566/566 PASS, GPU0 `1 MiB` 클린):**
-  - **Hy4.1 `[H4-S11-VRAM]`(이번 커밋 — 무손실 VRAM +701슬롯 + P1 버그 3건 + 워커 스핀 3ms):**
-    - DP 8티어(`HY41_EXACT_TIERS=8`, 패딩 낭비 `14.5%→2.0%`, `+~465슬롯`) + `kv_b` packed 사본 코어 VRAM 제외(`-481.8 MiB`, `+125슬롯`) + 청크 인지 예약(`HY41_VRAM_SAFETY_MIB=576`, `+~110슬롯`) → **슬롯 `3,578 → 4,279 (+19.6%)`**, 8K+chunk2048 최소 free `579 MiB` PASS.
-    - `HY41_POOL_SPIN_US=3000`: 층 사이 워커 `park/condvar` 순차 기상 제거(`wake 0.39→0.02ms`, `barrier 2.83→1.69ms`, `pool 33.7→27.3ms`).
-    - P1 치명 버그 3건 수정: `PromoteFetcher` 실패 시 반납·inflight 해제, `DFly pos≥2048` sparse `sel` 스냅샷, `gpu_runtime` 경계 `k` 클램프+AR 폴백.
-    - **실측 (4.0 bpw 무손실 `r=16`, `Q5 auto`, `thr=4`, `BUS=0.2`):**
-      - 4프롬프트 `δ=0.02`: `18.54 → 20.72 t/s` (`53.95 → 48.27 ms`, +11.8%); 5프롬프트 AR **`21.03 t/s`** (`47.55 ms`, 3060×2대 Basalt `22.1` 근접).
-      - `δ=0` 완전 순수: `15.56 → 16.86 t/s` (**출력 MD5 100% 바이트 동일 `920cc53e`**), `golden AR diff=0/483328` PASS.
-      - 보너스 `r=4 K=2`: `42.88 → 47.56 tok/s` (`r=4 AR` `37.94 t/s`).
-    - 미해결 단서: `pool 27.3 ms` 중 스레드당 `busy 11.4 ms` → 잔여 `~14 ms` 꼬리 불균형/선점(상시 백그라운드 부하 ~1.5코어 확인됨) 계측 필요.
-- **진행 중:** `[H4-S12-PFMOE]` (Opus 5.5 high, detached) — P0 무손실 프리필 MoE `12.6~50배` 재독 제거 + 8K DSA `kv_b` 공유 & 인덱서 wide TC.
+  - **Hy4.1 `[H4-DFLY-FIX]`(이번 커밋 — DFly2.1 공식 골든 27/27 일치 + 결함 2건 수정 + sync 축소):**
+    - Tencent/AngelSpec 공식 리포 + Python FP32 참조 골든 6라운드 대조: `hf cos≥0.99997`, `low cos 1.0`, `conf 오차 <1e-6`, `top1 27/27` 일치 → 드래프터 수식·수락률 자체 정상(`cacc s0..s3 0.76/0.71/0.73/0.79`, `fix:4 tok/rnd 2.95`).
+    - 결함① 수정: `dyn K`를 공식 정의대로 누적곱 `Π conf < floor` 절단으로 교체(`r=4 dyn`: `tok/rnd +11%`, `40.5→43.5 t/s`).
+    - 결함② 수정: `pos≥2048` Index Share `sel(a-1) 511풀 + [pool(a-1)..p]` 연속 꼬리 복원 → **2.5K 롱 프롬프트 `fix:2 2.25→2.52 (+12%)`, `fix:4 2.86→3.15 (+10%)`, `ar_prefix 64/64`**.
+    - sync `2+2k → k`회 정리(비트 동일): `r=4 fix:2` **`46.93 → 48.17 tok/s`**. `ar_prefix` 분기는 손실형 CPU Q5 티어(89% lossy) 원인으로 확정(`FAST_FMT=off`에서 `fix:2` 5/5 100% 일치).
+  - **1차 진단·설계 완료(`[H4-DIAG]`, `[H4-DMA-PLAN]`, `[DSPINE-SURVEY]`):**
+    - 무손실 프리필 8K `moe 54.87s(off) / 76.77s(q5)` 진짜 범인 확정: `pf_pass` 12.6× 가중치·연산 재독 + `H2D` `compute stream` 직렬화(`bus_host 3.51 GB/s`) + `q5` 프리필 CPU 강제 고정(`cpu 75.65s`).
+    - Zero-Copy `MAP_PRIVATE RW` 피닝 68 GiB `rc=0` / `11.5 GB/s` 실측(단 82s + 68 GiB 고정 → 프리필은 `copy_st` 분리+grouped MoE로 82s 없이 11.45 GB/s 포화 우선).
+    - `tencent/dspine`: `Qwen4-35B-A3B-DSpine2-b8`(561M) 공개 가중치 100% 호환(장문 2K+ 붕괴 해소, MAL +35%); Hy4.1은 아키텍처 불일치로 가중치 불가(무손실 rejection·융합 패턴만 차용).
+- **진행 중:** `[H4-S13-PFMOE]` (`codex/gpt-6.3-astra high`, detached) — 무손실 프리필 `bus_host 3.51 → 11+ GB/s` (`pf_pass` grouped MoE + `copy_st` DMA 겹침 + 영속 복사 풀 + `q5` 해제 → 무손실 2K/8K `250~400+ t/s`).
 
 ## 2. 확정된 결정
-- **무손실(`r=16`) 성능 최우선.** 문제 발생 시 줄기 시작점부터 앞뒤를 확인해 틀어진 지점만 정밀 수정(과도한 갈아엎기 금지).
+- **커널 분기·실행 원칙:** 포맷 디코드 공용 유지, 모델별 구조는 전용 분리; 수평(독립 갈래 병렬) + 수직(0 spill 1틀 융합); 물리 한계 vs 구조 문제 1차 실측 구분; 무손실(`r=16`) 최우선.
 - `/projects/DS_SM86`, GPU1(`dolsoe-gpu1`), 로컬 `16이면` 절대 무접촉.
 
 ## 3. 실패한 시도 (재시도 금지)
-- Hy4.1: SVD, Q2~Q4 CPU 재양자화, `cuMemHostRegister` READ_ONLY(801), LFU, `HY41_PROTECT_LRU=1`, `HY41_PROMOTE_DURING_DECODE=0`, `A2/A0`, MLA 3커널 분할, `plain8_gemv_partial` 8레인 셔플, `HY41_PLAIN8_MMA=1`, MLA `launch_bounds(256,2)`, `MemAvailable` 기준 Q5 98% 가드(`majflt 742/tok`), 플랫 VRAM safety 320 MiB(종료 free `0.05 GiB` 위험).
+- Hy4.1: SVD, Q2~Q4 CPU 재양자화, `PROT_READ+READ_ONLY` 피닝(801), LFU, `HY41_PROTECT_LRU=1`, `HY41_PROMOTE_DURING_DECODE=0`, `A2/A0`, MLA 3커널 분할, `plain8_gemv_partial` 8레인 셔플, `HY41_PLAIN8_MMA=1`, MLA `launch_bounds(256,2)`, `MemAvailable` 98% 가드, 플랫 VRAM safety 320 MiB.
 - Qwen4: side-stream 직렬화, `b64→b16x`, 2CTA/SM.
 
 ## 4. 다음 할 일
-1. **`[H4-S12-PFMOE]` (실행 중, Opus 5.5):** P0 프리필 MoE `pf_pass` 16행 그룹 루프(12.6~50배 재독) → 전문가별 청크 전역 그룹 TC GEMM + 8K DSA `kv_b` 공유 & 인덱서 wide TC (`무손실 126 → 250~400+ t/s`).
-2. **무손실 디코드 `pool 27.3 ms` vs `busy 11.4 ms` (`14 ms` 꼬리) 1차 계측·해소:** 스레드별 종료시각 max-min 계측 → 백그라운드 부하/스레드 수/stage2 불균형 핀포인트 타격(`21.0 → 26~30+ t/s` 무손실 AR).
-3. **실서빙(`ds-server`) 기본값 정리** + 대표님 결정(프리셋 / 290W 파워캡 / 2.4bpw Modal).
+1. **`[H4-S13-PFMOE]` (실행 중, Codex GPT-6.3 Astra):** 무손실 프리필 grouped MoE + `copy_st` DMA 겹침 + `q5` 해제(`116~126 → 250~400+ t/s`).
+2. **`[H4-S14-FUSE]` (직후 투입):** Hy4.1 전용 GPU 수평(어텐션 4갈래·MoE 3갈래 multi-stream) + 수직(4개 틀 융합, -378커널) → 무손실 AR **`21.0 → 24~27+ t/s`** (3060×2대 Basalt `22.1` 순수 AR로 추월).
+3. **8K `attn_route` (`MLA sparse 367ms` + `idx_score_select 161ms`) 타격** + **`Qwen4 DSpine2` SM86 손익분기 실측**.
