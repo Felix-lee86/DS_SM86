@@ -18,10 +18,10 @@ use ds_core::fitq2_pack::{Fitq2Pack, Fitq2Storage, FQ2_CODE_PLAIN8};
 use crate::cubin_registry::embedded_cubin;
 use crate::cubin_registry::KernelId::{Hy41GatedMlaDecode, Hy41MlaKvAppendI8, Hy41SwigluClamped};
 use crate::driver::{CudaDriver, CudaModule, CudaStream, DeviceBuf};
-use crate::fitq2_weights::Fitq2ProjBinding;
-use crate::hy41_exec::Hy41Exec;
+use crate::fitq2_weights::{plan_gpu_slabs, Fitq2GpuArena, Fitq2ProjBinding};
+use crate::hy41_exec::{unpack_kv, Hy41Exec};
 use crate::hy41_weights::{
-    Hy41CoreWeights, Hy41ExactDtype, Hy41ExactParam, Hy41Linear, HY41_HIDDEN_SIZE,
+    host_linear, linear, Hy41CoreWeights, Hy41ExactDtype, Hy41ExactParam, Hy41Linear, HY41_HIDDEN_SIZE,
 };
 use crate::ops_ref::bf16_to_f32;
 
@@ -221,6 +221,19 @@ struct DflyArenaEntry {
     nbytes: usize,
 }
 
+// packed 투영은 기존 GPU 슬랩을 사용한다. kv_b만 MLA용 BF16으로 한 번 복원한다.
+fn packed_names(pack: &Fitq2Pack, names: &[String]) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for name in names {
+        if name.ends_with(".kv_b_proj.weight") { continue; }
+        if let Some(Fitq2Storage::Packed { sign_in, .. }) = pack.tensor(name).map(|r| &r.storage) {
+            keys.insert(name.clone());
+            keys.extend(sign_in.iter().cloned());
+        }
+    }
+    keys
+}
+
 struct DflyArenaPlan {
     entries: Vec<DflyArenaEntry>,
     total: usize,
@@ -239,6 +252,8 @@ fn plan_dfly_arena(
             .ok_or_else(|| format!("Hy41 DFly 텐서 메타 누락: {name}"))?;
         match &meta.storage {
             Fitq2Storage::Exact { dtype } if dtype == "BF16" => {}
+            Fitq2Storage::Packed { .. } if !name.ends_with(".kv_b_proj.weight") => continue,
+            Fitq2Storage::Packed { .. } => {}
             other => {
                 return Err(format!(
                     "Hy41 DFly {name}: exact BF16 필요(실제 {other:?})"
@@ -302,7 +317,11 @@ fn plan_dfly_arena(
 /// `HY41_DFLY_FMT`에 따른 DFly 아레나 예약 바이트(기동 전 Hot 슬롯 예산 산정용).
 pub fn dfly_arena_bytes_for_env(pack: &Fitq2Pack) -> Result<usize> {
     let fmt = dfly_weight_fmt_from_env()?;
-    Ok(plan_dfly_arena(pack, &dfly_tensor_names(), fmt)?.total)
+    let names = dfly_tensor_names();
+    let keys = packed_names(pack, &names);
+    let packed: usize = plan_gpu_slabs(pack, |name, _| keys.contains(name))?
+        .iter().map(|s| s.total_bytes as usize).sum();
+    Ok(plan_dfly_arena(pack, &names, fmt)?.total + packed)
 }
 
 fn bf16_bytes_to_f32(b: &[u8]) -> f32 {
@@ -372,7 +391,7 @@ fn quantize_plain8_bf16(data: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec
 #[derive(Clone)]
 enum DflyProj {
     Exact(Hy41ExactParam),
-    Plain8(Hy41Linear),
+    Quantized(Hy41Linear),
 }
 
 impl DflyProj {
@@ -387,7 +406,7 @@ impl DflyProj {
     ) -> Result<()> {
         match self {
             DflyProj::Exact(p) => exec.exact_proj(p, x, y, m, n, k),
-            DflyProj::Plain8(l) => exec.any_linear(l, x, y, m, n, k),
+            DflyProj::Quantized(l) => exec.any_linear(l, x, y, m, n, k),
         }
     }
 }
@@ -397,7 +416,7 @@ pub struct DflyLayerWeights {
     q_a_proj: DflyProj,
     q_a_layernorm: Hy41ExactParam,
     q_b_proj: DflyProj,
-    kv_a_proj_with_mqa: Hy41ExactParam,
+    kv_a_proj_with_mqa: DflyProj,
     kv_a_layernorm: Hy41ExactParam,
     kv_b_proj: Hy41ExactParam,
     linear_gate: DflyProj,
@@ -461,6 +480,7 @@ pub fn dfly_max_k_from_env() -> usize {
 pub struct Hy41Dfly<'d> {
     driver: &'d CudaDriver,
     _arena: DeviceBuf<'d>,
+    _packed: Option<Fitq2GpuArena<'d>>,
     layers: Vec<DflyLayerWeights>,
     fusion: DflyFusion,
     corr: DflyCorrection,
@@ -510,10 +530,23 @@ impl<'d> Hy41Dfly<'d> {
         // 1) BF16 exact + (plain8 토글 시) 대형 선형 온더플라이 양자화 아레나 계획(256B 정렬).
         let plan = plan_dfly_arena(pack, &names, fmt)?;
         let arena = driver.mem_alloc(plan.total).map_err(err)?;
+        let keys = packed_names(pack, &names);
+        let packed = if keys.is_empty() {
+            None
+        } else {
+            Some(Fitq2GpuArena::load_on_current_ctx(driver, pack, |n, _| keys.contains(n))?)
+        };
+        let arena_bytes = plan.total + packed.as_ref().map_or(0, |p| p.total_vram_bytes() as usize);
         let t_conv = std::time::Instant::now();
         let mut payloads: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(plan.entries.len());
         for e in &plan.entries {
-            if e.srow_off.is_some() {
+            if matches!(pack.tensor(&e.name).map(|r| &r.storage), Some(Fitq2Storage::Packed { .. })) {
+                let w = host_linear(pack, &e.name)?;
+                let kv = unpack_kv(pack, &w, 32)?;
+                let data: Vec<u8> = kv.into_iter()
+                    .flat_map(|x| crate::ops_ref::f32_to_bf16_rne(x).to_le_bytes()).collect();
+                payloads.push(Some((data, Vec::new())));
+            } else if e.srow_off.is_some() {
                 let data = pack
                     .part_bytes(&e.name, "data")
                     .map_err(|er| format!("Hy41 DFly {} data 조회 실패: {er}", e.name))?;
@@ -530,7 +563,7 @@ impl<'d> Hy41Dfly<'d> {
                         driver
                             .memcpy_h2d_async_at(arena.as_raw() + e.off as u64, q, stream)
                             .map_err(err)?;
-                        let s_off = e.srow_off.unwrap_or(0);
+                        let Some(s_off) = e.srow_off else { continue; };
                         driver
                             .memcpy_h2d_async_at(arena.as_raw() + s_off as u64, srow, stream)
                             .map_err(err)?;
@@ -560,13 +593,14 @@ impl<'d> Hy41Dfly<'d> {
         upload?;
         synced?;
         let fmt_name = match fmt {
+            _ if packed.is_some() => "packed",
             DflyWeightFmt::Plain8 => "plain8",
             DflyWeightFmt::Bf16 => "bf16",
         };
         eprintln!(
             "HY41_DFLY_ARENA fmt={fmt_name} arena_bytes={} arena_gib={:.3} convert_s={convert_s:.3} load_s={:.3}",
-            plan.total,
-            plan.total as f64 / 1073741824.0,
+            arena_bytes,
+            arena_bytes as f64 / 1073741824.0,
             t_new.elapsed().as_secs_f64()
         );
         let mut exact_map: BTreeMap<String, Hy41ExactParam> = BTreeMap::new();
@@ -613,8 +647,10 @@ impl<'d> Hy41Dfly<'d> {
                 .ok_or_else(|| format!("Hy41 DFly 텐서 누락: {n}"))
         };
         let get_proj = |n: &str| -> Result<DflyProj> {
-            if let Some(l) = plain8_map.get(n) {
-                Ok(DflyProj::Plain8(l.clone()))
+            if let Some(p) = packed.as_ref().filter(|_| keys.contains(n)) {
+                Ok(DflyProj::Quantized(linear(pack, p, n)?))
+            } else if let Some(l) = plain8_map.get(n) {
+                Ok(DflyProj::Quantized(l.clone()))
             } else {
                 Ok(DflyProj::Exact(get(n)?))
             }
@@ -643,7 +679,7 @@ impl<'d> Hy41Dfly<'d> {
                 q_a_proj: get_proj(&format!("{p}.self_attn.q_a_proj.weight"))?,
                 q_a_layernorm: get(&format!("{p}.self_attn.q_a_layernorm.weight"))?,
                 q_b_proj: get_proj(&format!("{p}.self_attn.q_b_proj.weight"))?,
-                kv_a_proj_with_mqa: get(&format!("{p}.self_attn.kv_a_proj_with_mqa.weight"))?,
+                kv_a_proj_with_mqa: get_proj(&format!("{p}.self_attn.kv_a_proj_with_mqa.weight"))?,
                 kv_a_layernorm: get(&format!("{p}.self_attn.kv_a_layernorm.weight"))?,
                 kv_b_proj: get(&format!("{p}.self_attn.kv_b_proj.weight"))?,
                 linear_gate: get_proj(&format!("{p}.self_attn.linear_gate.weight"))?,
@@ -750,13 +786,14 @@ impl<'d> Hy41Dfly<'d> {
         Ok(Self {
             driver,
             _arena: arena,
+            _packed: packed,
             layers,
             fusion,
             corr,
             final_norm,
             dflash_mod,
             embed_mod,
-            arena_bytes: plan.total,
+            arena_bytes,
             scratch_bytes,
             sinks,
             gates,
@@ -919,7 +956,7 @@ impl<'d> Hy41Dfly<'d> {
             lw.q_a_proj.exec(exec, tmp_ptr, a1024_ptr, k, 1024, D)?;
             exec.norm_out(&lw.q_a_layernorm, a1024_ptr, a1024_ptr, k, 1024)?;
             lw.q_b_proj.exec(exec, a1024_ptr, q_ptr, k, 8192, 1024)?;
-            exec.exact_proj(&lw.kv_a_proj_with_mqa, tmp_ptr, kv_a_ptr, k, 576, D)?;
+            lw.kv_a_proj_with_mqa.exec(exec, tmp_ptr, kv_a_ptr, k, 576, D)?;
             // kv_a[k,576] → latent(RMSNorm, BF16 가중치)+pe: 행별 memcpy 2회+norm과 비트 동일(1커널).
             let kv_ln = lw.kv_a_layernorm.ptr;
             exec.launch_mla_named(

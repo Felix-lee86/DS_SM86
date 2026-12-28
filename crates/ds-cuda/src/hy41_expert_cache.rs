@@ -51,7 +51,7 @@ impl<'a> TryFrom<Hy41ResolvedProj<'a>> for Projection<'a> {
     type Error = String;
     fn try_from(p: Hy41ResolvedProj<'a>) -> Result<Self> {
         let t = p.meta;
-        if t.rot_in != 128 || t.rot_out != 128 || t.a8_block_size != 128 || t.k != D as u32 {
+        if t.rot_in != 128 || !matches!(t.rot_out, 1 | 128) || (t.rot_out == 1) != p.out_signs.is_empty() || t.a8_block_size != 128 || t.k != D as u32 {
             return Err("Hy41 회전·A8 블록 또는 입력 차원 오류".into());
         }
         Ok(Self {
@@ -71,11 +71,11 @@ impl Projection<'_> {
             || !self.unit.is_finite()
             || self.streams.len() != want
             || self.rows.len() != n * 4
-            || self.out_signs.len() != n / 8
+            || (!self.out_signs.is_empty() && self.out_signs.len() != n / 8)
             || self.in_signs.len() != D / 8
             || [self.streams, self.rows, self.out_signs, self.in_signs]
                 .iter()
-                .any(|s| s.as_ptr() as usize % 4 != 0)
+                .any(|s| !s.is_empty() && s.as_ptr() as usize % 4 != 0)
         {
             return Err(format!("Hy41 전문가 형식 오류 (N={n}, code={})", self.code));
         }
@@ -89,7 +89,7 @@ impl Projection<'_> {
             self.unit,
             self.streams.as_ptr().cast(),
             self.rows.as_ptr().cast(),
-            self.out_signs.as_ptr().cast(),
+            if self.out_signs.is_empty() { std::ptr::null() } else { self.out_signs.as_ptr().cast() },
             self.in_signs.as_ptr().cast(),
         )
     }
@@ -116,7 +116,9 @@ pub fn slot_bytes(max_code: u32) -> Result<usize> {
 
 /// 전문가 1개의 실소요 VRAM 바이트 수.
 fn expert_bytes(ex: Expert<'_>) -> usize {
-    expert_bytes_from_streams(ex.gate_up.streams.len(), ex.down.streams.len())
+    [ex.gate_up, ex.down].iter().map(|p| {
+        p.streams.len() + p.rows.len() + p.in_signs.len() + p.out_signs.len()
+    }).sum()
 }
 
 /// 매니페스트 `streams` 바이트 길이로 계산한 전문가 슬롯 실소요 바이트(행 스케일·부호 포함).
@@ -1137,7 +1139,7 @@ impl<'d> Hy41ExpertCache<'d> {
                 .into_iter()
                 .enumerate()
             {
-                cols[pi][col] = base + offset as u64;
+                cols[pi][col] = if src.is_empty() { 0 } else { base + offset as u64 };
                 parts[pi * 4 + col] = (src, offset);
                 offset += src.len();
             }
@@ -2862,8 +2864,9 @@ mod tests {
         let root = std::env::var("HY41_MODEL_DIR")
             .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
         let dir = std::path::Path::new(&root);
-        let shards: Vec<usize> = (0..23).collect();
-        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_matching(dir, |m| {
+            crate::hy41_weights::hy41_shards(m, true)
+        }).unwrap();
         let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
         let driver = CudaDriver::load().unwrap();
         driver.init().unwrap();
@@ -2943,13 +2946,14 @@ mod tests {
     /// `HY41_CPU_BENCH_N`(쉼표 목록, 기본 1,2,4,6,8,11,12,24), `HY41_CPU_BENCH_M`(기본 1).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    #[ignore = "실제 Hy41 샤드 00..22 필요(GPU 불필요)"]
+    #[ignore = "실제 Hy41 전문가 샤드 필요(GPU 불필요)"]
     fn real_cpu_pool_bench() {
         let root = std::env::var("HY41_MODEL_DIR")
             .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
         let dir = std::path::Path::new(&root);
-        let shards: Vec<usize> = (0..23).collect();
-        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_matching(dir, |m| {
+            crate::hy41_weights::hy41_shards(m, true)
+        }).unwrap();
         let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
         if std::env::var("HY41_PREFAULT").ok().as_deref() != Some("0") {
             let t = std::time::Instant::now();
@@ -3024,14 +3028,15 @@ mod tests {
     /// + Cold 96전문가 물리 12코어 벤치(`μs/exp`, 실효 GB/s; 4세트 순환으로 L3 재사용 제거).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    #[ignore = "실제 Hy41 샤드 00..22 필요(GPU 불필요)"]
+    #[ignore = "실제 Hy41 전문가 샤드 필요(GPU 불필요)"]
     fn real_fast_format_cos_and_bench() {
         use crate::hy41_cpu_avx2::{fast_convert, fast_expert_bytes, fast_row_bytes, fast_tensor};
         let root = std::env::var("HY41_MODEL_DIR")
             .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
         let dir = std::path::Path::new(&root);
-        let shards: Vec<usize> = (0..23).collect();
-        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_matching(dir, |m| {
+            crate::hy41_weights::hy41_shards(m, true)
+        }).unwrap();
         let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
         let b = pack.populate_read();
         eprintln!("FAST_REAL prefault {:.1} GiB", b as f64 / 1073741824.0);
@@ -3145,8 +3150,9 @@ mod tests {
         let root = std::env::var("HY41_MODEL_DIR")
             .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-4bpw".into());
         let dir = std::path::Path::new(&root);
-        let shards: Vec<usize> = (0..23).collect();
-        let pack = ds_core::fitq2_pack::Fitq2Pack::open_selected(dir, &shards).unwrap();
+        let pack = ds_core::fitq2_pack::Fitq2Pack::open_matching(dir, |m| {
+            crate::hy41_weights::hy41_shards(m, true)
+        }).unwrap();
         let index = crate::hy41_weights::Hy41HostExpertIndex::from_manifest(pack.manifest()).unwrap();
         let driver = CudaDriver::load().unwrap();
         driver.init().unwrap();

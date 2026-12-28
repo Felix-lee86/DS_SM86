@@ -1184,7 +1184,7 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
     /* 2) 토큰별 mid: 역회전(128) → Clamped SwiGLU(10) → down sign_in+FWHT128+A8 양자화 */
     for (int m = 0; m < m_tokens; ++m) {
         float* g = gu_out + (size_t)m * HY41_HIDDEN;
-        for (int b = 0; b < 24; ++b) {
+        if (gate_up->out_signs) for (int b = 0; b < 24; ++b) {
             float* blk = g + ((size_t)b << 7);
             fwht128(blk);
             for (int i = 0; i < 128; ++i) {
@@ -1236,12 +1236,12 @@ void hy41_avx2_run_expert_batch(const Hy41Avx2Tensor* gate_up, const Hy41Avx2Ten
     hy41_gemm(down, a_dn, sc_dn, sum_dn, m_tokens, y_exp);
     for (int m = 0; m < m_tokens; ++m) {
         float* ym = y_exp + (size_t)m * HY41_INTER;
-        for (int b = 0; b < 12; ++b) fwht128(ym + 128*b);
+        if (down->out_signs) for (int b = 0; b < 12; ++b) fwht128(ym + 128*b);
         float w = router_w ? router_w[m] : 1.0f;
         for (uint32_t i = 0; i < HY41_INTER; ++i) {
             float v = ym[i];
             if (down->out_signs && sign_bit(down->out_signs, i)) v = -v;
-            ym[i] = (v * HY41_NORM128) * w;
+            ym[i] = (down->out_signs ? v * HY41_NORM128 : v) * w;
         }
     }
 }
@@ -1270,19 +1270,18 @@ void hy41_avx2_run_expert_stage1_blk(const Hy41Avx2Tensor* gate_up, const Hy41Av
     for (int m = 0; m < m_tokens; ++m) {
         float* gb = g_blk + (size_t)m * 128u;
         float* ub = u_blk + (size_t)m * 128u;
-        fwht128(gb);
-        fwht128(ub);
+        if (gate_up->out_signs) { fwht128(gb); fwht128(ub); }
         for (int i = 0; i < 128; ++i) {
             uint32_t gi = base_i + (uint32_t)i;
             uint32_t ui = HY41_INTER + gi;
             float gv = gb[i];
             if (gate_up->out_signs && sign_bit(gate_up->out_signs, gi)) gv = -gv;
-            gv *= HY41_NORM128;
+            if (gate_up->out_signs) gv *= HY41_NORM128;
             if (gv > 10.0f) gv = 10.0f;
 
             float uv = ub[i];
             if (gate_up->out_signs && sign_bit(gate_up->out_signs, ui)) uv = -uv;
-            uv *= HY41_NORM128;
+            if (gate_up->out_signs) uv *= HY41_NORM128;
             if (uv > 10.0f) uv = 10.0f;
             else if (uv < -10.0f) uv = -10.0f;
 
@@ -1330,14 +1329,14 @@ void hy41_avx2_run_expert_stage2_blk(const Hy41Avx2Tensor* down, const int8_t* a
 
     for (int m = 0; m < m_tokens; ++m) {
         float* yb = y_blk + (size_t)m * 128u;
-        fwht128(yb);
+        if (down->out_signs) fwht128(yb);
         float w = router_w ? router_w[m] : 1.0f;
         float* dst = y_exp + (size_t)m * HY41_INTER + (size_t)base_i;
         for (int i = 0; i < 128; ++i) {
             uint32_t gi = base_i + (uint32_t)i;
             float v = yb[i];
             if (down->out_signs && sign_bit(down->out_signs, gi)) v = -v;
-            dst[i] = (v * HY41_NORM128) * w;
+            dst[i] = (down->out_signs ? v * HY41_NORM128 : v) * w;
         }
     }
 }

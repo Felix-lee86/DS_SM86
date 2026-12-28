@@ -469,15 +469,42 @@ pub struct Tier2Stats {
     pub small_reads: u64,
 }
 
-/// 전문가 주 구간(down.s_row|down.streams|gate_up.s_row|gate_up.streams가 샤드에 연속) 위치.
-fn main_parts<'a>(ex: &Expert<'a>) -> [&'a [u8]; 4] {
-    [ex.gate_up.streams, ex.gate_up.rows, ex.down.streams, ex.down.rows]
+/// 4bpw는 행 스케일과 스트림이 연속이다. 분리 배치에서는 두 스트림만 직접 읽고
+/// 이미 FP32로 확장된 행 스케일은 호스트 팩에서 빌린다.
+#[derive(Clone, Copy)]
+struct ExpertRead {
+    src: usize,
+    len: usize,
+    split: Option<[(usize, usize); 2]>,
 }
 
-fn span_of(parts: &[&[u8]; 4]) -> (usize, usize) {
-    let lo = parts.iter().map(|p| p.as_ptr() as usize).min().unwrap_or(0);
-    let hi = parts.iter().map(|p| p.as_ptr() as usize + p.len()).max().unwrap_or(0);
-    (lo, hi - lo)
+impl ExpertRead {
+    fn new(ex: &Expert<'_>) -> Self {
+        let parts = [ex.gate_up.streams, ex.gate_up.rows, ex.down.streams, ex.down.rows];
+        let lo = parts.iter().map(|p| p.as_ptr() as usize).min().unwrap();
+        let hi = parts.iter().map(|p| p.as_ptr() as usize + p.len()).max().unwrap();
+        let size: usize = parts.iter().map(|p| p.len()).sum();
+        if hi - lo <= size + DIRECT_ALIGN {
+            return Self { src: lo, len: hi - lo, split: None };
+        }
+        let streams = [ex.gate_up.streams, ex.down.streams].map(|s| (s.as_ptr() as usize, s.len()));
+        let len = streams[0].1.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN + streams[1].1;
+        Self { src: 0, len, split: Some(streams) }
+    }
+
+    fn read(self, reader: &Fitq2DirectReader, buf: &mut [u8]) -> Result<usize> {
+        let Some(streams) = self.split else {
+            return reader.read_span(self.src, self.len, buf).map_err(|e| e.to_string());
+        };
+        let mut pos = 0;
+        for (addr, len) in streams {
+            let dst = buf.get_mut(pos..).ok_or("전문가 읽기 슬롯 부족")?;
+            let off = reader.read_span(addr, len, dst).map_err(|e| e.to_string())?;
+            dst.copy_within(off..off + len, 0);
+            pos += len.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+        }
+        Ok(0)
+    }
 }
 
 /// 저장된 전문가: 구간 시작 원본 주소 + 영역 내 데이터 시작 주소 + 부호 파트(소형 캐시 주소).
@@ -490,6 +517,16 @@ struct Placed {
 /// `ex`의 주 파트를 `p`(원본 구간 → 복사본) 기준으로 옮기고 부호 파트는 `signs`로 교체한 뷰.
 unsafe fn rebase<'a>(ex: Expert<'a>, p: Placed, signs: [&'a [u8]; 4]) -> Expert<'a> {
     let mv = |s: &'a [u8]| -> &'a [u8] {
+        if p.src == 0 {
+            let offset = if s.as_ptr() == ex.gate_up.streams.as_ptr() {
+                0
+            } else if s.as_ptr() == ex.down.streams.as_ptr() {
+                ex.gate_up.streams.len().div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN
+            } else {
+                return s;
+            };
+            return unsafe { std::slice::from_raw_parts((p.dst + offset) as *const u8, s.len()) };
+        }
         if s.is_empty() {
             return s;
         }
@@ -597,13 +634,12 @@ impl Tier2Store {
     }
 
     /// `[(ptr,len)]` 구간들을 슬롯(`base + i*slot_len`)에 병렬 O_DIRECT 읽기(최대 8스레드).
-    fn read_parallel(&self, spans: &[(usize, usize)], base: *mut u8) -> Result<Vec<usize>> {
+    fn read_parallel(&self, spans: &[ExpertRead], base: *mut u8) -> Result<Vec<usize>> {
         let slot = self.slot_len;
         let base = base as usize;
         let read = |i: usize| -> Result<usize> {
-            let (p, l) = spans[i];
             let buf = unsafe { std::slice::from_raw_parts_mut((base + i * slot) as *mut u8, slot) };
-            self.reader.read_span(p, l, buf).map_err(|e| e.to_string())
+            spans[i].read(&self.reader, buf)
         };
         if spans.len() <= 1 {
             return (0..spans.len()).map(read).collect();
@@ -669,13 +705,13 @@ impl Tier2Store {
         if cold.is_empty() {
             return Ok(stable);
         }
-        let spans: Vec<(usize, usize)> = cold.iter().map(|&i| span_of(&main_parts(items[i].1))).collect();
+        let spans: Vec<ExpertRead> = cold.iter().map(|&i| ExpertRead::new(items[i].1)).collect();
         let base = self.ensure_arena(cold.len())?;
         let offs = self.read_parallel(&spans, base)?;
         for (j, &i) in cold.iter().enumerate() {
             let win_start = base as usize + j * self.slot_len;
             let data = win_start + offs[j];
-            let (src, len) = spans[j];
+            let ExpertRead { src, len, .. } = spans[j];
             let win = (offs[j] + len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
             let key = items[i].0;
             let placed = match self.admit_warm(key, src, data, win_start, win) {
@@ -700,13 +736,13 @@ impl Tier2Store {
             if todo.is_empty() {
                 continue;
             }
-            let spans: Vec<(usize, usize)> = todo.iter().map(|(_, ex)| span_of(&main_parts(ex))).collect();
+            let spans: Vec<ExpertRead> = todo.iter().map(|(_, ex)| ExpertRead::new(ex)).collect();
             let base = self.ensure_arena(todo.len())?;
             let offs = self.read_parallel(&spans, base)?;
             for (j, (k, ex)) in todo.iter().enumerate() {
                 let win_start = base as usize + j * self.slot_len;
-                let win = (offs[j] + spans[j].1).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
-                if self.admit_warm(*k, spans[j].0, win_start + offs[j], win_start, win).is_none() {
+                let win = (offs[j] + spans[j].len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+                if self.admit_warm(*k, spans[j].src, win_start + offs[j], win_start, win).is_none() {
                     return Ok(n);
                 }
                 self.signs(ex)?;
@@ -718,13 +754,13 @@ impl Tier2Store {
 
     /// 단건 O_DIRECT 읽기(GPU 핫 선적재용, Warm 미등록·아레나 슬롯 0 재사용 — 다음 호출 전까지 유효).
     pub fn read_one<'a>(&mut self, ex: Expert<'a>) -> Result<Expert<'a>> {
-        let spans = [span_of(&main_parts(&ex))];
+        let spans = [ExpertRead::new(&ex)];
         let base = self.ensure_arena(1)?;
         let offs = self.read_parallel(&spans, base)?;
         let s = self.signs(&ex)?;
         self.stats.cold_reads += 1;
         let placed = Placed {
-            src: spans[0].0,
+            src: spans[0].src,
             dst: base as usize + offs[0],
         };
         Ok(unsafe { rebase(ex, placed, s) })
@@ -773,10 +809,10 @@ impl PromoteFetcher {
             .name("hy41-promofetch".into())
             .spawn(move || {
                 for j in jobs {
-                    let (src, len) = span_of(&main_parts(&j.ex));
+                    let plan = ExpertRead::new(&j.ex);
                     let Ok(reg) = free.recv() else { break };
                     let buf = unsafe { std::slice::from_raw_parts_mut(reg.ptr(), reg.len()) };
-                    let Ok(off) = reader.read_span(src, len, buf) else {
+                    let Ok(off) = plan.read(&reader, buf) else {
                         // 실패 시 버퍼를 즉시 반납하고 inflight 해제를 통지한다(누수·영구 데드락 방지).
                         let _ = back.send(reg);
                         if done.send((j.key, None)).is_err() {
@@ -784,7 +820,7 @@ impl PromoteFetcher {
                         }
                         continue;
                     };
-                    let placed = Placed { src, dst: reg.ptr() as usize + off };
+                    let placed = Placed { src: plan.src, dst: reg.ptr() as usize + off };
                     let e = j.ex;
                     // 부호 파트는 회수 대상이 아니므로 원본(mmap) 그대로 쓴다.
                     let ex = unsafe {

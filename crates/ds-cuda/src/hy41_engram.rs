@@ -10,7 +10,7 @@ use crate::driver::{CudaDriver, DeviceBuf};
 use crate::hy41_exec::Hy41Exec;
 use crate::hy41_weights::{Hy41CoreWeights, Hy41EngramLayerWeights, Hy41ExactParam};
 use crate::ops_ref::bf16_to_f32;
-use ds_core::fitq2_pack::Fitq2Manifest;
+use ds_core::fitq2_pack::{Fitq2Manifest, Fitq2Pack, Fitq2Storage};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -282,7 +282,7 @@ impl Drop for DirectTableFile {
 }
 
 impl DirectTableFile {
-    fn open(path: &Path, tensor_key: &str, expected_rows: usize) -> Result<Self> {
+    fn open(path: &Path, tensor_key: &str, expected_rows: usize, width: usize) -> Result<Self> {
         let mut f = File::open(path).map_err(|e| format!("Engram 샤드 열기 실패 {path:?}: {e}"))?;
         let mut hlen_buf = [0u8; 8];
         f.read_exact(&mut hlen_buf).map_err(err)?;
@@ -302,7 +302,7 @@ impl DirectTableFile {
             .ok_or("Engram data_offsets 누락")?;
         let start = offs[0].as_u64().ok_or("offset0 오류")?;
         let end = offs[1].as_u64().ok_or("offset1 오류")?;
-        let want_bytes = (expected_rows as u64) * (ROW_BYTES as u64);
+        let want_bytes = (expected_rows as u64) * (width as u64);
         if end.saturating_sub(start) != want_bytes {
             return Err(format!(
                 "Engram 테이블 바이트 불일치: got={}, want={want_bytes}",
@@ -368,11 +368,11 @@ impl DirectTableFile {
     }
 
     /// 단일 행(192 B)을 페이지캐시 오염 없이 읽는다.
-    fn read_row(&self, row: usize, dst: &mut [u8; ROW_BYTES]) -> Result<()> {
+    fn read_row(&self, row: usize, dst: &mut [u8]) -> Result<()> {
         if row >= self.num_rows {
             return Err(format!("Engram 행 범위 초과: {row} >= {}", self.num_rows));
         }
-        let abs_off = self.data_offset + (row as u64) * (ROW_BYTES as u64);
+        let abs_off = self.data_offset + (row as u64) * (dst.len() as u64);
 
         #[cfg(target_os = "linux")]
         {
@@ -387,7 +387,7 @@ impl DirectTableFile {
                 let mut buf = Aligned8K([0u8; 8192]);
                 let aligned_off = abs_off & !4095u64;
                 let inner_off = (abs_off - aligned_off) as usize;
-                let need = if inner_off + ROW_BYTES <= 4096 { 4096 } else { 8192 };
+                let need = if inner_off + dst.len() <= 4096 { 4096 } else { 8192 };
                 let n = unsafe {
                     pread(
                         self.fd,
@@ -396,14 +396,15 @@ impl DirectTableFile {
                         aligned_off as i64,
                     )
                 };
-                if n < (inner_off + ROW_BYTES) as isize {
+                if n < (inner_off + dst.len()) as isize {
                     return Err(format!("Engram O_DIRECT pread 부족: n={n}"));
                 }
-                dst.copy_from_slice(&buf.0[inner_off..inner_off + ROW_BYTES]);
+                let len = dst.len();
+                dst.copy_from_slice(&buf.0[inner_off..inner_off + len]);
                 return Ok(());
             } else {
-                let n = unsafe { pread(self.fd, dst.as_mut_ptr().cast(), ROW_BYTES, abs_off as i64) };
-                if n != ROW_BYTES as isize {
+                let n = unsafe { pread(self.fd, dst.as_mut_ptr().cast(), dst.len(), abs_off as i64) };
+                if n != dst.len() as isize {
                     return Err(format!("Engram pread 부족: n={n}"));
                 }
                 unsafe {
@@ -613,6 +614,51 @@ impl RowLruCache {
 // 층별 Engram 상태 + 백그라운드 O_DIRECT 프리페치 + GPU 런타임
 // ---------------------------------------------------------------------------
 
+// LRU에는 원본 니블 48바이트와 FP16 스케일을 그대로 보관한다.
+const Q_BYTES: usize = HEAD_DIM / 2;
+enum EngramTable {
+    Bf16(DirectTableFile),
+    Int4(DirectTableFile, DirectTableFile),
+    Mapped { pack: Arc<Fitq2Pack>, q: String, scale: String },
+}
+
+impl EngramTable {
+    fn is_direct(&self) -> bool {
+        match self {
+            Self::Bf16(f) => f.is_direct(),
+            Self::Int4(q, scale) => q.is_direct() && scale.is_direct(),
+            Self::Mapped { .. } => false,
+        }
+    }
+
+    fn read_row(&self, row: usize, dst: &mut [u8; ROW_BYTES]) -> Result<()> {
+        match self {
+            Self::Bf16(f) => f.read_row(row, dst),
+            Self::Int4(q, scale) => {
+                q.read_row(row, &mut dst[..Q_BYTES])?;
+                scale.read_row(row, &mut dst[Q_BYTES..Q_BYTES + 2])
+            }
+            Self::Mapped { pack, q, scale } => {
+                for (name, buf) in [(q, 0..Q_BYTES), (scale, Q_BYTES..Q_BYTES + 2)] {
+                    let len = buf.len();
+                    let data = pack.part_bytes(name, "data").map_err(err)?;
+                    let bytes = data.get(row * len..(row + 1) * len).ok_or("Engram 행 범위 초과")?;
+                    dst[buf].copy_from_slice(bytes);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn unpack_int4(raw: &[u8; ROW_BYTES], vals: &mut [f32; HEAD_DIM]) {
+    let scale = crate::ops_ref::f16_to_f32(u16::from_le_bytes([raw[Q_BYTES], raw[Q_BYTES + 1]]));
+    for (&b, pair) in raw[..Q_BYTES].iter().zip(vals.chunks_exact_mut(2)) {
+        pair[0] = ((b & 15) as i32 - 8) as f32 * scale;
+        pair[1] = ((b >> 4) as i32 - 8) as f32 * scale;
+    }
+}
+
 struct EngramHostLayer {
     layer_id: usize,
     token_map: Vec<i64>,
@@ -622,7 +668,7 @@ struct EngramHostLayer {
     multipliers: [i64; 3],
     /// CPU 16헤드 RMSNorm 가중치 (`[16][96] f32`).
     head_norms: [[f32; HEAD_DIM]; N_COLS],
-    table: DirectTableFile,
+    table: EngramTable,
 }
 
 struct EngramLayerGpu<'d> {
@@ -787,12 +833,15 @@ fn compute_layer_lookup(
                 .map_err(|_| "Engram LRU 유니크 태그 탐색 실패".to_string())?;
             let raw = &uniq_rows[ui];
             let mut vals = [0.0f32; HEAD_DIM];
-            let mut sq = 0.0f32;
-            for d in 0..HEAD_DIM {
-                let v = bf16_to_f32(u16::from_le_bytes([raw[2 * d], raw[2 * d + 1]]));
-                vals[d] = v;
-                sq += v * v;
+            if matches!(ls.table, EngramTable::Bf16(_)) {
+                for (v, b) in vals.iter_mut().zip(raw.chunks_exact(2)) {
+                    *v = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                }
+            } else {
+                unpack_int4(raw, &mut vals);
             }
+            let mut sq = 0.0f32;
+            for v in vals { sq += v * v; }
             let inv = 1.0f32 / (sq / (HEAD_DIM as f32) + ENGRAM_NORM_EPS).sqrt();
             let wn = &ls.head_norms[col];
             let dst =
@@ -887,6 +936,7 @@ impl<'d> Hy41EngramRuntime<'d> {
         let Some(cfg) = Hy41EngramConfig::from_dir(model_dir)? else {
             return Ok(None);
         };
+        let mut mapped = None;
         let mut host_layers = Vec::with_capacity(ENGRAM_LAYERS.len());
         let mut gpu_layers = BTreeMap::new();
         for &lid in &ENGRAM_LAYERS {
@@ -907,7 +957,36 @@ impl<'d> Hy41EngramRuntime<'d> {
                 .get(&ew.multi_head_embedding.name)
                 .and_then(|m| m.parts.get("data"))
                 .ok_or_else(|| format!("Engram manifest data 키 누락: L{lid}"))?;
-            let table = DirectTableFile::open(&shard_path, tensor_key, expected_rows)?;
+            let name = &ew.multi_head_embedding.name;
+            let table = if let Some(base) = name.strip_suffix(".qweight") {
+                let key = format!("{base}.scales");
+                let q = &manifest.tensors[name];
+                let sc = manifest.tensors.get(&key).ok_or_else(|| format!("{key} 누락"))?;
+                if q.shape != [expected_rows as u64, Q_BYTES as u64] || sc.shape != [expected_rows as u64, 1]
+                    || !matches!(&q.storage, Fitq2Storage::Exact { dtype } if dtype == "U8")
+                    || !matches!(&sc.storage, Fitq2Storage::Exact { dtype } if dtype == "F16")
+                {
+                    return Err(format!("Engram L{lid} INT4 행 형식 오류"));
+                }
+                if std::env::var("HY41_ENGRAM_MMAP").as_deref() == Ok("1") {
+                    if mapped.is_none() {
+                        let tables = Fitq2Pack::open_matching(model_dir, |m| m.tensors.iter()
+                            .filter(|(k, _)| k.contains(".multi_head_embedding.embedding.weight."))
+                            .map(|(_, r)| r.shard).collect()).map_err(err)?;
+                        eprintln!("[hy41-engram] mmap {:?} prefault={} B", tables.opened_shards(), tables.populate_read());
+                        mapped = Some(Arc::new(tables));
+                    }
+                    EngramTable::Mapped { pack: Arc::clone(mapped.as_ref().unwrap()), q: name.clone(), scale: key }
+                } else {
+                    let sc_path = model_dir.join(&manifest.shards[sc.shard].file);
+                    EngramTable::Int4(
+                        DirectTableFile::open(&shard_path, tensor_key, expected_rows, Q_BYTES)?,
+                        DirectTableFile::open(&sc_path, &sc.parts["data"], expected_rows, 2)?,
+                    )
+                }
+            } else {
+                EngramTable::Bf16(DirectTableFile::open(&shard_path, tensor_key, expected_rows, ROW_BYTES)?)
+            };
 
             // lookup_table D2H (I32 [N])
             let lt_len = ew.lookup_table.shape[0] as usize;
@@ -1360,6 +1439,18 @@ impl<'d> Hy41EngramRuntime<'d> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn int4_low_nibble_first_and_f16_scale() {
+        let mut row = [0x88; ROW_BYTES];
+        row[0] = 0xf0;
+        row[Q_BYTES - 1] = 0x79;
+        row[Q_BYTES..Q_BYTES + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+        let mut vals = [0.0; HEAD_DIM];
+        unpack_int4(&row, &mut vals);
+        assert_eq!(&vals[..3], &[-4.0, 3.5, 0.0]);
+        assert_eq!(&vals[94..], &[0.5, -0.5]);
+    }
+
     fn test_row(seed: u64) -> [u8; ROW_BYTES] {
         let mut out = [0u8; ROW_BYTES];
         for (i, b) in out.iter_mut().enumerate() {
@@ -1456,7 +1547,7 @@ mod tests {
             return Ok(());
         }
         let expected_rows = rec.shape[0] as usize;
-        let table = DirectTableFile::open(&shard_path, tensor_key, expected_rows)?;
+        let table = DirectTableFile::open(&shard_path, tensor_key, expected_rows, ROW_BYTES)?;
         let primes = *cfg
             .head_vocab_sizes
             .get(&lid)

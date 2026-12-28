@@ -11,7 +11,7 @@ use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
 use crate::hy41_fast_cache::{fast_config, FastSlab, RamPolicy, Tier2Store};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_expert_cache::{
-    expert_bytes_from_streams, slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache,
+    slot_bytes as hy41_expert_slot_bytes, Expert, Hy41ExpertCache,
     Projection, RoutedBatch,
 };
 use crate::hy41_weights::*;
@@ -129,7 +129,7 @@ fn unrotate(w: &mut [f32], k: usize, input: &[u8], output: &[u8]) -> Result<()> 
         || k % 128 != 0
         || w.len() % (128 * k) != 0
         || input.len() * 8 < k
-        || output.len() * 8 < w.len() / k
+        || (!output.is_empty() && output.len() * 8 < w.len() / k)
     {
         return Err("Hy41 역회전 차원 또는 부호 길이 오류".into());
     }
@@ -144,6 +144,12 @@ fn unrotate(w: &mut [f32], k: usize, input: &[u8], output: &[u8]) -> Result<()> 
         for t in &mut tmp {
             *t *= scale;
         }
+        if output.is_empty() {
+            for (i, (r, &v)) in rows.iter_mut().zip(&tmp).enumerate() {
+                *r = if bit(input, i % k) == 0 { v as f32 } else { -v as f32 };
+            }
+            continue;
+        }
         butterfly(&mut tmp, k);
         for (i, (r, &v)) in rows.iter_mut().zip(&tmp).enumerate() {
             let neg = bit(input, i % k) ^ bit(output, b * 128 + i / k);
@@ -152,7 +158,7 @@ fn unrotate(w: &mut [f32], k: usize, input: &[u8], output: &[u8]) -> Result<()> 
     }
     Ok(())
 }
-fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>> {
+pub(crate) fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>> {
     let name = w.tensor_name();
     let (n, k) = (heads * 448, 512);
     let meta = pack.tensor(name).ok_or_else(|| format!("{name} 누락"))?;
@@ -168,7 +174,7 @@ fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>>
         }
         Fitq2Storage::Plain8 {
             rot_in: 128,
-            rot_out: 128,
+            rot_out: 1 | 128,
             sign_in: Some(s),
         } => {
             let scales = fp32(part("s_row")?);
@@ -183,7 +189,7 @@ fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>>
             code,
             unit,
             rot_in: 128,
-            rot_out: 128,
+            rot_out: 1 | 128,
             sign_in: Some(s),
             ..
         } => {
@@ -203,7 +209,7 @@ fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>>
         &mut values,
         k,
         pack.part_bytes(sign, "bits").map_err(err)?,
-        part("out_signs")?,
+        if meta.parts.contains_key("out_signs") { part("out_signs")? } else { &[] },
     )?;
     Ok(values)
 }
@@ -2627,12 +2633,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         vram_budget_bytes: usize,
         threshold: u32,
     ) -> Result<Self> {
-        let shards: Vec<usize> = (0..=22).collect();
-        let pack = Fitq2Pack::open_selected(model_dir, &shards).map_err(err)?;
-        let opened = pack.opened_shards();
-        if opened.len() != 23 {
-            return Err(format!("Hy41 E2E 샤드 23개 필요, 실제 {}개", opened.len()));
-        }
+        let pack = Fitq2Pack::open_matching(model_dir, |m| hy41_shards(m, true)).map_err(err)?;
+        eprintln!("[hy41] 코어 {:?}, 전문가·DFly 포함 {:?}, 코어 VRAM {} B",
+            w.pack().opened_shards(), pack.opened_shards(), w.total_vram_bytes());
         // RAM 정책(`HY41_RAM_BUDGET_GIB=auto|<GiB>`): 샤드 전량 + 16 GiB가 들어가면 기존 전량 상주,
         // 아니면 저-RAM Tier 2(프리폴트 끔, Warm RAM + Cold Tail O_DIRECT).
         let shard_bytes = pack.opened_bytes();
@@ -2693,10 +2696,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         for layer in 1..HY41_NUM_LAYERS {
             let table = index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
             for e in 0..table.num_experts {
-                let b = expert_bytes_from_streams(
-                    table.gate_up[e].streams_range.len as usize,
-                    table.down[e].streams_range.len as usize,
-                );
+                let b = [&table.gate_up[e], &table.down[e]].iter().map(|p| {
+                    (p.streams_range.len + p.s_row_range.len + p.out_signs_range.len + p.sign_in_range.len) as usize
+                }).sum();
                 *size_hist.entry(b).or_insert(0) += 1;
             }
         }
@@ -2800,7 +2802,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         exec.stream().synchronize().map_err(err)?;
         let t_dfly = Instant::now();
-        let dfly = crate::hy41_dfly::Hy41Dfly::new(driver, w.pack().as_ref(), exec.stream())?;
+        let dfly = crate::hy41_dfly::Hy41Dfly::new(driver, &pack, exec.stream())?;
         let dfly_load_s = t_dfly.elapsed().as_secs_f64();
         exec.set_kv_b_bf16(true);
         let t_kv = Instant::now();
@@ -3061,14 +3063,18 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         // 업로드 후 호스트 재접근이 없어 제외). 순증 = 선택 포맷 슬롯 - 후보 평균 원본 스트림(정확값).
         let release = self.cache.tier2().is_none()
             && std::env::var("HY41_CPU_FAST_RELEASE").ok().as_deref() != Some("0");
-        // 코어 샤드(0·1, 전문가 0 B·8.9 GiB)는 GPU 업로드 후 호스트 재접근이 없다: 두 매핑(E2E·코어)을
-        // 모두 놓은 뒤 페이지캐시를 버려 그만큼 슬랩 실여유(MemFree)로 돌린다.
+        // 층별 배포본은 코어와 전문가가 샤드를 공유한다. 전문가 페이지를 함께 버리지 않는다.
         let mut core_released = 0usize;
         if release {
-            for &i in &HY41_CORE_SHARDS {
-                self.pack.release_shard_cache(i);
+            let expert_shards: std::collections::BTreeSet<_> = self.index.layers().iter()
+                .flat_map(|l| l.gate_up.iter().chain(&l.down))
+                .flat_map(|p| [Some(p.shard_idx), p.sign_in_shard]).flatten().collect();
+            for i in self.exec.w.pack().opened_shards() {
+                if !expert_shards.contains(&i) {
+                    self.pack.release_shard_cache(i);
+                    core_released += self.exec.w.pack().release_shard_cache(i) as usize;
+                }
             }
-            core_released = self.exec.w.pack().release_page_cache();
         }
         let mut keep = 0u64;
         type Tensor = crate::hy41_cpu_avx2::Hy41Avx2Tensor;
@@ -4932,12 +4938,27 @@ dump('l2',sub(h,2,True))
         let gen = env_f("HY41_GEN_TOKENS", 64.0) as usize;
         let budget = (env_f("HY41_VRAM_BUDGET_GIB", 15.8) * 1073741824.0) as usize;
         const EOS: u32 = 120025;
-        let prompts = [
+        let mut prompts = vec![
             ("ko", "대한민국의 수도는 어디이며, 그 도시의 특징을 세 가지로 설명해 주세요."),
             ("py", "Write a Python function that returns the n-th Fibonacci number iteratively."),
             ("math", "12 × 17 + 35는 얼마인가요? 풀이 과정을 단계별로 보여 주세요."),
             ("en", "Explain in two sentences why the sky is blue."),
         ];
+        let suite = std::env::var("HY41_GATE_SUITE").unwrap_or_default();
+        match suite.as_str() {
+            "five" => prompts.push(("json", "Output a JSON array of 6 user objects with fields id, name, email, age, city, active. Only JSON, no explanation.")),
+            "quality" => prompts = vec![
+                ("math1", "17*23을 계산하세요. 정답 숫자만 출력하세요."),
+                ("math2", "사과 84개를 7명이 똑같이 나눈 뒤 각자 3개씩 먹었습니다. 한 명당 몇 개가 남습니까? 숫자만 출력하세요."),
+                ("python", "파이썬으로 두 수의 합을 반환하는 함수 add(a, b)를 작성하세요. 함수 코드만 출력하세요."),
+                ("json", "이름은 민수, 나이는 27세입니다. name과 age 키를 가진 JSON 객체만 출력하세요. 코드 블록은 쓰지 마세요."),
+                ("korean", "대한민국의 수도가 어디인지 완전한 한국어 문장 하나로 답하세요."),
+                ("niah2k", "아래 기록에서 파란 등대의 확인 번호를 찾으세요.\n@문서@\n파란 등대의 확인 번호만 숫자로 출력하세요."),
+                ("niah8k", "아래 기록에서 파란 등대의 확인 번호를 찾으세요.\n@문서@\n파란 등대의 확인 번호만 숫자로 출력하세요."),
+            ],
+            "" => {}
+            _ => return Err(format!("알 수 없는 프롬프트 모음: {suite}")),
+        }
         let opts = ds_core::Hy41ChatOptions {
             enable_thinking: false,
             reasoning_effort: None,
@@ -4945,6 +4966,7 @@ dump('l2',sub(h,2,True))
             preserve_thinking: None,
         };
 
+        let load = Instant::now();
         let driver = CudaDriver::load().map_err(err)?;
         driver.init().map_err(err)?;
         let cu = driver.primary_ctx_retain(0).map_err(err)?;
@@ -4957,6 +4979,9 @@ dump('l2',sub(h,2,True))
             v => v.max(2),
         };
         let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, ctx, budget, promote)?;
+        eprintln!("HY41_GATE_INIT load_s={:.3} dfly_bytes={} kv_b_bytes={} max_slot_bytes={} engram={} direct={}",
+            load.elapsed().as_secs_f64(), e2e.dfly_arena_bytes(), e2e.kv_b_bytes(),
+            e2e.slot_bytes, e2e.engram_enabled(), e2e.engram_direct_io());
         let (free, total) = driver.mem_get_info().map_err(err)?;
         eprintln!(
             "HY41_GATE_LOAD ctx={ctx} kv={} kv_cache_gib={:.3} cache_bias={} used_gib={:.2} free_gib={:.2} budget_gib={:.2} slots={} resident={}",
@@ -4976,7 +5001,24 @@ dump('l2',sub(h,2,True))
         for (tag, text) in prompts {
             let rendered = ds_core::render_hy41_chat(&[ds_core::ChatMessage::user(text)], &[], &opts)
                 .map_err(|e| format!("채팅 템플릿 실패: {e}"))?;
-            let ids = tok.encode(&rendered).map_err(|e| format!("인코드 실패: {e}"))?;
+            let encode = |v: &str| tok.encode(v).map_err(|e| format!("인코드 실패: {e}"));
+            let ids = if let Some((prefix, suffix)) = rendered.split_once("@문서@") {
+                // 절반 지점에 서로 다른 번호를 한 번만 삽입하고 실제 입력 토큰 수를 고정한다.
+                let (target, needle) = if tag == "niah2k" { (2048, "583194") } else { (8192, "726408") };
+                let mut ids = encode(prefix)?;
+                let tail = encode(suffix)?;
+                let mut filler = Vec::new();
+                for i in 1.. {
+                    filler.extend(encode(&format!("항구 일지 {i}일차. 선원들은 부두에서 그물을 손질하고 창고의 물품을 확인했다.\n"))?);
+                    if filler.len() >= target { break; }
+                }
+                ids.extend_from_slice(&filler[..target / 2 - ids.len()]);
+                ids.extend(encode(&format!("\n파란 등대의 확인 번호는 {needle}이다.\n"))?);
+                ids.extend_from_slice(&filler[ids.len()..target - tail.len()]);
+                ids.extend(tail);
+                ids
+            } else { encode(&rendered)? };
+            let gen = if tag == "json" && suite == "five" { env_f("HY41_GEN_LONG", 128.0) as usize } else { gen };
             e2e.reset_session();
             let (logits, _) = e2e.forward_prefill_chunked(&ids)?;
             let mut next = argmax_row(&logits, 0);
@@ -5007,6 +5049,10 @@ dump('l2',sub(h,2,True))
                 d.promotions,
                 txt
             );
+            if tag.starts_with("niah") {
+                let expected = if tag == "niah2k" { "583194" } else { "726408" };
+                if txt.trim() != expected { return Err(format!("{tag} 확인 번호 불일치")); }
+            }
             all_ms += ms;
             all_n += n;
             all_h += d.gpu_hits;

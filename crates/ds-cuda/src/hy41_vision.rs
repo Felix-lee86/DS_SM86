@@ -1,4 +1,4 @@
-//! Hy4.1-flash Zero-VRAM SigLIP2 비전 인코더(`vit.*` 441 exact BF16 텐서, FITQ2 `shard 1`).
+//! Hy4.1-flash Zero-VRAM SigLIP2 비전 인코더(`vit.*` 441 exact BF16 텐서, FITQ2 동적 샤드).
 //!
 //! 수식 기준은 공식 `transformers/models/hy_v4_vl/modeling_hy_v4_vl.py::HYV4VLVisionModel`이다.
 //!
@@ -12,7 +12,7 @@
 //!    `Conv2d(4608→3072, k=1)` → 행마다 끝에 `image_newline[3072]` 1개 삽입 →
 //!    `num_tokens = (gh/2) × (gw/2 + 1)`.
 //!
-//! 상주 VRAM `+0 B`: [`Hy41VisionEncoder::index_only`]는 `shard 1` mmap + 메타 검증만 수행한다.
+//! 상주 VRAM `+0 B`: [`Hy41VisionEncoder::index_only`]는 비전 샤드 mmap + 메타 검증만 수행한다.
 //! [`Hy41VisionEncoder::encode_image`]는 호출 동안에만 cubin 모듈(`qwen4_vision_sm86` 공용 커널)·cuBLAS 핸들·
 //! 활성화/단일 층 가중치 스테이징 버퍼를 RAII로 잡고, 반환 시 모두 해제한다.
 //! 가중치는 mmap 제로카피 슬라이스를 텐서 단위로 H2D 스트리밍(BF16 → FP16 변환 후 cuBLAS FP16·FP32 누산)한다.
@@ -31,8 +31,6 @@ use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_gpu_exec::kargs;
 use crate::qwen4_vision::QWEN4_VISION_STEM;
 
-/// `vit.*` 텐서가 들어 있는 FITQ2 샤드 인덱스(`fitq_manifest.json::tensors[*].shard`).
-pub const HY41V_SHARD: usize = 1;
 /// `vit.*` 텐서 총수(임베딩 3 + 27층×16 + perceive 6).
 pub const HY41V_TENSOR_COUNT: usize = 441;
 pub const HY41V_DEPTH: usize = 27;
@@ -362,9 +360,11 @@ pub struct Hy41VisionEncoder {
 }
 
 impl Hy41VisionEncoder {
-    /// `shard 1`만 mmap하고 441개 `vit.*` exact BF16 텐서 메타·바이트 길이를 검증한다(VRAM 0 B).
+    /// 비전 샤드만 mmap하고 441개 `vit.*` exact BF16 텐서 메타·바이트 길이를 검증한다(VRAM 0 B).
     pub fn index_only(model_dir: &Path) -> Result<Self, String> {
-        let pack = Fitq2Pack::open_selected(model_dir, &[HY41V_SHARD]).map_err(|e| format!("Hy4.1 비전 샤드 열기 실패: {e}"))?;
+        let pack = Fitq2Pack::open_matching(model_dir, |m| m.tensors.iter()
+            .filter(|(name, _)| name.starts_with("vit."))
+            .map(|(_, rec)| rec.shard).collect()).map_err(|e| format!("Hy4.1 비전 샤드 열기 실패: {e}"))?;
         let specs = hy41_vit_tensor_specs();
         let n_vit = pack.manifest().tensors.keys().filter(|k| k.starts_with("vit.")).count();
         if n_vit != HY41V_TENSOR_COUNT || specs.len() != HY41V_TENSOR_COUNT {
@@ -372,8 +372,8 @@ impl Hy41VisionEncoder {
         }
         for (name, shape) in &specs {
             let t = pack.tensor(name).ok_or_else(|| format!("{name} 누락"))?;
-            if !matches!(&t.storage, Fitq2Storage::Exact { dtype } if dtype == "BF16") || t.shape != *shape || t.shard != HY41V_SHARD {
-                return Err(format!("{name}: exact BF16 {shape:?} shard {HY41V_SHARD} 계약 위반"));
+            if !matches!(&t.storage, Fitq2Storage::Exact { dtype } if dtype == "BF16") || t.shape != *shape {
+                return Err(format!("{name}: exact BF16 {shape:?} 계약 위반"));
             }
             let len = pack.part_bytes(name, "data").map_err(|e| e.to_string())?.len();
             if len as u64 != 2 * shape.iter().product::<u64>() {

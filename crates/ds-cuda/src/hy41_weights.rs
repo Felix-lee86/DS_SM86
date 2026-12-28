@@ -3,17 +3,11 @@
 //! 설계 문서: `docs/DESIGN_HY41.md` §3·§4.
 //!
 //! - [`Hy41CoreWeights`]: 42층 언어 코어(`L0..L41` Gated MLA + iHC + Indexer + Dense/LatentMoE +
-//!   Engram 4층 투영부 + `lm_head`/`model.norm`/`hc_head`)를 [`Fitq2GpuArena`] 단일 슬랩으로 VRAM 적재.
-//!   `embed_tokens`(`int8row`)는 호스트 제로카피 [`Fitq2HostTables`]로 상주(VRAM `+0 B`).
-//! - [`Hy41HostExpertIndex`]: shard `02..22`(68 GiB) 없이 manifest만으로 41층 × 512 전문가의
-//!   `(shard, code_id, unit, streams/s_row/out_signs/sign_in 범위)`를 인덱싱. 샤드 오픈 시 0-copy 슬라이스 반환.
-//! - [`Hy41DflyMeta`] / [`Hy41VisionMeta`]: shard `00~01`에 이미 포함된 내장 `DFly2.1`(5층 BF16)과
-//!   `SigLIP2` 비전(27층 BF16) 텐서 메타/제로카피 슬라이스 접근자(Phase 후속 로더 준비).
-//!
-//! 기존 `Fitq2Pack::open()`(전 샤드 검증) 동작은 불변이며, 코어 단독 반입은
-//! `Fitq2Pack::open_selected(dir, &HY41_CORE_SHARDS)`를 사용한다.
+//!   Engram 투영부와 헤드)를 GPU 슬랩에 적재하며 임베딩은 호스트에서 행별로 읽는다.
+//! - 전문가·DFly·Engram 샤드 및 입력 부호는 매니페스트의 실제 참조를 따른다.
+//! - 압축 배포본의 행 스케일은 최초 접근 시 한 번만 FP32로 확장한다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,8 +32,6 @@ pub const HY41_HIDDEN_SIZE: u32 = 3072;
 pub const HY41_HC_MULT: usize = 4;
 /// LatentMoE 라우티드 전문가 수.
 pub const HY41_NUM_EXPERTS: usize = 512;
-/// 코어가 위치한 샤드 인덱스(`model-00001/00002-of-00027.safetensors`).
-pub const HY41_CORE_SHARDS: [usize; 2] = [0, 1];
 /// DSA(Compressed Indexer) 12층(0-기준).
 pub const HY41_DSA_LAYERS: [usize; 12] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
 /// Engram 4층(0-기준).
@@ -308,7 +300,7 @@ fn exact_param(pack: &Fitq2Pack, arena: &Fitq2GpuArena<'_>, name: &str) -> Resul
     })
 }
 
-fn linear(pack: &Fitq2Pack, arena: &Fitq2GpuArena<'_>, name: &str) -> Result<Hy41Linear, String> {
+pub(crate) fn linear(pack: &Fitq2Pack, arena: &Fitq2GpuArena<'_>, name: &str) -> Result<Hy41Linear, String> {
     let meta = pack
         .tensor(name)
         .ok_or_else(|| format!("Hy41 필수 텐서 메타 누락: {name}"))?;
@@ -335,7 +327,7 @@ fn linear(pack: &Fitq2Pack, arena: &Fitq2GpuArena<'_>, name: &str) -> Result<Hy4
 
 /// 코어 VRAM에 올리지 않는 호스트 전용 선형(`kv_b_proj`). 형상·코덱 메타만 담고 디바이스 주소는 0이다.
 /// 소비자는 `unpack_kv`(호스트 팩 언팩)뿐이며 커널 바인딩으로 쓰지 않는다.
-fn host_linear(pack: &Fitq2Pack, name: &str) -> Result<Hy41Linear, String> {
+pub(crate) fn host_linear(pack: &Fitq2Pack, name: &str) -> Result<Hy41Linear, String> {
     let meta = pack
         .tensor(name)
         .ok_or_else(|| format!("Hy41 필수 텐서 메타 누락: {name}"))?;
@@ -403,10 +395,32 @@ fn exact_meta_nbytes(rec: &Fitq2TensorRecord) -> Result<u64, String> {
         .ok_or_else(|| "exact 바이트 오버플로".to_string())
 }
 
-/// 코어 VRAM 슬랩에 적재할 텐서 판별식(샤드 00~01의 언어 코어 + iHC + Engram 투영 + lm_head).
-/// `embed_tokens`(int8row)는 호스트 상주, `model.dfly_layers.*`/`vit.*`는 별도 보조 로더 대상이라 제외.
-pub fn is_hy41_core_vram_tensor(name: &str, meta: &Fitq2TensorRecord) -> bool {
-    if meta.shard > 1 {
+/// 실제 텐서 배치와 입력 부호 참조로 샤드를 고른다. 한 샤드에 여러 용도가 섞일 수 있다.
+pub(crate) fn hy41_shards(m: &Fitq2Manifest, include_experts: bool) -> Vec<usize> {
+    let mut selected = BTreeSet::new();
+    for (name, rec) in &m.tensors {
+        if matches!(rec.storage, Fitq2Storage::Signs { .. })
+            || name.starts_with("vit.")
+            || name.contains(".multi_head_embedding.embedding.weight")
+            || (!include_experts && (name.contains(".mlp.experts.") || name.starts_with("model.dfly_layers.")))
+        {
+            continue;
+        }
+        selected.insert(rec.shard);
+        if let Fitq2Storage::Packed { sign_in: Some(key), .. }
+            | Fitq2Storage::Plain8 { sign_in: Some(key), .. } = &rec.storage
+        {
+            if let Some(sign) = m.tensors.get(key) {
+                selected.insert(sign.shard);
+            }
+        }
+    }
+    selected.into_iter().collect()
+}
+
+/// 코어 VRAM에는 전문가와 대형 조회 테이블을 올리지 않는다.
+pub fn is_hy41_core_vram_tensor(name: &str, _meta: &Fitq2TensorRecord) -> bool {
+    if name.contains(".mlp.experts.") || name.contains(".multi_head_embedding.embedding.weight") {
         return false;
     }
     if name == "model.embed_tokens.weight" {
@@ -437,18 +451,14 @@ pub struct Hy41CoreWeights<'d> {
 }
 
 impl<'d> Hy41CoreWeights<'d> {
-    /// shard `00~01`만 존재하는 디렉토리에서 42층 언어 코어 전체를 VRAM에 적재한다.
-    ///
-    /// - `Fitq2Pack::open_selected(dir, &HY41_CORE_SHARDS)`로 코어 샤드만 mmap 오픈
-    /// - 코어 텐서는 [`Fitq2GpuArena`] 단일 슬랩(`256B` 정렬)으로 H2D 적재
-    /// - `model.embed_tokens.weight`(`int8row`)는 호스트 제로카피 mmap 테이블로 상주
+    /// 코어의 샤드만 열고 임베딩은 호스트에서 행 단위로 읽는다.
     pub fn load_core_only(
         dir: &Path,
         driver: &'d CudaDriver,
         context: CUcontext,
     ) -> Result<Self, String> {
         let pack = Arc::new(
-            Fitq2Pack::open_selected(dir, &HY41_CORE_SHARDS)
+            Fitq2Pack::open_matching(dir, |m| hy41_shards(m, false))
                 .map_err(|e| format!("Hy41 코어 샤드 open_selected 실패: {e}"))?,
         );
         if let Some(mt) = pack.manifest().model_type() {
@@ -459,7 +469,16 @@ impl<'d> Hy41CoreWeights<'d> {
             }
         }
 
-        let arena = Fitq2GpuArena::load(driver, context, &pack, is_hy41_core_vram_tensor)
+        let signs: BTreeSet<_> = pack.manifest().tensors.iter().filter_map(|(name, rec)| {
+            if !is_hy41_core_vram_tensor(name, rec) { return None; }
+            match &rec.storage {
+                Fitq2Storage::Packed { sign_in, .. } | Fitq2Storage::Plain8 { sign_in, .. } => sign_in.as_deref(),
+                _ => None,
+            }
+        }).collect();
+        let arena = Fitq2GpuArena::load(driver, context, &pack, |name, rec| {
+            is_hy41_core_vram_tensor(name, rec) || signs.contains(name)
+        })
             .map_err(|e| format!("Hy41 코어 GPU 아레나 적재 실패: {e}"))?;
 
         let embed_tokens_name = "model.embed_tokens.weight".to_string();
@@ -469,7 +488,7 @@ impl<'d> Hy41CoreWeights<'d> {
         let embed_tbl = host_tables
             .table(&embed_tokens_name)
             .ok_or_else(|| "Hy41 embed_tokens 호스트 테이블 누락".to_string())?;
-        if embed_tbl.encoding != Fitq2HostEncoding::Int8Row
+        if !matches!(embed_tbl.encoding, Fitq2HostEncoding::Int8Row | Fitq2HostEncoding::ExactBf16)
             || embed_tbl.rows != 120_832
             || embed_tbl.cols != HY41_HIDDEN_SIZE as usize
         {
@@ -670,7 +689,10 @@ fn build_engram(
             &format!("{p}.unified_per_hc_scales.{i}"),
         )?);
     }
-    let mhe_name = format!("{p}.multi_head_embedding.embedding.weight");
+    let mut mhe_name = format!("{p}.multi_head_embedding.embedding.weight");
+    if pack.tensor(&mhe_name).is_none() {
+        mhe_name.push_str(".qweight");
+    }
     let mhe_meta = pack
         .tensor(&mhe_name)
         .ok_or_else(|| format!("Hy41 필수 텐서 메타 누락: {mhe_name}"))?;
@@ -804,18 +826,15 @@ impl Hy41HostExpertIndex {
     ) -> Result<Self, String> {
         let mut tables = Vec::with_capacity(layers.len());
         for &layer in layers {
-            let shared_sign_name = format!("L{layer}.in.mlp.experts.gate_up");
-            let shared_signs = manifest
-                .tensors
-                .get(&shared_sign_name)
-                .ok_or_else(|| format!("Hy41 전문가 공용 sign_in 텐서 누락: {shared_sign_name}"))?;
-            let gate_up_sign_in = signs_ref(&shared_sign_name, shared_signs)?;
-
+            let expert_name = |e: usize, proj: &str| {
+                let short = format!("model.layers.{layer}.mlp.experts.{e}.{proj}");
+                if manifest.tensors.contains_key(&short) { short } else { format!("{short}_proj.weight") }
+            };
             let mut down = Vec::with_capacity(num_experts);
             let mut gate_up = Vec::with_capacity(num_experts);
             for e in 0..num_experts {
-                let down_name = format!("model.layers.{layer}.mlp.experts.{e}.down");
-                let gate_name = format!("model.layers.{layer}.mlp.experts.{e}.gate_up");
+                let down_name = expert_name(e, "down");
+                let gate_name = expert_name(e, "gate_up");
                 let drec = manifest
                     .tensors
                     .get(&down_name)
@@ -827,6 +846,12 @@ impl Hy41HostExpertIndex {
                 down.push(expert_meta(manifest, layer, e, &down_name, drec)?);
                 gate_up.push(expert_meta(manifest, layer, e, &gate_name, grec)?);
             }
+            let sign = gate_up.first().and_then(|g| g.sign_in_name.as_deref())
+                .ok_or_else(|| format!("Hy41 L{layer} gate_up 입력 부호 누락"))?;
+            if gate_up.iter().any(|g| g.sign_in_name.as_deref() != Some(sign)) {
+                return Err(format!("Hy41 L{layer} gate_up 입력 부호가 공용이 아님"));
+            }
+            let gate_up_sign_in = signs_ref(sign, &manifest.tensors[sign])?;
             tables.push(Hy41LayerExpertTable {
                 layer,
                 num_experts,
@@ -1105,7 +1130,12 @@ fn aux_tensor_from_meta(name: &str, rec: &Fitq2TensorRecord) -> Result<Hy41AuxTe
     };
     let nbytes = match &rec.storage {
         Fitq2Storage::Exact { .. } => exact_meta_nbytes(rec)?,
-        other => return Err(format!("Hy41 보조 메타 {name}: exact만 지원({other:?})")),
+        Fitq2Storage::Packed { code, rot_out, .. } => {
+            let [n, k] = rec.shape[..] else { return Err(format!("{name} 선형 차원 오류")); };
+            n / 16 * (k / 16) * code.words_per_tile() as u64 * 4 + n * 4
+                + if *rot_out > 1 { n.div_ceil(32) * 4 } else { 0 }
+        }
+        other => return Err(format!("Hy41 보조 메타 {name}: 미지원 형식({other:?})")),
     };
     Ok(Hy41AuxTensor {
         name: name.to_string(),
@@ -1494,7 +1524,7 @@ mod tests {
         );
 
         // 1) 호스트 메타만으로 인덱스 구축(샤드 02..22 없이).
-        let meta_pack = Fitq2Pack::open_selected(dir, &HY41_CORE_SHARDS)
+        let meta_pack = Fitq2Pack::open_matching(dir, |m| hy41_shards(m, false))
             .expect("Hy41 코어 샤드 open_selected");
         assert_eq!(meta_pack.opened_shards(), vec![0, 1]);
         let expert_index = Hy41HostExpertIndex::from_manifest(meta_pack.manifest())

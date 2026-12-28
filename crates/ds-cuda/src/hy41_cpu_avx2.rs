@@ -50,7 +50,7 @@ pub struct Hy41Avx2Tensor {
     pub streams: *const c_void,
     /// 행별 스케일 `s_row[N]` (FP32, mmap 제로카피).
     pub s_row: *const f32,
-    /// 출력 부호 `out_signs` (`ceil(N/32)` u32, 비트 1 = -1).
+    /// 출력 회전이 없으면 null, 그 외에는 출력 부호 `out_signs` (`ceil(N/32)` u32, 비트 1 = -1).
     pub out_signs: *const u32,
     /// `down` 입력 부호 `sign_in` (`ceil(K/32)` u32); gate_up에서는 미사용(`null` 가능).
     pub sign_in: *const u32,
@@ -107,9 +107,6 @@ impl Hy41Avx2Tensor {
         }
         if self.s_row.is_null() {
             return Err(format!("{label}: s_row 포인터가 null"));
-        }
-        if self.out_signs.is_null() {
-            return Err(format!("{label}: out_signs 포인터가 null"));
         }
         Ok(())
     }
@@ -1498,6 +1495,15 @@ mod tests {
 
     #[test]
     fn row_split_matches_single_thread_bit_exact() {
+        check_row_split(true);
+    }
+
+    #[test]
+    fn rot_out_one_row_split_matches_single_thread() {
+        check_row_split(false);
+    }
+
+    fn check_row_split(rotate: bool) {
         if !avx2_available() {
             return;
         }
@@ -1524,7 +1530,7 @@ mod tests {
             }
         }
         // 혼합 코덱 3개(fq2, fq3, plain8) < 4스레드 → split_mode 자동 진입 검증.
-        let cids = [6u32, 8u32, 15u32];
+        let cids = if rotate { [6u32, 8u32, 15u32] } else { [7, 8, 9] };
         let mut bufs = Vec::new();
         let mut jobs = Vec::new();
         for (ei, &cid) in cids.iter().enumerate() {
@@ -1548,7 +1554,7 @@ mod tests {
                 0.125,
                 gu_s.as_ptr().cast(),
                 gu_r.as_ptr(),
-                gu_os.as_ptr(),
+                if rotate { gu_os.as_ptr() } else { std::ptr::null() },
                 std::ptr::null(),
             );
             let dn = Hy41Avx2Tensor::new(
@@ -1558,7 +1564,7 @@ mod tests {
                 0.125,
                 dn_s.as_ptr().cast(),
                 dn_r.as_ptr(),
-                dn_os.as_ptr(),
+                if rotate { dn_os.as_ptr() } else { std::ptr::null() },
                 dn_is.as_ptr(),
             );
             jobs.push(ColdExpertJob::new(gu, dn).with_weights(&[0.25 + 0.1 * *ei as f32, 0.35]));

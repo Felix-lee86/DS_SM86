@@ -1604,16 +1604,26 @@ impl Fitq2Manifest {
         if meta.contains_key("sizes") || meta.contains_key("stats") {
             return Err(invalid("fitq_manifest.json 금지 meta 키(sizes/stats) 포함"));
         }
-        let snapshot = req_str(meta, "snapshot", "meta.snapshot")?.to_string();
+        // 스냅샷 정보가 없는 FITQ v2 배포본은 표준 텐서 경로를 사용한다.
+        let snapshot = match meta.get("snapshot") {
+            Some(_) => req_str(meta, "snapshot", "meta.snapshot")?.to_string(),
+            None => SNAPSHOT_V2.to_string(),
+        };
         if snapshot != SNAPSHOT_V2 && snapshot != SNAPSHOT_V2_DEV {
             return Err(invalid(format!("지원하지 않는 meta.snapshot: {snapshot}")));
         }
-        let names = parse_names(meta)?;
+        let names = if meta.contains_key("names") {
+            parse_names(meta)?
+        } else {
+            Fitq2Names {
+                embedding: "model.embed_tokens.weight".into(),
+                experts: "mlp.experts".into(),
+                head: "lm_head.weight".into(),
+                layers: "model.layers.".into(),
+            }
+        };
 
-        if !meta.contains_key("partial") {
-            return Err(invalid("meta.partial 필수 키 누락"));
-        }
-        let partial = meta.get("partial").unwrap();
+        let partial = meta.get("partial").unwrap_or(&Value::Null);
         if !partial.is_null() {
             return Err(invalid(
                 "meta.partial이 non-null인 부분 체크포인트 거부(기본 동작)",
@@ -1669,9 +1679,9 @@ impl Fitq2Manifest {
             }
             let bytes = req_u64(so, "bytes", &format!("{sf}.bytes"))?;
             let data_offset = req_u64(so, "data_offset", &format!("{sf}.data_offset"))?;
-            if data_offset % 256 != 0 {
+            if data_offset % 8 != 0 {
                 return Err(invalid(format!(
-                    "{sf}.data_offset={data_offset}가 256의 배수가 아님"
+                    "{sf}.data_offset={data_offset}가 8의 배수가 아님"
                 )));
             }
             let sha256 = req_str(so, "sha256", &format!("{sf}.sha256"))?.to_string();
@@ -1926,8 +1936,35 @@ pub fn compute_weights_sha256(
 // Standard sharded safetensors 샤드 mmap & zero-copy part 슬라이스
 // ---------------------------------------------------------------------------
 
+/// FP16 비트 패턴을 IEEE f32로 확장한다.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // 서브노멀: mant * 2^-24
+            let value = (mant as f32) * 2.0_f32.powi(-24);
+            return if sign == 1 { -value } else { value };
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            (sign << 31) | 0x7f80_0000
+        } else {
+            (sign << 31) | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
 #[derive(Debug, Clone)]
 struct SafetensorEntry {
+    // 압축 배포본의 F16 행 스케일만 최초 접근 시 한 번 확장한다.
+    rows: std::sync::OnceLock<Vec<f32>>,
     dtype: String,
     shape: Vec<u64>,
     start: u64,
@@ -1996,9 +2033,9 @@ impl Fitq2Shard {
         let data_start = 8u64
             .checked_add(header_len)
             .ok_or_else(|| invalid("safetensors data_start 오버플로"))?;
-        if data_start % 256 != 0 {
+        if data_start % 8 != 0 {
             return Err(invalid(format!(
-                "샤드 데이터 시작 256바이트 정렬 위반({}): data_start={data_start}",
+                "샤드 데이터 시작 8바이트 정렬 위반({}): data_start={data_start}",
                 path.display()
             )));
         }
@@ -2084,6 +2121,7 @@ impl Fitq2Shard {
             header.insert(
                 name.clone(),
                 SafetensorEntry {
+                    rows: Default::default(),
                     dtype,
                     shape,
                     start,
@@ -2214,9 +2252,15 @@ impl Fitq2Pack {
     /// 열지 않은 샤드의 파일은 존재할 필요 없으며, 그 샤드의 텐서를 `part_bytes()`로
     /// 조회할 때 명시적 에러를 반환한다. 같은 인덱스 중복은 무시한다.
     pub fn open_selected(dir: &Path, shard_indices: &[usize]) -> Result<Self> {
+        Self::open_matching(dir, |_| shard_indices.to_vec())
+    }
+
+    /// 매니페스트를 한 번만 읽고 텐서 배치에 따라 열 샤드를 고른다.
+    pub fn open_matching(dir: &Path, select: impl FnOnce(&Fitq2Manifest) -> Vec<usize>) -> Result<Self> {
         let manifest = Self::load_manifest(dir)?;
+        let shard_indices = select(&manifest);
         let mut shards: Vec<Option<Fitq2Shard>> = (0..manifest.shards.len()).map(|_| None).collect();
-        for &idx in shard_indices {
+        for idx in shard_indices {
             let sm = manifest.shards.get(idx).ok_or_else(|| {
                 invalid(format!(
                     "open_selected 샤드 인덱스 범위 오류: {idx} >= {}",
@@ -2254,6 +2298,19 @@ impl Fitq2Pack {
                         shard.meta.file
                     ))
                 })?;
+                if matches!(rec.storage, Fitq2Storage::Packed { .. }) {
+                    // 표준 U32 타일과 같은 바이트열을 U8 벡터로 저장한 경우다.
+                    if part == "streams" && entry.dtype == "U8"
+                        && entry.shape == [numel_u64(&exp_shape, "streams")?.checked_mul(4)
+                            .ok_or_else(|| invalid("streams 크기 오버플로"))?]
+                        && entry.start % 4 == 0
+                    {
+                        continue;
+                    }
+                    if part == "s_row" && entry.dtype == "F16" && entry.shape == exp_shape {
+                        continue;
+                    }
+                }
                 if entry.dtype != exp_dtype || entry.shape != exp_shape {
                     return Err(invalid(format!(
                         "텐서 {name}.{part}({st_name}) dtype/shape 불일치: 실제 {} {:?}, 기대 {} {:?}",
@@ -2376,7 +2433,7 @@ impl Fitq2Pack {
             .collect()
     }
 
-    /// 텐서 파트 바이트를 mmap에서 복사 없이 슬라이스로 반환한다.
+    /// mmap 뷰를 반환한다. packed F16 행 스케일은 커널 ABI에 맞춰 FP32로 한 번만 확장한다.
     pub fn part_bytes(&self, tensor: &str, part: &str) -> Result<&[u8]> {
         let rec = self
             .manifest
@@ -2422,10 +2479,15 @@ impl Fitq2Pack {
             .ok_or_else(|| invalid("파트 종료 오프셋 오버플로"))?;
         let s = usize::try_from(start).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
         let e = usize::try_from(end).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
-        shard
-            .mmap
-            .get(s..e)
-            .ok_or_else(|| invalid("파트 바이트 범위가 mmap 범위를 벗어남"))
+        let bytes = shard.mmap.get(s..e)
+            .ok_or_else(|| invalid("파트 바이트 범위가 mmap 범위를 벗어남"))?;
+        if part == "s_row" && entry.dtype == "F16" {
+            let rows = entry.rows.get_or_init(|| bytes.chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect());
+            // FP32 저장소의 수명은 이 샤드와 동일하다.
+            return Ok(unsafe { std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * 4) });
+        }
+        Ok(bytes)
     }
 }
 
@@ -3202,6 +3264,38 @@ mod tests {
         })
         .unwrap();
         assert!(Fitq2Pack::open(&d_feat).is_err());
+    }
+
+    #[test]
+    fn fitq2_compact_manifest_305bpw() {
+        let dir = temp_dir("compact_305");
+        let (data, offset) = build_safetensors(&[
+            ("t.q.streams", "U8", vec![16], u32s_to_bytes(&sample_packed_words())),
+            ("t.q.s_row", "F16", vec![16], [0x00, 0x38].repeat(16)),
+            ("L0.in.q.signs", "U32", vec![1], u32s_to_bytes(&[0xaaaa_5555])),
+        ], "2.0");
+        build_checkpoint(&dir, "2.0", |v| {
+            let meta = v["meta"].as_object_mut().unwrap();
+            for key in ["snapshot", "model", "partial", "names", "a8_block_size"] {
+                meta.remove(key);
+            }
+            meta.insert("required_features".into(), json!([]));
+            let shard = &mut meta.get_mut("shards").unwrap()[0];
+            shard["data_offset"] = json!(offset);
+            shard["bytes"] = json!(data.len());
+            shard["sha256"] = json!(sha256_hex(&data));
+            std::fs::write(dir.join(shard["file"].as_str().unwrap()), &data).unwrap();
+            v["tensors"]["model.layers.0.self_attn.q_proj.weight"]["code_id"] = json!(100);
+            v["tensors"]["model.embed_tokens.weight"]["engram_quant"] = json!("int4_group128");
+        }).unwrap();
+        let pack = Fitq2Pack::open(&dir).unwrap();
+        assert_eq!(pack.manifest().names.head, "lm_head.weight");
+        assert_eq!(pack.manifest().snapshot, SNAPSHOT_V2);
+        let name = "model.layers.0.self_attn.q_proj.weight";
+        assert_eq!(pack.part_bytes(name, "streams").unwrap(), u32s_to_bytes(&sample_packed_words()));
+        let rows = pack.part_bytes(name, "s_row").unwrap();
+        assert_eq!(rows, f32s_to_bytes(&[0.5; 16]));
+        assert_eq!(rows.as_ptr(), pack.part_bytes(name, "s_row").unwrap().as_ptr());
     }
 
     #[test]

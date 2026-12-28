@@ -124,10 +124,12 @@ FQ2_INLINE void project(Table tab, const int8_t* a, const float* scales, const i
         float4 x = reinterpret_cast<float4*>(sm.ep[tok])[lane];
         x.x *= r.x * unit; x.y *= r.y * unit;
         x.z *= r.z * unit; x.w *= r.w * unit;
-        pair(x.x,x.y); pair(x.z,x.w); pair(x.x,x.z); pair(x.y,x.w);
-        const u32* s = tab.ptr<u32>(2);
-        x.x = inverse(x.x,s,i);   x.y = inverse(x.y,s,i+1);
-        x.z = inverse(x.z,s,i+2); x.w = inverse(x.w,s,i+3);
+        // 출력 부호가 없으면 rot_out=1이다. 입력 부호는 독립적으로 유지한다.
+        if (const u32* s = tab.ptr<u32>(2)) {
+            pair(x.x,x.y); pair(x.z,x.w); pair(x.x,x.z); pair(x.y,x.w);
+            x.x = inverse(x.x,s,i);   x.y = inverse(x.y,s,i+1);
+            x.z = inverse(x.z,s,i+2); x.w = inverse(x.w,s,i+3);
+        }
         *reinterpret_cast<float4*>(out+tok*n+i) = x;
     }
 }
