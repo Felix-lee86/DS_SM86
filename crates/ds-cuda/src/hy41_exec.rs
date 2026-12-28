@@ -2584,7 +2584,6 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     pf: Option<PrefillState<'d>>,
     /// `M<=GRAPH_MAX_M` MoE 고정 구간 CUDA Graph 캐시(route / shared는 [`graph_idx`] 색인, combine은 층별 `(M, 출력 주소)`).
     g_moe_route: Vec<Option<(u32, u64, CudaGraphExec<'d>)>>,
-    g_shared: Vec<Option<CudaGraphExec<'d>>>,
     g_combine: Vec<Vec<(usize, u64, CudaGraphExec<'d>)>>,
 }
 
@@ -2859,7 +2858,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             host_report: String::new(),
             pf: None,
             g_moe_route: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
-            g_shared: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
             g_combine: (0..HY41_NUM_LAYERS).map(|_| Vec::new()).collect(),
         };
         executor.preload_hot();
@@ -3814,6 +3812,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 let weights = ids + (m * 16 * 4) as u64;
                 let [a8, scale, sum] = route_a8(ids, m);
                 let sign_ptr = self.sign_in_dev[layer - 1].as_raw();
+                let pin_ptr = self.route_pin.as_mut_ptr().cast::<u8>();
+                let rlen = route_bytes(m);
+                let route_ready = &self.route_ready;
+                let driver = self.driver;
+                let s = &w.shared_experts;
                 e.k.st.begin_capture(StreamCaptureMode::Relaxed).map_err(err)?;
                 let r = (|| -> Result<()> {
                     e.pre(&l.hc_mlp, &l.post_attention_layernorm, m)?;
@@ -3821,6 +3824,13 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                     e.k.project(&w.router.gate_weight, x, e.router.as_raw(), m, 512, D)?;
                     e.k.launch(Hy41RouterTopk16, m, 1, 512, args![e.router.as_raw(), bias, ids, weights, mask, cache_bias])?;
                     e.k.fit.quant_a8_b128_f32(&e.k.st, e.routed.as_raw(), sign_ptr, a8, scale, sum, m as u32, HY41_INTER as u32, 128)?;
+                    // route D2H + route_ready 이벤트 + 공유 MLP를 한 그래프 세그먼트로 융합:
+                    // 호스트는 route_ready(그래프 내 event record 노드)만 기다리고 CPU Cold를 시작,
+                    // GPU는 같은 그래프 안에서 곧바로 공유 MLP를 이어 실행한다(그래프 launch 41회·API 123회/토큰 절감).
+                    let buf = unsafe { std::slice::from_raw_parts_mut(pin_ptr, rlen) };
+                    driver.memcpy_d2h_async_at(buf, ids, e.stream()).map_err(err)?;
+                    route_ready.record(e.stream()).map_err(err)?;
+                    e.swiglu(&s.gate_proj, &s.up_proj, &s.down_proj, m, HY41_INTER)?;
                     Ok(())
                 })();
                 let g = e.k.st.end_capture().map_err(err)?;
@@ -3828,19 +3838,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 self.g_moe_route[gi] = Some((key.0, key.1, g.instantiate(0).map_err(err)?));
             }
             self.g_moe_route[gi].as_ref().unwrap().2.launch(self.exec.stream()).map_err(err)?;
-            let buf = &mut self.route_pin.as_mut_slice()[..route_bytes(m)];
-            self.driver.memcpy_d2h_async_at(buf, ids, self.exec.stream()).map_err(err)?;
-            self.route_ready.record(self.exec.stream()).map_err(err)?;
-            if self.g_shared[gi].is_none() {
-                let e = &self.exec;
-                let s = &w.shared_experts;
-                e.k.st.begin_capture(StreamCaptureMode::Relaxed).map_err(err)?;
-                let r = e.swiglu(&s.gate_proj, &s.up_proj, &s.down_proj, m, HY41_INTER);
-                let g = e.k.st.end_capture().map_err(err)?;
-                r?;
-                self.g_shared[gi] = Some(g.instantiate(0).map_err(err)?);
-            }
-            self.g_shared[gi].as_ref().unwrap().launch(self.exec.stream()).map_err(err)?;
             return Ok(());
         }
         let e = &mut self.exec;

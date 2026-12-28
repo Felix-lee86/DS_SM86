@@ -78,6 +78,10 @@ impl AnonRegion {
         if p as isize == -1 {
             return Err(format!("익명 mmap {len} B 실패"));
         }
+        if len >= 2 << 20 && std::env::var("HY41_SLAB_HUGEPAGE").ok().as_deref() == Some("1") {
+            // 14 = MADV_HUGEPAGE: 4 KiB anon 슬랩의 TLB/프리페치 손실 A/B용(기본 off).
+            unsafe { madvise(p, len, 14) };
+        }
         Ok(Self { ptr: p, len })
     }
     pub fn ptr(&self) -> *mut u8 {

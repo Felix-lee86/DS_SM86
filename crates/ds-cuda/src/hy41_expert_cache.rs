@@ -1493,9 +1493,11 @@ impl<'d> Hy41ExpertCache<'d> {
         let mut copies: Vec<CopyTask> = Vec::new();
         let slot_len = self.max_slot_len;
         if !bus_idx.is_empty() {
-            // 직전 층 스테이징 H2D 완료 확인(정상 흐름에선 이미 완료 → 비차단).
+            // 직전 층 스테이징 H2D 완료 확인(정상 흐름에선 이미 완료 → query로 동기화 호출 생략).
             if self.fetch_pending {
-                self.fetch_ev.synchronize().map_err(err)?;
+                if !self.fetch_ev.query().map_err(err)? {
+                    self.fetch_ev.synchronize().map_err(err)?;
+                }
                 self.fetch_pending = false;
             }
             let scr = self.scratch.as_ref().map_or(0, |s| s.as_raw());

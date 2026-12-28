@@ -826,9 +826,10 @@ static inline float hsum_ps(__m256 v) {
 
 /* 1행 × mc(1..4) 토큰: 가중치 언팩은 토큰 간 공유, 블록-128마다 A8 스케일을 곱한다. */
 static inline __attribute__((always_inline)) void fast_row_mc(
-    const uint8_t* qs, const uint8_t* qh, uint32_t qhb, int q6, const float* dw, uint32_t G,
+    const uint8_t* row, uint32_t gsize, uint32_t qhb, int q6, uint32_t G,
     const int8_t* a, uint32_t k, const float* sc, uint32_t nb, const __m256i* xo, int m0,
     const int mc, float rs, float* y, uint32_t y_stride, uint32_t local) {
+    (void)qhb;
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[4], blk[4];
     for (int j = 0; j < 4; ++j) acc[j] = _mm256_setzero_ps();
@@ -836,8 +837,11 @@ static inline __attribute__((always_inline)) void fast_row_mc(
         for (int j = 0; j < 4; ++j) blk[j] = _mm256_setzero_ps();
         for (uint32_t gg = 0; gg < 4; ++gg) {
             uint32_t g = b * 4u + gg;
-            __m256i w = fast_unpack(qs + 16u * g, qh + qhb * g, q6);
-            __m256 d = _mm256_set1_ps(dw[g]);
+            const uint8_t* grp = row + (size_t)g * gsize;
+            uint16_t dh;
+            memcpy(&dh, grp, 2);
+            __m256i w = fast_unpack(grp + 2, grp + 18, q6);
+            __m256 d = _mm256_set1_ps(_cvtsh_ss(dh));
             for (int j = 0; j < mc; ++j) {
                 int m = m0 + j;
                 __m256i x = _mm256_loadu_si256(
@@ -872,22 +876,17 @@ static void fast_gemm_rows(const Hy41Avx2Tensor* t, const int8_t* a, const float
             xo[(size_t)m * G + g] = _mm256_madd_epi16(_mm256_maddubs_epi16(off, x), ones);
         }
     const uint8_t* base = (const uint8_t*)t->streams;
-    float dw[HY41_FAST_MAX_G] __attribute__((aligned(32)));
+    const uint32_t gsize = 2u + 16u + qhb;
     for (uint32_t r = tr_begin << 4; r < (tr_end << 4); ++r) {
         const uint8_t* row = base + (size_t)r * rb;
-        for (uint32_t g = 0; g < G; g += 8)
-            _mm256_store_ps(dw + g,
-                            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(const void*)(row + 2u * g))));
-        const uint8_t* qs = row + 2u * G;
-        const uint8_t* qh = qs + 16u * G;
         float rs = t->s_row[r] * t->unit;
         uint32_t local = r - (tr_begin << 4);
         for (int m0 = 0; m0 < m_tokens; m0 += 4) {
             switch (m_tokens - m0) {
-                case 1: fast_row_mc(qs, qh, qhb, q6, dw, G, a, k, scales, nb, xo, m0, 1, rs, y, y_stride, local); break;
-                case 2: fast_row_mc(qs, qh, qhb, q6, dw, G, a, k, scales, nb, xo, m0, 2, rs, y, y_stride, local); break;
-                case 3: fast_row_mc(qs, qh, qhb, q6, dw, G, a, k, scales, nb, xo, m0, 3, rs, y, y_stride, local); break;
-                default: fast_row_mc(qs, qh, qhb, q6, dw, G, a, k, scales, nb, xo, m0, 4, rs, y, y_stride, local); break;
+                case 1: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 1, rs, y, y_stride, local); break;
+                case 2: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 2, rs, y, y_stride, local); break;
+                case 3: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 3, rs, y, y_stride, local); break;
+                default: fast_row_mc(row, gsize, qhb, q6, G, a, k, scales, nb, xo, m0, 4, rs, y, y_stride, local); break;
             }
         }
     }
@@ -1036,14 +1035,14 @@ long hy41_avx2_fast_convert(const Hy41Avx2Tensor* src, uint32_t code, uint8_t* d
             for (int r = 0; r < 16; ++r)
                 memcpy(q + (size_t)r * k + ct * 16u, tile + r * 16, 16);
         }
+        const uint32_t gsize = 2u + 16u + qhb;
         for (int r = 0; r < 16; ++r) {
             uint8_t* row = dst + ((size_t)tr * 16u + (size_t)r) * rb;
-            uint16_t* dh = (uint16_t*)(void*)row;
-            uint8_t* qs = row + 2u * G;
-            uint8_t* qh = qs + 16u * G;
-            for (uint32_t g = 0; g < G; ++g)
-                lossy += !fast_group(q + (size_t)r * k + g * 32u, signed_x, c2, off, dh + g,
-                                     qs + 16u * g, qh + qhb * g, qhb == 8);
+            for (uint32_t g = 0; g < G; ++g) {
+                uint8_t* grp = row + (size_t)g * gsize;
+                lossy += !fast_group(q + (size_t)r * k + g * 32u, signed_x, c2, off,
+                                     (uint16_t*)(void*)grp, grp + 2, grp + 18, qhb == 8);
+            }
         }
     }
     return lossy;
@@ -1134,11 +1133,11 @@ static void fwht128(float* x) {
     }
     for (int h = 8; h < 128; h <<= 1) {
         for (int i = 0; i < 128; i += 2 * h) {
-            for (int j = 0; j < h; ++j) {
-                float a = x[i + j];
-                float b = x[i + j + h];
-                x[i + j] = a + b;
-                x[i + j + h] = a - b;
+            for (int j = 0; j < h; j += 8) {
+                __m256 a = _mm256_loadu_ps(x + i + j);
+                __m256 b = _mm256_loadu_ps(x + i + j + h);
+                _mm256_storeu_ps(x + i + j, _mm256_add_ps(a, b));
+                _mm256_storeu_ps(x + i + j + h, _mm256_sub_ps(a, b));
             }
         }
     }
