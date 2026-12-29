@@ -318,7 +318,7 @@ impl AppState {
         let engine = Arc::new(Mutex::new(engine));
         let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
         let scheduler = if let Some(layout) = muse_layout {
-            let cfg = batch_scheduler::SchedConfig::from_env(layout.n_slots);
+            let cfg = batch_scheduler::SchedConfig::from_env_muse(layout.n_slots);
             Some(batch_scheduler::spawn_muse(engine.clone(), cfg, guards.request_timeout)
                 .expect("Muse 다중 슬롯 스케줄러 시작 실패"))
         } else if want_running > 1 && model_kind == ModelKind::Qwen4 && weights_loaded {

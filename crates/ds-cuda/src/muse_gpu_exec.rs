@@ -261,6 +261,30 @@ fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
 /// FITQ2 split-K 워크스페이스(S·M·N·4, 부족하면 호출자가 기존 경로로 폴백).
 /// 검증창 M=16: gate/up 5·16·19968·4 ≈ 6.4 MB, down 13·16·6656·4 ≈ 5.5 MB → 16 MiB.
 const FITQ2_SPLITK_WS_BYTES: usize = 16 << 20;
+
+/// [C4-P26-2A] 패킹 직독 프리필 상한(`DS_MUSE_PACKED_PREFILL_MAX`, 기본 64, 커널 상한 64).
+/// `0`이면 기존 경로(`unpack_s8 + cuBLAS` 등) 그대로(A/B 토글). 숫자 오류는 기본값.
+pub const MUSE_PACKED_PREFILL_MAX_DEFAULT: u32 = 64;
+pub fn muse_packed_prefill_max_from(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(MUSE_PACKED_PREFILL_MAX_DEFAULT)
+        .min(64)
+}
+fn muse_packed_prefill_max() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| muse_packed_prefill_max_from(std::env::var("DS_MUSE_PACKED_PREFILL_MAX").ok().as_deref()))
+}
+/// 프리필 청크 `17..=max` 행이 m32/m64 패킹 직독 융합 MMA를 탄다(`M<=16`은 기존 m16 경로 그대로).
+/// Muse 검증창은 `ATTN_SPLITKV_MAX_ROWS=16` 이하라 이 구간에 들어오지 않는다(AR==Spec 무영향).
+pub fn muse_packed_prefill_takes_with(rows: u32, max: u32) -> bool {
+    rows > 16 && rows <= max
+}
+fn muse_packed_prefill_takes(rows: u32) -> bool {
+    muse_packed_prefill_takes_with(rows, muse_packed_prefill_max())
+        && fitq2_splitk_enabled()
+        && fitq2_m16_fused_enabled()
+}
 fn fitq2_m16_fused_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ2_M16_FUSED").ok().as_deref() != Some("0"))
@@ -3370,6 +3394,10 @@ impl<'a> MuseGpuSession<'a> {
 
     /// FITQ2 대형 프리필 cuBLAS INT8 경로 적격성(단일 층 내 Q/K/V/Gate/Up 양자화 포맷 일관성 보장).
     fn fitq2_cublas_prefill_ok(&self, rows: u32, rot_in: u32) -> bool {
+        // 소청크는 패킹 직독(block-128 A8)으로 간다 → per-row A8 양자화·cuBLAS 융합 소비자 전부 비활성.
+        if muse_packed_prefill_takes(rows) && self.fitq2_splitk_ws.is_some() {
+            return false;
+        }
         if rows < 48 || !fitq2_cublas_prefill_enabled() || !matches!(rot_in, 1 | 128) {
             return false;
         }
@@ -3539,6 +3567,7 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
     ) -> Result<(), MuseExecError> {
         let (fitq2, _, _) = self.fitq2_ctx()?;
+        let packed = muse_packed_prefill_takes(rows);
         if self.fitq2_cublas_prefill_ok(rows, v2.rot_in)
             && v2.n % 128 == 0
             && v2.k % 128 == 0
@@ -3550,6 +3579,32 @@ impl<'a> MuseGpuSession<'a> {
                     return fitq2
                         .i32_epilogue_f32(&self.stream, out, a_scale, a_sum, v2, out, rows)
                         .map_err(MuseExecError::InvalidConfig);
+                }
+            }
+        }
+        // [C4-P26-2A] 소청크(M=17..64) 패킹 직독: 가중치 1회 디코드를 16행 타일 MT개가 공유(unpack_s8·cuBLAS 생략).
+        if packed {
+            if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                let cnt_ptr = self.fitq_splitws_counters.as_ref().map_or(0, DeviceBuf::as_raw);
+                if fitq2
+                    .mma_m16_fused(
+                        &self.stream,
+                        v2,
+                        a,
+                        a_scale,
+                        a_sum,
+                        out,
+                        rows,
+                        ws.as_raw(),
+                        ws.len(),
+                        cnt_ptr,
+                        self.fitq_splitws_tiles as u32,
+                        fitq2_splitk_target_ctas(),
+                        fitq2_fused_gate_s1(),
+                    )
+                    .map_err(MuseExecError::InvalidConfig)?
+                {
+                    return Ok(());
                 }
             }
         }
@@ -3576,7 +3631,8 @@ impl<'a> MuseGpuSession<'a> {
             if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
                 // 융합 m16 (M=1..16 공용): splitk_finish 416회 제거 + S=1 직결 + S>=2 counters 고정순서 합산.
                 // M=1(AR)과 M=2..16(Spec)이 완전히 같은 커널/S를 타므로 AR==Spec 100% 비트 동일 + AR/Spec 동시 가속.
-                if fitq2_m16_fused_enabled() {
+                // M=17..64 소청크는 위 패킹 직독 분기 전용(토글 0이면 기존과 같이 이 블록을 건너뛴다).
+                if fitq2_m16_fused_enabled() && rows <= 16 {
                     let cnt_ptr = self
                         .fitq_splitws_counters
                         .as_ref()
@@ -8099,7 +8155,7 @@ impl<'a> MuseGpuSession<'a> {
             }
             // 혼합 비트율 FITQ 2.0 디코드/검증창(M=1..16 공용 → AR==Spec) 그룹 융합:
             // Q+AttnGate+K+V 4개→1회 런치, Gate+Up 2개→1회 런치(K/V tail 제거 + 런치 416→208 반감).
-            if rows <= 16
+            if (rows <= 16 || muse_packed_prefill_takes(rows))
                 && fitq_group_enabled()
                 && fitq2_splitk_enabled()
                 && fitq2_m16_fused_enabled()
@@ -8143,7 +8199,9 @@ impl<'a> MuseGpuSession<'a> {
                                     .min((nb / 2).max(1))
                                     .min(16)
                             };
+                            // M>16 소청크는 작업공간 부족 시 실행부가 S=1로 내려가므로 항상 적격.
                             let ws_ok = s == 1
+                                || rows > 16
                                 || (s as usize * rows as usize * total_tiles as usize * 128 * 4
                                     <= ws.len()
                                     && cnt_ptr != 0
@@ -12010,6 +12068,40 @@ mod tests {
         ] {
             assert!(src.contains(needle), "세션 트리 API 누락: {needle}");
         }
+    }
+}
+
+#[cfg(test)]
+mod packed_prefill_tests {
+    use super::*;
+
+    #[test]
+    fn packed_prefill_env_contract() {
+        assert_eq!(muse_packed_prefill_max_from(None), 64);
+        assert_eq!(muse_packed_prefill_max_from(Some("0")), 0);
+        assert_eq!(muse_packed_prefill_max_from(Some(" 32 ")), 32);
+        assert_eq!(muse_packed_prefill_max_from(Some("256")), 64, "커널 상한 64");
+        assert_eq!(muse_packed_prefill_max_from(Some("x")), 64);
+        // M<=16은 기존 m16(AR/검증창), 17..=max만 패킹 직독, max 초과·토글 0은 기존 경로.
+        assert!(!muse_packed_prefill_takes_with(16, 64));
+        assert!(muse_packed_prefill_takes_with(17, 64));
+        assert!(muse_packed_prefill_takes_with(64, 64));
+        assert!(!muse_packed_prefill_takes_with(65, 64));
+        assert!(!muse_packed_prefill_takes_with(48, 0));
+        assert!(!muse_packed_prefill_takes_with(48, 32));
+    }
+
+    #[test]
+    fn packed_prefill_routes_before_cublas_and_keeps_old_paths() {
+        let src = include_str!("muse_gpu_exec.rs");
+        let ok = src.find("fn fitq2_cublas_prefill_ok").unwrap();
+        let body = &src[ok..ok + 600];
+        assert!(body.contains("muse_packed_prefill_takes(rows)"), "per-row A8/cuBLAS 융합 소비자 일괄 비활성");
+        let lin = src.find("fn fitq2_linear(").unwrap();
+        let lin = &src[lin..lin + 6000];
+        let packed = lin.find("if packed {").unwrap();
+        assert!(packed < lin.find("self.fitq2_pf.as_ref()").unwrap(), "언팩 경로보다 먼저");
+        assert!(lin.contains("fitq2_m16_fused_enabled() && rows <= 16"), "기존 m16 블록은 M<=16 그대로");
     }
 }
 

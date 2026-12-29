@@ -985,9 +985,85 @@ pub fn sample_gumbel_max_top_k(
     best.map_or(first_id, |(_, id)| id)
 }
 
+/// [C4-P26-2A] 슬롯 1개의 Coupled Gumbel-Max Spec 수락(혼합 온도 배치에서 슬롯마다 독립 호출).
+///
+/// - `rows[i]`: 입력 `x_i`(i=0 확정 루트, i≥1 드래프트 `drafts[i-1]`)의 타깃 후보 `(token_id, logit)`.
+///   행 i는 절대 위치 `base_pos + i + 1`의 토큰을 예측한다.
+/// - 타깃 표본 `y_i = sample_gumbel_max_top_k(rows[i], T, top_p, seed, base_pos + i + 1)`.
+///   드래프터도 같은 `(seed, abs_pos, token_id)` 잡음으로 뽑았다면 분포가 같을 때 표본이 일치하고,
+///   불일치 시 `y_i` 자체가 타깃 분포의 정확한 표본이므로 0% 분포 편향.
+/// - 수락: `y_i == drafts[i]`인 동안 진행. 반환 `(acc, emitted)`, `acc ∈ [1, K]` = 방출 토큰 수 =
+///   커밋할 KV 행 수(입력 `x_0..x_{acc-1}`), `emitted = y_0..y_{acc-1}`(마지막이 다음 루트).
+/// - `T <= 0.01`이면 greedy argmax(동률 작은 ID) → 기존 greedy Spec과 비트 동일.
+pub fn coupled_spec_accept(
+    rows: &mut [Vec<(u32, f32)>],
+    drafts: &[u32],
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    base_pos: usize,
+) -> (usize, Vec<u32>) {
+    assert!(!rows.is_empty() && drafts.len() + 1 == rows.len(), "행 수 = 드래프트 + 1");
+    let mut emitted = Vec::with_capacity(rows.len());
+    for (i, cands) in rows.iter_mut().enumerate() {
+        let y = sample_gumbel_max_top_k(cands, temperature, top_p, seed, base_pos + i + 1);
+        emitted.push(y);
+        if drafts.get(i) != Some(&y) {
+            break;
+        }
+    }
+    (emitted.len(), emitted)
+}
+
 #[cfg(test)]
 mod gumbel_tests {
     use super::*;
+
+    #[test]
+    fn coupled_spec_accept_greedy_full_partial_and_mixed_temperature() {
+        // 행 i 후보: 정답 토큰 10+i가 최대 로짓.
+        let mk = |k: usize| -> Vec<Vec<(u32, f32)>> {
+            (0..k).map(|i| vec![(10 + i as u32, 5.0), (99, 1.0), (7, 0.5)]).collect()
+        };
+        // 전부 수락(K=4 → acc=4, 마지막 y가 다음 루트).
+        let (acc, out) = coupled_spec_accept(&mut mk(4), &[10, 11, 12], 0.0, 1.0, 1, 100);
+        assert_eq!((acc, out), (4, vec![10, 11, 12, 13]));
+        // 두 번째 드래프트 거절 → acc=2, 정정 토큰 11.
+        let (acc, out) = coupled_spec_accept(&mut mk(4), &[10, 99, 12], 0.0, 1.0, 1, 100);
+        assert_eq!((acc, out), (2, vec![10, 11]));
+        // 첫 드래프트 거절 → acc=1(루트 1토큰만 방출).
+        let (acc, _) = coupled_spec_accept(&mut mk(5), &[7, 11, 12, 13], 0.0, 1.0, 1, 0);
+        assert_eq!(acc, 1);
+        // T>0: 드래프터가 같은 (seed, abs_pos) 잡음으로 뽑은 토큰은 같은 분포면 항상 수락된다.
+        let seed = 0xC4_26;
+        let mut rows: Vec<Vec<(u32, f32)>> =
+            (0..8).map(|i| (0..32u32).map(|t| (t, ((t * 7 + i) % 13) as f32 * 0.3)).collect()).collect();
+        let drafts: Vec<u32> = (0..7)
+            .map(|i| sample_gumbel_max_top_k(&mut rows[i].clone(), 0.8, 0.95, seed, 50 + i + 1))
+            .collect();
+        let (acc, out) = coupled_spec_accept(&mut rows, &drafts, 0.8, 0.95, seed, 50);
+        assert_eq!(acc, 8);
+        assert_eq!(&out[..7], &drafts[..]);
+    }
+
+    #[test]
+    fn coupled_spec_accept_is_unbiased_target_sample() {
+        // 드래프트가 엉터리여도 방출 첫 토큰 = 타깃 Gumbel 표본(드래프트와 무관) → 분포 편향 0.
+        let mut hist = [0usize; 4];
+        for seed in 0..4000u64 {
+            let cands = vec![(0u32, 0.0f32), (1, 1.0), (2, 2.0), (3, 0.5)];
+            let mut rows = vec![cands.clone(), cands];
+            let (_, out) = coupled_spec_accept(&mut rows, &[3], 1.0, 1.0, seed, 7);
+            let mut solo = vec![(0u32, 0.0f32), (1, 1.0), (2, 2.0), (3, 0.5)];
+            assert_eq!(out[0], sample_gumbel_max_top_k(&mut solo, 1.0, 1.0, seed, 8));
+            hist[out[0] as usize] += 1;
+        }
+        // softmax(0,1,2,0.5) ≈ (0.0826, 0.2245, 0.6103, 0.1362)
+        let p = [0.0826, 0.2245, 0.6103, 0.1362];
+        for (h, q) in hist.iter().zip(p) {
+            assert!(((*h as f64) / 4000.0 - q).abs() < 0.03, "{hist:?}");
+        }
+    }
 
     #[test]
     fn greedy_is_deterministic_ties_small_id_and_skips_nan() {

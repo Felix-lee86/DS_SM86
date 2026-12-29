@@ -73,12 +73,28 @@ pub struct SchedConfig {
     pub idle_chunk: usize,
 }
 
+/// Qwen4 인터리빙 기본 청크.
+pub const INTERLEAVE_CHUNK_DEFAULT: usize = 256;
+/// [C4-P26-2A] Muse 인터리빙 기본 청크: `M<=64` 패킹 직독 프리필(`DS_MUSE_PACKED_PREFILL_MAX`) 상한과 같다.
+pub const MUSE_INTERLEAVE_CHUNK_DEFAULT: usize = 64;
+
 impl SchedConfig {
     pub fn from_env(max_slots: usize) -> Self {
-        let env = |k: &str, d: usize| {
-            std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(d)
-        };
-        Self { max_slots, interleave_chunk: env("DS_PREFILL_INTERLEAVE_CHUNK", 256), idle_chunk: env("DS_PREFILL_IDLE_CHUNK", 4096) }
+        Self::from_values(max_slots, INTERLEAVE_CHUNK_DEFAULT, |k| std::env::var(k).ok())
+    }
+
+    /// Muse: 사용자가 `DS_PREFILL_INTERLEAVE_CHUNK`를 명시하면 그 값, 아니면 64.
+    pub fn from_env_muse(max_slots: usize) -> Self {
+        Self::from_values(max_slots, MUSE_INTERLEAVE_CHUNK_DEFAULT, |k| std::env::var(k).ok())
+    }
+
+    pub fn from_values(max_slots: usize, interleave_default: usize, get: impl Fn(&str) -> Option<String>) -> Self {
+        let env = |k: &str, d: usize| get(k).and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(d);
+        Self {
+            max_slots,
+            interleave_chunk: env("DS_PREFILL_INTERLEAVE_CHUNK", interleave_default),
+            idle_chunk: env("DS_PREFILL_IDLE_CHUNK", 4096),
+        }
     }
 }
 
@@ -846,6 +862,18 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(r, Ok(3));
         assert_eq!(got, "H#1 H#2 H#3 ");
+    }
+
+    #[test]
+    fn muse_interleave_chunk_default_64_and_user_override_wins() {
+        let none = |_: &str| None;
+        assert_eq!(SchedConfig::from_values(4, MUSE_INTERLEAVE_CHUNK_DEFAULT, none).interleave_chunk, 64);
+        assert_eq!(SchedConfig::from_values(4, INTERLEAVE_CHUNK_DEFAULT, none).interleave_chunk, 256);
+        let user = |k: &str| (k == "DS_PREFILL_INTERLEAVE_CHUNK").then(|| "128".to_string());
+        assert_eq!(SchedConfig::from_values(4, MUSE_INTERLEAVE_CHUNK_DEFAULT, user).interleave_chunk, 128);
+        let bad = |_: &str| Some("0".to_string());
+        let c = SchedConfig::from_values(2, MUSE_INTERLEAVE_CHUNK_DEFAULT, bad);
+        assert_eq!((c.interleave_chunk, c.idle_chunk), (64, 4096));
     }
 
     #[test]

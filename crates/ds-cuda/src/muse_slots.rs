@@ -220,6 +220,194 @@ pub fn plan_muse_slots(
         .unwrap_or(near))
 }
 
+// ===== [C4-P26-2A] 다중 슬롯 배치 Spec(B×K ≤ 16) 패킹·커밋 계획 =====
+
+/// 배치 Spec 메타 i32[48]: `[0..16)` abs_pos[r], `[16..32)` slot[r], `[32..48)` k[r](슬롯 내 순번).
+/// 앞 16워드가 위치라 RoPE 테이블 커널(`positions[row]`)이 그대로 쓴다(`attn_mma_i8_batch_spec_kernel`과 같은 ABI).
+pub const BATCH_SPEC_META_I32: usize = 48;
+pub const BS_POS: usize = 0;
+pub const BS_SLOT: usize = 16;
+pub const BS_K: usize = 32;
+/// 검증창 상한(`ATTN_SPLITKV_MAX_ROWS` = m16 융합 MMA 1회 가중치 읽기 상한).
+pub const BATCH_SPEC_MAX_ROWS: usize = 16;
+
+/// 활성 슬롯 수 `B`별 슬롯당 행 수 `K`(루트 1 + 드래프트 K-1): B=2→8(M16), 3→5(M15), 4→4(M16). B=1은 기존 단독 경로.
+pub const fn batch_spec_k(b: usize) -> Option<usize> {
+    match b {
+        2 => Some(8),
+        3 => Some(5),
+        4 => Some(4),
+        _ => None,
+    }
+}
+
+/// 배치 Spec 슬롯 1개: 확정 길이 `base_pos`(= 루트 토큰의 절대 위치).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecSlot {
+    pub slot: usize,
+    pub base_pos: usize,
+}
+
+/// 슬롯 `b`의 행 `[b*K, (b+1)*K)` = 위치 `base_pos + 0..K`. 슬롯 중복·범위·`B*K>16`은 오류.
+pub fn encode_batch_spec_meta(
+    slots: &[SpecSlot],
+    k: usize,
+    n_slots: usize,
+    slot_ctx: usize,
+) -> Result<[i32; BATCH_SPEC_META_I32], String> {
+    let b = slots.len();
+    if b == 0 || b > n_slots.min(MUSE_MAX_SLOTS) || k == 0 || b * k > BATCH_SPEC_MAX_ROWS {
+        return Err(format!("배치 Spec 형상 오류: B={b}, K={k} (B≤{}, B×K≤16)", n_slots.min(MUSE_MAX_SLOTS)));
+    }
+    let mut m = [0i32; BATCH_SPEC_META_I32];
+    let mut seen = [false; MUSE_MAX_SLOTS];
+    for (i, s) in slots.iter().enumerate() {
+        if s.slot >= n_slots || std::mem::replace(&mut seen[s.slot], true) {
+            return Err(format!("배치 Spec 슬롯 {} 범위 밖 또는 중복", s.slot));
+        }
+        if s.base_pos + k > slot_ctx {
+            return Err(format!("슬롯 {} 위치 {}+{k} > 슬롯 컨텍스트 {slot_ctx}", s.slot, s.base_pos));
+        }
+        for j in 0..k {
+            let r = i * k + j;
+            m[BS_POS + r] = (s.base_pos + j) as i32;
+            m[BS_SLOT + r] = s.slot as i32;
+            m[BS_K + r] = j as i32;
+        }
+    }
+    Ok(m)
+}
+
+/// 수락 커밋 1건: 스테이징 행 `scratch_row..+rows` → 슬롯 `slot`의 `start_pos..+rows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecCommit {
+    pub slot: usize,
+    pub scratch_row: usize,
+    pub start_pos: usize,
+    pub rows: usize,
+}
+
+/// 슬롯별 수락 `acc_b ∈ [1, K]`. 거절된 뒤쪽 `K-acc_b`행은 커밋하지 않는다(스테이징이라 롤백 복사 0 B,
+/// 다음 스텝이 같은 위치부터 다시 스테이징).
+pub fn batch_spec_commit_plan(slots: &[SpecSlot], k: usize, accepted: &[usize]) -> Result<Vec<SpecCommit>, String> {
+    if slots.len() != accepted.len() {
+        return Err("수락 길이 수 ≠ 슬롯 수".into());
+    }
+    slots
+        .iter()
+        .zip(accepted)
+        .enumerate()
+        .map(|(i, (s, &acc))| {
+            if !(1..=k).contains(&acc) {
+                return Err(format!("슬롯 {} 수락 {acc} ∉ [1, {k}]", s.slot));
+            }
+            Ok(SpecCommit { slot: s.slot, scratch_row: i * k, start_pos: s.base_pos, rows: acc })
+        })
+        .collect()
+}
+
+/// DFlash2 슬롯 링 `[시작, 끝)` 오프셋(슬롯마다 독립 BF16 K/V 링, `DflashGpuState::swap_slot_ring`과 같은 공식).
+pub const fn dflash_slot_ring_range(slot: usize) -> (u64, u64) {
+    (slot as u64 * DFLASH_RING_BYTES, (slot as u64 + 1) * DFLASH_RING_BYTES)
+}
+
+#[cfg(test)]
+mod batch_spec_tests {
+    use super::*;
+
+    #[test]
+    fn k_table_fills_m16_window() {
+        assert_eq!(batch_spec_k(1), None, "B=1은 기존 단독 M16/DDTree 경로");
+        for (b, k, m) in [(2, 8, 16), (3, 5, 15), (4, 4, 16)] {
+            assert_eq!(batch_spec_k(b), Some(k));
+            assert_eq!(b * k, m);
+            assert!(m <= BATCH_SPEC_MAX_ROWS);
+        }
+        assert_eq!(batch_spec_k(5), None);
+    }
+
+    #[test]
+    fn meta_packs_contiguous_causal_rows_per_slot() {
+        for b in 2..=4 {
+            let k = batch_spec_k(b).unwrap();
+            let slots: Vec<_> = (0..b).map(|i| SpecSlot { slot: b - 1 - i, base_pos: 100 * i + 7 }).collect();
+            let m = encode_batch_spec_meta(&slots, k, 4, 8192).unwrap();
+            for (i, s) in slots.iter().enumerate() {
+                for j in 0..k {
+                    let r = i * k + j;
+                    assert_eq!(m[BS_POS + r] as usize, s.base_pos + j, "위치 단조 증가");
+                    assert_eq!(m[BS_SLOT + r] as usize, s.slot);
+                    assert_eq!(m[BS_K + r] as usize, j);
+                    // 커널: committed = pos - k = base, 스테이징 첫 행 = r - k = i*K → 같은 슬롯 행만 본다.
+                    assert_eq!(m[BS_POS + r] - m[BS_K + r], s.base_pos as i32);
+                    assert_eq!(r - m[BS_K + r] as usize, i * k);
+                }
+            }
+            for r in b * k..16 {
+                assert_eq!((m[BS_POS + r], m[BS_SLOT + r], m[BS_K + r]), (0, 0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn meta_rejects_bad_shapes() {
+        let s = |slot, base_pos| SpecSlot { slot, base_pos };
+        assert!(encode_batch_spec_meta(&[s(0, 0), s(1, 0), s(2, 0)], 8, 4, 4096).is_err(), "24행");
+        assert!(encode_batch_spec_meta(&[s(0, 0), s(0, 5)], 8, 4, 4096).is_err(), "슬롯 중복");
+        assert!(encode_batch_spec_meta(&[s(0, 0), s(4, 5)], 8, 4, 4096).is_err(), "슬롯 범위");
+        assert!(encode_batch_spec_meta(&[s(0, 4090), s(1, 0)], 8, 4, 4096).is_err(), "컨텍스트 초과");
+        assert!(encode_batch_spec_meta(&[s(0, 4088), s(1, 0)], 8, 4, 4096).is_ok());
+    }
+
+    #[test]
+    fn commit_plan_only_accepted_rows_zero_rollback() {
+        let slots = [SpecSlot { slot: 2, base_pos: 50 }, SpecSlot { slot: 0, base_pos: 9 }, SpecSlot { slot: 3, base_pos: 0 }];
+        let p = batch_spec_commit_plan(&slots, 5, &[5, 1, 3]).unwrap();
+        assert_eq!(
+            p,
+            vec![
+                SpecCommit { slot: 2, scratch_row: 0, start_pos: 50, rows: 5 },
+                SpecCommit { slot: 0, scratch_row: 5, start_pos: 9, rows: 1 },
+                SpecCommit { slot: 3, scratch_row: 10, start_pos: 0, rows: 3 },
+            ]
+        );
+        assert!(batch_spec_commit_plan(&slots, 5, &[0, 1, 1]).is_err());
+        assert!(batch_spec_commit_plan(&slots, 5, &[6, 1, 1]).is_err());
+        assert!(batch_spec_commit_plan(&slots, 5, &[1, 1]).is_err());
+    }
+
+    #[test]
+    fn batch_spec_kernel_abi_matches_meta_and_stages_swa() {
+        let cu = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        assert!(cu.contains(&format!("#define MUSE_BS_POS {BS_POS}")));
+        assert!(cu.contains(&format!("#define MUSE_BS_SLOT {BS_SLOT}")));
+        assert!(cu.contains(&format!("#define MUSE_BS_K {BS_K}")));
+        assert!(cu.contains("attn_mma_i8_batch_spec_kernel"));
+        let host = include_str!("muse_batch.rs");
+        // 프렙은 스테이징(pos=0, capacity=rows), 링 직접 쓰기 금지(SWA 링 셀 = 창).
+        let spec = host.find("MuseStepTag::PrepQ if spec").unwrap();
+        let body = &host[spec..spec + 1500];
+        assert!(body.contains("b.kv_scratch") && body.contains("\"muse_qkv_prep_append_kernel\""));
+        assert!(host.contains("\"attn_mma_i8_batch_spec_kernel\""));
+        assert_eq!(MUSE_SWA_RING_SLOT_BYTES, MUSE_NUM_SWA_LAYERS as u64 * MUSE_SWA_WINDOW as u64 * CELL);
+    }
+
+    #[test]
+    fn dflash_slot_rings_disjoint_and_sized() {
+        // 5층 × 2112셀 × 1024(8헤드×128) × K/V × BF16 = 43,253,760 B = 41.25 MiB/슬롯.
+        assert_eq!(DFLASH_RING_BYTES, 5 * 2112 * 1024 * 4);
+        assert_eq!(DFLASH_RING_BYTES, 43_253_760);
+        for a in 0..MUSE_MAX_SLOTS {
+            let (s0, e0) = dflash_slot_ring_range(a);
+            assert_eq!(e0 - s0, DFLASH_RING_BYTES);
+            for b in a + 1..MUSE_MAX_SLOTS {
+                let (s1, e1) = dflash_slot_ring_range(b);
+                assert!(e0 <= s1 || e1 <= s0, "슬롯 {a}/{b} 링 겹침");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,8 @@
 //! 다중 슬롯 전용 디스패치. 위치·슬롯은 positions[0..8]에서 매번 읽고 그래프에는 주소만 고정한다.
 use super::*;
-use crate::muse_slots::{MuseSlotLayout, DFLASH_RING_BYTES, MUSE_MAX_SLOTS};
+use crate::muse_slots::{
+    MuseSlotLayout, SpecCommit, BATCH_SPEC_MAX_ROWS, BATCH_SPEC_META_I32, DFLASH_RING_BYTES, MUSE_MAX_SLOTS,
+};
 
 /// 단독 AR/검증/드래프트 그래프는 각각 고정된 슬롯 주소를 참조한다.
 #[derive(Default)]
@@ -30,6 +32,63 @@ impl<'a> MuseGpuSession<'a> {
         self.enqueue_rope_table(rows, b)
     }
 
+    /// [C4-P26-2A] 배치 Spec 메타 48워드를 positions에 올리고 `rows`(=B×K)행 RoPE 테이블을 만든다.
+    pub fn upload_batch_spec_meta(
+        &self,
+        meta: &[i32; BATCH_SPEC_META_I32],
+        rows: usize,
+        b: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        if !(2..=BATCH_SPEC_MAX_ROWS).contains(&rows) || b.positions == 0 || b.rope_table == 0 {
+            return Err(MuseExecError::InvalidConfig("Muse 배치 Spec 메타 오류".into()));
+        }
+        let mut bytes = [0; BATCH_SPEC_META_I32 * 4];
+        for (dst, v) in bytes.chunks_exact_mut(4).zip(meta) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver.memcpy_h2d_async_at(b.positions, &bytes, &self.stream)?;
+        self.enqueue_rope_table(rows, b)
+    }
+
+    /// [C4-P26-2A] 배치 Spec 레이어: 프렙은 기존 검증창 스테이징(`muse_qkv_prep_append_kernel`, 행 r → 스크래치 행 r),
+    /// 어텐션은 `attn_mma_i8_batch_spec_kernel`(슬롯 확정 KV + 같은 슬롯 스테이징 행). 투영은 m16 융합(M=B×K≤16, 가중치 1회).
+    pub fn launch_batch_spec_layer(
+        &self,
+        kind: MuseLayerKind,
+        rows: u32,
+        b: &MuseLayerBindings,
+        l: MuseSlotLayout,
+    ) -> Result<(), MuseExecError> {
+        if !(2..=BATCH_SPEC_MAX_ROWS as u32).contains(&rows) || b.kv_scratch == 0 {
+            return Err(MuseExecError::InvalidConfig("Muse 배치 Spec 형상 또는 스테이징 누락".into()));
+        }
+        self.launch_batch_layer_impl(kind, rows, b, l, true)
+    }
+
+    /// [C4-P26-2A] 수락 행만 슬롯 링/Near/Far로 커밋(기존 `kv_commit_batch_kernel`을 슬롯 오프셋으로 재사용).
+    pub fn commit_batch_spec_kv(
+        &self,
+        kind: MuseLayerKind,
+        b: &MuseLayerBindings,
+        l: MuseSlotLayout,
+        plan: &[SpecCommit],
+    ) -> Result<(), MuseExecError> {
+        for c in plan {
+            if c.slot >= l.n_slots || c.scratch_row + c.rows > BATCH_SPEC_MAX_ROWS {
+                return Err(MuseExecError::InvalidConfig("Muse 배치 Spec 커밋 범위 오류".into()));
+            }
+            let slot = c.slot as u64;
+            let mut s = *b;
+            s.swa_ring = b.swa_ring + slot * l.stride();
+            s.global_near = b.global_near + slot * l.stride();
+            s.far_host = if b.far_host == 0 { 0 } else { b.far_host + slot * l.far_stride() };
+            s.kv_scratch = b.kv_scratch + c.scratch_row as u64 * u64::from(MUSE_KV_CELL_BYTES);
+            self.commit_batch_kv_rows(kind, c.start_pos as u32, c.rows as u32, MUSE_KV_CELL_BYTES, &s)?;
+        }
+        Ok(())
+    }
+
     pub fn swap_slot_graphs(&mut self, cache: &mut MuseSlotGraphs<'a>) {
         for (src, dst) in [
             &mut self.verify_graph,
@@ -52,9 +111,21 @@ impl<'a> MuseGpuSession<'a> {
         b: &MuseLayerBindings,
         l: MuseSlotLayout,
     ) -> Result<(), MuseExecError> {
-        if rows == 0
-            || rows as usize > l.n_slots.min(MUSE_MAX_SLOTS)
-            || b.far_at as usize != l.near_cap
+        if rows == 0 || rows as usize > l.n_slots.min(MUSE_MAX_SLOTS) {
+            return Err(MuseExecError::InvalidConfig("Muse 배치 형상 또는 슬롯 불일치".into()));
+        }
+        self.launch_batch_layer_impl(kind, rows, b, l, false)
+    }
+
+    fn launch_batch_layer_impl(
+        &self,
+        kind: MuseLayerKind,
+        rows: u32,
+        b: &MuseLayerBindings,
+        l: MuseSlotLayout,
+        spec: bool,
+    ) -> Result<(), MuseExecError> {
+        if b.far_at as usize != l.near_cap
             || b.ctx as usize != l.slot_ctx
             || !b.fitq_enabled
         {
@@ -84,6 +155,68 @@ impl<'a> MuseGpuSession<'a> {
         for step in trace.step_list() {
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             match step.tag {
+                MuseStepTag::PrepQ if spec => {
+                    for (i, p) in [
+                        b.q_rope_in,
+                        b.q_rope_out,
+                        b.k_rope_in,
+                        b.k_rope_out,
+                        b.v_in,
+                        b.rope_table,
+                        b.kv_scratch,
+                        b.positions,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        set_ptr(&mut w, i, p);
+                    }
+                    set_u32(&mut w, 8, rows);
+                    set_u32(&mut w, 9, hq);
+                    set_u32(&mut w, 10, hk);
+                    set_f32(&mut w, 11, theta);
+                    set_f32(&mut w, 12, 3.87 / (cfg.head_dim as f32).sqrt());
+                    set_u32(&mut w, 13, 0); // pos=0 → 스테이징 행 r
+                    set_u32(&mut w, 14, rows); // capacity
+                    set_u32(&mut w, 15, MUSE_KV_CELL_BYTES);
+                    self.launch_symbol(
+                        &self.modules.kv,
+                        "muse_qkv_prep_append_kernel",
+                        [rows * (hq + hk), 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &mut w,
+                        16,
+                    )?;
+                }
+                MuseStepTag::SwaAttn | MuseStepTag::GlobalAttn if spec => {
+                    for (i, p) in [b.q_rope_out, hist, b.far_host, b.kv_scratch, b.positions, b.attn_splitkv_scratch]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        set_ptr(&mut w, i, p);
+                    }
+                    for (i, v) in [rows, hq, hk, ring, ring, b.far_at, l.far_cap() as u32, MUSE_KV_CELL_BYTES]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        set_u32(&mut w, 6 + i, v);
+                    }
+                    set_ptr(&mut w, 14, l.stride());
+                    set_ptr(&mut w, 15, l.far_stride());
+                    self.launch_symbol(
+                        &self.modules.attention,
+                        "attn_mma_i8_batch_spec_kernel",
+                        [ATTN_SPLITKV_SPLITS as u32, hk, rows],
+                        [128, 1, 1],
+                        0,
+                        &mut w,
+                        16,
+                    )?;
+                    if !self.fitq_gate_fusion_ok(b, rows) {
+                        self.reduce_mma_partials(b, rows, &cfg)?;
+                    }
+                }
                 MuseStepTag::PrepQ => {
                     for (i, p) in [
                         b.q_rope_in,
