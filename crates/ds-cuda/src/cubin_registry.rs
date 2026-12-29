@@ -53,10 +53,30 @@ pub enum KernelId {
     FlashAttn2PrefillBf16 = 10,
     LmHeadSampleTopkpF32 = 11,
     LmHeadTopkpFinalize = 12,
+    Hy41IhcPre = 13,
+    Hy41IhcPost = 14,
+    Hy41IhcHeadCollapse = 15,
+    Hy41RmsnormF32 = 16,
+    Hy41GptjRopeF32 = 17,
+    Hy41MlaKvAppendI8 = 18,
+    Hy41GatedMlaDecode = 19,
+    Hy41SwigluClamped = 20,
+    Hy41RouterTopk16 = 21,
+    Hy41IdxPoolKey = 22,
+    Hy41IdxScoreSelect = 23,
+    Hy41MoeProject = 24,
+    Hy41MoeMid = 25,
+    Hy41MoeReduce = 26,
+    Hy41MoeFinish = 27,
+    Hy41EngramApply = 28,
+    Hy41PfMoeGatherA8 = 29,
+    Hy41PfMoeGemmGrouped = 30,
+    Hy41PfMoeMidGrouped = 31,
+    Hy41PfMoeFinishBatch = 32,
 }
 
 /// 레지스트리에 등록된 커널 수.
-pub const KERNEL_COUNT: usize = 13;
+pub const KERNEL_COUNT: usize = 33;
 const _: () = assert!(KERNEL_COUNT == KernelId::ALL.len());
 
 /// 커널 1건의 정적 메타데이터(소스 파일·산출물 stem·심볼명).
@@ -151,6 +171,126 @@ pub const KERNEL_SPECS: [KernelSpec; KERNEL_COUNT] = [
         artifact_stem: "embed_lmhead",
         symbol: "lm_head_topkp_finalize_kernel",
     },
+    KernelSpec {
+        id: KernelId::Hy41IhcPre,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_pre_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IhcPost,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_post_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IhcHeadCollapse,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_ihc_head_collapse_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41RmsnormF32,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_rmsnorm_f32_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41GptjRopeF32,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_gptj_rope_f32_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MlaKvAppendI8,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_mla_kv_append_i8_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41GatedMlaDecode,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_gated_mla_decode_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41SwigluClamped,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_swiglu_clamped_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41RouterTopk16,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_router_topk16_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IdxPoolKey,
+        source_file: "hy41_indexer_sm86.cu",
+        artifact_stem: "hy41_indexer_sm86",
+        symbol: "hy41_idx_pool_key_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41IdxScoreSelect,
+        source_file: "hy41_indexer_sm86.cu",
+        artifact_stem: "hy41_indexer_sm86",
+        symbol: "hy41_idx_score_select_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeProject,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_project_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeMid,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_mid_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeReduce,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_reduce_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41MoeFinish,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_moe_finish_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41EngramApply,
+        source_file: "hy41_mla_sm86.cu",
+        artifact_stem: "hy41_mla_sm86",
+        symbol: "hy41_engram_apply_kernel",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeGatherA8,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_gather_a8",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeGemmGrouped,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_gemm_grouped",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeMidGrouped,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_mid_grouped",
+    },
+    KernelSpec {
+        id: KernelId::Hy41PfMoeFinishBatch,
+        source_file: "hy41_moe_sm86.cu",
+        artifact_stem: "hy41_moe_sm86",
+        symbol: "hy41_pf_moe_finish_batch",
+    },
 ];
 
 impl KernelId {
@@ -169,6 +309,26 @@ impl KernelId {
         KernelId::FlashAttn2PrefillBf16,
         KernelId::LmHeadSampleTopkpF32,
         KernelId::LmHeadTopkpFinalize,
+        KernelId::Hy41IhcPre,
+        KernelId::Hy41IhcPost,
+        KernelId::Hy41IhcHeadCollapse,
+        KernelId::Hy41RmsnormF32,
+        KernelId::Hy41GptjRopeF32,
+        KernelId::Hy41MlaKvAppendI8,
+        KernelId::Hy41GatedMlaDecode,
+        KernelId::Hy41SwigluClamped,
+        KernelId::Hy41RouterTopk16,
+        KernelId::Hy41IdxPoolKey,
+        KernelId::Hy41IdxScoreSelect,
+        KernelId::Hy41MoeProject,
+        KernelId::Hy41MoeMid,
+        KernelId::Hy41MoeReduce,
+        KernelId::Hy41MoeFinish,
+        KernelId::Hy41EngramApply,
+        KernelId::Hy41PfMoeGatherA8,
+        KernelId::Hy41PfMoeGemmGrouped,
+        KernelId::Hy41PfMoeMidGrouped,
+        KernelId::Hy41PfMoeFinishBatch,
     ];
 
     /// 레지스트리 배열 인덱스(0..KERNEL_COUNT).
@@ -287,9 +447,15 @@ pub fn parse_build_manifest(manifest: &str) -> Vec<(&str, &str)> {
 }
 
 /// 커널별 cubin 바이트를 보관하는 오프라인 레지스트리.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CubinRegistry {
     images: [Option<Vec<u8>>; KERNEL_COUNT],
+}
+
+impl Default for CubinRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CubinRegistry {

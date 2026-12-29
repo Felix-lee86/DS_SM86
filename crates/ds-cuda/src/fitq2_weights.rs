@@ -230,6 +230,9 @@ pub struct Fitq2HostTable {
     pub cols: usize,
     pub encoding: Fitq2HostEncoding,
     pub bytes: u64,
+    /// 파트 위치 캐시 `(샤드, 시작, 끝)`: exact = `[data, -]`, int8row = `[scale, u8]`.
+    /// 행 조회 핫패스에서 텐서·파트·헤더 이름 조회(문자열 비교 3회/파트)를 없앤다(`from_pack`이 채움).
+    spans: [(usize, usize, usize); 2],
 }
 
 impl Fitq2HostTable {
@@ -276,6 +279,7 @@ impl Fitq2HostTable {
             cols,
             encoding,
             bytes,
+            spans: [(0, 0, 0); 2],
         })
     }
 }
@@ -297,37 +301,33 @@ impl Fitq2HostTables {
             if !predicate(name.as_str(), meta) {
                 continue;
             }
-            let tbl = Fitq2HostTable::from_meta(name, meta)?;
-            // 열기 시 파트 존재 여부 선검증
+            let mut tbl = Fitq2HostTable::from_meta(name, meta)?;
+            // 열기 시 파트 존재·크기를 선검증하고, 행 조회용 파트 위치를 캐시한다.
+            let span = |part: &str| pack.part_span(name, part).map_err(|e| format!("{name}.{part} 조회 실패: {e}"));
             match tbl.encoding {
                 Fitq2HostEncoding::ExactBf16
                 | Fitq2HostEncoding::ExactF16
                 | Fitq2HostEncoding::ExactF32 => {
-                    let data = pack
-                        .part_bytes(name, "data")
-                        .map_err(|e| format!("{name}.data 조회 실패: {e}"))?;
-                    if data.len() as u64 != tbl.bytes {
+                    let data = span("data")?;
+                    if (data.2 - data.1) as u64 != tbl.bytes {
                         return Err(format!(
                             "{name}.data 크기 불일치: {} != {}",
-                            data.len(),
+                            data.2 - data.1,
                             tbl.bytes
                         ));
                     }
+                    tbl.spans = [data, (0, 0, 0)];
                 }
                 Fitq2HostEncoding::Int8Row => {
-                    let scale = pack
-                        .part_bytes(name, "scale")
-                        .map_err(|e| format!("{name}.scale 조회 실패: {e}"))?;
-                    let u8s = pack
-                        .part_bytes(name, "u8")
-                        .map_err(|e| format!("{name}.u8 조회 실패: {e}"))?;
-                    if scale.len() != tbl.rows * 2 || u8s.len() != tbl.rows * tbl.cols {
+                    let (scale, u8s) = (span("scale")?, span("u8")?);
+                    if scale.2 - scale.1 != tbl.rows * 2 || u8s.2 - u8s.1 != tbl.rows * tbl.cols {
                         return Err(format!(
                             "{name}: int8row 파트 크기 불일치(scale={}, u8={})",
-                            scale.len(),
-                            u8s.len()
+                            scale.2 - scale.1,
+                            u8s.2 - u8s.1
                         ));
                     }
+                    tbl.spans = [scale, u8s];
                 }
             }
             tables.insert(name.clone(), tbl);
@@ -370,6 +370,16 @@ impl Fitq2HostTables {
         self.read_table_row_f32(tbl, row, dst)
     }
 
+    /// 캐시된 파트 위치(`spans[i]`)의 mmap 바이트(이름 조회 0회).
+    #[inline]
+    fn span_bytes(&self, tbl: &Fitq2HostTable, i: usize) -> Result<&[u8], String> {
+        let (shard, s, e) = tbl.spans[i];
+        self.pack
+            .shard_bytes(shard)
+            .and_then(|b| b.get(s..e))
+            .ok_or_else(|| format!("{}: 호스트 테이블 파트 위치 무효(샤드 {shard}, {s}..{e})", tbl.name))
+    }
+
     /// 이미 조회한 [`Fitq2HostTable`] 핸들로 단일 행 `row`를 **0-alloc**으로 `dst`에 역양자화한다.
     #[inline]
     pub fn read_table_row_f32(
@@ -395,10 +405,7 @@ impl Fitq2HostTables {
         let out = &mut dst[..tbl.cols];
         match tbl.encoding {
             Fitq2HostEncoding::ExactBf16 => {
-                let data = self
-                    .pack
-                    .part_bytes(&tbl.name, "data")
-                    .map_err(|e| format!("{}.data 조회 실패: {e}", tbl.name))?;
+                let data = self.span_bytes(tbl, 0)?;
                 let off = row * tbl.cols * 2;
                 let slice = &data[off..off + tbl.cols * 2];
                 for (d, ch) in out.iter_mut().zip(slice.chunks_exact(2)) {
@@ -406,10 +413,7 @@ impl Fitq2HostTables {
                 }
             }
             Fitq2HostEncoding::ExactF16 => {
-                let data = self
-                    .pack
-                    .part_bytes(&tbl.name, "data")
-                    .map_err(|e| format!("{}.data 조회 실패: {e}", tbl.name))?;
+                let data = self.span_bytes(tbl, 0)?;
                 let off = row * tbl.cols * 2;
                 let slice = &data[off..off + tbl.cols * 2];
                 for (d, ch) in out.iter_mut().zip(slice.chunks_exact(2)) {
@@ -417,10 +421,7 @@ impl Fitq2HostTables {
                 }
             }
             Fitq2HostEncoding::ExactF32 => {
-                let data = self
-                    .pack
-                    .part_bytes(&tbl.name, "data")
-                    .map_err(|e| format!("{}.data 조회 실패: {e}", tbl.name))?;
+                let data = self.span_bytes(tbl, 0)?;
                 let off = row * tbl.cols * 4;
                 let slice = &data[off..off + tbl.cols * 4];
                 for (d, ch) in out.iter_mut().zip(slice.chunks_exact(4)) {
@@ -428,14 +429,7 @@ impl Fitq2HostTables {
                 }
             }
             Fitq2HostEncoding::Int8Row => {
-                let scale_bytes = self
-                    .pack
-                    .part_bytes(&tbl.name, "scale")
-                    .map_err(|e| format!("{}.scale 조회 실패: {e}", tbl.name))?;
-                let u8_bytes = self
-                    .pack
-                    .part_bytes(&tbl.name, "u8")
-                    .map_err(|e| format!("{}.u8 조회 실패: {e}", tbl.name))?;
+                let (scale_bytes, u8_bytes) = (self.span_bytes(tbl, 0)?, self.span_bytes(tbl, 1)?);
                 let s_off = row * 2;
                 let scale = f16_to_f32(u16::from_le_bytes([
                     scale_bytes[s_off],

@@ -9,6 +9,7 @@ from axis_tokenizer import run_tokenizer_axis
 from axis_tools import run_tools_axis
 from common import check, make_result
 from http_client import EvalClient
+from longctx_sweep import DEFAULT_COLD_K, parse_k_list, render_longctx_markdown
 AXES = ('health', 'integrity', 'quality', 'niah', 'tools', 'tokenizer', 'speedbench')
 def parse_axes(value):
  text = str(value if value is not None else 'all').strip()
@@ -21,7 +22,7 @@ def parse_axes(value):
  if not names:
   raise ValueError('평가할 축이 비어 있습니다')
  return names
-def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), speedbench_bin=None, timeout=180.0, tokenizer_json=None, speedbench_hard_input_tokens=130816, speedbench_requests=None, speedbench_command_timeout=7200.0, reference_encoder=None):
+def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), speedbench_bin=None, timeout=180.0, tokenizer_json=None, speedbench_hard_input_tokens=130816, speedbench_requests=None, speedbench_command_timeout=7200.0, reference_encoder=None, longctx_mode='milestones', longctx_max_k=128, longctx_step_k=2, longctx_start_k=2, longctx_cold_k=DEFAULT_COLD_K, longctx_milestones=None, longctx_decode_tokens=96):
  selected, lengths = (parse_axes(axes), parse_niah_lengths(niah_lengths))
  client = EvalClient(base_url, timeout=timeout)
  if not model:
@@ -44,7 +45,7 @@ def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), spee
    elif axis == 'tokenizer':
     result = run_tokenizer_axis(base_url, model, timeout=timeout, tokenizer_json=tokenizer_json, reference_encoder=reference_encoder)
    else:
-    result = run_speedbench_axis(base_url, model, speedbench_bin=speedbench_bin, timeout=timeout, command_timeout=speedbench_command_timeout, hard_input_tokens=speedbench_hard_input_tokens, requests=speedbench_requests)
+    result = run_speedbench_axis(base_url, model, speedbench_bin=speedbench_bin, timeout=timeout, command_timeout=speedbench_command_timeout, hard_input_tokens=speedbench_hard_input_tokens, requests=speedbench_requests, longctx_mode=longctx_mode, longctx_max_k=longctx_max_k, longctx_step_k=longctx_step_k, longctx_start_k=longctx_start_k, longctx_cold_k=longctx_cold_k, longctx_milestones=longctx_milestones, longctx_decode_tokens=longctx_decode_tokens)
   except Exception as exc:
    result = make_result(axis, [check('axis_exception', False, detail=f'{type(exc).__name__}: {exc}')], {'traceback': traceback.format_exc()[-2000:]}, f'축 실행 예외: {type(exc).__name__}: {exc}', time.perf_counter() - start)
   results[axis] = result
@@ -84,6 +85,9 @@ def _render_speedbench(d):
  lines += ['', '### 고정 12문항 점수']
  fixed = d.get('fixed_12')
  lines.append(f"- **{fixed.get('passed')}/{fixed.get('total')}** · 구간 `{fixed.get('band')}` · rating `{fixed.get('rating')}` · invalid `{fixed.get('invalid')}` · unavailable `{fixed.get('unavailable')}`" if fixed else '- 고정 12문항 결과 누락')
+ lc = d.get('longctx')
+ if lc:
+  lines += render_longctx_markdown(lc)
  return lines
 def _render_axis_extra(axis, d):
  lines = []
@@ -130,13 +134,22 @@ def main(argv=None):
  ap.add_argument('--speedbench-requests', type=int, default=None)
  ap.add_argument('--speedbench-command-timeout', type=float, default=7200.0)
  ap.add_argument('--tokenizer-json', default=None)
+ ap.add_argument('--longctx-mode', choices=('off', 'milestones', 'full'), default='milestones')
+ ap.add_argument('--longctx-max-k', type=int, default=128)
+ ap.add_argument('--longctx-step-k', type=int, default=2)
+ ap.add_argument('--longctx-start-k', type=int, default=2)
+ ap.add_argument('--longctx-cold-k', default='2,8,16')
+ ap.add_argument('--longctx-milestones', default=None)
+ ap.add_argument('--longctx-decode-tokens', type=int, default=96)
  ap.add_argument('--timeout', type=float, default=180.0)
  ap.add_argument('--output', default=None)
  ap.add_argument('--md', default=None)
  ap.add_argument('--quiet', action='store_true')
  a = ap.parse_args(argv)
  try:
-  report = run_evaluation(a.base_url, a.model, a.axes, a.niah_lengths, a.speedbench_bin, a.timeout, a.tokenizer_json, a.speedbench_hard_input_tokens, a.speedbench_requests, a.speedbench_command_timeout)
+  cold_k = parse_k_list(a.longctx_cold_k)
+  milestones = parse_k_list(a.longctx_milestones) if a.longctx_milestones else None
+  report = run_evaluation(a.base_url, a.model, a.axes, a.niah_lengths, a.speedbench_bin, a.timeout, a.tokenizer_json, a.speedbench_hard_input_tokens, a.speedbench_requests, a.speedbench_command_timeout, longctx_mode=a.longctx_mode, longctx_max_k=a.longctx_max_k, longctx_step_k=a.longctx_step_k, longctx_start_k=a.longctx_start_k, longctx_cold_k=cold_k, longctx_milestones=milestones, longctx_decode_tokens=a.longctx_decode_tokens)
  except ValueError as exc:
   print(f'인자 오류: {exc}', file=sys.stderr)
   return 2

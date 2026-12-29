@@ -11,7 +11,8 @@ Python 3.10+ 표준 라이브러리 전용(외부 pip 0). 서버에서는 CPU/�
 - `axis_niah.py`: 15/50/85% 3바늘 장문 NIAH, 결정적 셔플, Exact Match(1글자 오차 FAIL), 504/타임아웃 적발
 - `axis_tools.py`: OPTIONS 204+CORS, 표준 SSE, `stop` 배열, `finish_reason`, `developer`/`tool` role, `T=0.7`·`T=1.0 top_p=0.95` 다중 도구 10종 결함 카운트
 - `axis_tokenizer.py`: 들여쓰기 코드·연속 줄바꿈·`snake_case`·특수토큰 리터럴 `prompt_tokens` HF 1토큰 대조(`--tokenizer-json`)
-- `axis_speedbench.py`: SpeedBench 래퍼 — 8분야별 개별 `tok/s`와 최저/중앙/최고, Thinking ON/OFF, Hard, 고정 12문항(평균 단독 표기 금지)
+- `axis_speedbench.py`: SpeedBench 래퍼 — 8분야별 개별 `tok/s`와 최저/중앙/최고, Thinking ON/OFF, Hard, 고정 12문항(평균 단독 표기 금지) + LongCTX 통합/단독 CLI
+- `longctx_sweep.py`: 비반복 다도메인 결정적 코퍼스, 콜드 프리필 구간 스윕(`2,8,16`K)과 누적 프리필/디코드 곡선(`2K→128K` 또는 마일스톤)
 - `test_eval_suite.py`: `http.server` 모의 서버 결함 주입 테스트
 
 ## 통합 실행
@@ -23,7 +24,28 @@ python scripts/eval/dolsoe_eval.py --base-url http://127.0.0.1:8096 --model muse
 ```
 - `--axes`: `all` 또는 `health,integrity,quality,niah,tools,tokenizer,speedbench`
 - `--niah-lengths`: `32768`, `32768,65536` 또는 `32k,128k`
+- `--longctx-mode {off,milestones,full}`: 기본 `milestones`(콜드 `2,8,16`K + 누적 `2,8,10,16,32,64,96,128`K), `full`은 `2K`부터 `--longctx-step-k` 단위, `off`는 비활성
+- `--longctx-max-k`(기본 128), `--longctx-step-k`(기본 2), `--longctx-start-k`(기본 2), `--longctx-cold-k`(기본 `2,8,16`), `--longctx-milestones 2,8,10,16,32,64,96,128`, `--longctx-decode-tokens`(기본 32)
+- `/health`의 `ctx` 기준으로 누적 상한을 `floor((ctx-512)/1024)`K로 자동 클램프
 - 종료 코드: `0` PASS, `2` WARN, `1` FAIL
+
+## LongCTX 콜드/누적 프리필·디코드
+- 콜드 프리필: 요청마다 고유 prefix salt를 넣어 Prefix 캐시를 우회하고 `2K/8K/16K` 등 구간별 `prompt_tokens`, `ttft_ms`, `prefill_tps`, `decode_tps`, `cached_tokens`, `completion_tokens`, `vram_used_mib` 계측
+- 누적 곡선: 동일한 결정적 다도메인 문서(한국어·영어·Python·Rust, 고유 섹션 번호/식별자)를 앞부분부터 공유해 K 단위로 확장하며 신규 토큰 프리필 속도, 캐시 적중률(`cached_tokens / prompt_tokens`), 디코드 속도, `/health` VRAM을 기록
+- 결과는 `details['longctx']`와 `longctx_sweep` 검사로 저장되고 마크다운 성적표에 두 표가 자동 렌더링됨
+
+```bash
+# 통합 평가에서 LongCTX만 마일스톤/전체 곡선으로 조절
+python scripts/eval/dolsoe_eval.py --base-url http://127.0.0.1:8096 --model muse-glimmer-1.5 \
+  --axes speedbench --longctx-mode full --longctx-max-k 128 --longctx-step-k 2 \
+  --output report.json --md report.md
+
+# SpeedBench 단독 실행 (콜드/누적 곡선만 측정, JSON/MD 출력)
+python scripts/eval/axis_speedbench.py --base-url http://127.0.0.1:8096 --model muse-glimmer-1.5 \
+  --only-longctx --longctx-mode milestones \
+  --longctx-cold-k 2,8,16 --longctx-milestones 2,8,10,16,32,64,96,128 \
+  --output longctx.json --md longctx.md
+```
 
 ## 서버 SpeedBench (CPU/네트워크 전용)
 ```bash

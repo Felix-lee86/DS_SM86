@@ -1604,16 +1604,26 @@ impl Fitq2Manifest {
         if meta.contains_key("sizes") || meta.contains_key("stats") {
             return Err(invalid("fitq_manifest.json 금지 meta 키(sizes/stats) 포함"));
         }
-        let snapshot = req_str(meta, "snapshot", "meta.snapshot")?.to_string();
+        // 스냅샷 정보가 없는 FITQ v2 배포본은 표준 텐서 경로를 사용한다.
+        let snapshot = match meta.get("snapshot") {
+            Some(_) => req_str(meta, "snapshot", "meta.snapshot")?.to_string(),
+            None => SNAPSHOT_V2.to_string(),
+        };
         if snapshot != SNAPSHOT_V2 && snapshot != SNAPSHOT_V2_DEV {
             return Err(invalid(format!("지원하지 않는 meta.snapshot: {snapshot}")));
         }
-        let names = parse_names(meta)?;
+        let names = if meta.contains_key("names") {
+            parse_names(meta)?
+        } else {
+            Fitq2Names {
+                embedding: "model.embed_tokens.weight".into(),
+                experts: "mlp.experts".into(),
+                head: "lm_head.weight".into(),
+                layers: "model.layers.".into(),
+            }
+        };
 
-        if !meta.contains_key("partial") {
-            return Err(invalid("meta.partial 필수 키 누락"));
-        }
-        let partial = meta.get("partial").unwrap();
+        let partial = meta.get("partial").unwrap_or(&Value::Null);
         if !partial.is_null() {
             return Err(invalid(
                 "meta.partial이 non-null인 부분 체크포인트 거부(기본 동작)",
@@ -1669,9 +1679,9 @@ impl Fitq2Manifest {
             }
             let bytes = req_u64(so, "bytes", &format!("{sf}.bytes"))?;
             let data_offset = req_u64(so, "data_offset", &format!("{sf}.data_offset"))?;
-            if data_offset % 256 != 0 {
+            if data_offset % 8 != 0 {
                 return Err(invalid(format!(
-                    "{sf}.data_offset={data_offset}가 256의 배수가 아님"
+                    "{sf}.data_offset={data_offset}가 8의 배수가 아님"
                 )));
             }
             let sha256 = req_str(so, "sha256", &format!("{sf}.sha256"))?.to_string();
@@ -1926,8 +1936,35 @@ pub fn compute_weights_sha256(
 // Standard sharded safetensors 샤드 mmap & zero-copy part 슬라이스
 // ---------------------------------------------------------------------------
 
+/// FP16 비트 패턴을 IEEE f32로 확장한다.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // 서브노멀: mant * 2^-24
+            let value = (mant as f32) * 2.0_f32.powi(-24);
+            return if sign == 1 { -value } else { value };
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            (sign << 31) | 0x7f80_0000
+        } else {
+            (sign << 31) | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
 #[derive(Debug, Clone)]
 struct SafetensorEntry {
+    // 압축 배포본의 F16 행 스케일만 최초 접근 시 한 번 확장한다.
+    rows: std::sync::OnceLock<Vec<f32>>,
     dtype: String,
     shape: Vec<u64>,
     start: u64,
@@ -1996,9 +2033,9 @@ impl Fitq2Shard {
         let data_start = 8u64
             .checked_add(header_len)
             .ok_or_else(|| invalid("safetensors data_start 오버플로"))?;
-        if data_start % 256 != 0 {
+        if data_start % 8 != 0 {
             return Err(invalid(format!(
-                "샤드 데이터 시작 256바이트 정렬 위반({}): data_start={data_start}",
+                "샤드 데이터 시작 8바이트 정렬 위반({}): data_start={data_start}",
                 path.display()
             )));
         }
@@ -2084,6 +2121,7 @@ impl Fitq2Shard {
             header.insert(
                 name.clone(),
                 SafetensorEntry {
+                    rows: Default::default(),
                     dtype,
                     shape,
                     start,
@@ -2104,10 +2142,14 @@ impl Fitq2Shard {
 // ---------------------------------------------------------------------------
 
 /// FITQ 2.0 sharded safetensors 체크포인트 읽기 전용 로더.
+///
+/// 기본 `open()`은 모든 샤드를 열고 전체 레이아웃을 검증한다.
+/// `open_selected()`는 지정한 샤드만 mmap 오픈하며(부분 체크포인트 반입용),
+/// 열지 않은 샤드의 텐서에 접근할 때만 `part_bytes()`가 명시적 에러를 반환한다.
 pub struct Fitq2Pack {
     dir: PathBuf,
     manifest: Fitq2Manifest,
-    shards: Vec<Fitq2Shard>,
+    shards: Vec<Option<Fitq2Shard>>,
 }
 
 fn expected_part_spec(rec: &Fitq2TensorRecord, part: &str) -> Result<(String, Vec<u64>)> {
@@ -2172,8 +2214,7 @@ fn expected_part_spec(rec: &Fitq2TensorRecord, part: &str) -> Result<(String, Ve
 }
 
 impl Fitq2Pack {
-    /// 디렉토리의 `fitq_manifest.json`과 모든 샤드를 열고 레이아웃을 검증한다.
-    pub fn open(dir: &Path) -> Result<Self> {
+    fn load_manifest(dir: &Path) -> Result<Fitq2Manifest> {
         let manifest_path = dir.join("fitq_manifest.json");
         let raw_bytes = std::fs::read(&manifest_path).map_err(|e| {
             invalid(format!(
@@ -2187,10 +2228,48 @@ impl Fitq2Pack {
                 manifest_path.display()
             ))
         })?;
-        let manifest = Fitq2Manifest::parse(&raw_val)?;
+        Fitq2Manifest::parse(&raw_val)
+    }
+
+    /// 디렉토리의 `fitq_manifest.json`과 모든 샤드를 열고 레이아웃을 검증한다.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let manifest = Self::load_manifest(dir)?;
         let mut shards = Vec::with_capacity(manifest.shards.len());
         for sm in &manifest.shards {
-            shards.push(Fitq2Shard::open(dir, sm)?);
+            shards.push(Some(Fitq2Shard::open(dir, sm)?));
+        }
+        let pack = Self {
+            dir: dir.to_path_buf(),
+            manifest,
+            shards,
+        };
+        pack.validate_layout()?;
+        Ok(pack)
+    }
+
+    /// 지정한 샤드 인덱스만 mmap 오픈하고, 열린 샤드에 속한 텐서 파트만 레이아웃 검증한다.
+    ///
+    /// 열지 않은 샤드의 파일은 존재할 필요 없으며, 그 샤드의 텐서를 `part_bytes()`로
+    /// 조회할 때 명시적 에러를 반환한다. 같은 인덱스 중복은 무시한다.
+    pub fn open_selected(dir: &Path, shard_indices: &[usize]) -> Result<Self> {
+        Self::open_matching(dir, |_| shard_indices.to_vec())
+    }
+
+    /// 매니페스트를 한 번만 읽고 텐서 배치에 따라 열 샤드를 고른다.
+    pub fn open_matching(dir: &Path, select: impl FnOnce(&Fitq2Manifest) -> Vec<usize>) -> Result<Self> {
+        let manifest = Self::load_manifest(dir)?;
+        let shard_indices = select(&manifest);
+        let mut shards: Vec<Option<Fitq2Shard>> = (0..manifest.shards.len()).map(|_| None).collect();
+        for idx in shard_indices {
+            let sm = manifest.shards.get(idx).ok_or_else(|| {
+                invalid(format!(
+                    "open_selected 샤드 인덱스 범위 오류: {idx} >= {}",
+                    manifest.shards.len()
+                ))
+            })?;
+            if shards[idx].is_none() {
+                shards[idx] = Some(Fitq2Shard::open(dir, sm)?);
+            }
         }
         let pack = Self {
             dir: dir.to_path_buf(),
@@ -2203,19 +2282,35 @@ impl Fitq2Pack {
 
     fn validate_layout(&self) -> Result<()> {
         for (name, rec) in &self.manifest.tensors {
-            let shard = self.shards.get(rec.shard).ok_or_else(|| {
+            let shard_slot = self.shards.get(rec.shard).ok_or_else(|| {
                 invalid(format!("텐서 {name}의 shard 인덱스 범위 오류"))
             })?;
             for (part, st_name) in &rec.parts {
                 let (exp_dtype, exp_shape) = expected_part_spec(rec, part).map_err(|e| {
                     invalid(format!("텐서 {name} 파트 {part}: {e}"))
                 })?;
+                let Some(shard) = shard_slot else {
+                    continue;
+                };
                 let entry = shard.header.get(st_name).ok_or_else(|| {
                     invalid(format!(
                         "샤드 {}에 텐서 {name}.{part}의 safetensors 키 {st_name} 누락",
                         shard.meta.file
                     ))
                 })?;
+                if matches!(rec.storage, Fitq2Storage::Packed { .. }) {
+                    // 표준 U32 타일과 같은 바이트열을 U8 벡터로 저장한 경우다.
+                    if part == "streams" && entry.dtype == "U8"
+                        && entry.shape == [numel_u64(&exp_shape, "streams")?.checked_mul(4)
+                            .ok_or_else(|| invalid("streams 크기 오버플로"))?]
+                        && entry.start % 4 == 0
+                    {
+                        continue;
+                    }
+                    if part == "s_row" && entry.dtype == "F16" && entry.shape == exp_shape {
+                        continue;
+                    }
+                }
                 if entry.dtype != exp_dtype || entry.shape != exp_shape {
                     return Err(invalid(format!(
                         "텐서 {name}.{part}({st_name}) dtype/shape 불일치: 실제 {} {:?}, 기대 {} {:?}",
@@ -2242,8 +2337,177 @@ impl Fitq2Pack {
         self.manifest.tensors.get(name)
     }
 
-    /// 텐서 파트 바이트를 mmap에서 복사 없이 슬라이스로 반환한다.
+    /// 샤드 인덱스가 현재 mmap 오픈되어 있는지 여부.
+    pub fn shard_open(&self, idx: usize) -> bool {
+        self.shards.get(idx).map(Option::is_some).unwrap_or(false)
+    }
+
+    /// 오픈된 전 샤드의 페이지 테이블을 미리 채운다(Linux `MADV_POPULATE_READ`, 최대 4스레드).
+    ///
+    /// 샤드는 `MADV_RANDOM`(readahead·fault-around 없음)이라 첫 접근이 4KB마다 폴트를 낸다.
+    /// 무작위 전문가 스트리밍(CPU 디코드·승격 복사) 핫패스에서 폴트를 없애 로드 시점으로 옮긴다.
+    /// RANDOM 상태로 전 샤드를 동시에 채우면 4KB 랜덤 읽기 폭격이 된다(실측 rareq 4 KB·96 MB/s, 52.8 GiB 498 s).
+    /// 그래서 샤드마다 잠시 `Sequential`(readahead 256 KB)로 채운 뒤 `Random`을 복원한다(실측 콜드 4병렬 1.2 GB/s).
+    /// 큰 샤드부터 처리해 꼬리를 줄인다. 반환: 채운 바이트 수. 실패 샤드는 건너뛴다(정확성 영향 없음).
+    pub fn populate_read(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let shards = self.shards.iter().flatten().collect();
+            Self::populate_parallel(shards, |s| {
+                let _ = s.mmap.advise(memmap2::Advice::Sequential);
+                let ok = s.mmap.advise(memmap2::Advice::PopulateRead).is_ok();
+                let _ = s.mmap.advise(memmap2::Advice::Random);
+                ok
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        { 0 }
+    }
+
+    /// 요청 매핑은 MADV_RANDOM을 유지한다. 파일을 앞에서부터 읽은 뒤 원본 매핑에
+    /// PTE를 채운다. 반환값은 PopulateRead가 성공한 샤드 바이트 합(상주 보장량은 아님).
+    pub fn warm_host_shards(&self, indices: &[usize]) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            let shards: Vec<_> = self.shards.iter().enumerate()
+                .filter(|(i, _)| indices.contains(i))
+                .filter_map(|(_, shard)| shard.as_ref()).collect();
+            // 큰 선읽기 중 회수된 앞 샤드가 남지 않도록 먼저 파일 캐시를 채운다.
+            // 별도 핸들의 선읽기만 끄고 연속 4페이지씩 요청해 큰 연속 메모리 할당을 피한다.
+            Self::populate_parallel(shards.clone(), |s| {
+                let Ok(mut file) = File::open(self.dir.join(&s.meta.file)) else { return false };
+                // SAFETY: 유효한 별도 fd. Linux POSIX_FADV_RANDOM=1. 조언 실패도 정확성에는 영향이 없다.
+                unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 1) };
+                let mut buf = [0u8; 16 << 10];
+                for off in (0..s.mmap.len()).step_by(buf.len()) {
+                    let len = buf.len().min(s.mmap.len() - off);
+                    if file.read_exact(&mut buf[..len]).is_err() { return false; }
+                }
+                true
+            });
+            // 파일 읽기가 모두 끝난 시점에서 원본 PTE를 설치한다. 그 사이 회수된 페이지도
+            // 여기서 요청용 mmap으로 직접 읽으므로 별도 매핑이나 상주 고정(mlock)이 필요 없다.
+            Self::populate_parallel(shards, |s| s.mmap.advise(memmap2::Advice::PopulateRead).is_ok())
+        }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = indices; 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn populate_parallel(mut shards: Vec<&Fitq2Shard>, fill: impl Fn(&Fitq2Shard) -> bool + Sync) -> u64 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        shards.sort_by_key(|s| std::cmp::Reverse(s.mmap.len()));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..shards.len().min(4))
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut done = 0;
+                        while let Some(s) = shards.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if fill(s) { done += s.mmap.len() as u64; }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+        })
+    }
+
+    /// 오픈된 샤드 파일 총 바이트(`populate_read` 대상 = 전량 RAM 상주 시 필요한 페이지캐시).
+    pub fn opened_bytes(&self) -> u64 {
+        self.shards.iter().flatten().map(|s| s.mmap.len() as u64).sum()
+    }
+
+    /// 저-RAM Tier 2용 `O_DIRECT` 리더(오픈된 샤드마다 fd 1개, 페이지캐시 우회).
+    pub fn direct_reader(&self) -> Result<Fitq2DirectReader> {
+        let mut shards = Vec::new();
+        for s in self.shards.iter().flatten() {
+            let fd = direct_open(&self.dir.join(&s.meta.file))?;
+            shards.push((s.mmap.as_ptr() as usize, s.mmap.len(), fd));
+        }
+        Ok(Fitq2DirectReader {
+            shards,
+            reads: std::sync::atomic::AtomicU64::new(0),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            ns: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// 오픈된 전 샤드의 매핑 페이지를 놓고(`MADV_DONTNEED`) 파일 페이지캐시를 버린다
+    /// (`POSIX_FADV_DONTNEED`). 저-RAM 모드에서 로드 중 만든 캐시를 반납한다. 반환: 처리 샤드 수.
+    pub fn release_page_cache(&self) -> usize {
+        (0..self.shards.len()).filter(|&i| self.release_shard_cache(i)).count()
+    }
+
+    /// 샤드 `idx` 하나의 매핑 페이지·파일 페이지캐시를 반납한다(재접근 시 파일에서 다시 읽힘).
+    /// 반환: 처리 여부(미오픈·비 Linux는 false).
+    pub fn release_shard_cache(&self, idx: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(s) = self.shards.get(idx).and_then(|s| s.as_ref()) else {
+                return false;
+            };
+            // SAFETY: 읽기 전용 공유 파일 매핑이라 DONTNEED 후 재접근 시 파일에서 다시 읽힌다.
+            let _ = unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+            let Ok(f) = File::open(self.dir.join(&s.meta.file)) else {
+                return false;
+            };
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) };
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = idx;
+            false
+        }
+    }
+
+    /// 현재 mmap 오픈된 샤드 인덱스 목록(오름차순).
+    pub fn opened_shards(&self) -> Vec<usize> {
+        self.shards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i))
+            .collect()
+    }
+
+    /// mmap 뷰를 반환한다. packed F16 행 스케일은 커널 ABI에 맞춰 FP32로 한 번만 확장한다.
     pub fn part_bytes(&self, tensor: &str, part: &str) -> Result<&[u8]> {
+        let (_, shard, entry, s, e) = self.locate(tensor, part)?;
+        let bytes = &shard.mmap[s..e];
+        if part == "s_row" && entry.dtype == "F16" {
+            let rows = entry.rows.get_or_init(|| bytes.chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect());
+            // FP32 저장소의 수명은 이 샤드와 동일하다.
+            return Ok(unsafe { std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * 4) });
+        }
+        Ok(bytes)
+    }
+
+    /// 파트의 `(샤드 인덱스, 시작, 끝)` 절대 바이트 위치(mmap 범위 검증 완료).
+    /// 핫패스는 이 위치를 미리 캐시해 [`Self::shard_bytes`]로 자르면 텐서·파트·헤더 이름 조회 3회를 건너뛴다.
+    /// F16 `s_row`의 FP32 확장 뷰는 대상이 아니다(원본 바이트 위치만 돌려준다).
+    pub fn part_span(&self, tensor: &str, part: &str) -> Result<(usize, usize, usize)> {
+        let (i, _, _, s, e) = self.locate(tensor, part)?;
+        Ok((i, s, e))
+    }
+
+    /// 열린 샤드의 전체 mmap 바이트(미로드·범위 밖이면 `None`).
+    pub fn shard_bytes(&self, idx: usize) -> Option<&[u8]> {
+        self.shards.get(idx)?.as_ref().map(|s| &s.mmap[..])
+    }
+
+    fn locate(&self, tensor: &str, part: &str) -> Result<(usize, &Fitq2Shard, &SafetensorEntry, usize, usize)> {
         let rec = self
             .manifest
             .tensors
@@ -2256,7 +2520,20 @@ impl Fitq2Pack {
         let shard = self
             .shards
             .get(rec.shard)
-            .ok_or_else(|| invalid(format!("텐서 {tensor}의 샤드 인덱스 범위 오류")))?;
+            .ok_or_else(|| invalid(format!("텐서 {tensor}의 샤드 인덱스 범위 오류")))?
+            .as_ref()
+            .ok_or_else(|| {
+                let file = self
+                    .manifest
+                    .shards
+                    .get(rec.shard)
+                    .map(|s| s.file.as_str())
+                    .unwrap_or("?");
+                invalid(format!(
+                    "샤드 미로드: 텐서 {tensor}.{part}는 샤드 {} ({file})에 있으며 이 샤드는 열리지 않음",
+                    rec.shard
+                ))
+            })?;
         let entry = shard.header.get(st_name).ok_or_else(|| {
             invalid(format!(
                 "샤드 {}에 safetensors 키 {st_name} 누락",
@@ -2275,11 +2552,144 @@ impl Fitq2Pack {
             .ok_or_else(|| invalid("파트 종료 오프셋 오버플로"))?;
         let s = usize::try_from(start).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
         let e = usize::try_from(end).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
-        shard
-            .mmap
-            .get(s..e)
-            .ok_or_else(|| invalid("파트 바이트 범위가 mmap 범위를 벗어남"))
+        if shard.mmap.get(s..e).is_none() {
+            return Err(invalid("파트 바이트 범위가 mmap 범위를 벗어남"));
+        }
+        Ok((rec.shard, shard, entry, s, e))
     }
+}
+
+// ---------------------------------------------------------------------------
+// 저-RAM Tier 2: O_DIRECT 리더 + 호스트 메모리 조회
+// ---------------------------------------------------------------------------
+
+/// `O_DIRECT` 정렬 단위(바이트). 대상 버퍼 주소·길이·파일 오프셋 모두 이 배수여야 한다.
+pub const DIRECT_ALIGN: usize = 4096;
+
+#[cfg(target_os = "linux")]
+fn direct_open(path: &Path) -> Result<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn open(path: *const i8, oflag: i32, ...) -> i32;
+    }
+    const O_DIRECT: i32 = 0o40000;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("샤드 경로 NUL"))?;
+    let fd = unsafe { open(c.as_ptr(), O_DIRECT) };
+    if fd < 0 {
+        return Err(invalid(format!("O_DIRECT 열기 실패: {}", path.display())));
+    }
+    Ok(fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_open(path: &Path) -> Result<i32> {
+    Err(invalid(format!("O_DIRECT는 Linux 전용: {}", path.display())))
+}
+
+/// mmap 슬라이스 주소를 같은 파일 구간의 `O_DIRECT pread`로 바꿔 읽는 리더.
+/// 페이지캐시 오염 0 B(커널 버퍼 우회). 통계는 원자 카운터라 여러 스레드에서 공유 가능.
+pub struct Fitq2DirectReader {
+    /// (mmap 시작 주소, 길이, O_DIRECT fd)
+    shards: Vec<(usize, usize, i32)>,
+    /// 누적 pread 횟수·바이트·ns.
+    pub reads: std::sync::atomic::AtomicU64,
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub ns: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for Fitq2DirectReader {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn close(fd: i32) -> i32;
+            }
+            for &(_, _, fd) in &self.shards {
+                unsafe { close(fd) };
+            }
+        }
+    }
+}
+
+impl Fitq2DirectReader {
+    /// mmap 내 `[ptr, ptr+len)`의 (fd, 파일 오프셋).
+    fn locate(&self, ptr: usize, len: usize) -> Result<(i32, usize)> {
+        self.shards
+            .iter()
+            .find(|&&(b, l, _)| ptr >= b && ptr + len <= b + l)
+            .map(|&(b, _, fd)| (fd, ptr - b))
+            .ok_or_else(|| invalid("O_DIRECT: 슬라이스가 오픈된 샤드 mmap 밖"))
+    }
+
+    /// `[ptr, ptr+len)`을 덮는 4 KiB 정렬 창 길이.
+    pub fn window_len(&self, ptr: usize, len: usize) -> usize {
+        match self.locate(ptr, len) {
+            Ok((_, off)) => {
+                let a0 = off & !(DIRECT_ALIGN - 1);
+                (off + len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN - a0
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// mmap 주소 구간 `[ptr, ptr+len)`을 파일에서 `dst`(4 KiB 정렬, 길이 ≥ `window_len`)로 직접 읽는다.
+    /// 반환: `dst` 안에서 데이터가 시작하는 오프셋.
+    pub fn read_span(&self, ptr: usize, len: usize, dst: &mut [u8]) -> Result<usize> {
+        let (fd, off) = self.locate(ptr, len)?;
+        let a0 = off & !(DIRECT_ALIGN - 1);
+        let win = (off + len).div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN - a0;
+        if dst.len() < win || dst.as_ptr() as usize % DIRECT_ALIGN != 0 {
+            return Err(invalid("O_DIRECT: 대상 버퍼 정렬/길이 부족"));
+        }
+        let t = std::time::Instant::now();
+        let mut done = 0usize;
+        // 파일 끝에서는 짧게 읽힐 수 있으므로 데이터 끝(off+len)까지만 확인한다.
+        while a0 + done < off + len {
+            let n = direct_pread(fd, &mut dst[done..win], (a0 + done) as i64)?;
+            if n == 0 {
+                return Err(invalid("O_DIRECT: 예기치 않은 EOF"));
+            }
+            done += n;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reads.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(done as u64, Relaxed);
+        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        Ok(off - a0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_pread(fd: i32, dst: &mut [u8], off: i64) -> Result<usize> {
+    extern "C" {
+        fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+    }
+    let n = unsafe { pread(fd, dst.as_mut_ptr().cast(), dst.len(), off) };
+    usize::try_from(n).map_err(|_| invalid(format!("O_DIRECT pread 실패 off={off}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_pread(_fd: i32, _dst: &mut [u8], _off: i64) -> Result<usize> {
+    Err(invalid("O_DIRECT는 Linux 전용"))
+}
+
+/// `/proc/meminfo`의 필드(kB 단위)를 바이트로 반환한다(예: `MemAvailable`, `Cached`).
+pub fn meminfo_bytes(field: &str) -> Option<u64> {
+    proc_kb("/proc/meminfo", field)
+}
+
+/// 현재 프로세스 `/proc/self/status` 필드(kB)를 바이트로(예: `RssAnon`, `RssFile`, `VmHWM`).
+pub fn proc_status_bytes(field: &str) -> Option<u64> {
+    proc_kb("/proc/self/status", field)
+}
+
+fn proc_kb(path: &str, field: &str) -> Option<u64> {
+    let s = std::fs::read_to_string(path).ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
 }
 
 // ---------------------------------------------------------------------------
@@ -2922,6 +3332,102 @@ mod tests {
         })
         .unwrap();
         assert!(Fitq2Pack::open(&d_feat).is_err());
+    }
+
+    #[test]
+    fn fitq2_compact_manifest_305bpw() {
+        let dir = temp_dir("compact_305");
+        let (data, offset) = build_safetensors(&[
+            ("t.q.streams", "U8", vec![16], u32s_to_bytes(&sample_packed_words())),
+            ("t.q.s_row", "F16", vec![16], [0x00, 0x38].repeat(16)),
+            ("L0.in.q.signs", "U32", vec![1], u32s_to_bytes(&[0xaaaa_5555])),
+        ], "2.0");
+        build_checkpoint(&dir, "2.0", |v| {
+            let meta = v["meta"].as_object_mut().unwrap();
+            for key in ["snapshot", "model", "partial", "names", "a8_block_size"] {
+                meta.remove(key);
+            }
+            meta.insert("required_features".into(), json!([]));
+            let shard = &mut meta.get_mut("shards").unwrap()[0];
+            shard["data_offset"] = json!(offset);
+            shard["bytes"] = json!(data.len());
+            shard["sha256"] = json!(sha256_hex(&data));
+            std::fs::write(dir.join(shard["file"].as_str().unwrap()), &data).unwrap();
+            v["tensors"]["model.layers.0.self_attn.q_proj.weight"]["code_id"] = json!(100);
+            v["tensors"]["model.embed_tokens.weight"]["engram_quant"] = json!("int4_group128");
+        }).unwrap();
+        let pack = Fitq2Pack::open(&dir).unwrap();
+        assert_eq!(pack.manifest().names.head, "lm_head.weight");
+        assert_eq!(pack.manifest().snapshot, SNAPSHOT_V2);
+        let name = "model.layers.0.self_attn.q_proj.weight";
+        assert_eq!(pack.part_bytes(name, "streams").unwrap(), u32s_to_bytes(&sample_packed_words()));
+        let rows = pack.part_bytes(name, "s_row").unwrap();
+        assert_eq!(rows, f32s_to_bytes(&[0.5; 16]));
+        assert_eq!(rows.as_ptr(), pack.part_bytes(name, "s_row").unwrap().as_ptr());
+    }
+
+    #[test]
+    fn open_selected_partial_shards_and_missing_shard_error() {
+        let dir = temp_dir("selected");
+        build_checkpoint(&dir, "2.0", |_| {}).unwrap();
+        // 두 번째 샤드 파일을 지워도 선택 오픈은 성공해야 한다.
+        let shard1_file = dir.join("model-00002-of-00002.safetensors");
+        let saved = std::fs::read(&shard1_file).unwrap();
+        std::fs::remove_file(&shard1_file).unwrap();
+
+        let pack = Fitq2Pack::open_selected(&dir, &[0]).unwrap();
+        assert_eq!(pack.opened_shards(), vec![0]);
+        assert!(pack.shard_open(0));
+        assert!(!pack.shard_open(1));
+
+        // 샤드 0의 텐서는 0-카피 슬라이스로 정상 조회된다.
+        let streams = pack
+            .part_bytes("model.layers.0.self_attn.q_proj.weight", "streams")
+            .unwrap();
+        assert_eq!(streams.len(), 16);
+        assert_eq!(
+            pack.part_bytes("L0.in.q", "bits").unwrap(),
+            u32s_to_bytes(&[0xA5A5_5A5A]).as_slice()
+        );
+
+        // 누락 샤드(1)의 텐서는 명시적 에러를 반환한다.
+        let err = pack
+            .part_bytes("model.embed_tokens.weight", "data")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("샤드 미로드"), "예상치 못한 에러: {msg}");
+        assert!(msg.contains("model-00002-of-00002.safetensors"), "{msg}");
+
+        // 기본 open()은 여전히 전체 샤드를 요구한다.
+        assert!(Fitq2Pack::open(&dir).is_err());
+
+        // 샤드 1 복구 후에는 두 샤드 모두 선택 오픈 가능(중복 인덱스 허용).
+        std::fs::write(&shard1_file, &saved).unwrap();
+        let pack_all = Fitq2Pack::open_selected(&dir, &[1, 0, 1]).unwrap();
+        assert_eq!(pack_all.opened_shards(), vec![0, 1]);
+        assert_eq!(pack_all.warm_host_shards(&[]), 0);
+        assert_eq!(pack.warm_host_shards(&[1, 999]), 0);
+        assert_eq!(
+            pack_all
+                .part_bytes("model.embed_tokens.weight", "data")
+                .unwrap(),
+            sample_exact_bytes().as_slice()
+        );
+        // 범위 밖 샤드 인덱스는 거부.
+        assert!(Fitq2Pack::open_selected(&dir, &[2]).is_err());
+    }
+
+    #[test]
+    fn open_selected_empty_selection_still_validates_metadata() {
+        let dir = temp_dir("selected_empty");
+        build_checkpoint(&dir, "2.0", |_| {}).unwrap();
+        let pack = Fitq2Pack::open_selected(&dir, &[]).unwrap();
+        assert!(pack.opened_shards().is_empty());
+        assert!(pack.shard_open(0) == false);
+        let err = pack
+            .part_bytes("model.layers.0.self_attn.q_proj.weight", "streams")
+            .unwrap_err();
+        assert!(err.to_string().contains("샤드 미로드"));
     }
 
     // -----------------------------------------------------------------------

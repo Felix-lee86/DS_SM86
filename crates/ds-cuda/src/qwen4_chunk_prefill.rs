@@ -161,7 +161,7 @@ pub struct ChunkPrefill<'e, 'd> {
     fused_deq: bool,
     /// dense GEMM을 `CUBLAS_COMPUTE_16F`(f16 누산)로 실행(`PF_ACC16=0` 폴백).
     acc16: bool,
-    /// 호스트 입력 준비 스레드 수(`PF_HOST_THREADS`, 기본 min(available, 8)).
+    /// 호스트 입력 준비 스레드 수(`PF_HOST_THREADS`, 기본 물리 코어 수).
     host_threads: usize,
     moe2: bool,
     /// INT8 MoE 워프당 16행 타일 수(1|2, `PF_MOE_RT`, 기본 2). 2면 B 프래그먼트·활성 타일 L2 재읽기가 절반이다.
@@ -213,7 +213,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let host_threads = std::env::var("PF_HOST_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8))
+            .unwrap_or_else(crate::host_pool::physical_cores)
             .max(1);
         let drv = ex.drv;
         let pf = KMod::load(drv, QWEN4_PREFILL_STEM)?;

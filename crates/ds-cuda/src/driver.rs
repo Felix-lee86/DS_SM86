@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 36] = [
+pub const REQUIRED_SYMBOLS: [&str; 38] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -168,7 +168,9 @@ pub const REQUIRED_SYMBOLS: [&str; 36] = [
     "cuStreamSynchronize",
     "cuEventCreate",
     "cuEventRecord",
+    "cuEventRecordWithFlags",
     "cuEventSynchronize",
+    "cuEventQuery",
     "cuModuleLoadData",
     "cuModuleGetFunction",
     "cuLaunchKernel",
@@ -211,12 +213,15 @@ type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult;
 type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> CUresult;
+type FnCuEventRecordWithFlags = unsafe extern "C" fn(CUevent, CUstream, c_uint) -> CUresult;
 type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
+type FnCuEventQuery = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult;
 type FnCuModuleGetFunction =
     unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
 type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
+type FnCuFuncSetAttribute = unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult;
 type FnCuLaunchKernel = unsafe extern "C" fn(
     CUfunction,
     c_uint,
@@ -264,11 +269,14 @@ struct DriverSymbols {
     cu_stream_destroy_v2: FnCuStreamDestroy,
     cu_event_create: FnCuEventCreate,
     cu_event_record: FnCuEventRecord,
+    cu_event_record_with_flags: FnCuEventRecordWithFlags,
     cu_event_synchronize: FnCuEventSynchronize,
+    cu_event_query: FnCuEventQuery,
     cu_event_destroy_v2: FnCuEventDestroy,
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
     cu_module_unload: FnCuModuleUnload,
+    cu_func_set_attribute: FnCuFuncSetAttribute,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_stream_begin_capture_v2: FnCuStreamBeginCapture,
     cu_stream_end_capture: FnCuStreamEndCapture,
@@ -374,11 +382,17 @@ impl DriverSymbols {
             ),
             cu_event_create: load_symbol!(library, "cuEventCreate", FnCuEventCreate),
             cu_event_record: load_symbol!(library, "cuEventRecord", FnCuEventRecord),
+            cu_event_record_with_flags: load_symbol!(
+                library,
+                "cuEventRecordWithFlags",
+                FnCuEventRecordWithFlags
+            ),
             cu_event_synchronize: load_symbol!(
                 library,
                 "cuEventSynchronize",
                 FnCuEventSynchronize
             ),
+            cu_event_query: load_symbol!(library, "cuEventQuery", FnCuEventQuery),
             cu_event_destroy_v2: load_symbol!(
                 library,
                 "cuEventDestroy_v2",
@@ -398,6 +412,11 @@ impl DriverSymbols {
                 library,
                 "cuModuleUnload",
                 FnCuModuleUnload
+            ),
+            cu_func_set_attribute: load_symbol!(
+                library,
+                "cuFuncSetAttribute",
+                FnCuFuncSetAttribute
             ),
             cu_launch_kernel: load_symbol!(
                 library,
@@ -1169,12 +1188,37 @@ impl<'a> CudaEvent<'a> {
         )
     }
 
+    /// `cuEventRecordWithFlags(CU_EVENT_RECORD_EXTERNAL)`.
+    /// 스트림 캡처 중에는 그래프에 **외부 이벤트 기록 노드**로 들어가, 그래프 실행 후
+    /// 호스트 `cuEventSynchronize`/`cuEventQuery`로 대기할 수 있다(일반 `cuEventRecord`는 캡처
+    /// 내부 의존성으로만 기록되어 그래프 밖 동기화가 `CUDA_ERROR_INVALID_VALUE`).
+    pub fn record_external(&self, stream: &CudaStream<'_>) -> CudaResult<()> {
+        const CU_EVENT_RECORD_EXTERNAL: c_uint = 0x1;
+        self.driver.ensure_same_driver(stream.driver)?;
+        check("cuEventRecordWithFlags", unsafe {
+            (self.driver.symbols.cu_event_record_with_flags)(
+                self.handle,
+                stream.handle,
+                CU_EVENT_RECORD_EXTERNAL,
+            )
+        })
+    }
+
     /// `cuEventSynchronize`.
     pub fn synchronize(&self) -> CudaResult<()> {
         check(
             "cuEventSynchronize",
             unsafe { (self.driver.symbols.cu_event_synchronize)(self.handle) },
         )
+    }
+
+    /// `cuEventQuery` — 비차단 완료 확인(`true` = 완료, `false` = `CUDA_ERROR_NOT_READY`).
+    pub fn query(&self) -> CudaResult<bool> {
+        const CUDA_ERROR_NOT_READY: CUresult = 600;
+        match unsafe { (self.driver.symbols.cu_event_query)(self.handle) } {
+            CUDA_ERROR_NOT_READY => Ok(false),
+            code => check("cuEventQuery", code).map(|()| true),
+        }
     }
 }
 
@@ -1244,6 +1288,14 @@ impl<'m, 'd> CudaFunc<'m, 'd> {
     /// 원시 함수 핸들.
     pub fn handle(&self) -> CUfunction {
         self.handle
+    }
+
+    /// `cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)` — 48 KiB 초과 동적 smem 허용.
+    pub fn set_max_dynamic_smem(&self, bytes: c_int) -> CudaResult<()> {
+        check(
+            "cuFuncSetAttribute",
+            unsafe { (self.module.driver.symbols.cu_func_set_attribute)(self.handle, 8, bytes) },
+        )
     }
 
     /// `cuLaunchKernel` — 원시 커널 인자 배열로 커널 실행.
@@ -1365,7 +1417,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 36);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 38);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

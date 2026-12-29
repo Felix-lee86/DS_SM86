@@ -72,30 +72,7 @@ pub fn f32_to_bf16_rne(value: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
-/// FP16 비트 패턴을 IEEE f32로 확장한다.
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
-    let out_bits = if exp == 0 {
-        if mant == 0 {
-            sign << 31
-        } else {
-            // 서브노멀: mant * 2^-24
-            let value = (mant as f32) * 2.0_f32.powi(-24);
-            return if sign == 1 { -value } else { value };
-        }
-    } else if exp == 31 {
-        if mant == 0 {
-            (sign << 31) | 0x7f80_0000
-        } else {
-            (sign << 31) | 0x7fc0_0000 | (mant << 13)
-        }
-    } else {
-        (sign << 31) | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(out_bits)
-}
+pub use ds_core::fitq2_pack::f16_to_f32;
 
 fn round_shift_right(value: u64, shift: u32) -> u64 {
     if shift == 0 {

@@ -108,6 +108,8 @@ pub(crate) struct VerifyState<'d> {
     skip_head: Cell<bool>,
     /// true면 `head_m`이 argmax 2커널(7.95 MB 스캔)을 생략한다(T>0 샘플링 라운드 전용).
     skip_argmax: Cell<bool>,
+    /// true면(AR M=1 그래프 캡처 중) GDN rec가 상태 S를 제자리 전진시킨다 → 별도 replay 패스 제거(H5, 비트 동일).
+    ar_commit: Cell<bool>,
     n_gdn: usize,
 }
 
@@ -190,6 +192,7 @@ impl<'d> VerifyState<'d> {
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
             skip_argmax: Cell::new(false),
+            ar_commit: Cell::new(false),
             n_gdn,
         })
     }
@@ -421,13 +424,20 @@ impl<'d> Qwen4Exec<'d> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
-        // in_proj_qkv(main) ∥ in_proj_z(side) 병렬 실행
-        self.ev_fork.record(&self.stream).map_err(s)?;
-        self.side.wait_event(&self.ev_fork).map_err(s)?;
-        self.gemv_lin_m_on(&self.side, if self.fq2.is_some() { v.blk_in } else { v.xrot }, &g.in_proj_z, v.zbuf, m)?;
-        self.ev_join.record(&self.side).map_err(s)?;
-        self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &g.in_proj_qkv, v.qkv, m)?;
-        self.stream.wait_event(&self.ev_join).map_err(s)?;
+        if self.fq2.is_some() {
+            // in_proj_qkv + in_proj_z: 같은 입력·부호 → A8 1회 + Dense 1런치(Phase 2A).
+            let (qkv, z) = (&g.in_proj_qkv, &g.in_proj_z);
+            self.batch(&self.stream, m)
+                .dense_group(v.blk_in, &[(qkv, v.qkv, qkv.rot_out == 128), (z, v.zbuf, z.rot_out == 128)])?;
+        } else {
+            // in_proj_qkv(main) ∥ in_proj_z(side) 병렬 실행
+            self.ev_fork.record(&self.stream).map_err(s)?;
+            self.side.wait_event(&self.ev_fork).map_err(s)?;
+            self.gemv_lin_m_on(&self.side, v.xrot, &g.in_proj_z, v.zbuf, m)?;
+            self.ev_join.record(&self.side).map_err(s)?;
+            self.gemv_lin_m(v.xrot, &g.in_proj_qkv, v.qkv, m)?;
+            self.stream.wait_event(&self.ev_join).map_err(s)?;
+        }
         let (qkv, z, x, qo, zo) = (v.qkv, v.zbuf, v.blk_in, g.in_proj_qkv.out_signs, g.in_proj_z.out_signs);
         let (wa, wb, cw, al, dt, nw) = (g.in_proj_a.ptr, g.in_proj_b.ptr, g.conv1d.ptr, g.a_log.ptr, g.dt_bias.ptr, g.norm.ptr);
         let ring = self.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
@@ -442,20 +452,20 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { self.lay.launch("qwen4_gdn_verify_prep_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         {
+            // AR M=1(그래프 캡처 중): 같은 산술로 S를 제자리 전진 → 별도 replay 패스 제거(H5, replay(k=1)와 비트 동일).
+            let rec = if self.v8.ar_commit.get() && m == 1 { "qwen4_gdn_ar_rec_commit_f32" } else { "qwen4_gdn_verify_rec_f32" };
             let mut p = kargs![sst, q_tmp, cache, so_buf, mi];
-            unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 8, 1], 32, 0, &self.stream, &mut p)? };
+            unsafe { self.lay.launch(rec, [32, 8, 1], 32, 0, &self.stream, &mut p)? };
         }
         if self.fq2.is_some() {
-            let mut p = kargs![so_buf, z_tmp, nw, grot];
-            unsafe { self.fq2.as_ref().unwrap().pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, &self.stream, &mut p)? };
+            // 게이트(RMSNorm×sigmoid) + out_proj 입력 H128+A8 1커널(H2): FP32 gated 왕복·양자화 런치 제거, 비트 동일.
+            self.batch(&self.stream, m).gdn_gate_dense(so_buf, z_tmp, nw, &g.out_proj, v.mixer_rot)?;
         } else {
-            {
-                let out_sign = g.out_proj.sign_in;
-                let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
-                unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            }
+            let out_sign = g.out_proj.sign_in;
+            let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
+            unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
         }
-        self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
         Ok(g.out_proj.out_signs)
     }
 
@@ -463,20 +473,33 @@ impl<'d> Qwen4Exec<'d> {
         let v = &self.v8.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
         let max_ctx = self.cfg.max_ctx;
-        // q_proj(main) ∥ k_proj+v_proj(+QSA index_qk_proj)(side) 병렬 실행
-        self.ev_fork.record(&self.stream).map_err(s)?;
-        self.side.wait_event(&self.ev_fork).map_err(s)?;
-        self.gemv_bf16_m(&self.side, v.blk_in, &a.k_proj, v.kraw, m)?;
-        self.gemv_bf16_m(&self.side, v.blk_in, &a.v_proj, v.vraw, m)?;
-        let qsa_pre = if self.qsa.is_some() {
-            self.qsa_idx_proj_on(&self.side, a, v.blk_in, m)?;
-            true
-        } else {
-            false
+        let qsa_pre = self.qsa.is_some();
+        let idx = a.index_qk_proj.quant.as_deref();
+        let group = match (self.fq2.is_some(), a.k_proj.quant.as_deref(), a.v_proj.quant.as_deref()) {
+            (true, Some(kl), Some(vl)) if !qsa_pre || idx.is_some() => Some((kl, vl)),
+            _ => None,
         };
-        self.ev_join.record(&self.side).map_err(s)?;
-        self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &a.q_proj, v.qrot, m)?;
-        self.stream.wait_event(&self.ev_join).map_err(s)?;
+        if let Some((kl, vl)) = group {
+            // q + k + v(+QSA index_qk) : 같은 입력·부호 → A8 1회 + Dense 1런치(Phase 2A).
+            let q = &a.q_proj;
+            let mut items = vec![(q, v.qrot, q.rot_out == 128), (kl, v.kraw, false), (vl, v.vraw, false)];
+            if let (Some(il), Some(qs)) = (idx, self.qsa.as_ref()) {
+                items.push((il, qs.idx_proj, false));
+            }
+            self.batch(&self.stream, m).dense_group(v.blk_in, &items)?;
+        } else {
+            // q_proj(main) ∥ k_proj+v_proj(+QSA index_qk_proj)(side) 병렬 실행
+            self.ev_fork.record(&self.stream).map_err(s)?;
+            self.side.wait_event(&self.ev_fork).map_err(s)?;
+            self.gemv_bf16_m(&self.side, v.blk_in, &a.k_proj, v.kraw, m)?;
+            self.gemv_bf16_m(&self.side, v.blk_in, &a.v_proj, v.vraw, m)?;
+            if qsa_pre {
+                self.qsa_idx_proj_on(&self.side, a, v.blk_in, m)?;
+            }
+            self.ev_join.record(&self.side).map_err(s)?;
+            self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &a.q_proj, v.qrot, m)?;
+            self.stream.wait_event(&self.ev_join).map_err(s)?;
+        }
         let (qr, qo, kr, vr, qn, kn, meta) =
             (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
         let (qb, gb) = (v.qbuf, v.gbuf);
@@ -577,7 +600,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         if self.fq2.is_some() {
             let batch = self.batch(&self.stream, m);
-            batch.dense_pair(v.inbuf + OFF8_PLE, &p.key_proj, v.key_rot, true, &p.value_proj, v.val_rot, true)?;
+            batch.dense_group(v.inbuf + OFF8_PLE, &[(&p.key_proj, v.key_rot, true), (&p.value_proj, v.val_rot, true)])?;
         } else {
             self.rot_in2048_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
             self.ev_fork.record(&self.stream).map_err(s)?;
@@ -614,17 +637,20 @@ impl<'d> Qwen4Exec<'d> {
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
         let alpha = self.alpha.get();
-        let fused_kg = self.fq2.is_none() && alpha != 0.0
-            && matches!(lm.kind, LinearKind::Plain8)
-            && lm.n % 64 == 0
-            && lm.k % 1024 == 0
+        // KO-Gate rank-1 헤드 융합: FITQ2는 lm_head 에필로그(H14), FITQ1은 plain8 TC 커널.
+        let fused_kg = alpha != 0.0
             && m <= MM
-            && self.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1);
+            && self.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1)
+            && (self.fq2.is_some() || (matches!(lm.kind, LinearKind::Plain8) && lm.n % 64 == 0 && lm.k % 1024 == 0));
         if fused_kg {
-            let kg = self.w.ko_gate.as_ref().unwrap();
+            let kg = self.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
             let (h, vv, vh, hid) = (v.hfin, kg.v.as_raw(), v.kg_vh, kg.hidden as i32);
             let mut p = kargs![h, vv, vh, hid, alpha];
             unsafe { self.fit.launch("qwen4_ko_gate_vh_f32", [m as u32, 1, 1], 256, 0, &self.stream, &mut p)? };
+            if self.fq2.is_some() {
+                self.batch(&self.stream, m).dense_kg(v.hfin, lm, v.logits, vh, kg.u.as_raw())?;
+                return self.head_argmax(m);
+            }
             let (xr, data, s_row, lg, kgu, ni, ki, mi) =
                 (v.hrot, lm.data, lm.s_row, v.logits, kg.u.as_raw(), lm.n as i32, lm.k as i32, m as i32);
             let mut p = kargs![xr, data, s_row, lg, vh, kgu, ni, ki, mi];
@@ -650,6 +676,11 @@ impl<'d> Qwen4Exec<'d> {
                 };
             }
         }
+        self.head_argmax(m)
+    }
+
+    fn head_argmax(&self, m: usize) -> Result<(), String> {
+        let v = &self.v8.b;
         if self.v8.skip_argmax.get() {
             return Ok(());
         }
@@ -752,15 +783,8 @@ impl<'d> Qwen4Exec<'d> {
         {
             let mut ps = vs.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
-            let mut emb = [0f32; D];
-            let mut ple = [0f32; PLE_DIM];
-            for i in 0..m {
-                self.token_inputs_into(tokens, pos + i, &mut emb, &mut ple)?;
-                let eo = i * D * 4;
-                crate::qwen4_gpu_exec::copy_f32_le(&emb, &mut buf[eo..eo + D * 4]);
-                let po = OFF8_PLE as usize + i * PLE_DIM * 4;
-                crate::qwen4_gpu_exec::copy_f32_le(&ple, &mut buf[po..po + PLE_DIM * 4]);
-            }
+            // 임베딩 1 + PLE 16행/토큰을 고정 풀로 병렬 조회(콜드 PLE 메이저 폴트를 큐 깊이만큼 겹침, 값은 직렬과 비트 동일).
+            self.fill_host_rows(tokens, pos, m, buf, OFF8_PLE as usize)?;
             if m < MM {
                 buf[m * D * 4..MM * D * 4].fill(0);
                 let po0 = OFF8_PLE as usize + m * PLE_DIM * 4;
@@ -847,7 +871,15 @@ impl<'d> Qwen4Exec<'d> {
         if self.graph.borrow().is_none() {
             self.synchronize()?;
             self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
-            let r = self.enqueue_m(1, None).and_then(|()| self.commit_window_all());
+            // AR은 토큰을 항상 수락하므로 GDN rec가 S를 제자리 전진시킨다(H5: replay(k=1)와 비트 동일, 60 MiB 재읽기 제거).
+            let r = if self.fq2.is_some() {
+                self.v8.ar_commit.set(true);
+                let result = self.enqueue_m(1, None);
+                self.v8.ar_commit.set(false);
+                result
+            } else {
+                self.enqueue_m(1, None).and_then(|()| self.commit_window_all())
+            };
             let g = self.stream.end_capture().map_err(s)?;
             r?;
             let exec = g.instantiate(0).map_err(s)?;

@@ -27,9 +27,22 @@ pub mod fitq_t3_ref;
 pub mod fitq_weights;
 pub mod fitq2_exec;
 pub mod fitq2_weights;
+pub mod hy41_weights;
+pub mod hy41_engram;
+pub mod hy41_exec;
+pub mod hy41_dfly;
+pub mod hy41_vision;
+pub mod hy41_hw_profile;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_cpu_avx2;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_expert_cache;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hy41_fast_cache;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;
+mod host_pool;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
 pub mod ops_ref;

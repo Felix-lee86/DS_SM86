@@ -16,11 +16,36 @@ use std::process::Command;
 #[path = "src/cubin_dir.rs"]
 mod cubin_dir;
 
+fn build_avx2(out: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
+    {
+        return;
+    }
+    println!("cargo:rerun-if-changed=csrc/hy41_avx2.c");
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=AR");
+    let obj = out.join("hy41_avx2.o");
+    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-O3", "-mavx2", "-mfma", "-mf16c", "-std=c99", "-Wall", "-Wextra",
+               "-Werror", "-c", "csrc/hy41_avx2.c", "-o"])
+        .arg(&obj).status().expect("Hy41 C 컴파일러 실행 실패");
+    assert!(status.success(), "Hy41 AVX2 컴파일 실패");
+    let status = Command::new(std::env::var_os("AR").unwrap_or_else(|| "ar".into()))
+        .arg("crs").arg(out.join("libhy41_avx2.a")).arg(obj)
+        .status().expect("Hy41 ar 실행 실패");
+    assert!(status.success(), "Hy41 AVX2 정적 라이브러리 생성 실패");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=hy41_avx2");
+    println!("cargo:rustc-link-lib=m");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let kernel_dir = manifest_dir.join("../../kernels/sm86");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
+    build_avx2(&out_dir);
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
@@ -33,6 +58,10 @@ fn main() {
         );
         finish_mock(&out_dir);
         return;
+    }
+    // 전체 .cu 자동 수집을 유지하되, 부분 복사로 Hy41 모듈이 빠지면 빌드 단계에서 알린다.
+    for source in ["hy41_mla_sm86.cu", "hy41_indexer_sm86.cu", "hy41_moe_sm86.cu"] {
+        assert!(cu_files.contains(&kernel_dir.join(source)), "필수 커널 누락: {source}");
     }
     let stems: Vec<String> = cu_files
         .iter()

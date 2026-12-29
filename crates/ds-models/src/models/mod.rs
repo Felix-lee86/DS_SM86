@@ -3,6 +3,7 @@
 //! 런타임 `.so`/`dyn` vtable 및 힙 할당 없이 `match` 1회로 단형화 루프에 진입한다.
 //! 신규 모델 등록은 아래 `registry!` 호출에 1줄만 추가한다.
 
+pub mod hy41;
 pub mod muse_glimmer;
 pub mod qwen4;
 
@@ -77,16 +78,20 @@ macro_rules! registry {
 crate::registry! {
     Muse => muse_glimmer,
     Qwen4 => qwen4,
+    Hy41 => hy41,
 }
 
 use std::path::{Path, PathBuf};
 
 use ds_core::fitq2_pack::{detect_fitq_format, Fitq2Manifest, FitqFormatVersion};
 
-/// `model_type` 문자열을 [`ModelKind`]로 매핑한다(`qwen4*` → `Qwen4`, `muse*` → `Muse`).
+/// `model_type` 문자열을 [`ModelKind`]로 매핑한다(`hy_v4_flash`/`hy41*` → `Hy41`,
+/// `qwen4*` → `Qwen4`, `muse*` → `Muse`).
 pub fn model_kind_from_model_type(model_type: &str) -> Option<ModelKind> {
     let lower = model_type.trim().to_ascii_lowercase();
-    if lower.starts_with("qwen4") {
+    if lower.contains("hy_v4_flash") || lower.starts_with("hy41") {
+        Some(ModelKind::Hy41)
+    } else if lower.starts_with("qwen4") {
         Some(ModelKind::Qwen4)
     } else if lower.starts_with("muse") {
         Some(ModelKind::Muse)
@@ -295,6 +300,15 @@ pub fn detect_model_kind_and_fitq_version(model_path: Option<&str>) -> (ModelKin
     } else {
         path
     };
+    let mut is_hy41 = raw.to_ascii_lowercase().contains("hy_v4_flash")
+        || raw.to_ascii_lowercase().contains("hy41")
+        || dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| {
+                let lower = s.to_ascii_lowercase();
+                lower.contains("hy_v4_flash") || lower.contains("hy41")
+            });
     let mut is_qwen4 = raw.to_ascii_lowercase().contains("qwen4")
         || dir
             .file_name()
@@ -302,12 +316,18 @@ pub fn detect_model_kind_and_fitq_version(model_path: Option<&str>) -> (ModelKin
             .is_some_and(|s| s.to_ascii_lowercase().contains("qwen4"));
     for name in ["config.json", "meta.toml"] {
         if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            if text.to_ascii_lowercase().contains("qwen4") {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("hy_v4_flash") || lower.contains("hy41") {
+                is_hy41 = true;
+            }
+            if lower.contains("qwen4") {
                 is_qwen4 = true;
             }
         }
     }
-    let kind = if is_qwen4 {
+    let kind = if is_hy41 {
+        ModelKind::Hy41
+    } else if is_qwen4 {
         ModelKind::Qwen4
     } else {
         ModelKind::Muse

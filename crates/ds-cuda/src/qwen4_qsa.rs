@@ -24,7 +24,7 @@ const IDX_PROJ_N: usize = 640; // (4 + 1) × 128
 pub(crate) struct QsaState<'d> {
     pub(crate) k: KMod<'d>,
     /// `[MM][640]` 인덱서 투영.
-    idx_proj: u64,
+    pub(crate) idx_proj: u64,
     /// `[MM][4][128]` 인덱서 쿼리.
     qidx: u64,
     /// `[MM][stride]` 블록 점수.

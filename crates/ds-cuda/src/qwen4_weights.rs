@@ -493,6 +493,11 @@ impl Qwen4HostTables {
         Ok(t.d)
     }
 
+    /// PLE 샤드 `shard`의 열 수(행을 병렬 조회하기 전에 목적지 오프셋을 미리 정하는 데 쓴다).
+    pub fn ple_shard_cols(&self, shard: usize) -> Option<usize> {
+        self.ple_shards.get(shard).map(|t| t.d)
+    }
+
     /// `int8row` 테이블에서 행들을 원본 기저 fp32로 복원한다(mmap 시 syscall 0회).
     pub fn int8row_rows(&self, name: &str, rows: &[usize]) -> Result<(usize, Vec<f32>), String> {
         let t = self

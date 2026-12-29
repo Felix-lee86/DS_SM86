@@ -3,25 +3,34 @@
 > 이 문서는 [`README.md`](../README.md)에서 분리한 사용자 케이스 · OS×VRAM 프리셋 · 목적별 실행 예시를 한곳에 정리한 문서입니다.
 > 모든 수치는 **돌쇠엔진(DS_SM86) 단독 실측 기준**입니다. 사용자가 명시한 환경변수는 항상 자동 감지값보다 최우선입니다.
 
-## 내 환경에 맞는 케이스 고르기 (`v3.0.1` FITQ 2.0 권장)
+## 내 환경에 맞는 케이스 고르기 (`v3.1.0` FITQ 2.0 권장)
 
 | GPU VRAM | OS · 상태 | 추천 모델 (`FITQ 2.0` / `1.0`) | 예상 VRAM · 여유 | 케이스 |
 |---|---|---|---|---|
-| **32GB+** (RTX 5090 · A6000 등) | Linux / Windows | `Qwen4 3.75bpw` (`512K~1M`) · `Muse 3.8bpw` (`1M`) | `~21~29 GiB`, 여유 큼 | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) |
-| **24GB 단독** | Linux 헤드리스 / Docker (`>= 22.5 GiB`) | **`Muse 3.8bpw`** (`1M`) · **`Qwen4 3.75bpw`** (`256K` 자동 / `384K` 수동) | Muse `21.58 GiB` · Qwen4 `20.77~22.36 GiB` | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
+| **32GB+** (RTX 5090 · A6000 등) | Linux / Windows | `Qwen4 3.75bpw` (`512K~1M`) · `Muse 3.8bpw` (`1M`) · `Hy4.1 3.05bpw` (`256K`) | `~21~29 GiB`, 여유 큼 | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) |
+| **24GB + 128GB RAM + NVMe** | Linux 헤드리스 (`>= 23 GiB`) | **`Hy4.1-flash-FITQ2-3.05bpw`** (`235B MoE · 128K` 자동) | `22.72 GiB` (`hy41_hw_profile` 자동) | 아래 `⑤ Hy4.1` 예시 |
+| **24GB 단독** | Linux 헤드리스 / Docker (`>= 22.5 GiB`) | **`Muse 3.8bpw`** (`1M`) · **`Qwen4 3.75bpw`** (`256K` 자동 / `384K` 수동) | Muse `21.57 GiB` · Qwen4 `20.67~22.36 GiB` | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
 | **24GB 단독** | Windows 11 WDDM / 모니터 연결 (`20.0~22.4 GiB`) | **`Muse 3.8bpw`** (`Near 256K` 자동) · **`Qwen4 3.75bpw`** (`256K`) | 자동 안전 하향 (OOM 방지) | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
 | **24GB 병렬 상주** (ComfyUI 등 동시) | Linux 헤드리스 / Docker | `Muse 3.8bpw` (`16G` 프리셋 `14.96 GiB`, 기본 `1M`) · `Muse t3` (`13.56 GiB`) | **여유 `9~10.6 GiB`** | [케이스 ③](#케이스--24gb-병렬-운용--comfyui-등-타-gpu-프로세스-동시-상주-muse-fitq-t3-128k) |
 | **16GB** (RTX 4080 16GB / A4000) | Linux 헤드리스 / Windows | **`Muse 3.8bpw`** (**기본 `1M`**, `DS_FITQ_PREFILL_ROWS=1024`) | **`14.96 GiB`** (SVD+비전 ON) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
-| **12GB** (RTX 3060 12GB / A2000 / 3080 Ti 12GB) | Linux / Windows | **`Qwen4 1.75bpw`** (**`256K` 자동**, `11.46 GiB`) · `Muse t3` (`11.05 GiB`) | 12GB 단일 카드 `256K` 풀기능(비전+Spec) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
+| **12GB** (RTX 3060 12GB / A2000 / 3080 Ti 12GB) | Linux / Windows | **`Qwen4 1.75bpw`** (**`256K` 자동**, `11.37 GiB`) · `Muse t3` (`11.05 GiB`) | 12GB 단일 카드 `256K` 풀기능(비전+Spec) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
 
 ---
 
-## FITQ 2.0 (`v3.0.0`) 빠른 기동 예시 4종
+## FITQ 2.0 (`v3.1.0`) 빠른 기동 예시 5종
 
 > `ds-server`는 모델 디렉토리에 `fitq_manifest.json`이 있으면 자동으로 **FITQ 2.0**, `.fitq`이면 **FITQ 1.0**으로 분기합니다.
 
 ```bash
-# ① 24GB 메인 — Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (1M ctx, VRAM 21.58 GiB, 7/7 ALL PASS, fq6 비전 + SVD)
+# ⑤ 24GB + 128GB RAM + NVMe — Hy4.1-flash-FITQ2-3.05bpw (235B MoE, 128K 자동, 고속 기본 δ=0.02, 멀티턴 재사용 ON)
+#    ※ 별도 HY41_* 지정 없이 hy41_hw_profile이 스레드·split-K·ctx(128K)·청크(8192)·O_DIRECT·타임아웃(508s)을 자동 설정
+#    ※ T=0 100% 결정론이 필요할 때만 HY41_CACHE_BIAS=0 명시
+CUDA_VISIBLE_DEVICES=0 DS_MAX_BODY_MIB=64 \
+./target/release/ds-server \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Hy4.1-flash-FITQ2-3.05bpw
+
+# ① 24GB 메인 — Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (1M ctx, VRAM 21.57 GiB, 7/7 ALL PASS, fq6 비전 + SVD)
 CUDA_VISIBLE_DEVICES=0 \
 DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 DS_MAX_PROMPT_TOKENS=131072 DS_MAX_BODY_MIB=64 \
 ./target/release/ds-server \

@@ -19,9 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ds_core::{
-    ChannelDelta, ChatImage, ChatMessage, ChatTemplate, EngineConfig, MuseGlimmerOutputParser,
-    OutputChannel, PackHeader, Qwen4StreamParser, Qwen4ToolCall, ReasoningEffort, Role,
-    SamplerConfig, Tokenizer,
+    ChannelDelta, ChatImage, ChatMessage, ChatTemplate, EngineConfig, Hy41StreamParser,
+    Hy41ToolCall, MuseGlimmerOutputParser, OutputChannel, PackHeader, Qwen4StreamParser,
+    Qwen4ToolCall, ReasoningEffort, Role, SamplerConfig, Tokenizer,
 };
 use ds_models::contract::RuntimeConfig;
 use ds_models::models::qwen4::gpu_runtime::Qwen4RuntimeInfo;
@@ -42,6 +42,9 @@ const STAGE: &str = "phase-1-server-wire";
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 180;
+/// Hy41 롱컨텍스트 프리필 하한 처리량(tok/s): S35B PM981 128K 정식 벤치 2K 구간 최저 432.6 t/s 내림.
+/// 기본 타임아웃 = 디코드 몫 180 s + cap/400 s(128K → 508 s).
+const HY41_PREFILL_FLOOR_TPS: usize = 400;
 const DEFAULT_MAX_BODY_MIB: usize = 32;
 
 /// P0 안전장치 설정(환경변수 오버레이, 모두 요청당/전역 상한).
@@ -76,6 +79,30 @@ fn env_positive_usize(name: &str, default: usize) -> usize {
 }
 
 impl GuardConfig {
+    /// 엔진 런타임 컨텍스트 상한(`cap`, Hy41)을 단일 진실원천으로 프롬프트 가드·타임아웃에 전파한다.
+    /// 명시 env가 우선하되 프롬프트 상한은 cap을 넘지 못한다(가드 통과 후 엔진 InvalidConfig 불일치 제거).
+    fn from_env_with_cap(cap: Option<usize>) -> Self {
+        Self::from_env().clamp_to_cap(
+            cap,
+            std::env::var("DS_MAX_PROMPT_TOKENS").is_ok(),
+            std::env::var("DS_REQUEST_TIMEOUT_SECS").is_ok(),
+        )
+    }
+
+    /// `cap` 전파 규칙(순수 함수): 프롬프트 상한 = 명시값과 cap 중 작은 값(미지정이면 cap),
+    /// 타임아웃 = 명시값 또는 180 s + ⌈cap/400⌉ s.
+    fn clamp_to_cap(mut self, cap: Option<usize>, explicit_prompt: bool, explicit_timeout: bool) -> Self {
+        if let Some(cap) = cap.filter(|&c| c > 0) {
+            self.max_prompt_tokens = if explicit_prompt { self.max_prompt_tokens.min(cap) } else { cap };
+            if !explicit_timeout {
+                self.request_timeout = Duration::from_secs(
+                    DEFAULT_REQUEST_TIMEOUT_SECS + cap.div_ceil(HY41_PREFILL_FLOOR_TPS) as u64,
+                );
+            }
+        }
+        self
+    }
+
     fn from_env() -> Self {
         let max_queue_depth = env_positive_usize("DS_MAX_QUEUE_DEPTH", DEFAULT_MAX_QUEUE_DEPTH);
         let max_prompt_tokens =
@@ -194,6 +221,8 @@ struct ServerInner {
     vision_max_tokens: Option<usize>,
     /// Qwen4 GPU 런타임 정적 정보(미적재면 `None`).
     qwen4_info: Option<Qwen4RuntimeInfo>,
+    /// Hy41 GPU 런타임 컨텍스트 상한(미적재면 `None`).
+    hy41_ctx: Option<usize>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -270,11 +299,13 @@ impl AppState {
         let kv_dtype = engine.kv_dtype_label();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
         let degraded = (is_fitq_model_path(cfg.model_path.as_deref())
-            || model_kind == ModelKind::Qwen4 && cfg.model_path.is_some())
+            || model_kind == ModelKind::Qwen4 && cfg.model_path.is_some()
+            || model_kind == ModelKind::Hy41 && cfg.model_path.is_some())
             && !weights_loaded
             && gpu_error.is_some();
         let vision_max_tokens = engine.vision_max_tokens();
         let qwen4_info = engine.qwen4_runtime_info();
+        let hy41_ctx = engine.hy41_context_cap();
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -298,6 +329,7 @@ impl AppState {
                 degraded,
                 vision_max_tokens,
                 qwen4_info,
+                hy41_ctx,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(1)),
@@ -316,6 +348,13 @@ impl AppState {
 
     fn model_id(&self) -> &str {
         &self.inner.model_id
+    }
+
+    /// 서빙 컨텍스트 상한(헬스·`/v1/models` 공통): Hy41 런타임 cap → Qwen4 ctx → 설정값.
+    fn context_len(&self) -> usize {
+        self.inner
+            .hy41_ctx
+            .unwrap_or_else(|| self.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(self.inner.cfg.max_context))
     }
 
     fn backend_name(&self) -> &'static str {
@@ -730,6 +769,7 @@ fn chat_template_for(kind: ModelKind, tokenizer: &Tokenizer) -> ds_core::ChatTem
         }
         ModelKind::Muse => ds_core::ChatTemplate::Muse,
         ModelKind::Qwen4 => ds_core::ChatTemplate::ChatML,
+        ModelKind::Hy41 => ds_core::ChatTemplate::Hy41,
     }
 }
 
@@ -749,6 +789,19 @@ fn format_chat_prompt(
                 reasoning_effort: Some(reasoning),
                 add_generation_prompt: true,
                 preserve_thinking: true,
+            },
+        )
+        .map_err(|e| format!("프롬프트 포맷 실패: {e}"));
+    }
+    if kind == ModelKind::Hy41 {
+        return ds_core::render_hy41_chat(
+            messages,
+            tools,
+            &ds_core::Hy41ChatOptions {
+                enable_thinking: reasoning != ReasoningEffort::None,
+                reasoning_effort: Some(reasoning),
+                add_generation_prompt: true,
+                preserve_thinking: None,
             },
         )
         .map_err(|e| format!("프롬프트 포맷 실패: {e}"));
@@ -810,11 +863,59 @@ fn qwen4_normalize_deltas(
     out
 }
 
-/// Muse Glimmer / Qwen4 출력을 채널별 조각으로 분해하는 통합 파서.
+/// Hy41 `<tool_call:opensource>` 를 OpenAI `tool_calls[]` 항목으로 변환한다.
+fn hy41_tool_call_json(call: &Hy41ToolCall, id: String) -> String {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": call.arguments_json(),
+        }
+    })
+    .to_string()
+}
+
+fn hy41_normalize_deltas(
+    parser: &mut Hy41StreamParser,
+    next_id: &mut usize,
+    raw: Vec<ChannelDelta>,
+) -> Vec<ChannelDelta> {
+    let calls = parser.take_tool_calls();
+    let mut call_deltas: Vec<ChannelDelta> = Vec::new();
+    for call in &calls {
+        let id = format!("call_{}", *next_id);
+        *next_id += 1;
+        call_deltas.push(ChannelDelta {
+            channel: OutputChannel::Tool,
+            text: hy41_tool_call_json(call, id),
+        });
+    }
+    let mut out = Vec::new();
+    let mut inserted = false;
+    for delta in raw {
+        if delta.channel == OutputChannel::Tool {
+            if !inserted {
+                out.append(&mut call_deltas);
+                inserted = true;
+            }
+        } else {
+            out.push(delta);
+        }
+    }
+    out.append(&mut call_deltas);
+    out
+}
+
+/// Muse Glimmer / Qwen4 / Hy41 출력을 채널별 조각으로 분해하는 통합 파서.
 enum OutputParser {
     Muse(MuseGlimmerOutputParser),
     Qwen4 {
         parser: Qwen4StreamParser,
+        next_id: usize,
+    },
+    Hy41 {
+        parser: Hy41StreamParser,
         next_id: usize,
     },
 }
@@ -835,6 +936,11 @@ impl OutputParser {
                 parser: Qwen4StreamParser::new(reasoning.is_enabled()),
                 next_id: 0,
             })
+        } else if kind == ModelKind::Hy41 {
+            Some(Self::Hy41 {
+                parser: Hy41StreamParser::new(reasoning.is_enabled()),
+                next_id: 0,
+            })
         } else {
             None
         }
@@ -847,6 +953,10 @@ impl OutputParser {
                 let raw = parser.feed(piece);
                 qwen4_normalize_deltas(parser, next_id, raw)
             }
+            Self::Hy41 { parser, next_id } => {
+                let raw = parser.feed(piece);
+                hy41_normalize_deltas(parser, next_id, raw)
+            }
         }
     }
 
@@ -856,6 +966,10 @@ impl OutputParser {
             Self::Qwen4 { parser, next_id } => {
                 let raw = parser.finish();
                 qwen4_normalize_deltas(parser, next_id, raw)
+            }
+            Self::Hy41 { parser, next_id } => {
+                let raw = parser.finish();
+                hy41_normalize_deltas(parser, next_id, raw)
             }
         }
     }
@@ -906,6 +1020,7 @@ fn model_id_for(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Muse => "muse-glimmer-1.5",
         ModelKind::Qwen4 => "qwen4-35b-a3b",
+        ModelKind::Hy41 => "hy41-flash",
     }
 }
 
@@ -990,7 +1105,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "ready": ready,
         "model": state.model_id(),
         "model_kind": state.inner.model_kind.arch_id(),
-        "ctx": state.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(state.inner.cfg.max_context),
+        "ctx": state.context_len(),
         "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
@@ -1096,6 +1211,7 @@ async fn list_models(State(state): State<AppState>) -> Json<Value> {
             "object": "model",
             "created": 0,
             "owned_by": "ds-sm86",
+            "max_model_len": state.context_len(),
         }],
     }))
 }
@@ -1163,12 +1279,23 @@ fn parse_content_for_kind(
                 json_error(StatusCode::BAD_REQUEST, "image_url.url 누락")
             })?;
             let img = match model_kind {
-                ModelKind::Qwen4 => ds_models::vision_input::load_image_url_qwen4(url, max_tokens),
+                ModelKind::Qwen4 | ModelKind::Hy41 => {
+                    ds_models::vision_input::load_image_url_qwen4(url, max_tokens)
+                }
                 ModelKind::Muse => ds_models::vision_input::load_image_url(url, max_tokens),
             }
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
             images.push(img);
-            pieces.push(ds_core::IMAGE_MARKER.to_string());
+            if model_kind == ModelKind::Hy41 {
+                // Hy41 공식 이미지 자리(토큰 120118/120120/120119). `render_hy41_chat`의
+                // IMAGE_MARKER 치환과 동일하지만 서버 파싱 단계에서 직접 삽입한다.
+                pieces.push(
+                    "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>"
+                        .to_string(),
+                );
+            } else {
+                pieces.push(ds_core::IMAGE_MARKER.to_string());
+            }
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
             pieces.push(strip(t));
         }
@@ -1602,7 +1729,8 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
                 }
                 vec![Event::default().data(done.to_string()), Event::default().data("[DONE]")]
             }
-            Err((_, message)) => {
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
                 vec![sse_error_event(&message), Event::default().data("[DONE]")]
             }
         };
@@ -1758,7 +1886,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
                     if tool_count.load(Ordering::Relaxed) > 0 { "tool_calls" } else if done_stop.load(Ordering::Relaxed) { "stop" } else if stats.reached_length { "length" } else { "stop" }, include_usage),
                 Event::default().data("[DONE]"),
             ],
-            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
         };
         return match spawn_streaming_response(
             &state,
@@ -1935,7 +2066,10 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
                     .data(json!({ "type": "message_stop" }).to_string()),
                 Event::default().data("[DONE]"),
             ],
-            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
         };
         return match spawn_streaming_response(
             &state,
@@ -2071,6 +2205,42 @@ fn parse_truthy(raw: &str) -> bool {
     )
 }
 
+/// Hy41 GPU 적재 실패 시 cpu_sim 폴백 명시 허용(`DS_HY41_ALLOW_CPU_SIM=1`). 기본은 금지(require-gpu 기본):
+/// 시뮬레이터 응답이 운영 출력으로 나가는 것을 막는다.
+fn hy41_cpu_sim_allowed() -> bool {
+    std::env::var("DS_HY41_ALLOW_CPU_SIM")
+        .map(|v| parse_truthy(&v))
+        .unwrap_or(false)
+}
+
+/// Hy4.1-flash(`config.json` `dfly_logit_correction_rank == 128`) 3.05bpw 운영 기본값(미지정 env만 채움).
+/// S35 검증 설정: 디코드 Cache-Aware Routing δ=0.02(QA 5/5·NIAH 2/2), 프리필 무손실(δ_pf=0),
+/// CPU 고속 슬랩 끔(3.05bpw 원본 2.5/3.0 bpw에서 슬랩 변환이 기동 +64 s·프리필 4~6배 저하).
+/// 하드웨어 의존 값(스레드·ctx·청크·VRAM)은 `ds_cuda::hy41_hw_profile`이 정한다.
+fn apply_hy41_production_defaults(model_path: Option<&str>) {
+    let Some(dir) = model_path.and_then(|p| ds_models::models::resolve_fitq2_dir(Path::new(p))) else {
+        return;
+    };
+    if !ds_cuda::hy41_hw_profile::identify(&dir).hy41_flash {
+        return;
+    }
+    let mut applied = Vec::new();
+    for (key, val) in [
+        ("HY41_CACHE_BIAS", "0.02"),
+        ("HY41_PREFILL_CACHE_BIAS", "0"),
+        ("HY41_CPU_FAST_FMT", "off"),
+    ] {
+        if std::env::var(key).is_err() {
+            // 서버 기동 초기(모델 적재·워커 생성 전)에만 호출된다(apply_heavy_fitq2_muse_defaults와 같은 방식).
+            std::env::set_var(key, val);
+            applied.push(format!("{key}={val}"));
+        }
+    }
+    if !applied.is_empty() {
+        eprintln!("[hy41-defaults] Hy4.1-flash 운영 기본값: {}", applied.join(" "));
+    }
+}
+
 /// `--require-gpu` 또는 `DS_REQUIRE_GPU` 활성 여부.
 fn require_gpu_enabled(cli: &CliArgs) -> bool {
     cli.require_gpu
@@ -2083,8 +2253,9 @@ fn parse_model_kind(raw: &str) -> Result<ModelKind, String> {
     match raw.to_ascii_lowercase().as_str() {
         "muse" | "muse-glimmer" => Ok(ModelKind::Muse),
         "qwen4" | "qwen4-moe" | "qwen4-35b-a3b" => Ok(ModelKind::Qwen4),
+        "hy41" | "hy41-flash" | "hy4.1-flash" | "hy_v4_flash" => Ok(ModelKind::Hy41),
         other => Err(format!(
-            "지원하지 않는 --model-kind: {other} (muse|qwen4)"
+            "지원하지 않는 --model-kind: {other} (muse|qwen4|hy41)"
         )),
     }
 }
@@ -2305,6 +2476,67 @@ fn load_engine(
             }
         }
     }
+    if kind == ModelKind::Hy41 {
+        if let Some(path) = cfg.model_path.as_deref().map(Path::new) {
+            let spec_decode = match std::env::var("DS_SPEC_DECODE") {
+                Ok(v) => !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                ),
+                Err(_) => true,
+            };
+            match engine.load_hy41_weights(path, spec_decode) {
+                Ok(()) => {
+                    if let Some(v2_dir) = fitq2_target_dir.as_deref() {
+                        let manifest_path = v2_dir.join("fitq_manifest.json");
+                        let parsed = std::fs::read(&manifest_path)
+                            .map_err(|e| format!("fitq_manifest.json 읽기 실패: {e}"))
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<Value>(&bytes)
+                                    .map_err(|e| format!("fitq_manifest.json JSON 오류: {e}"))
+                            })
+                            .and_then(|val| {
+                                ds_core::fitq2_pack::Fitq2Manifest::parse(&val)
+                                    .map_err(|e| e.to_string())
+                            });
+                        match parsed {
+                            Ok(manifest) => {
+                                let total_bytes =
+                                    manifest.shards.iter().map(|s| s.bytes).sum::<u64>();
+                                engine = engine.with_pack_info(LoadedPackInfo {
+                                    format: "fitq2",
+                                    format_version: ds_core::fitq2_pack::CONTAINER_VERSION,
+                                    tensor_count: manifest.tensors.len(),
+                                    total_bytes,
+                                });
+                            }
+                            Err(err) => {
+                                eprintln!("Hy41 fitq_manifest.json 요약 실패(무시): {err}");
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "Hy41 GPU 가중치 적재 완료: {} B (ctx={}, spec={}, engram={})",
+                        engine.vram_weights_bytes(),
+                        engine.hy41_context_cap().unwrap_or(0),
+                        engine.spec_decode_active(),
+                        engine.hy41_engram_enabled(),
+                    );
+                }
+                Err(err) => {
+                    if require_gpu || !hy41_cpu_sim_allowed() {
+                        return Err(format!(
+                            "Hy41 GPU 적재 실패(require-gpu 기본, cpu_sim 폴백은 DS_HY41_ALLOW_CPU_SIM=1로만 허용): {err}"
+                        ));
+                    }
+                    eprintln!(
+                        "Hy41 GPU 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
+                    );
+                    engine.record_gpu_error(format!("Hy41 GPU 적재 실패: {err}"));
+                }
+            }
+        }
+    }
     if require_gpu && engine.backend() != ExecutionBackend::CudaSm86 {
         return Err(format!(
             "--require-gpu: CUDA sm_86 백엔드를 사용할 수 없음: {}",
@@ -2486,9 +2718,10 @@ fn apply_heavy_fitq2_muse_defaults(model_path: Option<&str>) {
     }
 }
 
-const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
+const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4|hy41] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
   --tokenizer-path (또는 DS_TOKENIZER_PATH): tokenizer.json 또는 tiktoken.model 파일/디렉토리 경로 명시
-  --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
+  --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)
+  Hy41은 require-gpu가 기본이며 DS_HY41_ALLOW_CPU_SIM=1일 때만 cpu_sim 폴백을 허용";
 
 #[tokio::main]
 async fn main() {
@@ -2522,6 +2755,9 @@ async fn main() {
         },
         None => detect_model_kind(preview_cfg.model_path.as_deref()),
     };
+    if kind == ModelKind::Hy41 {
+        apply_hy41_production_defaults(preview_cfg.model_path.as_deref());
+    }
     let cfg = if kind == ModelKind::Muse {
         apply_heavy_fitq2_muse_defaults(preview_cfg.model_path.as_deref());
         let _ = ds_cuda::gpu_profile::apply_from_env();
@@ -2561,7 +2797,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let guards = GuardConfig::from_env();
+    // 컨텍스트 상한 단일 진실원천: 엔진 런타임 cap(Hy41) → 프롬프트 가드·타임아웃·/v1/models·헬스.
+    let guards = GuardConfig::from_env_with_cap(engine.hy41_context_cap());
     let skip_warmup = std::env::var("DS_SKIP_WARMUP").ok().as_deref() == Some("1");
     let addr = cfg.bind_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -3076,6 +3313,23 @@ mod tests {
         assert!(html.contains("길이 제한 도달 (max_tokens)"), "length 경고 배지 누락");
         assert!(html.contains("추론 도중 max_tokens 한도에 도달해"), "length 중단 안내 누락");
         assert!(html.contains("id=\"drawer\" hidden"), "설정 드로어 초기 닫힘 누락");
+    }
+
+    /// 컨텍스트 상한 단일화: Hy41 cap 하나가 프롬프트 가드·타임아웃을 정하고, 명시 env도 cap을 넘지 못한다.
+    #[test]
+    fn hy41_ctx_single_source_guard() {
+        let base = GuardConfig::default();
+        let g = base.clamp_to_cap(Some(131_072), false, false);
+        assert_eq!(g.max_prompt_tokens, 131_072, "8K~128K 요청이 가드·엔진에서 같은 판정");
+        assert_eq!(g.request_timeout, Duration::from_secs(180 + 328));
+        let explicit = GuardConfig { max_prompt_tokens: 32_768, ..base };
+        assert_eq!(explicit.clamp_to_cap(Some(131_072), true, false).max_prompt_tokens, 32_768);
+        let too_big = GuardConfig { max_prompt_tokens: 200_000, ..base };
+        assert_eq!(too_big.clamp_to_cap(Some(131_072), true, false).max_prompt_tokens, 131_072);
+        let timeout = GuardConfig { request_timeout: Duration::from_secs(60), ..base };
+        assert_eq!(timeout.clamp_to_cap(Some(131_072), false, true).request_timeout, Duration::from_secs(60));
+        assert_eq!(base.clamp_to_cap(None, false, false), base, "Hy41 외 모델은 기존 가드 유지");
+        assert_eq!(base.clamp_to_cap(Some(32_768), false, false).max_prompt_tokens, 32_768);
     }
 
     #[test]
@@ -3870,7 +4124,7 @@ mod tests {
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         let body: Value = serde_json::from_str(res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["model_kind"], "Muse");
-        assert_eq!(body["kv_dtype"], "fp16");
+        assert_eq!(body["kv_dtype"], "int8");
         assert_eq!(body["prefix_cache"], true);
     }
 

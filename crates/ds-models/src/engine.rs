@@ -32,6 +32,7 @@ use crate::guards::{
     max_repeat_token_limit, reject_non_finite_logits, DecodeOutputFilter, ScopeDropGuard,
     StopReason, TokenFlow,
 };
+use crate::models::hy41::{Hy41ExecutionPlan, Hy41Flash, Hy41SessionState};
 use crate::models::muse_glimmer::plan::MusePlan;
 use crate::models::muse_glimmer::{MuseExecutionPlan, MuseGlimmer, MuseMeta, MuseSessionState};
 use crate::models::qwen4::{Qwen4ExecutionPlan, Qwen4Moe, Qwen4SessionState};
@@ -771,6 +772,10 @@ enum ModelRuntime {
         plan: Qwen4ExecutionPlan,
         state: Qwen4SessionState,
     },
+    Hy41 {
+        plan: Hy41ExecutionPlan,
+        state: Hy41SessionState,
+    },
 }
 
 /// 모델 공통 KV 레이아웃 요약(플러그인별 상이한 필드를 1회 매핑).
@@ -792,6 +797,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Muse { plan, .. } => plan.memory.max_context,
             ModelRuntime::Qwen4 { plan, .. } => plan.memory.max_context,
+            ModelRuntime::Hy41 { plan, .. } => plan.memory.max_context,
         }
     }
 
@@ -799,6 +805,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Muse { state, .. } => state.committed_kv_len,
             ModelRuntime::Qwen4 { state, .. } => state.committed_kv_len,
+            ModelRuntime::Hy41 { state, .. } => state.committed_kv_len,
         }
     }
 
@@ -806,6 +813,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Muse { state, .. } => state.committed_kv_len = len,
             ModelRuntime::Qwen4 { state, .. } => state.committed_kv_len = len,
+            ModelRuntime::Hy41 { state, .. } => state.committed_kv_len = len,
         }
     }
 
@@ -813,6 +821,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Muse { plan, .. } => plan.memory.near_cells,
             ModelRuntime::Qwen4 { plan, .. } => plan.memory.near_cells,
+            ModelRuntime::Hy41 { plan, .. } => plan.memory.near_cells,
         }
     }
 
@@ -820,6 +829,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Muse { plan, .. } => plan.meta.swa_window,
             ModelRuntime::Qwen4 { plan, .. } => plan.meta.qsa_budget,
+            ModelRuntime::Hy41 { plan, .. } => plan.meta.index_topk,
         }
     }
 
@@ -837,6 +847,17 @@ impl ModelRuntime {
                 num_kv_heads: plan.meta.num_kv_heads,
             },
             ModelRuntime::Qwen4 { plan, .. } => RuntimeKvLayout {
+                max_context: plan.memory.max_context,
+                near_cells: plan.memory.near_cells,
+                far_cells: plan.memory.far_cells,
+                cell_bytes: plan.memory.kv_cell_bytes,
+                near_kv_bytes: plan.memory.near_kv_bytes,
+                swa_ring_bytes: 0,
+                drafter_ring_bytes: 0,
+                far_stage_bytes: 0,
+                num_kv_heads: plan.meta.num_kv_heads,
+            },
+            ModelRuntime::Hy41 { plan, .. } => RuntimeKvLayout {
                 max_context: plan.memory.max_context,
                 near_cells: plan.memory.near_cells,
                 far_cells: plan.memory.far_cells,
@@ -1020,6 +1041,8 @@ pub struct InferenceEngine {
     muse_gpu: Option<Box<MuseGpuState>>,
     /// Qwen4 전용 GPU 서빙 런타임(Phase 2C-1, Muse 경로와 완전 분리).
     qwen4_gpu: Option<Box<Qwen4GpuRuntime>>,
+    /// Hy4.1-flash 전용 GPU 서빙 런타임(내장 DFly2.1·Engram 포함, Muse/Qwen4 경로와 완전 분리).
+    hy41_gpu: Option<Box<crate::models::hy41::gpu_runtime::Hy41GpuRuntime>>,
     /// Qwen4 요청 샘플링 페널티(서버가 요청 단위로 설정).
     qwen4_penalties: Qwen4Penalties,
     /// GPU 초기화/가중치 적재 실패 원문(정상이면 `None`).
@@ -1075,6 +1098,7 @@ impl InferenceEngine {
             ModelKind::Muse if tokenizer.token_id("<|message|>").is_some() => ChatTemplate::MuseGlimmer,
             ModelKind::Muse => ChatTemplate::Muse,
             ModelKind::Qwen4 => ChatTemplate::ChatML,
+            ModelKind::Hy41 => ChatTemplate::Hy41,
         };
         Self::load_with_template(kind, pack, cfg, tokenizer, template)
     }
@@ -1100,6 +1124,13 @@ impl InferenceEngine {
                 (
                     LoadedModel::Qwen4(weights),
                     ModelRuntime::Qwen4 { plan, state },
+                )
+            }
+            ModelKind::Hy41 => {
+                let (weights, plan, state) = <Hy41Flash as ModelArch>::load(pack, &cfg)?;
+                (
+                    LoadedModel::Hy41(weights),
+                    ModelRuntime::Hy41 { plan, state },
                 )
             }
         };
@@ -1129,6 +1160,7 @@ impl InferenceEngine {
             pack_info: None,
             muse_gpu,
             qwen4_gpu: None,
+            hy41_gpu: None,
             qwen4_penalties: Qwen4Penalties::default(),
             gpu_init_error,
             tokenizer,
@@ -1335,6 +1367,42 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// Hy4.1-flash 모델 디렉토리(`fitq_manifest.json`)를 GPU에 적재한다.
+    pub fn load_hy41_weights(
+        &mut self,
+        model_dir: &std::path::Path,
+        spec_decode: bool,
+    ) -> Result<()> {
+        if self.kind != ModelKind::Hy41 {
+            return Err(EngineError::InvalidConfig(
+                "Hy41 GPU 적재는 Hy41 모델 전용입니다".into(),
+            ));
+        }
+        let gpu = crate::models::hy41::gpu_runtime::Hy41GpuRuntime::open(model_dir, spec_decode)
+            .map_err(EngineError::Gpu)?;
+        let ctx = gpu.context_cap();
+        if let ModelRuntime::Hy41 { plan, state } = &mut self.runtime {
+            plan.memory.max_context = u32::try_from(ctx).unwrap_or(u32::MAX);
+            state.max_context = plan.memory.max_context;
+        }
+        self.backend = ExecutionBackend::CudaSm86;
+        self.gpu_init_error = None;
+        self.prefix_cache = PrefixCacheSlot::default();
+        self.ram_kv.clear();
+        self.hy41_gpu = Some(Box::new(gpu));
+        Ok(())
+    }
+
+    /// Hy41 런타임 컨텍스트 상한(미적재면 `None`).
+    pub fn hy41_context_cap(&self) -> Option<usize> {
+        self.hy41_gpu.as_deref().map(|gpu| gpu.context_cap())
+    }
+
+    /// Hy41 Engram 4층 활성 여부(미적재면 `false`).
+    pub fn hy41_engram_enabled(&self) -> bool {
+        self.hy41_gpu.as_deref().is_some_and(|gpu| gpu.engram_enabled())
+    }
+
     /// Qwen4 요청 샘플링 페널티 설정(다음 요청부터 적용).
     pub fn set_qwen4_penalties(&mut self, repeat_penalty: f32, presence_penalty: f32) {
         self.qwen4_penalties = Qwen4Penalties { repeat_penalty, presence_penalty };
@@ -1364,6 +1432,11 @@ impl InferenceEngine {
         let (memory, meta) = match &self.runtime {
             ModelRuntime::Muse { plan, .. } => (plan.memory, plan.meta.clone()),
             ModelRuntime::Qwen4 { .. } => {
+                return Err(EngineError::InvalidConfig(
+                    "Muse FITQ 적재는 Muse 모델 전용입니다".into(),
+                ))
+            }
+            ModelRuntime::Hy41 { .. } => {
                 return Err(EngineError::InvalidConfig(
                     "Muse FITQ 적재는 Muse 모델 전용입니다".into(),
                 ))
@@ -1408,6 +1481,11 @@ impl InferenceEngine {
                     "Muse FITQ2 적재는 Muse 모델 전용입니다".into(),
                 ))
             }
+            ModelRuntime::Hy41 { .. } => {
+                return Err(EngineError::InvalidConfig(
+                    "Muse FITQ2 적재는 Muse 모델 전용입니다".into(),
+                ))
+            }
         };
         let gpu = self
             .muse_gpu
@@ -1445,6 +1523,9 @@ impl InferenceEngine {
             ModelRuntime::Qwen4 { .. } => {
                 return Err(EngineError::Gpu("비전은 Muse CudaSm86 백엔드 전용".into()))
             }
+            ModelRuntime::Hy41 { .. } => {
+                return Err(EngineError::Gpu("비전은 Muse CudaSm86 백엔드 전용".into()))
+            }
         };
         let sp = vision_scratch_plan(gpu, plan)?;
         let mut max_tokens = vision_max_tokens_from(std::env::var("DS_VISION_MAX_TOKENS").ok().as_deref());
@@ -1479,6 +1560,19 @@ impl InferenceEngine {
         self.muse_gpu.as_ref().is_some_and(|g| g.vision.is_some())
     }
 
+    /// 비전 입력이 실제 사용 가능한지(Muse/Qwen4/Hy41).
+    pub fn vision_loaded(&self) -> bool {
+        self.vision_enabled()
+            || self
+                .qwen4_gpu
+                .as_deref()
+                .is_some_and(|r| r.vision_max_tokens().is_some())
+            || self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|r| r.vision_loaded())
+    }
+
     /// 이미지 리사이즈 시 쓰는 최대 출력 토큰 수(비전 미로드면 `None`).
     pub fn vision_max_tokens(&self) -> Option<usize> {
         self.muse_gpu
@@ -1489,6 +1583,12 @@ impl InferenceEngine {
                 self.qwen4_gpu
                     .as_deref()
                     .and_then(|r| r.vision_max_tokens())
+            })
+            .or_else(|| {
+                self.hy41_gpu
+                    .as_deref()
+                    .is_some_and(|r| r.vision_loaded())
+                    .then_some(4096)
             })
     }
 
@@ -1645,6 +1745,10 @@ impl InferenceEngine {
                 .qwen4_gpu
                 .as_deref()
                 .is_some_and(|rt| rt.cublas_available())
+            || self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|rt| rt.cublas_available())
     }
 
     /// 드래프터 준비 여부(`/health` `draft_svd`).
@@ -1657,6 +1761,10 @@ impl InferenceEngine {
                 .qwen4_gpu
                 .as_deref()
                 .is_some_and(|runtime| runtime.info().spec_decode)
+            || self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|runtime| runtime.spec_decode_enabled())
     }
 
     /// 투기적 디코드(DFlash2 드래프터) 실제 활성 여부(Muse·Qwen4 공통).
@@ -1670,6 +1778,10 @@ impl InferenceEngine {
                 .qwen4_gpu
                 .as_deref()
                 .is_some_and(|runtime| runtime.spec_decode())
+            || self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|runtime| runtime.spec_decode_enabled())
     }
 
     /// GPU Prefix 캐시 활성 여부(Muse·Qwen4 공통).
@@ -1680,10 +1792,14 @@ impl InferenceEngine {
                 .as_deref()
                 .is_some_and(|runtime| runtime.info().prefix_cache),
             ModelKind::Muse => self.prefix_cache_enabled,
+            ModelKind::Hy41 => self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|gpu| gpu.prefix_reuse_enabled()),
         }
     }
 
-    /// KV 캐시 정밀도 라벨(`/health`용: Qwen4 `"int8"`/`"fp16"`, Muse `"fp16"`).
+    /// KV 캐시 정밀도 라벨(`/health`용: Qwen4 `"int8"`/`"fp16"`, Muse `"int8"`, Hy41 `"int8"`).
     pub fn kv_dtype_label(&self) -> &'static str {
         match self.kind {
             ModelKind::Qwen4 => self
@@ -1691,7 +1807,8 @@ impl InferenceEngine {
                 .as_deref()
                 .map(|runtime| runtime.info().kv_dtype)
                 .unwrap_or("int8"),
-            ModelKind::Muse => "fp16",
+            ModelKind::Muse => "int8",
+            ModelKind::Hy41 => "int8",
         }
     }
 
@@ -1701,9 +1818,10 @@ impl InferenceEngine {
             .as_ref()
             .is_some_and(|state| state.weights_loaded())
             || self.qwen4_gpu.is_some()
+            || self.hy41_gpu.is_some()
     }
 
-    /// 실제 업로드된 Muse/Qwen4 가중치 VRAM 바이트 수(미적재 시 0).
+    /// 실제 업로드된 Muse/Qwen4/Hy41 가중치 VRAM 바이트 수(미적재 시 0).
     pub fn vram_weights_bytes(&self) -> u64 {
         self.muse_gpu
             .as_ref()
@@ -1713,6 +1831,18 @@ impl InferenceEngine {
                     .as_deref()
                     .map_or(0, |rt| rt.weights_bytes()),
             )
+            .max(
+                self.hy41_gpu
+                    .as_deref()
+                    .map_or(0, |rt| rt.vram_weights_bytes()),
+            )
+    }
+
+    /// Hy41 GPU 런타임의 현재 VRAM 사용량 `(used, total)` 바이트(미적재 시 `(0, 0)`).
+    pub fn vram_usage(&self) -> (u64, u64) {
+        self.hy41_gpu
+            .as_deref()
+            .map_or((0, 0), |rt| rt.vram_usage())
     }
 
     /// 선할당된 아레나 영역 배치(미할당 시 `None`).
@@ -1795,6 +1925,14 @@ impl InferenceEngine {
     {
         if self.kind == ModelKind::Qwen4 && self.qwen4_gpu.is_some() {
             return self.run_qwen4_gpu_completion(
+                messages,
+                sampler_cfg,
+                allow_approx_lego,
+                on_text,
+            );
+        }
+        if self.kind == ModelKind::Hy41 && self.hy41_gpu.is_some() {
+            return self.run_hy41_gpu_completion(
                 messages,
                 sampler_cfg,
                 allow_approx_lego,
@@ -2355,6 +2493,239 @@ impl InferenceEngine {
         Ok((stats, forced))
     }
 
+    /// Hy4.1-flash GPU 전용 완료 요청 경로(Muse/Qwen4 파이프라인과 완전 분리).
+    fn run_hy41_gpu_completion<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        sampler_cfg: SamplerConfig,
+        _allow_approx_lego: bool,
+        mut on_text: F,
+    ) -> Result<CompletionStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
+        let prompt = ds_core::render_hy41_chat(
+            messages,
+            tools,
+            &ds_core::Hy41ChatOptions {
+                enable_thinking: self.reasoning_effort != ReasoningEffort::None,
+                reasoning_effort: Some(self.reasoning_effort),
+                add_generation_prompt: true,
+                preserve_thinking: None,
+            },
+        )?;
+        let prompt_tokens = self.tokenizer.encode(&prompt)?;
+        if prompt_tokens.is_empty() {
+            return Err(EngineError::InvalidConfig("빈 프롬프트".into()));
+        }
+        let max_ctx = self.max_context();
+        if prompt_tokens.len() > max_ctx {
+            return Err(EngineError::InvalidConfig(format!(
+                "프롬프트 토큰 {} > max_context {}",
+                prompt_tokens.len(),
+                max_ctx
+            )));
+        }
+        let all_images: Vec<(Vec<u8>, usize, usize)> = messages
+            .iter()
+            .flat_map(|m| m.images.iter())
+            .map(|img| (img.rgb.clone(), img.width, img.height))
+            .collect();
+        let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
+        // Hy41 GPU 상태(KV/토큰 히스토리)를 초기화한다.
+        let engine_ptr: *mut Self = self;
+        let _cleanup_guard = ScopeDropGuard::new(move || {
+            // SAFETY: 가드는 이 함수 스코프 안에서만 살며 종료 시점에만 self를 복원한다.
+            unsafe { (&mut *engine_ptr).finish_request_cleanup() };
+        });
+        self.sampler = CoreSampler::new(sampler_cfg);
+        self.verifier = SpeculativeVerifier::new(sampler_cfg);
+        self.model_sampler = ContractSampler {
+            temperature_milli: temperature_milli(&sampler_cfg),
+        };
+        let mut output_filter = DecodeOutputFilter::new(
+            stop_ids,
+            self.stop_sequences.clone(),
+            max_repeat_token_limit(),
+        );
+        let mut output = String::new();
+        let mut decode_toks = 0usize;
+        let mut decode_rounds = 0usize;
+        let mut spec_rounds = 0usize;
+        let mut engine_decode_secs = 0.0f64;
+        let mut cancelled = false;
+        let mut abnormal = false;
+        let mut stopped = false;
+
+        let prefill_started = Instant::now();
+        let (prompt_tokens, mut logits, mut hidden, cached_toks) = {
+            let Self { hy41_gpu, .. } = self;
+            let gpu = hy41_gpu
+                .as_deref_mut()
+                .ok_or_else(|| EngineError::Gpu("Hy41 GPU 실행기 누락".into()))?;
+            if all_images.is_empty() {
+                let (logits, hidden, reused) =
+                    gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?;
+                (prompt_tokens, logits, hidden, reused)
+            } else {
+                let (expanded, logits, hidden, reused) = gpu
+                    .begin_request_with_images(&prompt_tokens, &all_images)
+                    .map_err(EngineError::Gpu)?;
+                eprintln!(
+                    "[hy41] 이미지 {}장 인코딩 포함 프리필, 확장 프롬프트 {} 토큰",
+                    all_images.len(),
+                    expanded.len()
+                );
+                (expanded, logits, hidden, reused)
+            }
+        };
+        let prefill_secs = prefill_started.elapsed().as_secs_f64();
+        let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
+        let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
+
+        let mut anchor = self.sampler.sample(&mut logits);
+        let decode_started = Instant::now();
+        let mut batch: Vec<u32> = Vec::new();
+        let mut has_batch = self.max_new_tokens > 0;
+        if has_batch {
+            batch.push(anchor);
+        }
+        while has_batch
+            || (!stopped
+                && !cancelled
+                && !abnormal
+                && decode_toks < self.max_new_tokens
+                && prompt_tokens.len() + decode_toks < max_ctx)
+        {
+            if !has_batch {
+                let round_started = Instant::now();
+                let use_spec = self.sampler.config.is_greedy()
+                    && self
+                        .hy41_gpu
+                        .as_deref()
+                        .is_some_and(|gpu| gpu.spec_decode_enabled());
+                let step_res = {
+                    let Self {
+                        hy41_gpu, sampler, ..
+                    } = self;
+                    let gpu = hy41_gpu
+                        .as_deref_mut()
+                        .ok_or_else(|| EngineError::Gpu("Hy41 GPU 실행기 누락".into()))?;
+                    if use_spec {
+                        let k = gpu.dfly_k();
+                        gpu.step_dfly_spec(anchor, &hidden, k, sampler)
+                    } else {
+                        let mut logits = gpu.step_ar(anchor).map_err(EngineError::Gpu)?;
+                        let token = sampler.sample(&mut logits);
+                        Ok((vec![token], hidden.clone()))
+                    }
+                };
+                let (tokens, new_hidden) = step_res.map_err(EngineError::Gpu)?;
+                engine_decode_secs += round_started.elapsed().as_secs_f64();
+                decode_rounds += 1;
+                if use_spec {
+                    spec_rounds += 1;
+                }
+                if tokens.is_empty() {
+                    abnormal = true;
+                    break;
+                }
+                anchor = *tokens.last().expect("비어 있지 않음 확인");
+                hidden = new_hidden;
+                batch = tokens;
+            }
+            let mut stop_all = false;
+            for token in batch.drain(..) {
+                let token_bytes = if output_filter.is_stop_token(token) {
+                    None
+                } else {
+                    // Hy41은 <think:opensource>/<tool_calls:opensource> 등 특수 태그 토큰을
+                    // 텍스트로 보존해 서버가 reasoning/content/tool_calls 채널을 분리한다.
+                    self.tokenizer.token_bytes(token, false)?
+                };
+                match output_filter.push_token(token, token_bytes.as_deref()) {
+                    TokenFlow::Continue(piece) => {
+                        decode_toks += 1;
+                        if !piece.is_empty() {
+                            output.push_str(&piece);
+                            if !on_text(&piece) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                    TokenFlow::Stop { emitted, reason } => {
+                        if !emitted.is_empty() {
+                            output.push_str(&emitted);
+                            if !on_text(&emitted) {
+                                cancelled = true;
+                            }
+                        }
+                        if reason != StopReason::StopToken {
+                            decode_toks += 1;
+                        }
+                        if reason == StopReason::CircuitBreaker {
+                            abnormal = true;
+                        }
+                        stopped = true;
+                        stop_all = true;
+                        break;
+                    }
+                }
+                if decode_toks >= self.max_new_tokens {
+                    break;
+                }
+            }
+            has_batch = false;
+            if cancelled || stop_all {
+                break;
+            }
+        }
+        if !cancelled {
+            let tail = output_filter.finish();
+            if !tail.is_empty() {
+                output.push_str(&tail);
+                if !on_text(&tail) {
+                    abnormal = true;
+                }
+            }
+        }
+        let decode_secs = decode_started.elapsed().as_secs_f64();
+        let decode_tps = if decode_toks > 0 {
+            decode_toks as f64 / decode_secs.max(1e-9)
+        } else {
+            0.0
+        };
+        let per_round_ms = |secs: f64| {
+            if decode_rounds > 0 {
+                secs * 1000.0 / decode_rounds as f64
+            } else {
+                0.0
+            }
+        };
+        let out_of_ctx = prompt_tokens.len() + decode_toks >= max_ctx;
+        Ok(CompletionStats {
+            prefill_toks,
+            decode_toks,
+            reached_length: !stopped
+                && !cancelled
+                && !abnormal
+                && (decode_toks >= self.max_new_tokens || out_of_ctx),
+            cached_toks,
+            prefill_tps,
+            decode_tps,
+            cuda_graph_hits: 0,
+            cuda_graph_captures: 0,
+            decode_rounds,
+            spec_rounds,
+            engine_round_ms: per_round_ms(engine_decode_secs),
+            http_round_ms: per_round_ms(decode_secs),
+            output,
+        })
+    }
+
     /// Qwen4 GPU 전용 완료 요청 경로(Muse 파이프라인과 완전 분리).
     fn run_qwen4_gpu_completion<F>(
         &mut self,
@@ -2585,7 +2956,9 @@ impl InferenceEngine {
     }
 
     fn max_context(&self) -> usize {
-        self.runtime.max_context() as usize
+        self.hy41_gpu
+            .as_deref()
+            .map_or_else(|| self.runtime.max_context() as usize, |gpu| gpu.context_cap())
     }
 
     fn remaining_context(&self) -> usize {
@@ -2631,6 +3004,9 @@ impl InferenceEngine {
             ModelRuntime::Qwen4 { plan, state } => {
                 <Qwen4Moe as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
             }
+            ModelRuntime::Hy41 { plan, state } => {
+                <Hy41Flash as ModelArch>::forward_prefill_chunk(plan, state, tokens, start_pos)
+            }
         }
     }
 
@@ -2641,6 +3017,9 @@ impl InferenceEngine {
             }
             ModelRuntime::Qwen4 { state, .. } => {
                 <Qwen4Moe as ModelArch>::try_restore_cache(tokens, mode, state)
+            }
+            ModelRuntime::Hy41 { state, .. } => {
+                <Hy41Flash as ModelArch>::try_restore_cache(tokens, mode, state)
             }
         }
     }
@@ -2912,6 +3291,9 @@ impl InferenceEngine {
             }
             ModelRuntime::Qwen4 { plan, state } => {
                 <Qwen4Moe as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
+            }
+            ModelRuntime::Hy41 { plan, state } => {
+                <Hy41Flash as ModelArch>::step_decode_window(plan, state, &mut self.model_sampler)
             }
         }
     }
@@ -3819,6 +4201,9 @@ impl InferenceEngine {
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
             gpu.end_request();
         }
+        if let Some(gpu) = self.hy41_gpu.as_deref_mut() {
+            gpu.reset_session();
+        }
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Some(df) = gpu.dflash.as_mut() {
                 df.reset_session();
@@ -3831,6 +4216,9 @@ impl InferenceEngine {
             ModelRuntime::Qwen4 { state, .. } => {
                 <Qwen4Moe as ModelArch>::reset_session(state)
             }
+            ModelRuntime::Hy41 { state, .. } => {
+                <Hy41Flash as ModelArch>::reset_session(state)
+            }
         }
     }
 
@@ -3840,6 +4228,10 @@ impl InferenceEngine {
         // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
         self.invalidate_prefix_cache();
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
+            gpu.end_request();
+        }
+        // Hy41: 스트림만 비우고 KV·히스토리·재사용 체크포인트는 유지(다음 요청이 공통 접두로 재사용/초기화 판정).
+        if let Some(gpu) = self.hy41_gpu.as_deref_mut() {
             gpu.end_request();
         }
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
@@ -3863,6 +4255,11 @@ impl InferenceEngine {
             ModelRuntime::Qwen4 { state, .. } => {
                 if let Err(err) = <Qwen4Moe as ModelArch>::reset_session(state) {
                     eprintln!("[cancel-safe] Qwen4 KV 세션 초기화 실패: {err}");
+                }
+            }
+            ModelRuntime::Hy41 { state, .. } => {
+                if let Err(err) = <Hy41Flash as ModelArch>::reset_session(state) {
+                    eprintln!("[cancel-safe] Hy41 KV 세션 초기화 실패: {err}");
                 }
             }
         }

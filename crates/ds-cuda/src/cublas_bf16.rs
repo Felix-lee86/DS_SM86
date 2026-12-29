@@ -277,6 +277,34 @@ impl CublasBf16 {
         })
     }
 
+    /// 이 핸들(라이브러리)을 공유하는 추가 cuBLAS 심볼을 조회한다(Hy41 FP32 GEMV/GEMM 1핸들 공유).
+    ///
+    /// # Safety
+    /// `T`는 `name` 심볼의 C ABI 함수 포인터 타입이어야 하며, 반환값은 `self`보다 오래 쓰면 안 된다.
+    pub unsafe fn shared_symbol<T: Copy>(&self, name: &str) -> Result<T, CublasBf16Error> {
+        let sym: libloading::Symbol<'_, T> = self
+            ._library
+            .get(format!("{name}\0").as_bytes())
+            .map_err(|e| CublasBf16Error::SymbolLoadFailed(format!("{name}: {e}")))?;
+        Ok(*sym)
+    }
+
+    /// 공유용 원시 핸들(파괴는 `self`의 Drop만 한다).
+    pub fn raw_handle(&self) -> *mut c_void {
+        self.handle
+    }
+
+    /// 핸들 스트림 지정(공유 사용자가 호출 직전에 자기 스트림으로 맞춘다).
+    pub fn set_stream(&self, stream: *mut c_void) -> Result<(), CublasBf16Error> {
+        // SAFETY: 살아 있는 핸들과 호출자가 보장하는 유효 스트림.
+        let ss = unsafe { (self.set_stream)(self.handle, stream) };
+        if ss == CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasBf16Error::CublasStatus { op: "cublasSetStream_v2", code: ss })
+        }
+    }
+
     /// BF16 A/B → FP32 C `C[m,n] = alpha * op(A)[m,k] * op(B)[k,n] + beta * C`
     /// strided-batched GEMM. 모든 행렬은 column-major 레이아웃이다.
     #[allow(clippy::too_many_arguments)]

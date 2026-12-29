@@ -3,22 +3,67 @@
 ## 목표와 정의
 
 - **목표:** 멀티 GPU·엔터프라이즈 카드 없이 **소비자용 단일 NVIDIA GPU 1장(`sm_86`, 12GB / 16GB / 24GB)**에서 **모델 체급(가중치) × 초장문 컨텍스트(128K~1M) × 실시간 속도**를 동시에 물리 한계까지 끌어쓰는 것.
-- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**17 cubin / 500+함수 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
+- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**19 cubin / 588 테스트 PASS · 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2/DFly2.1 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
 - OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `fitq_manifest.json` / `model.fitq` 자동 포맷·모델 분기.
 
-### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.0.1` FITQ 2.0)
+### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.1.0` FITQ 2.0)
 
 | 구분 | 모델 (HuggingFace 공개) | 가중치 / 총 VRAM | 컨텍스트 | 특징 |
 |---|---|---|---|---|
-| `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.58 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, 부팅 `6.79s`(Lazy 비전), Spec `27.15ms` / `523 tok/s`, KL `0.0117` |
-| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 20.77~22.36 GiB` | `256K` 자동 (`384K` 수동) | AR `142.1` / Spec `478.5 tok/s`, 16K PF `7.16K`, Zero-VRAM 비전, QSA |
+| `24GB 하이브리드 (235B MoE · 128K)` | **`Hy4.1-flash-FITQ2-3.05bpw`** *(+128GB RAM·NVMe)* | `84 GiB / 22.72 GiB` | **`128K` 자동** (`INT8 DSA KV`) | **단일 24GB로 235B MoE 실서빙**, SpeedBench `12/12` (ON `32~44` / OFF `23~65` / `r=4 dyn 84.6 tok/s`), Hard 120K `870 PF / 34.2 Dec`, NIAH 32K·64K `3/3`, 멀티턴 재사용 `3.2×` |
+| `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.57 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, 부팅 `6.79s`(Lazy 비전), Spec `27.15ms` / `516~523 tok/s`, KL `0.0117` |
+| `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 22.11 GiB` | **`384K` 자동** (`INT8 KV`) | **v3.1.0 대폭 가속**: SpeedBench `191~424 tok/s` (`+14~56%`), AR **`165.8`** (`+36%`), 16K PF **`6,952`** (`+54%`), PLE 100% RAM 상주, Zero-VRAM 비전, QSA |
 | `16GB 확장 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.96 GiB` | `1M` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, 기본 1M · SVD+비전 ON |
-| `12GB 확장 (MoE · 256K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 11.46 GiB` | **`256K` 자동** (`INT8 KV`) | 12GB 단일 카드 35B MoE + `256K` + 비전(`+0 B`) + AR `155.2` / Spec `472.4` (`AR==Spec 4/4`) |
+| `12GB 확장 (MoE · 256K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 11.39 GiB` | **`256K` 자동** (`INT8 KV`) | **v3.1.0 대폭 가속**: SpeedBench `228~484 tok/s` (`+25~85%`), AR **`186.3`** (`+41%`), 16K PF `3,762`, 비전(`+0 B`), `AR==Spec 3/3` |
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
-운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.0.0.md`](docs/RELEASE_QA_v3.0.0.md)를 참고하세요.
+운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.1.0.md`](docs/RELEASE_QA_v3.1.0.md)를 참고하세요.
 
-**현재 버전:** [`v3.0.1`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.0.1) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v3.1.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.1.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+---
+
+## v3.1.0 마이너 업데이트 — `Hy4.1-flash` 235B MoE 단일 24GB 공식 지원 · `Qwen4 FITQ2` 대규모 무손실 가속
+
+> 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`sm_86`, `CUDA_VISIBLE_DEVICES=0` 단독) + `Xeon E5-2678 v3` (12C/24T, 125.6 GiB DDR3) + Samsung PM981 NVMe, 단일 바이너리 `ds-server v3.1.0` (**19 cubin 전원 `spill 0 B · stack 0 B`**, `cargo test --workspace` **588/588 PASS**, `scripts/eval` **15/15 PASS**).
+
+![돌쇠엔진 v3.1.0 Hy4.1-flash-FITQ2-3.05bpw 공식 실측 벤치마크](docs/BENCHMARK_HY41_v3.1.0_2026-12-29.png)
+
+### 1. `Hy4.1-flash-FITQ2-3.05bpw` 공식 실측 (`84 GiB`, VRAM `22.72 GiB`, `128K` 자동)
+- **GPU Hot-LRU + PCIe Bus + AVX2 CPU 3-Way 하이브리드** + 자동 히트맵 + `kv_b` 원본 `fq5` 직독(`-689 MiB`, `+292` 슬롯) + Engram 4층 전역 4KiB 병합·Linux AIO 비동기 중첩(`128K` 프리필 `3.17×`) + DSA 다중 CTA 인덱서(`128K` 디코드 평탄) + 8K 선행 H2D(`+20%`) + 멀티턴 프리픽스 KV 재사용(`32K+128` TTFT `3.2×`, `0/120,832` 비트 동일).
+- **공식 SpeedBench Standard 8분야 개별 (`tok/s`, 고정 12문항 `12/12 PASS`, Hard 120K `869.7 PF / 34.21 Dec` PASS, NIAH 32K/64K `3/3` PASS, Tokenizer `5/5` 0오차, Tools `4/4` 결함 0):**
+
+| 분야 | **Thinking ON (`tok/s`)** | **Thinking OFF (`tok/s`)** | 2K Prefill (`tok/s`) | LongCTX (자유 서술 96tok) / 엔진 계측 요약 |
+|---|---:|---:|---:|---|
+| `prose` | **38.07** | **38.22** | 988.2 | 콜드 `2K 627.1` · `8K 865.2` · `16K 982.6 tok/s` |
+| `code` | **39.52** | **59.77** | 954.4 | 누적 `2K→96K` 프리필 `644.1~901.2 tok/s` |
+| `json` | **41.55** | **54.43** | 1,015.5 | 누적 캐시 적중률 `49.6~79.0%` (`cached_tokens` 보고) |
+| `random` | **37.46** | **22.50** | 938.7 | 누적 96tok 자유 서술 디코드 `28.5→64K 30.0→96K 19.5` (유지율 `68.6%`) |
+| `literature` | **32.33** | **25.40** | 1,028.7 | 8K 웜 무손실 **`1,180.2`** / `pf_bias=0.2` **`1,305.6 tok/s`** |
+| `pattern` | **44.04** | **65.16** | 934.6 | 128K 직접 마일스톤 AR **`29.06`** / `fix:2` **`47.96 tok/s`** |
+| `math` | **40.36** | **51.91** | 952.7 | 고속 `r=4 dyn` **`84.63 tok/s`** |
+| `reasoning` | **44.31** | **41.40** | 1,000.2 | 기존 **Muse `3.8bpw` 실기 회귀 0 (`AR==Spec 3/3`, `12/12 PASS`)** |
+
+### 2. `Qwen4-35B-A3B-FITQ2` 대규모 무손실 가속 (`v3.0.1` → `v3.1.0`, 트레이드오프 0 · `AR==Spec 3/3`)
+
+![돌쇠엔진 v3.1.0 Qwen4-35B-A3B-FITQ2 전후 개선 공식 실측](docs/BENCHMARK_QWEN4_v3.1.0_2026-12-29.png)
+
+- **Phase 1 (호스트·콜드 병목 제거 + `384K` 자동 확장):** PLE+임베딩 `41.54 GiB` 백그라운드 `100%` RAM 상주(`POSIX_FADV_RANDOM`+16KiB+`MADV_POPULATE_READ`, `compact_stall=0`, 디스크 실읽기 `0 B`), `upload_inputs_m` 스레드풀 병렬화+포인터 캐시(호스트 준비 AR `49×` · Spec **`112×`** 단축), `3.75bpw` 자동 **`256K → 384K`**(`+50%`, 여유 `1,542 MiB`), GDN 게이트+양자화 융합(`-30노드`) · AR GDN 제자리 커밋(`replay` 제거).
+- **Phase 2A/2B (SM86 협력형 커널 재설계 + `KO-Gate` 융합):** Dense 협력형 `cp.async` 3단 + SM 균형 CTA + 그룹 1런치(`-131노드`, Dense 커널 합 `-42.6%/-43.9%`), MoE(`q4d_moe8/moe2`) + HC(`up_mix4`) 통합으로 `3.75bpw` AR GPU `6.97→6.00 ms (-13.9%)` · Verify GPU `10.50→9.01 ms (-14.2%)`, `1.75bpw` Verify GPU `8.66→7.60 ms (-12.2%)`, `ko_gate_rank1.bin` 타깃/드래프터 헤드 융합(오버헤드 `~0`).
+- **동일 `seed=17` SpeedBench Standard 8분야 전후 실측 (`v3.0.1` → `v3.1.0`, 고정 12문항 `12/12 PASS`, `AR==Spec 3/3`):**
+
+| 분야 | **3.75bpw Before** | **3.75bpw After** | 증감 | **1.75bpw Before (12G)** | **1.75bpw After (12G)** | 증감 |
+|---|---:|---:|---:|---:|---:|---:|
+| `prose` | 174.96 | **264.55** | **+51.2%** | 187.24 | **300.09** | **+60.3%** |
+| `code` | 372.54 | **423.65** | **+13.7%** | 278.62 | **394.04** | **+41.4%** |
+| `json` | 219.21 | **328.46** | **+49.8%** | 241.94 | **358.09** | **+48.0%** |
+| `random` | 122.49 | **191.25** | **+56.1%** | 123.19 | **227.96** | **+85.0%** |
+| `literature` | 150.61 | **226.10** | **+50.1%** | 176.79 | **275.81** | **+56.0%** |
+| `pattern` | 248.81 | **329.14** | **+32.3%** | 306.25 | **383.41** | **+25.2%** |
+| `math` | 275.29 | **398.82** | **+44.9%** | 284.29 | **483.96** | **+70.2%** |
+| `reasoning` | 301.67 | **385.72** | **+27.9%** | 253.52 | **345.27** | **+36.2%** |
+| **AR 128tok** | 122.03 | **165.77** | **+35.8%** | 131.95 | **186.30** | **+41.2%** |
+| **16K 콜드 PF** | 4,526.0 | **6,951.6** | **+53.6%** | 3,653.8 | **3,761.8** | **+3.0%** |
 
 ---
 
@@ -375,7 +420,7 @@ cargo build --release -p ds-server
 | `backend` | `cuda_sm86` | `cpu_sim`이면 GPU 미사용(폴백) |
 | `weights_loaded` | `true` | FITQ 가중치 VRAM 적재 여부 |
 | `ready` | `true` | 실모델 적재 실패 시 `false`(HTTP 503, `status:"degraded"`) |
-| `ctx` / `kv_dtype` | 예: `524288` / `int8` (Qwen4), `1048576` / `fp16` (Muse) | 실제 할당된 컨텍스트 길이 및 KV 정밀도 |
+| `ctx` / `kv_dtype` | 예: `524288` / `int8` (Qwen4), `1048576` / `int8` (Muse), `131072` / `int8` (Hy41) | 실제 할당된 컨텍스트 길이 및 KV 정밀도 |
 | `spec_decode` / `prefix_cache` | `true` | 투기적 디코드(DFlash2) 및 GPU Prefix 캐시 활성 여부 |
 | `cublas` / `draft_svd` | `true` | cuBLAS 프리필 가속 / 드래프터 준비 상태 |
 | `gpu_name` | 예: `NVIDIA GeForce RTX 3090` | CUDA 드라이버로 조회(실패 시 `null`) |
