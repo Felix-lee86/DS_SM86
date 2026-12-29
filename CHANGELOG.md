@@ -8,6 +8,40 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.1.0] - 2026-12-29 (마이너 업데이트 — `Hy4.1-flash` 235B MoE 단일 24GB GPU+RAM+NVMe 하이브리드 공식 지원 · 공식 LongCTX SpeedBench 통합)
+
+### 추가 (Added)
+- **`Hy4.1-flash-FITQ2-3.05bpw` (235B MoE · 활성 12B · 128K) 풀스택 SM86 하이브리드 추론 엔진 (`kernels/sm86/hy41_{mla,moe,indexer}_sm86.cu`, `crates/ds-cuda/src/hy41_*.rs`, `crates/ds-models/src/models/hy41/`)**:
+  - **GPU Hot-LRU + PCIe Bus + AVX2 CPU 3-Way 하이브리드 전문가 오프로딩**: 자동 라우팅 히트맵(`hy41_heatmap.json`) 선적재 + 프리필 PCW(`K=32`) + 순환 LRU 보호 가드 + bus 공짜 D2D 추가 승격 + `fitq2_pack.rs::populate_read` 4스레드 순차 프리폴트(`52.8 GiB` 콜드 `497.8s → 73.1s`, `6.8×`).
+  - **프리필 8K 선행 H2D + 그룹 MoE m32 타일 (`119 reg, 2 block/SM`) + `hits` 선발행 + bus 표 `copy_st` 이동**: 8K 웜 무손실 **`1,180.2 tok/s`** (`6.94s`, `MAJFLT=0`), `pf_bias=0.2` **`1,305.6 tok/s`** (`6.27s`).
+  - **DSA 인덱서 다중 CTA (`grid=(V/16,M)` + 4:1 트리 Top-512, 비트 동일) & 8K 프리필 제한 해제 + RoPE 풀 행 압축 (`32.25 → 8.06 MiB`)**: 128K AR `8.36 → 29.06 tok/s`, 2K 청크 어텐션 `10.36 → 2.29s (4.5×)`.
+  - **Engram 4층 전역 4 KiB 페이지 병합 + Linux Native AIO(`QD≤128`) 비동기 GPU 중첩 (`O_DIRECT=true`, `MAJFLT=0`, 추가 상주 RAM `0 B`)**: 128K 신규 비반복 텍스트 프리필 `678.6s → 179.4s` (`730.6 tok/s`, PM981 NVMe), 첫 8K `186.6 → 916.6 tok/s`.
+  - **`kv_b` 원본 `fq5` 직독 (`H·Hᵀ=I`, `c_kv` 512열 H128 회전 + DFly 5층 공유 KV 정합)**: `kv_b` VRAM `1,008 → 318.94 MiB (-689 MiB)`, 초기화 `3.544 → 0.093s (38×)`, 상주 전문가 슬롯 `+292~294`개 확보.
+  - **하드웨어 자동 프로파일(`hy41_hw_profile.rs`) + 컨텍스트 단일 진실원천(`HY41_MAX_CTX=262144`) + 멀티턴 프리픽스 KV 재사용 (`33.75 MiB` SWA 링 스냅샷, 8K 체크포인트)**: `32K+128` TTFT `33.12 → 10.24s (3.2×)`, 로짓 `0/120,832` 비트 동일, OpenAI `cached_tokens` 및 `/health` `prefix_cache: true` 정확 보고.
+  - **운영 안전성 & 레거시 정리**: Hy41 `require-gpu` 기본(`DS_HY41_ALLOW_CPU_SIM=1` 옵트인), `HY41_SKIP_CPU_MISS` `cfg(test)` 격리, 단일 cuBLAS 핸들 공유, 죽은 커널(`sdsa_gdp.cu`) 및 미사용 env 4종 제거, `ds-server` Hy4.1 고속 기본값(`HY41_CACHE_BIAS=0.02`, `HY41_PREFILL_CACHE_BIAS=0`, `HY41_CPU_FAST_FMT=off`, 결정론 우선 시 `HY41_CACHE_BIAS=0` 지정).
+- **공식 평가 스위트(`scripts/eval/`) LongCTX 콜드/누적 프리필·디코드 곡선 통합 (`scripts/eval/longctx_sweep.py`, `axis_speedbench.py`, `dolsoe_eval.py`)**:
+  - 비반복 다도메인 결정적 코퍼스 기반 콜드 프리필(`2,8,16`K) + 누적 프리필/캐시 적중률/디코드 곡선(`2K→128K` 또는 마일스톤)을 공식 SpeedBench 축에 통합(`python -m unittest discover -s scripts/eval` **15/15 PASS**).
+
+### 수정 (Fixed)
+- **Hy4.1 프리필 인덱서 트리 버퍼 8바이트 정렬 버그 (`CUDA 716 MISALIGNED_ADDRESS`) 수정 (`crates/ds-cuda/src/hy41_exec.rs`)**: `run_attn_wide`에서 홀수 `sub × count` 조합 시 `Key* out (u64)` 포인터가 4바이트 정렬에 머물러 120K 장문에서 발생하던 sticky CUDA 오류를 `next_multiple_of(8)` 정렬 + `idx_multi` 방어 검사 + 단위 테스트로 근본 해결.
+- **SSE 스트리밍 에러 로깅 및 평가기 파싱 보강 (`crates/ds-server/src/main.rs`, `scripts/eval/http_client.py`)**: 스트리밍 실패 시 `[ds-server][sse-error]` stderr 출력 추가, `EvalClient.stream_chat`에서 SSE `error` 청크를 정상 감지하도록 수정.
+
+### 성능 실측 (Benchmarks, RTX 3090 24GB `sm_86` 단독, 19 cubin 전원 `spill 0 B · stack 0 B`, `cargo test --workspace` 582/582 PASS)
+- **`Hy4.1-flash-FITQ2-3.05bpw` (`84 GiB`, Xeon E5-2678 v3 + 128 GiB DDR3 + PM981 NVMe, 운영 기본값 `ctx=131072`, VRAM `22.72 GiB`)**:
+  - **공식 7대 축 실기 (`dolsoe_eval.py`):** NIAH 32K `3/3 (17.91s)` · 64K `3/3 (33.21s)` PASS · Tokenizer `5/5` 0오차 PASS · Tools 툴콜링 `4/4` 결함 `0`건 · Quality JSON `5/5`·가나 `0`·깨진 UTF-8 `0` · SpeedBench 고정 12문항 **`12/12 PASS`**.
+  - **SpeedBench Standard 8분야 개별 Decode `tok/s` (Thinking ON / Thinking OFF / 2K Prefill):**
+    - `prose`: **38.07** / 38.22 (`988.2`) · `code`: **39.52** / **59.77** (`954.4`) · `json`: **41.55** / **54.43** (`1,015.5`) · `random`: **37.46** / 22.50 (`938.7`) · `literature`: **32.33** / 25.40 (`1,028.7`) · `pattern`: **44.04** / **65.16** (`934.6`) · `math`: **40.36** / **51.91** (`952.7`) · `reasoning`: **44.31** / 41.40 (`1,000.2`).
+    - 최저/중앙/최고: ON `lit 32.33 / math 40.36 / reas 44.31` · OFF `rand 22.50 / reas 41.40 / pat 65.16 tok/s`.
+  - **SpeedBench Hard 120K (`120,021` tok, `256` 출력):** TTFT **`139.38s`**, Prefill **`869.66 tok/s`**, Decode **`34.21 tok/s`** (`tpot 29.23ms`) PASS.
+  - **LongCTX 공식 곡선 (`axis_speedbench.py --only-longctx`, 진성 콜드 + 누적):**
+    - 콜드: `2K 613.6 (dec 36.5)` · `8K 879.0 (dec 54.4)` · `16K 986.1 tok/s (dec 64.5)`.
+    - 누적 `2K→96K`: 프리필 `637.3~921.0 tok/s`, 멀티턴 캐시 적중률 `49.8~79.6%` (`cached_tokens` 정확 보고), **디코드 유지율 `93.9%` (`73.85 → 69.35 tok/s`)**.
+  - **엔진 직접 계측 (`cap=132096`):** 8K 웜 무손실 **`1,180.2`** / `pf_bias=0.2` **`1,305.6 tok/s`**, 128K AR **`29.06`** / `fix:2` **`47.96 tok/s`**, 고속 `r=4 dyn` **`84.63 tok/s`**, 4bpw 회귀 골든 `0/483,328` (`cos 0.9999323580`).
+- **기존 모델 3종 실기 회귀 0 검증 (동일 `ds-server` + 19 cubin):**
+  - `Muse 3.8bpw` (`1M`, `21.57 GiB`): `AR==Spec 3/3`, 16K PF `2,954.8`, SpeedBench `seed=17` **12/12 PASS** (`math 322.0` / 중앙 `lit 476.7` / 최고 **`code 516.1 tok/s`**).
+  - `Qwen4 3.75bpw` (`256K` 자동, `20.67 GiB`): `AR==Spec 3/3`, 2K PF `7,144~7,465`, SpeedBench **12/12 PASS** (`rand 122.5` / 중앙 `pat 248.8` / 최고 **`code 372.5 tok/s`**).
+  - `Qwen4 1.75bpw` (12GB `11776`, `256K` 자동, `11.37 GiB`): `AR==Spec 3/3`, 2K PF `4,104~4,585`, SpeedBench **12/12 PASS** (`rand 123.2` / 중앙 `reas 253.5` / 최고 **`pat 306.3 tok/s`**).
+
 ## [3.0.1] - 2026-12-27 (패치 업데이트 — Qwen4 12GB 256K 자동 승격 · Muse 27ms 그룹 융합 · 비전 지연 로딩 · 폴백 고속화)
 
 ### 개선 및 수정 (Changed / Fixed)
