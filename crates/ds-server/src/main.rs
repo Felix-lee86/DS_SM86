@@ -4,6 +4,9 @@
 //! `/metrics`, 실시간 텔레메트리 SSE, CLI 설정(`--config`, `--bind`, `--model-kind`,
 //! `--lego-kv`)과 오프라인 한국어 UI를 단일 바이너리로 제공한다.
 
+mod anthropic;
+mod responses;
+
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -556,14 +559,23 @@ impl AppState {
 /// 밀어 넣는다. HTTP 수신자가 중도에 드롭되면 `blocking_send`가 실패하고,
 /// 엔진 콜백이 `false`를 반환해 디코드 루프를 즉시 중단한 뒤 세마포어 permit을
 /// 반환한다.
-struct ContentStopFilter { stops: Vec<String>, pending: String, hit: bool }
+struct ContentStopFilter { stops: Vec<String>, pending: String, hit: bool, matched: Option<String> }
 impl ContentStopFilter {
-    fn new(stops: Vec<String>) -> Self { Self { stops, pending: String::new(), hit: false } }
+    fn new(stops: Vec<String>) -> Self { Self { stops, pending: String::new(), hit: false, matched: None } }
     fn push(&mut self, text: &str) -> String {
         if self.hit { return String::new(); }
         self.pending.push_str(text);
-        if let Some(pos) = self.stops.iter().filter_map(|s| self.pending.find(s)).min() {
-            let out = self.pending[..pos].to_string(); self.pending.clear(); self.hit = true; return out;
+        if let Some((pos, stop)) = self
+            .stops
+            .iter()
+            .filter_map(|s| self.pending.find(s).map(|p| (p, s)))
+            .min_by_key(|(p, _)| *p)
+        {
+            let out = self.pending[..pos].to_string();
+            self.matched = Some(stop.clone());
+            self.pending.clear();
+            self.hit = true;
+            return out;
         }
         let mut hold = 0;
         for stop in &self.stops { for (i, _) in self.pending.char_indices() {
@@ -592,6 +604,42 @@ async fn spawn_streaming_response<FDelta, FDone>(
     initial_events: Vec<Event>,
     stops: Vec<String>,
     stop_hit: Arc<AtomicBool>,
+    penalties: (f32, f32),
+    delta_event: FDelta,
+    done_events: FDone,
+) -> Result<mpsc::Receiver<Event>, Response>
+where
+    FDelta: FnMut(OutputChannel, &str) -> Vec<Event> + Send + 'static,
+    FDone: FnOnce(Result<CompletionStats, (StatusCode, String)>) -> Vec<Event> + Send + 'static,
+{
+    spawn_streaming_response_with_stop(
+        state,
+        messages,
+        max_tokens,
+        sampler,
+        reasoning,
+        initial_events,
+        stops,
+        stop_hit,
+        None,
+        penalties,
+        delta_event,
+        done_events,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_streaming_response_with_stop<FDelta, FDone>(
+    state: &AppState,
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<usize>,
+    sampler: SamplerConfig,
+    reasoning: ReasoningEffort,
+    initial_events: Vec<Event>,
+    stops: Vec<String>,
+    stop_hit: Arc<AtomicBool>,
+    stop_matched: Option<Arc<Mutex<Option<String>>>>,
     penalties: (f32, f32),
     mut delta_event: FDelta,
     done_events: FDone,
@@ -649,7 +697,15 @@ where
                         }
                     }
                 }
-                if stop_filter.hit { stop_hit.store(true, Ordering::Relaxed); return false; }
+                if stop_filter.hit {
+                    stop_hit.store(true, Ordering::Relaxed);
+                    if let Some(ref slot) = stop_matched {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = stop_filter.matched.clone();
+                        }
+                    }
+                    return false;
+                }
                 true
             },
         );
@@ -666,7 +722,14 @@ where
                 }
             }
         }
-        if stop_filter.hit { stop_hit.store(true, Ordering::Relaxed); }
+        if stop_filter.hit {
+            stop_hit.store(true, Ordering::Relaxed);
+            if let Some(ref slot) = stop_matched {
+                if let Ok(mut g) = slot.lock() {
+                    *g = stop_filter.matched.clone();
+                }
+            }
+        }
         else {
             let tail = stop_filter.finish();
             if !tail.is_empty() { for event in delta_event(OutputChannel::Content, &tail) { if tx.blocking_send(event).is_err() { break; } } }
@@ -1968,156 +2031,6 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     .into_response()
 }
 
-async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Response {
-    let req = match parse_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let model = req
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or(state.model_id())
-        .to_string();
-    let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
-    attach_ordered_tools(&mut messages, &body);
-    let max_tokens = match parse_max_tokens(&req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let sampler = match parse_sampler_config(&req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let penalties = match parse_penalties(&req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let input_tokens_estimate = match state.check_prompt_limit(&messages, ReasoningEffort::None) {
-        Ok(n) => n,
-        Err(resp) => return resp,
-    };
-    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let id = format!("msg_{}", now_secs());
-
-    if stream {
-        let initial_events = vec![
-            Event::default().event("message_start").data(
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": &id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": &model,
-                        "content": [],
-                        "stop_reason": null,
-                        "stop_sequence": null,
-                        "usage": {
-                            "input_tokens": input_tokens_estimate,
-                            "output_tokens": 0,
-                            "cache_read_input_tokens": 0,
-                        },
-                    },
-                })
-                .to_string(),
-            ),
-            Event::default().event("content_block_start").data(
-                json!({
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": { "type": "text", "text": "" },
-                })
-                .to_string(),
-            ),
-        ];
-        let delta_event = |_channel: OutputChannel, piece: &str| {
-            vec![Event::default().event("content_block_delta").data(
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": { "type": "text_delta", "text": piece },
-                })
-                .to_string(),
-            )]
-        };
-        let done_events = |result: Result<CompletionStats, (StatusCode, String)>| match result {
-            Ok(stats) => vec![
-                Event::default().event("content_block_stop").data(
-                    json!({ "type": "content_block_stop", "index": 0 }).to_string(),
-                ),
-                Event::default().event("message_delta").data(
-                    json!({
-                        "type": "message_delta",
-                        "delta": { "stop_reason": "end_turn", "stop_sequence": null },
-                        "usage": {
-                            "input_tokens": prompt_tokens(&stats),
-                            "output_tokens": stats.decode_toks,
-                            "cache_read_input_tokens": stats.cached_toks,
-                        },
-                        "ds_sm86": stats_json(&stats),
-                    })
-                    .to_string(),
-                ),
-                Event::default()
-                    .event("message_stop")
-                    .data(json!({ "type": "message_stop" }).to_string()),
-                Event::default().data("[DONE]"),
-            ],
-            Err((code, message)) => {
-                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
-                vec![sse_error_event(&message), Event::default().data("[DONE]")]
-            }
-        };
-        return match spawn_streaming_response(
-            &state,
-            messages,
-            max_tokens,
-            sampler,
-            ReasoningEffort::None,
-            initial_events,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-            penalties,
-            delta_event,
-            done_events,
-        )
-        .await
-        {
-            Ok(rx) => sse_response(rx),
-            Err(resp) => resp,
-        };
-    }
-
-    let stats = match state
-        .run_completion_guarded(messages, max_tokens, sampler, ReasoningEffort::None, Vec::new(), penalties)
-        .await
-    {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let input_tokens = prompt_tokens(&stats);
-    let output_tokens = stats.decode_toks;
-    Json(json!({
-        "id": id,
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": [{ "type": "text", "text": stats.output }],
-        "stop_reason": "end_turn",
-        "stop_sequence": null,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read_input_tokens": stats.cached_toks,
-        },
-        "ds_sm86": stats_json(&stats),
-    }))
-    .into_response()
-}
-
 async fn cors(req: Request<axum::body::Body>, next: Next) -> Response {
     let mut response = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -2142,7 +2055,8 @@ fn app(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
-        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages", post(anthropic::anthropic_messages))
+        .route("/v1/responses", post(responses::openai_responses))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(cors))
         .with_state(state)
@@ -3847,7 +3761,6 @@ mod tests {
             "event: content_block_stop",
             "event: message_delta",
             "event: message_stop",
-            "data: [DONE]",
         ]
         .iter()
         .map(|needle| {
@@ -3859,9 +3772,10 @@ mod tests {
             positions.windows(2).all(|w| w[0] < w[1]),
             "SSE 이벤트 순서 오류: {positions:?}"
         );
+        assert!(!res.contains("data: [DONE]"), "Anthropic SSE에는 [DONE]이 없어야 합니다: {res}");
         assert_eq!(res.matches("\"type\":\"text_delta\"").count(), 4);
         assert_eq!(res.matches("\"text\":\"x\"").count(), 4);
-        assert!(res.contains("\"stop_reason\":\"end_turn\""));
+        assert!(res.contains("\"stop_reason\":\"max_tokens\""), "{res}");
         assert!(res.contains("\"cache_read_input_tokens\""));
     }
 
@@ -4215,5 +4129,178 @@ mod tests {
         assert_eq!(tok_ov_tik.encode("ab").unwrap(), vec![2]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anthropic_parses_system_thinking_tools_and_tool_results() {
+        let req = json!({
+            "model": "muse-glimmer-1.5",
+            "system": [
+                {"type": "text", "text": "sys1", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "sys2"}
+            ],
+            "thinking": {"type": "enabled", "budget_tokens": 10000},
+            "tools": [{
+                "name": "get_weather",
+                "description": "날씨 조회",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }],
+            "tool_choice": {"type": "auto"},
+            "messages": [
+                {"role": "user", "content": "서울 날씨?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "도구 호출 필요"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Seoul"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "맑음 20도"},
+                    {"type": "text", "text": "요약해줘"}
+                ]}
+            ]
+        });
+        let raw = serde_json::to_vec(&req).unwrap();
+        let msgs = anthropic::parse_anthropic_messages(&req, &raw, None, ModelKind::Muse).unwrap();
+        assert_eq!(msgs[0].role, Role::System);
+        assert_eq!(msgs[0].content, "sys1\nsys2");
+        assert_eq!(msgs[0].tools.len(), 1);
+        assert_eq!(msgs[2].role, Role::Assistant);
+        assert_eq!(msgs[2].reasoning_content.as_deref(), Some("도구 호출 필요"));
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[3].role, Role::Tool);
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(msgs[3].tool_name.as_deref(), Some("get_weather"));
+        assert_eq!(msgs[4].role, Role::User);
+        assert_eq!(msgs[4].content, "요약해줘");
+        assert_eq!(anthropic::parse_anthropic_thinking(&req).unwrap(), ReasoningEffort::High);
+    }
+
+    #[test]
+    fn anthropic_image_base64_decodes_and_rejects_without_vision() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let req = json!({
+            "model": "muse-glimmer-1.5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "이 그림은?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}
+                ]
+            }]
+        });
+        let raw = serde_json::to_vec(&req).unwrap();
+        assert_eq!(
+            anthropic::parse_anthropic_messages(&req, &raw, None, ModelKind::Muse)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let msgs = anthropic::parse_anthropic_messages(&req, &raw, Some(1024), ModelKind::Muse).unwrap();
+        assert_eq!(msgs[0].images.len(), 1);
+        assert!(msgs[0].content.contains(ds_core::IMAGE_MARKER));
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_supports_stop_sequences_and_rejects_bad_thinking() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+        let bad = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"invalid"}}"#;
+        let res_bad = request(addr, &post_req("/v1/messages", bad)).await;
+        assert!(res_bad.starts_with("HTTP/1.1 400"), "{res_bad}");
+        assert!(res_bad.contains("invalid_request_error"), "{res_bad}");
+
+        let stop_req = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stop_sequences":["xx"]}"#;
+        let res = request(addr, &post_req("/v1/messages", stop_req)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+        assert!(res.contains("\"stop_reason\":\"stop_sequence\""), "{res}");
+        assert!(res.contains("\"stop_sequence\":\"xx\""), "{res}");
+
+        let stop_stream_req = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stop_sequences":["xx"],"stream":true}"#;
+        let sres = request(addr, &post_req("/v1/messages", stop_stream_req)).await;
+        assert!(sres.starts_with("HTTP/1.1 200"), "{sres}");
+        assert!(sres.contains("\"stop_reason\":\"stop_sequence\""), "{sres}");
+        assert!(sres.contains("\"stop_sequence\":\"xx\""), "{sres}");
+        assert!(!sres.contains("data: [DONE]"), "Anthropic SSE에는 [DONE]이 없어야 합니다: {sres}");
+    }
+
+    #[tokio::test]
+    async fn openai_responses_non_streaming_and_streaming_lifecycle() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+
+        // 1) 문자열 input + instructions + max_output_tokens 비스트리밍
+        let body = r#"{"model":"muse-glimmer-1.5","instructions":"간결히 답하라","input":"hi","max_output_tokens":4}"#;
+        let res = request(addr, &post_req("/v1/responses", body)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+        assert!(res.contains("\"object\":\"response\""), "{res}");
+        assert!(res.contains("\"output_text\":\"xxxx\""), "{res}");
+        assert!(res.contains("\"type\":\"output_text\""), "{res}");
+        assert!(res.contains("\"cached_tokens\""), "{res}");
+
+        // 2) 구조화 배열 input(function_call + function_call_output) 파싱 및 streaming SSE 라이프사이클
+        let parsed_req = json!({
+            "model":"muse-glimmer-1.5",
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"도구 써줘"}]},
+                {"type":"function_call","call_id":"call_1","name":"ping","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_1","output":"pong"}
+            ],
+            "tools":[{"type":"function","name":"ping","description":"ping","parameters":{"type":"object","properties":{}}}]
+        });
+        let raw_parsed = serde_json::to_vec(&parsed_req).unwrap();
+        let parsed_msgs = responses::parse_responses_input(&parsed_req, &raw_parsed, None, ModelKind::Muse).unwrap();
+        assert_eq!(parsed_msgs.len(), 3);
+        assert_eq!(parsed_msgs[1].role, Role::Assistant);
+        assert_eq!(parsed_msgs[1].tool_calls.len(), 1);
+        assert_eq!(parsed_msgs[2].role, Role::Tool);
+        assert_eq!(parsed_msgs[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(parsed_msgs[2].tool_name.as_deref(), Some("ping"));
+
+        let stream_body = r#"{
+            "model":"muse-glimmer-1.5",
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"도구 써줘"}]}
+            ],
+            "tools":[{"type":"function","name":"ping","description":"ping","parameters":{"type":"object","properties":{}}}],
+            "max_output_tokens":4,
+            "stream":true
+        }"#;
+        let sres = request(addr, &post_req("/v1/responses", stream_body)).await;
+        assert!(sres.starts_with("HTTP/1.1 200"), "{sres}");
+        assert!(sres.contains("text/event-stream"), "{sres}");
+        let positions: Vec<usize> = [
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.content_part.added",
+            "event: response.output_text.delta",
+            "event: response.output_text.done",
+            "event: response.content_part.done",
+            "event: response.output_item.done",
+            "event: response.incomplete",
+        ]
+        .iter()
+        .map(|needle| {
+            sres.find(needle)
+                .unwrap_or_else(|| panic!("Responses SSE 이벤트 누락: {needle}\n{sres}"))
+        })
+        .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "Responses SSE 이벤트 순서 오류: {positions:?}"
+        );
+        assert!(!sres.contains("data: [DONE]"), "Responses SSE에는 [DONE]이 없어야 합니다: {sres}");
+
+        // 3) 잘못된 입력/형식은 400
+        for bad in [
+            r#"{"model":"muse-glimmer-1.5"}"#,
+            r#"{"model":"muse-glimmer-1.5","input":""}"#,
+            r#"{"model":"muse-glimmer-1.5","input":"hi","reasoning":{"effort":"extreme"}}"#,
+            r#"{"model":"muse-glimmer-1.5","input":"hi","text":{"format":{"type":"json_schema"}}}"#,
+        ] {
+            let r = request(addr, &post_req("/v1/responses", bad)).await;
+            assert!(r.starts_with("HTTP/1.1 400"), "bad={bad} res={r}");
+        }
     }
 }
