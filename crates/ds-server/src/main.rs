@@ -37,8 +37,209 @@ use tokio_stream::StreamExt;
 #[folder = "../../ui/"]
 struct Assets;
 
-const RAM_TOTAL_BYTES: u64 = 125 * 1024 * 1024 * 1024;
 const STAGE: &str = "phase-1-server-wire";
+
+/// 호스트 물리 RAM 사용량(바이트).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostRam {
+    total_bytes: u64,
+    used_bytes: u64,
+}
+
+/// Linux `/proc/meminfo` 텍스트에서 `(total_bytes, used_bytes)`를 파싱한다.
+/// `MemAvailable`이 있으면 우선 사용하고, 없으면 `MemFree + Buffers + Cached`로 근사한다.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo(contents: &str) -> Option<HostRam> {
+    let mut total: Option<u64> = None;
+    let mut avail: Option<u64> = None;
+    let mut free: u64 = 0;
+    let mut buffers: u64 = 0;
+    let mut cached: u64 = 0;
+    for line in contents.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(num) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let scale = match parts.next() {
+            Some("kB") | Some("KB") => 1024u64,
+            Some("mB") | Some("MB") => 1024 * 1024,
+            _ => 1,
+        };
+        let bytes = num.saturating_mul(scale);
+        match key.trim() {
+            "MemTotal" => total = Some(bytes),
+            "MemAvailable" => avail = Some(bytes),
+            "MemFree" => free = bytes,
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            _ => {}
+        }
+    }
+    let total_bytes = total.filter(|&t| t > 0)?;
+    let avail_bytes = avail
+        .unwrap_or_else(|| free.saturating_add(buffers).saturating_add(cached))
+        .min(total_bytes);
+    Some(HostRam {
+        total_bytes,
+        used_bytes: total_bytes.saturating_sub(avail_bytes),
+    })
+}
+
+/// OS별 실제 호스트 물리 RAM 사용량을 조회한다(실패 시 0 반환).
+fn query_host_ram() -> HostRam {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(total), Some(avail)) = (
+            ds_core::fitq2_pack::meminfo_bytes("MemTotal"),
+            ds_core::fitq2_pack::meminfo_bytes("MemAvailable"),
+        ) {
+            return HostRam {
+                total_bytes: total,
+                used_bytes: total.saturating_sub(avail.min(total)),
+            };
+        }
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(ram) = parse_proc_meminfo(&text) {
+                return ram;
+            }
+        }
+        HostRam::default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct VmStats64 {
+            free_count: u32,
+            active_count: u32,
+            inactive_count: u32,
+            wire_count: u32,
+            zero_fill_count: u64,
+            reactivations: u64,
+            pageins: u64,
+            pageouts: u64,
+            faults: u64,
+            cow_faults: u64,
+            lookups: u64,
+            hits: u64,
+            purges: u64,
+            purgeable_count: u32,
+            speculative_count: u32,
+            decompressions: u64,
+            compressions: u64,
+            swapins: u64,
+            swapouts: u64,
+            compressor_page_count: u32,
+            throttled_count: u32,
+            external_page_count: u32,
+            internal_page_count: u32,
+            total_uncompressed_pages_in_compressor: u64,
+        }
+        // macOS SDK <mach/host_info.h> HOST_VM_INFO64_REV1_COUNT == 38 (152 bytes).
+        const _: () = assert!(std::mem::size_of::<VmStats64>() == 38 * std::mem::size_of::<i32>());
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+            fn mach_host_self() -> u32;
+            fn host_statistics64(
+                host_priv: u32,
+                flavor: i32,
+                host_info64_out: *mut i32,
+                host_info64_out_cnt: *mut u32,
+            ) -> i32;
+            fn sysconf(name: i32) -> isize;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        const _SC_PAGESIZE: i32 = 29;
+        let mut total: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let ok = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut total as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+        if !ok || total == 0 {
+            return HostRam::default();
+        }
+        let page_size = unsafe { sysconf(_SC_PAGESIZE) }.max(4096) as u64;
+        let mut vm = VmStats64::default();
+        let mut count = (std::mem::size_of::<VmStats64>() / std::mem::size_of::<i32>()) as u32;
+        let kr = unsafe {
+            host_statistics64(
+                mach_host_self(),
+                HOST_VM_INFO64,
+                (&mut vm as *mut VmStats64).cast(),
+                &mut count,
+            )
+        };
+        let used = if kr == 0 {
+            let used_pages = (vm.active_count as u64)
+                .saturating_add(vm.wire_count as u64)
+                .saturating_add(vm.compressor_page_count as u64);
+            used_pages.saturating_mul(page_size).min(total)
+        } else {
+            0
+        };
+        HostRam {
+            total_bytes: total,
+            used_bytes: used,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+            HostRam {
+                total_bytes: st.ull_total_phys,
+                used_bytes: st.ull_total_phys.saturating_sub(st.ull_avail_phys),
+            }
+        } else {
+            HostRam::default()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        HostRam::default()
+    }
+}
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 180;
@@ -385,6 +586,7 @@ impl AppState {
             self.pack_summary();
         let vram_weights_bytes = self.inner.vram_weights_bytes;
         let gpu = ds_cuda::query_gpu_telemetry();
+        let ram = query_host_ram();
         json!({
             "ready": self.is_ready(),
             "stage": STAGE,
@@ -405,8 +607,8 @@ impl AppState {
             "vram_total_bytes": gpu.as_ref().map(|g| g.total_bytes),
             "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
             "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
-            "ram_total_bytes": RAM_TOTAL_BYTES,
-            "ram_used_bytes": 0,
+            "ram_total_bytes": ram.total_bytes,
+            "ram_used_bytes": ram.used_bytes,
             "prefill_tps": prefill_tps,
             "decode_tps": decode_tps,
             "requests_total": c.requests_total.load(Ordering::Relaxed),
@@ -4215,5 +4417,28 @@ mod tests {
         assert_eq!(tok_ov_tik.encode("ab").unwrap(), vec![2]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_proc_meminfo_handles_memavailable_fallback_and_malformed() {
+        let with_avail = "MemTotal:       196608000 kB\nMemFree:        10000000 kB\nMemAvailable:   120000000 kB\n";
+        let ram = parse_proc_meminfo(with_avail).expect("MemAvailable 파싱");
+        assert_eq!(ram.total_bytes, 196_608_000 * 1024);
+        assert_eq!(ram.used_bytes, (196_608_000 - 120_000_000) * 1024);
+
+        let fallback = "MemTotal:       16384000 kB\nMemFree:        2000000 kB\nBuffers:        1000000 kB\nCached:         3000000 kB\n";
+        let ram2 = parse_proc_meminfo(fallback).expect("fallback 파싱");
+        assert_eq!(ram2.total_bytes, 16_384_000 * 1024);
+        assert_eq!(ram2.used_bytes, (16_384_000 - 6_000_000) * 1024);
+
+        assert!(parse_proc_meminfo("invalid").is_none());
+    }
+
+    #[test]
+    fn query_host_ram_reports_real_nonzero_memory_on_host() {
+        let ram = query_host_ram();
+        assert!(ram.total_bytes > 0, "실제 호스트 RAM 총량 > 0 예상");
+        assert!(ram.used_bytes > 0, "실제 호스트 RAM 사용량 > 0 예상");
+        assert!(ram.used_bytes <= ram.total_bytes);
     }
 }
