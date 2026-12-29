@@ -1004,9 +1004,15 @@ pub fn coupled_spec_accept(
     base_pos: usize,
 ) -> (usize, Vec<u32>) {
     assert!(!rows.is_empty() && drafts.len() + 1 == rows.len(), "행 수 = 드래프트 + 1");
-    let mut emitted = Vec::with_capacity(rows.len());
-    for (i, cands) in rows.iter_mut().enumerate() {
-        let y = sample_gumbel_max_top_k(cands, temperature, top_p, seed, base_pos + i + 1);
+    spec_accept_by(drafts, |i| sample_gumbel_max_top_k(&mut rows[i], temperature, top_p, seed, base_pos + i + 1))
+}
+
+/// [`coupled_spec_accept`]의 수락 규칙 본체: 행 `i`의 타깃 표본 `sample(i)`(필요한 행만 지연 계산)이
+/// `drafts[i]`와 같은 동안 진행한다. 반환 `(acc ∈ [1, drafts+1], 방출 y_0..y_{acc-1})`.
+pub fn spec_accept_by(drafts: &[u32], mut sample: impl FnMut(usize) -> u32) -> (usize, Vec<u32>) {
+    let mut emitted = Vec::with_capacity(drafts.len() + 1);
+    for i in 0..=drafts.len() {
+        let y = sample(i);
         emitted.push(y);
         if drafts.get(i) != Some(&y) {
             break;

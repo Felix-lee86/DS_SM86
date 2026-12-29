@@ -191,23 +191,28 @@ impl SlotBackend for MuseBackend<'_> {
                     token,
                 });
             }
-            self.eng.step_batch_ar(&inputs).map_err(|e| e.to_string())?;
-            if greedy {
-                self.eng
-                    .read_batch_tokens(inputs.len())
-                    .map_err(|e| e.to_string())?;
+            // [C4-P26-2A2] B=2..4 + DFlash2 → 배치 Spec(B×K ≤ 16, 슬롯당 acc_b 토큰). 아니면 기존 배치 AR.
+            if self.eng.batch_spec_ready(&inputs) {
+                self.eng.step_batch_spec(&inputs).map_err(|e| e.to_string())?
             } else {
-                self.eng
-                    .read_batch_logits(inputs.len())
-                    .map_err(|e| e.to_string())?;
+                self.eng.step_batch_ar(&inputs).map_err(|e| e.to_string())?;
+                if greedy {
+                    self.eng
+                        .read_batch_tokens(inputs.len())
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.eng
+                        .read_batch_logits(inputs.len())
+                        .map_err(|e| e.to_string())?;
+                }
+                inputs
+                    .into_iter()
+                    .map(|i| ds_core::CommittedWindow {
+                        tokens: vec![i.token],
+                        ..Default::default()
+                    })
+                    .collect()
             }
-            inputs
-                .into_iter()
-                .map(|i| ds_core::CommittedWindow {
-                    tokens: vec![i.token],
-                    ..Default::default()
-                })
-                .collect()
         };
         let dt = t.elapsed().as_secs_f64() * 1000.;
         let mut steps = Vec::with_capacity(slots.len());

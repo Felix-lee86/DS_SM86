@@ -2,6 +2,7 @@
 use super::*;
 use ds_core::MemoryBudget;
 mod prefix;
+mod spec;
 use prefix::PrefixCache;
 use ds_cuda::muse_gpu_exec::MuseSlotGraphs;
 use ds_cuda::muse_slots::{
@@ -42,6 +43,10 @@ pub(super) struct MuseBatch {
     // 활성 슬롯의 값은 기존 GPU 필드에 있고 나머지 슬롯은 여기에 보관한다.
     parked: Vec<Option<Parked>>,
     graphs: [Option<CudaGraphExec<'static>>; MUSE_MAX_SLOTS],
+    /// [C4-P26-2A2] 배치 Spec B=1..4 그래프 버킷(인덱스 B-1, B=1은 미사용).
+    spec_graphs: [Option<CudaGraphExec<'static>>; MUSE_MAX_SLOTS],
+    /// T>0 배치 Spec 행 로짓 호스트 버퍼(B×K × vocab, 지연 할당).
+    spec_logits: Vec<f32>,
     last: Vec<BatchRow>,
     prefix: PrefixCache,
 }
@@ -87,7 +92,10 @@ impl MuseBatch {
             .ok()
             .map(|s| s.parse::<u64>().map_err(|_| "DS_VRAM_BUDGET_MIB 숫자 오류"))
             .transpose()?;
-        let input_ids = driver.mem_alloc(n * 4).map_err(|e| e.to_string())?;
+        // 배치 Spec(B×K ≤ 16행)도 같은 입력 버퍼를 쓴다.
+        let input_ids = driver
+            .mem_alloc(n.max(ds_cuda::muse_slots::BATCH_SPEC_MAX_ROWS) * 4)
+            .map_err(|e| e.to_string())?;
         let (free, total) = driver.mem_get_info().map_err(|e| e.to_string())?;
         let used = total.saturating_sub(free);
         let budget = muse_slot_budget_bytes(total, limit);
@@ -115,6 +123,8 @@ impl MuseBatch {
             layout: l,
             parked: vec![None],
             graphs: Default::default(),
+            spec_graphs: Default::default(),
+            spec_logits: Vec::new(),
             last: Vec::new(),
             prefix: PrefixCache::new(std::env::var("DS_SHARED_PREFIX_MIB").ok().as_deref(), budget),
         };
