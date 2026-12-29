@@ -17,7 +17,7 @@ use crate::hy41_expert_cache::{
 use crate::hy41_weights::*;
 use crate::ops_ref::f32_to_bf16_rne;
 use ds_core::fitq2_pack::{
-    decode_fq_matrix, dequant_fq_matrix, Fitq2Pack, Fitq2Storage, FQ2_CODE_PLAIN8,
+    decode_fq_matrix, dequant_fq_matrix, Fitq2Pack, Fitq2Storage, FqCode, FQ2_CODE_PLAIN8,
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -175,7 +175,73 @@ fn unrotate(w: &mut [f32], k: usize, input: &[u8], output: &[u8]) -> Result<()> 
     }
     Ok(())
 }
-pub(crate) fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Result<Vec<f32>> {
+// DFly의 5개 층은 타깃 KV를 그대로 읽는다. 같은 입력 회전을 유지할 수 있는
+// 쌍만 허용한다. 모델에 다른 형식이 섞여도 해당 타깃 층만 기존 경로로 돌아간다.
+pub(crate) fn kvb_fq(pack: &Fitq2Pack, name: &str) -> bool {
+    if std::env::var("HY41_KVB_FQ").is_ok_and(|v| v.trim() == "0") {
+        return false;
+    }
+    let Some(meta) = pack.tensor(name) else { return false };
+    let Fitq2Storage::Packed {
+        code: FqCode::Fq5, rot_in: 128, rot_out: 1, sign_in: Some(sign), ..
+    } = &meta.storage else { return false };
+    if meta.parts.contains_key("out_signs") { return false; }
+    let Some(d) = crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.iter().position(|&i| i as i64 == meta.layer)
+    else { return true };
+    let draft = format!("model.dfly_layers.{d}.self_attn.kv_b_proj.weight");
+    pack.tensor(&draft).is_some_and(|m| !m.parts.contains_key("out_signs") && matches!(
+        &m.storage, Fitq2Storage::Packed { rot_in: 128, rot_out: 1, sign_in: Some(s), .. } if s == sign
+    ))
+}
+
+// [행쌍, 32레인×uint4 + 32레인×u32] 뒤에 s_row, unit, sign_in 512비트.
+fn kvb_fq_bytes(rows: usize) -> usize {
+    rows * (320 + 4) + 4 + 64
+}
+
+enum HostKvb {
+    Dense(Vec<f32>),
+    Fq5(Vec<u8>),
+}
+
+fn prepare_kvb(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize, bf16: bool) -> Result<HostKvb> {
+    let name = w.tensor_name();
+    if !bf16 || !kvb_fq(pack, name) {
+        return unpack_kv(pack, w, heads, false).map(HostKvb::Dense);
+    }
+    let meta = pack.tensor(name).unwrap();
+    let Fitq2Storage::Packed { unit, sign_in: Some(sign), .. } = &meta.storage else { unreachable!() };
+    let rows = heads * 448;
+    check_shape(name, &meta.shape, &[rows, 512])?;
+    let src = pack.part_bytes(name, "streams").map_err(err)?;
+    let sc = pack.part_bytes(name, "s_row").map_err(err)?;
+    let bits = pack.part_bytes(sign, "bits").map_err(err)?;
+    if src.len() != rows*320 || sc.len() != rows*4 || bits.len() != 64 {
+        return Err(format!("{name}: fq5 스트림·행 스케일·부호 길이 오류"));
+    }
+    // input_major [32, rows/16, 40]. 워드 위치만 바꾸며 링 경계와 모든 비트를 보존한다.
+    let mut dst = Vec::with_capacity(kvb_fq_bytes(rows));
+    dst.resize(src.len(), 0);
+    for (i, block) in dst.chunks_exact_mut(8 * 640).enumerate() {
+        for lane in 0..32 {
+            let off = (lane * (rows/16) + i) * 160;
+            let tile = &src[off..off+160];
+            for (j, pair) in block.chunks_exact_mut(640).enumerate() {
+                let u = 64 + j*12;
+                let v = lane*16;
+                pair[v..v+8].copy_from_slice(&tile[j*8..j*8+8]);
+                pair[v+8..v+16].copy_from_slice(&tile[u..u+8]);
+                pair[512+lane*4..516+lane*4].copy_from_slice(&tile[u+8..u+12]);
+            }
+        }
+    }
+    dst.extend_from_slice(sc);
+    dst.extend_from_slice(&unit.to_le_bytes());
+    dst.extend_from_slice(bits);
+    Ok(HostKvb::Fq5(dst))
+}
+
+pub(crate) fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize, rotated: bool) -> Result<Vec<f32>> {
     let name = w.tensor_name();
     let (n, k) = (heads * 448, 512);
     let meta = pack.tensor(name).ok_or_else(|| format!("{name} 누락"))?;
@@ -222,6 +288,7 @@ pub(crate) fn unpack_kv(pack: &Fitq2Pack, w: &Hy41Linear, heads: usize) -> Resul
         }
         _ => return Err(format!("{name}: 지원하지 않는 KV 형식")),
     };
+    if rotated { return Ok(values); }
     unrotate(
         &mut values,
         k,
@@ -500,6 +567,10 @@ impl<'d> Kernels<'d> {
             &self.mla
         };
         self.raw(module, id.symbol(), gx, gy, block, p)
+    }
+    fn rotate_kv(&self, x: u64, sign: u64, m: usize) -> Result<()> {
+        if sign == 0 { return Ok(()); }
+        self.raw(&self.mla, "hy41_kvb_rotate_kernel", m, 1, 128, args![x, sign])
     }
     fn raw(
         &self,
@@ -890,6 +961,7 @@ struct Pools<'d> {
 }
 struct Cache<'d> {
     kv_b: DeviceBuf<'d>,
+    kv_sign: u64,
     kv_b_bf16: bool,
     kv: DeviceBuf<'d>,
     /// DSA INT8 KV(`kv_mode=0`)의 FP16 블록 스케일 `[행,18]`. FP32(`kv_mode=3`)면 None.
@@ -911,19 +983,21 @@ impl<'d> Cache<'d> {
         st: &CudaStream<'_>,
         l: &Hy41LayerCore,
         cap: usize,
-        b: &[f32],
+        b: &HostKvb,
         bf16: bool,
         kv_int8: bool,
     ) -> Result<Self> {
-        let kv_b = if bf16 {
-            let u16s: Vec<u16> = b.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-            // SAFETY: u16에는 패딩이 없으며 슬라이스 수명은 upload 호출 동안 유효하다.
-            let raw: &[u8] =
-                unsafe { std::slice::from_raw_parts(u16s.as_ptr().cast(), u16s.len() * 2) };
-            upload(d, st, raw)?
-        } else {
-            upload(d, st, bytes(b))?
+        let kv_b = match b {
+            HostKvb::Fq5(raw) => upload(d, st, raw)?,
+            HostKvb::Dense(v) if bf16 => {
+                let u16s: Vec<u16> = v.iter().map(|&x| f32_to_bf16_rne(x)).collect();
+                // SAFETY: u16에는 패딩이 없으며 슬라이스 수명은 upload 호출 동안 유효하다.
+                let raw = unsafe { std::slice::from_raw_parts(u16s.as_ptr().cast(), u16s.len() * 2) };
+                upload(d, st, raw)?
+            }
+            HostKvb::Dense(v) => upload(d, st, bytes(v))?,
         };
+        let kv_sign = if matches!(b, HostKvb::Fq5(_)) { kv_b.as_raw() + kv_b.len() as u64 - 64 } else { 0 };
         // DSA 절대 위치 캐시만 INT8+FP16 스케일(576 B + 36 B/행). SWA 링(512행)·스테이지는 FP32 유지.
         let int8 = kv_int8 && l.is_dsa;
         let kv = d
@@ -946,6 +1020,7 @@ impl<'d> Cache<'d> {
         Ok(Self {
             kv_b,
             kv_b_bf16: bf16,
+            kv_sign,
             kv,
             kv_scales,
             pools,
@@ -962,8 +1037,11 @@ impl<'d> Cache<'d> {
         bf16: bool,
         kv_int8: bool,
     ) -> Result<Self> {
-        let b = unpack_kv(pack, &l.attn.kv_b_proj, if l.is_dsa { 32 } else { 64 })?;
+        let b = prepare_kvb(pack, &l.attn.kv_b_proj, if l.is_dsa { 32 } else { 64 }, bf16)?;
         Self::from_kv_b(d, st, l, cap, &b, bf16, kv_int8)
+    }
+    fn decode_mode(&self, mode: i32) -> i32 {
+        mode | if self.kv_sign != 0 { 32 } else if self.kv_b_bf16 { 8 } else { 0 }
     }
     /// 이 층 KV 캐시의 저장 모드(0=INT8, 3=FP32)와 스케일 주소(없으면 0).
     fn kv_mode_scales(&self) -> (i32, u64) {
@@ -1225,7 +1303,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         }
         Ok(self.pos_cur.as_raw())
     }
-    /// E2E 경로에서 `kv_b`를 BF16(2B/원소)으로 적재하도록 설정한다.
+    /// E2E는 호환되는 fq5 원본을 유지하고 나머지는 BF16으로 적재한다.
     /// Phase 1 golden(FP32 `kv_b`)에는 호출하지 않는다.
     pub fn set_kv_b_bf16(&mut self, enabled: bool) {
         self.kv_b_bf16 = enabled;
@@ -1234,25 +1312,27 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn set_kv_int8(&mut self, enabled: bool) {
         self.kv_int8 = enabled;
     }
-    /// 42층 kv_b 역회전을 `threads`개 호스트 스레드로 병렬 수행한 뒤 순서대로 GPU에 업로드한다.
+    /// 42층 kv_b 재배열 또는 역회전을 `threads`개 호스트 스레드로 병렬 수행한 뒤 순서대로 GPU에 업로드한다.
     pub fn prewarm_kv_caches(&mut self, threads: usize) -> Result<()> {
         let pack = self.w.pack().as_ref();
         let layers = &self.w.layers;
+        let bf16 = self.kv_b_bf16;
         let chunk = threads.max(1);
         let mut next = 0usize;
         while next < layers.len() {
             let end = (next + chunk).min(layers.len());
             let batch: Vec<_> = (next..end).collect();
-            let unpacked: Vec<Result<Vec<f32>>> = std::thread::scope(|s| {
+            let unpacked: Vec<Result<HostKvb>> = std::thread::scope(|s| {
                 let handles: Vec<_> = batch
                     .iter()
                     .map(|&i| {
                         let l = &layers[i];
                         s.spawn(move || {
-                            unpack_kv(
+                            prepare_kvb(
                                 pack,
                                 &l.attn.kv_b_proj,
                                 if l.is_dsa { 32 } else { 64 },
+                                bf16,
                             )
                         })
                     })
@@ -1641,7 +1721,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 if self.g_attn_full[gi].is_none() {
                     let c = self.cache[layer_idx].as_ref().unwrap();
                     let (mode, kv_sc) = c.kv_mode_scales();
-                    let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+                    let kv_mode = c.decode_mode(mode);
                     let kv = c.kv.as_raw();
                     let kv_b = c.kv_b.as_raw();
                     let sink = f32_param(&w.learnable_sink_param, h)?;
@@ -1655,6 +1735,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                         self.k.norm(&w.kv_a_layernorm, latent, 1, 512)?;
                         self.k.rope(q, pe, pos, 1, h, 256, 1e4)?;
                         self.k.exec_linear(&w.linear_gate, x, gate, 1, h * 256, D)?;
+                        self.k.rotate_kv(latent, c.kv_sign, 1)?;
                         self.k.launch(Hy41MlaKvAppendI8, 18, 1, 32, args![latent, pe, pos, kv, kv_sc, mode, 512i32])?;
                         self.k.launch(Hy41GatedMlaDecode, h, 1, 256, args![q, gate, kv_b, sink, kv, kv_sc, 0u64, 0u64, pos, self.sel.as_raw(), out, kv_mode, 512i32])?;
                         self.k.exec_linear(&w.o_proj, out, x, 1, D, h * 256)?;
@@ -1690,9 +1771,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 let c = self.cache[layer_idx].as_ref().unwrap();
                 self.index(w.indexer.as_ref().ok_or("DSA 인덱서 누락")?, c.pools.as_ref().unwrap(), start, 1, pos)?;
                 let (mode, kv_sc) = c.kv_mode_scales();
-                let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+                let kv_mode = c.decode_mode(mode);
                 let kv = c.kv.as_raw();
                 let sink = f32_param(&w.learnable_sink_param, h)?;
+                self.k.rotate_kv(latent, c.kv_sign, 1)?;
                 self.k.launch(Hy41MlaKvAppendI8, 18, 1, 32, args![latent, pe, pos, kv, kv_sc, mode, 0i32])?;
                 self.k.launch(Hy41GatedMlaDecode, h, 1, 256, args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, 0u64, 0u64, pos, self.sel.as_raw(), out, kv_mode, 0i32])?;
                 if self.g_attn_post[gi].is_none() {
@@ -1766,7 +1848,8 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         // DSA(ring=0)는 INT8 가능, SWA 링·스테이지는 항상 FP32. 디코드 커널의 mode는 cache·staged 공용이며
         // DSA는 staged=0이라 충돌이 없다.
         let (mode, kv_sc) = c.kv_mode_scales();
-        let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+        let kv_mode = c.decode_mode(mode);
+        k.rotate_kv(latent, c.kv_sign, m)?;
         let append = |dst: u64, sc: u64, md: i32, r: i32| {
             k.launch(
                 Hy41MlaKvAppendI8,
@@ -1868,13 +1951,14 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 self.stage.as_raw()
             };
             let (mode, kv_sc) = c.kv_mode_scales();
-            let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+            let kv_mode = c.decode_mode(mode);
             let kv_b = c.kv_b.as_raw();
             let sink = f32_param(&w.learnable_sink_param, h)?;
             let sel = self.sel.as_raw();
             self.k.st.begin_capture(StreamCaptureMode::Relaxed).map_err(err)?;
             let r = (|| -> Result<()> {
                 let k = &self.k;
+                k.rotate_kv(latent, c.kv_sign, m)?;
                 let append = |dst: u64, sc: u64, md: i32, r: i32| {
                     k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos, dst, sc, md, r])
                 };
@@ -1904,6 +1988,11 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.cache[layer_idx].as_mut().unwrap().end = start + m;
         Ok(())
     }
+    fn wide_kvb_bytes(&self) -> usize {
+        if !self.kv_b_bf16 || !hy41_pf_attn() { return 0; }
+        self.w.layers.iter().filter(|l| kvb_fq(self.w.pack(), l.attn.kv_b_proj.tensor_name()))
+            .map(|l| (if l.is_dsa { 32 } else { 64 }) * 448 * 512 * 2).max().unwrap_or(0)
+    }
     /// 대배치 버퍼를 `rows`행 이상으로 보장한다.
     pub(crate) fn ensure_wide(&mut self, rows: usize) -> Result<()> {
         if self.wide.as_ref().is_some_and(|w| w.rows >= rows) {
@@ -1913,7 +2002,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         let d = self.driver;
         let buf = |width: usize| d.mem_alloc(rows * width * 4).map_err(err);
         let (_, sc, su, len) = fitq2_a8_scratch_layout(rows, MAX_K)?;
-        let a8 = d.mem_alloc(len).map_err(err)?;
+        let a8 = d.mem_alloc(len.max(self.wide_kvb_bytes())).map_err(err)?;
         let base = a8.as_raw();
         self.wide = Some(Wide {
             rows,
@@ -1943,7 +2032,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         self.wide.as_ref().map_or(0, Wide::bytes)
     }
     /// `ensure_wide(rows)`가 할당할 바이트(VRAM 예산 산정용, 할당 없이 계산).
-    pub(crate) fn wide_bytes_for(rows: usize) -> Result<usize> {
+    fn wide_bytes_for(&self, rows: usize) -> Result<usize> {
         let widths = D
             + 4
             + 1024
@@ -1958,7 +2047,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             + ENGRAM_PLE_DIM
             + 5 * D;
         let (_, _, _, a8) = fitq2_a8_scratch_layout(rows, MAX_K)?;
-        Ok(rows * widths * 4 + a8 + rows)
+        Ok(rows * widths * 4 + a8.max(self.wide_kvb_bytes()) + rows)
     }
     /// 대배치 어텐션 블록(`m <= wide.rows`, 위치 연속). `streams`는 `[m,4,D]` 잔차 스트림(프리필 상태 직접).
     /// 선형 5종(q_a·q_b·kv_a·linear_gate·o_proj)·iHC·정규화·RoPE는 M=m 일괄, 인덱서·KV 기록·어텐션 본체만
@@ -2014,7 +2103,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         let ring = if l.is_dsa { 0i32 } else { 512 };
         let kv = c.kv.as_raw();
         let (mode, kv_sc) = c.kv_mode_scales();
-        let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
+        k.rotate_kv(latent, c.kv_sign, m)?;
         let sink = f32_param(&w.learnable_sink_param, h)?;
         // 밀집 타일(SWA, 또는 DSA 전 위치 < 2048): 타일 KV를 한 번에 기록하고 16토큰 공유 어텐션 1회 실행.
         let dense = hy41_pf_attn() && m <= 512 && (ring != 0 || start + m <= 2048);
@@ -2139,6 +2228,16 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             }
         }
         if sparse || dense {
+            // gate와 인덱서 투영이 끝나 A8 공간을 o_proj 직전까지 빌릴 수 있다.
+            let kv_b = if c.kv_sign != 0 {
+                let rows = h * 448;
+                let dst = wd._a8.as_raw();
+                if wd._a8.len() < rows * 512 * 2 { return Err("kv_b 복원 공간 부족".into()); }
+                k.raw(&k.mla, "hy41_kvb_unpack_kernel", rows / 8, 1, 128,
+                    args![c.kv_b.as_raw(), dst, rows as i32])?;
+                dst
+            } else { c.kv_b.as_raw() };
+            let kv_mode = mode | if c.kv_b_bf16 { 8 } else { 0 };
             let append = |dst: u64, sc: u64, md: i32, r: i32| {
                 k.launch(Hy41MlaKvAppendI8, 18, m, 32, args![latent, pe, pos0, dst, sc, md, r])
             };
@@ -2153,12 +2252,12 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 if sparse {
                     k.raw(
                         &k.mla, "hy41_gated_mla_sparse_prefill_kernel", h / ROWS, m, 256,
-                        args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, pos0, sel, out, m as i32, kv_mode],
+                        args![q, gate, kv_b, sink, kv, kv_sc, pos0, sel, out, m as i32, kv_mode],
                     )
                 } else {
                     k.raw(
                         &k.mla, "hy41_gated_mla_prefill_kernel", m.div_ceil(ROWS), h, 256,
-                        args![q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
+                        args![q, gate, kv_b, sink, kv, kv_sc, staged, pos0, out, m as i32, kv_mode, ring],
                     )
                 }
             };
@@ -2173,7 +2272,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 let win = (ring != 0 && mode == 3 && !sparse && hy41_pf_win()
                     && (start + m - wbase) * 576 * 2 <= wd.kv_a.len())
                     .then_some((a, wbase, start));
-                k.pf_attention_tc(cb, q, gate, c.kv_b.as_raw(), sink, kv, kv_sc, staged, pos0, sel, out, m, h, ring, mode, win)?;
+                k.pf_attention_tc(cb, q, gate, kv_b, sink, kv, kv_sc, staged, pos0, sel, out, m, h, ring, mode, win)?;
                 #[cfg(test)]
                 if let Some(old) = reference {
                     let (cos, max) = tests::metrics(&old, &tests::read(self, out, m * hw));
@@ -2186,6 +2285,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 append(kv, 0, 3, ring)?;
             }
         }
+        let kv_mode = c.decode_mode(mode);
         for r0 in (0..m).step_by(ROWS).filter(|_| !dense && !sparse) {
             let mg = ROWS.min(m - r0);
             let sg = start + r0;
@@ -2348,6 +2448,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     }
     pub(crate) fn pos_ptr_at(&self, start: usize) -> u64 {
         self.pos.as_raw() + start as u64 * 4
+    }
+    pub(crate) fn rotate_draft_kv(&self, layer: usize, x: u64, m: usize) -> Result<()> {
+        let c = self.cache[layer].as_ref().ok_or("DFly 공유 KV 누락")?;
+        self.k.rotate_kv(x, c.kv_sign, m)
     }
     /// 층 KV 캐시 `(주소, FP16 스케일 주소 또는 0, 저장 모드 0=INT8/3=FP32)`.
     pub(crate) fn layer_kv(&self, layer: usize) -> Option<(u64, u64, i32)> {
@@ -2847,15 +2951,18 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let kv_int8 = hy41_kv_int8_from_env()?;
         let mut exec = Hy41Exec::new(driver, w, cap)?;
         exec.set_kv_int8(kv_int8);
+        exec.set_kv_b_bf16(true);
         let budget_requested = vram_budget_bytes;
-        // 전문가 슬롯 외의 42층 kv_b(BF16)/cache + 내장 DFly2.1 아레나 + 1 GiB 안전 여유를
+        // 전문가 슬롯 외의 42층 kv_b(fq5 또는 BF16)/cache + 내장 DFly2.1 아레나 + 1 GiB 안전 여유를
         // 먼저 예약해 24 GB 카드에서도 OOM을 막는다.
         let kv_bytes: usize = w
             .layers
             .iter()
             .map(|l| {
                 let heads = if l.is_dsa { 32 } else { 64 };
-                let kv_b = heads * 448 * 512 * 2;
+                let kv_b = if kvb_fq(&pack, l.attn.kv_b_proj.tensor_name()) {
+                    kvb_fq_bytes(heads * 448)
+                } else { heads * 448 * 512 * 2 };
                 let kv = if l.is_dsa && kv_int8 {
                     (576 + 18 * 2) * cap
                 } else {
@@ -2892,7 +2999,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let rows = hy41_prefill_chunk();
         // wide 스크래치는 어텐션 타일(`HY41_PF_WIDE`, 최대 512행) 고정이며 MoE 청크와 분리한다.
         let wide_rows = hy41_pf_wide().min(rows.div_ceil(ROWS) * ROWS);
-        let wide_reserve = if wide_rows > ROWS { Hy41Exec::wide_bytes_for(wide_rows)? } else { 0 };
+        let wide_reserve = if wide_rows > ROWS { exec.wide_bytes_for(wide_rows)? } else { 0 };
         let pf_reserve = if rows > ROWS {
             let state = rows * (4 * D * 4 + 4 * 4 + D * 4) + rows / ROWS * route_bytes(ROWS);
             state + crate::hy41_expert_cache::pf_device_bytes(rows, slot_bytes)
@@ -2945,7 +3052,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let t_dfly = Instant::now();
         let dfly = crate::hy41_dfly::Hy41Dfly::new(driver, &pack, exec.stream())?;
         let dfly_load_s = t_dfly.elapsed().as_secs_f64();
-        exec.set_kv_b_bf16(true);
         let t_kv = Instant::now();
         exec.prewarm_kv_caches(12)?;
         let kv_init_s = t_kv.elapsed().as_secs_f64();
@@ -3447,15 +3553,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.dfly.scratch_bytes()
     }
     pub fn kv_b_bytes(&self) -> usize {
-        self.exec
-            .w
-            .layers
-            .iter()
-            .map(|l| {
-                let heads = if l.is_dsa { 32 } else { 64 };
-                heads * 448 * 512 * 2
-            })
-            .sum()
+        self.exec.cache.iter().flatten().map(|c| c.kv_b.len()).sum()
     }
 
     pub fn kv_init_seconds(&self) -> f64 {
@@ -4614,6 +4712,170 @@ mod tests {
         }
         Ok(out)
     }
+    /// 전문가·Engram 없이 실제 42개 어텐션의 그래프, SWA 수락, DSA INT8, DFly 공유를 분리한다.
+    #[test]
+    #[ignore = "GPU0 및 3.05bpw 코어·DFly 필요"]
+    fn hy41_kvb_verify_window() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR").map_err(err)?;
+        let dir = Path::new(&root);
+        let d = CudaDriver::load().map_err(err)?;
+        d.init().map_err(err)?;
+        let ctx = d.primary_ctx_retain(0).map_err(err)?;
+        d.ctx_set_current(ctx).map_err(err)?;
+        {
+            let w = Hy41CoreWeights::load_core_only(dir, &d, ctx)?;
+            let pack = Fitq2Pack::open_matching(dir, |m| hy41_shards(m, true)).map_err(err)?;
+            let mut ar = Hy41Exec::new(&d, &w, 16)?;
+            let mut verify = Hy41Exec::new(&d, &w, 16)?;
+            let ids = [100, 200, 300];
+            let mut seq = vec![Vec::new(); w.layers.len()];
+            let mut win = vec![Vec::new(); w.layers.len()];
+            for (e, outputs, width) in [(&mut ar, &mut seq, 1), (&mut verify, &mut win, 3)] {
+                e.set_kv_b_bf16(true);
+                e.set_kv_int8(true);
+                e.prewarm_kv_caches(12)?;
+                assert!(e.use_graph && e.cache.iter().flatten().all(|c| c.kv_sign != 0));
+                // 앞선 한 행을 둬 검증창 내부와 과거 캐시를 함께 읽는다.
+                e.embed_tokens(&[120000])?;
+                for l in 0..w.layers.len() { e.run_attn_block(l, 0, 1)?; }
+                for (r, chunk) in ids.chunks(width).enumerate() {
+                    e.embed_tokens(chunk)?;
+                    for (l, out) in outputs.iter_mut().enumerate() {
+                        if width == 1 {
+                            e.run_attn_block(l, 1+r, 1)?;
+                        } else {
+                            e.run_attn_block_defer(l, 1, 3)?;
+                        }
+                        out.extend(read(e, e.streams(), width*4*D));
+                    }
+                }
+                if width == 3 { e.commit_verify_accept(1, 3)?; }
+            }
+            let mut bad = 0;
+            for dsa in [false, true] {
+                let (mut n, mut count, mut diff, mut kv_diff, mut kv_bytes) = (0, 0, 0, 0, 0);
+                let mut worst = 1.0f64;
+                for (l, _) in w.layers.iter().enumerate().filter(|(_, l)| l.is_dsa == dsa) {
+                    n += 1;
+                    let (x, y) = (&seq[l], &win[l]);
+                    assert!(x.iter().chain(y).all(|v| v.is_finite()));
+                    worst = worst.min(metrics(x,y).0);
+                    count += x.len();
+                    diff += x.iter().zip(y).filter(|(a,b)| a.to_bits() != b.to_bits()).count();
+                    let snapshot = |e: &Hy41Exec<'_, '_>| {
+                        let c = e.cache[l].as_ref().unwrap();
+                        assert_eq!(c.end, 4);
+                        let mut v = read(e, c.kv.as_raw(), if dsa { 576 } else { 4*576 });
+                        if dsa {
+                            v.extend(read(e, c.kv_scales.as_ref().unwrap().as_raw(), 36));
+                        }
+                        v
+                    };
+                    let (a, b) = (snapshot(&ar), snapshot(&verify));
+                    if !dsa {
+                        let stage = verify.cache[l].as_ref().unwrap().swa_stage.as_ref().unwrap();
+                        assert_eq!(bytes(&b[576..]), bytes(&read(&verify, stage.as_raw(), 3*576)));
+                    }
+                    kv_bytes += bytes(&a).len();
+                    kv_diff += bytes(&a).iter().zip(bytes(&b)).filter(|(a,b)| a != b).count();
+                }
+                eprintln!("HY41_KVB_WINDOW dsa={dsa} layers={n} min_cos={worst:.12} diff={diff}/{count} kv_byte_diff={kv_diff}/{kv_bytes}");
+                assert_eq!(n, if dsa { 12 } else { 30 });
+                bad += diff + kv_diff;
+            }
+            // 두 캐시에서 각각 같은 앵커로 실제 5층 DFly를 호출하고 제안·신뢰도를 대조한다.
+            let dfly = crate::hy41_dfly::Hy41Dfly::new(&d, &pack, ar.stream())?;
+            // AR 장치 버퍼에는 마지막 1행만 유효하므로 누적한 3행에서 같은 위치를 뽑는다.
+            let a = dfly.draft(&ar, &w, 400, &seq.last().unwrap()[8*D..9*D], 4, 2)?;
+            let b = dfly.draft(&verify, &w, 400, &win.last().unwrap()[8*D..9*D], 4, 2)?;
+            eprintln!("HY41_KVB_DFLY ar={:?}/{:?} verify={:?}/{:?}", a.drafts, a.confidences, b.drafts, b.confidences);
+            assert_eq!(a.drafts, b.drafts);
+            assert_eq!(bytes(&a.confidences), bytes(&b.confidences));
+            assert_eq!(bad, 0);
+        }
+        d.primary_ctx_release(0).map_err(err)?;
+        Ok(())
+    }
+    /// 실물 L0 전체 32헤드. 가중치 복원과 회전 항등은 KV 양자화 오차를 섞지 않고 검증한다.
+    #[test]
+    #[ignore = "GPU0 및 3.05bpw 코어 샤드 필요"]
+    fn hy41_kvb_fq_identity() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR").map_err(err)?;
+        let pack = Fitq2Pack::open_selected(Path::new(&root), &[0, 1]).map_err(err)?;
+        let w = host_linear(&pack, "model.layers.0.self_attn.kv_b_proj.weight")?;
+        const H: usize = 32;
+        const N: usize = H * 448;
+        const W: usize = H * 256;
+        let HostKvb::Fq5(raw) = prepare_kvb(&pack, &w, H, true)? else {
+            return Err("fq5 경로 비활성".into());
+        };
+        let bf = |a: &[f32]| -> Vec<u8> {
+            a.iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect()
+        };
+        let orig = unpack_kv(&pack, &w, H, false)?;
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let ctx = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(ctx).map_err(err)?;
+        {
+            let k = Kernels::new(&driver)?;
+            let put = |v: &[u8]| upload(&driver, &k.st, v);
+            let get = |b: &DeviceBuf<'_>| -> Result<Vec<u8>> {
+                let mut v = vec![0; b.len()];
+                b.copy_to_host(&mut v, &k.st).map_err(err)?;
+                k.st.synchronize().map_err(err)?;
+                Ok(v)
+            };
+            let fq = put(&raw)?;
+            let tmp = driver.mem_alloc(N * 512 * 2).map_err(err)?;
+            k.raw(&k.mla, "hy41_kvb_unpack_kernel", N/8, 1, 128,
+                args![fq.as_raw(), tmp.as_raw(), N as i32])?;
+            let ref_b = bf(&unpack_kv(&pack, &w, H, true)?);
+            let diff = get(&tmp)?.chunks_exact(2).zip(ref_b.chunks_exact(2)).filter(|(a,b)| a != b).count();
+            eprintln!("HY41_KVB_PREFILL bf16_diff={diff}/{}", N * 512);
+            assert_eq!(diff, 0);
+            let mut seed = 1777u32;
+            let mut rnd = |n| -> Vec<f32> {
+                (0..n).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as i32 as f32 / 2147483648.
+                }).collect()
+            };
+            let q = put(bytes(&rnd(3*W)))?;
+            let gate = put(bytes(&rnd(3*W)))?;
+            let sink = put(bytes(&rnd(H)))?;
+            let latent = put(bytes(&rnd(3*512)))?;
+            let pe = put(bytes(&rnd(3*64)))?;
+            let pos = put(&[0,0,0,0, 1,0,0,0, 2,0,0,0])?;
+            let cache = driver.mem_alloc(3 * 576 * 4).map_err(err)?;
+            let append = || k.launch(Hy41MlaKvAppendI8, 18, 3, 32, args![
+                latent.as_raw(), pe.as_raw(), pos.as_raw(), cache.as_raw(), 0u64, 3i32, 0i32]);
+            let decode = |b: u64, mode: i32, m: usize| -> Result<Vec<u8>> {
+                let out = driver.mem_alloc(m*W*4).map_err(err)?;
+                let off = ((3-m)*4) as u64;
+                k.launch(Hy41GatedMlaDecode, H, m, 256, args![
+                    q.as_raw()+off*W as u64, gate.as_raw()+off*W as u64, b, sink.as_raw(),
+                    cache.as_raw(), 0u64, 0u64, 0u64, pos.as_raw()+off, 0u64, out.as_raw(), mode, 0i32])?;
+                get(&out)
+            };
+            append()?;
+            let fp = decode(put(bytes(&orig))?.as_raw(), 3, 3)?;
+            let old = decode(put(&bf(&orig))?.as_raw(), 11, 3)?;
+            k.rotate_kv(latent.as_raw(), fq.as_raw()+fq.len() as u64-64, 3)?;
+            append()?;
+            let got = decode(fq.as_raw(), 35, 3)?;
+            let last = decode(fq.as_raw(), 35, 1)?;
+            let a = metrics(&fp32(&got), &fp32(&fp)).0;
+            let b = metrics(&fp32(&got), &fp32(&old)).0;
+            let same = got[8*W..] == last;
+            eprintln!("HY41_KVB_IDENTITY fp32_cos={a:.10} bf16_cos={b:.10} m1_eq_m3={same}");
+            assert!(a >= 0.99999 && b >= 0.99999 && same);
+        }
+        driver.primary_ctx_release(0).map_err(err)?;
+        Ok(())
+    }
     /// 프리필 exact BF16: 행 독립 GEMV(기준) vs BF16 캐스트 + cuBLAS TC GEMM 정합(cos ≥ 0.99999).
     /// 실행 예: CUDA_VISIBLE_DEVICES=0 cargo test -p ds-cuda --release --lib hy41_pf_exact_cublas_parity -- --ignored --nocapture
     #[test]
@@ -5335,8 +5597,8 @@ dump('l2',sub(h,2,True))
             v => v.max(2),
         };
         let mut e2e = Hy41E2eExecutor::new(&driver, &w, dir, ctx, budget, promote)?;
-        eprintln!("HY41_GATE_INIT load_s={:.3} dfly_bytes={} kv_b_bytes={} max_slot_bytes={} engram={} direct={}",
-            load.elapsed().as_secs_f64(), e2e.dfly_arena_bytes(), e2e.kv_b_bytes(),
+        eprintln!("HY41_GATE_INIT load_s={:.3} kv_init_s={:.3} dfly_bytes={} kv_b_bytes={} max_slot_bytes={} engram={} direct={}",
+            load.elapsed().as_secs_f64(), e2e.kv_init_seconds(), e2e.dfly_arena_bytes(), e2e.kv_b_bytes(),
             e2e.slot_bytes, e2e.engram_enabled(), e2e.engram_direct_io());
         let (free, total) = driver.mem_get_info().map_err(err)?;
         eprintln!(
@@ -5522,7 +5784,7 @@ dump('l2',sub(h,2,True))
             let e2e_s = t_e2e.elapsed().as_secs_f64();
             let (free, total) = driver.mem_get_info().map_err(err)?;
             eprintln!(
-                "HY41_DFLY_INIT mode={mode} engram={} direct_io={} total_gib={:.2} used_gib={:.2} free_gib={:.2} kv_init_s={:.3} dfly_load_s={:.3} dfly_arena_gib={:.3} dfly_scratch_gib={:.3} kv_b_bf16_gib={:.3} slots={} budget_gib={:.2} e2e_s={e2e_s:.3}",
+                "HY41_DFLY_INIT mode={mode} engram={} direct_io={} total_gib={:.2} used_gib={:.2} free_gib={:.2} kv_init_s={:.3} dfly_load_s={:.3} dfly_arena_gib={:.3} dfly_scratch_gib={:.3} kv_b_gib={:.3} slots={} budget_gib={:.2} e2e_s={e2e_s:.3}",
                 e2e.engram_enabled(),
                 e2e.engram_direct_io(),
                 total as f64 / gib,

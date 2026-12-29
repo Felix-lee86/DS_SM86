@@ -542,7 +542,12 @@ impl<'d> Hy41Dfly<'d> {
         for e in &plan.entries {
             if matches!(pack.tensor(&e.name).map(|r| &r.storage), Some(Fitq2Storage::Packed { .. })) {
                 let w = host_linear(pack, &e.name)?;
-                let kv = unpack_kv(pack, &w, 32)?;
+                // 타깃의 회전 캐시와 공유할 때만 같은 부호의 DFly 가중치를 회전 공간에 둔다.
+                let rotated = DFLY_TARGET_KV_LAYERS.iter().enumerate().any(|(d, layer)| {
+                    e.name == format!("model.dfly_layers.{d}.self_attn.kv_b_proj.weight")
+                        && crate::hy41_exec::kvb_fq(pack, &format!("model.layers.{layer}.self_attn.kv_b_proj.weight"))
+                });
+                let kv = unpack_kv(pack, &w, 32, rotated)?;
                 let data: Vec<u8> = kv.into_iter()
                     .flat_map(|x| crate::ops_ref::f32_to_bf16_rne(x).to_le_bytes()).collect();
                 payloads.push(Some((data, Vec::new())));
@@ -978,6 +983,7 @@ impl<'d> Hy41Dfly<'d> {
                         DFLY_TARGET_KV_LAYERS[d]
                     )
                 })?;
+            exec.rotate_draft_kv(DFLY_TARGET_KV_LAYERS[d], latent_ptr, k)?;
             let stage_sc = if mode == 0 {
                 self.stage_scales[d].as_raw()
             } else {

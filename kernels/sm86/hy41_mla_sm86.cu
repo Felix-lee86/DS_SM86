@@ -246,6 +246,82 @@ __device__ __forceinline__ void row_acc_any(float* acc, float pr, const void* sr
 }
 } // namespace
 
+// c_kv의 128열마다 정규 직교 회전. 4워프가 한 행을 맡으며 k_pe는 읽지 않는다.
+extern "C" __global__ void hy41_kvb_rotate_kernel(float* x, const unsigned* sign) {
+  int t = threadIdx.x;
+  float4* p = reinterpret_cast<float4*>(x) + blockIdx.x * 128 + t;
+  float4 v = *p;
+  unsigned s = sign[t / 8] >> (4 * (t % 8));
+  float a = s & 1 ? -v.x : v.x, b = s & 2 ? -v.y : v.y;
+  float c = s & 4 ? -v.z : v.z, d = s & 8 ? -v.w : v.w;
+  float z[4] = {(a+b)+(c+d), (a-b)+(c-d), (a+b)-(c+d), (a-b)-(c-d)};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 1; j < 32; j *= 2) {
+      float y = __shfl_xor_sync(0xffffffff, z[i], j);
+      z[i] = (t & j) ? y - z[i] : y + z[i];
+    }
+    z[i] *= 0.08838834764831844f;
+  }
+  *p = make_float4(z[0], z[1], z[2], z[3]);
+}
+
+// fq5 한 레인 = 연속 16열 × 두 행. 원본 40워드 링의 coarse 2개와 fine 3개를
+// 워프 단위로 모았다. 첫 스텝의 상위 24비트는 직전 행(0행이면 같은 타일의 15행).
+template<int I>
+__device__ __forceinline__ unsigned kvb_quad(unsigned prev, unsigned cur, unsigned f) {
+  constexpr unsigned k0[] = {0xa4b0a0d3u,0x56a38bfbu,0x67bc822du,0xed744423u};
+  constexpr unsigned k1[] = {0xca260199u,0xe0a3bae7u,0x30541ca5u,0x6764aa37u};
+  unsigned s = __funnelshift_r(cur, prev, 24 - 8*I);
+  unsigned a = s*k0[I], b = s*k1[I];
+  unsigned coarse = a - 15u*((a >> 4) & 0x0f0f0f0fu) + (b & 0x0f0f0f0fu);
+  return 4u*coarse + 7u*(f & 0x07070707u);
+}
+
+__device__ __forceinline__ uint4 kvb_load(const unsigned* w, int pair, int lane) {
+  return __ldg(reinterpret_cast<const uint4*>(w + pair*160) + lane);
+}
+
+__device__ __forceinline__ void kvb_pair(const unsigned* w, int pair, int lane, unsigned prev,
+                                        uint4 a, unsigned (&q)[8]) {
+  unsigned u = a.z, v = a.w, r = __ldg(w + pair*160 + 128 + lane);
+  q[0] = kvb_quad<0>(prev, a.x, u);
+  q[1] = kvb_quad<1>(prev, a.x, u >> 3);
+  q[2] = kvb_quad<2>(prev, a.x, v);
+  q[3] = kvb_quad<3>(prev, a.x, v >> 3);
+  q[4] = kvb_quad<0>(a.x, a.y, r);
+  q[5] = kvb_quad<1>(a.x, a.y, r >> 3);
+  q[6] = kvb_quad<2>(a.x, a.y, ((u >> 6) & 0x03030303u) | ((v >> 4) & 0x04040404u));
+  q[7] = kvb_quad<3>(a.x, a.y, ((v >> 7) & 0x01010101u) | ((r >> 5) & 0x06060606u));
+}
+
+__device__ __forceinline__ float kvb_value(unsigned quad, int j) {
+  return float((quad >> (8*j)) & 255) - 114.5f;
+}
+
+// 프리필은 현재 층만 BF16으로 복원해 cuBLAS와 기존 타일 경로에서 공유한다.
+extern "C" __global__ void hy41_kvb_unpack_kernel(const unsigned* w, __nv_bfloat16* dst, int rows) {
+  int pair = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+  const float* sc = reinterpret_cast<const float*>(w + rows*80);
+  unsigned q[8];
+  kvb_pair(w, pair, lane, kvb_load(w, (pair & ~7) | ((pair+7) & 7), lane).y,
+           kvb_load(w, pair, lane), q);
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    int row = 2*pair+i;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      uint4 out;
+      auto* y = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        y[j] = __float2bfloat16_rn((kvb_value(q[4*i + 2*k + j/4], j%4) * sc[rows]) * sc[row]);
+      reinterpret_cast<uint4*>(dst)[row*64 + 2*lane + k] = out;
+    }
+  }
+}
+
 // grid=(H,M), block=256. q/gate/out[M,H,256], kv_b[H,448,512] FP32, sink[H].
 // q_nope·(B_k c) = (q_nope B_k)·c, Σ p B_v c = B_v(Σ p c). 576열 캐시만 유지한다.
 // SWA는 ring=512, DSA는 0. staged!=nullptr이면 연속 pos[0..M)에 해당하는 임시 캐시를 우선한다.
@@ -259,7 +335,7 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     const int* pos, const int* sel, float* out, int kv_mode, int ring) {
   __shared__ float aq[576], red[8];
   __shared__ __align__(16) float weighted[512];
-  // vpart[8][512]는 값 합산 뒤에만 쓰므로 수명이 끝난 scores+slots 자리에 겹친다(37.2→20.8KB).
+  // vpart[8][512]는 슬롯 기록 전·값 합산 뒤에만 써서 scores+slots와 공간을 공유한다.
   // SM당 2→3 CTA: 검증창 M=3(64헤드×3=192 CTA)이 1.17웨이브 꼬리 없이 1웨이브에 들어간다.
   __shared__ __align__(16) float sbuf[2 * HY41_DEC_KEYS];
   float* scores = sbuf;
@@ -278,13 +354,45 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
   bool sparse = !ring && (dfly ? pos[0] - 1 >= 2048 : p >= 2048);
   int tail0 = dfly ? ((pos[0] - 1) & ~3) : (p & ~3);
   int n = ring ? min(p + 1, 512) : (sparse ? 2045 + (p - tail0) : p + 1);
-  for (int i = t; i < n; i += 256) {
-    int k = p + 1 - n + i;
-    if (sparse && i < 511 * 4) k = 4 * sel[m * 512 + i / 4] + i % 4;
-    // 음수는 검증창 내부 슬롯의 비트 반전이다.
-    slots[i] = staged && k >= pos[0] ? ~(k - pos[0]) : (ring ? k % ring : k);
-  }
-  if (kvb_bf16) {
+  bool kvb_fq = (kv_mode & 32) != 0;
+  const unsigned* fq = reinterpret_cast<const unsigned*>(kv_b) + h*448*80;
+  const float* sc = kv_b + gridDim.x*448*80 + h*448;
+  float unit = kvb_fq ? kv_b[gridDim.x*448*81] : 0.f;
+  if (kvb_fq) {
+    // 워프당 24행, 레인당 16열. K의 행 스케일은 질의에 한 번만 곱한다.
+    float a[16] = {};
+    unsigned prev = 0;
+#pragma unroll 2
+    for (int i = 0; i < 12; ++i) {
+      int pair = warp*12 + i;
+      uint4 p2 = kvb_load(fq, pair, lane);
+      if (!i || !(pair & 7)) prev = kvb_load(fq, (pair & ~7) | ((pair+7) & 7), lane).y;
+      unsigned quad[8];
+      kvb_pair(fq, pair, lane, prev, p2, quad);
+      prev = p2.y;
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        int row = 2*pair + r;
+        float x = q[row] * (sc[row] * unit);
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+          a[j] = fmaf(x, kvb_value(quad[4*r + j/4], j%4), a[j]);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      reinterpret_cast<float4*>(vpart[warp])[4*lane+i] = make_float4(a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]);
+    __syncthreads();
+    float x = 0, y = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      x += vpart[i][t];
+      y += vpart[i][t+256];
+    }
+    aq[t] = x;
+    aq[t+256] = y;
+    __syncthreads(); // vpart 읽기 완료 후 slots 기록
+  } else if (kvb_bf16) {
     // BF16 kv_b: 16B(8열) 병합 로드. 4개 행 그룹(48행씩) 부분합을 scores에 임시 저장 후 고정 순서로 합산.
     const int cg = t & 63, rg = t >> 6;
     const uint4* bv = reinterpret_cast<const uint4*>(b16);
@@ -316,6 +424,12 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     }
     aq[t] = a0;
     aq[t + 256] = a1;
+  }
+  for (int i = t; i < n; i += 256) {
+    int k = p + 1 - n + i;
+    if (sparse && i < 511 * 4) k = 4 * sel[m * 512 + i / 4] + i % 4;
+    // 음수는 검증창 내부 슬롯의 비트 반전이다.
+    slots[i] = staged && k >= pos[0] ? ~(k - pos[0]) : (ring ? k % ring : k);
   }
   if (t < 64) aq[512 + t] = q[192 + t];
   __syncthreads();
@@ -370,6 +484,39 @@ extern "C" __global__ void hy41_gated_mla_decode_kernel(
     weighted[t + 256] = v1;
   }
   __syncthreads();
+  if (kvb_fq) {
+    // 워프당 32행. V의 행 스케일은 내적 후에 한 번만 곱한다.
+    float4 x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      x[j] = reinterpret_cast<const float4*>(weighted)[4*lane+j];
+    unsigned prev = 0;
+#pragma unroll 2
+    for (int i = 0; i < 16; ++i) {
+      int pair = 96 + warp*16 + i;
+      uint4 p2 = kvb_load(fq, pair, lane);
+      if (!(i & 7)) prev = kvb_load(fq, pair+7, lane).y;
+      unsigned quad[8];
+      kvb_pair(fq, pair, lane, prev, p2, quad);
+      prev = p2.y;
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float y = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          unsigned z = quad[4*r+j];
+          y = fmaf(x[j].x, kvb_value(z,0), y);
+          y = fmaf(x[j].y, kvb_value(z,1), y);
+          y = fmaf(x[j].z, kvb_value(z,2), y);
+          y = fmaf(x[j].w, kvb_value(z,3), y);
+        }
+        int row = 2*pair+r, o = offset + row-192;
+        y = q4c_warp_sum(y);
+        if (!lane) out[o] = y * (sc[row] * unit) * q4c_sigmoid(gate[o]);
+      }
+    }
+    return;
+  }
   // 각 레인이 재사용할 가중합 16개를 레지스터에 올린다.
   float4 vals[4];
   if (kvb_bf16) {
@@ -641,35 +788,35 @@ __device__ __forceinline__ void mla_prefill(
       const int o = row(r) + 32 * warp + lane;
       out[o] = y * q4c_sigmoid(gate[o]);
     }
-    return;
-  }
-  // 5) 출력 B_v: 워프가 행 2개(d, d+8)를 맡아 16토큰 부분합 32개를 reduce-scatter.
+  } else {
+    // 5) 출력 B_v: 워프가 행 2개(d, d+8)를 맡아 16토큰 부분합 32개를 reduce-scatter.
 #pragma unroll 1
-  for (int d = warp; d < 256; d += 16) {
-    float w0[16], w1[16];
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      w0[i] = ld_b((192 + d) * 512 + i * 32 + lane);
-      w1[i] = ld_b((200 + d) * 512 + i * 32 + lane);
-    }
-    float part[32];
-#pragma unroll
-    for (int r = 0; r < TQ; ++r) {
-      float y0 = 0, y1 = 0;
+    for (int d = warp; d < 256; d += 16) {
+      float w0[16], w1[16];
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        const float a = aq[r][i * 32 + lane];
-        y0 = fmaf(a, w0[i], y0);
-        y1 = fmaf(a, w1[i], y1);
+        w0[i] = ld_b((192 + d) * 512 + i * 32 + lane);
+        w1[i] = ld_b((200 + d) * 512 + i * 32 + lane);
       }
-      part[2 * r] = y0;
-      part[2 * r + 1] = y1;
-    }
-    const float y = warp_reduce_scatter32(part);
-    const int r = lane >> 1, dd = d + 8 * (lane & 1);
-    if (r < mg) {
-      const int o = row(r) + dd;
-      out[o] = y * q4c_sigmoid(gate[o]);
+      float part[32];
+#pragma unroll
+      for (int r = 0; r < TQ; ++r) {
+        float y0 = 0, y1 = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const float a = aq[r][i * 32 + lane];
+          y0 = fmaf(a, w0[i], y0);
+          y1 = fmaf(a, w1[i], y1);
+        }
+        part[2 * r] = y0;
+        part[2 * r + 1] = y1;
+      }
+      const float y = warp_reduce_scatter32(part);
+      const int r = lane >> 1, dd = d + 8 * (lane & 1);
+      if (r < mg) {
+        const int o = row(r) + dd;
+        out[o] = y * q4c_sigmoid(gate[o]);
+      }
     }
   }
 }
