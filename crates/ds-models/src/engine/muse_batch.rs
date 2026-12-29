@@ -1,6 +1,8 @@
 //! Muse 다중 슬롯 전용 아레나·그래프·프리필/AR 인터페이스.
 use super::*;
 use ds_core::MemoryBudget;
+mod prefix;
+use prefix::PrefixCache;
 use ds_cuda::muse_gpu_exec::MuseSlotGraphs;
 use ds_cuda::muse_slots::{
     encode_batch_meta, mem_available_bytes, muse_slot_budget_bytes, plan_muse_slots, BatchRow, MuseSlotLayout,
@@ -41,6 +43,7 @@ pub(super) struct MuseBatch {
     parked: Vec<Option<Parked>>,
     graphs: [Option<CudaGraphExec<'static>>; MUSE_MAX_SLOTS],
     last: Vec<BatchRow>,
+    prefix: PrefixCache,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +116,7 @@ impl MuseBatch {
             parked: vec![None],
             graphs: Default::default(),
             last: Vec::new(),
+            prefix: PrefixCache::new(std::env::var("DS_SHARED_PREFIX_MIB").ok().as_deref(), budget),
         };
         for _ in 1..n {
             let ids = driver
@@ -126,11 +130,12 @@ impl MuseBatch {
             }));
         }
         eprintln!(
-            "[Muse] {n}슬롯 Near {} Far {} 컨텍스트 {} Pinned Far 총 {} B",
+            "[Muse] {n}슬롯 Near {} Far {} 컨텍스트 {} Pinned Far 총 {} B, 슬롯 외 VRAM {} B",
             l.near_cap,
             l.far_cap(),
             l.slot_ctx,
-            l.far_bytes()
+            l.far_bytes(),
+            used + shared
         );
         Ok((config, memory.budget, Some(batch)))
     }
@@ -232,6 +237,17 @@ fn gpu_error(err: impl std::fmt::Display) -> EngineError {
 impl InferenceEngine {
     pub fn muse_slot_layout(&self) -> Option<MuseSlotLayout> {
         self.muse_gpu.as_ref()?.batch.as_ref().map(|b| b.layout)
+    }
+
+    /// 배타 입장한 이미지 요청에서만 패치 토큰을 실제 이미지 길이로 확장한다.
+    pub fn expand_slot_images(&mut self, slot: usize, tokens: &[u32], images: &[&ChatImage]) -> Result<Vec<u32>> {
+        self.select_slot(slot)?;
+        let embeds = self.encode_request_images(images)?;
+        let sizes: Vec<_> = embeds.iter().map(|e| e.len() / ds_cuda::vision::VISION_OUT_DIM).collect();
+        let (expanded, spans) = expand_image_tokens(tokens, &sizes)?;
+        self.muse_gpu.as_mut().unwrap().image_spans = spans.into_iter().zip(embeds)
+            .map(|((start_pos, _), embeds)| ImageEmbedSpan { start_pos, embeds }).collect();
+        Ok(expanded)
     }
 
     pub fn batch_graph_count(&self) -> usize {
@@ -423,6 +439,7 @@ impl InferenceEngine {
                 })
                 .map_err(gpu_error)?;
             gpu.batch.as_mut().unwrap().graphs[n - 1] = Some(graph);
+            eprintln!("[Muse] 배치 AR 그래프 B={n} 캡처 완료");
         }
         gpu.session
             .launch_graph(gpu.batch.as_ref().unwrap().graphs[n - 1].as_ref().unwrap())

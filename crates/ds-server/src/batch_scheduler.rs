@@ -11,6 +11,9 @@
 //! 3. Decode 우선: Decode 슬롯 전원을 한 번에 1라운드(B=1 단독 Spec/AR, B≥2 배치 AR).
 //! 4. Bounded Prefill: Prefill 슬롯 1개(가장 먼저 들어온 것)만 전진. Decode가 있으면 `interleave_chunk`(256), 없으면 `idle_chunk`(4096).
 
+mod muse;
+pub use muse::spawn_muse;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -272,9 +275,8 @@ impl<R, S> SchedHandle<R, S> {
 
     /// Job을 제출하고 완료까지 텍스트 조각마다 `on_text`를 호출한다(블로킹). `on_text`가 false면 취소를 알리고
     /// 스케줄러가 슬롯을 회수해 부분 통계를 돌려줄 때까지 남은 이벤트를 버린다.
-    pub fn run(&self, req: R, exclusive: bool, mut on_text: impl FnMut(&str) -> bool) -> Result<S, String> {
+    pub fn run(&self, req: R, exclusive: bool, cancel: Arc<AtomicBool>, mut on_text: impl FnMut(&str) -> bool) -> Result<S, String> {
         let (events, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
         let job = Job { req, exclusive, events, cancel: cancel.clone(), deadline: Instant::now() + self.timeout };
         self.tx
             .lock()
@@ -829,7 +831,7 @@ mod tests {
             run_to_idle(&mut s, &mut b);
         });
         let mut got = String::new();
-        let r = h.run(MReq { id: "H".into(), prompt: 10, gen: 3 }, false, |t| {
+        let r = h.run(MReq { id: "H".into(), prompt: 10, gen: 3 }, false, Arc::default(), |t| {
             got.push_str(t);
             true
         });

@@ -203,6 +203,18 @@ impl<'a> MuseGpuSession<'a> {
 }
 
 impl<'a> DflashGpuState<'a> {
+    /// 활성 슬롯의 실제 BF16 K/V 링 주소와 각 평면의 크기.
+    pub fn slot_ring_planes(&self) -> [(u64, u64); 2] {
+        [self.layout.ring_k, self.layout.ring_v].map(|off| {
+            (self.scratch.as_raw() + off, self.layout.ring_layer_bytes * u64::from(crate::dflash_weights::DFLASH_LAYERS))
+        })
+    }
+
+    pub fn restore_slot_range(&mut self, range: (i64, i64)) {
+        self.reset_session();
+        (self.ring_from, self.ring_end) = range;
+    }
+
     /// 검증과 커밋 사이에는 전환하지 않는다. 미완료 탭은 슬롯 경계를 넘지 않는다.
     pub fn swap_slot_ring(&mut self, slot: usize, cache: &mut MuseSlotGraphs<'a>) {
         assert!(slot < self.ring_slots);
