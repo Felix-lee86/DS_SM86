@@ -113,7 +113,28 @@ pub(crate) struct VerifyState<'d> {
     ar_commit: Cell<bool>,
     /// true면(배치 AR 그래프 캡처 중) 상태/KV 접근 커널을 행별 `(pos, slot)` 배치 커널로 바꾼다(C4).
     pub(crate) batch_on: Cell<bool>,
+    /// 비어 있지 않으면(배치 Spec 그래프 캡처 중) 상태 접근(GDN prep·rec, KV·QSA, PLE)을 슬롯 그룹별 단일 슬롯 검증 커널로
+    /// 나눠 런치한다(행 `row0..row0+m` = 슬롯 `slot`의 위치 `pos..pos+m`, 슬롯 상태는 읽기 전용·커밋은 수락분만, C4-P26-2B).
+    pub(crate) spec_groups: RefCell<Vec<SpecGrp>>,
     n_gdn: usize,
+}
+
+/// 배치 Spec 슬롯 그룹: 검증창 행 `row0..row0+m`이 슬롯 `slot`(상태 주소 `sp`)의 연속 위치 `meta[0]..`를 맡는다.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpecGrp {
+    pub(crate) slot: usize,
+    pub(crate) row0: usize,
+    pub(crate) m: usize,
+    /// 그룹 전용 디바이스 메타 `{pos, m, m, 0}`(단일 슬롯 검증창 메타와 같은 형식).
+    pub(crate) meta: u64,
+    pub(crate) sp: crate::qwen4_gpu_exec::SlotPtrs,
+}
+
+impl SpecGrp {
+    /// `[MM][n]` f32 행 버퍼의 그룹 첫 행 주소.
+    fn row(&self, base: u64, n: usize) -> u64 {
+        base + (self.row0 * n * 4) as u64
+    }
 }
 
 impl<'d> VerifyState<'d> {
@@ -197,6 +218,7 @@ impl<'d> VerifyState<'d> {
             skip_argmax: Cell::new(false),
             ar_commit: Cell::new(false),
             batch_on: Cell::new(false),
+            spec_groups: RefCell::new(Vec::new()),
             n_gdn,
         })
     }
@@ -473,7 +495,22 @@ impl<'d> Qwen4Exec<'d> {
         // FullAttn 전용 스크래치(attn_rot=q_out, attn_out=z_out)를 GDN 층에서 무경합 재사용(추가 VRAM 0 B).
         let (q_tmp, z_tmp, so_buf, grot) = (v.attn_rot, v.attn_out, v.gated, v.gated_rot);
         let mi = m as i32;
-        if batch {
+        let groups = self.v8.spec_groups.borrow();
+        if !groups.is_empty() {
+            // C4 배치 Spec: 슬롯 그룹마다 단일 슬롯 검증창과 같은 prep(창 내 conv는 smem, 이전 위치는 슬롯 링) + rec(S 읽기 전용).
+            for g in groups.iter() {
+                let ring = g.sp.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
+                let sst = g.sp.gdn_s + (gi * 32 * 16384 * 4) as u64;
+                let cache_g = cache + (g.row0 * 32 * GDN_CACHE_ROW * 4) as u64;
+                let (qkv_g, z_g, x_g) = (g.row(qkv, WIDE), g.row(z, 4096), g.row(x, D));
+                let (q_g, zt_g, so_g) = (g.row(q_tmp, 4096), g.row(z_tmp, 4096), g.row(so_buf, 4096));
+                let (meta_g, mg) = (g.meta, g.m as i32);
+                let mut p = kargs![qkv_g, z_g, x_g, qo, zo, wa, wb, cw, al, dt, ring, meta_g, q_g, zt_g, cache_g, mg];
+                unsafe { self.lay.launch("qwen4_gdn_verify_prep_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
+                let mut p = kargs![sst, q_g, cache_g, so_g, mg];
+                unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 8, 1], 32, 0, &self.stream, &mut p)? };
+            }
+        } else if batch {
             // C4 배치 AR: 행 r = 슬롯 slot[r]의 위치 pos[r] 단일 토큰(M=1 산술 그대로, 슬롯 링·S에 독립 접근 + S 제자리 커밋).
             let (bm, rs, ss) = (self.batch_meta_ptr()?, self.slots.stride(SlotBuf::GdnRing) as u64, self.slots.stride(SlotBuf::GdnS) as u64);
             let mut p = kargs![qkv, z, x, qo, zo, wa, wb, cw, al, dt, ring, rs, bm, q_tmp, z_tmp, cache];
@@ -536,6 +573,29 @@ impl<'d> Qwen4Exec<'d> {
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let near = self.slots.near_cap as i32;
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
+        let groups = self.v8.spec_groups.borrow();
+        if !groups.is_empty() {
+            // C4 배치 Spec: 슬롯 그룹마다 단일 슬롯 검증창과 같은 prep+KV 기록(위치 인덱스, 롤백 불필요) + QSA 어텐션.
+            let zero_ptr = 0u64;
+            for g in groups.iter() {
+                let kv = self.kv_layer(&g.sp, g.slot, ai);
+                let (kq, ks, vq, vs, rd, meta_g) = (kv.kq, kv.ks, kv.vq, kv.vs, g.sp.rope_delta, g.meta);
+                let (qr_g, kr_g, vr_g) = (g.row(qr, WIDE), g.row(kr, 512), g.row(vr, 512));
+                let (qb_g, gb_g, out_g) = (g.row(qb, 4096), g.row(gb, 4096), g.row(out, 4096));
+                if self.far_on() {
+                    let (kqf, ksf, vqf, vsf) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf);
+                    let mut p = kargs![qr_g, qo, kr_g, vr_g, qn, kn, meta_g, qb_g, gb_g, kq, ks, vq, vs, kvm, zero_ptr, rd, kqf, ksf, vqf, vsf, near];
+                    unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_far_f32", [18, g.m as u32, 1], 256, 0, &self.stream, &mut p)? };
+                } else {
+                    let mut p = kargs![qr_g, qo, kr_g, vr_g, qn, kn, meta_g, qb_g, gb_g, kq, ks, vq, vs, kvm, zero_ptr, rd];
+                    unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, g.m as u32, 1], 256, 0, &self.stream, &mut p)? };
+                }
+                self.qsa_attn_group(ai, a, kv, g, qb_g, gb_g, out_g)?;
+            }
+            drop(groups);
+            return self.attn_out_proj_m(a, m);
+        }
+        drop(groups);
         if self.v8.batch_on.get() {
             // C4 배치 AR: KV append·RoPE 델타·QSA 키/선택·GQA 어텐션 모두 행별 슬롯 파티션(QSA 필수).
             let kv = self.kv_slot0(ai);
@@ -669,6 +729,21 @@ impl<'d> Qwen4Exec<'d> {
             self.stream.wait_event(&self.ev_join).map_err(s)?;
         }
         let (res, kr, vr, ko, vo) = (v.res, v.key_rot, v.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
+        let groups = self.v8.spec_groups.borrow();
+        if !groups.is_empty() {
+            // C4 배치 Spec: 앞단(전 그룹 히스토리 기록) → 뒷단(창 내 앞선 위치 포함 conv), 슬롯 그룹별 단일 슬롯 커널.
+            let (nk, nq, nc, cw, gs) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, v.ple_gated);
+            for mode in [1i32, 2i32] {
+                for g in groups.iter() {
+                    let (res_g, kr_g, vr_g, gs_g) = (g.row(res, WIDE), g.row(kr, WIDE), g.row(vr, D), g.row(gs, WIDE));
+                    let (hist, meta_g) = (g.sp.ple_hist, g.meta);
+                    let mut a = kargs![res_g, kr_g, vr_g, ko, vo, nk, nq, nc, cw, hist, meta_g, gs_g, mode];
+                    unsafe { self.lay.launch("qwen4_ple_fused_f32", [1, g.m as u32, 1], 1024, 0, &self.stream, &mut a)? };
+                }
+            }
+            return Ok(());
+        }
+        drop(groups);
         if self.v8.batch_on.get() {
             // C4 배치 AR: 슬롯별 PLE conv 히스토리(행 = 다른 슬롯이라 앞단·뒷단 사이 행 간 의존 없음, AR M=1과 같은 2런치).
             let (nk, nq, nc, cw, hist, gs) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, self.slot_base.ple_hist, v.ple_gated);
@@ -1030,6 +1105,25 @@ impl<'d> Qwen4Exec<'d> {
         let (sa, cache, ki, ng) = (self.sp().gdn_s, vs.b.gdn_cache, k as i32, vs.n_gdn as u32);
         let mut p = kargs![sa, cache, ki];
         unsafe { self.lay.launch("qwen4_gdn_replay_k_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
+    }
+
+    /// 배치 Spec 커밋(C4-P26-2B): 그룹 `(slot, row0, acc)`마다 슬롯 GDN 상태 S를 그 그룹 캐시 행 `row0..row0+acc`로
+    /// 정확히 `pos + acc` 시점까지 전진시킨다(단일 슬롯 `commit_accepted`와 같은 커널·산술, 롤백 복사 0 B).
+    /// conv 링·PLE 히스토리·KV·QSA 키는 위치 인덱스라 거절 행은 다음 라운드가 덮어쓴다(단일 슬롯 검증과 같은 계약).
+    pub fn commit_batch_spec(&self, commits: &[(usize, usize, usize)]) -> Result<(), String> {
+        let vs = &self.v8;
+        let ng = vs.n_gdn as u32;
+        for &(slot, row0, acc) in commits {
+            if acc == 0 || row0 + acc > MM {
+                return Err(format!("배치 Spec 커밋 범위 오류: 행 {row0} + 수락 {acc} > {MM}"));
+            }
+            let sa = self.slot_base.at(&self.slots, slot)?.gdn_s;
+            let cache = vs.b.gdn_cache + (row0 * 32 * GDN_CACHE_ROW * 4) as u64;
+            let ki = acc as i32;
+            let mut p = kargs![sa, cache, ki];
+            unsafe { self.lay.launch("qwen4_gdn_replay_k_f32", [32, ng, 1], 256, 0, &self.stream, &mut p)? };
+        }
+        Ok(())
     }
 
     /// `commit_accepted(k)`를 보조 스트림(`side`)에서 비동기 실행해 `dr.ctx_run`과 병렬 겹침(-0.16 ms/rnd).

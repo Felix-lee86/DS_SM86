@@ -40,7 +40,7 @@ pub use lego_kv::{
 };
 pub use meta::PackHeader;
 pub use sampler::{
-    coupled_spec_accept, spec_accept_by, filtered_probs_f32, filtered_probs_sparse, gumbel_uniform, sample_gumbel_max_top_k, proposal_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
+    coupled_spec_accept, spec_accept_by, spec_row_candidates, filtered_probs_f32, filtered_probs_sparse, gumbel_uniform, sample_gumbel_max_top_k, proposal_probs_sparse, rejection_verify_step, sample_logits, sample_sparse,
     SparseRejection, Sampler, SamplerConfig, SamplerRng, SparseDist, SparseDistError,
     SpeculativeVerifier, VerifyResult,
 };

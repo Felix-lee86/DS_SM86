@@ -4,7 +4,8 @@
 //! (`kernels/sm86/common_sm86.cu`)를 넣어 L2의 dirty 라인을 write-back 없이 버린다.
 //! 활성 버퍼·KV·상태 버퍼에는 절대 쓰지 않는다(호출자가 dead scratch만 넘긴다).
 //!
-//! - `DS_L2_DISCARD`: 기본 `1`(활성), `0`이면 비활성(A/B 토글). 로드 시 1회 판정.
+//! - `DS_L2_DISCARD`: 기본 비활성(옵트인), `1`/`true`/`on`이면 활성. 로드 시 1회 판정.
+//!   (C4-P26-2B: GPU0 8K 프리필 A/B — Muse 2,873/2,872 tok/s, Qwen4 6,407(on)/6,424(off) tok/s로 이득 없음 → 옵트인)
 //! - `bytes < 8 MiB`면 no-op. 범위는 128B 경계로 **안쪽**만(시작 올림·끝 내림) → 버퍼 밖 1바이트도 건드리지 않는다.
 
 use std::ffi::c_void;
@@ -21,9 +22,9 @@ const SYM: &str = "ds_l2_discard_128b";
 const BLOCK: u32 = 256;
 const MAX_GRID: u64 = 1024;
 
-/// `DS_L2_DISCARD` 값 해석: 미지정·`1` 등 → 활성, `0`/`false`/`off` → 비활성.
+/// `DS_L2_DISCARD` 값 해석: `1`/`true`/`on` → 활성, 미지정·그 외 → 비활성(옵트인).
 pub fn parse_l2_discard_env(raw: Option<&str>) -> bool {
-    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "off"))
+    matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on"))
 }
 
 /// `[ptr, ptr+bytes)` 안쪽 128B 정렬 범위 `(시작 주소, 라인 수)`. 한 라인도 온전히 들어가지 않으면 `None`.
@@ -94,7 +95,8 @@ mod tests {
 
     #[test]
     fn env_toggle_parsing() {
-        assert!(parse_l2_discard_env(None), "기본 활성");
+        assert!(!parse_l2_discard_env(None), "기본 비활성(옵트인)");
+        assert!(parse_l2_discard_env(Some("on")));
         assert!(parse_l2_discard_env(Some("1")));
         assert!(parse_l2_discard_env(Some(" 1 ")));
         assert!(!parse_l2_discard_env(Some("0")));

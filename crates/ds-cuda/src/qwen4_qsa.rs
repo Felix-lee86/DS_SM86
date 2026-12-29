@@ -170,6 +170,59 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { qs.k.launch("qwen4_attn_qsa_gqa_merge_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
     }
 
+    /// C4 배치 Spec 슬롯 그룹(행 `row0..row0+m` = 슬롯 `g.slot`의 연속 위치)의 QSA 어텐션 본체.
+    /// [`Self::qsa_attn_inner`](인덱서 투영 사전 계산)와 같은 커널·순서를 그룹 행 오프셋과 슬롯 상태 주소로 런치한다.
+    pub(crate) fn qsa_attn_group(
+        &self,
+        ai: usize,
+        a: &Qwen4FullAttn,
+        kv: crate::qwen4_gpu_exec::KvLayer,
+        g: &crate::qwen4_verify::SpecGrp,
+        q_in: u64,
+        g_in: u64,
+        out: u64,
+    ) -> Result<(), String> {
+        let qs = self.qsa.as_ref().ok_or("배치 Spec은 QSA 활성(slot_ctx > 2051)이 필요하다")?;
+        let (ctx, m, r, meta) = (self.cfg.max_ctx, g.m, g.row0, g.meta);
+        let (ip, qn, qi, ik) = (
+            qs.idx_proj + (r * IDX_PROJ_N * 4) as u64,
+            a.index_q_layernorm.ptr,
+            qs.qidx + (r * 512 * 4) as u64,
+            g.sp.idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
+        );
+        let mut p = kargs![ip, qn, meta, qi, ik];
+        unsafe { qs.k.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, &self.stream, &mut p)? };
+        let (kn, bk) = (a.index_k_layernorm.ptr, g.sp.blkk + (ai * qs.stride * 128 * 2) as u64);
+        let mut p = kargs![ik, kn, meta, bk];
+        unsafe { qs.k.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
+        let (sc, stride, rows) = (qs.scores + (r * qs.stride * 2) as u64, qs.stride as i32, m as i32);
+        let mut p = kargs![qi, bk, meta, sc, stride, rows];
+        let gx = (ctx / QSA_RATIO).div_ceil(64).min(256) as u32;
+        unsafe { qs.k.launch("qwen4_qsa_score_tc_f16", [gx, 1, 1], 128, 0, &self.stream, &mut p)? };
+        let sel = qs.sel + (r * QSA_TOPK * 4) as u64;
+        let mut p = kargs![sc, meta, sel, stride];
+        unsafe { qs.k.launch("qwen4_qsa_select_f16", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
+        let (kq, vq) = (kv.kq, kv.vq);
+        let (pml, pacc) = (qs.gqa_ml + (r * 16 * 8 * 2 * 4) as u64, qs.gqa_acc + (r * 16 * 8 * 256 * 4) as u64);
+        if self.cfg.kv_fp16 {
+            let mut p = kargs![q_in, kq, vq, meta, sel, pml, pacc];
+            unsafe { qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)? };
+        } else if self.far_on() {
+            let (ks, vs, kqf, ksf, vqf, vsf) = (kv.ks, kv.vs, kv.kqf, kv.ksf, kv.vqf, kv.vsf);
+            let near = self.slots.near_cap as i32;
+            let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc, kqf, ksf, vqf, vsf, near];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_far_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
+            };
+        } else {
+            let (ks, vs) = (kv.ks, kv.vs);
+            let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
+            unsafe { qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)? };
+        }
+        let mut p = kargs![pml, pacc, g_in, out];
+        unsafe { qs.k.launch("qwen4_attn_qsa_gqa_merge_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+    }
+
     /// C4 배치 AR(행 r = 슬롯 `slot[r]`의 위치 `pos[r]`)의 QSA 어텐션 본체. 인덱서 투영은 `full_attn_m`이 이미 계산했다.
     /// 원시/블록 키·점수·선택·GQA는 행별 슬롯 파티션에 접근하는 `*_batch_slot_*` 커널(M=1 산술 그대로), 병합은 행 독립이라 공용.
     pub(crate) fn qsa_attn_batch(

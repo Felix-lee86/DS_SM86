@@ -193,7 +193,7 @@ pub struct ChunkPrefill<'e, 'd> {
     fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
     /// 직전 FITQ2 HC가 blk_in을 이 `sign_in`으로 스크래치에 양자화해 두었는가(0 = 없음). 소비자가 `take`한다.
     fq2_pre: Cell<u64>,
-    /// C4-P26-1: 다 읽은 청크 입력(dead scratch) L2 discard(`DS_L2_DISCARD=0` 또는 mock이면 `None`).
+    /// C4-P26-1: 다 읽은 청크 입력(dead scratch) L2 discard(옵트인 `DS_L2_DISCARD=1`일 때만, 아니면·mock이면 `None`).
     l2: Option<crate::l2_discard::L2Discard<'d>>,
 }
 

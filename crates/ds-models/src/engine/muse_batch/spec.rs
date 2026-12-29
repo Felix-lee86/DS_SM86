@@ -4,6 +4,7 @@
 //! → ③ 슬롯별 Coupled Gumbel-Max 수락(`acc_b ∈ [1, K]`) → 수락 행만 KV·드래프터 링 커밋(롤백 복사 0 B).
 //! B=1 단독 경로는 건드리지 않는다.
 use super::*;
+use ds_core::spec_row_candidates;
 use ds_cuda::muse_slots::{
     batch_spec_commit_plan, batch_spec_k, encode_batch_spec_meta, SpecSlot, BATCH_SPEC_MAX_ROWS,
 };
@@ -25,46 +26,6 @@ fn spec_graph_enabled() -> bool {
 /// `sample_gumbel_max_top_k`의 greedy 임계와 같다(`T <= 0.01` 또는 비유한 → argmax).
 fn is_greedy(t: f32) -> bool {
     !(t.is_finite() && t > 0.01)
-}
-
-/// T>0 후보 선별 상한(전체 정렬 O(V log V) 회피).
-const CAND_TOP: usize = 1024;
-
-/// T>0 행 후보와 실효 `top_p`. 분포는 전체 어휘 기준과 같게 유지한다.
-/// - `top_k > 0`: 상위 `top_k`만(top-k 후 top-p 관례).
-/// - nucleus가 상위 1024 안에서 끝나면 그 1024개 + `top_p' = top_p·Z_all/Z_top`(같은 컷 지점).
-/// - 그 외(`top_p >= 1` 등): 전체 유한 어휘.
-pub fn spec_row_candidates(logits: &[f32], temperature: f32, top_k: u32, top_p: f32) -> (Vec<(u32, f32)>, f32) {
-    let mut all: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| x.is_finite())
-        .map(|(i, &x)| (i as u32, x))
-        .collect();
-    let by_logit = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0));
-    let keep = if top_k > 0 { top_k as usize } else { CAND_TOP };
-    if all.len() <= keep {
-        return (all, top_p);
-    }
-    all.select_nth_unstable_by(keep - 1, by_logit);
-    if top_k > 0 {
-        all.truncate(keep);
-        return (all, top_p);
-    }
-    if !(top_p > 0.0 && top_p < 1.0) {
-        return (all, top_p);
-    }
-    let inv_t = 1.0 / f64::from(temperature);
-    let max_x = all[..keep].iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
-    let w = |x: f32| ((f64::from(x) - f64::from(max_x)) * inv_t).exp();
-    let z_top: f64 = all[..keep].iter().map(|c| w(c.1)).sum();
-    let z_all: f64 = z_top + all[keep..].iter().map(|c| w(c.1)).sum::<f64>();
-    let target = f64::from(top_p) * z_all;
-    if target > z_top {
-        return (all, top_p);
-    }
-    all.truncate(keep);
-    (all, (target / z_top) as f32)
 }
 
 /// 블록 바운드 커널은 `(pos+1) % 64 == 0`인 행만 갱신한다. 수락 구간 `[base, base+acc)`(acc ≤ 8 < 64)의

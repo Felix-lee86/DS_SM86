@@ -3207,7 +3207,7 @@ pub struct MuseGpuSession<'a> {
     fitq_splitws_splits: u32,
     kv_tree_descs_dev: Option<DeviceBuf<'a>>,
     kv_tree_descs_cache: Vec<KvCommitLayerDesc>,
-    /// C4-P26-1: 프리필 dead scratch L2 discard(`DS_L2_DISCARD=0` 또는 mock이면 `None`).
+    /// C4-P26-1: 프리필 dead scratch L2 discard(옵트인 `DS_L2_DISCARD=1`일 때만, 아니면·mock이면 `None`).
     l2_discard: Option<crate::l2_discard::L2Discard<'a>>,
 }
 

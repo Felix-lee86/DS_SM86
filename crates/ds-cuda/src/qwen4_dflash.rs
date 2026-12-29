@@ -15,7 +15,7 @@ use crate::driver::{CudaDriver, CudaEvent, CudaGraphExec, DeviceBuf, PinnedBuf, 
 use crate::qwen4_dflash_ref::{accept_len, DF_BLOCK, DF_FF, DF_H, DF_LAYERS, DF_MASK_ID, DF_RANK, DF_TAPS, DF_TOPK};
 use crate::qwen4_fitq_gpu::rows_wpr;
 use crate::qwen4_fitq_ref::FitqFileRef;
-use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec, VOCAB};
+use crate::qwen4_gpu_exec::{dev_alloc, kargs, zero_fill, KMod, Qwen4Exec, VOCAB};
 use crate::qwen4_weights::{GpuExact, GpuLinear, LinearKind};
 
 pub const QWEN4_DFLASH_STEM: &str = "qwen4_dflash2_sm86";
@@ -144,7 +144,15 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     use_tc: Cell<bool>,
     /// 슬랩(가중치) 바이트.
     pub weight_bytes: u64,
+    /// 슬롯별 컨텍스트 K/V 링 `(ring_k, ring_v)`(인덱스 = 슬롯, `[0]` = 기본 링). 길이 1이면 슬롯 공유(단일 슬롯·기존 동작).
+    rings: Vec<(u64, u64)>,
+    /// 현재 바인딩된 링 슬롯(= 실행기 활성 슬롯을 [`Self::follow`]로 따라간다).
+    cur: Cell<usize>,
+    /// 비활성 슬롯이 보관하는 `(ctx 그래프, draft 그래프, draft α)`(링 주소를 굽기 때문에 슬롯별).
+    parked: RefCell<Vec<SlotGraphs<'d>>>,
 }
+
+type SlotGraphs<'d> = (Option<CudaGraphExec<'d>>, Option<CudaGraphExec<'d>>, f32);
 
 fn s(e: impl ToString) -> String {
     e.to_string()
@@ -344,6 +352,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         let pin_cond_in = drv.mem_host_alloc(64).map_err(s)?;
         let pin_cond_out = drv.mem_host_alloc(32 + 7 * DF_TOPK * 4 + 7 * DF_TOPK * 8).map_err(s)?;
         let pin_ev = drv.event_create(0).map_err(s)?;
+        let rings0 = (b.ring_k, b.ring_v);
         Ok(Self {
             ex,
             drv,
@@ -372,7 +381,45 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             block_mode: Cell::new(std::env::var("Q4D_BLOCK_MODE").map_or(false, |v| v == "1")),
             use_tc: Cell::new(std::env::var("Q4D_TC").map_or(true, |v| v != "0")),
             weight_bytes: payload as u64,
+            rings: vec![rings0],
+            cur: Cell::new(0),
+            parked: RefCell::new(vec![Default::default()]),
         })
+    }
+
+    /// 슬롯 `n`개 각각에 독립 컨텍스트 링을 둔다(슬롯 1..n 링 추가 할당·0 초기화, 슬롯당 `2 × ring_bytes` = 40 MiB).
+    /// 이후 드래프터 링·그래프는 실행기 활성 슬롯([`Qwen4Exec::select_slot`])을 따라 전환된다(C4-P26-2B 슬롯 격리).
+    pub fn enable_slots(&mut self, n: usize) -> Result<(), String> {
+        let bytes = self.ring_bytes();
+        while self.rings.len() < n {
+            let rk = dev_alloc(self.drv, &mut self.keep, bytes)?;
+            let rv = dev_alloc(self.drv, &mut self.keep, bytes)?;
+            zero_fill(self.drv, &self.ex.stream, rk, bytes)?;
+            zero_fill(self.drv, &self.ex.stream, rv, bytes)?;
+            self.rings.push((rk, rv));
+        }
+        self.parked.get_mut().resize_with(self.rings.len(), Default::default);
+        self.ex.stream.synchronize().map_err(s)
+    }
+
+    /// 슬롯별 독립 링 수(1이면 슬롯 공유).
+    pub fn slot_rings(&self) -> usize {
+        self.rings.len()
+    }
+
+    /// 실행기 활성 슬롯의 링·그래프로 전환한다(같은 슬롯이거나 링이 공유면 no-op).
+    fn follow(&self) {
+        let (s, cur) = (self.ex.active_slot(), self.cur.get());
+        if s == cur || s >= self.rings.len() {
+            return;
+        }
+        let mut parked = self.parked.borrow_mut();
+        parked[cur] = (self.ctx_graph.take(), self.draft_graph.take(), self.draft_alpha.get());
+        let (c, d, a) = std::mem::take(&mut parked[s]);
+        *self.ctx_graph.borrow_mut() = c;
+        *self.draft_graph.borrow_mut() = d;
+        self.draft_alpha.set(a);
+        self.cur.set(s);
     }
 
     /// 가중치 제외 상태/스크래치 VRAM 바이트.
@@ -450,7 +497,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
 
     fn ring(&self, l: usize) -> (u64, u64) {
         let off = (l * DF_CAP * 256 * 4) as u64;
-        (self.b.ring_k + off, self.b.ring_v + off)
+        let (rk, rv) = self.rings[self.cur.get()];
+        (rk + off, rv + off)
     }
 
     /// 컨텍스트 갱신(fc → hidden_norm → 층별 K/V 링). 입력 `cstage [8][10240]`, 메타 `{ctx_pos0, k_acc}`.
@@ -672,11 +720,24 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         self.ex.stream.synchronize().map_err(s)
     }
 
+    /// 타깃 탭 버퍼 행 `row0..row0+rows` → 스테이징 행 `0..rows`(배치 Spec 슬롯 그룹의 수락 행).
+    pub fn stage_taps_rows(&self, row0: usize, rows: usize) -> Result<(), String> {
+        if rows == 0 || row0 + rows > 8 {
+            return Err(format!("탭 행 범위 오류: {row0} + {rows} > 8"));
+        }
+        let src = self.ex.taps_ptr() + (row0 * DF_TAPS * 4) as u64;
+        self.drv
+            .memcpy_dtod_async_at(self.b.cstage, src, rows * DF_TAPS * 4, &self.ex.stream)
+            .map_err(s)
+    }
+
     pub fn ctx_run(&self, use_graph: bool) -> Result<(), String> {
+        self.follow();
         self.run_graph(&self.ctx_graph, use_graph, || self.enqueue_ctx())
     }
 
     pub fn draft_run(&self, use_graph: bool) -> Result<(), String> {
+        self.follow();
         let cur_alpha = self.ex.alpha.get();
         if self.draft_alpha.get().to_bits() != cur_alpha.to_bits() {
             *self.draft_graph.borrow_mut() = None;
@@ -792,7 +853,8 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     }
 
     pub fn ring_ptrs(&self) -> (u64, u64) {
-        (self.b.ring_k, self.b.ring_v)
+        self.follow();
+        self.rings[self.cur.get()]
     }
 
     /// 프리필 청크: 스테이징 행 `rows`개(위치 `pos0..`)를 컨텍스트로 기록한다(그래프 한 번 + 동기화).
@@ -841,11 +903,13 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
 
     /// 어텐션 링 한 위치의 K(층 `l`, 위치 `pos`): `[2][128]`(링 기록 검증용).
     pub fn read_ring_k(&self, l: usize, pos: usize) -> Result<Vec<f32>, String> {
+        self.follow();
         let (rk, _) = self.ring(l);
         self.rd(rk + ((pos & (DF_CAP - 1)) * 256 * 4) as u64, 256)
     }
 
     pub fn read_ring_v(&self, l: usize, pos: usize) -> Result<Vec<f32>, String> {
+        self.follow();
         let (_, rv) = self.ring(l);
         self.rd(rv + ((pos & (DF_CAP - 1)) * 256 * 4) as u64, 256)
     }

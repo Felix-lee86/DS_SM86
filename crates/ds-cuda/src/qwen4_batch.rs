@@ -12,11 +12,15 @@ use std::time::Instant;
 
 use crate::driver::{CudaDriver, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode};
 use crate::qwen4_gpu_exec::{dev_alloc, Qwen4Exec, D, PIN_RING, PLE_DIM};
-use crate::qwen4_slots::{encode_batch_meta, BatchRow, BATCH_META_I32};
-use crate::qwen4_verify::OFF8_PLE;
+use crate::qwen4_slots::{batch_spec_rows, encode_batch_meta, BatchRow, BATCH_META_I32, QWEN4_MAX_SLOTS};
+use crate::qwen4_verify::{SpecGrp, MM, OFF8_PLE};
 
 const ROW_BYTES: usize = (D + PLE_DIM) * 4;
 const META_BYTES: usize = BATCH_META_I32 * 4;
+/// 배치 Spec 호스트 입력: `[emb MM×2048][ple MM×2048][그룹 메타 4×{pos, m, m, 0}]`.
+const SPEC_META_OFF: usize = MM * (D + PLE_DIM) * 4;
+const SPEC_META_BYTES: usize = QWEN4_MAX_SLOTS * 16;
+const SPEC_IN_BYTES: usize = SPEC_META_OFF + SPEC_META_BYTES;
 
 fn s(e: impl ToString) -> String {
     e.to_string()
@@ -67,6 +71,11 @@ pub(crate) struct BatchState<'d> {
     /// 슬롯별 입력 링 `[emb 2048 f32][ple 2048 f32]`.
     rows: Vec<PinRing<'d>>,
     meta: PinRing<'d>,
+    /// 배치 Spec 그래프: 키 `[K, slot_0, .., slot_{B-1}]`(그룹 슬롯 상태 주소·행 오프셋을 굽는다, 4슬롯 최대 11개).
+    spec_graphs: RefCell<HashMap<Vec<usize>, CudaGraphExec<'d>>>,
+    /// 배치 Spec 그룹 메타 `i32[4][4]`.
+    smeta: u64,
+    spec_in: PinRing<'d>,
 }
 
 impl<'d> BatchState<'d> {
@@ -77,11 +86,15 @@ impl<'d> BatchState<'d> {
             bmeta: dev_alloc(drv, keep, META_BYTES)?,
             rows,
             meta: PinRing::new(drv, PIN_RING, META_BYTES)?,
+            spec_graphs: RefCell::new(HashMap::new()),
+            smeta: dev_alloc(drv, keep, SPEC_META_BYTES)?,
+            spec_in: PinRing::new(drv, PIN_RING, SPEC_IN_BYTES)?,
         })
     }
 
     pub(crate) fn clear_graphs(&self) {
         self.graphs.borrow_mut().clear();
+        self.spec_graphs.borrow_mut().clear();
     }
 }
 
@@ -180,6 +193,84 @@ impl<'d> Qwen4Exec<'d> {
     /// 직전 배치 AR의 행별 로짓 `[b][VOCAB]`(KO-Gate 적용 후, 호스트 샘플링용).
     pub fn read_batch_logits(&self, b: usize) -> Result<Vec<f32>, String> {
         self.read_verify_logits(b)
+    }
+
+    /// 배치 Spec 1라운드 검증(비동기, C4-P26-2B): 그룹 b = 슬롯 `rows[b].slot`의 창 `tokens[pos..pos+k]`(루트 + 초안 k−1)을
+    /// 검증창 행 `b·k..b·k+k`로 한 번에 처리한다. Dense·MoE·HC·head는 M=B·k행 커널(가중치 1회), 상태 접근은 슬롯 그룹별
+    /// 단일 슬롯 검증 커널(GDN S 읽기 전용 + 캐시, KV·QSA·링·PLE 히스토리는 위치 인덱스 기록). DFlash2 탭은 M행 모두 기록한다.
+    /// 결과는 [`Self::read_verify_tokens`]/[`Self::read_verify_logits`](M행), 커밋은 [`Self::commit_batch_spec`].
+    pub fn step_batch_spec(&self, rows: &[BatchInput<'_>], k: usize) -> Result<(), String> {
+        let bs = self.bst.as_ref().ok_or("배치 Spec은 DS_MAX_RUNNING > 1(슬롯 2개 이상)이 필요하다")?;
+        if self.qsa.is_none() {
+            return Err(format!("배치 Spec은 QSA 활성(slot_ctx {} > 2051)이 필요하다", self.cfg.max_ctx));
+        }
+        let br: Vec<BatchRow> = rows.iter().map(|r| BatchRow { slot: r.slot, pos: r.pos }).collect();
+        let row0s = batch_spec_rows(&br, k, self.slots.n_slots, self.cfg.max_ctx)?;
+        for (i, r) in rows.iter().enumerate() {
+            if r.pos + k > r.tokens.len() {
+                return Err(format!("행 {i}: 창 {}..{} > 토큰 수 {}", r.pos, r.pos + k, r.tokens.len()));
+            }
+        }
+        let m = rows.len() * k;
+        let i = bs.spec_in.acquire()?;
+        let t0 = Instant::now();
+        {
+            let mut bufs = bs.spec_in.bufs.borrow_mut();
+            let buf = bufs[i].as_mut_slice();
+            for (r, &row0) in rows.iter().zip(&row0s) {
+                // 슬라이스 시작 = 행 row0 임베딩, PLE 행 row0 = 전역 OFF8_PLE + row0·PLE_DIM·4.
+                let ple_off = MM * D * 4 + row0 * PLE_DIM * 4 - row0 * D * 4;
+                self.fill_host_rows(r.tokens, r.pos, k, &mut buf[row0 * D * 4..SPEC_IN_BYTES], ple_off)?;
+            }
+            for (g, r) in rows.iter().enumerate() {
+                let o = SPEC_META_OFF + g * 16;
+                for (j, v) in [r.pos as i32, k as i32, k as i32, 0].iter().enumerate() {
+                    buf[o + 4 * j..o + 4 * j + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        self.host_prep_s.set(self.host_prep_s.get() + t0.elapsed().as_secs_f64());
+        {
+            let bufs = bs.spec_in.bufs.borrow();
+            let src = bufs[i].as_slice();
+            let inbuf = self.v8.inbuf_ptr();
+            self.drv.memcpy_h2d_async_at(inbuf, &src[..m * D * 4], &self.stream).map_err(s)?;
+            let po = MM * D * 4;
+            self.drv
+                .memcpy_h2d_async_at(inbuf + OFF8_PLE, &src[po..po + m * PLE_DIM * 4], &self.stream)
+                .map_err(s)?;
+            self.drv
+                .memcpy_h2d_async_at(bs.smeta, &src[SPEC_META_OFF..SPEC_IN_BYTES], &self.stream)
+                .map_err(s)?;
+        }
+        bs.spec_in.record(i, &self.stream)?;
+        let key: Vec<usize> = std::iter::once(k).chain(rows.iter().map(|r| r.slot)).collect();
+        if !bs.spec_graphs.borrow().contains_key(&key) {
+            let mut groups = Vec::with_capacity(rows.len());
+            for (g, (r, &row0)) in rows.iter().zip(&row0s).enumerate() {
+                let sp = self.slot_base.at(&self.slots, r.slot)?;
+                groups.push(SpecGrp { slot: r.slot, row0, m: k, meta: bs.smeta + (g * 16) as u64, sp });
+            }
+            self.synchronize()?;
+            *self.v8.spec_groups.borrow_mut() = groups;
+            let taps = self.v8.swap_taps_flag(true);
+            let g = self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s).and_then(|()| {
+                let r = self.enqueue_m(m, None);
+                let g = self.stream.end_capture().map_err(s);
+                r.and(g)
+            });
+            self.v8.swap_taps_flag(taps);
+            self.v8.spec_groups.borrow_mut().clear();
+            let exec = g?.instantiate(0).map_err(s)?;
+            bs.spec_graphs.borrow_mut().insert(key.clone(), exec);
+        }
+        let gr = bs.spec_graphs.borrow();
+        gr[&key].launch(&self.stream).map_err(s)
+    }
+
+    /// 캡처된 배치 Spec 그래프 수(디버그/보고용).
+    pub fn batch_spec_graph_count(&self) -> usize {
+        self.bst.as_ref().map_or(0, |b| b.spec_graphs.borrow().len())
     }
 
     /// 캡처된 배치 그래프 버킷 수(디버그/보고용).

@@ -310,9 +310,56 @@ pub fn decode_batch_meta(m: &[i32; BATCH_META_I32]) -> Vec<BatchRow> {
         .collect()
 }
 
+/// 배치 Spec(C4-P26-2B) 슬롯당 검증 행 수 K: 검증창 스크래치·GDN 캐시·단일 슬롯 검증 커널이 M ≤ 8이므로 `B×K ≤ 8`.
+/// B=2 → K=4(M=8), B=3·4 → K=2(M=6·8). B=1은 단독 경로(M=8), B>4는 미지원.
+pub const fn batch_spec_k(b: usize) -> Option<usize> {
+    match b {
+        2 => Some(4),
+        3 | 4 => Some(2),
+        _ => None,
+    }
+}
+
+/// 배치 Spec 그룹 행 배치 검증: 슬롯 중복 금지, 슬롯 범위, `pos + k ≤ slot_ctx`. 반환 = 그룹별 첫 행(`b × k`).
+pub fn batch_spec_rows(rows: &[BatchRow], k: usize, n_slots: usize, slot_ctx: usize) -> Result<Vec<usize>, String> {
+    if batch_spec_k(rows.len()) != Some(k) {
+        return Err(format!("배치 Spec B={} K={k} 미지원", rows.len()));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.slot >= n_slots {
+            return Err(format!("행 {i}: 슬롯 {} ≥ 슬롯 수 {n_slots}", r.slot));
+        }
+        if rows[..i].iter().any(|q| q.slot == r.slot) {
+            return Err(format!("행 {i}: 슬롯 {} 중복", r.slot));
+        }
+        if r.pos + k > slot_ctx {
+            return Err(format!("행 {i}: 위치 {} + K {k} > slot_ctx {slot_ctx}", r.pos));
+        }
+    }
+    Ok((0..rows.len()).map(|b| b * k).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_spec_k_fits_verify_window() {
+        assert_eq!(batch_spec_k(1), None);
+        assert_eq!(batch_spec_k(2), Some(4));
+        assert_eq!(batch_spec_k(3), Some(2));
+        assert_eq!(batch_spec_k(4), Some(2));
+        assert_eq!(batch_spec_k(5), None);
+        for b in 2..=4 {
+            assert!(b * batch_spec_k(b).unwrap() <= crate::qwen4_verify::MM);
+        }
+        let r = |slot, pos| BatchRow { slot, pos };
+        assert_eq!(batch_spec_rows(&[r(2, 10), r(0, 5)], 4, 4, 100).unwrap(), vec![0, 4]);
+        assert!(batch_spec_rows(&[r(1, 10), r(1, 5)], 4, 4, 100).is_err(), "슬롯 중복");
+        assert!(batch_spec_rows(&[r(0, 97), r(1, 5)], 4, 4, 100).is_err(), "컨텍스트 초과");
+        assert!(batch_spec_rows(&[r(0, 1), r(4, 5)], 4, 4, 100).is_err(), "슬롯 범위");
+        assert!(batch_spec_rows(&[r(0, 1), r(1, 5)], 2, 4, 100).is_err(), "B=2는 K=4");
+    }
 
     const NA: usize = 10;
     const NG: usize = 30;

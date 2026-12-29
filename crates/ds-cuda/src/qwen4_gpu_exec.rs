@@ -182,7 +182,7 @@ pub(crate) struct SlotPtrs {
 
 impl SlotPtrs {
     /// 슬롯 0 기준 주소에 슬롯 `s`의 파티션 오프셋을 더한다.
-    fn at(&self, l: &SlotLayout, s: usize) -> Result<Self, String> {
+    pub(crate) fn at(&self, l: &SlotLayout, s: usize) -> Result<Self, String> {
         let off = |b: SlotBuf, base: u64| -> Result<u64, String> {
             if base == 0 { return Ok(0); }
             Ok(base + l.range(b, s)?.0 as u64)
