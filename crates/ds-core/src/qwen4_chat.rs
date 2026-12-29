@@ -271,6 +271,14 @@ pub fn render_qwen4_chat(
         out.push_str("\n\n");
         out.push_str(&render_tools_ordered(tools, ordered)?);
     }
+    if let Some(rf) = messages.first().and_then(|m| m.response_format.as_ref()) {
+        if let Ok(Some(fmt)) = crate::json_grammar::parse_response_format(Some(rf)) {
+            if let Some(guidance) = fmt.prompt_guidance() {
+                out.push_str("\n\n");
+                out.push_str(&guidance);
+            }
+        }
+    }
     out.push_str("<|im_end|>\n");
 
     let ordered = order_messages(messages);

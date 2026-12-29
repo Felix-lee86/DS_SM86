@@ -695,6 +695,13 @@ impl Tokenizer {
         self.eos_id
     }
 
+    /// 토크나이저 어휘 테이블 크기(최대 토큰 ID + 1).
+    pub fn vocab_size(&self) -> usize {
+        self.id_to_token
+            .len()
+            .max(self.tiktoken_bytes.as_ref().map_or(0, Vec::len))
+    }
+
     /// 토큰 문자열에 해당하는 정수 ID를 찾는다.
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.vocab

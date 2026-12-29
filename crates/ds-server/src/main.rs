@@ -734,6 +734,14 @@ impl ServerInner {
         let previous_reasoning = engine.reasoning_effort();
         engine.set_reasoning_effort(reasoning);
         engine.set_qwen4_penalties(penalties.0, penalties.1);
+        let rf = messages
+            .first()
+            .and_then(|m| m.response_format.as_ref())
+            .map(|v| ds_core::parse_response_format(Some(v)))
+            .transpose()
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+            .flatten();
+        engine.set_response_format(rf);
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let result = engine.run_completion_streaming(
             messages,
@@ -747,6 +755,7 @@ impl ServerInner {
                 }
             },
         );
+        engine.set_response_format(None);
         if max_tokens.is_some() {
             engine.set_max_new_tokens(previous_max);
         }
@@ -1805,6 +1814,9 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         .and_then(Value::as_str)
         .unwrap_or(state.model_id())
         .to_string();
+    if let Err(e) = ds_core::parse_response_format(req.get("response_format")) {
+        return json_error(StatusCode::BAD_REQUEST, &e);
+    }
     let mut messages = match parse_messages_for_kind(&req, state.inner.vision_max_tokens, state.inner.model_kind) {
         Ok(m) => m,
         Err(resp) => return resp,
@@ -4215,5 +4227,27 @@ mod tests {
         assert_eq!(tok_ov_tik.encode("ab").unwrap(), vec![2]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_validates_and_accepts_response_format() {
+        let addr = spawn_server_with_state(test_state(ModelKind::Muse, true)).await;
+
+        let ok_obj = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"response_format":{"type":"json_object"}}"#;
+        let r1 = request(addr, &post_req("/v1/chat/completions", ok_obj)).await;
+        assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
+
+        let ok_schema = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"response_format":{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}"#;
+        let r2 = request(addr, &post_req("/v1/chat/completions", ok_schema)).await;
+        assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+
+        for bad in [
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"xml"}}"#,
+            r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad"}}}"#,
+            r##"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"$ref":"#/$defs/Missing"}}}}"##,
+        ] {
+            let rb = request(addr, &post_req("/v1/chat/completions", bad)).await;
+            assert!(rb.starts_with("HTTP/1.1 400"), "bad={bad} res={rb}");
+        }
     }
 }

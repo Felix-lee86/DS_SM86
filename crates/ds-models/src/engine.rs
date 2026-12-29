@@ -1082,6 +1082,12 @@ pub struct InferenceEngine {
     online_model_type: String,
     online_config_sha: String,
     online_step: u64,
+    /// 요청별 `response_format` JSON Schema 제약 설정(요청 종료 시 자동 초기화).
+    response_format: Option<ds_core::ResponseFormat>,
+    /// 토크나이저 어휘 첫 바이트 256버킷 인덱스(최초 JSON 제약 요청 시 1회 지연 생성).
+    vocab_byte_index: Option<std::sync::Arc<ds_core::VocabByteIndex>>,
+    /// Muse 디코드 루프용 활성 JSON 로짓 마스커.
+    active_json_masker: Option<ds_core::JsonLogitMasker>,
 }
 
 impl InferenceEngine {
@@ -1188,6 +1194,9 @@ impl InferenceEngine {
             online_model_type: "muse-glimmer".to_string(),
             online_config_sha: String::new(),
             online_step: 0,
+            response_format: None,
+            vocab_byte_index: None,
+            active_json_masker: None,
         })
     }
 
@@ -1228,6 +1237,57 @@ impl InferenceEngine {
     /// 다음 요청의 Reasoning 수준을 설정한다(서버가 요청 단위로 설정·복원).
     pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
         self.reasoning_effort = effort;
+    }
+
+    /// 다음 요청의 `response_format` 제약을 설정한다(요청 종료 시 자동 초기화).
+    pub fn set_response_format(&mut self, fmt: Option<ds_core::ResponseFormat>) {
+        self.response_format = fmt;
+    }
+
+    /// 요청에 JSON 제약이 설정되어 있으면 어휘 인덱스를 지연 구축하고 [`ds_core::JsonLogitMasker`]를 생성한다.
+    fn build_json_masker(
+        &mut self,
+        messages: &[ChatMessage],
+        stop_ids: &[u32],
+    ) -> Result<Option<ds_core::JsonLogitMasker>> {
+        let fmt = if let Some(ref f) = self.response_format {
+            Some(f.clone())
+        } else if let Some(raw) = messages.first().and_then(|m| m.response_format.as_ref()) {
+            ds_core::parse_response_format(Some(raw)).map_err(EngineError::InvalidConfig)?
+        } else {
+            None
+        };
+        let Some(fmt) = fmt else {
+            return Ok(None);
+        };
+        let Some(grammar) = fmt.compile_grammar().map_err(EngineError::InvalidConfig)? else {
+            return Ok(None);
+        };
+        let vocab = if let Some(ref idx) = self.vocab_byte_index {
+            idx.clone()
+        } else {
+            let built = std::sync::Arc::new(ds_core::VocabByteIndex::build(&self.tokenizer));
+            self.vocab_byte_index = Some(built.clone());
+            built
+        };
+        let activation = match self.kind {
+            ModelKind::Muse if self.template == ChatTemplate::MuseGlimmer && self.reasoning_effort.is_enabled() => {
+                ds_core::MaskActivation::PendingMuseFinal
+            }
+            ModelKind::Qwen4 if self.reasoning_effort.is_enabled() => {
+                ds_core::MaskActivation::PendingQwen4ThinkEnd
+            }
+            ModelKind::Hy41 if self.reasoning_effort.is_enabled() => {
+                ds_core::MaskActivation::PendingHy41ThinkEnd
+            }
+            _ => ds_core::MaskActivation::Immediate,
+        };
+        Ok(Some(ds_core::JsonLogitMasker::new(
+            vocab,
+            stop_ids.to_vec(),
+            &grammar,
+            activation,
+        )))
     }
 
     /// Reasoning 수준을 지정해 엔진을 구성한다(테스트·빌더용).
@@ -2279,6 +2339,7 @@ impl InferenceEngine {
 
         // 4) 디코드 루프: 스텝 창 확정 → 순차 스톱/UTF-8 필터 → 스트리밍 방출.
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        self.active_json_masker = self.build_json_masker(messages, &stop_ids)?;
         let mut output_filter = DecodeOutputFilter::new(
             stop_ids,
             self.stop_sequences.clone(),
@@ -2350,6 +2411,9 @@ impl InferenceEngine {
                     };
                     match output_filter.push_token(token, token_bytes.as_deref()) {
                         TokenFlow::Continue(piece) => {
+                            if let Some(m) = self.active_json_masker.as_mut() {
+                                m.accept_token(token, (!piece.is_empty()).then_some(piece.as_str()));
+                            }
                             decode_toks += 1;
                             gen_ids.push(token);
                             if !piece.is_empty() {
@@ -2533,6 +2597,7 @@ impl InferenceEngine {
             .map(|img| (img.rgb.clone(), img.width, img.height))
             .collect();
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        let mut json_masker = self.build_json_masker(messages, &stop_ids)?;
         // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
         // Hy41 GPU 상태(KV/토큰 히스토리)를 초기화한다.
         let engine_ptr: *mut Self = self;
@@ -2585,6 +2650,9 @@ impl InferenceEngine {
         let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
         let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
 
+        if let Some(m) = json_masker.as_ref() {
+            m.mask_logits(&mut logits);
+        }
         let mut anchor = self.sampler.sample(&mut logits);
         let decode_started = Instant::now();
         let mut batch: Vec<u32> = Vec::new();
@@ -2601,7 +2669,8 @@ impl InferenceEngine {
         {
             if !has_batch {
                 let round_started = Instant::now();
-                let use_spec = self.sampler.config.is_greedy()
+                let use_spec = json_masker.is_none()
+                    && self.sampler.config.is_greedy()
                     && self
                         .hy41_gpu
                         .as_deref()
@@ -2618,6 +2687,9 @@ impl InferenceEngine {
                         gpu.step_dfly_spec(anchor, &hidden, k, sampler)
                     } else {
                         let mut logits = gpu.step_ar(anchor).map_err(EngineError::Gpu)?;
+                        if let Some(m) = json_masker.as_ref() {
+                            m.mask_logits(&mut logits);
+                        }
                         let token = sampler.sample(&mut logits);
                         Ok((vec![token], hidden.clone()))
                     }
@@ -2647,6 +2719,9 @@ impl InferenceEngine {
                 };
                 match output_filter.push_token(token, token_bytes.as_deref()) {
                     TokenFlow::Continue(piece) => {
+                        if let Some(m) = json_masker.as_mut() {
+                            m.accept_token(token, (!piece.is_empty()).then_some(piece.as_str()));
+                        }
                         decode_toks += 1;
                         if !piece.is_empty() {
                             output.push_str(&piece);
@@ -2760,6 +2835,7 @@ impl InferenceEngine {
             )));
         }
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        let mut json_masker = self.build_json_masker(messages, &stop_ids)?;
         // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
         // Qwen4 GPU 상태(KV/GDN/PLE/QSA/드래프터)를 초기화한다.
         let engine_ptr: *mut Self = self;
@@ -2785,8 +2861,15 @@ impl InferenceEngine {
             let gpu = qwen4_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-            gpu.begin_request_with_images(&prompt_tokens, &all_images, &sampler_cfg, penalties, sampler)
-                .map_err(EngineError::Gpu)?
+            gpu.begin_request_with_images_constrained(
+                &prompt_tokens,
+                &all_images,
+                &sampler_cfg,
+                penalties,
+                sampler,
+                json_masker.as_mut(),
+            )
+            .map_err(EngineError::Gpu)?
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64().max(prefill_s);
 
@@ -2815,7 +2898,8 @@ impl InferenceEngine {
                 let gpu = qwen4_gpu
                     .as_deref_mut()
                     .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-                gpu.step_decode(sampler).map_err(EngineError::Gpu)?
+                gpu.step_decode_constrained(sampler, json_masker.as_mut())
+                    .map_err(EngineError::Gpu)?
             };
             engine_decode_secs += round_started.elapsed().as_secs_f64();
             decode_rounds += 1;
@@ -3049,6 +3133,7 @@ impl InferenceEngine {
                     online_model_type,
                     online_config_sha,
                     online_step,
+                    active_json_masker,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -3063,7 +3148,11 @@ impl InferenceEngine {
                         "Muse GPU 로짓 버퍼가 비어 있음".into(),
                     ));
                 }
-                let sample_mode = gpu_sample_mode(&sampler.config);
+                let sample_mode = if active_json_masker.is_some() {
+                    GpuSampleMode::Host
+                } else {
+                    gpu_sample_mode(&sampler.config)
+                };
                 let fast_sample = sample_mode != GpuSampleMode::Host;
                 if !fast_sample
                     && reject_non_finite_logits(
@@ -3083,6 +3172,9 @@ impl InferenceEngine {
                 } else {
                     None
                 };
+                if let Some(m) = active_json_masker.as_ref() {
+                    m.mask_logits(&mut gpu.logits_host[..sample_len]);
+                }
                 let next_token = if fast_sample {
                     match gpu.precomputed_token.take() {
                         Some(token) => token,
@@ -3128,7 +3220,8 @@ impl InferenceEngine {
                 .min(15);
                 // temp > 0은 공식 Top-K/Top-P 범위에서 GPU 샘플링+거절 검증을
                 // 사용하고, 범위 밖/DS_DEBUG_LOGITS는 호스트 단일 토큰 경로로 폴백한다.
-                let spec_active = spec_decode_enabled()
+                let spec_active = active_json_masker.is_none()
+                    && spec_decode_enabled()
                     && adaptive_spec_gate.should_speculate()
                     && gpu_spec_verify_enabled(&sampler.config)
                     && (sampler.config.is_greedy() || sample_mode == GpuSampleMode::Topkp)
@@ -4226,6 +4319,8 @@ impl InferenceEngine {
     /// DFlash2 호스트 탭 캡처 상태를 초기화한다(정상·오류·취소 공통).
     fn finish_request_cleanup(&mut self) {
         // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
+        self.response_format = None;
+        self.active_json_masker = None;
         self.invalidate_prefix_cache();
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
             gpu.end_request();
