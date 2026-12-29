@@ -1413,6 +1413,21 @@ impl InferenceEngine {
         self.qwen4_gpu.as_deref().map(Qwen4GpuRuntime::info)
     }
 
+    /// C4 다중 슬롯 스케줄러용 Qwen4 GPU 런타임 접근(미적재면 `None`).
+    pub fn qwen4_gpu_mut(&mut self) -> Option<&mut Qwen4GpuRuntime> {
+        self.qwen4_gpu.as_deref_mut()
+    }
+
+    /// 엔진 토크나이저(프롬프트 인코딩·토큰 바이트 복원 공용).
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// 채팅 템플릿 종료 토큰 ID(디코드 출력 필터용).
+    pub fn decode_stop_token_ids(&self) -> Result<Vec<u32>> {
+        Ok(self.template.stop_token_ids(&self.tokenizer)?)
+    }
+
     /// Muse FITQ(`.fitq`) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
     pub fn load_muse_fitq_weights(
         &mut self,

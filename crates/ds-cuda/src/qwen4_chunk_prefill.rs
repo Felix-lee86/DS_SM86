@@ -1493,7 +1493,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     /// C4 스케줄러용 bounded 프리필 1스텝(Basalt #4753): 슬롯 `slot`을 활성화하고 `tokens[start_pos..end]`만 처리한다
     /// (`end = min(len, start_pos + max_chunk_tokens)`). 활성 디코드가 있으면 호출자가 128~256, 유휴면 큰 값을 준다.
     /// `start_pos == 0`이면 그 슬롯을 리셋한다. 위치는 선형 전진이라 쪼개 호출해도 상태가 이어진다(Prefix 재개와 같은 경로).
-    /// head(lm_head·argmax)는 `run_head && end == len`일 때만 실행한다. 드래프터 탭은 기록하지 않는다(멀티 슬롯 계약).
+    /// head(lm_head·argmax)는 `run_head && end == len`일 때만 실행한다(`want_logits`면 마지막 로짓도 돌려준다).
+    /// `dr`을 주면 프롬프트 **전체 길이** 기준 마지막 2,056토큰의 탭으로 드래프터 컨텍스트를 채운다(단독 경로와 같은 창).
     pub fn prefill_step(
         &self,
         slot: usize,
@@ -1501,11 +1502,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         start_pos: usize,
         max_chunk_tokens: usize,
         run_head: bool,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
     ) -> Result<PrefillStep, String> {
         let (next_pos, last) = prefill_step_bounds(tokens.len(), start_pos, max_chunk_tokens)?;
         self.ex.select_slot(slot)?;
         let head = run_head && last;
-        let out = self.prefill_from(&tokens[..next_pos], start_pos, None, false, head)?;
+        let out = self.prefill_span(tokens, start_pos, next_pos, dr, want_logits && head, head)?;
         Ok(PrefillStep { next_pos, done: last, out })
     }
 
@@ -1519,10 +1522,27 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         want_logits: bool,
         run_head: bool,
     ) -> Result<PrefillOut, String> {
-        let p = tokens.len();
+        self.prefill_span(tokens, start_pos, tokens.len(), dr, want_logits, run_head)
+    }
+
+    /// `tokens[start_pos..end]`만 청크 프리필한다(드래프터 탭 창은 `tokens.len()` 기준). `end == len`이면 [`Self::prefill_from`]과 같다.
+    fn prefill_span(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        end: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        run_head: bool,
+    ) -> Result<PrefillOut, String> {
+        let p = end;
         let ex = self.ex;
-        if p == 0 || start_pos >= p || p > ex.cfg.max_ctx {
-            return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", ex.cfg.max_ctx));
+        if p == 0 || start_pos >= p || p > tokens.len() || tokens.len() > ex.cfg.max_ctx {
+            return Err(format!(
+                "프롬프트 범위 오류: start_pos {start_pos}, end {p}, len {}, max_ctx {}",
+                tokens.len(),
+                ex.cfg.max_ctx
+            ));
         }
         if start_pos == 0 {
             ex.reset()?;
@@ -1531,7 +1551,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.host_s.set(0.0);
         let t0 = Instant::now();
         self.prof_last.set(t0);
-        let drafter_from = p.saturating_sub(2048 + 8);
+        let drafter_from = tokens.len().saturating_sub(2048 + 8);
         let rem = p - start_pos;
         let nch = rem.div_ceil(self.m);
         let bufs: Vec<SendBuf> = {

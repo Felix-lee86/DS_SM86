@@ -4,6 +4,8 @@
 //! `/metrics`, 실시간 텔레메트리 SSE, CLI 설정(`--config`, `--bind`, `--model-kind`,
 //! `--lego-kv`)과 오프라인 한국어 UI를 단일 바이너리로 제공한다.
 
+mod batch_scheduler;
+
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -191,7 +193,11 @@ impl Counters {
 }
 
 struct ServerInner {
-    engine: Mutex<InferenceEngine>,
+    engine: Arc<Mutex<InferenceEngine>>,
+    /// C4: `DS_MAX_RUNNING ≥ 2` + Qwen4 GPU일 때만 존재하는 단일 GPU 스케줄러 창구(없으면 기존 단독 경로).
+    scheduler: Option<batch_scheduler::SchedHandle<batch_scheduler::Qwen4Req, CompletionStats>>,
+    /// 동시 실행 슬롯 수(1 = 기존 단독 경로).
+    max_running: usize,
     tokenizer: Tokenizer,
     counters: Counters,
     model_kind: ModelKind,
@@ -306,9 +312,29 @@ impl AppState {
         let vision_max_tokens = engine.vision_max_tokens();
         let qwen4_info = engine.qwen4_runtime_info();
         let hy41_ctx = engine.hy41_context_cap();
+        let engine = Arc::new(Mutex::new(engine));
+        let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
+        let scheduler = if want_running > 1 && model_kind == ModelKind::Qwen4 && weights_loaded {
+            match batch_scheduler::spawn_qwen4(
+                engine.clone(),
+                batch_scheduler::SchedConfig::from_env(want_running),
+                guards.request_timeout,
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("[c4] 스케줄러 시작 실패 — 단독 경로로 동작: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let max_running = scheduler.as_ref().map_or(1, |h| h.max_slots());
         Self {
             inner: Arc::new(ServerInner {
-                engine: Mutex::new(engine),
+                engine,
+                scheduler,
+                max_running,
                 tokenizer,
                 counters: Counters::default(),
                 model_kind,
@@ -332,7 +358,7 @@ impl AppState {
                 hy41_ctx,
                 ready: AtomicBool::new(false),
             }),
-            infer_sem: Arc::new(Semaphore::new(1)),
+            infer_sem: Arc::new(Semaphore::new(max_running)),
             waiting: Arc::new(AtomicUsize::new(0)),
             guards,
         }
@@ -721,6 +747,22 @@ impl ServerInner {
     where
         F: FnMut(&str) -> bool,
     {
+        if let Some(sched) = &self.scheduler {
+            // C4 다중 슬롯: 스케줄러 스레드에 제출하고 확정 조각을 그대로 콜백에 흘린다(false면 슬롯 즉시 회수).
+            let req = batch_scheduler::Qwen4Req {
+                messages: messages.to_vec(),
+                sampler,
+                max_tokens,
+                reasoning,
+                penalties,
+            };
+            let exclusive = messages.iter().any(|m| !m.images.is_empty());
+            let stats = sched
+                .run(req, exclusive, |piece| on_text(piece))
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("추론 실패: {e}")))?;
+            self.counters.record_stats(&stats);
+            return Ok(stats);
+        }
         let mut engine = self.engine.lock().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1106,6 +1148,8 @@ async fn health(State(state): State<AppState>) -> Response {
         "model": state.model_id(),
         "model_kind": state.inner.model_kind.arch_id(),
         "ctx": state.context_len(),
+        "max_running": state.inner.max_running,
+        "slot_ctx": state.context_len(),
         "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
@@ -2839,6 +2883,13 @@ async fn run_warmup(state: AppState, skip: bool) {
     let inner = state.inner.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if inner.scheduler.is_some() {
+            // C4 다중 슬롯: 워밍업도 스케줄러 경유(슬롯 상태를 단독 경로가 건드리지 않게).
+            return inner
+                .run_completion_sync(&[ChatMessage::user("hi")], Some(1), SamplerConfig::greedy(), default_reasoning_effort(), (1.0, 0.0))
+                .map(|_| ())
+                .map_err(|(_, e)| e);
+        }
         let allow_approx = inner.lego_on && inner.cfg.lego_kv_approx;
         let mut engine = inner
             .engine
@@ -3038,6 +3089,20 @@ mod tests {
         assert!(res.contains("muse-glimmer-1.5"));
         assert!(res.contains("\"cublas\":false"));
         assert!(res.contains("\"fitq_version\":1"));
+    }
+
+    #[tokio::test]
+    async fn health_exposes_default_single_slot_concurrency() {
+        // DS_MAX_RUNNING 미지정 = 1: 스케줄러 없음 + 기존 세마포어(1) 단독 경로 + /health max_running·slot_ctx 노출.
+        let addr = spawn_server().await;
+        let res = request(addr, &get_req("/health")).await;
+        assert!(res.starts_with("HTTP/1.1 200"));
+        assert!(res.contains("\"max_running\":1"), "{res}");
+        assert!(res.contains("\"slot_ctx\":"), "{res}");
+        let state = test_state(ModelKind::Muse, false);
+        assert!(state.inner.scheduler.is_none());
+        assert_eq!(state.inner.max_running, 1);
+        assert_eq!(state.infer_sem.available_permits(), 1);
     }
 
     #[tokio::test]
