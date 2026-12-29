@@ -4226,8 +4226,9 @@ impl InferenceEngine {
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
             gpu.end_request();
         }
+        // Hy41: 스트림만 비우고 KV·히스토리·재사용 체크포인트는 유지(다음 요청이 공통 접두로 재사용/초기화 판정).
         if let Some(gpu) = self.hy41_gpu.as_deref_mut() {
-            gpu.reset_session();
+            gpu.end_request();
         }
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             if let Err(err) = gpu.session.synchronize() {

@@ -1,9 +1,9 @@
-//! Hy4.1-flash 물리 12코어 CPU AVX2/FMA 전문가 엔진 — Rust FFI 래퍼 + Lock-Free 스레드풀.
+//! Hy4.1-flash 물리 코어 CPU AVX2/FMA 전문가 엔진 — Rust FFI 래퍼 + Lock-Free 스레드풀.
 //!
 //! 설계: `docs/DESIGN_HY41.md` Phase 2 (Zero-Copy FITQ 2.0 + Pinned Doorbell).
 //!
 //! - [`Hy41Avx2Tensor`]: `crates/ds-cuda/csrc/hy41_avx2.c`의 C ABI 구조체(제로카피 스트림/스케일/부호).
-//! - [`Hy41CpuExpertPool`]: 물리 코어 수(`DS_HY41_CPU_THREADS`, 기본 `min(물리코어, 12)`) 만큼의
+//! - [`Hy41CpuExpertPool`]: 물리 코어 수(`DS_HY41_CPU_THREADS`, 기본 물리 코어 수(`hy41_hw_profile`)) 만큼의
 //!   전용 워커 스레드가 **전문가 단위(barrier 0회)** 로 Cold 전문가를 처리하는 Lock-Free 풀.
 //!   세대 카운터(`AtomicU32` doorbell) + `fetch_add(1)` 작업 분배 + 전문가 인덱스 순 합산.
 //! - [`Hy41DoorbellSlot`]: GPU Pinned Doorbell 연동용 공유 슬롯 레이아웃(`seq`/`done_seq` 플래그).
@@ -26,8 +26,8 @@ pub const HY41_INTER: usize = 1536;
 pub const HY41_A8_BLOCKS: usize = 12;
 /// 배치 최대 토큰 수(AR=1 + DFly Spec `M<=16`).
 pub const HY41_MAX_M: usize = 16;
-/// 기본 최대 물리 코어 수(Phase 0 실측: HT 24보다 물리 12코어 우세).
-pub const HY41_MAX_DEFAULT_THREADS: usize = 12;
+/// 스레드 상한(명시 env·자동 모두). 기본값은 HT를 제외한 물리 코어 수다(Phase 0 실측: HT 24 < 물리 12).
+pub const HY41_MAX_THREADS: usize = 64;
 
 /// CPU 고속 포맷 Q6_0 g32(6.5 bpw, 회전 도메인 재패킹; `streams`가 고속 행 버퍼를 가리킨다).
 pub const HY41_CODE_Q6G32: u32 = 16;
@@ -586,26 +586,31 @@ impl Shared {
 /// 0→3000 µs에서 pool 30.5→27.3 ms/tok, 첫 기상 0.37→0.02 ms, 50.76→48.27 ms/tok.
 const HY41_POOL_SPIN_US_DEFAULT: u64 = 3000;
 
-/// 기본 스레드 수: `DS_HY41_CPU_THREADS` 우선, 없으면 `min(물리코어, 12)`.
+/// affinity 안 물리 코어 수(HT 형제 1개로 계산, 조회 실패 시 0).
+pub fn physical_core_count() -> usize {
+    physical_cpus().len()
+}
+
+/// 기본 스레드 수: `DS_HY41_CPU_THREADS` 우선, 없으면 물리 코어 수(하드코딩 12 상한 제거).
 pub fn default_thread_count() -> usize {
     if let Ok(raw) = std::env::var("DS_HY41_CPU_THREADS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n >= 1 {
-                return n.min(64);
+                return n.min(HY41_MAX_THREADS);
             }
         }
     }
-    let phys = Some(physical_cpus().len())
+    let phys = Some(physical_core_count())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
             thread::available_parallelism()
                 .map(|n| (n.get() / 2).max(1))
                 .unwrap_or(1)
         });
-    phys.min(HY41_MAX_DEFAULT_THREADS)
+    phys.min(HY41_MAX_THREADS)
 }
 
-/// 물리 12코어 전용 Lock-Free 전문가-단위 스레드풀 (`miss < n_threads` 시 128-블록 행-분할 자동 활성).
+/// 물리 코어 Lock-Free 전문가-단위 스레드풀 (`miss < n_threads` 시 128-블록 행-분할 자동 활성).
 pub struct Hy41CpuExpertPool<'d> {
     _pin: Option<PinnedBuf<'d>>,
     _heap: Option<Box<Hy41DoorbellSlot>>,
@@ -618,7 +623,7 @@ pub struct Hy41CpuExpertPool<'d> {
 }
 
 impl<'d> Hy41CpuExpertPool<'d> {
-    /// 기본 스레드 수(`DS_HY41_CPU_THREADS` 또는 `min(물리코어, 12)`)로 풀 생성.
+    /// 기본 스레드 수(`DS_HY41_CPU_THREADS` 또는 물리 코어 수)로 풀 생성.
     pub fn new() -> Result<Self, String> {
         Self::with_threads(default_thread_count())
     }

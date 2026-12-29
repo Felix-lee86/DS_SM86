@@ -32,6 +32,7 @@ pub mod hy41_engram;
 pub mod hy41_exec;
 pub mod hy41_dfly;
 pub mod hy41_vision;
+pub mod hy41_hw_profile;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod hy41_cpu_avx2;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -30,23 +30,17 @@ const ROWS: usize = 16;
 const PF_WIN_SMEM: u32 = 2 * 32 * 584 * 2 + 2 * 16 * 34 * 4 + 16 * 40 * 2 + 32 * 4;
 const VOCAB: usize = 120832;
 const MAX_K: usize = 64 * 256;
-/// 전문가 슬롯 예산 산정 시 kv/DFly/wide(청크) 외 지연 할당(프리필 링·cuBLAS·Graph 등) 여유
-/// 기본값(MiB). `HY41_VRAM_SAFETY_MIB`로 재정의.
-const HY41_VRAM_SAFETY_MIB_DEFAULT: usize = 576;
-/// `HY41_VRAM_BUDGET_GIB` 기본값. 실제 예산은 `free_before - reserve`로 클램프되므로
-/// 장치 VRAM 이상으로 잡아 두면 4bpw·3.05bpw 모두 env 없이 최대 슬롯을 확보한다.
+/// 시험·벤치용 VRAM 예산 기본값(GiB). 서버 런타임은 [`crate::hy41_hw_profile`]이 VRAM 총량으로 정하고,
+/// 실제 예산은 어느 쪽이든 `free_before - reserve`로 클램프된다(지연 할당 여유는 VRAM × 3/128).
 pub const HY41_DEFAULT_VRAM_BUDGET_GIB: f64 = 24.0;
-/// 모델 디렉터리 기본 히트맵 파일명(`HY41_HOT_PRELOAD` 미지정 시 자동 사용).
-pub const HY41_HEATMAP_FILE: &str = "hy41_heatmap.json";
+pub use crate::hy41_hw_profile::{HY41_HEATMAP_FILE, HY41_MAX_CTX, HY41_MIN_CTX};
 type Result<T> = std::result::Result<T, String>;
 
 /// Hot 선적재 히트맵 경로: `HY41_HOT_PRELOAD`가 지정되면 그 값(빈 값 = 끔), 미지정이면
-/// `<model_dir>/hy41_heatmap.json`이 있을 때만 사용한다(파일 없는 모델은 기존 동작 그대로).
+/// `config.json`으로 Hy4.1-flash(`dfly_logit_correction_rank == 128`)를 식별했을 때만
+/// `<model_dir>/hy41_heatmap.json`을 쓴다([`crate::hy41_hw_profile::resolve_heatmap`]).
 pub fn hy41_hot_preload_path(model_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    match std::env::var("HY41_HOT_PRELOAD") {
-        Ok(v) => Some(std::path::PathBuf::from(v.trim())).filter(|p| !p.as_os_str().is_empty()),
-        Err(_) => Some(model_dir.join(HY41_HEATMAP_FILE)).filter(|p| p.is_file()),
-    }
+    crate::hy41_hw_profile::resolve_heatmap(model_dir)
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -330,49 +324,35 @@ type Sgemm = unsafe extern "C" fn(
     *mut f32,
     i32,
 ) -> i32;
+/// FP32 GEMV/GEMM: Kernels의 단일 cuBLAS 핸들([`crate::cublas_bf16::CublasBf16`])을 공유한다(핸들·작업공간 1개).
+/// 핸들·라이브러리 수명은 소유자인 `Kernels::blas`가 보장하며 이 구조체는 파괴하지 않는다.
 struct Fp32Gemv {
-    _lib: libloading::Library,
     handle: Handle,
+    stream: Handle,
+    set_stream: unsafe extern "C" fn(Handle, Handle) -> i32,
     gemv: Sgemv,
     gemm: Sgemm,
-    destroy: unsafe extern "C" fn(Handle) -> i32,
 }
 impl Fp32Gemv {
-    fn load(st: &CudaStream<'_>) -> Result<Self> {
-        // SAFETY: cuBLAS v2 ABI. 핸들 파괴가 끝날 때까지 라이브러리를 보유한다.
+    fn shared(blas: &crate::cublas_bf16::CublasBf16, st: &CudaStream<'_>) -> Result<Self> {
+        // SAFETY: cuBLAS v2 ABI 심볼 타입과 일치하며, 포인터는 `blas`(Kernels 소유)보다 오래 쓰지 않는다.
         unsafe {
-            let lib = crate::cublas_bf16::cublas_library_candidates()
-                .into_iter()
-                .find_map(|p| libloading::Library::new(p).ok())
-                .ok_or("Hy41 cuBLAS 누락")?;
-            let create = lib
-                .get::<unsafe extern "C" fn(*mut Handle) -> i32>(b"cublasCreate_v2")
-                .map_err(err)?;
-            let set = lib
-                .get::<unsafe extern "C" fn(Handle, Handle) -> i32>(b"cublasSetStream_v2")
-                .map_err(err)?;
-            let destroy = *lib.get(b"cublasDestroy_v2").map_err(err)?;
-            let gemv = *lib.get(b"cublasSgemv_v2").map_err(err)?;
-            let gemm = *lib.get(b"cublasSgemm_v2").map_err(err)?;
-            let mut handle = std::ptr::null_mut();
-            if create(&mut handle) != 0 {
-                return Err("cuBLAS 초기화 실패".into());
-            }
-            let status = set(handle, st.handle());
-            let obj = Self {
-                _lib: lib,
-                handle,
-                gemv,
-                gemm,
-                destroy,
-            };
-            if status != 0 {
-                return Err(format!("cuBLAS 스트림 오류 {status}"));
-            }
-            Ok(obj)
+            Ok(Self {
+                handle: blas.raw_handle(),
+                stream: st.handle(),
+                set_stream: blas.shared_symbol("cublasSetStream_v2").map_err(err)?,
+                gemv: blas.shared_symbol("cublasSgemv_v2").map_err(err)?,
+                gemm: blas.shared_symbol("cublasSgemm_v2").map_err(err)?,
+            })
         }
     }
     fn apply(&self, w: u64, x: u64, y: u64, m: usize, n: usize, k: usize) -> Result<()> {
+        // 공유 핸들은 BF16 GEMM 호출이 스트림을 바꿀 수 있어 호출마다 실행기 스트림으로 맞춘다(호스트 전용 호출).
+        // SAFETY: 살아 있는 공유 핸들과 실행기 스트림.
+        let ss = unsafe { (self.set_stream)(self.handle, self.stream) };
+        if ss != 0 {
+            return Err(format!("cuBLAS 스트림 오류 {ss}"));
+        }
         if m == 1 {
             // SAFETY: [N,K] 행렬을 열 우선 [K,N]의 전치로 읽는다. 각 행의 길이는 호출부에서 검증한다.
             let s = unsafe {
@@ -423,13 +403,6 @@ impl Fp32Gemv {
         }
     }
 }
-impl Drop for Fp32Gemv {
-    fn drop(&mut self) {
-        unsafe {
-            (self.destroy)(self.handle);
-        }
-    }
-}
 
 fn module<'d>(driver: &'d CudaDriver, stem: &str) -> Result<CudaModule<'d>> {
     let image = embedded_cubin(stem).ok_or_else(|| format!("{stem} 내장 cubin 누락"))?;
@@ -447,8 +420,10 @@ struct Kernels<'d> {
     bf: CudaModule<'d>,
     /// `dflash2`: `dflash_f32_to_bf16_kernel`(프리필 exact BF16 cuBLAS 입력 캐스트).
     cast: CudaModule<'d>,
-    /// 프리필(`M > 16`) exact BF16 투영용 cuBLAS BF16×BF16→FP32 Tensor Core GEMM(로드 실패 시 GEMV 폴백).
-    cb: Option<crate::cublas_bf16::CublasBf16>,
+    /// 단일 cuBLAS 핸들(필수): 프리필(`M > 16`) exact BF16×BF16→FP32 TC GEMM과 FP32 GEMV/GEMM이 공유한다.
+    blas: crate::cublas_bf16::CublasBf16,
+    /// 프리필 BF16 TC GEMM 사용(`HY41_PF_CUBLAS`, 기본 켬, `0`이면 행 독립 GEMV).
+    cb_on: bool,
     fp: Fp32Gemv,
     fit: Fitq2Kernels<'d>,
     /// `fitq2_prefill_sm86` Tensor Core 대배치 GEMM(`M > 16` 프리필 전용).
@@ -462,6 +437,8 @@ struct Kernels<'d> {
     splitk_counters: DeviceBuf<'d>,
     /// 융합 m16 상주 슬롯(SM 수 × 3, `__launch_bounds__(256, 3)`). 0이면 웨이브 규칙 끔.
     m16_slots: u32,
+    /// split-K 목표 CTA(`HY41_SPLITK_CTAS` 우선, 없으면 ⌊SM×5/3⌋, `0`이면 split-K 끔).
+    splitk_ctas: u32,
 }
 /// 융합 m16 분할 S가 상주 슬롯을 넘겨 꼬리 웨이브를 만들면 타일 수를 목표로 넘겨 S=1로 낮춘다.
 /// 예: N=16384(128타일)은 S=2 → 256 CTA > 246 슬롯 → 10 CTA가 2번째 웨이브에서 혼자 돈다.
@@ -495,7 +472,6 @@ fn pf_dense_b2() -> bool {
 const SPLITK_WS_BYTES: usize = 16 << 20;
 /// 융합 m16 `S>=2` 카운터 타일 수(`N/128` 상한, 1 KiB).
 const SPLITK_COUNTER_TILES: usize = 256;
-/// split-K 목표 CTA 수(RTX 3090 82 SM, Muse와 동일 기본 136). `HY41_SPLITK_CTAS`로 A/B, `0`이면 split-K 끔.
 fn hy41_cuda_graph_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -508,21 +484,6 @@ const GRAPH_MAX_M: usize = 8;
 const fn graph_idx(layer: usize, m: usize, defer: bool) -> usize {
     (layer * GRAPH_MAX_M + m - 1) * 2 + defer as usize
 }
-fn splitk_target_ctas() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("HY41_SPLITK_CTAS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(136)
-    })
-}
-/// 진단 A/B(`HY41_PLAIN8_MMA=1`): M=2..16 plain8을 GEMV 대신 Tensor Core 융합 m16 MMA로 보낸다.
-/// M=1(GEMV)과 합산 순서가 달라져 AR==Spec 비트 동일이 깨지므로 기본은 끔(측정 전용).
-fn plain8_mma_ab() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("HY41_PLAIN8_MMA").is_ok_and(|v| v.trim() == "1"))
-}
 /// plain8 GEMV K 분할 수: 워프(4행) 수 ≥ 2048이 되도록 하되 청크당 128-K 블록 2개 이상.
 fn plain8_splits(n: usize, k: usize) -> usize {
     8192usize.div_ceil(n).clamp(1, (k / 256).max(1))
@@ -534,14 +495,18 @@ impl<'d> Kernels<'d> {
         let a = d.mem_alloc(len).map_err(err)?;
         let splitk_ws = d.mem_alloc(SPLITK_WS_BYTES).map_err(err)?;
         let splitk_counters = upload(d, &st, &[0u8; SPLITK_COUNTER_TILES * 4])?;
+        let sm = d.device(0).and_then(|dev| d.device_sm_count(dev)).unwrap_or(0);
+        let blas = crate::cublas_bf16::CublasBf16::load().map_err(|e| format!("Hy41 cuBLAS 누락: {e}"))?;
+        let fp = Fp32Gemv::shared(&blas, &st)?;
         Ok(Self {
             mla: module(d, Hy41IhcPre.artifact_stem())?,
             idx: module(d, Hy41IdxPoolKey.artifact_stem())?,
             moe: module(d, Hy41MoeFinish.artifact_stem())?,
             bf: module(d, crate::qwen4_fitq_gpu::QWEN4_CUBIN_STEM)?,
             cast: module(d, "dflash2")?,
-            cb: hy41_pf_cublas().then(|| crate::cublas_bf16::CublasBf16::load().ok()).flatten(),
-            fp: Fp32Gemv::load(&st)?,
+            blas,
+            cb_on: hy41_pf_cublas(),
+            fp,
             fit: Fitq2Kernels::load(d)?,
             pf: Fitq2PrefillKernels::load(d)?,
             st,
@@ -550,8 +515,13 @@ impl<'d> Kernels<'d> {
             a,
             splitk_ws,
             splitk_counters,
-            m16_slots: d.device(0).and_then(|dev| d.device_sm_count(dev)).map_or(0, |sm| sm * 3),
+            m16_slots: sm * 3,
+            splitk_ctas: if sm > 0 { crate::hy41_hw_profile::resolve_splitk(sm) } else { 136 },
         })
+    }
+    /// 프리필 BF16 TC GEMM용 공유 cuBLAS(비활성이면 None).
+    fn cb(&self) -> Option<&crate::cublas_bf16::CublasBf16> {
+        self.cb_on.then_some(&self.blas)
     }
     fn launch(
         &self,
@@ -720,7 +690,7 @@ impl<'d> Kernels<'d> {
         k: usize,
         scratch: u64,
     ) -> Result<()> {
-        let Some(cb) = self.cb.as_ref().filter(|_| {
+        let Some(cb) = self.cb().filter(|_| {
             m > ROWS && 2 * k <= MAX_K && k % 8 == 0 && matches!(dtype, Hy41ExactDtype::Bf16)
         }) else {
             return self.exact(w, dtype, x, y, m, n, k);
@@ -777,13 +747,13 @@ impl<'d> Kernels<'d> {
                 if b.rot_out == 1 && matches!(w, Hy41Linear::Plain8 { .. }) {
                     return self.fit.plain8_lmhead_m16(&self.st, b, a, s, y, m, 1., 0.);
                 }
-                if b.code_id == FQ2_CODE_PLAIN8 && splitk_target_ctas() > 0 && !(m > 1 && plain8_mma_ab()) {
+                if b.code_id == FQ2_CODE_PLAIN8 && self.splitk_ctas > 0 {
                     return self.plain8_gemv(b, None, a, s, u, y, m);
                 }
                 // 디코드 저-N 투영(N/128 = 12~24 CTA)의 SM 미점유를 split-K로 제거한다.
                 // 융합 m16(W%4==0)과 m16_splitk/gemv_splitk는 M=1과 M=2..16이 같은 S를 써 AR==Spec 비트 동일.
                 let (ws, wl) = (self.splitk_ws.as_raw(), self.splitk_ws.len());
-                let ctas = m16_wave_ctas(b.n, splitk_target_ctas(), self.m16_slots);
+                let ctas = m16_wave_ctas(b.n, self.splitk_ctas, self.m16_slots);
                 if ctas > 0 {
                     let cnt = self.splitk_counters.as_raw();
                     let tiles = SPLITK_COUNTER_TILES as u32;
@@ -1227,11 +1197,19 @@ pub struct Hy41Exec<'w, 'd> {
     g_l0_mlp: Vec<Option<CudaGraphExec<'d>>>,
     g_head: Vec<Option<CudaGraphExec<'d>>>,
     wide: Option<Wide<'d>>,
+    /// 멀티턴 프리픽스 재사용용 SWA 링 VRAM 스냅샷 `[SWA층][512][576]` FP32(층 순서 = [`Self::swa_slot`]).
+    ring_snap: Option<DeviceBuf<'d>>,
+    /// 진행 중 프리필에서 링을 스냅샷할 위치(512 배수). 층마다 그 위치 타일·그룹 직전에 복사한다.
+    snap_at: Option<usize>,
+    /// 이번 프리필에서 스냅샷을 마친 SWA 층 수(전 층 완료일 때만 체크포인트로 확정).
+    snap_done: usize,
 }
+/// SWA 링 1층 바이트(512행 × 576열 FP32).
+const RING_BYTES: usize = 512 * 576 * 4;
 impl<'w, 'd> Hy41Exec<'w, 'd> {
     pub fn new(driver: &'d CudaDriver, w: &'w Hy41CoreWeights<'d>, cap: usize) -> Result<Self> {
-        if !(1..=1048576).contains(&cap) {
-            return Err(format!("Hy41 컨텍스트 범위 오류 {cap}"));
+        if !(1..=HY41_MAX_CTX).contains(&cap) {
+            return Err(format!("Hy41 컨텍스트 범위 오류 {cap} (상한 {HY41_MAX_CTX})"));
         }
         let k = Kernels::new(driver)?;
         let buf = |width| driver.mem_alloc(ROWS * width * 4).map_err(err);
@@ -1287,7 +1265,68 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             g_l0_mlp: (0..GRAPH_MAX_M).map(|_| None).collect(),
             g_head: (0..GRAPH_MAX_M).map(|_| None).collect(),
             wide: None,
+            ring_snap: None,
+            snap_at: None,
+            snap_done: 0,
         })
+    }
+    /// SWA 층의 스냅샷 슬롯(DSA 층은 None).
+    fn swa_slot(&self, layer: usize) -> Option<usize> {
+        let l = self.w.layers.get(layer)?;
+        (!l.is_dsa).then(|| self.w.layers[..layer].iter().filter(|l| !l.is_dsa).count())
+    }
+    /// SWA 층 수(스냅샷 슬롯 수).
+    pub(crate) fn swa_layer_count(&self) -> usize {
+        self.w.layers.iter().filter(|l| !l.is_dsa).count()
+    }
+    /// 링 스냅샷 VRAM 바이트(SWA 층 × 1.18 MB).
+    pub(crate) fn ring_snapshot_bytes(&self) -> usize {
+        self.swa_layer_count() * RING_BYTES
+    }
+    /// 링 스냅샷 버퍼를 할당한다(실행기 생성 시 예약분 안에서 1회).
+    pub(crate) fn alloc_ring_snapshot(&mut self) -> Result<()> {
+        if self.ring_snap.is_none() {
+            self.ring_snap = Some(self.driver.mem_alloc(self.ring_snapshot_bytes()).map_err(err)?);
+        }
+        Ok(())
+    }
+    /// `start == snap_at`인 SWA 층의 링(위치 `start-512..start`)을 스냅샷 슬롯에 복사한다.
+    /// 링 기록 전(어텐션 블록 진입 직후)에만 호출한다. 검증창(defer)은 대상이 아니다.
+    fn snap_ring_at(&mut self, layer: usize, start: usize) -> Result<()> {
+        if self.snap_at != Some(start) {
+            return Ok(());
+        }
+        let (Some(slot), Some(snap), Some(c)) =
+            (self.swa_slot(layer), self.ring_snap.as_ref(), self.cache[layer].as_ref())
+        else {
+            return Ok(());
+        };
+        self.driver
+            .memcpy_dtod_async_at(snap.as_raw() + (slot * RING_BYTES) as u64, c.kv.as_raw(), RING_BYTES, &self.k.st)
+            .map_err(err)?;
+        self.snap_done += 1;
+        Ok(())
+    }
+    /// 스냅샷을 모든 SWA 층 링에 되돌린다(같은 스트림 순서로 다음 프리필보다 먼저 완료).
+    fn restore_rings(&self) -> Result<()> {
+        let snap = self.ring_snap.as_ref().ok_or("Hy41 링 스냅샷 미할당")?;
+        for layer in 0..self.cache.len() {
+            if let (Some(slot), Some(c)) = (self.swa_slot(layer), self.cache[layer].as_ref()) {
+                self.driver
+                    .memcpy_dtod_async_at(c.kv.as_raw(), snap.as_raw() + (slot * RING_BYTES) as u64, RING_BYTES, &self.k.st)
+                    .map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+    /// 모든 층 KV 끝을 `pos`로 되돌린다. DSA KV·인덱서 풀 키는 절대 위치라 `pos` 이전이 그대로 유효하고,
+    /// `pos % 4 == 0`이면 풀 꼬리(value/gate 이월 행)도 필요 없다. DFly sel 스냅샷은 다음 프리필이 갱신한다.
+    fn rewind(&mut self, pos: usize) {
+        for c in self.cache.iter_mut().flatten() {
+            c.end = pos;
+        }
+        self.m = 0;
+        self.dfly_sel_span.set(Default::default());
     }
     fn sync_pos_cur(&mut self, start: usize, m: usize) -> Result<u64> {
         if self.last_pos_cur != Some((start, m)) {
@@ -1694,6 +1733,9 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 int8,
             )?);
         }
+        if !defer {
+            self.snap_ring_at(layer_idx, start)?;
+        }
         if defer && !l.is_dsa {
             let need_stage = self.cache[layer_idx]
                 .as_ref()
@@ -2076,6 +2118,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 int8,
             )?);
         }
+        self.snap_ring_at(layer_idx, start)?;
         let wd = self.wide.as_ref().ok_or("Hy41 대배치 버퍼 미할당")?;
         if m > wd.rows {
             return Err(format!("Hy41 대배치 행 초과 {m} > {}", wd.rows));
@@ -2261,7 +2304,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                     )
                 }
             };
-            if let Some(cb) = k.cb.as_ref().filter(|_| hy41_pf_attn_tc() && c.kv_b_bf16 && matches!(mode, 0 | 3)) {
+            if let Some(cb) = k.cb().filter(|_| hy41_pf_attn_tc() && c.kv_b_bf16 && matches!(mode, 0 | 3)) {
                 #[cfg(test)]
                 let reference = if std::env::var_os("HY41_PF_ATTN_COMPARE").is_some() && matches!(start, 0 | 1792 | 2048 | 7936) {
                     original()?;
@@ -2517,7 +2560,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         n: usize,
     ) -> Result<()> {
         let (x, gate, up) = (self.x.as_raw(), self.gate.as_raw(), self.out.as_raw());
-        if m == 1 && n % 128 == 0 && splitk_target_ctas() > 0 {
+        if m == 1 && n % 128 == 0 && self.k.splitk_ctas > 0 {
             if let (Hy41Linear::Plain8 { binding: a, .. }, Hy41Linear::Plain8 { binding: b, .. }) = (g, u) {
                 if a.sign_in == b.sign_in && a.rot_in == b.rot_in
                     && [a, b].iter().all(|p| {
@@ -2776,12 +2819,34 @@ fn decode_route(raw: &[u8], m: usize, layer: usize) -> Result<MoeRoute> {
     })
 }
 
-/// `HY41_PREFILL_CHUNK`(기본 512, 16..=8192, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
+/// `HY41_PREFILL_CHUNK`(16..=8192, 16 배수 내림): 대배치 프리필 청크. 16이면 기존 경로.
+/// 미지정 기본값은 [`crate::hy41_hw_profile`] 권장값(20 GiB 이상 8192, 미만 4096, 프로필 없으면 512).
 pub fn hy41_prefill_chunk() -> usize {
+    hy41_prefill_chunk_with(crate::hy41_hw_profile::default_prefill_chunk())
+}
+
+/// 프롬프트 `n`토큰 프리필의 재사용 체크포인트: 프리필 청크 경계(`g` 배수) 중 `n`보다 작은 마지막 위치
+/// `⌊(n-1)/g⌋·g`(0이면 없음). 경계에서만 재개해야 재개 구간의 청크 구성(MoE 전문가 묶음·CPU/GPU 분류·
+/// 합산 순서)이 초기화 후 전량 프리필과 같아 출력이 비트 동일하다(S36 실측: 512 정렬은 cos 0.9971).
+/// `n`보다 항상 작아 같은 프롬프트를 다시 보내도 최소 1토큰을 프리필해 로짓을 얻는다.
+pub fn reuse_checkpoint_for(n: usize, g: usize) -> Option<usize> {
+    let g = g.max(1);
+    Some(n.saturating_sub(1) / g * g).filter(|&c| c > 0)
+}
+
+/// 재개 위치 판정: 체크포인트 `c`가 있고 `c < 새 프롬프트 길이`이며 히스토리와 새 프롬프트가 `c`까지
+/// 같으면 `c`, 아니면 None(초기화 후 전량 프리필).
+pub fn reuse_resume_point(ckpt: Option<usize>, history: &[u32], prompt: &[u32]) -> Option<usize> {
+    let c = ckpt?;
+    (c > 0 && c < prompt.len() && c <= history.len() && history[..c] == prompt[..c]).then_some(c)
+}
+
+/// [`hy41_prefill_chunk`]의 env 우선 규칙을 `default`에 적용한다.
+pub fn hy41_prefill_chunk_with(default: usize) -> usize {
     std::env::var("HY41_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(512)
+        .unwrap_or(default)
         .clamp(ROWS, 8192)
         / ROWS
         * ROWS
@@ -2841,6 +2906,10 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     /// `M<=GRAPH_MAX_M` MoE 고정 구간 CUDA Graph 캐시(route / shared는 [`graph_idx`] 색인, combine은 층별 `(M, 출력 주소)`).
     g_moe_route: Vec<Option<(u32, u64, CudaGraphExec<'d>)>>,
     g_combine: Vec<Vec<(usize, u64, CudaGraphExec<'d>)>>,
+    /// 멀티턴 프리픽스 재사용(`HY41_PREFIX_REUSE`, 기본 켬, `0`이면 매 요청 초기화).
+    prefix_reuse: bool,
+    /// 직전 프리필이 확정한 재사용 체크포인트(512 배수 위치, SWA 링 VRAM 스냅샷과 짝).
+    reuse_ckpt: Option<usize>,
 }
 
 /// `HY41_KV_DTYPE` 파싱: 기본 `int8`(DSA `kv_mode=0`), `fp32`(`kv_mode=3`) 폴백. 그 외 값은 오류.
@@ -2878,6 +2947,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         vram_budget_bytes: usize,
         threshold: u32,
     ) -> Result<Self> {
+        // 하드웨어 프로필(1회 탐지·배너): 스레드·split-K·여유·프리필 청크 기본값의 단일 출처.
+        let hw = crate::hy41_hw_profile::init(driver, model_dir);
         let pack = Fitq2Pack::open_matching(model_dir, |m| hy41_shards(m, true)).map_err(err)?;
         eprintln!("[hy41] 코어 {:?}, 전문가·DFly 포함 {:?}, 코어 VRAM {} B",
             w.pack().opened_shards(), pack.opened_shards(), w.total_vram_bytes());
@@ -2979,11 +3050,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let dfly_arena_bytes = crate::hy41_dfly::dfly_arena_bytes_for_env(&pack)?;
         let dfly_reserve = dfly_arena_bytes.saturating_add(64 * 1024 * 1024);
         let (free_before, _) = driver.mem_get_info().map_err(err)?;
-        // 로드 후 지연 할당(프리필 버퍼·cuBLAS 작업공간·CUDA Graph·wide) 여유(`HY41_VRAM_SAFETY_MIB`).
-        let safety_mib = std::env::var("HY41_VRAM_SAFETY_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(HY41_VRAM_SAFETY_MIB_DEFAULT);
+        // 로드 후 지연 할당(프리필 버퍼·cuBLAS 작업공간·CUDA Graph·wide) 여유: `HY41_VRAM_SAFETY_MIB`
+        // 우선, 없으면 VRAM × 3/128(24 GiB → 576 MiB, 프로필과 같은 규칙).
+        let safety_mib = crate::hy41_hw_profile::resolve_safety_mib(hw.hw.vram_total);
         // `HY41_EXACT_TIERS`(기본 8, 0=구 3단 코덱 티어): 실측 크기 분포 DP 티어로 패딩 낭비 회수.
         let exact_tiers = std::env::var("HY41_EXACT_TIERS")
             .ok()
@@ -3008,10 +3077,14 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         };
         // 지연 할당(wide·프리필 상태·PCIe 링)은 실제 필요량을 전부 예약하고, 그 위에 안전
         // 여유를 더해 프리필 후에도 free ≥ safety_mib를 유지한다(청크 8K에서도 OOM 방지).
+        // 멀티턴 프리픽스 재사용의 SWA 링 스냅샷(30층 × 1.18 MB = 33.75 MiB, 호스트 RAM 0 B)도 먼저 예약한다.
+        let prefix_reuse = !std::env::var("HY41_PREFIX_REUSE").is_ok_and(|v| v.trim() == "0");
+        let snap_reserve = if prefix_reuse { exec.ring_snapshot_bytes() } else { 0 };
         let reserve = kv_bytes
             .saturating_add(dfly_reserve)
             .saturating_add(wide_reserve)
             .saturating_add(pf_reserve)
+            .saturating_add(snap_reserve)
             .saturating_add(safety_mib << 20);
         let safe_budget = (free_before as usize).saturating_sub(reserve);
         let vram_budget_bytes = vram_budget_bytes.min(safe_budget);
@@ -3053,7 +3126,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let dfly = crate::hy41_dfly::Hy41Dfly::new(driver, &pack, exec.stream())?;
         let dfly_load_s = t_dfly.elapsed().as_secs_f64();
         let t_kv = Instant::now();
-        exec.prewarm_kv_caches(12)?;
+        exec.prewarm_kv_caches(crate::hy41_cpu_avx2::default_thread_count())?;
+        if prefix_reuse {
+            exec.alloc_ring_snapshot()?;
+        }
         let kv_init_s = t_kv.elapsed().as_secs_f64();
         let engram = crate::hy41_engram::Hy41EngramRuntime::try_new(
             driver,
@@ -3118,6 +3194,8 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             expert_memo: vec![None; HY41_NUM_LAYERS * HY41_NUM_EXPERTS],
             g_moe_route: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
             g_combine: (0..HY41_NUM_LAYERS).map(|_| Vec::new()).collect(),
+            prefix_reuse,
+            reuse_ckpt: None,
         };
         executor.preload_hot();
         // 선행 H2D 후보 순서: 층별 히트맵 빈도 내림차순, 이어서 나머지 ID 오름차순(층마다 512개 전부).
@@ -3490,6 +3568,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
 
     /// DSA KV 저장 형식 이름(`int8` 또는 `fp32`).
+    /// cuBLAS 단일 핸들의 프리필 BF16 TC GEMM 활성 여부(핸들 자체는 기동 필수).
+    pub fn cublas_available(&self) -> bool {
+        self.exec.k.cb_on
+    }
     pub fn kv_dtype_name(&self) -> &'static str {
         if self.exec.kv_int8 {
             "int8"
@@ -3572,12 +3654,68 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.cap
     }
     /// 새 요청 시작 시 KV·토큰 히스토리만 초기화한다(GPU Hot-LRU 전문가 캐시는 유지).
+    /// 멀티턴 재사용 체크포인트도 함께 버린다.
     pub fn reset_session(&mut self) {
         self.dump_routing_heatmap();
         self.exec.reset_session();
         self.pos = 0;
         self.token_history.clear();
         self.pending_verify_tokens.clear();
+        self.reuse_ckpt = None;
+    }
+    /// 재사용 체크포인트를 버린다(오류·비전 요청 등 상태를 신뢰할 수 없을 때).
+    pub fn invalidate_reuse(&mut self) {
+        self.reuse_ckpt = None;
+    }
+    /// 확정된 재사용 체크포인트 위치(없으면 None).
+    pub fn reuse_checkpoint(&self) -> Option<usize> {
+        self.reuse_ckpt
+    }
+
+    /// 재사용 체크포인트 간격: 대배치 프리필이면 실제 프리필 청크(`big`), 16행 경로(Tier 2 등)면 512.
+    fn reuse_granularity(&self) -> usize {
+        let big = hy41_prefill_chunk().min(self.pf_chunk);
+        if big > ROWS && self.cache.tier2().is_none() { big } else { 512 }
+    }
+    /// 멀티턴 프리픽스 재사용 프리필(추가 RAM 0 B, VRAM 내 KV 유지).
+    ///
+    /// SWA 링(512)은 직전 512토큰 KV만 들고 있어, 링이 덮인 뒤 임의 위치 `p-512`부터 다시 프리필해도 그
+    /// 512토큰의 창(그 앞 512토큰)이 없어 복원되지 않는다. 그래서 프롬프트 프리필 중 마지막 청크 경계
+    /// `c = ⌊(N-1)/g⌋·g`(`g` = 프리필 청크)의 링을 VRAM에 스냅샷해 두고, 다음 요청이 히스토리와 `c`까지 같으면
+    /// 링을 되돌리고 DSA KV·인덱서 풀(절대 위치, `c/4` 풀)·`end`·`pos`·히스토리를 `c`로 자른 뒤 `c`부터만
+    /// 프리필한다. `c`가 청크 경계라 재개 구간의 청크·타일·16행 그룹 구성이 초기화 후 전량 프리필과 같고,
+    /// 직전 생성 토큰(디코드 경로 KV)은 모두 다시 프리필된다. Engram·DFly sel은 히스토리와 재개 프리필이
+    /// 그대로 복원한다. 반환: `(logits, hidden, 재사용 토큰 수)`.
+    pub fn prefill_reuse(&mut self, prompt: &[u32]) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        if prompt.is_empty() {
+            return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+        }
+        let keep = reuse_resume_point(self.reuse_ckpt, &self.token_history, prompt);
+        match keep {
+            Some(c) => {
+                self.exec.restore_rings()?;
+                self.exec.rewind(c);
+                self.pos = c;
+                self.token_history.truncate(c);
+                self.pending_verify_tokens.clear();
+            }
+            None => self.reset_session(),
+        }
+        self.reuse_ckpt = None;
+        let c_new = reuse_checkpoint_for(prompt.len(), self.reuse_granularity())
+            .filter(|_| self.prefix_reuse && self.exec.ring_snap.is_some());
+        if let Some(c) = c_new {
+            self.exec.snap_at = Some(c);
+            self.exec.snap_done = 0;
+        }
+        let start = self.pos;
+        let r = self.forward_prefill_chunked(&prompt[start..]);
+        self.exec.snap_at = None;
+        let (logits, hidden) = r?;
+        if c_new.is_some() && self.exec.snap_done == self.exec.swa_layer_count() {
+            self.reuse_ckpt = c_new;
+        }
+        Ok((logits, hidden, keep.unwrap_or(0)))
     }
     /// 임의 길이 프롬프트를 16토큰 청크로 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
     pub fn forward_prefill_chunked(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -3616,8 +3754,9 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             }
         }
         // 예약(pf_reserve)보다 큰 청크는 지연 할당이 안전 여유를 잠식하므로 생성 시 청크로 상한한다.
+        // 경로 선택은 전체 길이(pos + len) 기준: 재개 프리필도 새 프리필과 같은 경로를 탄다.
         let big = hy41_prefill_chunk().min(self.pf_chunk);
-        if big > ROWS && token_ids.len() > ROWS && self.cache.tier2().is_none() {
+        if big > ROWS && self.pos + token_ids.len() > ROWS && self.cache.tier2().is_none() {
             let r = self.prefill_superchunks(token_ids, vision_spans, big);
             // 선행 장치 버퍼는 프리필 동안만 보유한다(디코드 VRAM 여유 원복, 오류 경로 포함).
             let rel = self.cache.release_prefetch();
@@ -3653,6 +3792,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         Ok((last_logits, last_hidden))
     }
     /// 대배치 프리필: `big` 토큰 청크마다 [`Self::forward_superchunk`]. 반환은 마지막 청크 결과.
+    /// 재개 프리필은 `big` 배수 위치에서만 시작하므로([`Hy41E2eExecutor::prefill_reuse`]) 청크 경계가 새 프리필과 같다.
     fn prefill_superchunks(
         &mut self,
         token_ids: &[u32],
@@ -3763,7 +3903,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             _ => Vec::new(),
         };
         let (mut t_a, mut t_moe, mut t_c) = (0f64, 0f64, 0f64);
-        let legacy_moe = std::env::var("HY41_PF_LEGACY_MOE").is_ok_and(|v| v == "1");
         for (g, &(o, m)) in spans.iter().enumerate() {
             let ov: Vec<(usize, &[f32])> = overrides
                 .iter()
@@ -3855,7 +3994,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                     self.pf_move(g, m, &[0], true)?;
                 }
             }
-            if moe && !legacy_moe {
+            if moe {
                 // 어텐션·라우터가 GPU에서 도는 동안(호스트 대기·PCIe 유휴) 이 층 비상주 전문가를 선행 H2D한다.
                 let pack = &self.pack;
                 let table = self.index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
@@ -3886,50 +4025,6 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
                 continue;
             }
             let t1 = Instant::now();
-            if std::env::var("HY41_PF_LEGACY_MOE").is_ok_and(|v| v == "1") {
-                // 진단: 층 우선 순서는 유지하고 MoE만 기존 그룹별 경로(run_device)로 실행.
-                for (g, &(_, m)) in spans.iter().enumerate() {
-                    self.pf_move(g, m, &[0, 1, 2], false)?;
-                    self.exec.m = m;
-                    let src = self.pf.as_ref().ok_or("프리필 상태 미할당")?.a8.as_raw()
-                        + (g * a8_len) as u64;
-                    self.driver
-                        .memcpy_dtod_async_at(self.a8_scratch.as_raw(), src, a8_len, self.exec.stream())
-                        .map_err(err)?;
-                    self.exec.stream().synchronize().map_err(err)?;
-                    let r = &routes[g];
-                    let batch = RoutedBatch {
-                        layer: layer as u16,
-                        ids: &r.ids,
-                        weights: &r.weights,
-                        x: &r.x,
-                        scales: &r.scales,
-                        sums: &r.sums,
-                        residual: None,
-                    };
-                    let pack = &self.pack;
-                    let table = self.index.layer(layer).ok_or("Hy41 전문가 테이블 누락")?;
-                    let resolve = |id: usize| -> Result<Expert<'_>> {
-                        let r = table.resolve(pack, id)?;
-                        let gate_up = Projection::try_from(r.gate_up)?;
-                        let down = Projection::try_from(r.down)?;
-                        Ok(Expert { gate_up, down })
-                    };
-                    let out = self
-                        .cache
-                        .run_device_a8(
-                            &batch,
-                            resolve,
-                            route_a8(self.a8_scratch.as_raw(), m),
-                            self.exec.stream(),
-                        )?
-                        .as_raw();
-                    self.moe_combine(layer, m, out)?;
-                    self.pf_move(g, m, &[0], true)?;
-                }
-                t_moe += t1.elapsed().as_secs_f64();
-                continue;
-            }
             let y = {
                 let pf = self.pf.as_ref().ok_or("프리필 상태 미할당")?;
                 let base = pf.a8.as_raw();
@@ -4632,6 +4727,30 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn prefix_reuse_checkpoint_and_resume_rules() {
+        assert_eq!(reuse_checkpoint_for(0, 8192), None);
+        assert_eq!(reuse_checkpoint_for(8192, 8192), None, "8192토큰은 체크포인트 0 → 재사용 없음");
+        assert_eq!(reuse_checkpoint_for(8193, 8192), Some(8192));
+        assert_eq!(reuse_checkpoint_for(32768, 8192), Some(24576), "같은 프롬프트 재전송도 1토큰 이상 프리필");
+        assert_eq!(reuse_checkpoint_for(32769, 8192), Some(32768));
+        assert_eq!(reuse_checkpoint_for(16384, 512), Some(15872), "16행 경로 간격 512");
+        assert_eq!(reuse_checkpoint_for(100, 0), Some(99), "간격 0 방어");
+        let hist: Vec<u32> = (0..2000).collect();
+        let mut p2: Vec<u32> = (0..1500).collect();
+        p2.extend([7, 7, 7]);
+        assert_eq!(reuse_resume_point(Some(1024), &hist, &p2), Some(1024));
+        assert_eq!(reuse_resume_point(None, &hist, &p2), None);
+        assert_eq!(reuse_resume_point(Some(1024), &hist, &p2[..1024]), None, "c == 프롬프트 길이");
+        let mut div = p2.clone();
+        div[1023] = 9;
+        assert_eq!(reuse_resume_point(Some(1024), &hist, &div), None, "c 이전 불일치");
+        div[1023] = 1023;
+        div[1024] = 9;
+        assert_eq!(reuse_resume_point(Some(1024), &hist, &div), Some(1024), "c 이후 불일치는 재프리필 구간");
+        assert_eq!(reuse_resume_point(Some(1024), &hist[..1000], &p2), None, "히스토리 부족");
+    }
+
+    #[test]
     fn rows_and_shapes() {
         assert!(check_rows(0).is_err());
         for m in 1..=16 {
@@ -4915,8 +5034,8 @@ mod tests {
                     .map(|r| metrics(&a[r * n..(r + 1) * n], &b[r * n..(r + 1) * n]).0)
                     .fold(1f64, f64::min);
                 let (cos, maxd) = metrics(&a, &b);
-                eprintln!("HY41_PF_CUBLAS m={m} n={n} k={kd} cos={cos:.8} row_min={worst:.8} max_abs={maxd:.5} cublas={}", k.cb.is_some());
-                assert!(k.cb.is_some(), "cuBLAS 미로드");
+                eprintln!("HY41_PF_CUBLAS m={m} n={n} k={kd} cos={cos:.8} row_min={worst:.8} max_abs={maxd:.5} cublas={}", k.cb().is_some());
+                assert!(k.cb().is_some(), "cuBLAS 미로드");
                 assert!(worst >= 0.99999, "cos {worst} < 0.99999");
             }
         }
@@ -6322,21 +6441,12 @@ dump('l2',sub(h,2,True))
         // 구 경로 자체가 실행마다 상태(승격·분배) 의존으로 변동(구↔구 cos 0.92~0.999) → Top-1 일치를 게이트로, cos는 보고.
         gate1 = ta == tb;
         if std::env::var("HY41_PF_CONTROL").is_ok_and(|v| v == "1") {
-            // 대조군: 구 경로 반복(상태 의존 변동) / 층 우선+기존 MoE(오케스트레이션 분리).
+            // 대조군: 구 경로 반복(상태 의존 변동).
             set("16");
             e2e.reset_session();
             let (old2, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
             let (c, _) = metrics(&old, &old2);
             eprintln!("HY41_PF_CTRL old_vs_old cos={c:.6} top1={}", argmax(&old2));
-            set("512");
-            std::env::set_var("HY41_PF_LEGACY_MOE", "1");
-            e2e.reset_session();
-            let (lm, _) = e2e.forward_prefill_chunked(&ids[..par_n])?;
-            std::env::remove_var("HY41_PF_LEGACY_MOE");
-            let (c, _) = metrics(&old, &lm);
-            eprintln!("HY41_PF_CTRL old_vs_layermajor_legacymoe cos={c:.6} top1={}", argmax(&lm));
-            let (c, _) = metrics(&lm, &new);
-            eprintln!("HY41_PF_CTRL layermajor_legacymoe_vs_new cos={c:.6}");
         }
 
         // ② 64토큰 대배치 vs 토큰별 M=1×64.
@@ -6422,6 +6532,138 @@ dump('l2',sub(h,2,True))
         if !(gate1 && gate2) {
             return Err(format!("프리필 정합 게이트 실패: gate1={gate1} gate2={gate2}"));
         }
+        Ok(())
+    }
+
+    /// 탐욕 `n`토큰(첫 토큰은 프리필 로짓에서) AR 생성.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn greedy(e: &mut Hy41E2eExecutor<'_, '_>, first: &[f32], n: usize) -> Result<Vec<u32>> {
+        let mut next = argmax_row(first, 0);
+        let mut out = vec![next];
+        while out.len() < n {
+            let l = e.forward_tokens(&[next])?;
+            next = argmax_row(&l, 0);
+            out.push(next);
+        }
+        Ok(out)
+    }
+
+    /// [H4-S36] 멀티턴 프리픽스 재사용 E2E(실모델·GPU0 단독): 1턴(`HY41_REUSE_CTX`, 기본 32768토큰) 프리필 +
+    /// 16토큰 생성 뒤 2턴(1턴 + `HY41_REUSE_ADD`, 기본 128토큰)을 ① 재사용 ② 초기화 전량 프리필 ③ 전량 재실행
+    /// (대조군)으로 비교한다. 승격·PCW·bus 승격 끔, δ=0, 디코드 미스 전부 CPU(bus 0: 미스의 bus/CPU 분배 순서가
+    /// 세션 누적 빈도에 의존하고 CPU·GPU 산술은 비트 동일하지 않으므로)로 엔진 자체 결정론을 확보한다.
+    /// 판정: 재사용 위치(청크 경계)·`pos`·히스토리·층별 `end`·새 체크포인트 일치, 로짓 비트 동일(①=②, ②=③),
+    /// 탐욕 `HY41_REUSE_GEN`(기본 32)토큰 완전 일치, 갈라진 프롬프트는 재사용 0.
+    /// 코퍼스: `HY41_REUSE_CORPUS` 또는 `HY41_LONGCTX_CORPUS`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "실모델 Hy41·GPU0 단독 필요(멀티턴 프리픽스 재사용 E2E)"]
+    fn hy41_prefix_reuse_e2e() -> Result<()> {
+        let root = std::env::var("HY41_MODEL_DIR")
+            .unwrap_or_else(|_| "/projects/models/fitq2/Hy4.1-flash-FITQ2-3.05bpw".into());
+        let dir = Path::new(&root);
+        let num = |k: &str, d: usize| -> usize { std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d) };
+        let (ctx, add, gen) = (num("HY41_REUSE_CTX", 32768), num("HY41_REUSE_ADD", 128), num("HY41_REUSE_GEN", 32));
+        for (k, v) in [
+            ("HY41_CACHE_BIAS", "0"),
+            ("HY41_PREFILL_CACHE_BIAS", "0"),
+            ("HY41_PCW", "0"),
+            ("HY41_BUS_PROMOTE_K", "0"),
+            ("HY41_PROMOTE_DURING_DECODE", "0"),
+            ("HY41_BUS_SHARE", "0"),
+        ] {
+            if std::env::var(k).is_err() {
+                std::env::set_var(k, v);
+            }
+        }
+        let tok = ds_core::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| format!("토크나이저 로드 실패: {e}"))?;
+        let corpus = std::env::var("HY41_REUSE_CORPUS")
+            .or_else(|_| std::env::var("HY41_LONGCTX_CORPUS"))
+            .map_err(|_| "HY41_REUSE_CORPUS/HY41_LONGCTX_CORPUS 미지정".to_string())?;
+        let text = std::fs::read_to_string(&corpus).map_err(|e| format!("코퍼스 읽기 실패: {e}"))?;
+        let ids = tok.encode(&text).map_err(|e| format!("encode 실패: {e}"))?;
+        if ids.len() < ctx + add + 600 {
+            return Err(format!("코퍼스 토큰 부족 {} < {}", ids.len(), ctx + add + 600));
+        }
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let cu = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(cu).map_err(err)?;
+        let w = Hy41CoreWeights::load_core_only(dir, &driver, cu)?;
+        let budget = (HY41_DEFAULT_VRAM_BUDGET_GIB * 1073741824.0) as usize;
+        let cap = ctx + add + gen + 640;
+        let mut e = Hy41E2eExecutor::new(&driver, &w, dir, cap, budget, u32::MAX)?;
+        if let Some(p) = crate::hy41_hw_profile::get() {
+            eprintln!("REUSE_BANNER {}", p.banner);
+        }
+        eprintln!("REUSE_LOAD cap={cap} slots={} resident={} snap_mib={:.2}", e.slot_capacity(), e.resident_experts(),
+            e.exec.ring_snapshot_bytes() as f64 / 1048576.0);
+        let (p1, p2) = (&ids[..ctx], &ids[..ctx + add]);
+        e.reset_session();
+        let t = Instant::now();
+        let (l1, _, r1) = e.prefill_reuse(p1)?;
+        let turn1 = t.elapsed().as_secs_f64();
+        let g = e.reuse_granularity();
+        let c1 = reuse_checkpoint_for(ctx, g).ok_or("1턴 체크포인트 없음")?;
+        assert_eq!(r1, 0, "첫 요청은 재사용 없음");
+        assert_eq!(e.reuse_checkpoint(), Some(c1), "1턴 링 스냅샷 체크포인트");
+        // 어시스턴트 응답 16토큰(디코드 경로가 링·DSA KV를 c1 이후로 덮어씀).
+        let _ = greedy(&mut e, &l1, 17)?;
+        assert_eq!(e.pos, ctx + 16);
+        // ① 재사용.
+        let t = Instant::now();
+        let (lr, _, reused) = e.prefill_reuse(p2)?;
+        let ttft_r = t.elapsed().as_secs_f64();
+        assert_eq!(reused, c1, "재사용 위치");
+        assert_eq!(e.pos, p2.len());
+        assert_eq!(e.token_history.as_slice(), p2, "토큰 히스토리");
+        assert!(e.exec.cache.iter().flatten().all(|c| c.end == p2.len()), "층별 end");
+        assert_eq!(e.reuse_checkpoint(), reuse_checkpoint_for(p2.len(), g), "2턴 체크포인트 갱신");
+        let gen_r = greedy(&mut e, &lr, gen)?;
+        // ② 초기화 전량 프리필.
+        e.reset_session();
+        let t = Instant::now();
+        let (lf, _, r0) = e.prefill_reuse(p2)?;
+        let ttft_f = t.elapsed().as_secs_f64();
+        assert_eq!(r0, 0);
+        let gen_f = greedy(&mut e, &lf, gen)?;
+        // ③ 대조군: 전량 프리필 재실행(엔진 자체 결정론 바닥).
+        e.reset_session();
+        let (lf2, _, _) = e.prefill_reuse(p2)?;
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let (cos_rf, max_rf) = metrics(&lr, &lf);
+        let (cos_ff, max_ff) = metrics(&lf2, &lf);
+        let same = gen_r.iter().zip(&gen_f).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "REUSE_E2E ctx={ctx} add={add} g={g} ckpt={c1} reused={reused} recompute={} turn1_s={turn1:.3} ttft_full_s={ttft_f:.3} ttft_reuse_s={ttft_r:.3} speedup={:.1}x",
+            p2.len() - reused,
+            ttft_f / ttft_r.max(1e-9)
+        );
+        eprintln!(
+            "REUSE_LOGITS reuse_vs_full cos={cos_rf:.10} max_abs={max_rf:.3e} bit_diff={}/{} top1={}/{} | full_vs_full cos={cos_ff:.10} max_abs={max_ff:.3e} bit_diff={}/{}",
+            bits(&lr, &lf),
+            lr.len(),
+            argmax_row(&lr, 0),
+            argmax_row(&lf, 0),
+            bits(&lf2, &lf),
+            lf.len()
+        );
+        eprintln!(
+            "REUSE_GEN same={same}/{gen} reuse={:?} full={:?}",
+            tok.decode(&gen_r, false).unwrap_or_default(),
+            tok.decode(&gen_f, false).unwrap_or_default()
+        );
+        // 갈라진 프롬프트(히스토리와 접두 불일치)는 초기화 후 전량 프리필.
+        let (_, _, r3) = e.prefill_reuse(&ids[ctx + add..ctx + add + 600])?;
+        eprintln!("REUSE_DIVERGE reused={r3} ckpt={:?}", e.reuse_checkpoint());
+        drop(e);
+        drop(w);
+        driver.primary_ctx_release(0).map_err(err)?;
+        assert_eq!(r3, 0, "갈라진 프롬프트 재사용 금지");
+        assert_eq!(bits(&lf2, &lf), 0, "전량 프리필 결정론(동결 상태)");
+        assert_eq!(bits(&lr, &lf), 0, "재사용 로짓 비트 불일치 cos={cos_rf}");
+        assert_eq!(same, gen, "재사용·전량 프리필 탐욕 생성 불일치");
         Ok(())
     }
 }

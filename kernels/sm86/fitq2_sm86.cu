@@ -2248,14 +2248,3 @@ extern "C" __global__ void __launch_bounds__(256, 4) fitq2_q4_moe_small_kernel(
         y[o] = v.y*rs0; y[o+8] = v.w*rs1;
     }
 }
-
-extern "C" __global__ void fitq2_q4_moe_inverse_kernel(
-    float* y, const uint64_t* table, const u32* ids, u32 N, u32 E) {
-    u32 start = blockIdx.x*128;
-    u32 route = blockIdx.y;
-    u32 e = ids[route];
-    if (e >= E) return;
-    const u32* signs = reinterpret_cast<const u32*>(table[2*E + e]);
-    y += size_t(route)*N;
-    fq2::inverse(y+start, y, signs, start);
-}

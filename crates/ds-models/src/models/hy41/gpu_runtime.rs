@@ -21,18 +21,11 @@ mod linux_impl {
     use ds_cuda::hy41_vision::{preprocess_rgb, Hy41VisionEncoder};
     use ds_cuda::hy41_weights::{Hy41CoreWeights, HY41_HIDDEN_SIZE};
 
-    /// 기본 컨텍스트 상한(24GB VRAM에서 KV 여유 충분).
-    pub const HY41_DEFAULT_CTX: usize = 8192;
-    /// 컨텍스트 상한 최소값.
-    pub const HY41_MIN_CTX: usize = 128;
-    /// 컨텍스트 상한 최대값(DSA KV INT8 기본: 256K에서 KV 1.83 GiB, FP32 대비 -4.96 GiB).
-    pub const HY41_MAX_CTX: usize = 262_144;
+    // 컨텍스트 상한·VRAM 예산은 `ds_cuda::hy41_hw_profile` 단일 출처(명시 env 우선, 없으면 VRAM 기반).
     /// 기본 투기 드래프트 토큰 수.
     pub const HY41_DEFAULT_DFLY_K: usize = 4;
     /// DFly2.1 최대 드래프트 토큰 수.
     const HY41_MAX_DFLY_K: usize = 7;
-    // 기본 VRAM 예산(GiB): ds-cuda 단일 상수(클램프는 Hy41E2eExecutor::new).
-    use ds_cuda::hy41_exec::HY41_DEFAULT_VRAM_BUDGET_GIB;
     /// 승격 최소 관측 횟수.
     const HY41_PROMOTE_THRESHOLD: u32 = 2;
     const VOCAB: usize = 120_832;
@@ -64,15 +57,6 @@ mod linux_impl {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|v| v.clamp(min, max))
             .unwrap_or(default)
-    }
-
-    fn env_gib_bytes(name: &str, default_gib: f64) -> usize {
-        let gib = std::env::var(name)
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(default_gib);
-        (gib * 1024.0 * 1024.0 * 1024.0) as usize
     }
 
     fn argmax_row(logits: &[f32], row: usize) -> Result<u32, String> {
@@ -131,13 +115,15 @@ mod linux_impl {
                 .map_err(|e| format!("CUDA 컨텍스트 설정 실패: {e}"))?;
             let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
             let cx_addr = cx as usize;
+            // 하드웨어 프로필(1회 탐지·배너): ctx·VRAM 예산의 단일 진실원천.
+            let hw = ds_cuda::hy41_hw_profile::init(drv, &dir);
             let t0 = Instant::now();
             let weights: &'static Hy41CoreWeights<'static> = Box::leak(Box::new(
                 Hy41CoreWeights::load_core_only(&dir, drv, cx)
                     .map_err(|e| format!("Hy41 코어 가중치 적재 실패: {e}"))?,
             ));
-            let ctx = env_usize_clamped("HY41_CTX", HY41_DEFAULT_CTX, HY41_MIN_CTX, HY41_MAX_CTX);
-            let budget = env_gib_bytes("HY41_VRAM_BUDGET_GIB", HY41_DEFAULT_VRAM_BUDGET_GIB);
+            let ctx = hw.effective.ctx;
+            let budget = (hw.effective.vram_budget_gib * 1024.0 * 1024.0 * 1024.0) as usize;
             let dfly_floor = ds_cuda::hy41_dfly::dfly_floor_from_env();
             let dfly_k = if dfly_floor > 0.0 {
                 ds_cuda::hy41_dfly::dfly_max_k_from_env()
@@ -235,15 +221,24 @@ mod linux_impl {
             self.dfly_k
         }
 
-        /// cuBLAS 사용 여부(Hy41 경로는 cuBLAS를 사용하지 않는다).
+        /// cuBLAS 실제 상태: Hy41은 FP32 GEMV/GEMM·프리필 BF16 TC GEMM이 1핸들을 공유하며 핸들 없이는
+        /// 기동하지 않는다. BF16 TC GEMM(`HY41_PF_CUBLAS`, 기본 켬)이 활성이면 true.
         pub fn cublas_available(&self) -> bool {
-            false
+            self.exec.cublas_available()
         }
 
-        /// KV/토큰 히스토리 세션 초기화(GPU Hot-LRU 전문가 캐시는 유지).
+        /// KV/토큰 히스토리·멀티턴 재사용 체크포인트 전체 초기화(GPU Hot-LRU 전문가 캐시는 유지).
         pub fn reset_session(&mut self) {
             let _ = self.bind_ctx();
             self.exec.reset_session();
+        }
+
+        /// 요청 종료: 스트림만 비우고 KV·히스토리·재사용 체크포인트는 다음 요청을 위해 유지한다.
+        /// 다음 `begin_request`가 공통 접두를 판정해 재사용하거나 초기화한다.
+        pub fn end_request(&mut self) {
+            if self.bind_ctx().is_ok() && self.exec.stream().synchronize().is_err() {
+                self.exec.invalidate_reuse();
+            }
         }
 
         /// 비전 인코더 인덱스 적재 여부(VRAM 0 B).
@@ -251,16 +246,25 @@ mod linux_impl {
             self.vision.is_some()
         }
 
-        /// 프롬프트를 리셋·프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
+        /// 프롬프트를 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다. 직전 요청의
+        /// 재사용 체크포인트까지 접두가 같으면 그 KV를 VRAM에서 그대로 쓰고 나머지만 프리필한다.
         pub fn begin_request(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
             self.bind_ctx()?;
             if prompt_ids.is_empty() {
                 return Err("Hy41 빈 프롬프트는 프리필 불가".into());
             }
-            self.exec.reset_session();
-            self.exec
-                .forward_prefill_chunked(prompt_ids)
-                .map_err(|e| format!("Hy41 프리필 실패: {e}"))
+            match self.exec.prefill_reuse(prompt_ids) {
+                Ok((logits, hidden, reused)) => {
+                    if reused > 0 {
+                        eprintln!("[hy41] 프리픽스 재사용 {reused}/{} 토큰(재프리필 {})", prompt_ids.len(), prompt_ids.len() - reused);
+                    }
+                    Ok((logits, hidden))
+                }
+                Err(e) => {
+                    self.exec.reset_session();
+                    Err(format!("Hy41 프리필 실패: {e}"))
+                }
+            }
         }
 
         /// 이미지 포함 요청을 처리한다. `rgb_images`가 비어 있으면 `begin_request`와 동일하다.
@@ -332,14 +336,30 @@ mod linux_impl {
         /// AR 1토큰 전파 후 `logits[VOCAB]`를 반환한다.
         pub fn step_ar(&mut self, token: u32) -> Result<Vec<f32>, String> {
             self.bind_ctx()?;
-            self.exec
-                .forward_tokens(&[token])
-                .map_err(|e| format!("Hy41 AR 스텝 실패: {e}"))
+            let r = self.exec.forward_tokens(&[token]);
+            if r.is_err() {
+                self.exec.invalidate_reuse();
+            }
+            r.map_err(|e| format!("Hy41 AR 스텝 실패: {e}"))
         }
 
         /// 탐욕+Spec이면 DFly2.1 드래프트·검증·커밋을 수행하고,
-        /// 그 외에는 AR 1스텝으로 안전하게 폴백한다.
+        /// 그 외에는 AR 1스텝으로 안전하게 폴백한다. 실패하면 재사용 체크포인트를 버린다.
         pub fn step_dfly_spec(
+            &mut self,
+            anchor: u32,
+            hidden: &[f32],
+            k: usize,
+            sampler: &mut CoreSampler,
+        ) -> Result<(Vec<u32>, Vec<f32>), String> {
+            let r = self.step_dfly_spec_inner(anchor, hidden, k, sampler);
+            if r.is_err() {
+                self.exec.invalidate_reuse();
+            }
+            r
+        }
+
+        fn step_dfly_spec_inner(
             &mut self,
             anchor: u32,
             hidden: &[f32],
@@ -454,6 +474,8 @@ mod stub_impl {
         }
 
         pub fn reset_session(&mut self) {}
+
+        pub fn end_request(&mut self) {}
 
         pub fn vision_loaded(&self) -> bool {
             false

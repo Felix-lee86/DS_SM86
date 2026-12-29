@@ -856,6 +856,8 @@ pub struct Hy41ExpertCache<'d> {
     threshold: u32,
     counts: HashMap<Key, u32>,
     /// 진단 전용 `HY41_SKIP_CPU_MISS=1`: 미스 전문가를 CPU로 보내지 않고 버린다(VRAM-Only 실측).
+    /// 출력 품질을 깨므로 시험 바이너리(`cfg(test)`)에서만 존재한다(운영 오설정 원천 차단).
+    #[cfg(test)]
     skip_cpu_miss: bool,
     /// 3-Way PCIe Scratch(`HY41_PCIE_3WAY`, 기본 1): 장치 슬롯 S개 + 동일 크기 Pinned 스테이징.
     /// 층마다 라우터 D2H 동기화가 직전 층 GPU 작업 완료를 보장하므로 1뱅크로 충분하다
@@ -866,9 +868,6 @@ pub struct Hy41ExpertCache<'d> {
     /// 동적 PCIe 분배율(`HY41_BUS_SHARE`=auto(기본, 시작 0.40) 또는 고정값 0..=0.85).
     bus_share: f32,
     bus_auto: bool,
-    /// Spec 검증창(M>=4) LRU 보호(`HY41_PROTECT_LRU=1`, 기본 0). 실측(K=4, δ=0.02): 보호 시 승격
-    /// 852→283회, Hit 46.8→40.9%, 라운드당 검증 269→300 ms로 역효과라 기본 비활성.
-    protect_lru: bool,
     /// 디코드 중 승격/LRU 교체 활성 여부(`HY41_PROMOTE_DURING_DECODE=0`으로 정적 Hot 집합 고정).
     promote_during_decode: bool,
     /// Scratch H2D 완료(copy_st) / Scratch 소비 완료(st) / 승격 교체 보호(st) 이벤트.
@@ -892,10 +891,6 @@ pub struct Hy41ExpertCache<'d> {
     /// (`HY41_BUS_PROMOTE_MIN`), 기본 4 / 2. 이미 Scratch에 올라온 전문가라 추가 PCIe 0 B.
     bus_promote_k: usize,
     bus_promote_min: u32,
-    /// 승격 후보를 항상 bus(Scratch)에 태운다(`HY41_PROMO_BUS=1` opt-in). S24 실측: 기본 bus auto에선
-    /// 분배율이 후보를 이미 태워 이득 0(AR5 PB on 32.2/33.5 vs off 34.3/33.5 t/s, Hit 동일)이고
-    /// fetch_late만 +34%라 기본은 끔. 고정 bus 분배율(예 0.2)에서만 pool −5%.
-    promo_bus: bool,
     /// 대배치 프리필 전용 버퍼(최초 `run_prefill_layer`에서 지연 할당).
     pf: Option<PrefillBufs<'d>>,
     /// 프리필 선행 H2D 버퍼(최초 `prefetch_layer`에서 지연 할당).
@@ -1036,6 +1031,7 @@ impl<'d> Hy41ExpertCache<'d> {
             pending: None,
             threshold,
             counts: HashMap::new(),
+            #[cfg(test)]
             skip_cpu_miss: std::env::var("HY41_SKIP_CPU_MISS").is_ok_and(|v| v == "1"),
             scratch: if three_way {
                 Some(mem(scratch_slots * max_len)?)
@@ -1050,7 +1046,6 @@ impl<'d> Hy41ExpertCache<'d> {
             scratch_slots,
             bus_share: fixed_share.unwrap_or(0.40),
             bus_auto: fixed_share.is_none(),
-            protect_lru: std::env::var("HY41_PROTECT_LRU").is_ok_and(|v| v == "1"),
             promote_during_decode: !std::env::var("HY41_PROMOTE_DURING_DECODE")
                 .is_ok_and(|v| v.trim() == "0"),
             fetch_ev: d.event_create(0x2).map_err(err)?,
@@ -1077,7 +1072,6 @@ impl<'d> Hy41ExpertCache<'d> {
             pcw_k,
             bus_promote_k,
             bus_promote_min,
-            promo_bus: std::env::var("HY41_PROMO_BUS").is_ok_and(|v| v.trim() == "1"),
             pf: None,
             pre: None,
             tab_ev: d.event_create(0x2).map_err(err)?,
@@ -1186,6 +1180,18 @@ impl<'d> Hy41ExpertCache<'d> {
     }
 
     /// 비동기 copy_st에서 진행 중인 직전 승격 H2D를 확정해 LRU 인덱스에 공개한다.
+    /// VRAM-Only 진단(`HY41_SKIP_CPU_MISS=1`, 시험 바이너리 전용). 운영 빌드에서는 항상 false.
+    #[inline]
+    fn skips_cpu_miss(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.skip_cpu_miss
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
     pub fn flush_promotions(&mut self) -> Result<()> {
         if let Some(p) = self.pending.take() {
             self.copy_st.synchronize().map_err(err)?;
@@ -1488,7 +1494,7 @@ impl<'d> Hy41ExpertCache<'d> {
             if let Some(slot) = self.lookup_slot(key, uses) {
                 active.push(slot, &w[..m]);
                 self.stats.hits += 1;
-            } else if self.skip_cpu_miss {
+            } else if self.skips_cpu_miss() {
                 self.stats.misses += 1;
             } else {
                 let t_res = Instant::now();
@@ -1539,17 +1545,14 @@ impl<'d> Hy41ExpertCache<'d> {
             .map(|x| self.fast.as_ref().is_some_and(|f| f.contains((b.layer, x.id))))
             .collect();
 
-        // 승격 후보 1개: 높은 빈도 우선, 동률 시 낮은 ID(결정론적). Spec 검증창(M>=4)은
-        // LRU 보호: 빈 슬롯이 있을 때만 승격해 burst 미스가 따뜻한 슬롯을 밀어내지 않게 한다.
-        let lru_ok = !(self.protect_lru && m >= 4);
+        // 승격 후보 1개: 높은 빈도 우선, 동률 시 낮은 ID(결정론적). (검증창 LRU 보호는 S10 실측 역효과
+        // — Hit 46.8→40.9%, 검증 269→300 ms — 로 제거했다.)
         let mut promo = if self.promote_during_decode {
             misses
                 .iter()
                 .enumerate()
                 .filter(|(_, x)| {
-                    x.cnt >= self.threshold
-                        && x.bytes <= self.max_slot_len
-                        && (lru_ok || self.has_free_slot_for(x.ex))
+                    x.cnt >= self.threshold && x.bytes <= self.max_slot_len
                 })
                 .min_by(|(_, a), (_, b)| b.cnt.cmp(&a.cnt).then_with(|| a.id.cmp(&b.id)))
                 .map(|(i, _)| i)
@@ -1589,10 +1592,8 @@ impl<'d> Hy41ExpertCache<'d> {
         let mut on_bus = vec![false; misses.len()];
         let mut bus_idx: Vec<usize> = Vec::new();
         if self.scratch.is_some() {
-            // 승격 후보는 어차피 PCIe로 같은 바이트를 올리므로 bus에 태워 GPU가 계산하고 D2D로 승격한다
-            // (`HY41_PROMO_BUS=1` opt-in: CPU 계산 + 별도 H2D 업로드 이중 지불 제거).
-            let floor = usize::from(self.promo_bus && promo.is_some());
-            let want = adaptive_bus_count(misses.len(), self.bus_share).max(floor).min(self.scratch_slots);
+            // (승격 후보 강제 bus 탑승 opt-in은 S24 실측 이득 0·fetch_late +34%로 제거했다.)
+            let want = adaptive_bus_count(misses.len(), self.bus_share).min(self.scratch_slots);
             let mut order: Vec<usize> = (0..misses.len()).collect();
             order.sort_by(|&i, &j| {
                 let (a, b) = (&misses[i], &misses[j]);

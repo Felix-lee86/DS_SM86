@@ -42,6 +42,9 @@ const STAGE: &str = "phase-1-server-wire";
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 4;
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 180;
+/// Hy41 롱컨텍스트 프리필 하한 처리량(tok/s): S35B PM981 128K 정식 벤치 2K 구간 최저 432.6 t/s 내림.
+/// 기본 타임아웃 = 디코드 몫 180 s + cap/400 s(128K → 508 s).
+const HY41_PREFILL_FLOOR_TPS: usize = 400;
 const DEFAULT_MAX_BODY_MIB: usize = 32;
 
 /// P0 안전장치 설정(환경변수 오버레이, 모두 요청당/전역 상한).
@@ -76,6 +79,30 @@ fn env_positive_usize(name: &str, default: usize) -> usize {
 }
 
 impl GuardConfig {
+    /// 엔진 런타임 컨텍스트 상한(`cap`, Hy41)을 단일 진실원천으로 프롬프트 가드·타임아웃에 전파한다.
+    /// 명시 env가 우선하되 프롬프트 상한은 cap을 넘지 못한다(가드 통과 후 엔진 InvalidConfig 불일치 제거).
+    fn from_env_with_cap(cap: Option<usize>) -> Self {
+        Self::from_env().clamp_to_cap(
+            cap,
+            std::env::var("DS_MAX_PROMPT_TOKENS").is_ok(),
+            std::env::var("DS_REQUEST_TIMEOUT_SECS").is_ok(),
+        )
+    }
+
+    /// `cap` 전파 규칙(순수 함수): 프롬프트 상한 = 명시값과 cap 중 작은 값(미지정이면 cap),
+    /// 타임아웃 = 명시값 또는 180 s + ⌈cap/400⌉ s.
+    fn clamp_to_cap(mut self, cap: Option<usize>, explicit_prompt: bool, explicit_timeout: bool) -> Self {
+        if let Some(cap) = cap.filter(|&c| c > 0) {
+            self.max_prompt_tokens = if explicit_prompt { self.max_prompt_tokens.min(cap) } else { cap };
+            if !explicit_timeout {
+                self.request_timeout = Duration::from_secs(
+                    DEFAULT_REQUEST_TIMEOUT_SECS + cap.div_ceil(HY41_PREFILL_FLOOR_TPS) as u64,
+                );
+            }
+        }
+        self
+    }
+
     fn from_env() -> Self {
         let max_queue_depth = env_positive_usize("DS_MAX_QUEUE_DEPTH", DEFAULT_MAX_QUEUE_DEPTH);
         let max_prompt_tokens =
@@ -321,6 +348,13 @@ impl AppState {
 
     fn model_id(&self) -> &str {
         &self.inner.model_id
+    }
+
+    /// 서빙 컨텍스트 상한(헬스·`/v1/models` 공통): Hy41 런타임 cap → Qwen4 ctx → 설정값.
+    fn context_len(&self) -> usize {
+        self.inner
+            .hy41_ctx
+            .unwrap_or_else(|| self.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(self.inner.cfg.max_context))
     }
 
     fn backend_name(&self) -> &'static str {
@@ -1071,7 +1105,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "ready": ready,
         "model": state.model_id(),
         "model_kind": state.inner.model_kind.arch_id(),
-        "ctx": state.inner.hy41_ctx.unwrap_or_else(|| state.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(state.inner.cfg.max_context)),
+        "ctx": state.context_len(),
         "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
@@ -1177,6 +1211,7 @@ async fn list_models(State(state): State<AppState>) -> Json<Value> {
             "object": "model",
             "created": 0,
             "owned_by": "ds-sm86",
+            "max_model_len": state.context_len(),
         }],
     }))
 }
@@ -2163,6 +2198,42 @@ fn parse_truthy(raw: &str) -> bool {
     )
 }
 
+/// Hy41 GPU 적재 실패 시 cpu_sim 폴백 명시 허용(`DS_HY41_ALLOW_CPU_SIM=1`). 기본은 금지(require-gpu 기본):
+/// 시뮬레이터 응답이 운영 출력으로 나가는 것을 막는다.
+fn hy41_cpu_sim_allowed() -> bool {
+    std::env::var("DS_HY41_ALLOW_CPU_SIM")
+        .map(|v| parse_truthy(&v))
+        .unwrap_or(false)
+}
+
+/// Hy4.1-flash(`config.json` `dfly_logit_correction_rank == 128`) 3.05bpw 운영 기본값(미지정 env만 채움).
+/// S35 검증 설정: 디코드 Cache-Aware Routing δ=0.02(QA 5/5·NIAH 2/2), 프리필 무손실(δ_pf=0),
+/// CPU 고속 슬랩 끔(3.05bpw 원본 2.5/3.0 bpw에서 슬랩 변환이 기동 +64 s·프리필 4~6배 저하).
+/// 하드웨어 의존 값(스레드·ctx·청크·VRAM)은 `ds_cuda::hy41_hw_profile`이 정한다.
+fn apply_hy41_production_defaults(model_path: Option<&str>) {
+    let Some(dir) = model_path.and_then(|p| ds_models::models::resolve_fitq2_dir(Path::new(p))) else {
+        return;
+    };
+    if !ds_cuda::hy41_hw_profile::identify(&dir).hy41_flash {
+        return;
+    }
+    let mut applied = Vec::new();
+    for (key, val) in [
+        ("HY41_CACHE_BIAS", "0.02"),
+        ("HY41_PREFILL_CACHE_BIAS", "0"),
+        ("HY41_CPU_FAST_FMT", "off"),
+    ] {
+        if std::env::var(key).is_err() {
+            // 서버 기동 초기(모델 적재·워커 생성 전)에만 호출된다(apply_heavy_fitq2_muse_defaults와 같은 방식).
+            std::env::set_var(key, val);
+            applied.push(format!("{key}={val}"));
+        }
+    }
+    if !applied.is_empty() {
+        eprintln!("[hy41-defaults] Hy4.1-flash 운영 기본값: {}", applied.join(" "));
+    }
+}
+
 /// `--require-gpu` 또는 `DS_REQUIRE_GPU` 활성 여부.
 fn require_gpu_enabled(cli: &CliArgs) -> bool {
     cli.require_gpu
@@ -2446,8 +2517,10 @@ fn load_engine(
                     );
                 }
                 Err(err) => {
-                    if require_gpu {
-                        return Err(format!("--require-gpu: Hy41 GPU 적재 실패: {err}"));
+                    if require_gpu || !hy41_cpu_sim_allowed() {
+                        return Err(format!(
+                            "Hy41 GPU 적재 실패(require-gpu 기본, cpu_sim 폴백은 DS_HY41_ALLOW_CPU_SIM=1로만 허용): {err}"
+                        ));
                     }
                     eprintln!(
                         "Hy41 GPU 적재 실패: {err} — 안전하게 cpu_sim 백엔드로 폴백합니다"
@@ -2640,7 +2713,8 @@ fn apply_heavy_fitq2_muse_defaults(model_path: Option<&str>) {
 
 const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind muse|qwen4|hy41] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
   --tokenizer-path (또는 DS_TOKENIZER_PATH): tokenizer.json 또는 tiktoken.model 파일/디렉토리 경로 명시
-  --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)";
+  --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)
+  Hy41은 require-gpu가 기본이며 DS_HY41_ALLOW_CPU_SIM=1일 때만 cpu_sim 폴백을 허용";
 
 #[tokio::main]
 async fn main() {
@@ -2674,6 +2748,9 @@ async fn main() {
         },
         None => detect_model_kind(preview_cfg.model_path.as_deref()),
     };
+    if kind == ModelKind::Hy41 {
+        apply_hy41_production_defaults(preview_cfg.model_path.as_deref());
+    }
     let cfg = if kind == ModelKind::Muse {
         apply_heavy_fitq2_muse_defaults(preview_cfg.model_path.as_deref());
         let _ = ds_cuda::gpu_profile::apply_from_env();
@@ -2713,7 +2790,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let guards = GuardConfig::from_env();
+    // 컨텍스트 상한 단일 진실원천: 엔진 런타임 cap(Hy41) → 프롬프트 가드·타임아웃·/v1/models·헬스.
+    let guards = GuardConfig::from_env_with_cap(engine.hy41_context_cap());
     let skip_warmup = std::env::var("DS_SKIP_WARMUP").ok().as_deref() == Some("1");
     let addr = cfg.bind_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -3228,6 +3306,23 @@ mod tests {
         assert!(html.contains("길이 제한 도달 (max_tokens)"), "length 경고 배지 누락");
         assert!(html.contains("추론 도중 max_tokens 한도에 도달해"), "length 중단 안내 누락");
         assert!(html.contains("id=\"drawer\" hidden"), "설정 드로어 초기 닫힘 누락");
+    }
+
+    /// 컨텍스트 상한 단일화: Hy41 cap 하나가 프롬프트 가드·타임아웃을 정하고, 명시 env도 cap을 넘지 못한다.
+    #[test]
+    fn hy41_ctx_single_source_guard() {
+        let base = GuardConfig::default();
+        let g = base.clamp_to_cap(Some(131_072), false, false);
+        assert_eq!(g.max_prompt_tokens, 131_072, "8K~128K 요청이 가드·엔진에서 같은 판정");
+        assert_eq!(g.request_timeout, Duration::from_secs(180 + 328));
+        let explicit = GuardConfig { max_prompt_tokens: 32_768, ..base };
+        assert_eq!(explicit.clamp_to_cap(Some(131_072), true, false).max_prompt_tokens, 32_768);
+        let too_big = GuardConfig { max_prompt_tokens: 200_000, ..base };
+        assert_eq!(too_big.clamp_to_cap(Some(131_072), true, false).max_prompt_tokens, 131_072);
+        let timeout = GuardConfig { request_timeout: Duration::from_secs(60), ..base };
+        assert_eq!(timeout.clamp_to_cap(Some(131_072), false, true).request_timeout, Duration::from_secs(60));
+        assert_eq!(base.clamp_to_cap(None, false, false), base, "Hy41 외 모델은 기존 가드 유지");
+        assert_eq!(base.clamp_to_cap(Some(32_768), false, false).max_prompt_tokens, 32_768);
     }
 
     #[test]

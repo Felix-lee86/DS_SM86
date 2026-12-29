@@ -1,32 +1,25 @@
-# DS_SM86 인계 — feat/hy41-flash · 2026-12-29 · H4-S35-KVB-FQ5
+# DS_SM86 인계 — feat/hy41-flash · 2026-12-29 · H4-S36-TRACK3-PREDEPLOY
 
 ## 1. 현재 상태
-- 기반 7d38773(S34). S35 9bc9727 채택. 로컬 수정→scratch src_tree에 scp, LF SHA-256 3건 일치. 프로덕션·GPU1 무접촉.
-- 서버 /projects/scratch/ds_hy41_build/s35_kvb_fq5/ 에 src.sha(벤치), src_final.sha(검증창 시험 추가), window.log, bin, cubins, ptxas.log, mla.sass, ws.log, chain.status, ctl.status, 각 env·log·CSV, compare.txt, profile.txt 및 패치 보관.
-- GPU0 단독 flock /tmp/gpu3090.lock. 항목별 1회, kv_init 비교 V0(직독 끔)와 AR/Spec 분리 R0(가산점 0)만 대조. 종료 GPU0 1MiB, 잠금 해제.
-- cubin 디코드/복원/회전 74/36/20 레지스터, stack·spill·LDL/STL 0. workspace 574 통과, 실패·경고 0.
-- L0 실물 단위 FP32 cos 1.0000000000, BF16 cos 0.9999986511, M1=M3 마지막 행 비트 일치, 회전 BF16 복원 차이 0/7,340,032.
-- 4bpw golden AR 0/483,328. 3.05bpw QA 5/5, NIAH 2/2(583194·726408), 7문항 텍스트 S34와 동일.
-- V(4K) kv_b 1008→318.94 MiB(−689.06), 초기화 3.544→0.093초, 슬롯 7619→7913, 최초 상주 6857→7121. M1 기준 S25 16.92→16.31ms, 동일 빌드 V0 16.85ms(7620슬롯).
-- r16 δ=.02 AR 35.44→36.52, fix:2 45.76→47.31 t/s. AR 접두 ko 64/64, py 3/64, math 64/64, en 2/56, json 53/128. R0 δ=0 접두 60/64·13/64·53/64·43/43·121/128. 기존 S25 BE도 64/64·3/64·0/64·2/43·53/128.
-- P0 8K 웜 1194.8→1182.9 t/s(−1.0%, MAJFLT 0, gate1·2 true). 6.855→6.925초 중 어텐션·라우팅 +17ms, MoE +55ms.
-- 정식 LC S34→S35 cap=132096 슬롯 6891→7183, 최초 상주 6201→6464. 로드 16.1→12.5초. 프리필 합계 214.163→194.515초(612.02→673.84 t/s), Engram 대기 42.592→21.119초, 어텐션·라우팅 102.918→102.878초, MoE 66.442→68.312초.
-- 길이 순서 2/8/10/16/32/64/96/128K. 아래 단위 t/s, 프리필은 직전 2K 구간.
-- AR 21.09→22.15 / 22.26→23.19 / 22.80→26.32 / 23.86→25.73 / 22.03→25.77 / 25.84→27.74 / 28.54→28.97 / 25.38→26.13
-- fix:2 33.80→25.54 / 30.75→47.38 / 미실시(벤치 설계) / 23.37→28.25 / 39.87→49.39 / 36.70→38.46 / 57.98→58.58 / 29.25→31.14
-- 직전 2K 프리필 414.4→370.3 / 490.1→493.3 / 482.9→489.4 / 483.0→487.9 / 487.4→491.2 / 443.3→440.0 / 219.5→432.7 / 401.8→402.0
-- 42층 코어 GPU 단위 M=1×3 대 M=3 지연 수락, 각 층 최소 cos 1.0. SWA 출력 0/1105920·KV 0/276480B, DSA 출력 0/442368·KV+스케일 0/29376B 차이. 5층 DFly 제안 [21,220]·신뢰도 동일.
-- Nsight S25 NvB 대 S35 R0(δ0 하이브리드) 첫 4문항 각 31토큰 MLA만 비교. 2.334→1.707ms + H128 0.064ms. 모델 전체 실행 조건은 다름. 프리필 층당 복원 32H 24.78µs·64H 48.55µs.
+- 기반 b504089(S35). S36 트랙 3(1·2·3번) 구현·전체 벤치·커널 회귀 완료, 로컬 커밋만(푸시·배포·프로덕션 무접촉).
+- 서버 산출물 `/projects/scratch/ds_hy41_build/s36_track3/`: src.sha(139파일 LF SHA-256 일치), cubins·ptxas·sass·cubins.status, bin, build.status, ws.log, chain.status, 항목별 env/log/time, LC.csv, run1·run2(설계 판정 실패 로그).
+- `hy41_hw_profile`(신규 모듈) 배너 실측: `CPU 12C/24T RAM 104.1/125.6GiB bw 12.0GB/s | GPU 3090 24GiB(23.6) 82SM | threads=12 splitk=136 budget=24.0GiB safety=576MiB ctx=131072 chunk=8192 wide=512 engram=O_DIRECT | model=Hy4.1-flash(rank128) heatmap=<dir>/hy41_heatmap.json | 11.9ms` → 기존 최고 설정과 동일.
+- 멀티턴 재사용(32K+128): 재사용↔풀 로짓 0/120,832비트, 탐욕 32/32, 풀↔풀 0비트, TTFT 33.12→10.24s(3.2×), 갈라진 프롬프트 재사용 0.
+- 벤치(기준→S36): V M=1 16.31→15.30ms / r16 AR 36.52→37.02, fix:2 47.31→46.84 / r4 dyn 73.3~75.0→84.63(R4B: 기준선과 같은 ar·fix:2·fix:3·dyn 모드열, Engram LRU 83.7%; dyn 단독은 LRU 33%라 71.37) / 8K P0 1182.9→1180.2, pf0.2 1246.2→1305.6 / 128K 프리필 178.67→179.43s(733.6→730.5 t/s), 첫 신규 8K 924.8→916.6, 128K AR 28.78→29.06, fix:2 46.90→47.96.
+- 회귀: cubin 19종 컴파일, Hy41 커널 spill/stack/LDL·STL 0, S35 대비 SASS 동일(fitq2_sm86 32/32 함수 동일, 죽은 커널 1개만 제거). 레거시 dflash2·kv_stage·rmsnorm_rope stack은 기존 그대로. workspace 581 통과/0 실패/경고 0, ds-server release 경고 0. GB 0/422,400×5, DSA sel diff=0(21), Engram 0/227,328(CPU 단위), 42층 검증창 0차이, 4bpw golden 0/483,328, QA 5/5+NIAH 2/2. GPU0 1MiB.
 
 ## 2. 확정된 결정
-- crates/ds-cuda/src/hy41_exec.rs, hy41_dfly.rs 및 kernels/sm86/hy41_mla_sm86.cu가 대상. 입력 회전만 있는 fq5 타일의 원본 40워드 순서만 재배열, s_row·unit·부호 원본 유지. HY41_KVB_FQ=0 및 비호환 형식은 기존 경로.
-- c_kv 512열만 부호·H128 적용. 공유 DFly 5층은 같은 부호인 fq4의 역회전을 생략하고 스테이지도 회전. 프리필 A8 버퍼와 한 층 BF16(최대 28MiB) 공간 공유. 인덱서·티어 정책·Engram 변경 없음.
-- 실수 항등과 BF16·INT8의 반올림 차이를 구분한다. δ=.02는 기존 S25에서도 AR/Spec 불일치. reset_session은 전문가 캐시를 유지하고 라우터가 상주 전문가에 가산점을 적용한다.
+- 프로필: 명시 env 최우선. threads=물리코어(12 상한 제거), split-K=⌊SM×5/3⌋(3090=136; 2×SM=164는 o_proj T=24에서 168 CTA로 1웨이브 초과), 공칭 VRAM(GiB 반올림) 기준 safety=×3/128·ctx(<20G 32K, <32G 128K, 이상 256K)·chunk(≥20G 8192), Engram O_DIRECT 유지, config `dfly_logit_correction_rank==128`일 때만 히트맵 자동 매칭.
+- ctx 단일 출처 `HY41_MAX_CTX=262144`(엔진 1M 클램프 제거). 서버 가드=min(명시, cap), 타임아웃=180+⌈cap/400⌉s(128K 508s), /v1/models `max_model_len`, 헬스 ctx 공통.
+- 재사용: SWA 링은 512 재프리필로 복원 불가(창이 그 앞 512토큰) → 링 33.75MiB VRAM 스냅샷(RAM 0B, 슬롯 −11). 체크포인트 = 프리필 청크 경계 ⌊(N-1)/8192⌋·8192(청크 구성 동일 → 비트 동일). `HY41_PREFIX_REUSE=0`으로 끔. 요청 종료는 end_request(상태 유지), 오류·비전 요청은 무효화.
+- 안전: SKIP_CPU_MISS는 cfg(test) 전용, Hy41 cpu_sim 폴백은 `DS_HY41_ALLOW_CPU_SIM=1`에서만, cuBLAS 1핸들 공유·헬스 cublas 실제값. 제거: sdsa_gdp.cu, fitq2_q4_moe_inverse_kernel, env PLAIN8_MMA·PROTECT_LRU·PROMO_BUS·PF_LEGACY_MOE.
+- ds-server Hy4.1-flash 기본값(미지정 env만): CACHE_BIAS=0.02, PREFILL_CACHE_BIAS=0, CPU_FAST_FMT=off.
 
 ## 3. 실패한 시도
-- 첫 빌드에서 기존 희소 프리필 if constexpr 뒤의 도달 불가 루프 경고가 검증을 중단시킴. else로 분리 후 경고 0. 이전 기각안과 TMPDIR 주의는 7d38773의 HANDOFF.md §3 참조.
-- 추가 단위 첫 비교는 AR의 유효 1행 대신 장치 3행째를 읽어 DFly 불일치. 누적 출력의 같은 행으로 테스트만 수정 후 1회 통과. 기존 전체 벤치·workspace 반복 없음.
-- δ=0에서도 전체 토큰 일치 미달은 기존부터 관측. R0.sqlite에서 추가 bus 경로가 M1 10469/14678, M3 6259/6478층으로 다름. 첫 상이 토큰의 단일 원인까지 입증하지 않았음.
+- 512 정렬 재사용(p-512 근사): TTFT 4.52s(16K+128)지만 cos 0.9971·탐욕 20/32. 512토큰 청크에서 CPU 전문가 +1,479(8K 청크 +34)로 MoE 분류·합산 순서가 바뀌어 라우터 Top-16이 뒤집힘(run1).
+- 청크 경계 재사용 1차: 로짓 0비트였으나 탐욕 11/32 — 디코드 미스의 bus/CPU 분배 순서가 누적 빈도에 의존(CPU·GPU 산술 비트 비동일). 동결 테스트는 bus 0으로 해결(run2).
+- 배너 VRAM을 cuMemGetInfo/cuDeviceTotalMem(23.6GiB)로 쓰면 safety 565·budget 23.6 → 공칭 GiB 반올림으로 정정.
 
 ## 4. 다음 할 일
-- 팀장 검수. 추가 실험·배포는 별도 지시 전 보류. GPU0는 단독 잠금, 1MiB 종료 확인. 팀장 교대 시 서버 팀 브리핑 갱신 의무 유지.
+- 팀장·대표 검수 후 배포 결정(프로덕션 /projects/DS_SM86 반영은 지시 전 금지). 서버 기동 시 [hy41-hw]·[hy41-defaults] 줄 확인.
+- 후속 후보: 소형 꼬리 청크(128토큰도 전문가 스트리밍 ~2s) 비용, 디코드 bus/CPU 분배의 이력 의존 제거(AR==Spec 완전 일치), r4 dyn 기준선은 모드열(LRU 예열) 조건을 명시해 비교.
