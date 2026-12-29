@@ -16,11 +16,11 @@ use std::time::Instant;
 use crate::cubin_registry::embedded_cubin;
 use crate::driver::{
     CudaDriver, CudaEvent, CudaFunc, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode,
-    CU_STREAM_NON_BLOCKING,
+    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING,
 };
 use crate::qwen4_fitq_gpu::{packed_nw, rows_wpr, QWEN4_CUBIN_STEM};
 use crate::qwen4_forward_ref::{qwen4_ple_rows, PleHash};
-use crate::qwen4_slots::{SlotBuf, SlotLayout};
+use crate::qwen4_slots::{FarPart, SlotBuf, SlotLayout};
 use crate::qwen4_weights::{
     GpuExact, GpuLinear, LinearKind, Qwen4Hc, Qwen4Layer, Qwen4Mixer, Qwen4Weights, QWEN4_NUM_EXPERTS,
 };
@@ -202,6 +202,19 @@ impl SlotPtrs {
     }
 }
 
+/// FullAttn 층 1개의 KV 커널 인자: VRAM Near 주소 + Far Pinned RAM 가상 기저(Far 0이면 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KvLayer {
+    pub(crate) kq: u64,
+    pub(crate) ks: u64,
+    pub(crate) vq: u64,
+    pub(crate) vs: u64,
+    pub(crate) kqf: u64,
+    pub(crate) ksf: u64,
+    pub(crate) vqf: u64,
+    pub(crate) vsf: u64,
+}
+
 /// 비활성 슬롯이 보관하는 캡처 그래프(슬롯 전환 시 활성 캐시와 맞바꾼다 → 재캡처 0).
 #[derive(Default)]
 pub(crate) struct SlotGraphs<'d> {
@@ -305,6 +318,8 @@ pub struct Qwen4Exec<'d> {
     slot_graphs: RefCell<Vec<SlotGraphs<'d>>>,
     /// 배치 AR(M=B≤4) 상태(`n_slots > 1`일 때만).
     pub(crate) bst: Option<crate::qwen4_batch::BatchState<'d>>,
+    /// Far Pinned RAM KV 아레나(`[n_slots][Kq|Ks|Vq|Vs]`, DEVICEMAP·UVA 주소 = 호스트 주소). Far 0이면 None.
+    far: Option<PinnedBuf<'d>>,
 }
 
 /// O(1) GPU Prefix 스냅샷 버퍼(방안 ③: GDN S 60M + GDN ring 15M + PLE hist 1M + 선택 드래프터 링 40M = 116 MiB).
@@ -399,6 +414,19 @@ impl<'d> Qwen4Exec<'d> {
     /// `n_slots`(1..=4)개 시퀀스 슬롯의 상태 버퍼를 고정 파티션으로 할당한다(`cfg.max_ctx` = 슬롯당 컨텍스트).
     /// `n_slots == 1`이면 [`Self::new`]와 같다(할당 바이트·실행 경로 동일).
     pub fn new_slots(drv: &'d CudaDriver, w: &'d Qwen4Weights<'d>, cfg: ExecConfig, n_slots: usize) -> Result<Self, String> {
+        let near = cfg.max_ctx;
+        Self::new_slots_far(drv, w, cfg, n_slots, near)
+    }
+
+    /// [`Self::new_slots`] + Far Pinned RAM KV: 위치 `< near_cap`만 VRAM, `near_cap..max_ctx`는 슬롯별 Pinned RAM(Zero-Copy).
+    /// `near_cap == cfg.max_ctx`면 [`Self::new_slots`]와 같다(Far 0, 기존 커널·할당 그대로).
+    pub fn new_slots_far(
+        drv: &'d CudaDriver,
+        w: &'d Qwen4Weights<'d>,
+        cfg: ExecConfig,
+        n_slots: usize,
+        near_cap: usize,
+    ) -> Result<Self, String> {
         let stream = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let side = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let ev_fork = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
@@ -441,7 +469,14 @@ impl<'d> Qwen4Exec<'d> {
         if w.layers.len() != N_LAYERS {
             return Err(format!("층 수 {} != {N_LAYERS}", w.layers.len()));
         }
-        let slots = SlotLayout::new(n_slots, cfg.max_ctx, na, ng, cfg.kv_fp16)?;
+        let slots = SlotLayout::new(n_slots, cfg.max_ctx, na, ng, cfg.kv_fp16)?.with_near(near_cap)?;
+        let far = match slots.far_alloc_bytes() {
+            0 => None,
+            n => Some(
+                drv.mem_host_alloc_with_flags(n, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP)
+                    .map_err(|e| format!("Far Pinned RAM KV {n} B 할당 실패: {e}"))?,
+            ),
+        };
         let b = Bufs {
             res: a(f(WIDE))?,
             res_b: a(f(WIDE))?,
@@ -563,6 +598,7 @@ impl<'d> Qwen4Exec<'d> {
             active_slot: Cell::new(0),
             slot_graphs: RefCell::new((0..n_slots).map(|_| SlotGraphs::default()).collect()),
             bst,
+            far,
         };
         for s in 1..n_slots {
             ex.reset_slot(s)?;
@@ -663,6 +699,102 @@ impl<'d> Qwen4Exec<'d> {
     /// 슬롯 수(`DS_MAX_RUNNING`).
     pub fn n_slots(&self) -> usize {
         self.slots.n_slots
+    }
+
+    /// 슬롯 파티션 레이아웃(Near/Far 경계 포함).
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.slots
+    }
+
+    /// Far Pinned RAM KV 활성(`near_cap < max_ctx`).
+    pub fn far_on(&self) -> bool {
+        self.far.is_some()
+    }
+
+    /// FullAttn 층 `ai`의 KV 인자. `sp`/`slot`은 같은 슬롯(활성 슬롯 또는 배치 커널용 슬롯 0)이어야 한다.
+    /// Near 층 간격 = `near_cap`(Far 0이면 `max_ctx`와 같아 기존 산식 그대로).
+    pub(crate) fn kv_layer(&self, sp: &SlotPtrs, slot: usize, ai: usize) -> KvLayer {
+        let l = &self.slots;
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let kvo = (ai * l.near_cap * KV_TOK_BYTES * kvb) as u64;
+        let so = (ai * l.near_cap * KV_SCALE_BYTES) as u64;
+        let fv = |p| match &self.far {
+            Some(f) => l.far_virtual(f.as_ptr() as u64 + (slot * l.far_stride()) as u64, ai, p),
+            None => 0,
+        };
+        KvLayer {
+            kq: sp.kq + kvo,
+            ks: sp.ks + so,
+            vq: sp.vq + kvo,
+            vs: sp.vs + so,
+            kqf: fv(FarPart::Kq),
+            ksf: fv(FarPart::Ks),
+            vqf: fv(FarPart::Vq),
+            vsf: fv(FarPart::Vs),
+        }
+    }
+
+    /// 활성 슬롯(단일 경로)의 층 `ai` KV 인자.
+    pub(crate) fn kv_active(&self, ai: usize) -> KvLayer {
+        self.kv_layer(&self.sp(), self.active_slot(), ai)
+    }
+
+    /// 배치 커널용(슬롯 0 기준) 층 `ai` KV 인자. 슬롯 s = + s × stride(Near) / + s × far_stride(Far).
+    pub(crate) fn kv_slot0(&self, ai: usize) -> KvLayer {
+        self.kv_layer(&self.slot_base, 0, ai)
+    }
+
+    /// 슬롯 `s`의 공유 Prefix 스냅샷 세그먼트 `(디바이스 주소, 바이트)`([`SlotLayout::prefix_segments`]).
+    pub fn slot_prefix_segments(&self, s: usize, len: usize) -> Result<Vec<(u64, usize)>, String> {
+        let b = &self.slot_base;
+        self.slots
+            .prefix_segments(s, len)?
+            .into_iter()
+            .map(|(k, off, n)| {
+                let base = match k {
+                    SlotBuf::GdnS => b.gdn_s,
+                    SlotBuf::GdnRing => b.gdn_ring,
+                    SlotBuf::PleHist => b.ple_hist,
+                    SlotBuf::Kq => b.kq,
+                    SlotBuf::Ks => b.ks,
+                    SlotBuf::Vq => b.vq,
+                    SlotBuf::Vs => b.vs,
+                    SlotBuf::RopeDelta => b.rope_delta,
+                    SlotBuf::QsaIdxk => b.idxk,
+                    SlotBuf::QsaBlkk => b.blkk,
+                };
+                if base == 0 {
+                    return Err(format!("{k:?} 버퍼 없음"));
+                }
+                Ok((base + off as u64, n))
+            })
+            .collect()
+    }
+
+    /// 공유 Prefix 스냅샷 바이트(= 116 MiB 고정 상태 + `len × 11,520`).
+    pub fn slot_prefix_bytes(&self, len: usize) -> Result<usize, String> {
+        Ok(self.slots.prefix_segments(0, len)?.iter().map(|x| x.2).sum())
+    }
+
+    /// 슬롯 `s`의 `[0, len)` 상태를 연속 버퍼 `buf`(≥ [`Self::slot_prefix_bytes`])로 D2D 비동기 저장(실행 스트림).
+    pub fn save_slot_prefix(&self, s: usize, buf: u64, len: usize) -> Result<(), String> {
+        self.copy_segments(buf, &self.slot_prefix_segments(s, len)?, false)
+    }
+
+    /// 버퍼 `buf`의 스냅샷을 슬롯 `s`에 D2D 비동기 복원하고 검증창 카운터를 초기화한다(단독 Prefix 복원과 같은 계약).
+    pub fn restore_slot_prefix(&self, s: usize, buf: u64, len: usize) -> Result<(), String> {
+        self.copy_segments(buf, &self.slot_prefix_segments(s, len)?, true)?;
+        self.reset_verify()
+    }
+
+    fn copy_segments(&self, buf: u64, segs: &[(u64, usize)], restore: bool) -> Result<(), String> {
+        let mut at = buf;
+        for &(ptr, n) in segs {
+            let (dst, src) = if restore { (ptr, at) } else { (at, ptr) };
+            self.drv.memcpy_dtod_async_at(dst, src, n, &self.stream).map_err(|e| e.to_string())?;
+            at += n as u64;
+        }
+        Ok(())
     }
 
     /// 현재 활성 슬롯(단일 경로 AR·Spec·청크 프리필의 대상).
@@ -986,7 +1118,7 @@ impl<'d> Qwen4Exec<'d> {
         Ok(g.out_proj.out_signs)
     }
 
-    fn full_attn(&self, l: usize, a: &crate::qwen4_weights::Qwen4FullAttn, max_ctx: usize) -> Result<u64, String> {
+    fn full_attn(&self, l: usize, a: &crate::qwen4_weights::Qwen4FullAttn) -> Result<u64, String> {
         let b = &self.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
         self.gemv_lin(if self.fq2.is_some() { b.blk_in } else { b.xrot }, &a.q_proj, b.qrot)?;
@@ -995,15 +1127,18 @@ impl<'d> Qwen4Exec<'d> {
         let (qr, qo, kr, vr, qn, kn, meta) =
             (b.qrot, a.q_proj.out_signs, b.kraw, b.vraw, a.q_norm.ptr, a.k_norm.ptr, b.inbuf + OFF_META);
         let (qb, gb) = (b.qbuf, b.gbuf);
-        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
-        let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * max_ctx * KV_SCALE_BYTES) as u64;
-        let sp = self.sp();
-        let (kq, ks, vq, vs) = (sp.kq + kvo, sp.ks + so, sp.vq + kvo, sp.vs + so);
-        let (zero_ptr, rd) = (0u64, sp.rope_delta);
-        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
-        unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
+        let kv = self.kv_active(ai);
+        let (kq, ks, vq, vs) = (kv.kq, kv.ks, kv.vq, kv.vs);
+        let (zero_ptr, rd) = (0u64, self.sp().rope_delta);
+        if self.far_on() {
+            let (kqf, ksf, vqf, vsf, near) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf, self.slots.near_cap as i32);
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd, kqf, ksf, vqf, vsf, near];
+            unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_far_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
+        } else {
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
+            unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
+        }
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
         if self.qsa.is_some() {
             self.qsa_attn(ai, a, b.blk_in, meta, qi, gi_, out, 1)?;
@@ -1158,7 +1293,7 @@ impl<'d> Qwen4Exec<'d> {
             }
             let osign = match &ly.mixer {
                 Qwen4Mixer::Gdn(g) => self.gdn(l, g)?,
-                Qwen4Mixer::Full(a) => self.full_attn(l, a, self.cfg.max_ctx)?,
+                Qwen4Mixer::Full(a) => self.full_attn(l, a)?,
             };
             if mode.fused_combine {
                 pend = Some(Pend { blk: b.mixer_rot, inj: b.inj_a, osign });

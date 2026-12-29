@@ -5,7 +5,7 @@
 //! 쓰므로 둘의 선택·어텐션 연산 순서가 동일하다(AR == 검증창 비트 일치 유지). `max_ctx ≤ 2051`이면 비활성(기존 dense 경로 그대로).
 
 use crate::driver::{CudaDriver, DeviceBuf};
-use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec, KV_SCALE_BYTES, KV_TOK_BYTES};
+use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec};
 use crate::qwen4_slots::{qsa_blkk_stride, SlotBuf, SlotLayout};
 use crate::qwen4_verify::MM;
 use crate::qwen4_weights::Qwen4FullAttn;
@@ -143,19 +143,24 @@ impl<'d> Qwen4Exec<'d> {
         let sel = qs.sel;
         let mut p = kargs![sc, meta, sel, stride];
         unsafe { qs.k.launch("qwen4_qsa_select_f16", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        // 6) Q4 GQA-8Q 공유 KV + Split-KV(8) 어텐션(FP16 KV / INT8 KV 분기)
-        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
-        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let (kq, vq) = (self.sp().kq + kvo, self.sp().vq + kvo);
+        // 6) Q4 GQA-8Q 공유 KV + Split-KV(8) 어텐션(FP16 KV / INT8 KV 분기, Far면 Near/Far 분기 직독)
+        let kv = self.kv_active(ai);
+        let (kq, vq) = (kv.kq, kv.vq);
         let (pml, pacc) = (qs.gqa_ml, qs.gqa_acc);
         if self.cfg.kv_fp16 {
             let mut p = kargs![q_in, kq, vq, meta, sel, pml, pacc];
             unsafe {
                 qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
+        } else if self.far_on() {
+            let (ks, vs, kqf, ksf, vqf, vsf) = (kv.ks, kv.vs, kv.kqf, kv.ksf, kv.vqf, kv.vsf);
+            let near = self.slots.near_cap as i32;
+            let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc, kqf, ksf, vqf, vsf, near];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_far_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
+            };
         } else {
-            let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-            let (ks, vs) = (self.sp().ks + so, self.sp().vs + so);
+            let (ks, vs) = (kv.ks, kv.vs);
             let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
             unsafe {
                 qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
@@ -192,18 +197,23 @@ impl<'d> Qwen4Exec<'d> {
         unsafe { qs.k.launch("qwen4_qsa_score_tc_batch_slot_f16", [gx, m as u32, 1], 128, 0, &self.stream, &mut p)? };
         let mut p = kargs![sc, bm, sel, stride];
         unsafe { qs.k.launch("qwen4_qsa_select_batch_slot_f16", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
-        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
-        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let (kq, vq, kvs) = (sb.kq + kvo, sb.vq + kvo, l.stride(SlotBuf::Kq) as u64);
+        let kv = self.kv_slot0(ai);
+        let (kq, vq, kvs) = (kv.kq, kv.vq, l.stride(SlotBuf::Kq) as u64);
         let (pml, pacc) = (qs.gqa_ml, qs.gqa_acc);
         if self.cfg.kv_fp16 {
             let mut p = kargs![q_in, kq, vq, kvs, bm, sel, pml, pacc];
             unsafe {
                 qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_batch_slot_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
+        } else if self.far_on() {
+            let (ks, vs, scs) = (kv.ks, kv.vs, l.stride(SlotBuf::Ks) as u64);
+            let (kqf, ksf, vqf, vsf, fst, near) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf, l.far_stride() as u64, l.near_cap as i32);
+            let mut p = kargs![q_in, kq, ks, vq, vs, kvs, scs, bm, sel, pml, pacc, kqf, ksf, vqf, vsf, fst, near];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_batch_slot_far_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
+            };
         } else {
-            let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-            let (ks, vs, scs) = (sb.ks + so, sb.vs + so, l.stride(SlotBuf::Ks) as u64);
+            let (ks, vs, scs) = (kv.ks, kv.vs, l.stride(SlotBuf::Ks) as u64);
             let mut p = kargs![q_in, kq, ks, vq, vs, kvs, scs, bm, sel, pml, pacc];
             unsafe {
                 qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_batch_slot_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?

@@ -781,12 +781,16 @@ qwen4_qsa_score_tc_f16(const float* __restrict__ qidx, const __half* __restrict_
   }
 }
 
-template <bool FP16_KV>
+// FAR = true(INT8 전용): 선택 토큰 tk ≥ near_cap이면 Far Pinned RAM 가상 기저(kqf..vsf)에서 Zero-Copy 직독한다.
+// FAR = false 인스턴스(기존 커널)는 추가 인자를 쓰지 않는다(SASS 비회귀 게이트로 검증).
+template <bool FP16_KV, bool FAR = false>
 __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, const void* __restrict__ kq_v,
                                                 const __half* __restrict__ ks, const void* __restrict__ vq_v,
                                                 const __half* __restrict__ vs, const int* __restrict__ meta,
                                                 const int* __restrict__ sel, float* __restrict__ part_ml,
-                                                float* __restrict__ part_acc) {
+                                                float* __restrict__ part_acc, const int8_t* kqf = nullptr,
+                                                const __half* ksf = nullptr, const int8_t* vqf = nullptr,
+                                                const __half* vsf = nullptr, int near_cap = 0) {
   __shared__ __align__(16) uint16_t sQ[8][264];
   __shared__ __align__(16) uint16_t sK[16][264];
   __shared__ __align__(16) uint16_t sVT[256][20];
@@ -855,10 +859,11 @@ __device__ __forceinline__ void q4q_gqa_tc_body(const float* __restrict__ q_in, 
 #pragma unroll
           for (int q = 0; q < 8; ++q) sVT[d0 + q][ti] = vh[q];
         } else {
-          const uint2 kb = __ldg(reinterpret_cast<const uint2*>(kq8 + row_off));
-          const uint2 vb = __ldg(reinterpret_cast<const uint2*>(vq8 + row_off));
-          const float ksc = __half2float(__ldg(ks + tk_h * 8 + (l >> 2)));
-          const float vsc = __half2float(__ldg(vs + tk_h * 8 + (l >> 2)));
+          const bool far = FAR && tk >= near_cap;
+          const uint2 kb = __ldg(reinterpret_cast<const uint2*>((far ? kqf : kq8) + row_off));
+          const uint2 vb = __ldg(reinterpret_cast<const uint2*>((far ? vqf : vq8) + row_off));
+          const float ksc = __half2float(__ldg((far ? ksf : ks) + tk_h * 8 + (l >> 2)));
+          const float vsc = __half2float(__ldg((far ? vsf : vs) + tk_h * 8 + (l >> 2)));
           __half2 kh2[4];
           uint16_t vh[8];
 #pragma unroll
@@ -988,6 +993,17 @@ qwen4_attn_qsa_gqa_f16_tc_part(const float* __restrict__ q_in, const __half* __r
                                const int* __restrict__ sel, float* __restrict__ part_ml,
                                float* __restrict__ part_acc) {
   q4q_gqa_tc_body<true>(q_in, kq, nullptr, vq, nullptr, meta, sel, part_ml, part_acc);
+}
+
+// C4-P2.5A Far Pinned RAM KV: QSA 점수·선택(blkk 100% VRAM)은 기존과 동일, 선택 top-2048 토큰의 K/V만 Near/Far 분기 직독.
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_i8_tc_far_part(const float* __restrict__ q_in, const int8_t* __restrict__ kq,
+                                  const __half* __restrict__ ks, const int8_t* __restrict__ vq,
+                                  const __half* __restrict__ vs, const int* __restrict__ meta,
+                                  const int* __restrict__ sel, float* __restrict__ part_ml,
+                                  float* __restrict__ part_acc, const int8_t* kqf, const __half* ksf,
+                                  const int8_t* vqf, const __half* vsf, int near_cap) {
+  q4q_gqa_tc_body<false, true>(q_in, kq, ks, vq, vs, meta, sel, part_ml, part_acc, kqf, ksf, vqf, vsf, near_cap);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1658,6 +1674,25 @@ qwen4_attn_qsa_gqa_i8_tc_batch_slot_part(const float* __restrict__ q_in, const i
   q4q_gqa_tc_body<false>(q_in, q4b_slot_ptr(kq_base, slot, kv_stride), q4b_slot_ptr(ks_base, slot, sc_stride),
                          q4b_slot_ptr(vq_base, slot, kv_stride), q4b_slot_ptr(vs_base, slot, sc_stride),
                          bm + Q4B_PBASE + blockIdx.y, sel, part_ml, part_acc);
+}
+
+// C4-P2.5A 배치 Far: 행 r의 Far 가상 기저 = 슬롯 0 기준 + slot[r] × far_stride.
+extern "C" __global__ void __launch_bounds__(128)
+qwen4_attn_qsa_gqa_i8_tc_batch_slot_far_part(const float* __restrict__ q_in, const int8_t* kq_base,
+                                             const __half* ks_base, const int8_t* vq_base,
+                                             const __half* vs_base, unsigned long long kv_stride,
+                                             unsigned long long sc_stride, const int* __restrict__ bm,
+                                             const int* __restrict__ sel, float* __restrict__ part_ml,
+                                             float* __restrict__ part_acc, const int8_t* kqf_base,
+                                             const __half* ksf_base, const int8_t* vqf_base, const __half* vsf_base,
+                                             unsigned long long far_stride, int near_cap) {
+  const int slot = bm[Q4B_SLOT + blockIdx.y];
+  q4q_gqa_tc_body<false, true>(q_in, q4b_slot_ptr(kq_base, slot, kv_stride), q4b_slot_ptr(ks_base, slot, sc_stride),
+                               q4b_slot_ptr(vq_base, slot, kv_stride), q4b_slot_ptr(vs_base, slot, sc_stride),
+                               bm + Q4B_PBASE + blockIdx.y, sel, part_ml, part_acc,
+                               q4b_slot_ptr(kqf_base, slot, far_stride), q4b_slot_ptr(ksf_base, slot, far_stride),
+                               q4b_slot_ptr(vqf_base, slot, far_stride), q4b_slot_ptr(vsf_base, slot, far_stride),
+                               near_cap);
 }
 
 extern "C" __global__ void __launch_bounds__(128)

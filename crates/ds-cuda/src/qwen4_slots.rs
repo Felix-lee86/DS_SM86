@@ -4,6 +4,10 @@
 //! `n_slots`개의 **독립 연속 구간**으로 할당한다. 종류별 메모리 = `(n_slots − 1) × stride + bytes`이므로 `n_slots == 1`이면
 //! 기존 단일 할당과 바이트 단위로 같다(비회귀). 슬롯 `s`의 구간 시작 = `base + s × stride`(`stride` = 256 B 정렬).
 //! 배치 AR 커널은 행별 `(pos[row], slot[row])` 메타([`encode_batch_meta`])로 각 슬롯 구간에 독립 접근한다.
+//!
+//! **Far Pinned RAM KV(C4-P2.5A)**: FullAttn KV(Kq/Ks/Vq/Vs)는 위치 `pos < near_cap`만 VRAM에 두고, `near_cap..slot_ctx`는
+//! 슬롯별 Pinned RAM 아레나(`[Kq na·far·512][Ks na·far·32][Vq][Vs]`, 토큰당 10,880 B)에 Zero-Copy로 둔다.
+//! QSA 블록 키(blkk)는 `slot_ctx` 전체가 VRAM 상주다. `near_cap == slot_ctx`(Far 0)이면 기존 레이아웃과 바이트 동일.
 
 use crate::qwen4_gpu_exec::{GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PLE_HIST_SLOTS, WIDE};
 use crate::qwen4_qsa::{QSA_DENSE_MAX, QSA_IKC_RING};
@@ -67,6 +71,17 @@ pub struct SlotLayout {
     /// GDN 층 수(Qwen4 = 30).
     pub ng: usize,
     pub kv_fp16: bool,
+    /// VRAM 상주 KV 토큰 수(`≤ slot_ctx`). 나머지 `slot_ctx − near_cap`은 Far Pinned RAM.
+    pub near_cap: usize,
+}
+
+/// Far 아레나 4구간(층 우선, Near와 같은 위치 레이아웃).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FarPart {
+    Kq,
+    Ks,
+    Vq,
+    Vs,
 }
 
 impl SlotLayout {
@@ -77,7 +92,120 @@ impl SlotLayout {
         if slot_ctx == 0 {
             return Err("슬롯 컨텍스트는 1 이상이어야 한다".into());
         }
-        Ok(Self { n_slots, slot_ctx, na, ng, kv_fp16 })
+        Ok(Self { n_slots, slot_ctx, na, ng, kv_fp16, near_cap: slot_ctx })
+    }
+
+    /// VRAM Near 상한을 `near_cap`으로 줄인다(나머지는 Far). Far는 INT8 KV + QSA 활성(`near_cap > 2051`)에서만 허용.
+    pub fn with_near(self, near_cap: usize) -> Result<Self, String> {
+        if near_cap == self.slot_ctx {
+            return Ok(self);
+        }
+        if near_cap > self.slot_ctx || near_cap <= QSA_DENSE_MAX || near_cap % 4 != 0 {
+            return Err(format!(
+                "near_cap {near_cap}은 {}..{} 범위의 4 배수여야 한다(QSA dense 구간은 Near 상주)",
+                QSA_DENSE_MAX + 1,
+                self.slot_ctx
+            ));
+        }
+        if self.kv_fp16 {
+            return Err("Far Pinned RAM KV는 INT8 KV 전용이다(DS_KV_DTYPE=int8)".into());
+        }
+        Ok(Self { near_cap, ..self })
+    }
+
+    /// Far(Pinned RAM) 토큰 수.
+    pub fn far_cap(&self) -> usize {
+        self.slot_ctx - self.near_cap
+    }
+
+    /// Far 1구간(층 전체) 바이트: K/V 코드 `na·far·512`, 스케일 `na·far·32`.
+    pub fn far_part_bytes(&self, p: FarPart) -> usize {
+        let per = match p {
+            FarPart::Kq | FarPart::Vq => KV_TOK_BYTES,
+            FarPart::Ks | FarPart::Vs => KV_SCALE_BYTES,
+        };
+        self.na * self.far_cap() * per
+    }
+
+    /// 슬롯 Far 아레나 안의 구간 시작 오프셋(Kq → Ks → Vq → Vs).
+    pub fn far_part_off(&self, p: FarPart) -> usize {
+        let kq = self.far_part_bytes(FarPart::Kq);
+        let ks = self.far_part_bytes(FarPart::Ks);
+        match p {
+            FarPart::Kq => 0,
+            FarPart::Ks => kq,
+            FarPart::Vq => kq + ks,
+            FarPart::Vs => 2 * kq + ks,
+        }
+    }
+
+    /// 슬롯 1개의 Far 실제 바이트(= `far_cap × na × 1,088`, Qwen4 10층 = 토큰당 10,880 B).
+    pub fn far_slot_bytes(&self) -> usize {
+        2 * (self.far_part_bytes(FarPart::Kq) + self.far_part_bytes(FarPart::Ks))
+    }
+
+    /// 슬롯 간 Far 간격(256 B 정렬). 배치 Far 커널의 `far_stride` 인자.
+    pub fn far_stride(&self) -> usize {
+        self.far_slot_bytes().next_multiple_of(SLOT_ALIGN)
+    }
+
+    /// 전 슬롯 Far Pinned RAM 총 바이트(Far 0이면 0).
+    pub fn far_alloc_bytes(&self) -> usize {
+        if self.far_cap() == 0 {
+            return 0;
+        }
+        (self.n_slots - 1) * self.far_stride() + self.far_slot_bytes()
+    }
+
+    /// 슬롯 `s` Far 구간의 `[시작, 끝)`(Far 아레나 기준).
+    pub fn far_range(&self, s: usize) -> Result<(usize, usize), String> {
+        if s >= self.n_slots {
+            return Err(format!("슬롯 {s} ≥ 슬롯 수 {}", self.n_slots));
+        }
+        let off = s * self.far_stride();
+        Ok((off, off + self.far_slot_bytes()))
+    }
+
+    /// Far 가상 기저(커널 인자): `층 ai 구간 시작 − near_cap × 토큰 바이트`. 커널은 `t ≥ near_cap`일 때
+    /// 기존 Near 산식 `base + t × 토큰 바이트`를 그대로 써서 Far 주소 `구간 + (t − near_cap) × 토큰 바이트`에 닿는다.
+    pub fn far_virtual(&self, far_slot_base: u64, ai: usize, p: FarPart) -> u64 {
+        let per = match p {
+            FarPart::Kq | FarPart::Vq => KV_TOK_BYTES,
+            FarPart::Ks | FarPart::Vs => KV_SCALE_BYTES,
+        } as u64;
+        let layer = far_slot_base + self.far_part_off(p) as u64 + (ai * self.far_cap()) as u64 * per;
+        layer.wrapping_sub(self.near_cap as u64 * per)
+    }
+
+    /// 공유 Prefix 스냅샷 세그먼트(슬롯 `s`, 길이 `len ≤ near_cap`, 4 배수): `(버퍼 종류, 종류별 할당 기준 오프셋, 바이트)`.
+    /// FullAttn Near KV `[0, len)` 10층 × 4 + QSA 완성 블록 키 `len/4`행 × 10층 + 슬롯 고정 상태(GDN S·링, PLE, QSA 원시 키, RoPE 델타).
+    pub fn prefix_segments(&self, s: usize, len: usize) -> Result<Vec<(SlotBuf, usize, usize)>, String> {
+        if len == 0 || len > self.near_cap || len % 4 != 0 {
+            return Err(format!("프리픽스 길이 {len}은 1..={} 범위의 4 배수여야 한다(Near 상주)", self.near_cap));
+        }
+        let kvb = if self.kv_fp16 { 2 } else { 1 };
+        let mut v = Vec::with_capacity(5 * self.na + 5);
+        for ai in 0..self.na {
+            for (b, per) in [
+                (SlotBuf::Kq, KV_TOK_BYTES * kvb),
+                (SlotBuf::Ks, KV_SCALE_BYTES),
+                (SlotBuf::Vq, KV_TOK_BYTES * kvb),
+                (SlotBuf::Vs, KV_SCALE_BYTES),
+            ] {
+                v.push((b, self.range(b, s)?.0 + ai * self.near_cap * per, len * per));
+            }
+            if self.qsa() {
+                let row = 128 * 2;
+                let st = qsa_blkk_stride(self.slot_ctx);
+                v.push((SlotBuf::QsaBlkk, self.range(SlotBuf::QsaBlkk, s)?.0 + ai * st * row, len / 4 * row));
+            }
+        }
+        for b in [SlotBuf::GdnS, SlotBuf::GdnRing, SlotBuf::PleHist, SlotBuf::QsaIdxk, SlotBuf::RopeDelta] {
+            if self.bytes(b) > 0 {
+                v.push((b, self.range(b, s)?.0, self.bytes(b)));
+            }
+        }
+        Ok(v)
     }
 
     /// QSA 인덱서 활성 여부(`slot_ctx > 2051`, 실행기와 동일 조건).
@@ -93,8 +221,8 @@ impl SlotLayout {
             SlotBuf::GdnS => ng * 32 * 16384 * 4,
             SlotBuf::GdnRing => ng * GDN_RING_SLOTS * WIDE * 4,
             SlotBuf::PleHist => PLE_HIST_SLOTS * WIDE * 4,
-            SlotBuf::Kq | SlotBuf::Vq => na * ctx * KV_TOK_BYTES * kvb,
-            SlotBuf::Ks | SlotBuf::Vs => na * ctx * KV_SCALE_BYTES,
+            SlotBuf::Kq | SlotBuf::Vq => na * self.near_cap * KV_TOK_BYTES * kvb,
+            SlotBuf::Ks | SlotBuf::Vs => na * self.near_cap * KV_SCALE_BYTES,
             SlotBuf::RopeDelta => SLOT_ROPE_BYTES,
             SlotBuf::QsaIdxk if self.qsa() => na * QSA_IKC_RING * 128 * 4,
             SlotBuf::QsaBlkk if self.qsa() => na * qsa_blkk_stride(ctx) * 128 * 2,
@@ -134,7 +262,7 @@ impl SlotLayout {
         SlotBuf::ALL.iter().map(|&b| self.bytes(b)).sum()
     }
 
-    /// 전 슬롯 총 할당 바이트.
+    /// 전 슬롯 총 VRAM 할당 바이트(Far Pinned RAM 제외).
     pub fn total_alloc_bytes(&self) -> usize {
         SlotBuf::ALL.iter().map(|&b| self.alloc_bytes(b)).sum()
     }
@@ -322,5 +450,113 @@ mod tests {
         assert!(encode_batch_meta(&[r(1, 0)], 1, 1024).is_err(), "단일 슬롯 모드");
         assert!(encode_batch_meta(&[r(0, 1024)], 4, 1024).is_err(), "pos ≥ slot_ctx");
         assert!(encode_batch_meta(&[r(0, 0), r(1, 0)], 2, 1024).is_ok());
+    }
+
+    fn far_lay(n: usize, ctx: usize, near: usize) -> SlotLayout {
+        lay(n, ctx).with_near(near).unwrap()
+    }
+
+    #[test]
+    fn near_cap_contract_and_far_zero_is_legacy() {
+        // near == slot_ctx → 기존 레이아웃 그대로(FP16 포함), Far 0 B.
+        for fp16 in [false, true] {
+            let l = SlotLayout::new(4, 65536, NA, NG, fp16).unwrap();
+            assert_eq!(l.with_near(65536).unwrap(), l);
+            assert_eq!((l.far_cap(), l.far_alloc_bytes()), (0, 0));
+        }
+        let l = lay(4, 262_144);
+        assert!(l.with_near(262_148).is_err(), "near > slot_ctx");
+        assert!(l.with_near(2048).is_err(), "QSA dense 구간은 Near 상주");
+        assert!(l.with_near(65_537).is_err(), "4 배수");
+        assert!(SlotLayout::new(4, 262_144, NA, NG, true).unwrap().with_near(65_536).is_err(), "FP16 KV Far 금지");
+        // Far 토큰당 10,880 B(INT8 K/V 1,024 + 스케일 64) × 10층.
+        let f = far_lay(1, 1_048_576, 262_144);
+        assert_eq!(f.far_slot_bytes(), (1_048_576 - 262_144) * 10_880);
+        assert_eq!(f.far_alloc_bytes(), 786_432 * 10_880, "768K Far = 7.97 GiB");
+        // Near KV VRAM은 near_cap 기준, blkk는 slot_ctx 기준.
+        assert_eq!(f.bytes(SlotBuf::Kq), NA * 262_144 * KV_TOK_BYTES);
+        assert_eq!(f.bytes(SlotBuf::QsaBlkk), NA * qsa_blkk_stride(1_048_576) * 256);
+    }
+
+    #[test]
+    fn four_slot_near_far_blkk_never_overlap() {
+        for (ctx, near) in [(262_144usize, 65_536usize), (524_288, 65_536), (1_048_576, 32_768), (1_048_576, 393_216)] {
+            for n in 1..=4 {
+                let l = far_lay(n, ctx, near);
+                // VRAM 종류별 구간(Near KV·blkk 포함) 비겹침.
+                for b in SlotBuf::ALL {
+                    let mut prev = 0;
+                    for s in 0..n {
+                        let (lo, hi) = l.range(b, s).unwrap();
+                        assert!(lo >= prev && hi <= l.alloc_bytes(b) && lo % SLOT_ALIGN == 0, "{b:?} {s}");
+                        prev = hi;
+                    }
+                }
+                // Far 슬롯 구간 비겹침 + 4구간 경계가 슬롯 끝과 정확히 맞물린다.
+                let mut prev = 0;
+                for s in 0..n {
+                    let (lo, hi) = l.far_range(s).unwrap();
+                    assert!(lo >= prev && lo % SLOT_ALIGN == 0);
+                    assert_eq!(hi - lo, l.far_slot_bytes());
+                    assert_eq!(l.far_part_off(FarPart::Vs) + l.far_part_bytes(FarPart::Vs), l.far_slot_bytes());
+                    prev = hi;
+                }
+                assert_eq!(prev, l.far_alloc_bytes());
+                assert!(l.far_range(n).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn far_virtual_base_maps_positions_exactly() {
+        // 커널 산식: t ≥ near → 가상 기저 + (t·2 + kh)·256 (+d) = Far 구간 + (t − near)·512 …, 마지막 바이트도 자기 슬롯 안.
+        let (ctx, near) = (1_048_576usize, 65_536usize);
+        let l = far_lay(4, ctx, near);
+        let arena = 0x7f00_0000_0000u64;
+        for s in 0..4 {
+            let (lo, hi) = l.far_range(s).unwrap();
+            let base = arena + lo as u64;
+            for ai in [0, NA - 1] {
+                for (p, per) in [(FarPart::Kq, 512u64), (FarPart::Ks, 32), (FarPart::Vq, 512), (FarPart::Vs, 32)] {
+                    let v = l.far_virtual(base, ai, p);
+                    let first = v.wrapping_add(near as u64 * per);
+                    assert_eq!(first, base + l.far_part_off(p) as u64 + (ai * l.far_cap()) as u64 * per);
+                    let last = v.wrapping_add(ctx as u64 * per) - 1;
+                    assert!(first >= arena + lo as u64 && last < arena + hi as u64, "{p:?} 층 {ai} 슬롯 {s}");
+                    // 다음 층(또는 다음 구간) 시작과 정확히 맞닿는다.
+                    let end = base + l.far_part_off(p) as u64 + ((ai + 1) * l.far_cap()) as u64 * per;
+                    assert_eq!(last + 1, end);
+                }
+            }
+            // 배치 Far 커널: 슬롯 0 가상 기저 + s × far_stride = 슬롯 s 가상 기저.
+            let v0 = l.far_virtual(arena, 3, FarPart::Vq);
+            assert_eq!(v0.wrapping_add((s * l.far_stride()) as u64), l.far_virtual(base, 3, FarPart::Vq));
+        }
+    }
+
+    #[test]
+    fn prefix_segments_stay_in_slot_and_sum() {
+        let l = far_lay(4, 262_144, 65_536);
+        assert!(l.prefix_segments(0, 65_540).is_err(), "Near 초과");
+        assert!(l.prefix_segments(0, 6).is_err(), "4 배수");
+        assert!(l.prefix_segments(4, 64).is_err());
+        let len = 8192;
+        for s in 0..4 {
+            let segs = l.prefix_segments(s, len).unwrap();
+            let total: usize = segs.iter().map(|x| x.2).sum();
+            assert_eq!(total, l.fixed_slot_bytes() + len * 11_520, "116 MiB + L × (10,880 + 640)");
+            for &(b, off, n) in &segs {
+                let (lo, hi) = l.range(b, s).unwrap();
+                assert!(off >= lo && off + n <= hi, "{b:?} 슬롯 {s}");
+            }
+            // 같은 종류 안에서 세그먼트끼리 겹치지 않는다.
+            let mut v = segs.clone();
+            v.sort_by_key(|x| (x.0 as usize, x.1));
+            for w in v.windows(2) {
+                if w[0].0 == w[1].0 {
+                    assert!(w[0].1 + w[0].2 <= w[1].1);
+                }
+            }
+        }
     }
 }

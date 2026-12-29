@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::driver::{CudaEvent, CudaGraphExec, DeviceBuf, PinnedBuf, StreamCaptureMode};
 use crate::qwen4_fitq_gpu::{packed_nw, rows_wpr};
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, zero_fill, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PIN_RING, PLE_DIM, VOCAB, WIDE,
+    dev_alloc, kargs, zero_fill, Pend, Qwen4Exec, D, GDN_RING_SLOTS, PIN_RING, PLE_DIM, VOCAB, WIDE,
 };
 use crate::qwen4_slots::SlotBuf;
 use crate::qwen4_weights::{
@@ -503,7 +503,6 @@ impl<'d> Qwen4Exec<'d> {
     fn full_attn_m(&self, l: usize, a: &crate::qwen4_weights::Qwen4FullAttn, m: usize) -> Result<u64, String> {
         let v = &self.v8.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
-        let max_ctx = self.cfg.max_ctx;
         let qsa_pre = self.qsa.is_some();
         let idx = a.index_qk_proj.quant.as_deref();
         let group = match (self.fq2.is_some(), a.k_proj.quant.as_deref(), a.v_proj.quant.as_deref()) {
@@ -534,27 +533,37 @@ impl<'d> Qwen4Exec<'d> {
         let (qr, qo, kr, vr, qn, kn, meta) =
             (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
         let (qb, gb) = (v.qbuf, v.gbuf);
-        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
-        let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * max_ctx * KV_SCALE_BYTES) as u64;
+        let near = self.slots.near_cap as i32;
         let (qi, gi_, out, mi) = (v.qbuf, v.gbuf, v.attn_out, m as i32);
         if self.v8.batch_on.get() {
             // C4 배치 AR: KV append·RoPE 델타·QSA 키/선택·GQA 어텐션 모두 행별 슬롯 파티션(QSA 필수).
-            let sb = self.slot_base;
-            let (kq, ks, vq, vs, rd) = (sb.kq + kvo, sb.ks + so, sb.vq + kvo, sb.vs + so, sb.rope_delta);
+            let kv = self.kv_slot0(ai);
+            let (kq, ks, vq, vs, rd) = (kv.kq, kv.ks, kv.vq, kv.vs, self.slot_base.rope_delta);
             let (kvs, scs) = (self.slots.stride(SlotBuf::Kq) as u64, self.slots.stride(SlotBuf::Ks) as u64);
             let bm = self.batch_meta_ptr()?;
-            let mut p = kargs![qr, qo, kr, vr, qn, kn, bm, qb, gb, kq, ks, vq, vs, kvs, scs, kvm, rd];
-            unsafe { self.lay.launch("qwen4_attn_prep_kv_batch_slot_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            if self.far_on() {
+                let (kqf, ksf, vqf, vsf, fst) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf, self.slots.far_stride() as u64);
+                let mut p = kargs![qr, qo, kr, vr, qn, kn, bm, qb, gb, kq, ks, vq, vs, kvs, scs, kvm, rd, kqf, ksf, vqf, vsf, fst, near];
+                unsafe { self.lay.launch("qwen4_attn_prep_kv_batch_slot_far_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            } else {
+                let mut p = kargs![qr, qo, kr, vr, qn, kn, bm, qb, gb, kq, ks, vq, vs, kvs, scs, kvm, rd];
+                unsafe { self.lay.launch("qwen4_attn_prep_kv_batch_slot_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            }
             self.qsa_attn_batch(ai, a, qi, gi_, out, m)?;
             return self.attn_out_proj_m(a, m);
         }
-        let sp = self.sp();
-        let (kq, ks, vq, vs) = (sp.kq + kvo, sp.ks + so, sp.vq + kvo, sp.vs + so);
-        let (zero_ptr, rd) = (0u64, sp.rope_delta);
-        let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
-        unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        let kv = self.kv_active(ai);
+        let (kq, ks, vq, vs) = (kv.kq, kv.ks, kv.vq, kv.vs);
+        let (zero_ptr, rd) = (0u64, self.sp().rope_delta);
+        if self.far_on() {
+            let (kqf, ksf, vqf, vsf) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf);
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd, kqf, ksf, vqf, vsf, near];
+            unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_far_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        } else {
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
+            unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+        }
         if self.qsa.is_some() {
             self.qsa_attn_inner(ai, a, v.blk_in, meta, qi, gi_, out, m, qsa_pre)?;
         } else if self.cfg.kv_fp16 {

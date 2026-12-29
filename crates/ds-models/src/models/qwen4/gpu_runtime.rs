@@ -25,7 +25,7 @@ use ds_core::{
     Sampler as CoreSampler, SamplerConfig, SparseDist, SparseDistError, SparseRejection,
 };
 
-use ds_cuda::driver::{CudaDriver, CUcontext};
+use ds_cuda::driver::{CudaDriver, CUcontext, DeviceBuf};
 use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{Qwen4Drafter, SpecStats};
 use ds_cuda::qwen4_dflash_ref::DF_BLOCK;
@@ -37,6 +37,7 @@ use ds_cuda::qwen4_vision::{
 use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
+use super::prefix_shared::PrefixLru;
 use super::slots;
 
 /// 기본 512K 컨텍스트(INT8 KV + DFlash2 + 116 MiB O(1) GPU Prefix 캐시, 피크 VRAM ~22,493 MiB ≤ 23,000 MiB).
@@ -306,6 +307,10 @@ pub struct Qwen4GpuRuntime {
     slot_prefill: Vec<Option<SlotPrefill>>,
     /// C4: 직전 작업이 이 슬롯의 B=1 디코드였는가(그 사이 다른 작업이 없으면 드래프트 프리페치를 그대로 쓴다).
     slot_last_b1: Option<usize>,
+    /// C4-P2.5A: 다중 슬롯 공유 Prefix LRU(`DS_MAX_RUNNING ≥ 2`, `DS_SHARED_PREFIX_MIB`, 0이면 비활성).
+    shared_prefix: PrefixLru<DeviceBuf<'static>>,
+    /// C4-P2.5A: 슬롯별 공유 Prefix 복원 토큰 수(`cached_tokens` 보고).
+    slot_cached: Vec<usize>,
 }
 
 /// C4 슬롯 프리필 진행 상태(bounded chunk로 나눠 전진).
@@ -401,7 +406,33 @@ impl Qwen4GpuRuntime {
                 slots::auto_slot_ctx(free, weights_total, fitq2_reserve_mib(free, kv_fp16), max_running, ctx_request, kv_fp16)
             },
         )?;
-        let ctx = plan.slot_ctx;
+        // C4-P2.5A: VRAM Near 최대화 → 가용 RAM 비례 Far Pinned RAM 확장 → 사용자 명시 최우선(DS_KV_FAR_RAM=0이면 기존 그대로).
+        let far_ram = slots::parse_far_ram(std::env::var("DS_KV_FAR_RAM").ok().as_deref());
+        let resident = slots::parse_kv_resident(std::env::var("DS_KV_RESIDENT").ok().as_deref())?;
+        let mem_available = std::fs::read_to_string("/proc/meminfo")
+            .map(|s| ds_cuda::muse_slots::mem_available_bytes(&s))
+            .unwrap_or(0);
+        let free = free_mib.unwrap_or(11776);
+        let kv = slots::plan_qwen4_slots(&slots::KvPlanInput {
+            max_running,
+            vram_avail: (free.saturating_sub(fitq2_reserve_mib(free, kv_fp16)) << 20).saturating_sub(weights_total),
+            mem_available,
+            cap: ctx_request,
+            base_ctx: plan.slot_ctx,
+            slot_ctx: if max_running > 1 { slot_ctx_env } else { ctx_env },
+            resident,
+            far_enabled: far_ram && !kv_fp16 && weights.fitq_version == 2 && plan.slot_ctx > ds_cuda::qwen4_qsa::QSA_DENSE_MAX,
+        })?;
+        let ctx = kv.slot_ctx;
+        if kv.far_cap() > 0 {
+            eprintln!(
+                "[qwen4-far] {max_running}슬롯 × slot_ctx {ctx} = Near {} (VRAM) + Far {} (Pinned RAM {:.2} GiB, MemAvailable {:.1} GiB)",
+                kv.near_cap,
+                kv.far_cap(),
+                kv.far_bytes() as f64 / (1u64 << 30) as f64,
+                mem_available as f64 / (1u64 << 30) as f64
+            );
+        }
         if max_running > 1 {
             eprintln!(
                 "[qwen4-c4] 동시성 {max_running}슬롯 × slot_ctx {ctx} ({}), kv={}",
@@ -437,7 +468,7 @@ impl Qwen4GpuRuntime {
             dn_nw: 2,
         };
         let exec: &'static Qwen4Exec<'static> = Box::leak(Box::new(
-            Qwen4Exec::new_slots(drv, weights, cfg, max_running)
+            Qwen4Exec::new_slots_far(drv, weights, cfg, max_running, kv.near_cap)
                 .map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
         ));
 
@@ -490,7 +521,7 @@ impl Qwen4GpuRuntime {
         let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
-        let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE");
+        let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE") && kv.far_cap() == 0;
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
@@ -567,6 +598,8 @@ impl Qwen4GpuRuntime {
             (weights.stats.resident_bytes + weights.stats.extra_bytes
                 + drafter.map(|d| d.weight_bytes).unwrap_or(0)) / (1024 * 1024)
         );
+        // 공유 Prefix LRU는 다중 슬롯 전용(단독은 기존 O(1) 스냅샷 캐시).
+        let shared_prefix_env = if max_running > 1 { std::env::var("DS_SHARED_PREFIX_MIB").ok() } else { Some("0".into()) };
         let rt = Self {
             drv,
             cx: cx_addr,
@@ -600,6 +633,8 @@ impl Qwen4GpuRuntime {
             slot_reqs: (0..max_running).map(|_| None).collect(),
             slot_prefill: (0..max_running).map(|_| None).collect(),
             slot_last_b1: None,
+            shared_prefix: PrefixLru::new(shared_prefix_env.as_deref()),
+            slot_cached: vec![0; max_running],
         };
         if let Some(pack) = &weights.fitq2_pack {
             warm_host_tables(pack);
@@ -1820,6 +1855,7 @@ impl Qwen4GpuRuntime {
         self.slot_prepare()?;
         self.slot_reqs[slot] = None;
         self.slot_prefill[slot] = None;
+        self.slot_cached[slot] = 0;
         self.exec.select_slot(slot)?;
         if !images.is_empty() {
             self.req = None;
@@ -1858,6 +1894,11 @@ impl Qwen4GpuRuntime {
         let dr = if with_drafter { self.drafter } else { None };
         let len = p.prompt.len();
         let (_, last_rows) = slot_prefill_plan(len);
+        if p.pos == 0 {
+            // 동시 입장한 다른 슬롯이 방금 저장한 스냅샷도 첫 프리필 직전에 조회한다(L < len, L ≤ chunk_end 보장).
+            p.pos = self.restore_shared_prefix(slot, &p.prompt)?;
+            self.slot_cached[slot] = p.pos;
+        }
         let out = if p.pos < p.chunk_end {
             // 청크 구간: bounded 전진. 꼬리 창이 남으면 head 없이 체크포인트까지만(단독 경로와 같은 드래프터 창 기준).
             let head = p.chunk_end == len;
@@ -1865,6 +1906,9 @@ impl Qwen4GpuRuntime {
                 .prefill_step(slot, &p.prompt[..p.chunk_end], p.pos, max_chunk, head, dr, head && p.need_host_logits)
                 .map_err(|e| format!("Qwen4 슬롯 {slot} 청크 프리필 실패: {e}"))?;
             p.pos = step.next_pos;
+            if p.pos == p.chunk_end {
+                self.save_shared_prefix(slot, &p.prompt[..p.chunk_end])?;
+            }
             if !(step.done && head) {
                 self.slot_prefill[slot] = Some(p);
                 return Ok(false);
@@ -1992,6 +2036,43 @@ impl Qwen4GpuRuntime {
         Ok(out)
     }
 
+    /// 슬롯 `slot`이 공유 Prefix에서 복원한 토큰 수(`cached_tokens`).
+    pub fn slot_cached_tokens(&self, slot: usize) -> usize {
+        self.slot_cached.get(slot).copied().unwrap_or(0)
+    }
+
+    /// 공유 Prefix 적중 시 슬롯 파티션으로 D2D 복원하고 복원 길이(미적중 0)를 돌려준다.
+    fn restore_shared_prefix(&mut self, slot: usize, prompt: &[u32]) -> Result<usize, String> {
+        let ex = self.exec;
+        let Some(hit) = self.shared_prefix.lookup(prompt) else { return Ok(0) };
+        let len = hit.tokens.len();
+        ex.restore_slot_prefix(slot, hit.data.as_raw(), len)
+            .map_err(|e| format!("Qwen4 슬롯 {slot} 공유 Prefix 복원 실패: {e}"))?;
+        Ok(len)
+    }
+
+    /// 슬롯 `[0, len)`(4 배수, `≤ near_cap`)을 공유 Prefix로 저장한다. 예산·VRAM 여유(512 MiB 마진)가 없으면 생략.
+    fn save_shared_prefix(&mut self, slot: usize, tokens: &[u32]) -> Result<(), String> {
+        let len = tokens.len();
+        if !self.shared_prefix.enabled() || len == 0 || len % 4 != 0 || len > self.exec.slot_layout().near_cap {
+            return Ok(());
+        }
+        let bytes = self.exec.slot_prefix_bytes(len)? as u64;
+        if !self.shared_prefix.reserve(bytes, tokens) {
+            return Ok(());
+        }
+        let free = self.drv.mem_get_info().map_err(|e| e.to_string())?.0;
+        if free < bytes + (512 << 20) {
+            return Ok(());
+        }
+        let Ok(buf) = self.drv.mem_alloc(bytes as usize) else { return Ok(()) };
+        self.exec
+            .save_slot_prefix(slot, buf.as_raw(), len)
+            .map_err(|e| format!("Qwen4 슬롯 {slot} 공유 Prefix 저장 실패: {e}"))?;
+        self.shared_prefix.insert(tokens, bytes, buf);
+        Ok(())
+    }
+
     /// 슬롯 요청 종료/취소: 스트림 동기화 후 그 슬롯의 GPU·호스트 상태만 초기화(다른 슬롯 무접촉).
     pub fn slot_end(&mut self, slot: usize) {
         if self.check_slot(slot).is_err() {
@@ -2004,6 +2085,7 @@ impl Qwen4GpuRuntime {
         }
         self.slot_reqs[slot] = None;
         self.slot_prefill[slot] = None;
+        self.slot_cached[slot] = 0;
         if let Err(e) = self.exec.reset_slot(slot) {
             eprintln!("[qwen4-c4] 슬롯 {slot} 상태 초기화 실패: {e}");
         }

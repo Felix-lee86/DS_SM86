@@ -352,6 +352,8 @@ pub struct Qwen4Run {
     committed: usize,
     ctx: usize,
     prompt_len: usize,
+    /// 공유 Prefix에서 복원한 토큰 수(DS_MAX_RUNNING ≥ 2).
+    cached: usize,
     t0: Instant,
     prefill_secs: f64,
     decode_t0: Option<Instant>,
@@ -371,15 +373,16 @@ impl Qwen4Run {
     fn stats(&self, cancelled: bool) -> CompletionStats {
         let decode_secs = self.decode_t0.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let per_round = |s: f64| if self.rounds > 0 { s * 1000.0 / self.rounds as f64 } else { 0.0 };
+        let prefill = self.prompt_len.saturating_sub(self.cached);
         CompletionStats {
-            prefill_toks: self.prompt_len,
+            prefill_toks: prefill,
             decode_toks: self.decode_toks,
             reached_length: !self.stopped
                 && !cancelled
                 && !self.abnormal
                 && (self.decode_toks >= self.max_new || self.committed >= self.ctx),
-            cached_toks: 0,
-            prefill_tps: if self.prompt_len > 0 { self.prompt_len as f64 / self.prefill_secs.max(1e-9) } else { 0.0 },
+            cached_toks: self.cached,
+            prefill_tps: if prefill > 0 { prefill as f64 / self.prefill_secs.max(1e-9) } else { 0.0 },
             decode_tps: if self.decode_toks > 0 { self.decode_toks as f64 / decode_secs.max(1e-9) } else { 0.0 },
             cuda_graph_hits: 0,
             cuda_graph_captures: 0,
@@ -431,6 +434,7 @@ impl SlotBackend for Qwen4Backend<'_> {
             committed: tokens.len(),
             ctx: 0,
             prompt_len: tokens.len(),
+            cached: 0,
             t0: Instant::now(),
             prefill_secs: 0.0,
             decode_t0: None,
@@ -462,7 +466,11 @@ impl SlotBackend for Qwen4Backend<'_> {
     fn prefill(&mut self, slot: usize, max_chunk: usize, decode_active: bool) -> Result<bool, String> {
         let mut run = self.runs[slot].take().ok_or_else(|| format!("슬롯 {slot} 실행 상태 없음"))?;
         // 다른 슬롯이 디코드 중이면 드래프터 컨텍스트를 건드리지 않는다(B=1 Spec 수락률 보호, 무손실이라 정확성 무관).
-        let r = self.gpu().and_then(|g| g.slot_prefill_step(slot, max_chunk, !decode_active, &mut run.sampler));
+        let r = self.gpu().and_then(|g| {
+            let r = g.slot_prefill_step(slot, max_chunk, !decode_active, &mut run.sampler);
+            run.cached = g.slot_cached_tokens(slot);
+            r
+        });
         if let Ok(true) = r {
             run.mark_decode_ready();
         }

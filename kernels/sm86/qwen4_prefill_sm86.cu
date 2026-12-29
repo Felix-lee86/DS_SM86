@@ -2010,12 +2010,14 @@ __device__ __forceinline__ uint4 pf_load_v8_i8(const int8_t* __restrict__ vq, co
 // 어텐션 v2(INT8 KV, 전치 m16n8k16): GQA 8헤드에 맞춰 QKᵀ = K[16×16]·Qᵀ[16×8], PV = Vᵀ[16×16]·Pᵀ[16×8]로 전치해
 // 빈 행 0%로 mma 명령 수·레지스터를 모두 절반 감축(점유율 2→4 CTA/SM). INT8 KV(8비트) 대비 FP16 단일 정밀(11비트)로 충분.
 // grid = (M, 2): KV 헤드 kh별로 M행 전체를 연속 스케줄링해 L2 캐시 공유율 2배 극대화. block = 128.
-extern "C" __global__ void __launch_bounds__(128)
-pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
+// FAR = true: 토큰 tk ≥ near_cap의 K/V를 Far Pinned RAM 가상 기저(kqf..vsf)에서 Zero-Copy 직독(FAR = false = 기존 커널).
+template <bool FAR>
+__device__ __forceinline__ void pf_attn_tc2_i8_body(const float* __restrict__ q_in, const float* __restrict__ g_in,
                const int8_t* __restrict__ kq, const __half* __restrict__ ks,
                const int8_t* __restrict__ vq, const __half* __restrict__ vs,
                const int* __restrict__ meta, const int* __restrict__ sel,
-               float* __restrict__ out) {
+               float* __restrict__ out, const int8_t* kqf, const __half* ksf,
+               const int8_t* vqf, const __half* vsf, int near_cap) {
   __shared__ int sTk[2112];
   __shared__ float sS[2][8][68];
   const int row = blockIdx.x, kh = blockIdx.y;
@@ -2056,12 +2058,13 @@ pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
   for (int c0 = 0; c0 < nk; c0 += 64, buf ^= 1) {
     // 1) QKᵀ 전치: A = K[16 keys × 16 dims], Bᵀ = Q[8 heads × 16 dims] → 4B 코얼레싱 로드 + 셔플(LSU 명령 절반)
     const int k_lo = warp * 16 + g, k_hi = k_lo + 8;
+    const bool f_lo = FAR && sTk[c0 + k_lo] >= near_cap, f_hi = FAR && sTk[c0 + k_hi] >= near_cap;
     const size_t tk_lo = (size_t)sTk[c0 + k_lo] * 2 + kh;
     const size_t tk_hi = (size_t)sTk[c0 + k_hi] * 2 + kh;
-    const int8_t* kr_lo = kq + tk_lo * 256 + 4 * t;
-    const int8_t* kr_hi = kq + tk_hi * 256 + 4 * t;
-    const __half* ks_lo = ks + tk_lo * 8;
-    const __half* ks_hi = ks + tk_hi * 8;
+    const int8_t* kr_lo = (f_lo ? kqf : kq) + tk_lo * 256 + 4 * t;
+    const int8_t* kr_hi = (f_hi ? kqf : kq) + tk_hi * 256 + 4 * t;
+    const __half* ks_lo = (f_lo ? ksf : ks) + tk_lo * 8;
+    const __half* ks_hi = (f_hi ? ksf : ks) + tk_hi * 8;
     const int src0 = (g << 2) | (t >> 1);
     const int src1 = (g << 2) | (2 + (t >> 1));
     const int hi16 = (t & 1) << 4;
@@ -2125,10 +2128,12 @@ pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
 #pragma unroll
     for (int ks_i = 0; ks_i < 4; ++ks_i) {
       const int kb = c0 + ks_i * 16 + 2 * t;
-      const uint4 v0 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb] * 2 + kh, dbase, vg);
-      const uint4 v1 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 1] * 2 + kh, dbase, vg);
-      const uint4 v8 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 8] * 2 + kh, dbase, vg);
-      const uint4 v9 = pf_load_v8_i8(vq, vs, (size_t)sTk[kb + 9] * 2 + kh, dbase, vg);
+#define PF_FV(i) (FAR && sTk[i] >= near_cap)
+      const uint4 v0 = pf_load_v8_i8(PF_FV(kb) ? vqf : vq, PF_FV(kb) ? vsf : vs, (size_t)sTk[kb] * 2 + kh, dbase, vg);
+      const uint4 v1 = pf_load_v8_i8(PF_FV(kb + 1) ? vqf : vq, PF_FV(kb + 1) ? vsf : vs, (size_t)sTk[kb + 1] * 2 + kh, dbase, vg);
+      const uint4 v8 = pf_load_v8_i8(PF_FV(kb + 8) ? vqf : vq, PF_FV(kb + 8) ? vsf : vs, (size_t)sTk[kb + 8] * 2 + kh, dbase, vg);
+      const uint4 v9 = pf_load_v8_i8(PF_FV(kb + 9) ? vqf : vq, PF_FV(kb + 9) ? vsf : vs, (size_t)sTk[kb + 9] * 2 + kh, dbase, vg);
+#undef PF_FV
       const uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w}, r1[4] = {v1.x, v1.y, v1.z, v1.w};
       const uint32_t r8[4] = {v8.x, v8.y, v8.z, v8.w}, r9[4] = {v9.x, v9.y, v9.z, v9.w};
 #pragma unroll
@@ -2189,6 +2194,26 @@ pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
     *reinterpret_cast<float4*>(out + h1 * 256 + dbase) = o0;
     *reinterpret_cast<float4*>(out + h1 * 256 + dbase + 4) = o1;
   }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+pf_attn_tc2_i8(const float* __restrict__ q_in, const float* __restrict__ g_in,
+               const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+               const int8_t* __restrict__ vq, const __half* __restrict__ vs,
+               const int* __restrict__ meta, const int* __restrict__ sel,
+               float* __restrict__ out) {
+  pf_attn_tc2_i8_body<false>(q_in, g_in, kq, ks, vq, vs, meta, sel, out, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+// C4-P2.5A Far Pinned RAM KV 청크 프리필 어텐션: 토큰 tk < near_cap → VRAM, tk ≥ near_cap → Far 가상 기저 직독.
+extern "C" __global__ void __launch_bounds__(128)
+pf_attn_tc2_i8_far(const float* __restrict__ q_in, const float* __restrict__ g_in,
+                   const int8_t* __restrict__ kq, const __half* __restrict__ ks,
+                   const int8_t* __restrict__ vq, const __half* __restrict__ vs,
+                   const int* __restrict__ meta, const int* __restrict__ sel,
+                   float* __restrict__ out, const int8_t* kqf, const __half* ksf,
+                   const int8_t* vqf, const __half* vsf, int near_cap) {
+  pf_attn_tc2_i8_body<true>(q_in, g_in, kq, ks, vq, vs, meta, sel, out, kqf, ksf, vqf, vsf, near_cap);
 }
 
 // ───────────────────────────── Phase 2B-4: cuBLAS INT8 dense 경로 ─────────────────────────────

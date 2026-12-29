@@ -7,6 +7,7 @@
 pub mod gpu_runtime;
 pub mod loader;
 pub mod plan;
+mod prefix_shared;
 pub mod slots;
 #[cfg(test)]
 mod tests;

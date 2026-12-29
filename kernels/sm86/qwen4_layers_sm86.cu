@@ -1626,14 +1626,17 @@ __device__ __forceinline__ void q4l_mrope64(float* v256, int pt, int ph, int pw,
 // M-RoPE 지원 Full-Attn prep+KV 저장 커널(기존 qwen4_attn_prep_kv_f32와 동일 레이아웃, spill 0 B).
 // - mrope_pos != nullptr: 프리필용 3D 좌표 [M][3](pt, ph, pw) 적용.
 // - mrope_pos == nullptr: 디코드용 1D 좌표 (pos + *rope_delta) 적용(텍스트는 *rope_delta==0으로 기존과 비트 동일).
-extern "C" __global__ void __launch_bounds__(256)
-qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+// FAR = true: 위치 pos ≥ near_cap이면 KV를 Far Pinned RAM 가상 기저(kqf..vsf = Far 층 시작 − near_cap × 토큰 바이트)에 쓴다.
+// FAR = false 인스턴스는 기존 커널과 같은 본문이다(SASS 비회귀 게이트로 검증).
+template <bool FAR>
+__device__ __forceinline__ void q4l_prep_kv_mrope_body(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
                              const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                              const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
                              const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
                              int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
                              __half* __restrict__ vs, int kv_mode,
-                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
+                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta,
+                             int8_t* kqf, __half* ksf, int8_t* vqf, __half* vsf, int near_cap) {
   __shared__ float sx[256];
   __shared__ float sg[256];
   __shared__ float red[8];
@@ -1641,6 +1644,9 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const int row = blockIdx.y;
   const int pos = meta[0] + row;
+  if constexpr (FAR) {
+    if (pos >= near_cap) { kq = kqf; ks = ksf; vq = vqf; vs = vsf; }
+  }
   int pt, ph, pw;
   if (mrope_pos != nullptr) {
     pt = mrope_pos[row * 3 + 0];
@@ -1713,6 +1719,32 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
       if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                             const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                             const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                             const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
+                             int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
+                             __half* __restrict__ vs, int kv_mode,
+                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
+  q4l_prep_kv_mrope_body<false>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, meta, q_out, g_out, kq, ks, vq, vs, kv_mode,
+                                mrope_pos, rope_delta, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+// C4-P2.5A Far Pinned RAM KV: pos < near_cap → VRAM Near(kq..vs), pos ≥ near_cap → Far 가상 기저(kqf..vsf). INT8 KV 전용.
+// mrope_pos == nullptr && rope_delta == nullptr이면 qwen4_attn_prep_kv_f32와 비트 동일(1D 위치 = pos).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_mrope_far_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                                 const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                 const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                                 const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
+                                 int8_t* kq, __half* ks, int8_t* vq, __half* vs, int kv_mode,
+                                 const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta,
+                                 int8_t* kqf, __half* ksf, int8_t* vqf, __half* vsf, int near_cap) {
+  q4l_prep_kv_mrope_body<true>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, meta, q_out, g_out, kq, ks, vq, vs, kv_mode,
+                               mrope_pos, rope_delta, kqf, ksf, vqf, vsf, near_cap);
 }
 
 // 헤드 h(블록 1개, 워프 8개가 토큰을 나눠 맡는 online-softmax) 디코드 어텐션 + sigmoid(gate). n_kv = pos+1.
@@ -3615,6 +3647,27 @@ qwen4_attn_prep_kv_batch_slot_f32(const float* __restrict__ q_rot, const uint32_
   }
 }
 
+
+// C4-P2.5A 배치 Far: `q4l_prep_kv_mrope_body<true>` 재사용(meta = &pbase[row] → 본문의 `meta[0] + row` = pos[row],
+// RoPE 델타 = 슬롯 slot[row]의 16 B 칸 → 기존 배치 커널과 같은 산술). 행 r의 Near = 슬롯 구간, Far = 슬롯 0 가상 기저 + slot × far_stride.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_batch_slot_far_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                                      const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                      const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                                      const int* __restrict__ bm, float* __restrict__ q_out, float* __restrict__ g_out,
+                                      int8_t* kq_base, __half* ks_base, int8_t* vq_base, __half* vs_base,
+                                      unsigned long long kv_stride, unsigned long long sc_stride, int kv_mode,
+                                      const int* __restrict__ rope_delta,
+                                      int8_t* kqf_base, __half* ksf_base, int8_t* vqf_base, __half* vsf_base,
+                                      unsigned long long far_stride, int near_cap) {
+  const int slot = bm[Q4B_SLOT + blockIdx.y];
+  q4l_prep_kv_mrope_body<true>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, bm + Q4B_PBASE + blockIdx.y, q_out, g_out,
+                               q4b_slot_ptr(kq_base, slot, kv_stride), q4b_slot_ptr(ks_base, slot, sc_stride),
+                               q4b_slot_ptr(vq_base, slot, kv_stride), q4b_slot_ptr(vs_base, slot, sc_stride), kv_mode,
+                               nullptr, rope_delta + slot * 4,
+                               q4b_slot_ptr(kqf_base, slot, far_stride), q4b_slot_ptr(ksf_base, slot, far_stride),
+                               q4b_slot_ptr(vqf_base, slot, far_stride), q4b_slot_ptr(vsf_base, slot, far_stride), near_cap);
+}
 // PLE 배치: `qwen4_ple_fused_f32` 본문 복제(mode 1 앞단 / 2 뒷단, AR M=1과 같은 2런치). 행 r의 conv 히스토리 = 슬롯 slot[r] 구간.
 // grid = (1, B), block = 1024.
 extern "C" __global__ void __launch_bounds__(1024)

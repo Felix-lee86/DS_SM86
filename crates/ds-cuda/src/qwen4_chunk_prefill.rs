@@ -13,7 +13,7 @@ use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PLE_DIM, VOCAB,
+    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, PLE_DIM, VOCAB,
     WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
@@ -223,7 +223,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         // INT8 KV에서는 ks/vs가 실제 KV 스케일 버퍼이므로 절대 별칭하지 않고 전용 할당을 사용한다.
         let na = ex.attn_index.iter().flatten().count();
         let mut pool: Vec<(u64, usize)> = if ex.cfg.kv_fp16 {
-            let bytes = na * ex.cfg.max_ctx * KV_SCALE_BYTES;
+            let bytes = na * ex.slot_layout().near_cap * KV_SCALE_BYTES;
             vec![(ex.sp().ks, bytes), (ex.sp().vs, bytes)]
         } else {
             Vec::new()
@@ -938,7 +938,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let ex = self.ex;
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
-        let ctx = ex.cfg.max_ctx;
         let pre = self.fq2_pre.take();
         if ex.fq2.is_some() {
             let (kl, vl) = (a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?);
@@ -967,13 +966,17 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.tick("attn_proj")?;
         let (qr, qo, kr, vr, qn, kn, meta) = (b.qrot, a.q_proj.out_signs, b.kraw, b.vraw, a.q_norm.ptr, a.k_norm.ptr, b.meta);
         let (qb, gb) = (b.qbuf, b.gbuf);
-        let kvb = if ex.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if ex.cfg.kv_fp16 { 1i32 } else { 0i32 };
-        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-        let sp = ex.sp();
-        let (kq, ks, vq, vs) = (sp.kq + kvo, sp.ks + so, sp.vq + kvo, sp.vs + so);
-        if self.mrope_on.get() {
+        let kv = ex.kv_active(ai);
+        let (kq, ks, vq, vs) = (kv.kq, kv.ks, kv.vq, kv.vs);
+        let (kqf, ksf, vqf, vsf, near) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf, ex.slot_layout().near_cap as i32);
+        let far = ex.far_on();
+        if far {
+            // Far: 1D(mrope_pos·rope_delta = null) 경로는 qwen4_attn_prep_kv_f32와 비트 동일.
+            let (mr, zero_rd) = (if self.mrope_on.get() { b.mrope } else { 0u64 }, 0u64);
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd, kqf, ksf, vqf, vsf, near];
+            unsafe { ex.lay.launch("qwen4_attn_prep_kv_mrope_far_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
+        } else if self.mrope_on.get() {
             let (mr, zero_rd) = (b.mrope, 0u64);
             let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd];
             unsafe { ex.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
@@ -1041,7 +1044,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             }
         } else {
             let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out];
-            if self.attn_tc {
+            if far {
+                if !self.attn_tc {
+                    return Err("Far Pinned RAM KV는 TC 프리필 어텐션 필요(PF_ATTN_TC=0 금지)".into());
+                }
+                let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out, kqf, ksf, vqf, vsf, near];
+                unsafe { self.pf.launch("pf_attn_tc2_i8_far", [m as u32, 2, 1], 128, 0, st, &mut p)? };
+            } else if self.attn_tc {
                 unsafe { self.pf.launch("pf_attn_tc2_i8", [m as u32, 2, 1], 128, 0, st, &mut p)? };
             } else {
                 unsafe { self.qk.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
