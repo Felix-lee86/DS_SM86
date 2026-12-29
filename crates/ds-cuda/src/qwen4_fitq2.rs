@@ -1,6 +1,7 @@
 //! Qwen4 FITQ 2.0의 AR·검증·프리필 공통 실행 경로.
 //! 입력은 항상 원본 FP32 기저. 후속 커널이 H128을 융합하는 곳만 rot_out=0으로 지연한다.
 use std::cell::Cell;
+use std::ffi::c_void;
 
 use crate::driver::{CudaDriver, CudaStream, DeviceBuf};
 use crate::qwen4_cublas::CublasF16;
@@ -78,6 +79,41 @@ impl<'d> Qwen4Exec<'d> {
 }
 
 pub(crate) const WBUF: usize = 16 << 20;
+
+/// `fitq2_q4d_*` 커널 인자(`fq2::Q4dDesc`/`fq2::Q4dArgs`와 같은 배치).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Q4dDesc {
+    w: u64,
+    rows: u64,
+    osign: u64,
+    y: u64,
+    n: u32,
+    cta_begin: u32,
+    rot: u32,
+    nsl: u32,
+    unit: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q4dArgs {
+    a: u64,
+    scales: u64,
+    sums: u64,
+    k: u32,
+    m: u32,
+    count: u32,
+    pad: u32,
+    d: [Q4dDesc; 4],
+}
+
+/// HC down(plain8 [256, 8192])은 전용 커널을 쓴다.
+fn hc_down_shape(l: &GpuLinear) -> bool {
+    l.fitq2_code == Some(15) && l.n == 256 && l.k == 8192
+}
+
 impl<'a, 'd> Batch<'a, 'd> {
     pub fn chunk(mut self, scratch: u64, cb: Option<&'a CublasF16>, wbuf: u64) -> Self {
         self.scratch = scratch;
@@ -165,33 +201,12 @@ impl<'a, 'd> Batch<'a, 'd> {
             };
         }
         if m <= 8 && rot != 1 {
+            if !hc_down_shape(l) {
+                return self.q4d((a, sc, sum), &[(l, y, defer)]);
+            }
             unsafe {
-                if id == 15 && n == 256 && k == 8192 {
-                    let mut p = kargs![w, s, a, sc, y, u, m];
-                    self.k.launch("fitq2_q4_hc_down_kernel", [n, 1, 1], 256, 0, self.st, &mut p)?;
-                    if rot == 128 {
-                        let mut p = kargs![y, o, n];
-                        self.k.launch("fitq2_q4_inverse_kernel", [n / 128, m, 1], 32, 0, self.st, &mut p)?;
-                    }
-                    return Ok(());
-                }
-                if rot == 0 && n >= 4096 && n % 64 == 0 {
-                    let mut p = kargs![w, s, a, sc, sum, y, n, k, m, id, u];
-                    return self.k.launch("fitq2_q4_b64_kernel", [n / 64, 1, 1], 512, 0, self.st, &mut p);
-                }
-                if rot == 128 && n >= 2048 && n % 128 == 0 && k <= 512 {
-                    let mut p = kargs![w, s, o, a, sc, sum, y, n, k, m, id, u, rot];
-                    return self.k.launch("fitq2_mma_s8_b128_kernel", [n / 128, 1, 1], 256, 0, self.st, &mut p);
-                }
-                let mut p = kargs![w, s, a, sc, sum, y, n, k, m, id, u];
-                self.k.launch(
-                    "fitq2_q4_small_kernel",
-                    [n / 16, 1, 1],
-                    (k / 128).min(8) * 32,
-                    (k / 128) * 512,
-                    self.st,
-                    &mut p,
-                )?;
+                let mut p = kargs![w, s, a, sc, y, u, m];
+                self.k.launch("fitq2_q4_hc_down_kernel", [n, 1, 1], 256, 0, self.st, &mut p)?;
                 if rot == 128 {
                     let mut p = kargs![y, o, n];
                     self.k.launch("fitq2_q4_inverse_kernel", [n / 128, m, 1], 32, 0, self.st, &mut p)?;
@@ -213,9 +228,107 @@ impl<'a, 'd> Batch<'a, 'd> {
         }
     }
 
+    /// M<=8 Dense(Phase 2A): 같은 A8 입력·코드·K 투영 1~4개를 `fitq2_q4d_*` 1런치로 실행한다.
+    /// 행·토큰별 누산 순서는 이전 커널과 같다(b64 = 4슬라이스, small·mma_s8 = 순차) → 출력 비트 동일.
+    /// rot=128 투영이 있으면 128행 CTA(stream), 전부 순차·rot=0·K/128이 8의 배수(<=32)면 K 분할(split),
+    /// 그 밖에는 32행 CTA(stream2). 코드별 커널이라 투영들의 코드가 같아야 한다.
+    fn q4d(&self, (a, sc, sum): (u64, u64, u64), items: &[(&GpuLinear, u64, bool)]) -> Result<(), String> {
+        let l0 = items.first().ok_or("q4d 투영 없음")?.0;
+        let code = l0.fitq2_code.ok_or("FITQ2 코드 누락")?;
+        let (k, m) = (l0.k as u32, self.rows as u32);
+        let nb = k / 128;
+        if items.len() > 4 || k % 128 != 0 || m == 0 || m > 8 {
+            return Err(format!("q4d 범위 밖: 투영 {} K={k} M={m}", items.len()));
+        }
+        let mut d = [Q4dDesc::default(); 4];
+        let (mut rot128, mut split) = (false, nb % 8 == 0 && nb <= 32);
+        for (slot, &(l, y, defer)) in d.iter_mut().zip(items) {
+            if l.fitq2_code != Some(code) || l.k != l0.k {
+                return Err(format!("q4d 묶음 코드·K 불일치: {:?}/{} vs {code}/{k}", l.fitq2_code, l.k));
+            }
+            let rot = if defer { 0 } else { l.rot_out as u32 };
+            if rot != 0 && rot != 128 {
+                return Err(format!("q4d rot_out {rot} 미지원"));
+            }
+            // 이전 디스패치: rot=0·N>=4096 → b64(K 4슬라이스), 그 외 → 순차.
+            let nsl = if rot == 0 && l.n >= 4096 && l.n % 64 == 0 { 4 } else { 1 };
+            rot128 |= rot == 128;
+            split &= rot == 0 && nsl == 1;
+            *slot = Q4dDesc {
+                w: l.data,
+                rows: l.s_row,
+                osign: l.out_signs,
+                y,
+                n: l.n as u32,
+                cta_begin: 0,
+                rot,
+                nsl,
+                unit: l.unit,
+                pad: 0,
+            };
+        }
+        let (kind, rows_per_cta, block) = if rot128 {
+            ("stream", 128, 256)
+        } else if split {
+            ("split", 16, 256)
+        } else {
+            ("stream2", 32, 64)
+        };
+        let mut ctas = 0u32;
+        for slot in d.iter_mut().take(items.len()) {
+            if slot.n % rows_per_cta != 0 {
+                return Err(format!("q4d {kind}: N={} 이 {rows_per_cta}의 배수가 아니다", slot.n));
+            }
+            slot.cta_begin = ctas;
+            ctas += slot.n / rows_per_cta;
+        }
+        let mut args = Q4dArgs { a, scales: sc, sums: sum, k, m, count: items.len() as u32, pad: 0, d };
+        let mut p: [*mut c_void; 1] = [(&mut args as *mut Q4dArgs).cast()];
+        let name = self.ex.nm(format!("fitq2_q4d_{kind}_c{code}_kernel"));
+        unsafe { self.k.launch(name, [ctas, 1, 1], block, 0, self.st, &mut p) }
+    }
+
     pub fn dense(&self, x: u64, l: &GpuLinear, y: u64, defer: bool) -> Result<(), String> {
         let a8 = self.quant(x, l.sign_in, l.k as u32)?;
         self.dense_a8(a8, l, y, defer)
+    }
+
+    /// lm_head(rot_out=1, M<=8) + KO-Gate rank-1 융합: `y = fma(vh[m], U[r], 로짓)`(H14).
+    /// `vh = alpha·(V·h)`는 호출자가 `qwen4_ko_gate_vh_f32`로 먼저 만든다. alpha=0이면 `dense`를 쓴다.
+    pub fn dense_kg(&self, x: u64, l: &GpuLinear, y: u64, vh: u64, u: u64) -> Result<(), String> {
+        if l.rot_out != 1 || self.rows > 8 || self.chunked {
+            return Err(format!("KO-Gate 융합 헤드 범위 밖: rot_out={} rows={}", l.rot_out, self.rows));
+        }
+        let (a, sc, sum) = self.quant(x, l.sign_in, l.k as u32)?;
+        let (w, s, o, id, unit) = (l.data, l.s_row, l.out_signs, l.fitq2_code.ok_or("FITQ2 코드 누락")?, l.unit);
+        let (n, k, m) = (l.n as u32, l.k as u32, self.rows as u32);
+        let mut p = kargs![w, s, o, a, sc, sum, y, n, k, m, unit, vh, u];
+        let name = self.ex.nm(format!("fitq2_mma_s8_b128_kg_c{id}_kernel"));
+        unsafe { self.k.launch(name, [n / 16, m.div_ceil(8), 1], 256, 0, self.st, &mut p) }
+    }
+
+    /// 같은 입력 `x`를 읽는 선형 묶음(qkv+z, q+k+v+idx, gate+up, PLE key+value).
+    /// sign_in·K·코드가 같으면 양자화 1회 + q4d 1런치, 아니면 투영별로 실행한다(결과는 같다).
+    pub fn dense_group(&self, x: u64, items: &[(&GpuLinear, u64, bool)]) -> Result<(), String> {
+        let l0 = items.first().ok_or("Dense 묶음 비어 있음")?.0;
+        let a8 = self.quant(x, l0.sign_in, l0.k as u32)?;
+        let same = |l: &GpuLinear| l.sign_in == l0.sign_in && l.k == l0.k;
+        let fused = self.rows <= 8
+            && items.len() <= 4
+            && items.iter().all(|&(l, _, defer)| {
+                same(l) && l.fitq2_code == l0.fitq2_code && (defer || l.rot_out != 1) && !hc_down_shape(l)
+            });
+        if fused {
+            return self.q4d(a8, items);
+        }
+        for &(l, y, defer) in items {
+            if same(l) {
+                self.dense_a8(a8, l, y, defer)?;
+            } else {
+                self.dense(x, l, y, defer)?;
+            }
+        }
+        Ok(())
     }
 
     /// GDN 출력 게이트(헤드별 RMSNorm × sigmoid(z)) + out_proj 입력 H128+A8을 1커널로 만든 뒤 out_proj를 실행한다(H2).
@@ -231,26 +344,6 @@ impl<'a, 'd> Batch<'a, 'd> {
             self.fq.pf2.launch("fitq2_pf_gdn_gate_quant_kernel", [32, self.rows as u32, 1], 32, 0, self.st, &mut p)?;
         }
         self.dense_a8((a, sc, sum), l, y, l.rot_out == 128)
-    }
-
-    /// 같은 입력 `x`·`sign_in`을 공유하는 두 선형을 양자화 1회로 연속 실행한다(예: PLE key/value).
-    pub fn dense_pair(
-        &self,
-        x: u64,
-        l0: &GpuLinear,
-        y0: u64,
-        defer0: bool,
-        l1: &GpuLinear,
-        y1: u64,
-        defer1: bool,
-    ) -> Result<(), String> {
-        let a8 = self.quant(x, l0.sign_in, l0.k as u32)?;
-        self.dense_a8(a8, l0, y0, defer0)?;
-        if l1.sign_in == l0.sign_in && l1.k == l0.k {
-            self.dense_a8(a8, l1, y1, defer1)
-        } else {
-            self.dense(x, l1, y1, defer1)
-        }
     }
 
     pub fn hc(
@@ -365,7 +458,7 @@ impl<'a, 'd> Batch<'a, 'd> {
         let dp = mlp.shared_down_proj.quant.as_deref().ok_or("공유 down 누락")?;
         if !self.chunked && self.rows <= 8 && gp.rot_out == 128 && up.rot_out == 128 && dp.k == 512 {
             // gate/up은 defer=true(역회전 지연), swiglu 커널에서 역회전 + SwiGLU + down용 A8 양자화를 1방 융합!
-            self.dense_pair(x, gp, g, true, up, u, true)?;
+            self.dense_group(x, &[(gp, g, true), (up, u, true)])?;
             let (a, sc, sum) = self.buffers();
             let (gos, uos, dis) = (gp.out_signs, up.out_signs, dp.sign_in);
             let mut p = kargs![g, u, gos, uos, dis, a, sc, sum];
@@ -460,5 +553,19 @@ impl<'a, 'd> Batch<'a, 'd> {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `fitq2_q4d_*` 커널 인자(`fq2::Q4dDesc`/`fq2::Q4dArgs`)와 같은 크기·배치여야 한다.
+    #[test]
+    fn q4d_args_match_kernel_abi() {
+        assert_eq!(std::mem::size_of::<Q4dDesc>(), 56);
+        assert_eq!(std::mem::size_of::<Q4dArgs>(), 264);
+        assert_eq!(std::mem::offset_of!(Q4dArgs, d), 40);
+        assert_eq!(std::mem::offset_of!(Q4dDesc, unit), 48);
     }
 }

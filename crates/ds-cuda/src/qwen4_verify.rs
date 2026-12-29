@@ -424,13 +424,20 @@ impl<'d> Qwen4Exec<'d> {
         if g.in_proj_z.sign_in != g.in_proj_qkv.sign_in {
             return Err(format!("층 {l}: in_proj_z와 in_proj_qkv의 sign_in이 다르다"));
         }
-        // in_proj_qkv(main) ∥ in_proj_z(side) 병렬 실행
-        self.ev_fork.record(&self.stream).map_err(s)?;
-        self.side.wait_event(&self.ev_fork).map_err(s)?;
-        self.gemv_lin_m_on(&self.side, if self.fq2.is_some() { v.blk_in } else { v.xrot }, &g.in_proj_z, v.zbuf, m)?;
-        self.ev_join.record(&self.side).map_err(s)?;
-        self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &g.in_proj_qkv, v.qkv, m)?;
-        self.stream.wait_event(&self.ev_join).map_err(s)?;
+        if self.fq2.is_some() {
+            // in_proj_qkv + in_proj_z: 같은 입력·부호 → A8 1회 + Dense 1런치(Phase 2A).
+            let (qkv, z) = (&g.in_proj_qkv, &g.in_proj_z);
+            self.batch(&self.stream, m)
+                .dense_group(v.blk_in, &[(qkv, v.qkv, qkv.rot_out == 128), (z, v.zbuf, z.rot_out == 128)])?;
+        } else {
+            // in_proj_qkv(main) ∥ in_proj_z(side) 병렬 실행
+            self.ev_fork.record(&self.stream).map_err(s)?;
+            self.side.wait_event(&self.ev_fork).map_err(s)?;
+            self.gemv_lin_m_on(&self.side, v.xrot, &g.in_proj_z, v.zbuf, m)?;
+            self.ev_join.record(&self.side).map_err(s)?;
+            self.gemv_lin_m(v.xrot, &g.in_proj_qkv, v.qkv, m)?;
+            self.stream.wait_event(&self.ev_join).map_err(s)?;
+        }
         let (qkv, z, x, qo, zo) = (v.qkv, v.zbuf, v.blk_in, g.in_proj_qkv.out_signs, g.in_proj_z.out_signs);
         let (wa, wb, cw, al, dt, nw) = (g.in_proj_a.ptr, g.in_proj_b.ptr, g.conv1d.ptr, g.a_log.ptr, g.dt_bias.ptr, g.norm.ptr);
         let ring = self.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
@@ -466,20 +473,33 @@ impl<'d> Qwen4Exec<'d> {
         let v = &self.v8.b;
         let ai = self.attn_index[l].ok_or("Attn 인덱스")?;
         let max_ctx = self.cfg.max_ctx;
-        // q_proj(main) ∥ k_proj+v_proj(+QSA index_qk_proj)(side) 병렬 실행
-        self.ev_fork.record(&self.stream).map_err(s)?;
-        self.side.wait_event(&self.ev_fork).map_err(s)?;
-        self.gemv_bf16_m(&self.side, v.blk_in, &a.k_proj, v.kraw, m)?;
-        self.gemv_bf16_m(&self.side, v.blk_in, &a.v_proj, v.vraw, m)?;
-        let qsa_pre = if self.qsa.is_some() {
-            self.qsa_idx_proj_on(&self.side, a, v.blk_in, m)?;
-            true
-        } else {
-            false
+        let qsa_pre = self.qsa.is_some();
+        let idx = a.index_qk_proj.quant.as_deref();
+        let group = match (self.fq2.is_some(), a.k_proj.quant.as_deref(), a.v_proj.quant.as_deref()) {
+            (true, Some(kl), Some(vl)) if !qsa_pre || idx.is_some() => Some((kl, vl)),
+            _ => None,
         };
-        self.ev_join.record(&self.side).map_err(s)?;
-        self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &a.q_proj, v.qrot, m)?;
-        self.stream.wait_event(&self.ev_join).map_err(s)?;
+        if let Some((kl, vl)) = group {
+            // q + k + v(+QSA index_qk) : 같은 입력·부호 → A8 1회 + Dense 1런치(Phase 2A).
+            let q = &a.q_proj;
+            let mut items = vec![(q, v.qrot, q.rot_out == 128), (kl, v.kraw, false), (vl, v.vraw, false)];
+            if let (Some(il), Some(qs)) = (idx, self.qsa.as_ref()) {
+                items.push((il, qs.idx_proj, false));
+            }
+            self.batch(&self.stream, m).dense_group(v.blk_in, &items)?;
+        } else {
+            // q_proj(main) ∥ k_proj+v_proj(+QSA index_qk_proj)(side) 병렬 실행
+            self.ev_fork.record(&self.stream).map_err(s)?;
+            self.side.wait_event(&self.ev_fork).map_err(s)?;
+            self.gemv_bf16_m(&self.side, v.blk_in, &a.k_proj, v.kraw, m)?;
+            self.gemv_bf16_m(&self.side, v.blk_in, &a.v_proj, v.vraw, m)?;
+            if qsa_pre {
+                self.qsa_idx_proj_on(&self.side, a, v.blk_in, m)?;
+            }
+            self.ev_join.record(&self.side).map_err(s)?;
+            self.gemv_lin_m(if self.fq2.is_some() { v.blk_in } else { v.xrot }, &a.q_proj, v.qrot, m)?;
+            self.stream.wait_event(&self.ev_join).map_err(s)?;
+        }
         let (qr, qo, kr, vr, qn, kn, meta) =
             (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
         let (qb, gb) = (v.qbuf, v.gbuf);
@@ -580,7 +600,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         if self.fq2.is_some() {
             let batch = self.batch(&self.stream, m);
-            batch.dense_pair(v.inbuf + OFF8_PLE, &p.key_proj, v.key_rot, true, &p.value_proj, v.val_rot, true)?;
+            batch.dense_group(v.inbuf + OFF8_PLE, &[(&p.key_proj, v.key_rot, true), (&p.value_proj, v.val_rot, true)])?;
         } else {
             self.rot_in2048_m(v.inbuf + OFF8_PLE, p.key_proj.sign_in, v.emb_rot, PLE_DIM, m)?;
             self.ev_fork.record(&self.stream).map_err(s)?;
@@ -617,17 +637,20 @@ impl<'d> Qwen4Exec<'d> {
         let mut p = kargs![gr, zero, xn2, lsg, hf, hr, zero];
         unsafe { self.lay.launch("qwen4_hc_mix_out_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut p)? };
         let alpha = self.alpha.get();
-        let fused_kg = self.fq2.is_none() && alpha != 0.0
-            && matches!(lm.kind, LinearKind::Plain8)
-            && lm.n % 64 == 0
-            && lm.k % 1024 == 0
+        // KO-Gate rank-1 헤드 융합: FITQ2는 lm_head 에필로그(H14), FITQ1은 plain8 TC 커널.
+        let fused_kg = alpha != 0.0
             && m <= MM
-            && self.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1);
+            && self.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1)
+            && (self.fq2.is_some() || (matches!(lm.kind, LinearKind::Plain8) && lm.n % 64 == 0 && lm.k % 1024 == 0));
         if fused_kg {
-            let kg = self.w.ko_gate.as_ref().unwrap();
+            let kg = self.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
             let (h, vv, vh, hid) = (v.hfin, kg.v.as_raw(), v.kg_vh, kg.hidden as i32);
             let mut p = kargs![h, vv, vh, hid, alpha];
             unsafe { self.fit.launch("qwen4_ko_gate_vh_f32", [m as u32, 1, 1], 256, 0, &self.stream, &mut p)? };
+            if self.fq2.is_some() {
+                self.batch(&self.stream, m).dense_kg(v.hfin, lm, v.logits, vh, kg.u.as_raw())?;
+                return self.head_argmax(m);
+            }
             let (xr, data, s_row, lg, kgu, ni, ki, mi) =
                 (v.hrot, lm.data, lm.s_row, v.logits, kg.u.as_raw(), lm.n as i32, lm.k as i32, m as i32);
             let mut p = kargs![xr, data, s_row, lg, vh, kgu, ni, ki, mi];
@@ -653,6 +676,11 @@ impl<'d> Qwen4Exec<'d> {
                 };
             }
         }
+        self.head_argmax(m)
+    }
+
+    fn head_argmax(&self, m: usize) -> Result<(), String> {
+        let v = &self.v8.b;
         if self.v8.skip_argmax.get() {
             return Ok(());
         }

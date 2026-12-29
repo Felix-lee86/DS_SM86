@@ -520,17 +520,22 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         let hn1 = b.hn + (DF_H * 4) as u64;
         // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용(rank-1이면 lm_head 커널 내 1방 융합: apply_ko_gate 7 MB R+W 제거!).
         let alpha = self.ex.alpha.get();
-        let fused_kg = self.ex.fq2.is_none() && alpha != 0.0
-            && self.use_tc.get()
-            && self.ex.w.lm_head.k % 1024 == 0
-            && self.ex.w.lm_head.n % 16 == 0
-            && self.ex.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1);
-        if fused_kg {
-            let kg = self.ex.w.ko_gate.as_ref().unwrap();
+        let lm = &self.ex.w.lm_head;
+        // KO-Gate rank-1 헤드 융합: FITQ2는 lm_head 에필로그(H14, 타깃과 같은 커널), FITQ1은 TC GEMV.
+        let fused_kg = alpha != 0.0
+            && self.ex.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1)
+            && (self.ex.fq2.is_some() || (self.use_tc.get() && lm.k % 1024 == 0 && lm.n % 16 == 0));
+        if fused_kg && self.ex.fq2.is_some() {
+            let kg = self.ex.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
             let (h, vv, vh, hid) = (hn1, kg.v.as_raw(), b.kg_vh, kg.hidden as i32);
             let mut p = kargs![h, vv, vh, hid, alpha];
             unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [7, 1, 1], 256, 0, st, &mut p)? };
-            let lm = &self.ex.w.lm_head;
+            self.ex.batch(st, 7).dense_kg(hn1, lm, b.logits, vh, kg.u.as_raw())?;
+        } else if fused_kg {
+            let kg = self.ex.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
+            let (h, vv, vh, hid) = (hn1, kg.v.as_raw(), b.kg_vh, kg.hidden as i32);
+            let mut p = kargs![h, vv, vh, hid, alpha];
+            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [7, 1, 1], 256, 0, st, &mut p)? };
             let mut pm = Q4DMats { x: b.hrot, nmat: 1, k: lm.k as i32, mrows: 7, ..Default::default() };
             pm.m[0] = Q4DMat { u8: lm.data, s: lm.s_row, y: b.logits, n: lm.n as i32, blk0: 0 };
             let blk = (lm.n / 16).div_ceil(4);
