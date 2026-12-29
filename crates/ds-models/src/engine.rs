@@ -1792,7 +1792,10 @@ impl InferenceEngine {
                 .as_deref()
                 .is_some_and(|runtime| runtime.info().prefix_cache),
             ModelKind::Muse => self.prefix_cache_enabled,
-            ModelKind::Hy41 => false,
+            ModelKind::Hy41 => self
+                .hy41_gpu
+                .as_deref()
+                .is_some_and(|gpu| gpu.prefix_reuse_enabled()),
         }
     }
 
@@ -2557,16 +2560,17 @@ impl InferenceEngine {
         let mut stopped = false;
 
         let prefill_started = Instant::now();
-        let (prompt_tokens, mut logits, mut hidden) = {
+        let (prompt_tokens, mut logits, mut hidden, cached_toks) = {
             let Self { hy41_gpu, .. } = self;
             let gpu = hy41_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Hy41 GPU 실행기 누락".into()))?;
             if all_images.is_empty() {
-                let (logits, hidden) = gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?;
-                (prompt_tokens, logits, hidden)
+                let (logits, hidden, reused) =
+                    gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?;
+                (prompt_tokens, logits, hidden, reused)
             } else {
-                let (expanded, logits, hidden) = gpu
+                let (expanded, logits, hidden, reused) = gpu
                     .begin_request_with_images(&prompt_tokens, &all_images)
                     .map_err(EngineError::Gpu)?;
                 eprintln!(
@@ -2574,11 +2578,11 @@ impl InferenceEngine {
                     all_images.len(),
                     expanded.len()
                 );
-                (expanded, logits, hidden)
+                (expanded, logits, hidden, reused)
             }
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64();
-        let prefill_toks = prompt_tokens.len();
+        let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
         let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
 
         let mut anchor = self.sampler.sample(&mut logits);
@@ -2593,7 +2597,7 @@ impl InferenceEngine {
                 && !cancelled
                 && !abnormal
                 && decode_toks < self.max_new_tokens
-                && prompt_tokens.len() + decode_toks <= max_ctx)
+                && prompt_tokens.len() + decode_toks < max_ctx)
         {
             if !has_batch {
                 let round_started = Instant::now();
@@ -2701,7 +2705,7 @@ impl InferenceEngine {
                 0.0
             }
         };
-        let out_of_ctx = prompt_tokens.len() + decode_toks > max_ctx;
+        let out_of_ctx = prompt_tokens.len() + decode_toks >= max_ctx;
         Ok(CompletionStats {
             prefill_toks,
             decode_toks,
@@ -2709,7 +2713,7 @@ impl InferenceEngine {
                 && !cancelled
                 && !abnormal
                 && (decode_toks >= self.max_new_tokens || out_of_ctx),
-            cached_toks: 0,
+            cached_toks,
             prefill_tps,
             decode_tps,
             cuda_graph_hits: 0,

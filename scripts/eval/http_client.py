@@ -81,6 +81,11 @@ class EvalClient:
      try:chunk=json.loads(p)
      except ValueError:continue
      now=time.perf_counter()
+     if chunk.get('error') is not None:
+      err_obj=chunk.get('error')
+      error=str(err_obj.get('message') or err_obj) if isinstance(err_obj,dict) else str(err_obj)
+      raw_err=p
+      continue
      if isinstance(chunk.get('usage'),dict):usage=chunk['usage']
      if isinstance(chunk.get('ds_sm86'),dict):server_stats=chunk['ds_sm86']
      ch=chunk.get('choices')

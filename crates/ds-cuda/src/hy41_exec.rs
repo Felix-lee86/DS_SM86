@@ -570,6 +570,9 @@ impl<'d> Kernels<'d> {
     /// 단마다 출력이 입력의 1/4 이하라 두 영역을 번갈아 써도 넘치지 않는다.
     #[allow(clippy::too_many_arguments)]
     fn idx_multi(&self, q: u64, keys: u64, w: u64, pos: u64, a: u64, b: u64, sel: u64, rows: usize, n: usize) -> Result<()> {
+        if n > IDX_CHUNK && (a % 8 != 0 || b % 8 != 0) {
+            return Err(format!("Hy41 인덱서 트리 버퍼 8바이트 비정렬: a=0x{a:x}, b=0x{b:x}, n={n}"));
+        }
         let s = "hy41_idx_pf_select_kernel";
         self.raw(&self.idx, "hy41_idx_pf_score_kernel", n.div_ceil(16), rows, 128, args![q, keys, w, pos, a, n as i32])?;
         let (mut scores, mut src, mut dst, mut len) = (a, 0u64, b, n);
@@ -1122,6 +1125,26 @@ const IDX_CHUNK: usize = 2048;
 /// 풀 `n`개 행의 선택 트리 1단 출력(청크별 Top-512 u64 키) 바이트. 청크가 1개면 트리가 없다.
 const fn idx_tree_bytes(n: usize) -> usize {
     if n > IDX_CHUNK { n.div_ceil(IDX_CHUNK) * 512 * 8 } else { 0 }
+}
+/// 대배치 프리필 인덱서 타일(`wd.out` 잔여 공간)에서 `(sub행 수, 8바이트 정렬된 점수 영역 바이트)`를 계산한다.
+/// `hy41_idx_pf_select_kernel`의 `Key* out`은 8바이트(`u64`) 정렬이 필수이므로 `sub*count*4`를 8바이트 올림한다.
+const fn idx_wide_sub_and_score_bytes(out_len: usize, head: usize, m: usize, count: usize) -> (usize, usize) {
+    if count == 0 || m == 0 || out_len <= head {
+        return (0, 0);
+    }
+    let unit = count * 4 + idx_tree_bytes(count);
+    let mut sub = (out_len - head) / unit;
+    if sub > m {
+        sub = m;
+    }
+    while sub > 0 {
+        let score_bytes = (sub * count * 4).next_multiple_of(8);
+        if head + score_bytes + sub * idx_tree_bytes(count) <= out_len {
+            return (sub, score_bytes);
+        }
+        sub -= 1;
+    }
+    (0, 0)
 }
 /// SWA 밀집 프리필의 BF16 창 + cp.async 2단 커널. `HY41_PF_WIN=0`이면 기존 타일 로드(A/B용).
 fn hy41_pf_win() -> bool {
@@ -2162,10 +2185,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             if head > wd.out.len() {
                 return Err(format!("Hy41 인덱서 타일 버퍼 부족 {head} > {}", wd.out.len()));
             }
-            let sub = if sparse && hy41_pf_attn_tc() && (count <= IDX_CHUNK || hy41_idx_multi()) {
-                ((wd.out.len() - head) / (count * 4 + idx_tree_bytes(count))).min(m)
+            let (sub, score_bytes) = if sparse && hy41_pf_attn_tc() && (count <= IDX_CHUNK || hy41_idx_multi()) {
+                idx_wide_sub_and_score_bytes(wd.out.len(), head, m, count)
             } else {
-                0
+                (0, 0)
             };
             let batch = sub > 0;
             let qbase = out;
@@ -2240,7 +2263,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             if batch {
                 let weights = hbase;
                 let sel = wd.sel.as_raw();
-                let tree = sbase + (sub * count * 4) as u64;
+                let tree = sbase + score_bytes as u64;
                 for r0 in (0..m).step_by(sub) {
                     let o = r0 as u64;
                     k.idx_multi(
@@ -3579,6 +3602,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             "fp32"
         }
     }
+    /// 멀티턴 프리픽스 KV 재사용 활성 여부(`/health`용).
+    pub fn prefix_reuse_enabled(&self) -> bool {
+        self.prefix_reuse && self.exec.ring_snap.is_some()
+    }
     /// 전 층 KV 캐시 바이트(DSA 절대 위치 + SWA 링, 스케일 포함).
     pub fn kv_cache_bytes(&self) -> usize {
         self.exec
@@ -4748,6 +4775,23 @@ mod tests {
         div[1024] = 9;
         assert_eq!(reuse_resume_point(Some(1024), &hist, &div), Some(1024), "c 이후 불일치는 재프리필 구간");
         assert_eq!(reuse_resume_point(Some(1024), &hist[..1000], &p2), None, "히스토리 부족");
+    }
+
+    #[test]
+    fn idx_wide_tree_pointer_is_8byte_aligned_for_odd_counts() {
+        let out_len = 512 * 64 * 256 * 4; // 32 MiB (wd.out)
+        for &m in &[1usize, 15, 16, 17, 181, 255, 511, 512] {
+            let head = m * (2048 + 16 + 3 * 128) * 4;
+            assert_eq!(head % 8, 0);
+            for &count in &[2049usize, 2051, 8191, 28717, 29999, 30001, 32767, 32768] {
+                let (sub, score_bytes) = idx_wide_sub_and_score_bytes(out_len, head, m, count);
+                assert!(sub > 0, "m={m} count={count}");
+                assert!(sub <= m);
+                assert_eq!(score_bytes % 8, 0, "8바이트 정렬 필수: m={m} count={count} sub={sub}");
+                assert!(score_bytes >= sub * count * 4);
+                assert!(head + score_bytes + sub * idx_tree_bytes(count) <= out_len);
+            }
+        }
     }
 
     #[test]

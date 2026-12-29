@@ -227,6 +227,11 @@ mod linux_impl {
             self.exec.cublas_available()
         }
 
+        /// 멀티턴 프리픽스 KV 재사용 활성 여부(`/health`용).
+        pub fn prefix_reuse_enabled(&self) -> bool {
+            self.exec.prefix_reuse_enabled()
+        }
+
         /// KV/토큰 히스토리·멀티턴 재사용 체크포인트 전체 초기화(GPU Hot-LRU 전문가 캐시는 유지).
         pub fn reset_session(&mut self) {
             let _ = self.bind_ctx();
@@ -246,9 +251,9 @@ mod linux_impl {
             self.vision.is_some()
         }
 
-        /// 프롬프트를 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다. 직전 요청의
+        /// 프롬프트를 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D], reused_tokens)`를 반환한다. 직전 요청의
         /// 재사용 체크포인트까지 접두가 같으면 그 KV를 VRAM에서 그대로 쓰고 나머지만 프리필한다.
-        pub fn begin_request(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        pub fn begin_request(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
             self.bind_ctx()?;
             if prompt_ids.is_empty() {
                 return Err("Hy41 빈 프롬프트는 프리필 불가".into());
@@ -258,7 +263,7 @@ mod linux_impl {
                     if reused > 0 {
                         eprintln!("[hy41] 프리픽스 재사용 {reused}/{} 토큰(재프리필 {})", prompt_ids.len(), prompt_ids.len() - reused);
                     }
-                    Ok((logits, hidden))
+                    Ok((logits, hidden, reused))
                 }
                 Err(e) => {
                     self.exec.reset_session();
@@ -268,15 +273,15 @@ mod linux_impl {
         }
 
         /// 이미지 포함 요청을 처리한다. `rgb_images`가 비어 있으면 `begin_request`와 동일하다.
-        /// 반환값: `(이미지 자리 확장 프롬프트 토큰, logits[VOCAB], hidden[D])`.
+        /// 반환값: `(이미지 자리 확장 프롬프트 토큰, logits[VOCAB], hidden[D], reused_tokens)`.
         pub fn begin_request_with_images(
             &mut self,
             prompt_ids: &[u32],
             rgb_images: &[(Vec<u8>, usize, usize)],
-        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>), String> {
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
             if rgb_images.is_empty() {
-                let (logits, hidden) = self.begin_request(prompt_ids)?;
-                return Ok((prompt_ids.to_vec(), logits, hidden));
+                let (logits, hidden, reused) = self.begin_request(prompt_ids)?;
+                return Ok((prompt_ids.to_vec(), logits, hidden, reused));
             }
             self.bind_ctx()?;
             if prompt_ids.is_empty() {
@@ -330,7 +335,7 @@ mod linux_impl {
                 .exec
                 .forward_prefill_with_vision(&expanded, &vision_spans)
                 .map_err(|e| format!("Hy41 비전 프리필 실패: {e}"))?;
-            Ok((expanded, logits, hidden))
+            Ok((expanded, logits, hidden, 0))
         }
 
         /// AR 1토큰 전파 후 `logits[VOCAB]`를 반환한다.
@@ -473,6 +478,10 @@ mod stub_impl {
             false
         }
 
+        pub fn prefix_reuse_enabled(&self) -> bool {
+            false
+        }
+
         pub fn reset_session(&mut self) {}
 
         pub fn end_request(&mut self) {}
@@ -481,7 +490,7 @@ mod stub_impl {
             false
         }
 
-        pub fn begin_request(&mut self, _prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        pub fn begin_request(&mut self, _prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
             Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
         }
 
@@ -489,7 +498,7 @@ mod stub_impl {
             &mut self,
             _prompt_ids: &[u32],
             _rgb_images: &[(Vec<u8>, usize, usize)],
-        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>), String> {
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
             Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
         }
 

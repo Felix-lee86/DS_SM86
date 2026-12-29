@@ -1729,7 +1729,8 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
                 }
                 vec![Event::default().data(done.to_string()), Event::default().data("[DONE]")]
             }
-            Err((_, message)) => {
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
                 vec![sse_error_event(&message), Event::default().data("[DONE]")]
             }
         };
@@ -1885,7 +1886,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
                     if tool_count.load(Ordering::Relaxed) > 0 { "tool_calls" } else if done_stop.load(Ordering::Relaxed) { "stop" } else if stats.reached_length { "length" } else { "stop" }, include_usage),
                 Event::default().data("[DONE]"),
             ],
-            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
         };
         return match spawn_streaming_response(
             &state,
@@ -2062,7 +2066,10 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
                     .data(json!({ "type": "message_stop" }).to_string()),
                 Event::default().data("[DONE]"),
             ],
-            Err((_, message)) => vec![sse_error_event(&message), Event::default().data("[DONE]")],
+            Err((code, message)) => {
+                eprintln!("[ds-server][sse-error] status={} {message}", code.as_u16());
+                vec![sse_error_event(&message), Event::default().data("[DONE]")]
+            }
         };
         return match spawn_streaming_response(
             &state,

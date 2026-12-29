@@ -32,6 +32,8 @@ class Hd(BaseHTTPRequestHandler):
   if not stream:
    self._json(200,{'id':'x','object':'chat.completion','model':MODEL,'choices':[{'index':0,'message':{'role':'assistant','content':c},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n,'prompt_tokens_details':details}});return
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Connection','close');self.end_headers()
+  if self.server.state.f('sse_error'):
+   self._sse({'error':{'message':'CUDA Driver API error 716'}},False);self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush();return
   ev=self.server.state.f('sse_event_line');step=max(1,len(c)//4) if c else 1
   for i in range(0,len(c),step) if c else [0]:
    piece=c[i:i+step] if c else ''
@@ -223,3 +225,9 @@ class T(unittest.TestCase):
   md='\n'.join(dolsoe_eval._render_speedbench({'longctx':d2}))
   self.assertIn('2K',md);self.assertIn('16K',md)
   self.assertNotIn('32K',md)
+ def test_stream_sse_error_detected(self):
+  from http_client import EvalClient
+  self.st.faults.add('sse_error')
+  r=EvalClient(self.url,timeout=10.0).chat([{'role':'user','content':'hi'}],MODEL,stream=True,max_tokens=4)
+  self.assertFalse(r['ok'])
+  self.assertIn('716',r['error'] or '')
