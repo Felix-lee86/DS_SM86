@@ -35,7 +35,7 @@ const MASK_TOKEN_ID: u32 = 120009;
 const CORR_RANK: usize = 128;
 const CORR_DIM: usize = 2 * D;
 /// 드래프터가 KV를 공유하는 타깃 DSA층(모두 32-head DSA).
-pub const DFLY_TARGET_KV_LAYERS: [usize; DFLY_LAYERS] = [25, 29, 33, 37, 41];
+pub use crate::hy41_weights::DFLY_TARGET_KV_LAYERS;
 const ROPE_THETA: f32 = 1e7f32;
 
 type Result<T> = std::result::Result<T, String>;

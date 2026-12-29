@@ -3,7 +3,9 @@
 //! Phase 1에서는 Engram과 라우팅된 전문가 합산을 호출자에게 남긴다.
 
 use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
-use crate::driver::{CudaDriver, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode};
+use crate::driver::{CudaDriver, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, StreamCaptureMode};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::driver::PinnedBuf;
 use crate::fitq2_exec::{fitq2_a8_scratch_layout, Fitq2Kernels, Fitq2PrefillKernels};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::hy41_cpu_avx2::{HY41_A8_BLOCKS, HY41_INTER};
@@ -180,7 +182,7 @@ pub(crate) fn kvb_fq(pack: &Fitq2Pack, name: &str) -> bool {
         code: FqCode::Fq5, rot_in: 128, rot_out: 1, sign_in: Some(sign), ..
     } = &meta.storage else { return false };
     if meta.parts.contains_key("out_signs") { return false; }
-    let Some(d) = crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.iter().position(|&i| i as i64 == meta.layer)
+    let Some(d) = DFLY_TARGET_KV_LAYERS.iter().position(|&i| i as i64 == meta.layer)
     else { return true };
     let draft = format!("model.dfly_layers.{d}.self_attn.kv_b_proj.weight");
     pack.tensor(&draft).is_some_and(|m| !m.parts.contains_key("out_signs") && matches!(
@@ -1197,7 +1199,7 @@ pub struct Hy41Exec<'w, 'd> {
     /// + 드래프트 행 브로드캐스트 영역 `[ROWS][512]`. 드래프트는 앵커 직전 행(a-1)의 선택을 쓴다(공식 Index Share).
     dfly_sel: DeviceBuf<'d>,
     /// 층별 스냅샷 `(그룹 행0 절대 위치, 행 수)`.
-    dfly_sel_span: std::cell::Cell<[(usize, usize); crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len()]>,
+    dfly_sel_span: std::cell::Cell<[(usize, usize); DFLY_TARGET_KV_LAYERS.len()]>,
     shared: DeviceBuf<'d>,
     routed: DeviceBuf<'d>,
     router: DeviceBuf<'d>,
@@ -1267,8 +1269,8 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
                 .mem_alloc(ROWS * (cap.div_ceil(4) * 4 + idx_tree_bytes(cap.div_ceil(4))))
                 .map_err(err)?,
             sel: buf(512)?,
-            dfly_sel: buf(512 * (crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len() + 1))?,
-            dfly_sel_span: std::cell::Cell::new([(0, 0); crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len()]),
+            dfly_sel: buf(512 * (DFLY_TARGET_KV_LAYERS.len() + 1))?,
+            dfly_sel_span: std::cell::Cell::new([(0, 0); DFLY_TARGET_KV_LAYERS.len()]),
             shared: buf(D)?,
             routed: buf(1536)?,
             router: buf(512)?,
@@ -2527,7 +2529,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         })
     }
     fn dfly_sel_slot(&self, w: &Hy41IndexerWeights) -> Option<usize> {
-        crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.iter().position(|&l| {
+        DFLY_TARGET_KV_LAYERS.iter().position(|&l| {
             self.w
                 .layers
                 .get(l)
@@ -2537,7 +2539,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
     }
     /// DFly 드래프트 `k`행 sparse 선택: 타깃층 `d`의 앵커 직전 행(`anchor_pos-1`) 선택을 `k`행에 브로드캐스트한 주소.
     pub(crate) fn dfly_sel_rows(&self, d: usize, k: usize, anchor_pos: usize) -> Result<u64> {
-        let n = crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len();
+        let n = DFLY_TARGET_KV_LAYERS.len();
         if d >= n || k > ROWS {
             return Err(format!("DFly sel 범위 오류: d={d} k={k}"));
         }
@@ -2764,6 +2766,7 @@ struct PrefillState<'d> {
 }
 
 /// `m`행 라우팅 D2H 바이트(ids·weights `[m,16]` + A8 `[m,1536]` + scale·sum `[m,12]`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const fn route_bytes(m: usize) -> usize {
     m * (16 * 4 * 2 + HY41_INTER + HY41_A8_BLOCKS * 8)
 }
@@ -2817,6 +2820,7 @@ fn decode_route_chunk(raw: &[u8], row0: usize, m: usize, rows: usize, layer: usi
 }
 
 /// 핀 버퍼에 착지한 라우팅 바이트(`route_bytes(m)`)를 [`MoeRoute`]로 해석한다.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_route(raw: &[u8], m: usize, layer: usize) -> Result<MoeRoute> {
     let nblk = m * HY41_A8_BLOCKS;
     let (ids_raw, rest) = raw.split_at(m * 16 * 4);
@@ -4876,6 +4880,7 @@ mod tests {
         Ok(out)
     }
     /// 전문가·Engram 없이 실제 42개 어텐션의 그래프, SWA 수락, DSA INT8, DFly 공유를 분리한다.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     #[ignore = "GPU0 및 3.05bpw 코어·DFly 필요"]
     fn hy41_kvb_verify_window() -> Result<()> {
