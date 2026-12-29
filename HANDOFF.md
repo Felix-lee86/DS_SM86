@@ -1,31 +1,23 @@
-# DS_SM86 인계 — Qwen4 FITQ2 Phase 2B · 2026-12-29
+# DS_SM86 인계 — feat/qwen4-fitq2-opt · 2026-12-29 · v3.1.0 최종 배포 준비 완료 (Hy4.1 + Qwen4)
+
 ## 1. 현재 상태
-- 로컬 feat/qwen4-fitq2-opt(P2A 3c7ce0f 위 커밋). 로컬 커밋만, push·배포 금지. 프로덕션·GPU1·Hy4.1/Muse 커널·wgp.py·16이면 무변경.
-- 결과 /projects/scratch/ds_hy41_build/q4_p2b/(이하 P). P2A 최종 cubin 기준은 P/base_p2a(README 참조).
-- MoE(M≤8): fitq2_q4d_moe8(gate_up rot128, 8워프 128행), fitq2_q4d_moe2(down rot0, 2워프). moe_b128과 같은
-  (전문가, 슬롯) 대응·A 행·K 2분할 누산((s0)+s1)이라 비트 동일. plain8 전문가가 있으면 기존 moe_b128.
-- HC: fitq2_hc_up_mix4(열 16 × 스트림 4 CTA, W·xn 선행 로드, 마지막 CTA가 같은 순서로 4스트림 평균)가 기존 up_mix를
-  대체(제거). Fitq2Exec hc_ws(256 KiB)·hc_cnt(16), 카운터는 inc 랩 + Qwen4Exec::reset에서 0.
-- 3.75 AR GPU 6254.4→6001.7 µs(7.855→7.517 ms/tok), Verify GPU 9816.7→9013.8 µs(3.327→3.125 ms/tok).
-- 1.75(12GB c512) AR GPU 5556.7→5364.5 µs, Verify 8661.6→7601.5 µs(3.342→3.197 ms/tok), 16K 3680 tok/s.
-- 패스당 MoE AR 1499.8→1329.3, Verify 3783.5→3111.3 µs. HC(사이드 inject 포함) AR 1880.4→1751.0, Verify 2738.0→2589.4 µs.
-- AR==Spec 3/3(3.75·1.75), α=0 출력 M0·회귀 기준 일치(P/metrics.json).
-- 게이트: 변경 cubin은 fitq2_sm86뿐(96함수 0 stack/spill/LDL·STL, 기존 93함수 SASS 동일), 나머지 18개 P2A와 바이트 동일.
-  릴리스·테스트 경고 0, 테스트 588 통과/27 무시. 측정 후 GPU0 1 MiB, 잔여 프로세스 0.
+- **로컬 레포 `C:\Users\ktit6\projects\DS_SM86` (`feat/qwen4-fitq2-opt`):** Hy4.1 + Qwen4 Phase 1~2B 구현·공식 벤치·이미지 2장·릴리즈 문서 완료 (**`git push`·머지·프로덕션 `/projects/DS_SM86` 배포는 대표 최종 승인 대기 중**, GPU0 `1 MiB` 클린).
+- **Hy4.1-flash-FITQ2-3.05bpw (`84 GiB`, 24GB+128GB RAM+NVMe, `128K INT8`):**
+  - SpeedBench `12/12 PASS`, Thinking ON `32.3~44.3` / OFF `22.5~65.2 tok/s`, Hard 120K `869.7 PF / 34.21 Dec`, 개선 LongCTX 96tok 자유 서술 PASS(콜드 `627/865/983`, 누적 PF `644~901`, 캐시 `49.6~79.0%`, 유지율 `68.6%`), NIAH 32K/64K `3/3`, Tokenizer `5/5`, Tools `4/4`.
+- **Qwen4-35B-A3B-FITQ2 (`55247fa`, `v3.0.1` → `v3.1.0` 동일 `seed=17` 공식 비교):**
+  - `3.75bpw` (24GB, 자동 `256K→384K`, PLE 100% 상주, `22.11 GiB`): SpeedBench 8분야 **`+13.7%~+56.1%`** (`191.3~423.7 tok/s`), AR **`122.0→165.8 (+35.8%)`**, 16K 콜드 PF **`4,526→6,952 (+53.6%)`**, GPU AR `6.97→6.00ms` / Verify `10.50→9.01ms`, `Fixed 12/12`, `AR==Spec 3/3`.
+  - `1.75bpw` (12GB `11776`, `256K`, `11.39 GiB`): SpeedBench 8분야 **`+25.2%~+85.0%`** (`228.0~484.0 tok/s`), AR **`132.0→186.3 (+41.2%)`**, 16K PF `3,654→3,762`, Verify GPU `8.66→7.60ms`, `Fixed 12/12`, `AR==Spec 3/3`.
+  - `KO-Gate`: `ko_gate_rank1.bin` 배치·융합(오버헤드 `~0`), 단 `axis_quality`에서 베이스 모델 차이로 한자 15자(0.26%)·`ko10` 반복 1건 관측(JSON 5/5·가나 0·UTF-8 0) → 투명 보고 완료.
+- **기존 회귀 & 품질 게이트:** `Muse 3.8bpw` (`1M INT8` 라벨 정정) `AR==Spec 3/3`·`12/12 PASS`, 18개 미수정 cubin 바이트 동일, `fitq2_sm86` 96함수 `0 spill/stack`, `workspace 588/588 PASS`, `eval 15/15 PASS`.
+- **공식 벤치 이미지 2장:** `docs/BENCHMARK_HY41_v3.1.0_2026-12-29.png` + `docs/BENCHMARK_QWEN4_v3.1.0_2026-12-29.png`.
+
 ## 2. 확정된 결정
-- 측정 조건은 P2A와 같게 DS_KO_GATE_ALPHA=0(파일 배치 후 기본 α=1.0). 4단계(3.75 warm Spec/AR, 1.75 Spec/AR) 각 1회.
-- MoE는 코드 런타임 분기 1커널(전문가 코드가 CTA마다 다름). FITQ2 전문가에는 plain8 없음(SMEM은 fq6 기준 37 KiB).
-## 3. 실패한 시도(재시도 금지)
-- MoE M=1: CTA 안 K 2그룹(16워프, 동적 SMEM) 17.7 vs 17.2 µs, uids 코드순 정렬·down 8워프 ±2%,
-  gate_up 역회전 이연 2워프 16.4 vs 16.9 µs — 모두 무효. ncu: issue 35%, 점유 16%, no_instruction(경로당 ~10 KiB SASS).
-- HC: hc_down 2/4행(A 재사용) 0.93~0.98× 역행. down+up 티켓 융합(생산자 우선·교착 없음·비트 동일) 0.92~1.01× 무효.
-  ncu: hc_down long_scoreboard 34.6, up_mix barrier 7.2·mio 7.1 → 단계별 직렬 지연 사슬이 지배.
-- H10: c512 런치당 1094 µs ≈ c2048 1096 µs(토큰과 무관, 전문가 디코드 바운드). 강제 SM당 2블록(64레지스터)은
-  스필 760 B로 0.59~0.75× 역행. ≥1.5× 게이트 미달 → 미통합(레포 미반영).
-- 주의: q4_p2a/cubins의 fitq2_prefill 사본은 H10 원복 전 판이다(P2A 최종 바이너리는 P1과 동일).
+- Hy4.1 기본값 고속(`HY41_CACHE_BIAS=0.02`), Qwen4 PLE 38G 백그라운드 RAM 워밍 허용 + `INT8 384K` 자동 확장 + 트레이드오프 0 원칙.
+- 차기 사전 조사(Pi 읽기 전용): 동시성 4명(`res_concurrency_4.md`), Gemma4 향단이(`res_hyangdan_gemma4.md`) 완료·아카이브, Pi #3(`d5ccbc10`, 미스트랄 나노 MoE) 진행 중.
+
+## 3. 실패한 시도 (재시도 금지)
+- S28~S30, Phase 1 H3/H4·대형 1MB 워밍(`compact_stall`), Phase 2A/2B H10(174reg/64reg 스필)·hc 티켓융합·A재사용.
+
 ## 4. 다음 할 일
-- 팀장 914b7928-23e5-46ed-b0d1-25cdbd0bfa31 보고 후 검수·종료 지시 대기. 아카이브 금지.
-- MoE M=1: 워프당 16블록 체인 단축(정수 내적 K분할 + P1 순서 누산) 설계를 하네스로 먼저 실측.
-- HC: 3커널 직렬 사슬 자체를 줄이는 재배치(예: norm/mix를 이웃 커널 에필로그로 흡수) 검토.
-- H10: 스필 없는 레지스터 ≤64 소형 토큰 타일 설계. 하네스 scripts/cuda_tests/bench_qwen4_p2b.cpp(moe/hc/h10 모드).
-- 측정 P/p2b.py, 검증 P/check_p2b.py, 분해 P/moehc_break.py, SASS 대조 P/sass_diff.sh.
+- 대표 최종 승인 후: `feat/qwen4-fitq2-opt` → `main` 머지·push → 태그 `v3.1.0` → `/projects/DS_SM86` CI/CD pull·빌드·재기동 및 `/health` 스모크.
+- Pi #3(미스트랄 나노) 보고 도착 시 차기 3대 트랙 종합 브리핑.
