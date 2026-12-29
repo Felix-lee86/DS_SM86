@@ -170,7 +170,7 @@ def _execute(prefix, args, workdir, label, timeout):
   res['ok'] = False
   res['stderr'] += '\nreport.json 없음'
  return res
-def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, command_timeout=7200.0, hard_input_tokens=130816, requests=None, keep_workdir=None, tokenizer=None, longctx_mode='off', longctx_max_k=128, longctx_step_k=2, longctx_start_k=2, longctx_cold_k=DEFAULT_COLD_K, longctx_milestones=None, longctx_decode_tokens=32, only_longctx=False):
+def run_speedbench_axis(base_url, model, speedbench_bin=None, timeout=180.0, command_timeout=7200.0, hard_input_tokens=130816, requests=None, keep_workdir=None, tokenizer=None, longctx_mode='off', longctx_max_k=128, longctx_step_k=2, longctx_start_k=2, longctx_cold_k=DEFAULT_COLD_K, longctx_milestones=None, longctx_decode_tokens=96, only_longctx=False):
  start = time.perf_counter()
  checks, details = ([], {'workdir': None, 'extreme_workloads': {}})
  lc_mode = (longctx_mode or 'off').strip().lower()
@@ -293,7 +293,7 @@ def main(argv=None):
  ap.add_argument('--longctx-start-k', type=int, default=2)
  ap.add_argument('--longctx-cold-k', default='2,8,16')
  ap.add_argument('--longctx-milestones', default=None)
- ap.add_argument('--longctx-decode-tokens', type=int, default=32)
+ ap.add_argument('--longctx-decode-tokens', type=int, default=96)
  ap.add_argument('--speedbench-hard-input-tokens', type=int, default=130816)
  ap.add_argument('--speedbench-requests', type=int, default=None)
  ap.add_argument('--speedbench-command-timeout', type=float, default=7200.0)

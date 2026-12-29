@@ -196,6 +196,11 @@ class T(unittest.TestCase):
   self.assertEqual(lc['cold_prefill'][0]['cached_tokens'],0)
   self.assertGreater(lc['cumulative_longctx'][1]['cached_tokens'],0)
   self.assertGreater(lc['cumulative_longctx'][1]['cache_hit_pct'],0)
+  cum_prompts=[r['body']['messages'][0]['content'] for r in self.st.requests if r['method']=='POST' and '[LONGCTX-DOC ' in r['body']['messages'][0]['content']]
+  self.assertEqual(len(cum_prompts),2)
+  self.assertIn('[누적 2K 구간 분석 #1]',cum_prompts[0])
+  self.assertIn('[누적 4K 구간 분석 #2]',cum_prompts[1])
+  self.assertNotEqual(cum_prompts[0].rsplit('\n\n',1)[-1],cum_prompts[1].rsplit('\n\n',1)[-1])
   s=lc['summary'];self.assertIsNotNone(s['decode_retention_pct']);self.assertIsNotNone(s['avg_cache_hit_pct'])
   md='\n'.join(dolsoe_eval._render_speedbench({'longctx':lc}))
   for m in ('목표 K','입력 tok','프리필 tok/s','TTFT ms','디코드 tok/s','캐시 tok','VRAM MiB','구간 K','신규 tok','캐시 적중률(%)','누적 프리필/디코드 곡선'):

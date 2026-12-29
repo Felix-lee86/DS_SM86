@@ -22,7 +22,7 @@ def parse_axes(value):
  if not names:
   raise ValueError('평가할 축이 비어 있습니다')
  return names
-def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), speedbench_bin=None, timeout=180.0, tokenizer_json=None, speedbench_hard_input_tokens=130816, speedbench_requests=None, speedbench_command_timeout=7200.0, reference_encoder=None, longctx_mode='milestones', longctx_max_k=128, longctx_step_k=2, longctx_start_k=2, longctx_cold_k=DEFAULT_COLD_K, longctx_milestones=None, longctx_decode_tokens=32):
+def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), speedbench_bin=None, timeout=180.0, tokenizer_json=None, speedbench_hard_input_tokens=130816, speedbench_requests=None, speedbench_command_timeout=7200.0, reference_encoder=None, longctx_mode='milestones', longctx_max_k=128, longctx_step_k=2, longctx_start_k=2, longctx_cold_k=DEFAULT_COLD_K, longctx_milestones=None, longctx_decode_tokens=96):
  selected, lengths = (parse_axes(axes), parse_niah_lengths(niah_lengths))
  client = EvalClient(base_url, timeout=timeout)
  if not model:
@@ -140,7 +140,7 @@ def main(argv=None):
  ap.add_argument('--longctx-start-k', type=int, default=2)
  ap.add_argument('--longctx-cold-k', default='2,8,16')
  ap.add_argument('--longctx-milestones', default=None)
- ap.add_argument('--longctx-decode-tokens', type=int, default=32)
+ ap.add_argument('--longctx-decode-tokens', type=int, default=96)
  ap.add_argument('--timeout', type=float, default=180.0)
  ap.add_argument('--output', default=None)
  ap.add_argument('--md', default=None)

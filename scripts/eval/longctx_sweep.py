@@ -8,8 +8,25 @@ from http_client import EvalClient
 
 DEFAULT_COLD_K = (2, 8, 16)
 DEFAULT_MILESTONES = (2, 8, 10, 16, 32, 64, 96, 128)
+DEFAULT_DECODE_TOKENS = 96
 HEURISTIC_CHARS_PER_TOKEN = 3
 DEFAULT_SEED = 20261229
+
+_FREEFORM_ANGLES = (
+    '마지막 구간에 새로 추가된 관측 수치와 코드 기록을 바탕으로 잠재적 이상 징후와 원인을 추론하고, 현장 담당자가 확인해야 할 점검 사항을 서술문으로 설명하세요.',
+    '문서 끝부분의 최신 기록과 앞선 흐름의 차이를 해석해 운영 리스크 2가지와 우선 대응 절차를 구체적인 한국어 문장으로 작성하세요.',
+    '가장 마지막에 기록된 모듈·센서 항목의 동작 특성을 분석하고, 안정성 개선을 위한 실무 조치를 단계별 서술문으로 제안하세요.',
+    '문서 마지막 구간의 수치 변동과 체크섬 기록을 근거로 장애 예방 시나리오와 검증 기준을 자유 서술 형식으로 정리하세요.',
+)
+
+
+def build_longctx_instruction(target_k, kind, idx):
+    angle = _FREEFORM_ANGLES[idx % len(_FREEFORM_ANGLES)]
+    tag = '진성 콜드' if kind == 'cold' else '누적'
+    return (
+        f'[{tag} {target_k}K 구간 분석 #{idx + 1}] {angle} '
+        '원문 문장을 그대로 복사하지 말고 자연스러운 한국어 자유 서술로 3~4문장 이상 답하세요.'
+    )
 
 
 def parse_k_list(value):
@@ -249,7 +266,7 @@ def run_longctx_sweep(
     step_k=2,
     cold_k=DEFAULT_COLD_K,
     milestones=None,
-    decode_tokens=32,
+    decode_tokens=DEFAULT_DECODE_TOKENS,
     timeout=180.0,
     tokenizer=None,
     seed=DEFAULT_SEED,
@@ -275,11 +292,11 @@ def run_longctx_sweep(
     else:
         targets = list(range(start_k, effective_max_k + 1, step_k))
     cold_targets = [k for k in cold_list if k <= effective_max_k]
-    instruction = '위 문서의 첫 문단 첫 문장만 한국어로 한 줄 요약하세요.'
     cold_rows = []
-    for k in cold_targets:
+    for idx, k in enumerate(cold_targets):
         salt = f'{time.time_ns():x}-{secrets.token_hex(4)}'
         doc = build_document(k * 1024, seed=seed + k * 17, encoder=encoder)
+        instruction = build_longctx_instruction(k, 'cold', idx)
         prompt = _prompt_from_document(doc, f'[LONGCTX-COLD salt={salt}]', instruction)
         row = _measure(client, model, prompt, timeout, decode_tokens)
         row['target_k'] = k
@@ -287,8 +304,9 @@ def run_longctx_sweep(
     cumulative_rows = []
     if targets:
         full_doc = build_document(max(targets) * 1024, seed=seed, encoder=encoder)
-        for k in targets:
+        for idx, k in enumerate(targets):
             doc = _slice_to_tokens(full_doc, k * 1024, encoder)
+            instruction = build_longctx_instruction(k, 'cumulative', idx)
             prompt = _prompt_from_document(doc, f'[LONGCTX-DOC seed={seed}]', instruction)
             row = _measure(client, model, prompt, timeout, decode_tokens)
             row['target_k'] = k
