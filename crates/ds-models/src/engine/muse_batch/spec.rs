@@ -4,6 +4,7 @@
 //! → ③ 슬롯별 Coupled Gumbel-Max 수락(`acc_b ∈ [1, K]`) → 수락 행만 KV·드래프터 링 커밋(롤백 복사 0 B).
 //! B=1 단독 경로는 건드리지 않는다.
 use super::*;
+#[cfg(test)]
 use ds_core::spec_row_candidates;
 use ds_cuda::muse_slots::{
     batch_spec_commit_plan, batch_spec_k, encode_batch_spec_meta, SpecSlot, BATCH_SPEC_MAX_ROWS,
@@ -63,7 +64,7 @@ impl InferenceEngine {
         };
         let gpu = self.muse_gpu.as_deref_mut().unwrap();
 
-        // ① 슬롯별 드래프트: 슬롯 링으로 전환 후 앵커 x_0(위치 pos)에서 K-1개(greedy 초안; 방출은 항상 타깃 표본이라 무편향).
+        // ① 슬롯별 드래프트: 슬롯 링으로 전환 후 앵커 x_0(위치 pos)에서 K-1개(타깃과 동일한 절대 위치; 방출은 항상 타깃 표본이라 무편향).
         let mut ids: Vec<i32> = Vec::with_capacity(rows);
         let mut cfgs = Vec::with_capacity(n);
         for r in inputs {
@@ -75,9 +76,16 @@ impl InferenceEngine {
                 )));
             }
             cfgs.push(self.sampler.config);
-            let drafts = gpu_dflash_proposals(gpu, r.token, r.pos as u32, k - 1, None)
-                .map(|p| p.tokens)
-                .unwrap_or_default();
+            let cfg = self.sampler.config;
+            let drafts = if is_greedy(cfg.temperature) {
+                gpu_dflash_proposals(gpu, r.token, r.pos as u32, k - 1, None)
+                    .map(|p| p.tokens).unwrap_or_default()
+            } else {
+                gpu.dflash.as_mut().unwrap().draft_coupled(
+                    &gpu.session, gpu.fitq.as_ref(), r.token, r.pos as u32, k - 1,
+                    cfg,
+                ).map_err(gpu_error)?.tokens
+            };
             ids.push(r.token as i32);
             for j in 0..k - 1 {
                 // 초안이 모자라면 마지막 초안(없으면 루트)으로 채운다 — 거절될 뿐 정확성 무관.
@@ -158,31 +166,26 @@ impl InferenceEngine {
                 build(&gpu.session, df).map_err(gpu_error)?;
             }
         }
-        let argmax = gpu.session.read_argmax_tokens_and_sync(rows as u32).map_err(gpu_error)?;
-        let vocab_us = MUSE_VOCAB_SIZE as usize;
-        let batch = gpu.batch.as_mut().unwrap();
+        let mut sampled = if cfgs.iter().any(|c| is_greedy(c.temperature)) {
+            gpu.session.read_argmax_tokens_and_sync(rows as u32).map_err(gpu_error)?
+        } else {
+            vec![0; rows]
+        };
         if cfgs.iter().any(|c| !is_greedy(c.temperature)) {
-            batch.spec_logits.resize(rows * vocab_us, 0.0);
-            gpu.session
-                .copy_logits_rows_d2h_and_sync(gpu.logits_dev.as_ref().unwrap(), &mut batch.spec_logits, rows as u32, vocab)
-                .map_err(gpu_error)?;
+            let params: Vec<_> = inputs.iter().zip(&cfgs)
+                .flat_map(|(r, &cfg)| (0..k).map(move |i| (cfg, r.pos + i + 1))).collect();
+            gpu.session.sample_batch_topk(
+                gpu.logits_dev.as_ref().unwrap(), &params, &mut sampled,
+            ).map_err(gpu_error)?;
         }
 
-        // ③ 슬롯별 Coupled Gumbel-Max 수락. 행 i는 위치 base+i+1을 예측, 초안은 ids[b*K+i+1].
+        // ③ 슬롯별 최장 일치 접두사와 타깃 보너스 토큰.
         let mut accs = Vec::with_capacity(n);
         let mut outs = Vec::with_capacity(n);
-        for (b, (r, cfg)) in inputs.iter().zip(&cfgs).enumerate() {
+        for b in 0..n {
             let row0 = b * k;
             let drafts: Vec<u32> = ids[row0 + 1..row0 + k].iter().map(|&t| t as u32).collect();
-            let (acc, emitted) = ds_core::spec_accept_by(&drafts, |i| {
-                if is_greedy(cfg.temperature) {
-                    return argmax[row0 + i];
-                }
-                let off = (row0 + i) * vocab_us;
-                let row = &batch.spec_logits[off..off + MUSE_LOGICAL_VOCAB_SIZE as usize];
-                let (mut cands, top_p) = spec_row_candidates(row, cfg.temperature, cfg.top_k, cfg.top_p);
-                ds_core::sample_gumbel_max_top_k(&mut cands, cfg.temperature, top_p, cfg.seed, r.pos + i + 1)
-            });
+            let (acc, emitted) = ds_core::spec_accept_by(&drafts, |i| sampled[row0 + i]);
             accs.push(acc);
             outs.push(emitted);
         }

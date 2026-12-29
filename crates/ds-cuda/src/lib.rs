@@ -45,6 +45,7 @@ pub mod gpu_worker;
 mod host_pool;
 pub mod kv_ref;
 pub mod l2_discard;
+pub mod topk_gpu;
 pub mod muse_gpu_exec;
 pub mod muse_slots;
 pub mod ops_ref;

@@ -45,8 +45,6 @@ pub(super) struct MuseBatch {
     graphs: [Option<CudaGraphExec<'static>>; MUSE_MAX_SLOTS],
     /// [C4-P26-2A2] 배치 Spec B=1..4 그래프 버킷(인덱스 B-1, B=1은 미사용).
     spec_graphs: [Option<CudaGraphExec<'static>>; MUSE_MAX_SLOTS],
-    /// T>0 배치 Spec 행 로짓 호스트 버퍼(B×K × vocab, 지연 할당).
-    spec_logits: Vec<f32>,
     last: Vec<BatchRow>,
     prefix: PrefixCache,
 }
@@ -124,7 +122,6 @@ impl MuseBatch {
             parked: vec![None],
             graphs: Default::default(),
             spec_graphs: Default::default(),
-            spec_logits: Vec::new(),
             last: Vec::new(),
             prefix: PrefixCache::new(std::env::var("DS_SHARED_PREFIX_MIB").ok().as_deref(), budget),
         };

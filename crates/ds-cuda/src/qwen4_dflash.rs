@@ -112,6 +112,25 @@ struct DfBufs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drafts(pub [u32; 7]);
 
+// 입력은 [슬롯별 앵커 임베딩][슬롯별 링 K/V 주소, 위치, 토큰] 순서다.
+const SLOT_BYTES: usize = 24;
+
+pub struct DraftSlot {
+    pub slot: usize,
+    pub anchor: u32,
+    pub pos: usize,
+    pub cfg: ds_core::SamplerConfig,
+}
+
+struct BatchDraft<'d> {
+    km: KMod<'d>,
+    topk: RefCell<crate::topk_gpu::TopK<'d>>,
+    input: DeviceBuf<'d>,
+    pin: RefCell<PinnedBuf<'d>>,
+    graphs: [RefCell<Option<CudaGraphExec<'d>>>; 3],
+    alpha: Cell<f32>,
+}
+
 pub struct Qwen4Drafter<'a, 'd: 'a> {
     ex: &'a Qwen4Exec<'d>,
     drv: &'d CudaDriver,
@@ -150,6 +169,7 @@ pub struct Qwen4Drafter<'a, 'd: 'a> {
     cur: Cell<usize>,
     /// 비활성 슬롯이 보관하는 `(ctx 그래프, draft 그래프, draft α)`(링 주소를 굽기 때문에 슬롯별).
     parked: RefCell<Vec<SlotGraphs<'d>>>,
+    batch: Option<BatchDraft<'d>>,
 }
 
 type SlotGraphs<'d> = (Option<CudaGraphExec<'d>>, Option<CudaGraphExec<'d>>, f32);
@@ -384,6 +404,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             rings: vec![rings0],
             cur: Cell::new(0),
             parked: RefCell::new(vec![Default::default()]),
+            batch: None,
         })
     }
 
@@ -391,15 +412,30 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
     /// 이후 드래프터 링·그래프는 실행기 활성 슬롯([`Qwen4Exec::select_slot`])을 따라 전환된다(C4-P26-2B 슬롯 격리).
     pub fn enable_slots(&mut self, n: usize) -> Result<(), String> {
         let bytes = self.ring_bytes();
-        while self.rings.len() < n {
+        // 모듈·버퍼 준비가 하나라도 실패하면 기존 슬롯 수와 그래프 배열을 함께 유지한다.
+        let mut rings = self.rings.clone();
+        while rings.len() < n {
             let rk = dev_alloc(self.drv, &mut self.keep, bytes)?;
             let rv = dev_alloc(self.drv, &mut self.keep, bytes)?;
             zero_fill(self.drv, &self.ex.stream, rk, bytes)?;
             zero_fill(self.drv, &self.ex.stream, rv, bytes)?;
-            self.rings.push((rk, rv));
+            rings.push((rk, rv));
         }
-        self.parked.get_mut().resize_with(self.rings.len(), Default::default);
-        self.ex.stream.synchronize().map_err(s)
+        if n > 1 && self.batch.is_none() {
+            let bytes = crate::qwen4_slots::QWEN4_MAX_SLOTS * (DF_H * 4 + SLOT_BYTES);
+            self.batch = Some(BatchDraft {
+                km: KMod::load(self.drv, "qwen4_dflash_batch_sm86")?,
+                topk: RefCell::new(crate::topk_gpu::TopK::new(self.drv)?),
+                input: self.drv.mem_alloc(bytes).map_err(s)?,
+                pin: RefCell::new(self.drv.mem_host_alloc(bytes).map_err(s)?),
+                graphs: Default::default(),
+                alpha: Cell::new(self.ex.alpha.get()),
+            });
+        }
+        self.ex.stream.synchronize().map_err(s)?;
+        self.parked.get_mut().resize_with(rings.len(), Default::default);
+        self.rings = rings;
+        Ok(())
     }
 
     /// 슬롯별 독립 링 수(1이면 슬롯 공유).
@@ -485,8 +521,15 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         unsafe { self.km.launch("qwen4_dflash2_rms_f32", [rows as u32, 1, 1], 256, 0, &self.ex.stream, &mut p) }
     }
 
-    fn conv(&self, add: bool, x: u64, dyn_: u64, base: u64, out: u64, doff: i32) -> Result<(), String> {
-        let name = if add { "qwen4_dflash2_conv_add_f32" } else { "qwen4_dflash2_conv_set_f32" };
+    fn conv(&self, n: usize, width: usize, x: u64, dyn_: u64, base: u64, out: u64, doff: i32) -> Result<(), String> {
+        if n > 1 {
+            let k = width as i32;
+            let mut p = kargs![x, dyn_, base, out, doff, k];
+            let blocks = (n * width * DF_H / 256) as u32;
+            let km = &self.batch.as_ref().unwrap().km;
+            return unsafe { km.launch("q4db_conv", [blocks, 1, 1], 256, 0, &self.ex.stream, &mut p) };
+        }
+        let name = if doff != 0 { "qwen4_dflash2_conv_add_f32" } else { "qwen4_dflash2_conv_set_f32" };
         let mut p = kargs![x, dyn_, base, out, doff];
         unsafe { self.km.launch(name, [(8 * DF_H / 256) as u32, 1, 1], 256, 0, &self.ex.stream, &mut p) }
     }
@@ -516,56 +559,82 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
         Ok(())
     }
 
-    /// 드래프트 한 번: 블록 8행 5층 → 헤드 → 후보 선택 경로. 입력 `inb`(앵커 임베딩 + 메타), 출력 `drafts[7]`.
-    fn enqueue_draft(&self) -> Result<(), String> {
+    /// 한 슬롯은 기존 8행, 다중 슬롯은 B×K≤8행을 같은 가중치 타일에 넣는다.
+    fn enqueue_draft(&self, n: usize, width: usize) -> Result<(), String> {
         let b = &self.b;
         let st = &self.ex.stream;
-        self.drv.memcpy_dtod_async_at(b.h, b.inb, DF_H * 4, st).map_err(s)?;
-        self.drv.memcpy_dtod_async_at(b.h + (DF_H * 4) as u64, b.mask_emb, 7 * DF_H * 4, st).map_err(s)?;
+        let rows = n * width;
+        let steps = width - 1;
+        let head = n * steps;
+        let batch = self.batch.as_ref().filter(|_| n > 1);
+        let input = batch.map_or(b.inb, |bs| bs.input.as_raw());
+        let stride = (DF_H * 4) as u64;
+        let meta = input + n as u64 * stride;
+        for i in 0..n as u64 {
+            let dst = b.h + i * width as u64 * stride;
+            self.drv.memcpy_dtod_async_at(dst, input + i * stride, DF_H * 4, st).map_err(s)?;
+            self.drv.memcpy_dtod_async_at(dst + stride, b.mask_emb, steps * DF_H * 4, st).map_err(s)?;
+        }
         for (l, ly) in self.layers.iter().enumerate() {
-            let (rk, rv) = self.ring(l);
-            self.rms(b.h, &ly.input_ln, b.xn, 8)?;
-            self.gemm(b.xn, &[(&ly.attn_kproj, b.dyn_)], 8, 4)?;
-            self.conv(false, b.xn, b.dyn_, ly.attn_base.ptr, b.x2, 0)?;
-            self.gemm(b.x2, &[(&ly.q, b.qb), (&ly.k, b.kb), (&ly.v, b.vb)], 8, 4)?;
-            {
-                let (q, k, v, qn, kn, meta, qo) = (b.qb, b.kb, b.vb, ly.q_norm.ptr, ly.k_norm.ptr, self.meta(), b.qo);
+            self.rms(b.h, &ly.input_ln, b.xn, rows)?;
+            self.gemm(b.xn, &[(&ly.attn_kproj, b.dyn_)], rows, 4)?;
+            self.conv(n, width, b.xn, b.dyn_, ly.attn_base.ptr, b.x2, 0)?;
+            self.gemm(b.x2, &[(&ly.q, b.qb), (&ly.k, b.kb), (&ly.v, b.vb)], rows, 4)?;
+            let (q, k, v, qn, kn, qo) = (b.qb, b.kb, b.vb, ly.q_norm.ptr, ly.k_norm.ptr, b.qo);
+            let (part, bmode) = (b.part, self.block_mode.get() as i32);
+            if let Some(bs) = batch {
+                let layer = l as i32;
+                let mut p = kargs![q, k, v, qn, kn, meta, layer, qo];
+                unsafe { bs.km.launch("q4db_prep", [width as u32, 18, n as u32], 128, 0, st, &mut p)? };
+                let mut p = kargs![qo, meta, layer, part, bmode];
+                unsafe { bs.km.launch("q4db_attn", [2, NSPLIT as u32, n as u32], 32 * width as u32, 0, st, &mut p)? };
+            } else {
+                let (rk, rv) = self.ring(l);
                 let mut p = kargs![q, k, v, qn, kn, rk, rv, meta, qo];
                 unsafe { self.km.launch("qwen4_dflash2_qk_prep_f32", [8, 18, 1], 128, 0, st, &mut p)? };
+                let mut p = kargs![qo, rk, rv, meta, part, bmode];
+                unsafe { self.km.launch("qwen4_dflash2_attn_part_f32", [2, NSPLIT as u32, 1], 256, 0, st, &mut p)? };
             }
             {
-                let (q, meta, part, bmode) = (b.qo, self.meta(), b.part, self.block_mode.get() as i32);
-                let mut p = kargs![q, rk, rv, meta, part, bmode];
-                unsafe { self.km.launch("qwen4_dflash2_attn_part_f32", [2, NSPLIT as u32, 1], 256, 0, st, &mut p)? };
                 let (part, out) = (b.part, b.ao);
                 let mut p = kargs![part, out];
-                unsafe { self.km.launch("qwen4_dflash2_attn_merge_f32", [16, 8, 1], 128, 0, st, &mut p)? };
+                unsafe { self.km.launch("qwen4_dflash2_attn_merge_f32", [16, rows as u32, 1], 128, 0, st, &mut p)? };
             }
-            self.gemm(b.ao, &[(&ly.o, b.tmp)], 8, 4)?;
-            self.conv(true, b.tmp, b.dyn_, ly.attn_base.ptr + (2 * DF_H * 2) as u64, b.h, 256)?;
-            self.rms(b.h, &ly.post_ln, b.xn, 8)?;
-            self.gemm(b.xn, &[(&ly.mlp_kproj, b.dyn_)], 8, 4)?;
-            self.conv(false, b.xn, b.dyn_, ly.mlp_base.ptr, b.x2, 0)?;
-            self.gemm(b.x2, &[(&ly.gate, b.gb), (&ly.up, b.ub)], 8, 2)?;
+            self.gemm(b.ao, &[(&ly.o, b.tmp)], rows, 4)?;
+            self.conv(n, width, b.tmp, b.dyn_, ly.attn_base.ptr + (2 * DF_H * 2) as u64, b.h, 256)?;
+            self.rms(b.h, &ly.post_ln, b.xn, rows)?;
+            self.gemm(b.xn, &[(&ly.mlp_kproj, b.dyn_)], rows, 4)?;
+            self.conv(n, width, b.xn, b.dyn_, ly.mlp_base.ptr, b.x2, 0)?;
+            self.gemm(b.x2, &[(&ly.gate, b.gb), (&ly.up, b.ub)], rows, 2)?;
             {
                 let (g, u, out) = (b.gb, b.ub, b.act);
                 let mut p = kargs![g, u, out];
-                unsafe { self.km.launch("qwen4_dflash2_swiglu_f32", [(8 * DF_FF / 256) as u32, 1, 1], 256, 0, st, &mut p)? };
+                unsafe { self.km.launch("qwen4_dflash2_swiglu_f32", [(rows * DF_FF / 256) as u32, 1, 1], 256, 0, st, &mut p)? };
             }
-            self.gemm(b.act, &[(&ly.down, b.tmp)], 8, 4)?;
-            self.conv(true, b.tmp, b.dyn_, ly.mlp_base.ptr + (2 * DF_H * 2) as u64, b.h, 256)?;
-            if self.dump_layers.get() {
+            self.gemm(b.act, &[(&ly.down, b.tmp)], rows, 4)?;
+            self.conv(n, width, b.tmp, b.dyn_, ly.mlp_base.ptr + (2 * DF_H * 2) as u64, b.h, 256)?;
+            if n == 1 && self.dump_layers.get() {
                 self.drv.memcpy_dtod_async_at(b.dbg + (l * 8 * DF_H * 4) as u64, b.h, 8 * DF_H * 4, st).map_err(s)?;
             }
         }
-        // 헤드: norm → 행 1..7 회전(타깃 lm_head 회전 기저) → 로짓 → top-16 → 선택기 경로
-        self.rms(b.h, &self.norm, b.hn, 8)?;
+        // 헤드: norm → 각 슬롯의 앵커를 제외하고 회전(타깃 lm_head 회전 기저) → 로짓 → top-16 → 선택기 경로
+        self.rms(b.h, &self.norm, b.hn, rows)?;
+        let hn1 = if n == 1 {
+            b.hn + stride
+        } else {
+            // 사용이 끝난 정규화 버퍼에 슬롯별 제안 행만 모아 LM-head를 한 번 호출한다.
+            for i in 0..n {
+                let src = b.hn + (i * width + 1) as u64 * stride;
+                let dst = b.xn + (i * steps) as u64 * stride;
+                self.drv.memcpy_dtod_async_at(dst, src, steps * DF_H * 4, st).map_err(s)?;
+            }
+            b.xn
+        };
         if self.ex.fq2.is_none() {
-            let (x, sg, y) = (b.hn + (DF_H * 4) as u64, self.ex.w.lm_head.sign_in, b.hrot);
+            let (x, sg, y) = (hn1, self.ex.w.lm_head.sign_in, b.hrot);
             let mut p = kargs![x, sg, y];
-            unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, 7, 1], 256, 0, st, &mut p)? };
+            unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, head as u32, 1], 256, 0, st, &mut p)? };
         }
-        let hn1 = b.hn + (DF_H * 4) as u64;
         // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용(rank-1이면 lm_head 커널 내 1방 융합: apply_ko_gate 7 MB R+W 제거!).
         let alpha = self.ex.alpha.get();
         let lm = &self.ex.w.lm_head;
@@ -577,14 +646,14 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             let kg = self.ex.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
             let (h, vv, vh, hid) = (hn1, kg.v.as_raw(), b.kg_vh, kg.hidden as i32);
             let mut p = kargs![h, vv, vh, hid, alpha];
-            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [7, 1, 1], 256, 0, st, &mut p)? };
-            self.ex.batch(st, 7).dense_kg(hn1, lm, b.logits, vh, kg.u.as_raw())?;
+            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [head as u32, 1, 1], 256, 0, st, &mut p)? };
+            self.ex.batch(st, head).dense_kg(hn1, lm, b.logits, vh, kg.u.as_raw())?;
         } else if fused_kg {
             let kg = self.ex.w.ko_gate.as_ref().ok_or("ko_gate_rank1.bin 없음")?;
             let (h, vv, vh, hid) = (hn1, kg.v.as_raw(), b.kg_vh, kg.hidden as i32);
             let mut p = kargs![h, vv, vh, hid, alpha];
-            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [7, 1, 1], 256, 0, st, &mut p)? };
-            let mut pm = Q4DMats { x: b.hrot, nmat: 1, k: lm.k as i32, mrows: 7, ..Default::default() };
+            unsafe { self.ex.fit.launch("qwen4_ko_gate_vh_f32", [head as u32, 1, 1], 256, 0, st, &mut p)? };
+            let mut pm = Q4DMats { x: b.hrot, nmat: 1, k: lm.k as i32, mrows: head as i32, ..Default::default() };
             pm.m[0] = Q4DMat { u8: lm.data, s: lm.s_row, y: b.logits, n: lm.n as i32, blk0: 0 };
             let blk = (lm.n / 16).div_ceil(4);
             let kgu = kg.u.as_raw();
@@ -596,9 +665,9 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             unsafe { self.km.launch("qwen4_dflash2_gemv_tc_kw1_kg", [blk as u32, 1, 1], 128, 0, st, &mut args)? };
         } else {
             if self.ex.fq2.is_some() {
-                self.ex.batch(st, 7).dense(hn1, &self.ex.w.lm_head, b.logits, false)?;
+                self.ex.batch(st, head).dense(hn1, &self.ex.w.lm_head, b.logits, false)?;
             } else {
-                self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], 7, 1)?;
+                self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], head, 1)?;
             }
             if alpha != 0.0 {
                 if let Some(kg) = self.ex.w.ko_gate.as_ref() {
@@ -615,7 +684,7 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
                     unsafe {
                         self.ex.fit.launch(
                             "qwen4_apply_ko_gate_f32",
-                            [VOCAB.div_ceil(256) as u32, 7, 1],
+                            [VOCAB.div_ceil(256) as u32, head as u32, 1],
                             256,
                             0,
                             st,
@@ -625,17 +694,23 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
                 }
             }
         }
-        self.gemm(hn1, &[(&self.hproj, b.hp)], 7, 4)?;
+        self.gemm(hn1, &[(&self.hproj, b.hp)], head, 4)?;
         {
             let (lg, pv, pi) = (b.logits, b.pval, b.pidx);
             let mut p = kargs![lg, pv, pi];
-            unsafe { self.km.launch("qwen4_dflash2_topk1_f32", [NB1 as u32, 7, 1], 256, 0, st, &mut p)? };
+            unsafe { self.km.launch("qwen4_dflash2_topk1_f32", [NB1 as u32, head as u32, 1], 256, 0, st, &mut p)? };
             let (cv, ci) = (b.cval, b.cidx);
             let mut p = kargs![pv, pi, cv, ci];
-            unsafe { self.km.launch("qwen4_dflash2_topk2_f32", [7, 1, 1], 32, 0, st, &mut p)? };
-            let (hp, pr, su, meta, dr) = (b.hp, self.pred, self.succ, self.meta(), b.drafts);
-            let mut p = kargs![cv, ci, hp, pr, su, meta, dr];
-            unsafe { self.km.launch("qwen4_dflash2_select_path_f32", [1, 1, 1], 512, 0, st, &mut p)? };
+            unsafe { self.km.launch("qwen4_dflash2_topk2_f32", [head as u32, 1, 1], 32, 0, st, &mut p)? };
+            let (hp, pr, su, dr) = (b.hp, self.pred, self.succ, b.drafts);
+            if let Some(bs) = batch {
+                let len = steps as i32;
+                let mut p = kargs![cv, ci, hp, pr, su, meta, dr, len];
+                unsafe { bs.km.launch("q4db_select", [n as u32, 1, 1], 512, 0, st, &mut p)? };
+            } else {
+                let mut p = kargs![cv, ci, hp, pr, su, meta, dr];
+                unsafe { self.km.launch("qwen4_dflash2_select_path_f32", [1, 1, 1], 512, 0, st, &mut p)? };
+            }
         }
         Ok(())
     }
@@ -743,7 +818,63 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             *self.draft_graph.borrow_mut() = None;
             self.draft_alpha.set(cur_alpha);
         }
-        self.run_graph(&self.draft_graph, use_graph, || self.enqueue_draft())
+        self.run_graph(&self.draft_graph, use_graph, || self.enqueue_draft(1, 8))
+    }
+
+    /// B개 앵커와 링 주소를 한 번에 전송한다. 그래프에는 슬롯 번호나 순서가 고정되지 않는다.
+    pub fn draft_batch(&self, slots: &[DraftSlot]) -> Result<Vec<u32>, String> {
+        let bs = self.batch.as_ref().ok_or("배치 드래프터 미초기화")?;
+        let n = slots.len();
+        let width = crate::qwen4_slots::batch_spec_k(n).ok_or("배치 크기 오류")?;
+        let st = &self.ex.stream;
+        let mut pin = bs.pin.borrow_mut();
+        let (emb, meta) = pin.as_mut_slice().split_at_mut(n * DF_H * 4);
+        for (i, slot) in slots.iter().enumerate() {
+            if slots[..i].iter().any(|r| r.slot == slot.slot) || slot.pos > i32::MAX as usize - width {
+                return Err("배치 드래프터 슬롯 중복 또는 위치 오류".into());
+            }
+            let &(rk, rv) = self.rings.get(slot.slot).ok_or("슬롯 링 없음")?;
+            let mut row = [0f32; DF_H];
+            self.ex.w.host.embed_into(slot.anchor as usize, &mut row)?;
+            crate::qwen4_gpu_exec::copy_f32_le(&row, &mut emb[i*DF_H*4..(i+1)*DF_H*4]);
+            let dst = &mut meta[i*SLOT_BYTES..(i+1)*SLOT_BYTES];
+            dst[..8].copy_from_slice(&rk.to_le_bytes());
+            dst[8..16].copy_from_slice(&rv.to_le_bytes());
+            dst[16..20].copy_from_slice(&(slot.pos as i32).to_le_bytes());
+            dst[20..].copy_from_slice(&slot.anchor.to_le_bytes());
+        }
+        self.drv.memcpy_h2d_async_at(bs.input.as_raw(), &pin.as_slice()[..n*(DF_H*4+SLOT_BYTES)], st).map_err(s)?;
+        let alpha = self.ex.alpha.get();
+        if bs.alpha.replace(alpha).to_bits() != alpha.to_bits() {
+            for graph in &bs.graphs { graph.take(); }
+        }
+        self.run_graph(&bs.graphs[n-2], true, || self.enqueue_draft(n, width))?;
+        self.batch_tokens(slots, width - 1, false)
+    }
+
+    /// 직전 배치 검증의 타깃 표본. 초안과 슬롯·절대 위치 계산을 공유한다.
+    pub fn batch_targets(&self, slots: &[DraftSlot]) -> Result<Vec<u32>, String> {
+        let width = crate::qwen4_slots::batch_spec_k(slots.len()).ok_or("배치 크기 오류")?;
+        self.batch_tokens(slots, width, true)
+    }
+
+    fn batch_tokens(&self, slots: &[DraftSlot], len: usize, target: bool) -> Result<Vec<u32>, String> {
+        let bs = self.batch.as_ref().ok_or("배치 드래프터 미초기화")?;
+        let count = slots.len() * len;
+        let greedy = |r: &DraftSlot| !(r.cfg.temperature.is_finite() && r.cfg.temperature > 0.01);
+        let mut tokens = if !slots.iter().any(greedy) {
+            vec![0; count]
+        } else if target {
+            self.ex.read_verify_tokens(count)?
+        } else {
+            self.read_drafts()?.0[..count].to_vec()
+        };
+        if !slots.iter().all(greedy) {
+            let rows: Vec<_> = slots.iter().flat_map(|r| (0..len).map(move |i| (r.cfg, r.pos + i + 1))).collect();
+            let logits = if target { self.ex.v8.b.logits } else { self.b.logits };
+            bs.topk.borrow_mut().sample_at(&self.ex.stream, logits, VOCAB, VOCAB, &rows, &mut tokens)?;
+        }
+        Ok(tokens)
     }
 
     /// 드래프트 7개를 읽는다(28 B D2H, 스트림 동기화).
@@ -1098,6 +1229,18 @@ mod tests {
         assert!(validate_fitq2_pair(&hash, &header).is_err());
     }
 
+
+    #[test]
+    fn batch_row_layout() {
+        assert_eq!(SLOT_BYTES, 2*8 + 2*4);
+        for n in 2..=4 {
+            let k = crate::qwen4_slots::batch_spec_k(n).unwrap();
+            assert!(n*k <= DF_BLOCK && n*(k-1) <= 7);
+            assert!(matches!(k*32, 64 | 128));
+            assert_eq!(1024 % (k*32), 0);
+            assert_eq!((n*DF_H*4) % 8, 0);
+        }
+    }
 
     #[test]
     fn layout_constants_match_kernel() {

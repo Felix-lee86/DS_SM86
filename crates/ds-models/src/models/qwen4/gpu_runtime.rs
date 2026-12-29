@@ -77,17 +77,13 @@ pub fn qwen4_spec_decode_enabled_from(raw: Option<&str>) -> bool {
     )
 }
 
-/// `DS_QWEN4_BATCH_SPEC` 해석 → 배치 Spec을 쓰는 최대 B(`0` = 끔 → 기존 배치 AR, C4-P26-2B).
-/// 기본(미지정·`1`) = 3: GPU0 실측 B=2(K=4) 1.81×, B=3(K=2) 1.07×, B=4(K=2) 0.98×(K=2 상한 = 라운드당 최대 2토큰에
-/// 슬롯별 드래프터 직렬 비용 ~2.4 ms/슬롯이 더해져 B=4는 손익분기 이하). `4`로 명시하면 B=4도 배치 Spec.
+/// 드래프트 통합 후 GPU0 B=4에서 AR 401.14 → Spec 487.82 tok/s.
+/// 0은 배치 AR, 2·3은 명시 상한, 미지정·1·그 외는 4슬롯까지 허용한다.
 pub fn qwen4_batch_spec_max_b_from(raw: Option<&str>) -> usize {
-    match raw.map(str::trim).filter(|v| !v.is_empty()) {
-        None => 3,
-        Some(v) => v.parse::<usize>().map_or(3, |n| match n {
-            0 => 0,
-            1 => 3,
-            n => n.clamp(2, 4),
-        }),
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(n @ 2..=3) => n,
+        _ => ds_cuda::qwen4_slots::QWEN4_MAX_SLOTS,
     }
 }
 
@@ -326,7 +322,7 @@ pub struct Qwen4GpuRuntime {
     slot_prefill: Vec<Option<SlotPrefill>>,
     /// C4: 직전 작업이 이 슬롯의 B=1 디코드였는가(그 사이 다른 작업이 없으면 드래프트 프리페치를 그대로 쓴다).
     slot_last_b1: Option<usize>,
-    /// C4-P26-2B: `DS_QWEN4_BATCH_SPEC` → 배치 Spec 최대 B(0 = 끔, 기본 3).
+    /// C4-P27-1: `DS_QWEN4_BATCH_SPEC` → 배치 Spec 최대 B(0 = 끔, 기본 4).
     batch_spec_max_b: usize,
     /// C4-P2.5A: 다중 슬롯 공유 Prefix LRU(`DS_MAX_RUNNING ≥ 2`, `DS_SHARED_PREFIX_MIB`, 0이면 비활성).
     shared_prefix: PrefixLru<DeviceBuf<'static>>,
@@ -2093,7 +2089,7 @@ impl Qwen4GpuRuntime {
         Ok(out)
     }
 
-    /// 배치 Spec 가능 여부 → 슬롯당 K(C4-P26-2B). 조건: `B ≤ DS_QWEN4_BATCH_SPEC`(기본 3), 드래프터 슬롯별 링, QSA 활성,
+    /// 배치 Spec 가능 여부 → 슬롯당 K(C4-P26-2B). 조건: `B ≤ DS_QWEN4_BATCH_SPEC`(기본 4), 드래프터 슬롯별 링, QSA 활성,
     /// B=2..4, 모든 슬롯 페널티 없음·`min_p = 0`·`pos + K ≤ ctx`. 아니면 `None` → 기존 배치 AR 폴백.
     fn batch_spec_k(&self, slots: &[usize], sts: &[ReqState], samplers: &[&mut CoreSampler]) -> Option<usize> {
         let k = ds_cuda::qwen4_slots::batch_spec_k(slots.len())?;
@@ -2109,7 +2105,7 @@ impl Qwen4GpuRuntime {
         ok.then_some(k)
     }
 
-    /// 배치 Spec 1라운드(C4-P26-2B): ① 슬롯별 DFlash2 초안 K−1(슬롯 링) → ② M=B·K 검증 그래프 1회(슬롯 상태 읽기 전용)
+    /// 배치 Spec 1라운드(C4-P26-2B): ① B×K DFlash2 한 번(슬롯별 링·합성곱 경계) → ② M=B·K 검증 그래프 1회(슬롯 상태 읽기 전용)
     /// → ③ 슬롯별 공통 `spec_accept_by`(T≤0.01 argmax 비트 동일, T>0 Coupled Gumbel-Max `(seed, pos+i+1)`) → 수락 행만
     /// GDN S 커밋 + 슬롯 드래프터 링에 수락 탭 커밋. 방출 토큰은 항상 타깃 표본이라 무편향.
     fn batch_spec_round(
@@ -2121,16 +2117,21 @@ impl Qwen4GpuRuntime {
     ) -> Result<Vec<CommittedWindow>, String> {
         let dr = self.drafter.ok_or("배치 Spec 드래프터 없음")?;
         let n = slots.len();
-        for (&s, st) in slots.iter().zip(sts.iter_mut()) {
+        let mut inputs = Vec::with_capacity(n);
+        for ((&s, st), sm) in slots.iter().zip(sts.iter_mut()).zip(samplers.iter()) {
             self.exec.select_slot(s)?;
             self.flush_ctx(st, dr)?;
-            let pos = st.committed;
-            dr.upload_round(st.root, pos, 0, 0).map_err(|e| format!("Qwen4 배치 Spec 드래프트 입력 실패: {e}"))?;
-            dr.draft_run(true).map_err(|e| format!("Qwen4 배치 Spec 드래프트 실행 실패: {e}"))?;
-            let d = dr.read_drafts().map_err(|e| format!("Qwen4 배치 Spec 드래프트 읽기 실패: {e}"))?.0;
-            st.seq.truncate(pos);
+            let mut cfg = sm.config;
+            if !st.sampling || spec_greedy_t(cfg.temperature) {
+                cfg.temperature = 0.0;
+            }
+            inputs.push(ds_cuda::qwen4_dflash::DraftSlot { slot: s, anchor: st.root, pos: st.committed, cfg });
+        }
+        let drafts = dr.draft_batch(&inputs).map_err(|e| format!("Qwen4 다중 슬롯 초안 실패: {e}"))?;
+        for (st, d) in sts.iter_mut().zip(drafts.chunks_exact(k - 1)) {
+            st.seq.truncate(st.committed);
             st.seq.push(st.root);
-            st.seq.extend_from_slice(&d[..k - 1]);
+            st.seq.extend_from_slice(d);
         }
         let rows: Vec<BatchInput<'_>> = slots
             .iter()
@@ -2139,26 +2140,12 @@ impl Qwen4GpuRuntime {
             .collect();
         self.exec.step_batch_spec(&rows, k).map_err(|e| format!("Qwen4 배치 Spec 검증 실패: {e}"))?;
         drop(rows);
-        let m = n * k;
-        let argmax = self.exec.read_verify_tokens(m).map_err(|e| format!("Qwen4 배치 Spec argmax 읽기 실패: {e}"))?;
-        let host = |st: &ReqState, sm: &CoreSampler| st.sampling && !spec_greedy_t(sm.config.temperature);
-        let logits = if sts.iter().zip(samplers.iter()).any(|(st, sm)| host(st, sm)) {
-            self.exec.read_verify_logits(m).map_err(|e| format!("Qwen4 배치 Spec 로짓 읽기 실패: {e}"))?
-        } else {
-            Vec::new()
-        };
+        let targets = dr.batch_targets(&inputs)?;
         let mut commits = Vec::with_capacity(n);
         let mut outs = Vec::with_capacity(n);
-        for (b, (st, sm)) in sts.iter().zip(samplers.iter()).enumerate() {
-            let (row0, pos, cfg, use_host) = (b * k, st.committed, sm.config, host(st, sm));
-            let (acc, emitted) = ds_core::spec_accept_by(&st.seq[pos + 1..pos + k], |i| {
-                if !use_host {
-                    return argmax[row0 + i];
-                }
-                let off = (row0 + i) * VOCAB;
-                let (mut c, tp) = ds_core::spec_row_candidates(&logits[off..off + VOCAB], cfg.temperature, cfg.top_k, cfg.top_p);
-                ds_core::sample_gumbel_max_top_k(&mut c, cfg.temperature, tp, cfg.seed, pos + i + 1)
-            });
+        for (b, st) in sts.iter().enumerate() {
+            let (row0, pos) = (b * k, st.committed);
+            let (acc, emitted) = ds_core::spec_accept_by(&st.seq[pos + 1..pos + k], |i| targets[row0 + i]);
             commits.push((slots[b], row0, acc));
             outs.push(emitted);
         }
@@ -2540,13 +2527,14 @@ mod auto_ctx_tests {
 
     #[test]
     fn batch_spec_toggle_greedy_threshold_and_routing() {
-        assert_eq!(qwen4_batch_spec_max_b_from(None), 3);
-        assert_eq!(qwen4_batch_spec_max_b_from(Some("1")), 3);
+        assert_eq!(qwen4_batch_spec_max_b_from(None), 4);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("1")), 4);
         assert_eq!(qwen4_batch_spec_max_b_from(Some("2")), 2);
         assert_eq!(qwen4_batch_spec_max_b_from(Some(" 0 ")), 0);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("3")), 3);
         assert_eq!(qwen4_batch_spec_max_b_from(Some("4")), 4);
         assert_eq!(qwen4_batch_spec_max_b_from(Some("9")), 4);
-        assert_eq!(qwen4_batch_spec_max_b_from(Some("x")), 3);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("x")), 4);
         assert!(spec_greedy_t(0.0) && spec_greedy_t(0.01) && spec_greedy_t(f32::NAN) && !spec_greedy_t(0.7));
         // B≥2: 배치 Spec 우선, 미지원 조건은 배치 AR 폴백. B=1 단독 경로는 그 앞에서 반환(무변경).
         let src = include_str!("gpu_runtime.rs");
