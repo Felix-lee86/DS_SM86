@@ -1,25 +1,26 @@
-# HANDOFF.md — DS_SM86 (`feat/hy41-flash`, HEAD `H4-S26-PF-PREFETCH`)
+# HANDOFF.md — DS_SM86 (`feat/hy41-flash`, HEAD `1f479d5` = H4-S33-DSA-IDX-MULTI)
 
-## 1. 현재 상태 (2026-12-29 01:20 KST)
-- **`[H4-S26-PF-PREFETCH]` 완료 (2파일, Rust 호스트 파이프라인만, 커널·디코드 무접촉, 로컬↔서버 LF SHA 2/2 일치, 경고 0, workspace `573/573`, `grouped_prefill_bits` 5변형 `0/422,400`(선행 3·13개 포함), `4bpw golden 0/483,328`, `3.05bpw QA 5/5 + NIAH 2/2` S25와 텍스트 동일, GPU0 `1 MiB`):**
-  - **근본 지점(S25 nsys `NpB` 실측):** 층당 `MoE 창 ≈ GEMM 43ms + H2D 53ms` 직렬. ① bus 패스 표 H2D(`st`)가 CE에서 다음 링 27 MiB 전송 뒤에 줄 서 청크마다 GPU 2.3ms 유휴, ② `bank_free`가 hits 패스(~30ms) 뒤라 링이 2청크 후 정지.
-  - **수정:** hits 패스 선발행 + bus 루프 표 H2D를 `copy_st`(링 데이터 뒤)로 이동(`tab_ev`), 어텐션 대기 중 선행 H2D(`prefetch_layer`, 320 MiB, 히트맵 순, 풀 그룹 복사→2 MiB 조각 H2D), 링 뱅크는 링 사용 청크에만 교대. 패스 구성·PCW 결정 불변 → 비트 동일.
-- **8K 클린 (`s26_pf_prefetch/P0·Q2`, 8K 구간 hit/bus/cpu 기준선과 완전 동일):**
-  - 무손실: **`964.4 → 1,157.1 t/s (+20.0%)`**, wall 8.49→7.08s, moe 4.41→2.87s, attn_route 3.66→3.81s, 링 26.07→14.84 GiB, 선행 적중 87.7%(bus의 43%).
-  - `pf_bias=0.2`: **`1,169.9 → 1,246.4 t/s (+6.5%)`**, moe 2.77→2.23s(drain 0.79s = GPU 바운드), attn_route +0.12s.
-  - VRAM: 프리필 중 free 151 MiB(선행 320 MiB), 프리필 종료 시 반납 → 471 MiB 원복.
+## 1. 현재 상태 (2026-12-29 10:55 KST)
+- **S33 채택 `1f479d5`**: DSA 인덱서 다중 CTA + 프리필 8K 제한 해제 + 인덱서 RoPE 표 풀 단위 + 롱컨텍스트 정식 벤치. 진행 중 실험 없음, GPU0 1 MiB.
+- 같은 세션 A/B(정식 벤치 마일스톤, `HY41_DSA_IDX_MULTI=0` vs 기본) 128K: AR 8.36→20.95 t/s(119.7→47.7 ms/tok), fix:2 12.71→31.70 t/s(157→75 ms/rnd), 2K 청크 attn 10.36→2.29 s. 기울기 AR +0.458→−0.005 ms/tok/K, attn +0.077→+0.0096 s/K. Before attn은 S31과 전 마일스톤 ±0.08 s 일치.
+- 커널(단위, 128K 풀 33024): M=1 6.27→0.091 ms(68×), M=3 6.19→0.187, 프리필 128행 49.4→6.49 ms. `sel` diff 0(V 512..32768 × M 1/3/16/64, 동점·패딩 포함).
+- 회귀(각 1회): cubin 0 spill/stack·LDL/STL 0, workspace 573/0 경고 0, 4bpw golden 0/483328(cos S30과 10자리 동일), QA 5/5·NIAH 2/2(7/7 텍스트 S30과 동일), 8K 웜 프리필 1125.7 t/s = 같은 세션 a7399c3 1130.6(−0.4%, S26 1157은 세션 차).
+- 증적: 서버 `/projects/scratch/ds_hy41_build/s33_idx_multi/`(bin·cubins·U/LC/LCB/G4/QA/P0/P0B log·LC.csv·LCB.csv·compare.txt·orig/). src_tree = 커밋 blob SHA 4/4 일치.
 
 ## 2. 확정된 결정
-- `HY41_PF_PREFETCH_MIB`(기본 320, 0=끔): 크기 = min(요청, 할당 시점 free − 128 MiB), 실패 시 선행 없이 링만. 장치 버퍼는 프리필마다 할당·반납, 핀 버퍼 재사용.
-- 선행분은 실제 bus에 든 것만 같은 청크 경계·순서로 투입(합산 순서 동일), 미선택 선행분 무시. CPU 꼬리·hits로 간 선행분도 무시.
-- 선행 우선순위는 히트맵 빈도 순 유지: 선행분이 bus 순서 앞/뒤 어디에 오든 2뱅크 링에선 hits 패스 중 CE 정지량이 같다(계산, 미실측).
-- 트랙 3(배포 직전 마감) 방침·대형 MoE 3단계 개발 교훈·4bpw 정리 방침은 S25와 동일. 경계: 프로덕션·GPU1·`16이면` 무접촉.
+- 인덱서: `Kernels::idx_multi` = `hy41_idx_pf_score_kernel`(grid ⌈n/16⌉×M) → `hy41_idx_pf_select_kernel` 일반화(grid ⌈n/2048⌉×M, 1단=점수, 2단+=u64 키, 청크별 내림차순 이어쓰기라 같은 점수는 원소 순서=풀 번호 → 단일 CTA와 비트 동일). 디코드·검증·프리필 공통. `HY41_DSA_IDX_MULTI=0` → 디코드 행당 1 CTA·프리필 >8K 16행 그룹(기존). 인덱서는 그래프 밖 즉시 실행이라 CUDA Graph 무관.
+- 스크래치: 디코드 `scores` 뒤 트리 영역(128K +1.06 MiB), 프리필 `wd.out` 남은 자리 sub행(128K 128행, 추가 VRAM 0). RoPE 표 풀 행(128K 32.25→8.06 MiB).
+- RoPE 절감으로 cap 8256 상주 +1 슬롯(6617→6618) → P0 hit/bus/cpu 결정론 수가 S26과 다름(배치 차이, 수치·라우팅 동일은 golden·QA로 확인). 결정론 수 비교는 상주 수가 같을 때만.
+- 벤치: `hy41_exec::longctx_bench::hy41_longctx_bench`(실행법·env는 모듈 주석, 러너 `s33_idx_multi/run1.sh`). 기본 마일스톤(ADV 8192 → 상주 6201, S31 6352 대비 −151), `HY41_LONGCTX_FULL=1` = S31 B 동일 조건. 코퍼스 `scripts/hy41/longctx_corpus.py`.
+- **비교는 같은 세션 A/B만**: Engram 페이지캐시·프로세스 콜드스타트로 other·AR이 크게 흔들림(2K AR Before 62.0 vs After 48.4 ms, other 13.2 vs 4.4 s). fix:2 ms/rnd는 같은 바이너리도 런 간 최대 20 ms 차(S31 vs Before 8K 88.2 vs 67.7).
+- 경계: 프로덕션 `/projects/DS_SM86`·GPU1·`wgp.py`·로컬 `16이면`·Engram I/O·kv_b 포맷·tiers·Qwen4/Muse 무접촉.
 
 ## 3. 실패한 시도 (재시도 금지)
-- S25 목록 유지(`PF_MOE_TILE=64` 기본화, 64 MiB 단일 WillNeed, `PROMO_BUS=1`, MLA M>1 MT, project 4단 cp.async, `-mtune`, plain8 M≤4/8, 그래프 내 일반 이벤트, `MADV_HUGEPAGE`, `B1=100`, m4/m5 INT8, CPU 16T, LFU).
-- S26 신규 실패 없음(구현 1회로 확정, 추가 스윕 없음).
+- S25: `PF_MOE_TILE=64` 기본화, 64 MiB 단일 WillNeed, `PROMO_BUS=1`, MLA M>1 MT, project 4단 cp.async, `-mtune`, plain8 M≤4/8, 그래프 내 일반 이벤트, `MADV_HUGEPAGE`, `B1=100`, m4/m5 INT8, CPU 16T, LFU.
+- S28 프리필 cuBLAS INT8(1157→1112), S29 M=1 SIMT dp4a(fix:2 −3%), S30 교차층 A식 선행 H2D(예측 직렬 +0.95 ms/tok > MoE 절감, 증적 `s30_decode_spec/v2/`).
+- S31 기준선 단독 비교로 이득 산정 금지(위 페이지캐시 교란) — 반드시 같은 세션 대조군.
 
 ## 4. 다음 할 일
-1. **남은 손실(실측 분해):** ① hits 패스 중 CE 유휴 ~25ms/층(≈1s, 스테이징 VRAM 한계), ② 어텐션 +0.15s = 엔그램 층(10/20/30) 유휴창 6~9ms < 선행 24.7ms로 0.054s + 비엔그램 2.5ms/층(DMA 경합 가설, 미검증), ③ 2K는 선행 복사 26.7ms > 어텐션 23ms로 +0.46s.
-2. 후속 후보: 선행 호스트 복사 백그라운드화(②③ 제거, 2K ~+10%), 누적 라우팅 빈도 우선순위(적중 87.7%↑), 스테이징 깊이 재배분.
-3. **트랙 3 (`[H4-S26-HW-AUTO]`)** → CI/CD 배포, 배포 후 4bpw(196 GiB) 정리 여부 사용자 확인.
+- 팀장 지시 대기. 후보: ① 과제 2 Engram I/O(신규 텍스트 2K 청크 other 4~13 s로 프리필 최대 병목) ② 과제 3 kv_b 포맷.
+- 인덱서 남은 성장(128K attn +1.15 s/2K 청크) = 점수 커널 셔플 바운드(128행 6.49 ms vs 셔플 하한 ~2.4 ms): (풀,헤드)당 스레드 전치 + 같은 XOR 트리 순서 합산으로 비트 동일 ~2× 여지(미검증, `kernels/sm86/hy41_indexer_sm86.cu`).
+- S30 후속(예측 사이드 스트림)·트랙 3 CI/CD 배포·4bpw 정리 확인은 이전과 동일.
