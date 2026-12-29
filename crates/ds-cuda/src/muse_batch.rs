@@ -1,0 +1,224 @@
+//! 다중 슬롯 전용 디스패치. 위치·슬롯은 positions[0..8]에서 매번 읽고 그래프에는 주소만 고정한다.
+use super::*;
+use crate::muse_slots::{MuseSlotLayout, DFLASH_RING_BYTES, MUSE_MAX_SLOTS};
+
+/// 단독 AR/검증/드래프트 그래프는 각각 고정된 슬롯 주소를 참조한다.
+#[derive(Default)]
+pub struct MuseSlotGraphs<'a> {
+    verify: [Option<CudaGraphExec<'a>>; 4],
+    draft: Option<[DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES]>,
+    ring: (i64, i64),
+}
+
+impl<'a> MuseGpuSession<'a> {
+    /// 기존 positions 영역의 첫 16워드를 재사용한다. RoPE는 유효 행에 대해서만 계산한다.
+    pub fn upload_batch_meta(
+        &self,
+        meta: &[i32; crate::muse_slots::BATCH_META_I32],
+        b: &MuseLayerBindings,
+    ) -> Result<(), MuseExecError> {
+        let rows = meta[crate::muse_slots::BM_ROWS] as usize;
+        if !(1..=MUSE_MAX_SLOTS).contains(&rows) || b.positions == 0 || b.rope_table == 0 {
+            return Err(MuseExecError::InvalidConfig("Muse 배치 메타 오류".into()));
+        }
+        let mut bytes = [0; crate::muse_slots::BATCH_META_I32 * 4];
+        for (dst, v) in bytes.chunks_exact_mut(4).zip(meta) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        self.driver.memcpy_h2d_async_at(b.positions, &bytes, &self.stream)?;
+        self.enqueue_rope_table(rows, b)
+    }
+
+    pub fn swap_slot_graphs(&mut self, cache: &mut MuseSlotGraphs<'a>) {
+        for (src, dst) in [
+            &mut self.verify_graph,
+            &mut self.verify_sparse_graph,
+            &mut self.tree_verify_graph,
+            &mut self.tree_verify_sparse_graph,
+        ]
+        .into_iter()
+        .zip(&mut cache.verify)
+        {
+            std::mem::swap(src, dst);
+        }
+    }
+
+    /// 배치용 선형 trace는 형상만 정한다. 실제 위치는 행마다 달라서 KV 관련 단계만 교체한다.
+    pub fn launch_batch_layer(
+        &self,
+        kind: MuseLayerKind,
+        rows: u32,
+        b: &MuseLayerBindings,
+        l: MuseSlotLayout,
+    ) -> Result<(), MuseExecError> {
+        if rows == 0
+            || rows as usize > l.n_slots.min(MUSE_MAX_SLOTS)
+            || b.far_at as usize != l.near_cap
+            || b.ctx as usize != l.slot_ctx
+            || !b.fitq_enabled
+        {
+            return Err(MuseExecError::InvalidConfig("Muse 배치 형상 또는 슬롯 불일치".into()));
+        }
+        let cfg = MuseExecConfig {
+            near_cells: b.far_at,
+            max_context: b.ctx,
+            ..MuseExecConfig::default()
+        };
+        let trace = build_layer_dispatch_trace_with_config(kind, &StepMeta::sequential(0, rows), &cfg)?;
+        b.validate_for_layer(kind, &trace)?;
+        let (hist, ring, theta) = match kind {
+            MuseLayerKind::Swa { window } => (
+                b.swa_ring,
+                window,
+                if b.rope_theta > 0.0 {
+                    b.rope_theta
+                } else {
+                    cfg.rope_theta
+                },
+            ),
+            MuseLayerKind::GlobalNoPe => (b.global_near, 0, 0.0),
+        };
+        let hq = cfg.num_q_heads;
+        let hk = cfg.num_kv_heads;
+        for step in trace.step_list() {
+            let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+            match step.tag {
+                MuseStepTag::PrepQ => {
+                    for (i, p) in [
+                        b.q_rope_in,
+                        b.q_rope_out,
+                        b.k_rope_in,
+                        b.k_rope_out,
+                        b.v_in,
+                        b.rope_table,
+                        hist,
+                        b.positions,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        set_ptr(&mut w, i, p);
+                    }
+                    set_u32(&mut w, 8, rows);
+                    set_u32(&mut w, 9, hq);
+                    set_u32(&mut w, 10, hk);
+                    set_f32(&mut w, 11, theta);
+                    set_f32(&mut w, 12, 3.87 / (cfg.head_dim as f32).sqrt());
+                    set_u32(&mut w, 13, ring);
+                    set_u32(&mut w, 14, b.far_at);
+                    set_u32(&mut w, 15, MUSE_KV_CELL_BYTES);
+                    set_ptr(&mut w, 16, l.stride());
+                    set_ptr(&mut w, 17, b.far_host);
+                    set_ptr(&mut w, 18, l.far_stride());
+                    self.launch_symbol(
+                        &self.modules.kv,
+                        "muse_qkv_prep_append_batch_slot_kernel",
+                        [rows * (hq + hk), 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &mut w,
+                        19,
+                    )?;
+                }
+                // 프렙과 쓰기는 위에서 융합. Far stage는 호스트 매핑 직독.
+                MuseStepTag::PrepK | MuseStepTag::KvAppend | MuseStepTag::KvStageFar => {}
+                MuseStepTag::SwaAttn | MuseStepTag::GlobalAttn => {
+                    for (i, p) in [b.q_rope_out, hist, b.far_host, b.positions, b.attn_splitkv_scratch]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        set_ptr(&mut w, i, p);
+                    }
+                    for (i, v) in [
+                        rows,
+                        hq,
+                        hk,
+                        ring,
+                        ring,
+                        b.far_at,
+                        l.far_cap() as u32,
+                        MUSE_KV_CELL_BYTES,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        set_u32(&mut w, 5 + i, v);
+                    }
+                    set_ptr(&mut w, 13, l.stride());
+                    set_ptr(&mut w, 14, l.far_stride());
+                    self.launch_symbol(
+                        &self.modules.attention,
+                        "attn_mma_i8_batch_slot_kernel",
+                        [ATTN_SPLITKV_SPLITS as u32, hk, rows],
+                        [128, 1, 1],
+                        0,
+                        &mut w,
+                        15,
+                    )?;
+                    if !self.fitq_gate_fusion_ok(b, rows) {
+                        self.reduce_mma_partials(b, rows, &cfg)?;
+                    }
+                }
+                MuseStepTag::AttnGate if self.fitq_gate_fusion_ok(b, rows) => {
+                    self.fitq_launch_gate_fused(b, rows, true)?
+                }
+                _ => self.launch_step(step, &trace, 0, b, &cfg, true, false)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// 첫 Global 레이어(3번)의 슬롯 0 바인딩으로 전체 13층의 완료 블록만 갱신한다.
+    pub fn enqueue_batch_bounds(
+        &self,
+        b: &MuseLayerBindings,
+        rows: u32,
+        l: MuseSlotLayout,
+    ) -> Result<(), MuseExecError> {
+        let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
+        set_ptr(&mut w, 0, b.global_near);
+        set_ptr(&mut w, 1, b.global_bounds);
+        set_ptr(&mut w, 2, b.positions);
+        set_u32(&mut w, 3, rows);
+        set_u32(&mut w, 4, MUSE_NUM_KV_HEADS);
+        set_u32(&mut w, 5, MUSE_KV_CELL_BYTES);
+        set_ptr(&mut w, 6, l.near_layer_bytes());
+        set_ptr(&mut w, 7, l.bounds_layer_bytes());
+        set_ptr(&mut w, 8, l.stride());
+        set_ptr(&mut w, 9, b.far_host);
+        set_ptr(&mut w, 10, l.far_stride());
+        set_ptr(&mut w, 11, l.far_stride() / MUSE_NUM_GLOBAL_LAYERS as u64);
+        set_u32(&mut w, 12, b.far_at);
+        self.launch_symbol(
+            &self.modules.flash_attn2,
+            "kv_build_block_bounds_batch_slot_kernel",
+            [rows, MUSE_NUM_KV_HEADS, MUSE_NUM_GLOBAL_LAYERS],
+            [128, 1, 1],
+            0,
+            &mut w,
+            13,
+        )
+    }
+}
+
+impl<'a> DflashGpuState<'a> {
+    /// 검증과 커밋 사이에는 전환하지 않는다. 미완료 탭은 슬롯 경계를 넘지 않는다.
+    pub fn swap_slot_ring(&mut self, slot: usize, cache: &mut MuseSlotGraphs<'a>) {
+        assert!(slot < self.ring_slots);
+        let old = self.ring_slot as u64 * DFLASH_RING_BYTES;
+        let next = slot as u64 * DFLASH_RING_BYTES;
+        self.layout.ring_k = self.layout.ring_k - old + next;
+        self.layout.ring_v = self.layout.ring_v - old + next;
+        self.ring_slot = slot;
+        let ring = (self.ring_from, self.ring_end);
+        self.reset_session();
+        (self.ring_from, self.ring_end) = std::mem::replace(&mut cache.ring, ring);
+        std::mem::swap(
+            &mut self.draft_graphs,
+            cache
+                .draft
+                .get_or_insert_with(|| std::array::from_fn(|_| DflashDraftGraphSlot::new())),
+        );
+    }
+}

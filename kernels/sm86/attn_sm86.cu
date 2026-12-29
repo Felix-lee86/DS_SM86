@@ -1609,3 +1609,23 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_sparse
         rows, num_q_heads, num_kv_heads, ring_cells, window, near_cells, far_cells,
         committed_len, cell_bytes, staged_kv);
 }
+
+// 배치 AR. 행별로 현재 토큰까지 확정했으므로 검증창·트리 마스크가 필요 없다.
+// Far stage는 별도 복사 없이 해당 슬롯의 매핑된 호스트 포인터를 사용한다.
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_batch_slot_kernel(
+    const float* q, const uint8_t* hist, const uint8_t* far_base,
+    const int32_t* meta, float* partials, int32_t rows, int32_t hq, int32_t hk,
+    int32_t ring_cells, int32_t window, int32_t near_cells, int32_t far_cells,
+    int32_t cell_bytes, int64_t slot_stride, int64_t far_stride
+) {
+    const int row = blockIdx.z;
+    if (row >= rows) return;
+    const int pos = meta[row];
+    const int slot = meta[4 + row];
+    const uint8_t* far = (!ring_cells && pos >= near_cells)
+        ? far_base + slot * far_stride : nullptr;
+    attn_mma_i8_body<false>(
+        q, hist + slot * slot_stride, far, nullptr, meta, nullptr, nullptr,
+        partials, rows, hq, hk, ring_cells, window, near_cells, far_cells,
+        pos + 1, cell_bytes, nullptr);
+}

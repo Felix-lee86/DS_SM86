@@ -2778,3 +2778,86 @@ fa2_decode_screen_merge_kernel(
     if (lane < local_cnt) dst_keep[1 + keep + lane] = static_cast<uint16_t>(mid_hi + lane);
     if (lane == 0) dst_keep[0] = static_cast<uint16_t>(keep + local_cnt);
 }
+
+// ===== C4 동시성(Muse 4슬롯) 배치 AR 전용 블록 바운드 갱신 — 기존 함수 무수정 =====
+// kv_build_block_bounds_kernel과 동일 산술 (Near 경계는 64의 배수). 행 r이 64토큰 블록을 막 채운 경우
+// ((pos[r] + 1) % 64 == 0)에만 그 블록 b = pos[r] / 64의 바운드를 자기 슬롯 구간에 다시 쓴다(M=1 디코드의
+// 토큰 후 갱신과 같은 시점·같은 산술). 그리드 (rows, num_kv_heads, Global 층 수), 블록 128스레드.
+// 층 l의 Near/바운드 = 슬롯 0 기준 + l·layer_stride, 슬롯 s 구간 = + s·slot_stride.
+#define MUSE_BOUNDS_BM_POS 0
+#define MUSE_BOUNDS_BM_SLOT 4
+
+extern "C" __global__ void kv_build_block_bounds_batch_slot_kernel(
+    const uint8_t* __restrict__ near0,
+    uint8_t* __restrict__ bounds0,
+    const int32_t* __restrict__ meta,
+    int32_t rows,
+    int32_t num_kv_heads,
+    int32_t cell_bytes,
+    int64_t near_layer_stride,
+    int64_t bounds_layer_stride,
+    int64_t slot_stride, const uint8_t* __restrict__ far0,
+    int64_t far_stride, int64_t far_layer_stride, int32_t near_cells
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t kvh = static_cast<int32_t>(blockIdx.y);
+    const int32_t layer = static_cast<int32_t>(blockIdx.z);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (row >= rows || kvh >= num_kv_heads || tid >= 128) {
+        return;
+    }
+    const int32_t pos = meta[MUSE_BOUNDS_BM_POS + row];
+    const int32_t seq_slot = meta[MUSE_BOUNDS_BM_SLOT + row];
+    if (pos < 0 || seq_slot < 0 || ((pos + 1) & 63) != 0) {
+        return;
+    }
+    const int32_t b = pos >> 6;
+    const int64_t slot_off = static_cast<int64_t>(seq_slot) * slot_stride;
+    const bool far = pos >= near_cells;
+    const uint8_t* hist0 = far
+        ? far0 + seq_slot * far_stride + layer * far_layer_stride
+        : near0 + slot_off + layer * near_layer_stride;
+    uint8_t* bounds = bounds0 + slot_off + static_cast<int64_t>(layer) * bounds_layer_stride;
+
+    const int32_t grp = tid >> 6;
+    const int32_t k_off = 8 * num_kv_heads + kvh * 128 + tid;
+    const int32_t sc_off = kvh * 2 + grp;
+    const uint8_t* cell = hist0 + static_cast<int64_t>(b * 64 - (far ? near_cells : 0)) * cell_bytes;
+
+    float mn = 1e30f;
+    float mx = -1e30f;
+#pragma unroll 4
+    for (int32_t i = 0; i < 64; ++i) {
+        const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(cell) + sc_off));
+        const float v = static_cast<float>(static_cast<int8_t>(__ldg(cell + k_off))) * sc;
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+        cell += cell_bytes;
+    }
+    const float mid = 0.5f * (mn + mx);
+    const float rad = 0.5f * (mx - mn);
+    const float am = fmaxf(fabsf(mid), rad);
+
+    __shared__ float s_am[4];
+    float wmax = am;
+    for (int off = 16; off > 0; off >>= 1) {
+        wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+    }
+    if ((tid & 31) == 0) s_am[tid >> 5] = wmax;
+    __syncthreads();
+    const float gmax = fmaxf(s_am[grp * 2], s_am[grp * 2 + 1]);
+    const float bsc = (gmax > 0.0f) ? (gmax / 126.0f) : 0.0f;
+    const float inv = (bsc > 0.0f) ? (1.0f / bsc) : 0.0f;
+
+    int32_t qm = __float2int_rn(mid * inv);
+    qm = max(-127, min(127, qm));
+    const float mid_err = fabsf(mid - static_cast<float>(qm) * bsc);
+    int32_t qr = static_cast<int32_t>(ceilf((rad + mid_err) * inv));
+    qr = max(0, min(127, qr));
+
+    uint8_t* dst = bounds + (static_cast<int64_t>(b) * num_kv_heads + kvh) * FA2_BLOCK_BOUND_HEAD_BYTES;
+    if (tid == 0) reinterpret_cast<__half*>(dst)[0] = __float2half(bsc);
+    else if (tid == 64) reinterpret_cast<__half*>(dst)[1] = __float2half(bsc);
+    reinterpret_cast<int8_t*>(dst + 16)[tid] = static_cast<int8_t>(qm);
+    reinterpret_cast<int8_t*>(dst + 144)[tid] = static_cast<int8_t>(qr);
+}

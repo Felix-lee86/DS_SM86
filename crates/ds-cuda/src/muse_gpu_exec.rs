@@ -3189,6 +3189,10 @@ pub struct MuseGpuSession<'a> {
 // 실행 스레드에 Primary Context를 바인딩한다. 동시 호출은 `&self` 공유 없이 소유 이동으로만 가능하다.
 unsafe impl Send for MuseGpuSession<'_> {}
 
+#[path = "muse_batch.rs"]
+mod muse_batch;
+pub use muse_batch::MuseSlotGraphs;
+
 impl<'a> MuseGpuSession<'a> {
     /// 실행기에서 스트림을 생성하고 커널 모듈을 로드한다.
     pub fn new(executor: &'a MuseGpuExecutor) -> Result<Self, MuseExecError> {
@@ -4254,6 +4258,10 @@ impl<'a> MuseGpuSession<'a> {
                 &self.stream,
             )?;
         }
+        self.enqueue_rope_table(rows, bindings)
+    }
+
+    fn enqueue_rope_table(&self, rows: usize, bindings: &MuseLayerBindings) -> Result<(), MuseExecError> {
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, bindings.positions);
         set_ptr(&mut words, 1, bindings.rope_table);
@@ -6261,6 +6269,12 @@ impl<'a> MuseGpuSession<'a> {
         if self.fitq_gate_fusion_ok(bindings, rows) {
             return Ok(true);
         }
+        self.reduce_mma_partials(bindings, rows, cfg)?;
+        Ok(true)
+    }
+
+    fn reduce_mma_partials(&self, bindings: &MuseLayerBindings, rows: u32, cfg: &MuseExecConfig) -> Result<(), MuseExecError> {
+        let partials = bindings.attn_splitkv_scratch;
         let mut red = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut red, 0, partials);
         set_ptr(&mut red, 1, bindings.attn_out);
@@ -6275,8 +6289,7 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut red,
             5,
-        )?;
-        Ok(true)
+        )
     }
 
     /// `attn_mma_i8_kernel` 경로 적격성(정적 조건만: 같은 레이어의 어텐션·AttnGate 단계가
@@ -9300,6 +9313,8 @@ pub struct DflashGpuState<'a> {
     compat_dev: DeviceBuf<'a>,
     /// greedy/topkp 모드별 드래프터 CUDA Graph 슬롯(재생 시 재캡처 없음).
     draft_graphs: [DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES],
+    ring_slot: usize,
+    ring_slots: usize,
     ring_from: i64,
     ring_end: i64,
     captured_rows: usize,
@@ -9315,8 +9330,22 @@ impl<'a> DflashGpuState<'a> {
         context: CUcontext,
         fitq: FitqDrafterWeights<'a>,
     ) -> Result<Self, MuseExecError> {
+        Self::load_fitq_slots(driver, context, fitq, 1)
+    }
+
+    /// BF16 K/V 링은 INT8 타깃 아레나와 별개다. 공유 스크래치 끝에 슬롯별 K/V 쌍을 연속 배치한다.
+    pub fn load_fitq_slots(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        fitq: FitqDrafterWeights<'a>,
+        slots: usize,
+    ) -> Result<Self, MuseExecError> {
+        if !(1..=crate::muse_slots::MUSE_MAX_SLOTS).contains(&slots) {
+            return Err(MuseExecError::InvalidConfig("DFlash 슬롯 수 오류".into()));
+        }
         let spec = crate::dflash_weights::DflashShapeSpec::default();
-        let layout = DflashScratchLayout::for_shape(&spec)?;
+        let mut layout = DflashScratchLayout::for_shape(&spec)?;
+        layout.total_bytes += (slots - 1) as u64 * crate::muse_slots::DFLASH_RING_BYTES;
         driver.ctx_set_current(context)?;
         let scratch_bytes = usize::try_from(layout.total_bytes).map_err(|_| {
             MuseExecError::InvalidConfig(format!(
@@ -9401,6 +9430,8 @@ impl<'a> DflashGpuState<'a> {
             draft_cfg_dev,
             draft_params_dev,
             compat_dev,
+            ring_slot: 0,
+            ring_slots: slots,
             draft_graphs: [
                 DflashDraftGraphSlot::new(),
                 DflashDraftGraphSlot::new(),

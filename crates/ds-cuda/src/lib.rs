@@ -45,6 +45,7 @@ pub mod gpu_worker;
 mod host_pool;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
+pub mod muse_slots;
 pub mod ops_ref;
 pub mod qwen4_batch;
 pub mod qwen4_chunk_prefill;

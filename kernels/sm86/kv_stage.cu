@@ -543,3 +543,46 @@ extern "C" __global__ void kv_gather_sparse_blocks_kernel(
         }
     }
 }
+
+// ===== C4 동시성(Muse 4슬롯) 배치 AR 전용 커널 — 기존 함수 무수정 =====
+// 배치 메타 i32[16]: [0..4) pos[row], [4..8) slot[row], [8..12) pbase, [12] rows (qwen4_slots.rs와 같은 ABI).
+// 행 r = 슬롯 slot[r]의 위치 pos[r] 단일 토큰(M=1 디코드와 같은 산술). 슬롯 s의 KV 구간 = dst_base + s·slot_stride.
+#define MUSE_BM_POS 0
+#define MUSE_BM_SLOT 4
+
+// SWA만 순환한다. Global은 Near 뒤부터 슬롯별 매핑된 Far에 직접 쓴다.
+extern "C" __global__ void __launch_bounds__(32) muse_qkv_prep_append_batch_slot_kernel(
+    const float* __restrict__ q_in, float* __restrict__ q_out,
+    const float* __restrict__ k_in, float* __restrict__ k_out,
+    const float* __restrict__ v_in, const float2* __restrict__ table,
+    uint8_t* __restrict__ dst_base, const int32_t* __restrict__ meta,
+    int32_t rows, int32_t hq, int32_t hk, float theta, float q_scale,
+    int32_t ring_cells, int32_t near_cells, int32_t cell_bytes, int64_t slot_stride,
+    uint8_t* __restrict__ far_base, int64_t far_stride
+) {
+    const int per_row = hq + hk;
+    const int row = static_cast<int>(blockIdx.x) / per_row;
+    const int hh = static_cast<int>(blockIdx.x) % per_row;
+    if (row >= rows || hq <= 0 || hk <= 0) return;
+    if (hh < hq) {
+        kv_prep_head(q_in, q_out, table, row, (row * hq + hh) * 128, theta, q_scale);
+        return;
+    }
+    const int kh = hh - hq;
+    const int base = (row * hk + kh) * 128;
+    kv_prep_head(k_in, k_out, table, row, base, theta, 1.0f);
+    __syncwarp();
+    const int abs_pos = meta[MUSE_BM_POS + row];
+    const int slot = meta[MUSE_BM_SLOT + row];
+    if (abs_pos < 0 || slot < 0) return;
+    const bool far = !ring_cells && abs_pos >= near_cells;
+    const int cell = ring_cells ? abs_pos % ring_cells : (far ? abs_pos - near_cells : abs_pos);
+    uint8_t* dst = (far ? far_base + slot * far_stride : dst_base + slot * slot_stride)
+        + static_cast<int64_t>(cell) * cell_bytes;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int head_base = kh * 128;
+    __half* scales = reinterpret_cast<__half*>(dst);
+    int8_t* codes = reinterpret_cast<int8_t*>(scales + 4 * hk);
+    kv_store_head(k_out + base, codes + head_base, scales + 2 * kh, lane);
+    kv_store_head(v_in + base, codes + hk * 128 + head_base, scales + 2 * (hk + kh), lane);
+}

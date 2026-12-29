@@ -5,6 +5,9 @@
 //! 실제 GPU 커널은 후속 Phase에서 연결하되, 본 모듈은 CPU 시뮬레이션으로
 //! 프롬프트 포맷 → 레고 캐시 매칭 → 프리필 → 디코드 → 통계 산출 E2E를 보장한다.
 
+mod muse_batch;
+use muse_batch::MuseBatch;
+pub use muse_batch::MuseBatchInput;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
@@ -136,6 +139,7 @@ pub struct CompletionStats {
 /// 필드(`weights`/`session`/버퍼들)를 `executor`보다 먼저 선언해 drop 순서를
 /// 보장한다(구조체 필드는 선언 순서대로 drop된다).
 struct MuseGpuState {
+    batch: Option<MuseBatch>,
     fitq: Option<FitqVramWeights<'static>>,
     fitq_drafter: Option<ds_cuda::FitqDrafterWeights<'static>>,
     fitq_drafter_vram: u64,
@@ -332,6 +336,7 @@ impl MuseGpuState {
         let session = executor_ref.open_session()?;
         session.synchronize()?;
         Ok(Self {
+            batch: None,
             fitq: None,
             fitq_drafter: None,
             fitq_drafter_vram: 0,
@@ -410,6 +415,10 @@ impl MuseGpuState {
                 .map_err(|err| format!("FITQ 드래프터 페어링 검증 실패: {err}"))?;
         }
         // 기존 그래프/드래프터 상태 초기화
+        let slots = crate::models::qwen4::slots::parse_max_running(
+            std::env::var("DS_MAX_RUNNING").ok().as_deref(),
+        )?;
+        self.batch = None;
         self.cuda_graph = None;
         self.decode_graph_taps = None;
         self.decode_graph_sparse = None;
@@ -478,8 +487,13 @@ impl MuseGpuState {
         };
 
         mark("드래프터 적재 후");
-        let config = muse_arena_config(0, &memory)?;
-        let budget = memory.budget;
+        let mut drafter_weights = drafter_weights;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let (config, budget, batch) = if slots == 1 {
+            (muse_arena_config(0, &memory)?, memory.budget, None)
+        } else {
+            self.prepare_muse_batch(driver, slots, memory, &fitq, drafter_weights.take())?
+        };
         let mut arena = GenerationArena::new(config);
         let layout = arena
             .plan(budget)
@@ -533,28 +547,29 @@ impl MuseGpuState {
 
         mark("KV풀·스크래치·로짓 할당 후");
         *self.executor.arena_mut() = arena;
-        let head = fitq.lm_head;
-        self.session
-            .configure_fitq(head)
-            .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
-        mark("세션 configure_fitq 후");
+        if slots == 1 {
+            let head = fitq.lm_head;
+            self.session
+                .configure_fitq(head)
+                .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
+            mark("세션 configure_fitq 후");
+            self.dflash = match drafter_weights {
+                Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        eprintln!("[dflash-fallback] FITQ 드래프터 상태 초기화 실패, 폴백: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
+        self.batch = batch;
         let fitq_vram = fitq.vram_bytes;
-        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
-        let dflash = match drafter_weights {
-            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    eprintln!("[dflash-fallback] FITQ 드래프터 상태 초기화 실패, 폴백: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
         self.fitq = Some(fitq);
         self.fitq_drafter = None;
         self.fitq_drafter_vram = drafter_vram;
         self.fitq_host_embed = embed_on_host;
-        self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
         self.pinned_host = pinned_host;
@@ -595,6 +610,10 @@ impl MuseGpuState {
         memory: MusePlan,
         meta: &MuseMeta,
     ) -> std::result::Result<u64, String> {
+        let slots = crate::models::qwen4::slots::parse_max_running(
+            std::env::var("DS_MAX_RUNNING").ok().as_deref(),
+        )?;
+        self.batch = None;
         self.cuda_graph = None;
         self.decode_graph_taps = None;
         self.decode_graph_sparse = None;
@@ -665,8 +684,13 @@ impl MuseGpuState {
             },
         };
 
-        let config = muse_arena_config(0, &memory)?;
-        let budget = memory.budget;
+        let mut drafter_weights = drafter_weights;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let (config, budget, batch) = if slots == 1 {
+            (muse_arena_config(0, &memory)?, memory.budget, None)
+        } else {
+            self.prepare_muse_batch(driver, slots, memory, &fitq, drafter_weights.take())?
+        };
         let mut arena = GenerationArena::new(config);
         let layout = arena
             .plan(budget)
@@ -719,27 +743,28 @@ impl MuseGpuState {
             .map_err(|_| "FITQ2 로짓 원소 수 usize 초과".to_string())?;
 
         *self.executor.arena_mut() = arena;
-        let head = fitq.lm_head;
-        self.session
-            .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
-            .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
+        if slots == 1 {
+            let head = fitq.lm_head;
+            self.session
+                .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
+                .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
+            self.dflash = match drafter_weights {
+                Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        eprintln!("[dflash-fallback] FITQ2 드래프터 상태 초기화 실패, 폴백: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
+        self.batch = batch;
         let fitq_vram = fitq.vram_bytes;
-        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
-        let dflash = match drafter_weights {
-            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    eprintln!("[dflash-fallback] FITQ2 드래프터 상태 초기화 실패, 폴백: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
         self.fitq = Some(fitq);
         self.fitq_drafter = None;
         self.fitq_drafter_vram = drafter_vram;
         self.fitq_host_embed = embed_on_host;
-        self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
         self.pinned_host = pinned_host;
@@ -1463,6 +1488,12 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq_weights(target, drafter, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
+            plan.memory = batch.memory;
+            *state = batch.initial_state();
+            // 기존 RAM/블록 아카이브는 풀의 절대 시작 주소를 참조한다.
+            self.prefix_cache_enabled = false;
+        }
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
         if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
@@ -1508,6 +1539,12 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq2_weights(target, drafter, drafter_v1, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
+            plan.memory = batch.memory;
+            *state = batch.initial_state();
+            // 기존 RAM/블록 아카이브는 풀의 절대 시작 주소를 참조한다.
+            self.prefix_cache_enabled = false;
+        }
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
         if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
@@ -3278,6 +3315,7 @@ impl InferenceEngine {
                     next_token,
                     position,
                     debug_env,
+                    true,
                     &sampler.config,
                 )?;
                 if debug_top2_env_enabled() {
@@ -3393,6 +3431,7 @@ impl InferenceEngine {
                         chunk_tokens[offset],
                         position,
                         false,
+                        gpu.batch.is_none() || (is_final_chunk && remaining == 1),
                         sampler_cfg,
                     )?;
                     offset += 1;
@@ -4651,8 +4690,11 @@ fn compose_muse_gpu_layer(
         .as_ref()
         .and_then(|fitq| fitq.layer(layer as usize))
         .ok_or_else(|| EngineError::Gpu(format!("FITQ 레이어 {layer} 가중치 바인딩 누락")))?;
-    let bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
-    Ok(bindings)
+    if let Some(batch) = &gpu.batch {
+        let (regions, bases) = muse_batch::partition(batch.layout, *regions, bases, batch.active)?;
+        return compose_layer_bindings(layer, weight_binding, &regions, bases, plan);
+    }
+    compose_layer_bindings(layer, weight_binding, regions, bases, plan)
 }
 
 /// 프리필 배치(소배치·대형배치 공용)의 타깃 5개 탭을 DFlash2 링 입력으로 수집한다.
@@ -5417,6 +5459,7 @@ fn run_muse_gpu_token(
     token_id: u32,
     position: u32,
     debug_trace: bool,
+    run_head: bool,
     sampler_cfg: &SamplerConfig,
 ) -> Result<()> {
     if !gpu.weights_loaded() {
@@ -5476,7 +5519,7 @@ fn run_muse_gpu_token(
         plan.memory.global_bounds_bytes > 0,
         bindings0.w8a8_out_i32 != 0,
     );
-    let graph_eligible = !debug_trace
+    let graph_eligible = run_head && !debug_trace
         && !in_image_span(gpu, position)
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
@@ -5793,6 +5836,7 @@ fn run_muse_gpu_token(
     }
     commit_dflash_rows(gpu, position, 1)?;
     update_muse_global_block_bounds_for_positions(gpu, plan, &regions, bases, position, 1)?;
+    if !run_head { return Ok(()); }
 
     let MuseGpuState {
         session,
