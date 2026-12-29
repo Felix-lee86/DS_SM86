@@ -1,4 +1,4 @@
-# 돌쇠엔진 6대 축 종합 평가 스위트 (`scripts/eval/`)
+# 돌쇠엔진 8대 축 종합 평가 스위트 (`scripts/eval/`)
 
 Python 3.10+ 표준 라이브러리 전용(외부 pip 0). 서버에서는 CPU/네트워크만 사용(`CUDA_VISIBLE_DEVICES=""` 권장).
 
@@ -11,8 +11,10 @@ Python 3.10+ 표준 라이브러리 전용(외부 pip 0). 서버에서는 CPU/�
 - `axis_niah.py`: 15/50/85% 3바늘 장문 NIAH, 결정적 셔플, Exact Match(1글자 오차 FAIL), 504/타임아웃 적발
 - `axis_tools.py`: OPTIONS 204+CORS, 표준 SSE, `stop` 배열, `finish_reason`, `developer`/`tool` role, `T=0.7`·`T=1.0 top_p=0.95` 다중 도구 10종 결함 카운트
 - `axis_tokenizer.py`: 들여쓰기 코드·연속 줄바꿈·`snake_case`·특수토큰 리터럴 `prompt_tokens` HF 1토큰 대조(`--tokenizer-json`)
+- `axis_concurrency.py`: `/health` `max_running` 확인 후 동시성 평가 — C=1/2/4 총·슬롯별 tok/s, 문서형 비밀키 교차 누수, 공유 Prefix cached/TTFT/VRAM Δ, `T=0.7 top_p=0.95` 동시 완주 (`max_running<=1`이면 안전 SKIP)
 - `axis_speedbench.py`: SpeedBench 래퍼 — 8분야별 개별 `tok/s`와 최저/중앙/최고, Thinking ON/OFF, Hard, 고정 12문항(평균 단독 표기 금지) + LongCTX 통합/단독 CLI
 - `longctx_sweep.py`: 비반복 다도메인 결정적 코퍼스, 콜드 프리필 구간 스윕(`2,8,16`K)과 누적 프리필/디코드 곡선(`2K→128K` 또는 마일스톤)
+- `make_concurrency_chart.py`: 동시성 Phase 3 공식 2×2 PNG 생성 스크립트(`matplotlib`, 한글 폰트 자동 탐지)
 - `test_eval_suite.py`: `http.server` 모의 서버 결함 주입 테스트
 
 ## 통합 실행
@@ -22,7 +24,7 @@ python scripts/eval/dolsoe_eval.py --base-url http://127.0.0.1:8096 --model muse
   --speedbench-bin /projects/tools/speedbench/.venv/bin/speedbench \
   --output report.json --md report.md
 ```
-- `--axes`: `all` 또는 `health,integrity,quality,niah,tools,tokenizer,speedbench`
+- `--axes`: `all` 또는 `health,integrity,quality,niah,tools,tokenizer,speedbench,concurrency` (`all`은 8대 축)
 - `--niah-lengths`: `32768`, `32768,65536` 또는 `32k,128k`
 - `--longctx-mode {off,milestones,full}`: 기본 `milestones`(콜드 `2,8,16`K + 누적 `2,8,10,16,32,64,96,128`K), `full`은 `2K`부터 `--longctx-step-k` 단위, `off`는 비활성
 - `--longctx-max-k`(기본 128), `--longctx-step-k`(기본 2), `--longctx-start-k`(기본 2), `--longctx-cold-k`(기본 `2,8,16`), `--longctx-milestones 2,8,10,16,32,64,96,128`, `--longctx-decode-tokens`(기본 32)

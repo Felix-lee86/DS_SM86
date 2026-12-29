@@ -1,8 +1,9 @@
-import json,re,sys,tempfile,threading,unittest,urllib.request
+import json,re,sys,tempfile,threading,time,unittest,urllib.request
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 H=Path(__file__).resolve().parent
 if str(H) not in sys.path:sys.path.insert(0,str(H))
+from axis_concurrency import run_concurrency_axis
 from axis_health import run_health_axis
 from axis_integrity import compare_dumps,dump_tokens,run_integrity_axis
 from axis_niah import run_niah_axis
@@ -14,8 +15,9 @@ from axis_tools import run_tools_axis
 import dolsoe_eval
 MODEL='mock-model'
 CODES=re.compile(r'\b[A-Z]{2,8}-\d{3,8}\b')
+KEY_RE=re.compile(r'KEY\d+-\d{4}')
 class State:
- def __init__(self):self.faults,self.secret,self.counter,self.requests=set(),None,0,[];self.ctx=None;self.longctx_prev=''
+ def __init__(self):self.faults,self.secret,self.counter,self.requests=set(),None,0,[];self.ctx=None;self.longctx_prev='';self.max_running=1;self.secret_keys=[];self.shared_prev=''
  def f(self,n):return n in self.faults
 def _txt(ms):return '\n'.join(m['content'] for m in ms if isinstance(m,dict) and isinstance(m.get('content'),str))
 class Hd(BaseHTTPRequestHandler):
@@ -25,16 +27,18 @@ class Hd(BaseHTTPRequestHandler):
  def _sse(self,o,ev):
   if ev:self.wfile.write(b'event: message\n')
   self.wfile.write(b'data: '+json.dumps(o,ensure_ascii=False).encode()+b'\n\n');self.wfile.flush()
- def _send(self,c,fin,ms,stream,cached=0):
+ def _send(self,c,fin,ms,stream,cached=0,delay=0.0):
   p=sum(len(m.get('content')) for m in ms if isinstance(m,dict) and isinstance(m.get('content'),str))//3+12;n=max(1,len(c or '')//2)
   details={'cached_tokens':cached}
   if self.server.state.f('finish_length'):fin='length'
+  if delay:time.sleep(delay)
   if not stream:
    self._json(200,{'id':'x','object':'chat.completion','model':MODEL,'choices':[{'index':0,'message':{'role':'assistant','content':c},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n,'prompt_tokens_details':details}});return
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Connection','close');self.end_headers()
   if self.server.state.f('sse_error'):
    self._sse({'error':{'message':'CUDA Driver API error 716'}},False);self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush();return
   ev=self.server.state.f('sse_event_line');step=max(1,len(c)//4) if c else 1
+  if delay:time.sleep(delay)
   for i in range(0,len(c),step) if c else [0]:
    piece=c[i:i+step] if c else ''
    self._sse({'id':'x','object':'chat.completion.chunk','model':MODEL,'choices':[{'index':0,'delta':{'role':'assistant','content':piece},'finish_reason':None}]},ev)
@@ -47,7 +51,7 @@ class Hd(BaseHTTPRequestHandler):
   self.end_headers()
  def do_GET(self):
   if self.path.startswith('/health'):
-   h={'status':'ok','ready':True,'model':MODEL,'version':'2.1.5-mock','cublas':not self.server.state.f('cublas_false'),'draft_svd':True,'vram_used_bytes':20*1024**3}
+   h={'status':'ok','ready':True,'model':MODEL,'version':'2.1.5-mock','cublas':not self.server.state.f('cublas_false'),'draft_svd':True,'vram_used_bytes':20*1024**3,'max_running':self.server.state.max_running,'watchdog':{'total':0}}
    if self.server.state.ctx is not None:h['ctx']=self.server.state.ctx
    self._json(200,h);return
   if self.path.startswith('/v1/models'):self._json(200,{'data':[{'id':MODEL}]});return
@@ -57,12 +61,29 @@ class Hd(BaseHTTPRequestHandler):
   try:b=json.loads(self.rfile.read(n).decode()) if n else {}
   except Exception:b={}
   s=self.server.state;s.requests.append({'method':'POST','path':self.path,'body':b});ms=b.get('messages') if isinstance(b.get('messages'),list) else [];t,tools,stream=_txt(ms),b.get('tools'),bool(b.get('stream'));stop,temp=b.get('stop'),b.get('temperature')
-  cached=0
+  cached=0;delay=0.0
   if '[LONGCTX' in t:
    prev=s.longctx_prev;ml=min(len(prev),len(t));k=0
    while k<ml and prev[k]==t[k]:k+=1
    cached=min(k//3,len(t)//3+12)
    s.longctx_prev=t
+  if '공유 시스템 지침' in t:
+   prev=s.shared_prev;ml=min(len(prev),len(t));k=0
+   while k<ml and prev[k]==t[k]:k+=1
+   cached=k//3 if prev and k>0 else 0
+   s.shared_prev=t;delay=0.02 if cached<=0 else 0.001
+  if '동시성 처리량 측정' in t:
+   self._send(' '.join(str(i) for i in range(1,45)),'stop',ms,stream,cached,delay);return
+  if '비밀키' in t:
+   ks=KEY_RE.findall(t);own=ks[-1] if ks else ''
+   if s.f('secret_cross_leak'):
+    if own and own not in s.secret_keys:s.secret_keys.append(own)
+    deadline=time.time()+0.5
+    while len(s.secret_keys)<2 and time.time()<deadline:time.sleep(0.005)
+    other=next((k for k in s.secret_keys if k!=own),None)
+    c=own+(' '+other if other else '')
+   else:c=own or '없음'
+   self._send(c.strip(),'stop',ms,stream,cached,delay);return
   if s.f('niah_504') and '비밀 코드' in t:self._json(504,{});return
   if '비밀 코드' in t:
    cs=[]
@@ -98,7 +119,7 @@ class Hd(BaseHTTPRequestHandler):
   c='한국어 답변입니다.'
   if s.f('hanja_inject'):c+=' 漢字混入'
   if s.f('loop_inject'):c='가나다라마바사아'*4
-  self._send(c,'stop',ms,stream,cached)
+  self._send(c,'stop',ms,stream,cached,delay)
 class Mock:
  def __init__(self):
   self.state=State();self.h=ThreadingHTTPServer(('127.0.0.1',0),Hd);self.h.state,self.h.daemon_threads=self.state,True;threading.Thread(target=self.h.serve_forever,daemon=True).start()
@@ -127,7 +148,8 @@ class T(unittest.TestCase):
    self.assertEqual(dolsoe_eval.main(['--base-url',self.url,'--model',MODEL,'--axes','all','--niah-lengths','256','--speedbench-bin',self._fake(tmp),'--longctx-mode','off','--output',str(jp),'--md',str(mp),'--quiet']),0)
    rep=json.loads(jp.read_text(encoding='utf-8'));self.assertEqual(rep['summary']['status'],'PASS')
    for a,r in rep['axes'].items():self.assertEqual(r['status'],'PASS',a)
-   self.assertEqual(rep['summary']['counts']['PASS'],7);sp=rep['axes']['speedbench']['details'];ex=sp['extreme_workloads']
+   self.assertEqual(rep['summary']['counts']['PASS'],8);sp=rep['axes']['speedbench']['details'];ex=sp['extreme_workloads']
+   self.assertTrue(rep['axes']['concurrency']['details']['skipped'])
    self.assertEqual((len(sp['standard_workloads']),ex['min']['workload'],ex['max']['workload'],sp['fixed_12']['passed'],len(sp['thinking_off']['workloads'])),(8,'prose','reasoning',11,8))
    md=mp.read_text(encoding='utf-8')
    for m in ('최저 분야','중앙 분야','Thinking ON / OFF'):self.assertIn(m,md)
@@ -230,6 +252,31 @@ class T(unittest.TestCase):
   md='\n'.join(dolsoe_eval._render_speedbench({'longctx':d2}))
   self.assertIn('2K',md);self.assertIn('16K',md)
   self.assertNotIn('32K',md)
+
+ def test_parse_axes_all_includes_concurrency(self):
+  axes=dolsoe_eval.parse_axes('all');self.assertIn('concurrency',axes);self.assertEqual(len(axes),8)
+ def test_concurrency_single_mode_safe_skip(self):
+  self.st.max_running=1
+  r=run_concurrency_axis(self.url,MODEL,timeout=10.0,max_tokens=16,prefix_repeats=8)
+  self.assertEqual(r['status'],'PASS');self.assertTrue(r['details']['skipped'])
+  c=[x for x in r['checks'] if x['name']=='concurrency_skip'][0];self.assertEqual(c['status'],'INFO');self.assertIn('DS_MAX_RUNNING=1',c['detail'])
+ def test_concurrency_max4_pass_and_leak_fail(self):
+  self.st.max_running=4
+  r=run_concurrency_axis(self.url,MODEL,timeout=15.0,max_tokens=24,prefix_repeats=12)
+  self.assertEqual(r['status'],'PASS',r)
+  tp=r['details']['throughput'];self.assertEqual(sorted(tp,key=int),['1','2','4'])
+  for c in ('1','2','4'):
+   self.assertEqual(len(tp[c]['per_slot_tps']),int(c));self.assertTrue(tp[c]['ok'])
+  iso=r['details']['secret_isolation'];self.assertEqual((iso['concurrency'],iso['own_match'],iso['cross_leaks']),(4,4,0))
+  sp=r['details']['shared_prefix'];self.assertGreater(sp['rows'][1]['cached_tokens'],0);self.assertGreater(sp['ttft_speedup'],1.0)
+  self.assertTrue(r['details']['sampled_concurrent']['ok'])
+  md='\n'.join(dolsoe_eval._render_concurrency(r['details']))
+  for label in ('C별 동시 처리량','문서형 고유 비밀키','공유 Prefix','샘플링 동시 완주'):self.assertIn(label,md)
+  self.st.faults={'secret_cross_leak'};self.st.secret_keys=[]
+  bad=run_concurrency_axis(self.url,MODEL,timeout=15.0,max_tokens=24,prefix_repeats=12)
+  self.assertEqual(bad['status'],'FAIL')
+  self._c(bad,'secret_isolation')
+  self.assertGreater(bad['details']['secret_isolation']['cross_leaks'],0)
  def test_stream_sse_error_detected(self):
   from http_client import EvalClient
   self.st.faults.add('sse_error')
