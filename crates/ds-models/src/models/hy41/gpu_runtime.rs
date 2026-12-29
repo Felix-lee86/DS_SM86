@@ -254,11 +254,23 @@ mod linux_impl {
         /// 프롬프트를 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D], reused_tokens)`를 반환한다. 직전 요청의
         /// 재사용 체크포인트까지 접두가 같으면 그 KV를 VRAM에서 그대로 쓰고 나머지만 프리필한다.
         pub fn begin_request(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
+            self.begin_request_cancellable(prompt_ids, None)
+        }
+
+        /// 취소 플래그(`cancel`)를 지원하며 프롬프트를 프리필한다.
+        pub fn begin_request_cancellable(
+            &mut self,
+            prompt_ids: &[u32],
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
             self.bind_ctx()?;
             if prompt_ids.is_empty() {
                 return Err("Hy41 빈 프롬프트는 프리필 불가".into());
             }
-            match self.exec.prefill_reuse(prompt_ids) {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ds_cuda::CANCELLED_ERR.into());
+            }
+            match self.exec.prefill_reuse_cancellable(prompt_ids, cancel) {
                 Ok((logits, hidden, reused)) => {
                     if reused > 0 {
                         eprintln!("[hy41] 프리픽스 재사용 {reused}/{} 토큰(재프리필 {})", prompt_ids.len(), prompt_ids.len() - reused);
@@ -267,7 +279,11 @@ mod linux_impl {
                 }
                 Err(e) => {
                     self.exec.reset_session();
-                    Err(format!("Hy41 프리필 실패: {e}"))
+                    if ds_cuda::is_cancelled_err(&e) {
+                        Err(e)
+                    } else {
+                        Err(format!("Hy41 프리필 실패: {e}"))
+                    }
                 }
             }
         }
@@ -279,8 +295,21 @@ mod linux_impl {
             prompt_ids: &[u32],
             rgb_images: &[(Vec<u8>, usize, usize)],
         ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
+            self.begin_request_with_images_cancellable(prompt_ids, rgb_images, None)
+        }
+
+        /// 취소 플래그(`cancel`)를 지원하며 이미지 포함 요청을 프리필한다.
+        pub fn begin_request_with_images_cancellable(
+            &mut self,
+            prompt_ids: &[u32],
+            rgb_images: &[(Vec<u8>, usize, usize)],
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ds_cuda::CANCELLED_ERR.into());
+            }
             if rgb_images.is_empty() {
-                let (logits, hidden, reused) = self.begin_request(prompt_ids)?;
+                let (logits, hidden, reused) = self.begin_request_cancellable(prompt_ids, cancel)?;
                 return Ok((prompt_ids.to_vec(), logits, hidden, reused));
             }
             self.bind_ctx()?;
@@ -294,6 +323,9 @@ mod linux_impl {
                 .ok_or_else(|| "Hy41 비전 인코더가 비활성 상태입니다".to_string())?;
             let mut encoded = Vec::with_capacity(rgb_images.len());
             for (rgb, w, h) in rgb_images {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(ds_cuda::CANCELLED_ERR.into());
+                }
                 let grid = preprocess_rgb(rgb, *w, *h)?;
                 let out = vis.encode_image(self.drv, self.exec.stream(), &grid)?;
                 encoded.push(out);
@@ -333,8 +365,15 @@ mod linux_impl {
             self.exec.reset_session();
             let (logits, hidden) = self
                 .exec
-                .forward_prefill_with_vision(&expanded, &vision_spans)
-                .map_err(|e| format!("Hy41 비전 프리필 실패: {e}"))?;
+                .forward_prefill_with_vision_cancellable(&expanded, &vision_spans, cancel)
+                .map_err(|e| {
+                    self.exec.reset_session();
+                    if ds_cuda::is_cancelled_err(&e) {
+                        e
+                    } else {
+                        format!("Hy41 비전 프리필 실패: {e}")
+                    }
+                })?;
             Ok((expanded, logits, hidden, 0))
         }
 
@@ -494,10 +533,27 @@ mod stub_impl {
             Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
         }
 
+        pub fn begin_request_cancellable(
+            &mut self,
+            _prompt_ids: &[u32],
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
+            Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
+        }
+
         pub fn begin_request_with_images(
             &mut self,
             _prompt_ids: &[u32],
             _rgb_images: &[(Vec<u8>, usize, usize)],
+        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
+            Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
+        }
+
+        pub fn begin_request_with_images_cancellable(
+            &mut self,
+            _prompt_ids: &[u32],
+            _rgb_images: &[(Vec<u8>, usize, usize)],
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize), String> {
             Err("Hy41 GPU 런타임은 Linux x86_64에서만 지원됩니다".into())
         }

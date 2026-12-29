@@ -607,8 +607,24 @@ impl Qwen4GpuRuntime {
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
     ) -> Result<(f64, usize, usize), String> {
+        self.begin_request_with_images_cancellable(prompt, images, config, penalties, sampler, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 지원하며 이미지 포함/텍스트 요청 프리필을 처리한다.
+    pub fn begin_request_with_images_cancellable(
+        &mut self,
+        prompt: &[u32],
+        images: &[ds_core::ChatImage],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(f64, usize, usize), String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(ds_cuda::CANCELLED_ERR.into());
+        }
         if images.is_empty() {
-            let (s, c) = self.begin_request(prompt, config, penalties, sampler)?;
+            let (s, c) = self.begin_request_cancellable(prompt, config, penalties, sampler, cancel)?;
             return Ok((s, c, prompt.len()));
         }
         self.bind_ctx()?;
@@ -623,6 +639,9 @@ impl Qwen4GpuRuntime {
         // 1) 모든 이미지를 Zero-VRAM ViT 스트리밍으로 인코딩
         let mut encoded: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(images.len());
         for img in images {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ds_cuda::CANCELLED_ERR.into());
+            }
             let (lh, lw, emb) =
                 vis.encode_image(self.exec.stream(), cb, pool, &img.rgb, img.width, img.height)?;
             encoded.push((lh, lw, emb));
@@ -676,8 +695,14 @@ impl Qwen4GpuRuntime {
         let sampling = !config.is_greedy() || pen.active();
         let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
         let out = cp
-            .prefill_mm(&expanded, &img_embeds, &mrope_pos, mrope_delta, self.drafter, need_host_logits)
-            .map_err(|e| format!("Qwen4 멀티모달 청크 프리필 실패: {e}"))?;
+            .prefill_mm_cancellable(&expanded, &img_embeds, &mrope_pos, mrope_delta, self.drafter, need_host_logits, cancel)
+            .map_err(|e| {
+                if ds_cuda::is_cancelled_err(&e) {
+                    e
+                } else {
+                    format!("Qwen4 멀티모달 청크 프리필 실패: {e}")
+                }
+            })?;
         let prefill_s = t0.elapsed().as_secs_f64();
         let eff_len = expanded.len();
         self.init_req_state(expanded, out, 1, pen, sampling, sampler)?;
@@ -814,12 +839,27 @@ impl Qwen4GpuRuntime {
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
     ) -> Result<(f64, usize), String> {
+        self.begin_request_cancellable(prompt, config, penalties, sampler, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 지원하며 프롬프트를 프리필한다. 중도 취소/실패 시 오염된 Prefix 캐시 토큰을 비운다.
+    pub fn begin_request_cancellable(
+        &mut self,
+        prompt: &[u32],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(f64, usize), String> {
         self.bind_ctx()?;
         if prompt.is_empty() {
             return Err("빈 프롬프트".into());
         }
         if prompt.len() > self.ctx {
             return Err(format!("프롬프트 {} 토큰 > ctx {}", prompt.len(), self.ctx));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(ds_cuda::CANCELLED_ERR.into());
         }
         let pen = Qwen4Penalties {
             repeat_penalty: if penalties.repeat_penalty > 0.0 && penalties.repeat_penalty.is_finite() {
@@ -839,6 +879,13 @@ impl Qwen4GpuRuntime {
         let t0 = Instant::now();
         let last_win_rows: usize;
         let mut cached_toks: usize = 0;
+        let map_pf_err = |ctx_msg: &str, e: String| {
+            if ds_cuda::is_cancelled_err(&e) {
+                e
+            } else {
+                format!("{ctx_msg}: {e}")
+            }
+        };
         let out = if let Some(ref mut pc) = self.prefix_cache {
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
             if !pc.tokens.is_empty()
@@ -856,97 +903,125 @@ impl Qwen4GpuRuntime {
                 if rem >= 16 && prompt.len() % 4 == 0 {
                     // 4-정렬 프롬프트: 풀 청크 1방 + 스냅샷 갱신(꼬리 M=4 창 프리필 생략: -10 ms TTFT!)
                     last_win_rows = 1;
-                    let r = cp
-                        .prefill_from(prompt, sp, self.drafter, need_host_logits, true)
-                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 청크 프리필 실패: {e}"))?;
+                    let r = match cp.prefill_from_cancellable(prompt, sp, self.drafter, need_host_logits, true, cancel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pc.tokens.clear();
+                            return Err(map_pf_err("Qwen4 Prefix 슬라이딩 청크 프리필 실패", e));
+                        }
+                    };
                     self.exec
                         .save_prefix_state(&pc.buf, self.drafter)
-                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}"))?;
+                        .map_err(|e| {
+                            pc.tokens.clear();
+                            format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}")
+                        })?;
                     pc.tokens.clear();
                     pc.tokens.extend_from_slice(prompt);
                     r
                 } else if rem >= 16 && chk2 > sp {
                     // 다회차 대화 슬라이딩 전진: sp..chk2를 먼저 전진 후 스냅샷 갱신 → 100턴 연속 O(1) HIT 유지!
                     if chk2 - sp <= QWEN4_SHORT_PREFILL_MAX {
-                        self.exec
-                            .prefill_windows_from(&prompt[..chk2], sp, self.drafter, false)
-                            .map_err(|e| format!("Qwen4 Prefix 슬라이딩 창 프리필 실패: {e}"))?;
-                    } else {
-                        cp.prefill_from(&prompt[..chk2], sp, self.drafter, false, false)
-                            .map_err(|e| format!("Qwen4 Prefix 슬라이딩 청크 프리필 실패: {e}"))?;
+                        if let Err(e) = self.exec.prefill_windows_from_cancellable(&prompt[..chk2], sp, self.drafter, false, cancel) {
+                            pc.tokens.clear();
+                            return Err(map_pf_err("Qwen4 Prefix 슬라이딩 창 프리필 실패", e));
+                        }
+                    } else if let Err(e) = cp.prefill_from_cancellable(&prompt[..chk2], sp, self.drafter, false, false, cancel) {
+                        pc.tokens.clear();
+                        return Err(map_pf_err("Qwen4 Prefix 슬라이딩 청크 프리필 실패", e));
                     }
                     self.exec
                         .save_prefix_state(&pc.buf, self.drafter)
-                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}"))?;
+                        .map_err(|e| {
+                            pc.tokens.clear();
+                            format!("Qwen4 Prefix 슬라이딩 저장 실패: {e}")
+                        })?;
                     pc.tokens.clear();
                     pc.tokens.extend_from_slice(&prompt[..chk2]);
                     last_win_rows = prompt.len() - chk2;
-                    self.exec
-                        .prefill_windows_from(prompt, chk2, self.drafter, need_host_logits)
-                        .map_err(|e| format!("Qwen4 Prefix 슬라이딩 꼬리 마무리 실패: {e}"))?
+                    match self.exec.prefill_windows_from_cancellable(prompt, chk2, self.drafter, need_host_logits, cancel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pc.tokens.clear();
+                            return Err(map_pf_err("Qwen4 Prefix 슬라이딩 꼬리 마무리 실패", e));
+                        }
+                    }
                 } else if rem <= QWEN4_SHORT_PREFILL_MAX {
                     let r = rem % VERIFY_M;
                     last_win_rows = if r == 0 { VERIFY_M } else { r };
-                    self.exec
-                        .prefill_windows_from(prompt, sp, self.drafter, need_host_logits)
-                        .map_err(|e| format!("Qwen4 Prefix 꼬리 창 프리필 실패: {e}"))?
+                    match self.exec.prefill_windows_from_cancellable(prompt, sp, self.drafter, need_host_logits, cancel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pc.tokens.clear();
+                            return Err(map_pf_err("Qwen4 Prefix 꼬리 창 프리필 실패", e));
+                        }
+                    }
                 } else {
                     last_win_rows = 1;
-                    cp.prefill_from(prompt, sp, self.drafter, need_host_logits, true)
-                        .map_err(|e| format!("Qwen4 Prefix 꼬리 청크 프리필 실패: {e}"))?
+                    match cp.prefill_from_cancellable(prompt, sp, self.drafter, need_host_logits, true, cancel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pc.tokens.clear();
+                            return Err(map_pf_err("Qwen4 Prefix 꼬리 청크 프리필 실패", e));
+                        }
+                    }
                 }
             } else if prompt.len() >= 256 && prompt.len() % 4 == 0 {
                 // Prefix MISS(4-정렬 긴 프롬프트): 풀 청크 1방 + 스냅샷 저장(꼬리 M=4 창 프리필 -10 ms 생략!)
+                pc.tokens.clear();
                 last_win_rows = 1;
                 let r = cp
-                    .prefill_from(prompt, 0, self.drafter, need_host_logits, true)
-                    .map_err(|e| format!("Qwen4 Prefix 풀 청크 프리필 실패: {e}"))?;
+                    .prefill_from_cancellable(prompt, 0, self.drafter, need_host_logits, true, cancel)
+                    .map_err(|e| map_pf_err("Qwen4 Prefix 풀 청크 프리필 실패", e))?;
                 self.exec
                     .save_prefix_state(&pc.buf, self.drafter)
                     .map_err(|e| format!("Qwen4 Prefix 저장 실패: {e}"))?;
-                pc.tokens.clear();
                 pc.tokens.extend_from_slice(prompt);
                 r
             } else if prompt.len() >= 256 {
                 // Prefix MISS(비정렬 긴 프롬프트): 4-정렬 체크포인트 chk까지 청크 프리필 → 116 MiB 스냅샷 저장 → 꼬리 1~3토큰 마무리
+                pc.tokens.clear();
                 let chk = (prompt.len() - 1) & !3;
-                cp.prefill_from(&prompt[..chk], 0, self.drafter, false, false)
-                    .map_err(|e| format!("Qwen4 Prefix 체크포인트 프리필 실패: {e}"))?;
+                cp.prefill_from_cancellable(&prompt[..chk], 0, self.drafter, false, false, cancel)
+                    .map_err(|e| map_pf_err("Qwen4 Prefix 체크포인트 프리필 실패", e))?;
                 self.exec
                     .save_prefix_state(&pc.buf, self.drafter)
                     .map_err(|e| format!("Qwen4 Prefix 저장 실패: {e}"))?;
-                pc.tokens.clear();
                 pc.tokens.extend_from_slice(&prompt[..chk]);
                 let rem = prompt.len() - chk;
                 last_win_rows = rem;
-                self.exec
-                    .prefill_windows_from(prompt, chk, self.drafter, need_host_logits)
-                    .map_err(|e| format!("Qwen4 Prefix 체크포인트 꼬리 마무리 실패: {e}"))?
+                match self.exec.prefill_windows_from_cancellable(prompt, chk, self.drafter, need_host_logits, cancel) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        pc.tokens.clear();
+                        return Err(map_pf_err("Qwen4 Prefix 체크포인트 꼬리 마무리 실패", e));
+                    }
+                }
             } else {
                 pc.tokens.clear();
                 if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
                     let r = prompt.len() % VERIFY_M;
                     last_win_rows = if r == 0 { VERIFY_M } else { r };
                     self.exec
-                        .prefill_windows(prompt, self.drafter, need_host_logits)
-                        .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
+                        .prefill_windows_from_cancellable(prompt, 0, self.drafter, need_host_logits, cancel)
+                        .map_err(|e| map_pf_err("Qwen4 창 프리필 실패", e))?
                 } else {
                     last_win_rows = 1;
-                    cp.prefill(prompt, self.drafter, need_host_logits)
-                        .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
+                    cp.prefill_from_cancellable(prompt, 0, self.drafter, need_host_logits, true, cancel)
+                        .map_err(|e| map_pf_err("Qwen4 청크 프리필 실패", e))?
                 }
             }
         } else if prompt.len() <= QWEN4_SHORT_PREFILL_MAX {
             let r = prompt.len() % VERIFY_M;
             last_win_rows = if r == 0 { VERIFY_M } else { r };
             self.exec
-                .prefill_windows(prompt, self.drafter, need_host_logits)
-                .map_err(|e| format!("Qwen4 창 프리필 실패: {e}"))?
+                .prefill_windows_from_cancellable(prompt, 0, self.drafter, need_host_logits, cancel)
+                .map_err(|e| map_pf_err("Qwen4 창 프리필 실패", e))?
         } else {
             last_win_rows = 1;
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
-            cp.prefill(prompt, self.drafter, need_host_logits)
-                .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
+            cp.prefill_from_cancellable(prompt, 0, self.drafter, need_host_logits, true, cancel)
+                .map_err(|e| map_pf_err("Qwen4 청크 프리필 실패", e))?
         };
         let prefill_s = t0.elapsed().as_secs_f64();
         if self.spec_log {

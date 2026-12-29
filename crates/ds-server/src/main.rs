@@ -508,7 +508,8 @@ impl AppState {
     ///
     /// 추론은 `spawn_blocking` 태스크가 세마포어 permit을 소유한 채 실행하므로,
     /// 핸들러가 타임아웃/클라이언트 단절로 취소되어도 다음 요청은 실제 추론이
-    /// 끝나 permit이 반환된 뒤에만 슬롯을 획득한다.
+    /// 끝나 permit이 반환된 뒤에만 슬롯을 획득한다. 취소 플래그(`cancel`)를 통해
+    /// 프리필 청크·디코드 라운드 경계에서 즉시 중단하고 슬롯을 조기 반환한다.
     async fn run_completion_guarded(
         &self,
         messages: Vec<ChatMessage>,
@@ -521,32 +522,124 @@ impl AppState {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut drop_guard = CancelOnDrop::new(cancel.clone());
+        let worker_cancel = cancel.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if stops.is_empty() { return inner.run_completion_sync(&messages, max_tokens, sampler, reasoning, penalties); }
+            if stops.is_empty() {
+                let c = worker_cancel.clone();
+                return inner.run_completion_streaming_sync_with_cancel(
+                    &messages,
+                    max_tokens,
+                    sampler,
+                    reasoning,
+                    penalties,
+                    Some(worker_cancel),
+                    move |_| !c.load(Ordering::Relaxed),
+                );
+            }
             let template = chat_template_for(inner.model_kind, &inner.tokenizer);
             let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
             let mut parser = OutputParser::new(template, inner.model_kind, reasoning, tools);
             let mut filter = ContentStopFilter::new(stops);
-            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, penalties, |piece| {
-                if let Some(p) = parser.as_mut() {
-                    for delta in p.feed(piece) { if delta.channel == OutputChannel::Content { filter.push(&delta.text); } }
-                } else { filter.push(piece); }
-                !filter.hit
-            })
+            let c = worker_cancel.clone();
+            inner.run_completion_streaming_sync_with_cancel(
+                &messages,
+                max_tokens,
+                sampler,
+                reasoning,
+                penalties,
+                Some(worker_cancel),
+                move |piece| {
+                    if c.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if let Some(p) = parser.as_mut() {
+                        for delta in p.feed(piece) {
+                            if delta.channel == OutputChannel::Content {
+                                filter.push(&delta.text);
+                            }
+                        }
+                    } else {
+                        filter.push(piece);
+                    }
+                    !filter.hit
+                },
+            )
         });
         match tokio::time::timeout_at(deadline, &mut join).await {
-            Ok(Ok(Ok(stats))) => Ok(stats),
-            Ok(Ok(Err((status, message)))) => Err(json_error(status, &message)),
-            Ok(Err(e)) => Err(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("추론 태스크 실패: {e}"),
-            )),
-            Err(_) => Err(json_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "요청 처리 시간이 타임아웃을 초과했습니다",
-            )),
+            Ok(Ok(Ok(stats))) => {
+                drop_guard.disarm();
+                Ok(stats)
+            }
+            Ok(Ok(Err((status, message)))) => {
+                drop_guard.disarm();
+                Err(json_error(status, &message))
+            }
+            Ok(Err(e)) => {
+                drop_guard.disarm();
+                Err(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("추론 태스크 실패: {e}"),
+                ))
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                drop_guard.disarm();
+                Err(json_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "요청 처리 시간이 타임아웃을 초과했습니다",
+                ))
+            }
         }
+    }
+}
+
+/// HTTP 핸들러 future가 클라이언트 단절 등으로 드롭되면 취소 플래그를 즉시 세운다.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// SSE 응답 스트림이 드롭되면(첫 토큰 도착 전 프리필 중 단절 포함) 취소 플래그를 즉시 세운다.
+struct CancelStream<S> {
+    inner: S,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<S: tokio_stream::Stream + Unpin> tokio_stream::Stream for CancelStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for CancelStream<S> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -595,7 +688,7 @@ async fn spawn_streaming_response<FDelta, FDone>(
     penalties: (f32, f32),
     mut delta_event: FDelta,
     done_events: FDone,
-) -> Result<mpsc::Receiver<Event>, Response>
+) -> Result<(mpsc::Receiver<Event>, Arc<AtomicBool>), Response>
 where
     FDelta: FnMut(OutputChannel, &str) -> Vec<Event> + Send + 'static,
     FDone: FnOnce(Result<CompletionStats, (StatusCode, String)>) -> Vec<Event> + Send + 'static,
@@ -607,10 +700,28 @@ where
     let permit = state.acquire_inference(deadline).await?;
     let (tx, rx) = mpsc::channel::<Event>(64);
     let inner = state.inner.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let watchdog_cancel = cancel.clone();
+    let watchdog_timeout = timed_out_flag.clone();
+    let watchdog = tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        watchdog_timeout.store(true, Ordering::Release);
+        watchdog_cancel.store(true, Ordering::Release);
+    });
+    let worker_cancel = cancel.clone();
+    let worker_timeout = timed_out_flag.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        struct WatchdogAbort(tokio::task::AbortHandle);
+        impl Drop for WatchdogAbort {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _watchdog_guard = WatchdogAbort(watchdog.abort_handle());
         for event in initial_events {
-            if tx.blocking_send(event).is_err() {
+            if worker_cancel.load(Ordering::Relaxed) || tx.blocking_send(event).is_err() {
                 return;
             }
         }
@@ -619,15 +730,20 @@ where
         let mut parser = OutputParser::new(template, inner.model_kind, reasoning, tools);
         let mut timed_out = false;
         let mut stop_filter = ContentStopFilter::new(stops);
-        let result = inner.run_completion_streaming_sync(
+        let cb_cancel = worker_cancel.clone();
+        let result = inner.run_completion_streaming_sync_with_cancel(
             &messages,
             max_tokens,
             sampler,
             reasoning,
             penalties,
+            Some(worker_cancel.clone()),
             |piece| {
                 if std::time::Instant::now() >= worker_deadline {
                     timed_out = true;
+                    return false;
+                }
+                if cb_cancel.load(Ordering::Relaxed) {
                     return false;
                 }
                 if piece.is_empty() {
@@ -653,7 +769,11 @@ where
                 true
             },
         );
-        if !timed_out && result.is_ok() && !stop_filter.hit {
+        if worker_timeout.load(Ordering::Acquire) {
+            timed_out = true;
+        }
+        let cancelled = worker_cancel.load(Ordering::Acquire) && !timed_out;
+        if !timed_out && !cancelled && result.is_ok() && !stop_filter.hit {
             if let Some(parser) = parser.as_mut() {
                 for delta in parser.finish() {
                     let text = if delta.channel == OutputChannel::Content { stop_filter.push(&delta.text) } else { delta.text };
@@ -667,9 +787,12 @@ where
             }
         }
         if stop_filter.hit { stop_hit.store(true, Ordering::Relaxed); }
-        else {
+        else if !timed_out && !cancelled {
             let tail = stop_filter.finish();
             if !tail.is_empty() { for event in delta_event(OutputChannel::Content, &tail) { if tx.blocking_send(event).is_err() { break; } } }
+        }
+        if cancelled {
+            return;
         }
         let final_result = if timed_out {
             Err((
@@ -685,37 +808,31 @@ where
             }
         }
     });
-    Ok(rx)
+    Ok((rx, cancel))
 }
 
-/// `mpsc::Receiver<Event>`를 axum SSE 응답으로 감싼다(청크 도착 즉시 flush).
-fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
-    Sse::new(ReceiverStream::new(rx).map(|event| Ok::<Event, Infallible>(event)))
+/// `mpsc::Receiver<Event>`를 axum SSE 응답으로 감싼다(청크 도착 즉시 flush, 스트림 드롭 시 취소 전파).
+fn sse_response(rx: mpsc::Receiver<Event>, cancel: Arc<AtomicBool>) -> Response {
+    let stream = CancelStream {
+        inner: ReceiverStream::new(rx).map(|event| Ok::<Event, Infallible>(event)),
+        cancel,
+    };
+    Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
 }
 
 impl ServerInner {
-    /// 엔진 뮤텍스를 잡고 비스트리밍 동기 추론 1건을 실행한다(블로킹 태스크 전용).
-    fn run_completion_sync(
+    /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 취소 플래그와 조각 콜백을 연동한다.
+    #[allow(clippy::too_many_arguments)]
+    fn run_completion_streaming_sync_with_cancel<F>(
         &self,
         messages: &[ChatMessage],
         max_tokens: Option<usize>,
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
         penalties: (f32, f32),
-    ) -> Result<CompletionStats, (StatusCode, String)> {
-        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, penalties, |_| true)
-    }
-
-    /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 확정 조각마다 콜백을 호출한다.
-    fn run_completion_streaming_sync<F>(
-        &self,
-        messages: &[ChatMessage],
-        max_tokens: Option<usize>,
-        sampler: SamplerConfig,
-        reasoning: ReasoningEffort,
-        penalties: (f32, f32),
+        cancel: Option<Arc<AtomicBool>>,
         mut on_text: F,
     ) -> Result<CompletionStats, (StatusCode, String)>
     where
@@ -734,6 +851,7 @@ impl ServerInner {
         let previous_reasoning = engine.reasoning_effort();
         engine.set_reasoning_effort(reasoning);
         engine.set_qwen4_penalties(penalties.0, penalties.1);
+        engine.set_cancel_flag(cancel);
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let result = engine.run_completion_streaming(
             messages,
@@ -747,15 +865,20 @@ impl ServerInner {
                 }
             },
         );
+        engine.set_cancel_flag(None);
         if max_tokens.is_some() {
             engine.set_max_new_tokens(previous_max);
         }
         engine.set_reasoning_effort(previous_reasoning);
-        let stats = result.map_err(|e| {
-            (
+        let stats = result.map_err(|e| match e {
+            ds_core::EngineError::Cancelled => (
+                StatusCode::REQUEST_TIMEOUT,
+                "요청이 취소되었습니다".to_string(),
+            ),
+            other => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("추론 실패: {e}"),
-            )
+                format!("추론 실패: {other}"),
+            ),
         })?;
         self.counters.record_stats(&stats);
         Ok(stats)
@@ -1749,7 +1872,7 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
         )
         .await
         {
-            Ok(rx) => sse_response(rx),
+            Ok((rx, cancel)) => sse_response(rx, cancel),
             Err(resp) => resp,
         };
     }
@@ -1906,7 +2029,7 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         )
         .await
         {
-            Ok(rx) => sse_response(rx),
+            Ok((rx, cancel)) => sse_response(rx, cancel),
             Err(resp) => resp,
         };
     }
@@ -2086,7 +2209,7 @@ async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Respo
         )
         .await
         {
-            Ok(rx) => sse_response(rx),
+            Ok((rx, cancel)) => sse_response(rx, cancel),
             Err(resp) => resp,
         };
     }
@@ -4215,5 +4338,75 @@ mod tests {
         assert_eq!(tok_ov_tik.encode("ab").unwrap(), vec![2]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_on_drop_sets_flag_unless_disarmed() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = CancelOnDrop::new(flag.clone());
+        }
+        assert!(flag.load(Ordering::Acquire));
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = CancelOnDrop::new(flag2.clone());
+            guard.disarm();
+        }
+        assert!(!flag2.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancel_stream_drop_sets_cancel_flag_before_first_event() {
+        let (tx, rx) = mpsc::channel::<Event>(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let stream = CancelStream {
+                inner: ReceiverStream::new(rx),
+                cancel: cancel.clone(),
+            };
+            assert!(!cancel.load(Ordering::Acquire));
+            drop(stream);
+        }
+        assert!(cancel.load(Ordering::Acquire));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_mid_request_releases_slot_for_next_request() {
+        use tokio::io::AsyncWriteExt;
+        let state = test_state(ModelKind::Muse, true);
+        let addr = spawn_server_with_state(state.clone()).await;
+
+        // 1) 스트리밍 요청을 보낸 뒤 응답 본문을 다 읽기 전에 TCP 연결을 끊는다.
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let req = post_req("/v1/chat/completions", body);
+        {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("연결");
+            stream.write_all(req.as_bytes()).await.expect("전송");
+            // 즉시 드롭 → 서버 측 CancelStream 드롭으로 취소 전파
+        }
+
+        // 2) 직후 후속 비스트리밍 요청이 슬롯 교착 없이 200으로 완료되어야 한다.
+        let body2 = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"next"}],"max_tokens":2}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body2)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "후속 요청 실패: {res}");
+    }
+
+    #[tokio::test]
+    async fn non_streaming_timeout_sets_cancel_and_returns_504() {
+        let mut state = test_state(ModelKind::Muse, true);
+        state.guards.request_timeout = Duration::from_millis(25);
+        let addr = spawn_server_with_state(state.clone()).await;
+
+        // 슬롯을 먼저 잡아둔 뒤 타임아웃 504를 유도하고, 슬롯 해제 후 정상 요청이 통과하는지 확인.
+        let permit = state.infer_sem.clone().acquire_owned().await.unwrap();
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res.starts_with("HTTP/1.1 504"), "504 예상: {res}");
+        drop(permit);
+
+        let res2 = request(addr, &post_req("/v1/chat/completions", body)).await;
+        assert!(res2.starts_with("HTTP/1.1 200"), "복구 요청 실패: {res2}");
     }
 }

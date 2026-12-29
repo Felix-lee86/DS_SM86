@@ -1082,6 +1082,8 @@ pub struct InferenceEngine {
     online_model_type: String,
     online_config_sha: String,
     online_step: u64,
+    /// 요청 단위 비동기 취소 플래그(프리필 청크·디코드 라운드 경계에서 검사).
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl InferenceEngine {
@@ -1188,6 +1190,7 @@ impl InferenceEngine {
             online_model_type: "muse-glimmer".to_string(),
             online_config_sha: String::new(),
             online_step: 0,
+            cancel_flag: None,
         })
     }
 
@@ -1228,6 +1231,18 @@ impl InferenceEngine {
     /// 다음 요청의 Reasoning 수준을 설정한다(서버가 요청 단위로 설정·복원).
     pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
         self.reasoning_effort = effort;
+    }
+
+    /// 다음 요청의 취소 플래그를 설정한다(프리필/디코드 중 `true`가 되면 즉시 중단).
+    pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    /// 현재 요청이 외부에서 취소 요청되었는지 확인한다.
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Reasoning 수준을 지정해 엔진을 구성한다(테스트·빌더용).
@@ -2239,6 +2254,9 @@ impl InferenceEngine {
             }
         } else {
             for (start, end, kind) in segments {
+                if self.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
                 // 복원 못 한 나머지는 콜드와 같은 청크·is_final·DFlash 캡처 경로로 계산한다
                 // (레고 복원 스텁은 0을 반환 → 한 덩어리 프리필이면 T=0 수치가 갈라진다).
                 let compute_from = match kind {
@@ -2253,6 +2271,9 @@ impl InferenceEngine {
                 let prompt_total = prompt_tokens.len();
                 let slice = &prompt_tokens[compute_from..end];
                 for (offset, chunk) in slice.chunks(self.prefill_chunk_tokens).enumerate() {
+                    if self.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
                     let chunk_start = compute_from + offset * self.prefill_chunk_tokens;
                     let is_final = chunk_start + chunk.len() == prompt_total;
                     let dflash_from = prompt_total.saturating_sub(2048) as u32;
@@ -2303,6 +2324,10 @@ impl InferenceEngine {
 
         let mut decode = || -> Result<()> {
             while decode_toks < self.max_new_tokens {
+                if self.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 if self.remaining_context() == 0 {
                     break;
                 }
@@ -2561,18 +2586,36 @@ impl InferenceEngine {
 
         let prefill_started = Instant::now();
         let (prompt_tokens, mut logits, mut hidden, cached_toks) = {
-            let Self { hy41_gpu, .. } = self;
+            let Self {
+                hy41_gpu,
+                cancel_flag,
+                ..
+            } = self;
             let gpu = hy41_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Hy41 GPU 실행기 누락".into()))?;
+            let cancel = cancel_flag.as_deref();
             if all_images.is_empty() {
-                let (logits, hidden, reused) =
-                    gpu.begin_request(&prompt_tokens).map_err(EngineError::Gpu)?;
+                let (logits, hidden, reused) = gpu
+                    .begin_request_cancellable(&prompt_tokens, cancel)
+                    .map_err(|e| {
+                        if ds_cuda::is_cancelled_err(&e) {
+                            EngineError::Cancelled
+                        } else {
+                            EngineError::Gpu(e)
+                        }
+                    })?;
                 (prompt_tokens, logits, hidden, reused)
             } else {
                 let (expanded, logits, hidden, reused) = gpu
-                    .begin_request_with_images(&prompt_tokens, &all_images)
-                    .map_err(EngineError::Gpu)?;
+                    .begin_request_with_images_cancellable(&prompt_tokens, &all_images, cancel)
+                    .map_err(|e| {
+                        if ds_cuda::is_cancelled_err(&e) {
+                            EngineError::Cancelled
+                        } else {
+                            EngineError::Gpu(e)
+                        }
+                    })?;
                 eprintln!(
                     "[hy41] 이미지 {}장 인코딩 포함 프리필, 확장 프롬프트 {} 토큰",
                     all_images.len(),
@@ -2599,6 +2642,10 @@ impl InferenceEngine {
                 && decode_toks < self.max_new_tokens
                 && prompt_tokens.len() + decode_toks < max_ctx)
         {
+            if self.is_cancelled() {
+                cancelled = true;
+                break;
+            }
             if !has_batch {
                 let round_started = Instant::now();
                 let use_spec = self.sampler.config.is_greedy()
@@ -2780,13 +2827,29 @@ impl InferenceEngine {
         let prefill_started = Instant::now();
         let (prefill_s, cached_toks, effective_prompt_len) = {
             let Self {
-                qwen4_gpu, sampler, ..
+                qwen4_gpu,
+                sampler,
+                cancel_flag,
+                ..
             } = self;
             let gpu = qwen4_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-            gpu.begin_request_with_images(&prompt_tokens, &all_images, &sampler_cfg, penalties, sampler)
-                .map_err(EngineError::Gpu)?
+            gpu.begin_request_with_images_cancellable(
+                &prompt_tokens,
+                &all_images,
+                &sampler_cfg,
+                penalties,
+                sampler,
+                cancel_flag.as_deref(),
+            )
+            .map_err(|e| {
+                if ds_cuda::is_cancelled_err(&e) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::Gpu(e)
+                }
+            })?
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64().max(prefill_s);
 
@@ -2807,6 +2870,10 @@ impl InferenceEngine {
         let mut committed_now = effective_prompt_len;
 
         while decode_toks < self.max_new_tokens && committed_now < max_ctx {
+            if self.is_cancelled() {
+                cancelled = true;
+                break;
+            }
             let round_started = Instant::now();
             let window = {
                 let Self {
@@ -2979,6 +3046,7 @@ impl InferenceEngine {
                 muse_gpu,
                 runtime,
                 sampler,
+                cancel_flag,
                 ..
             } = self;
             return match (muse_gpu.as_deref_mut(), runtime) {
@@ -2992,6 +3060,7 @@ impl InferenceEngine {
                         &sampler.config,
                         is_final_chunk,
                         dflash_capture_from,
+                        cancel_flag.as_deref(),
                     )
                 }
                 _ => Err(EngineError::Gpu("Muse CUDA 실행기 누락".into())),
@@ -3298,6 +3367,7 @@ impl InferenceEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_muse_gpu_prefill(
         gpu: &mut MuseGpuState,
         plan: &MuseExecutionPlan,
@@ -3307,9 +3377,13 @@ impl InferenceEngine {
         sampler_cfg: &SamplerConfig,
         is_final_chunk: bool,
         dflash_capture_from: u32,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if chunk_tokens.is_empty() {
             return Ok(());
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(EngineError::Cancelled);
         }
         let end = (start_pos as u64)
             .checked_add(chunk_tokens.len() as u64)
@@ -3329,6 +3403,10 @@ impl InferenceEngine {
             gpu.drafter.record_committed(chunk_tokens);
             let mut offset = 0usize;
             while offset < chunk_tokens.len() {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = gpu.session.synchronize();
+                    return Err(EngineError::Cancelled);
+                }
                 let position = start_pos
                     .checked_add(offset as u32)
                     .ok_or_else(|| EngineError::InvalidConfig("프리필 토큰 위치 오버플로".into()))?;
@@ -3809,6 +3887,9 @@ impl InferenceEngine {
         let chunk_size = self.prefill_chunk_tokens.max(1);
         let mut pos = start;
         while pos < end {
+            if self.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
             let chunk_end = (pos + chunk_size).min(end);
             let is_final = chunk_end == total;
             let start_u32 = u32::try_from(pos)
@@ -4226,6 +4307,7 @@ impl InferenceEngine {
     /// DFlash2 호스트 탭 캡처 상태를 초기화한다(정상·오류·취소 공통).
     fn finish_request_cleanup(&mut self) {
         // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
+        self.cancel_flag = None;
         self.invalidate_prefix_cache();
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
             gpu.end_request();
@@ -8503,5 +8585,54 @@ mod tests {
         assert!(attn.contains("(mask & (1u << j)) == 0u"));
         let engine_src = include_str!("engine.rs");
         assert!(engine_src.contains("write_step_positions(&meta.pos[..rows], &meta.tree_mask[..rows]"));
+    }
+
+    #[test]
+    fn pre_set_cancel_flag_aborts_prefill_with_cancelled_error() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_max_new_tokens(4);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        engine.set_cancel_flag(Some(cancel));
+        let messages = vec![ChatMessage::user("hi")];
+        let err = engine
+            .run_completion_with_callback(&messages, SamplerConfig::greedy(), false, |_| true)
+            .expect_err("사전 취소 플래그는 Cancelled 반환");
+        assert!(matches!(err, EngineError::Cancelled), "예상 Cancelled, 실제 {err:?}");
+
+        // 취소 후 정리되어 다음 정상 요청이 성공해야 한다.
+        let ok = engine
+            .run_completion_with_callback(&messages, SamplerConfig::greedy(), false, |_| true)
+            .expect("취소 후 후속 요청 성공");
+        assert!(ok.decode_toks > 0);
+    }
+
+    #[test]
+    fn mid_decode_cancel_flag_stops_early_and_allows_clean_next_request() {
+        let pack = pack_header("Muse");
+        let mut engine =
+            InferenceEngine::load(ModelKind::Muse, &pack, cfg_small(), test_tokenizer())
+                .expect("Muse 엔진 로드")
+                .with_max_new_tokens(8);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.set_cancel_flag(Some(cancel.clone()));
+        let messages = vec![ChatMessage::user("hi")];
+        let mut chunks = 0usize;
+        let stats = engine
+            .run_completion_with_callback(&messages, SamplerConfig::greedy(), false, |_| {
+                chunks += 1;
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                true
+            })
+            .expect("디코드 중 취소 정상 종료");
+        assert!(chunks >= 1);
+        assert!(stats.decode_toks < 8, "조기 중단 예상: {}", stats.decode_toks);
+
+        let next = engine
+            .run_completion_with_callback(&messages, SamplerConfig::greedy(), false, |_| true)
+            .expect("후속 요청 정상 완료");
+        assert_eq!(next.decode_toks, 8);
     }
 }

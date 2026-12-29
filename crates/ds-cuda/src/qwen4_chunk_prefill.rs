@@ -1404,10 +1404,28 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
     ) -> Result<PrefillOut, String> {
+        self.prefill_mm_cancellable(tokens, img_embeds, mrope_pos, mrope_delta, dr, want_logits, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 청크 경계마다 검사하며 멀티모달 청크 프리필을 수행한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_mm_cancellable(
+        &self,
+        tokens: &[u32],
+        img_embeds: &std::collections::HashMap<usize, Vec<f32>>,
+        mrope_pos: &[[i32; 3]],
+        mrope_delta: i32,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
         let ex = self.ex;
         if p == 0 || p > ex.cfg.max_ctx || mrope_pos.len() != p {
             return Err(format!("멀티모달 프리필 범위 오류: len={p}, mrope={}, max_ctx={}", mrope_pos.len(), ex.cfg.max_ctx));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         ex.reset()?;
         self.prof_acc.borrow_mut().clear();
@@ -1420,6 +1438,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.mrope_on.set(true);
         let run_res = (|| -> Result<(), String> {
             for c in 0..nch {
+                if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = ex.synchronize();
+                    return Err(crate::CANCELLED_ERR.into());
+                }
                 let pos0 = c * self.m;
                 let m = (p - pos0).min(self.m);
                 m_last = m;
@@ -1499,10 +1521,26 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         want_logits: bool,
         run_head: bool,
     ) -> Result<PrefillOut, String> {
+        self.prefill_from_cancellable(tokens, start_pos, dr, want_logits, run_head, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 생산 스레드와 GPU 소비 루프 양쪽에서 검사하며 청크 프리필을 수행한다.
+    pub fn prefill_from_cancellable(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        run_head: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
         let ex = self.ex;
         if p == 0 || start_pos >= p || p > ex.cfg.max_ctx {
             return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", ex.cfg.max_ctx));
+        }
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         if start_pos == 0 {
             ex.reset()?;
@@ -1531,7 +1569,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let producer = sc.spawn(move || -> f64 {
                 let mut total = 0.0f64;
                 for c in 0..nch {
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        break;
+                    }
                     if c >= 3 && rx_free.recv().is_err() {
+                        break;
+                    }
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
                         break;
                     }
                     let pos0 = start_pos + c * cap_m;
@@ -1550,10 +1594,27 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let run = (|| -> Result<usize, String> {
                 let mut m_last = 0usize;
                 for c in 0..nch {
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        let _ = ex.synchronize();
+                        return Err(crate::CANCELLED_ERR.into());
+                    }
                     let pos0 = start_pos + c * self.m;
                     let m = (p - pos0).min(self.m);
                     m_last = m;
-                    rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
+                    match rx_ready.recv() {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                                let _ = ex.synchronize();
+                                return Err(crate::CANCELLED_ERR.into());
+                            }
+                            return Err("호스트 입력 생산 스레드 종료".to_string());
+                        }
+                    }
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        let _ = ex.synchronize();
+                        return Err(crate::CANCELLED_ERR.into());
+                    }
                     let ring = c % 3;
                     self.h2d_ring(ring)?;
                     if c >= 1 {
