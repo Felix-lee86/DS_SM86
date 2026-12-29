@@ -524,6 +524,24 @@ impl<'d> Kernels<'d> {
         }
         .map_err(|e| format!("{name}: {e}"))
     }
+    /// DSA 인덱서 다중 CTA: 점수 `a[rows,n]` → 2048풀 청크별 Top-512 → 4:1 트리 병합 → `sel[rows,512]`.
+    /// `a`는 2단 이후 키 출력에 재사용하고 `b`는 `rows ×` [`idx_tree_bytes`]`(n)` 이상이어야 한다.
+    /// 단마다 출력이 입력의 1/4 이하라 두 영역을 번갈아 써도 넘치지 않는다.
+    #[allow(clippy::too_many_arguments)]
+    fn idx_multi(&self, q: u64, keys: u64, w: u64, pos: u64, a: u64, b: u64, sel: u64, rows: usize, n: usize) -> Result<()> {
+        let s = "hy41_idx_pf_select_kernel";
+        self.raw(&self.idx, "hy41_idx_pf_score_kernel", n.div_ceil(16), rows, 128, args![q, keys, w, pos, a, n as i32])?;
+        let (mut scores, mut src, mut dst, mut len) = (a, 0u64, b, n);
+        loop {
+            let chunks = len.div_ceil(IDX_CHUNK);
+            let out = if chunks > 1 { dst } else { 0 };
+            self.raw(&self.idx, s, chunks, rows, 512, args![scores, src, pos, sel, out, len as i32])?;
+            if chunks == 1 {
+                return Ok(());
+            }
+            (scores, src, dst, len) = (0, dst, if dst == b { a } else { b }, chunks * 512);
+        }
+    }
     // q와 out을 교대로 사용한다. out의 BF16 q는 B_k 직후 수명이 끝나고,
     // q의 FP32 RoPE는 해당 CTA가 모두 읽은 뒤 같은 행의 BF16 latent로 바뀐다.
     #[allow(clippy::too_many_arguments)]
@@ -1044,10 +1062,38 @@ fn hy41_pf_attn_tc() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("HY41_PF_ATTN_TC").is_ok_and(|v| v.trim() == "0"))
 }
+/// DSA 인덱서 다중 CTA(`HY41_DSA_IDX_MULTI`, 기본 켬): 점수는 풀 16개당 CTA, Top-512는 2048풀 청크별
+/// 선택 후 4:1 트리 병합(단일 CTA 전체 선택과 비트 동일). `0`이면 디코드·검증은 행당 1 CTA,
+/// 프리필은 8K(풀 2048) 초과 시 16행 그룹 폴백인 기존 경로.
+fn hy41_idx_multi() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("HY41_DSA_IDX_MULTI").is_ok_and(|v| v.trim() == "0"))
+}
+/// 인덱서 Top-512 선택 1단 청크(풀 수). CTA 1개가 레지스터에 보유하는 원소 수와 같다.
+const IDX_CHUNK: usize = 2048;
+/// 풀 `n`개 행의 선택 트리 1단 출력(청크별 Top-512 u64 키) 바이트. 청크가 1개면 트리가 없다.
+const fn idx_tree_bytes(n: usize) -> usize {
+    if n > IDX_CHUNK { n.div_ceil(IDX_CHUNK) * 512 * 8 } else { 0 }
+}
 /// SWA 밀집 프리필의 BF16 창 + cp.async 2단 커널. `HY41_PF_WIN=0`이면 기존 타일 로드(A/B용).
 fn hy41_pf_win() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("HY41_PF_WIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// 인덱서 풀 키 RoPE 표 `[풀, 32]` 복소수(cos, sin): 풀 번호 행에 풀 첫 토큰 위치(4·풀)의 각을 둔다.
+fn idx_rope_table(cap: usize) -> Vec<f32> {
+    let mut table = vec![0f32; cap.div_ceil(4) * 64];
+    for (r, row) in table.chunks_exact_mut(64).enumerate() {
+        let p = r * 4;
+        for i in 0..32 {
+            let angle = p as f32 * (1. / 1e7f32.powf(i as f32 / 32.));
+            let (s, c) = angle.sin_cos();
+            row[2 * i] = c;
+            row[2 * i + 1] = s;
+        }
+    }
+    table
 }
 
 /// FP32 KV로 기준 정합을 측정하는 Phase 1 실행기. 층별 가중치 역회전과 캐시 할당은 최초 사용 시 한 번만 한다.
@@ -1113,17 +1159,7 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         let buf = |width| driver.mem_alloc(ROWS * width * 4).map_err(err);
         let positions: Vec<_> = (0..cap as i32).flat_map(i32::to_le_bytes).collect();
         let pos = upload(driver, &k.st, &positions)?;
-        // 풀 첫 위치만 읽지만 CUDA ABI는 절대 위치로 표를 색인한다.
-        let mut table = vec![0f32; cap * 64];
-        for (p, row) in table.chunks_exact_mut(64).enumerate().step_by(4) {
-            for i in 0..32 {
-                let angle = p as f32 * (1. / 1e7f32.powf(i as f32 / 32.));
-                let (s, c) = angle.sin_cos();
-                row[2 * i] = c;
-                row[2 * i + 1] = s;
-            }
-        }
-        let freqs = upload(driver, &k.st, bytes(&table))?;
+        let freqs = upload(driver, &k.st, bytes(&idx_rope_table(cap)))?;
         Ok(Self {
             driver,
             w,
@@ -1147,7 +1183,10 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             iq: buf(2048)?,
             ik: buf(128)?,
             iw: buf(16)?,
-            scores: buf(cap.div_ceil(4))?,
+            // [ROWS, 풀] FP32 점수 + 다중 CTA 선택 트리 1단 키 영역([`Hy41Exec::idx_tree`]).
+            scores: driver
+                .mem_alloc(ROWS * (cap.div_ceil(4) * 4 + idx_tree_bytes(cap.div_ceil(4))))
+                .map_err(err)?,
             sel: buf(512)?,
             dfly_sel: buf(512 * (crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len() + 1))?,
             dfly_sel_span: std::cell::Cell::new([(0, 0); crate::hy41_dfly::DFLY_TARGET_KV_LAYERS.len()]),
@@ -1511,11 +1550,19 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
         if defer.is_some() {
             return Ok(());
         }
-        self.k.launch(
-            Hy41IdxScoreSelect, m, 1, 512,
-            args![q, keys, h, pos, self.scores.as_raw(), sel, count as i32, 0i32],
-        )?;
+        if hy41_idx_multi() {
+            self.k.idx_multi(q, keys, h, pos, self.scores.as_raw(), self.idx_tree(), sel, m, count)?;
+        } else {
+            self.k.launch(
+                Hy41IdxScoreSelect, m, 1, 512,
+                args![q, keys, h, pos, self.scores.as_raw(), sel, count as i32, 0i32],
+            )?;
+        }
         self.save_index_group(w, start, m, sel)
+    }
+    /// 디코드·검증(`M<=16`) 다중 CTA 선택 트리 1단 키 영역(`scores`의 점수 영역 뒤).
+    fn idx_tree(&self) -> u64 {
+        self.scores.as_raw() + (ROWS * self.cap.div_ceil(4) * 4) as u64
     }
     fn save_index_group(&self, w: &Hy41IndexerWeights, start: usize, m: usize, sel: u64) -> Result<()> {
         // 그룹 전 행을 보관하고 드래프트 시 앵커 직전 행(검증창이면 마지막 수락 행)을 고른다.
@@ -1977,19 +2024,24 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             let ix = w.indexer.as_ref().ok_or("DSA 인덱서 누락")?;
             let pool = c.pools.as_ref().unwrap();
             let count = (start + m) / 4;
-            // 아직 비어 있는 out에 타일 투영(Q·H·T·V·G)과 점수를 순서대로 배치한다.
-            let batch = sparse && hy41_pf_attn_tc() && count <= 2048;
+            // 아직 비어 있는 out에 타일 투영(Q·H·T·V·G)을 두고, 남은 자리에 점수[sub,count]와 선택 트리를
+            // 배치한다. 행은 남은 자리에 맞춰 sub행씩 나눈다(VRAM 추가 할당 없음, 128K에서 sub=128).
+            let head = m * (2048 + 16 + 3 * 128) * 4;
+            if head > wd.out.len() {
+                return Err(format!("Hy41 인덱서 타일 버퍼 부족 {head} > {}", wd.out.len()));
+            }
+            let sub = if sparse && hy41_pf_attn_tc() && (count <= IDX_CHUNK || hy41_idx_multi()) {
+                ((wd.out.len() - head) / (count * 4 + idx_tree_bytes(count))).min(m)
+            } else {
+                0
+            };
+            let batch = sub > 0;
             let qbase = out;
             let hbase = out + (m * 2048 * 4) as u64;
             let tbase = hbase + (m * 16 * 4) as u64;
             let vbase = tbase + (m * 128 * 4) as u64;
             let gbase = vbase + (m * 128 * 4) as u64;
             let sbase = gbase + (m * 128 * 4) as u64;
-            let need_bytes = (m * (2048 + 16 + 3 * 128) * 4) as u64
-                + if batch { (m * count * 4) as u64 } else { 0 };
-            if need_bytes > wd.out.len() as u64 {
-                return Err(format!("Hy41 인덱서 타일 버퍼 부족 {need_bytes} > {}", wd.out.len()));
-            }
             let need_qh = start + m + ROWS > 2048;
             let a8 = wd.a8s;
             if need_qh {
@@ -2055,16 +2107,15 @@ impl<'w, 'd> Hy41Exec<'w, 'd> {
             }
             if batch {
                 let weights = hbase;
-                let scores = sbase;
                 let sel = wd.sel.as_raw();
-                k.raw(
-                    &k.idx, "hy41_idx_pf_score_kernel", count.div_ceil(16), m, 128,
-                    args![qbase, keys, weights, pos0, scores, count as i32],
-                )?;
-                k.raw(
-                    &k.idx, "hy41_idx_pf_select_kernel", m, 1, 512,
-                    args![scores, pos0, sel, count as i32],
-                )?;
+                let tree = sbase + (sub * count * 4) as u64;
+                for r0 in (0..m).step_by(sub) {
+                    let o = r0 as u64;
+                    k.idx_multi(
+                        qbase + o * 2048 * 4, keys, weights + o * 16 * 4, pos0 + o * 4,
+                        sbase, tree, sel + o * 512 * 4, sub.min(m - r0), count,
+                    )?;
+                }
                 #[cfg(test)]
                 if std::env::var_os("HY41_PF_ATTN_COMPARE").is_some() && matches!(start, 2048 | 7936) {
                     let got = tests::read(self, sel, m * 512);
@@ -2676,6 +2727,8 @@ pub struct Hy41E2eExecutor<'w, 'd> {
     pf: Option<PrefillState<'d>>,
     /// 생성 시 스크래치(`pf_reserve`)를 예약한 프리필 청크 행 수. 실행 중 청크는 이 값을 넘지 않는다(OOM 방지).
     pf_chunk: usize,
+    /// 대배치 프리필 누적 단계 시간 `[attn_route, moe, combine]` 초(구간 차분으로 벤치가 읽는다).
+    pf_phase_s: [f64; 3],
     /// 프리필 선행 H2D 후보 순서: 층별 히트맵 빈도 내림차순, 이어서 나머지 ID 오름차순.
     pf_order: Vec<Vec<u16>>,
     /// `(층, 전문가)`별 미스 해석 결과 메모(`층 × 512 + id`). `part_bytes` 문자열 해시 조회 8회/전문가를
@@ -2954,6 +3007,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             host_report: String::new(),
             pf: None,
             pf_chunk: rows,
+            pf_phase_s: [0.0; 3],
             pf_order: Vec::new(),
             expert_memo: vec![None; HY41_NUM_LAYERS * HY41_NUM_EXPERTS],
             g_moe_route: (0..graph_idx(HY41_NUM_LAYERS, 1, false)).map(|_| None).collect(),
@@ -3839,8 +3893,11 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         Ok((fp32(&lraw), fp32(&hraw)))
     }
 
-    fn log_superchunk(&self, n: usize, t_all: Instant, t_a: f64, t_moe: f64, t_c: f64) {
+    fn log_superchunk(&mut self, n: usize, t_all: Instant, t_a: f64, t_moe: f64, t_c: f64) {
         let wall = t_all.elapsed().as_secs_f64();
+        for (acc, v) in self.pf_phase_s.iter_mut().zip([t_a, t_moe, t_c]) {
+            *acc += v;
+        }
         let s = &self.cache.pf_stats;
         eprintln!(
             "[hy41-prefill] n={n} wall={wall:.3}s tps={:.1} attn_route={t_a:.3}s moe={t_moe:.3}s combine={t_c:.3}s | 누적 hit={} bus={} ({:.2} GiB) cpu={} plan={:.3}s bus_host={:.3}s cpu={:.3}s drain={:.3}s pre={}MiB(free {}MiB) pre_n={} ({:.2} GiB) pre_used={} pre_host={:.3}s scratch={:.1} MiB",
@@ -4583,6 +4640,150 @@ mod tests {
         driver.primary_ctx_release(0).map_err(err)?;
         Ok(())
     }
+    /// DSA 인덱서 다중 CTA(풀 16개당 점수 CTA + 2048풀 청크 Top-512 → 4:1 트리) vs 기존 행당 1 CTA의
+    /// `sel` 비트 동일(V=512..32768 × M=1/3/16/64, 동점: 0 점수 행·0 키·중복 키·음수 헤드 가중·가시 풀 차등),
+    /// 128K(V=33024) 커널 시간, 풀 키 RoPE 풀 행 표 = 기존 절대 위치 표(pos3=4·풀) 비트 동일.
+    /// 실행 예: CUDA_VISIBLE_DEVICES=0 cargo test -p ds-cuda --release --lib hy41_idx_multi_cta_parity -- --ignored --nocapture
+    #[test]
+    #[ignore = "GPU0 필요"]
+    fn hy41_idx_multi_cta_parity() -> Result<()> {
+        let driver = CudaDriver::load().map_err(err)?;
+        driver.init().map_err(err)?;
+        let ctx = driver.primary_ctx_retain(0).map_err(err)?;
+        driver.ctx_set_current(ctx).map_err(err)?;
+        let mut bad = 0usize;
+        {
+            let d = &driver;
+            let k = Kernels::new(d)?;
+            let mut seed = 0x2545_F491_4F6C_DD1Du64;
+            let mut rnd = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+            };
+            let ints = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let get = |b: &DeviceBuf<'_>, n: usize| -> Result<Vec<u8>> {
+                let mut h = vec![0u8; n * 4];
+                b.copy_to_host(&mut h, &k.st).map_err(err)?;
+                d.stream_synchronize(&k.st).map_err(err)?;
+                Ok(h)
+            };
+            let alloc = |n: usize| d.mem_alloc(n.max(8)).map_err(err);
+            // 풀 키: 11번째마다 0 키(점수 0 동점), 7번째마다 7칸 앞 키 복제(같은 점수 쌍).
+            let make_keys = |v: usize, rnd: &mut dyn FnMut() -> f32| {
+                let mut keys = vec![0f32; v * 128];
+                for p in 0..v {
+                    for i in 0..128 {
+                        keys[p * 128 + i] = match p {
+                            _ if p % 11 == 5 => 0.0,
+                            _ if p % 7 == 3 && p >= 7 => keys[(p - 7) * 128 + i],
+                            _ => rnd(),
+                        };
+                    }
+                }
+                keys
+            };
+            for &v in &[512usize, 2048, 4096, 16384, 32768] {
+                let dkeys = upload(d, &k.st, bytes(&make_keys(v, &mut rnd)))?;
+                for &m in &[1usize, 3, 16, 64] {
+                    // 행 r%5==4는 q=0(전 풀 점수 0 → 풀 번호 타이브레이크만으로 선택), r%3==2는 가시 풀 v/3.
+                    let q: Vec<f32> = (0..m * 2048).map(|i| if i / 2048 % 5 == 4 { 0.0 } else { rnd() }).collect();
+                    let w: Vec<f32> = (0..m * 16).map(|_| rnd()).collect();
+                    let pos: Vec<i32> = (0..m)
+                        .map(|r| (4 * if r % 3 == 2 { v / 3 } else { v.saturating_sub(r) } + 3) as i32)
+                        .collect();
+                    let (dq, dw, dp) = (upload(d, &k.st, bytes(&q))?, upload(d, &k.st, bytes(&w))?, upload(d, &k.st, &ints(&pos))?);
+                    let (s0, sel0) = (alloc(m * v * 4)?, alloc(m * 512 * 4)?);
+                    let (a, b, sel1) = (alloc(m * v * 4)?, alloc(m * idx_tree_bytes(v))?, alloc(m * 512 * 4)?);
+                    k.launch(Hy41IdxScoreSelect, m, 1, 512, args![
+                        dq.as_raw(), dkeys.as_raw(), dw.as_raw(), dp.as_raw(), s0.as_raw(), sel0.as_raw(), v as i32, 0i32
+                    ])?;
+                    k.idx_multi(dq.as_raw(), dkeys.as_raw(), dw.as_raw(), dp.as_raw(), a.as_raw(), b.as_raw(), sel1.as_raw(), m, v)?;
+                    let (h0, h1) = (get(&sel0, m * 512)?, get(&sel1, m * 512)?);
+                    let diff = h0.chunks_exact(4).zip(h1.chunks_exact(4)).filter(|(x, y)| x != y).count();
+                    let pad = h1.chunks_exact(4).filter(|x| i32::from_le_bytes((*x).try_into().unwrap()) < 0).count();
+                    eprintln!("HY41_IDX_MULTI v={v} m={m} levels={} diff={diff}/{} pad={pad}", {
+                        let (mut n, mut l) = (v, 1);
+                        while n > IDX_CHUNK { n = n.div_ceil(IDX_CHUNK) * 512; l += 1; }
+                        l
+                    }, m * 512);
+                    bad += diff;
+                }
+            }
+            // 128K 커널 시간(cap 132096 → 풀 33024, 호스트 발행 포함 10회 평균): 디코드 M=1, 검증 M=3,
+            // 프리필 sub=128행 vs 기존 16행 그룹 8회.
+            let v = 33024usize;
+            let dkeys = upload(d, &k.st, bytes(&make_keys(v, &mut rnd)))?;
+            for &m in &[1usize, 3, 128] {
+                let q: Vec<f32> = (0..m * 2048).map(|_| rnd()).collect();
+                let w: Vec<f32> = (0..m * 16).map(|_| rnd()).collect();
+                let pos: Vec<i32> = (0..m).map(|r| (4 * v - m + r) as i32).collect();
+                let (dq, dw, dp) = (upload(d, &k.st, bytes(&q))?, upload(d, &k.st, bytes(&w))?, upload(d, &k.st, &ints(&pos))?);
+                let (s0, sel0) = (alloc(m.min(ROWS) * v * 4)?, alloc(m * 512 * 4)?);
+                let (a, b, sel1) = (alloc(m * v * 4)?, alloc(m * idx_tree_bytes(v))?, alloc(m * 512 * 4)?);
+                let old = || -> Result<()> {
+                    for r0 in (0..m).step_by(ROWS) {
+                        let (g, o) = (ROWS.min(m - r0), r0 as u64);
+                        k.launch(Hy41IdxScoreSelect, g, 1, 512, args![
+                            dq.as_raw() + o * 2048 * 4, dkeys.as_raw(), dw.as_raw() + o * 16 * 4, dp.as_raw() + o * 4,
+                            s0.as_raw(), sel0.as_raw() + o * 512 * 4, v as i32, 0i32
+                        ])?;
+                    }
+                    Ok(())
+                };
+                let new = || k.idx_multi(dq.as_raw(), dkeys.as_raw(), dw.as_raw(), dp.as_raw(), a.as_raw(), b.as_raw(), sel1.as_raw(), m, v);
+                let time = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
+                    f()?;
+                    d.stream_synchronize(&k.st).map_err(err)?;
+                    let t = Instant::now();
+                    for _ in 0..10 {
+                        f()?;
+                    }
+                    d.stream_synchronize(&k.st).map_err(err)?;
+                    Ok(t.elapsed().as_secs_f64() * 1e3 / 10.0)
+                };
+                let (t0, t1) = (time(&old)?, time(&new)?);
+                let diff = get(&sel0, m * 512)?.chunks_exact(4).zip(get(&sel1, m * 512)?.chunks_exact(4)).filter(|(x, y)| x != y).count();
+                eprintln!("HY41_IDX_TIME v={v} m={m} old_ms={t0:.3} multi_ms={t1:.3} speedup={:.1}x diff={diff}", t0 / t1);
+                bad += diff;
+            }
+            // RoPE: 풀 행 표(1D, pos3 없음) vs 기존 절대 위치 표(4의 배수 행만 채움) + pos3=4·풀.
+            let (np, first) = (96usize, 777usize);
+            let cap = (first + np) * 4;
+            let mut full = vec![0f32; cap * 64];
+            for (p, row) in full.chunks_exact_mut(64).enumerate().step_by(4) {
+                for i in 0..32 {
+                    let (s, c) = (p as f32 * (1. / 1e7f32.powf(i as f32 / 32.))).sin_cos();
+                    (row[2 * i], row[2 * i + 1]) = (c, s);
+                }
+            }
+            let val: Vec<f32> = (0..np * 512).map(|_| rnd() * 2.0).collect();
+            let gate: Vec<f32> = (0..np * 512).map(|_| rnd() * 3.0).collect();
+            let ape: Vec<f32> = (0..512).map(|_| rnd()).collect();
+            let norm: Vec<f32> = (0..128).map(|_| 1.0 + rnd() * 0.5).collect();
+            let p3: Vec<i32> = (0..np).flat_map(|r| [4 * (first + r) as i32; 3]).collect();
+            let (dv, dg) = (upload(d, &k.st, bytes(&val))?, upload(d, &k.st, bytes(&gate))?);
+            let (da, dn) = (upload(d, &k.st, bytes(&ape))?, upload(d, &k.st, bytes(&norm))?);
+            let (tc, tf) = (upload(d, &k.st, bytes(&idx_rope_table(cap)))?, upload(d, &k.st, bytes(&full))?);
+            let dp3 = upload(d, &k.st, &ints(&p3))?;
+            let (k0, k1) = (alloc(cap / 4 * 128 * 4)?, alloc(cap / 4 * 128 * 4)?);
+            for (t, p, out) in [(tf.as_raw(), dp3.as_raw(), &k0), (tc.as_raw(), 0u64, &k1)] {
+                k.launch(Hy41IdxPoolKey, np, 1, 128, args![
+                    dv.as_raw(), dg.as_raw(), da.as_raw(), dn.as_raw(), t, p, out.as_raw(), first as i32, 0i32
+                ])?;
+            }
+            let span = first * 128 * 4..cap / 4 * 128 * 4;
+            let (h0, h1) = (get(&k0, cap / 4 * 128)?, get(&k1, cap / 4 * 128)?);
+            let diff = h0[span.clone()].chunks_exact(4).zip(h1[span].chunks_exact(4)).filter(|(x, y)| x != y).count();
+            eprintln!("HY41_IDX_ROPE pools={np} first={first} table_mib(128K) {:.1}->{:.1} diff={diff}/{}",
+                (132096 * 64 * 4) as f64 / 1048576.0, (33024 * 64 * 4) as f64 / 1048576.0, np * 128);
+            bad += diff;
+        }
+        driver.primary_ctx_release(0).map_err(err)?;
+        assert_eq!(bad, 0, "다중 CTA·RoPE 표 비트 불일치");
+        Ok(())
+    }
     pub(super) fn metrics(a: &[f32], b: &[f32]) -> (f64, f64) {
         assert_eq!(a.len(), b.len());
         let (mut dot, mut x2, mut y2, mut max) = (0., 0., 0., 0f64);
@@ -4811,7 +5012,7 @@ dump('l2',sub(h,2,True))
         Ok(())
     }
 
-    fn argmax_row(logits: &[f32], row: usize) -> u32 {
+    pub(super) fn argmax_row(logits: &[f32], row: usize) -> u32 {
         let off = row * VOCAB;
         logits[off..off + VOCAB]
             .iter()
@@ -5941,3 +6142,8 @@ dump('l2',sub(h,2,True))
         Ok(())
     }
 }
+
+/// 롱컨텍스트 정식 벤치(실모델·GPU0, `#[ignore]`). SWA 링·DFly·히스토리 롤백에 실행기 내부 필드를 쓴다.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "hy41_longctx_bench.rs"]
+mod longctx_bench;

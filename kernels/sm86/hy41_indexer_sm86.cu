@@ -3,8 +3,8 @@
 #include <math_constants.h>
 
 // grid=완성된 풀 수, block=128. value/gate[풀 수,4,128], ape[4,128], norm[128].
-// freqs_cis[위치,32]는 _common.precompute_freqs_cis의 복소수 표이다.
-// 풀의 첫 토큰 위치를 사용한다. 3D에서는 pos3[풀 수,3]에 첫 토큰의 THW 좌표를 전달한다.
+// freqs_cis[행,32]는 _common.precompute_freqs_cis의 복소수 표이다. 1D는 풀의 첫 토큰 위치(4·풀)의 각을
+// 풀 번호 행에 둔 표(풀 수 행)를, 3D는 pos3[풀 수,3]에 전달한 첫 토큰 THW 좌표 행을 읽는다.
 extern "C" __global__ void hy41_idx_pool_key_kernel(
     const float* value, const float* gate, const float* ape, const float* norm,
     const float2* freqs_cis, const int* pos3, void* pooled_keys, int first_pool, int fp16) {
@@ -29,7 +29,7 @@ extern "C" __global__ void hy41_idx_pool_key_kernel(
   v = v * rsqrtf(ss / 128.f + 1e-5f) * norm[t];
   if (t >= 64) {
     int i = (t - 64) / 2;
-    int p = pos3 ? pos3[r * 3 + (i < 30 ? i % 3 : 0)] : pool * 4;
+    int p = pos3 ? pos3[r * 3 + (i < 30 ? i % 3 : 0)] : pool;
     float2 z = freqs_cis[p * 32 + i];
     float peer = __shfl_xor_sync(0xffffffffu, v, 1);
     v = (t & 1) ? peer * z.y + v * z.x : v * z.x - peer * z.y;
@@ -169,33 +169,41 @@ extern "C" __global__ void hy41_idx_pf_score_kernel(
     if (!lane && base + p < n) scores[m * n + base + p] = base + p < visible ? s[p] : -CUDART_INF_F;
 }
 
-// 2048개 이하의 풀을 레지스터에 보유하고 512등의 점수 비트를 4회에 나누어 결정한다.
-// 같은 점수는 풀 번호 순으로 잘라서 별도 ID radix가 필요 없다.
+// 청크(2048개 이하 원소)를 레지스터에 보유하고 512등의 점수 비트를 4회에 나누어 결정한다.
+// 같은 점수는 원소 순서로 잘라서 별도 ID radix가 필요 없다(원소 순서 = 풀 번호 오름차순).
+// grid=(청크 수, M), block=512. 1단(in=null): scores[M,n]의 풀 [2048c, 2048c+2048) 중 visible 미만.
+// 2단 이상(in!=null): in[M,n]의 0이 아닌 키. 이전 단이 청크마다 내림차순으로 이어 쓰고 청크의 풀 범위가
+// 오름차순이므로 같은 점수끼리는 원소 순서가 곧 풀 번호 오름차순이다(단일 CTA 전체 선택과 비트 동일).
+// out!=null이면 청크별 내림차순 Top-512 키를 out[M,청크,512]에, 아니면(청크 1개) sel[M,512]에 쓴다.
 extern "C" __global__ void hy41_idx_pf_select_kernel(
-    const float* scores, const int* pos, int* sel, int n) {
+    const float* scores, const Key* in, const int* pos, int* sel, Key* out, int n) {
   __shared__ int hist[256], rank, count;
   __shared__ unsigned prefix;
   __shared__ Key top[512];
-  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.x;
-  const int visible = min(n, pos[m] / 4);
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, m = blockIdx.y;
+  const int visible = in ? n : min(n, pos[m] / 4);
+  Key full[4];
   unsigned key[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const int p = t + j * 512;
-    key[j] = p < visible ? unsigned(order_key(scores[m * n + p], p) >> 32) : 0;
+    const int p = blockIdx.x * 2048 + t + j * 512;
+    full[j] = p >= visible ? 0 : in ? in[size_t(m) * n + p] : order_key(scores[size_t(m) * n + p], p);
+    key[j] = unsigned(full[j] >> 32);
   }
   if (!t) { prefix = 0; rank = 512; count = 0; }
   top[t] = 0;
-  __syncthreads();
+  int valid = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) valid += __syncthreads_count(full[j] != 0);
   unsigned mask = 0, cut = 0;
-  if (visible > 512) {
+  if (valid > 512) {
 #pragma unroll
     for (int shift = 24; shift >= 0; shift -= 8) {
       if (t < 256) hist[t] = 0;
       __syncthreads();
 #pragma unroll
       for (int j = 0; j < 4; ++j)
-        if ((key[j] & mask) == cut && t + j * 512 < visible)
+        if (full[j] && (key[j] & mask) == cut)
           atomicAdd(hist + ((key[j] >> shift) & 255), 1);
       __syncthreads();
       // 레인마다 8개씩 연속 빈도를 더해 워프 누적합에서 순위를 찾는다.
@@ -227,7 +235,7 @@ extern "C" __global__ void hy41_idx_pf_select_kernel(
   int before[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const unsigned eq = __ballot_sync(0xffffffff, t + 512 * j < visible && key[j] == cut);
+    const unsigned eq = __ballot_sync(0xffffffff, full[j] && key[j] == cut);
     before[j] = __popc(eq & ((1u << lane) - 1));
     if (!lane) hist[j * 16 + warp] = __popc(eq);
   }
@@ -243,11 +251,9 @@ extern "C" __global__ void hy41_idx_pf_select_kernel(
   }
   __syncthreads();
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int p = t + 512 * j;
-    if (p < visible && (key[j] > cut || (key[j] == cut && hist[j * 16 + warp] + before[j] < rank)))
-      top[atomicAdd(&count, 1)] = (Key(key[j]) << 32) | ~unsigned(p);
-  }
+  for (int j = 0; j < 4; ++j)
+    if (full[j] && (key[j] > cut || (key[j] == cut && hist[j * 16 + warp] + before[j] < rank)))
+      top[atomicAdd(&count, 1)] = full[j];
   __syncthreads();
   Key a = top[t];
 #pragma unroll
@@ -266,5 +272,6 @@ extern "C" __global__ void hy41_idx_pf_select_kernel(
       if ((a < b) == want_max) a = b;
     }
   }
-  sel[m * 512 + t] = a ? int(~unsigned(a)) : -1;
+  if (out) out[(size_t(m) * gridDim.x + blockIdx.x) * 512 + t] = a;
+  else sel[m * 512 + t] = a ? int(~unsigned(a)) : -1;
 }
