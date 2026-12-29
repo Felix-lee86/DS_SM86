@@ -6,6 +6,7 @@
 
 use crate::driver::{CudaDriver, DeviceBuf};
 use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Qwen4Exec, KV_SCALE_BYTES, KV_TOK_BYTES};
+use crate::qwen4_slots::{qsa_blkk_stride, SlotBuf, SlotLayout};
 use crate::qwen4_verify::MM;
 use crate::qwen4_weights::Qwen4FullAttn;
 
@@ -31,10 +32,10 @@ pub(crate) struct QsaState<'d> {
     scores: u64,
     /// `[MM][512]` 선택 블록 인덱스.
     sel: u64,
-    /// `[na][QSA_IKC_RING][128]` 원시 인덱서 키 링(직전 4토큰 블록 평균 전용).
-    idxk: u64,
-    /// `[na][ctx/4 + 1][128]` 블록 키(FP16, 256K에서 160 MiB).
-    blkk: u64,
+    /// `[n_slots][na][QSA_IKC_RING][128]` 원시 인덱서 키 링 할당 시작(슬롯 0, 직전 4토큰 블록 평균 전용).
+    pub(crate) idxk: u64,
+    /// `[n_slots][na][ctx/4 + 1][128]` 블록 키 할당 시작(슬롯 0, FP16, 256K에서 슬롯당 160 MiB).
+    pub(crate) blkk: u64,
     /// Q4 GQA Split-KV 부분 결과: `[MM][16][8][2]` (m, l) + `[MM][16][8][256]` (acc, 1.0 MiB).
     gqa_ml: u64,
     gqa_acc: u64,
@@ -42,12 +43,6 @@ pub(crate) struct QsaState<'d> {
 }
 
 impl<'d> QsaState<'d> {
-    pub(crate) fn idxk_ptr(&self) -> u64 {
-        self.idxk
-    }
-    pub(crate) fn blkk_ptr(&self) -> u64 {
-        self.blkk
-    }
     pub(crate) fn stride(&self) -> usize {
         self.stride
     }
@@ -56,18 +51,17 @@ impl<'d> QsaState<'d> {
         drv: &'d CudaDriver,
         keep: &mut Vec<DeviceBuf<'d>>,
         k: KMod<'d>,
-        na: usize,
-        ctx: usize,
+        slots: &SlotLayout,
     ) -> Result<Self, String> {
-        let stride = (ctx / QSA_RATIO + 1).next_multiple_of(8);
+        let stride = qsa_blkk_stride(slots.slot_ctx);
         Ok(Self {
             k,
             idx_proj: dev_alloc(drv, keep, MM * IDX_PROJ_N * 4)?,
             qidx: dev_alloc(drv, keep, MM * 512 * 4)?,
             scores: dev_alloc(drv, keep, MM * stride * 4)?,
             sel: dev_alloc(drv, keep, MM * QSA_TOPK * 4)?,
-            idxk: dev_alloc(drv, keep, na * QSA_IKC_RING * 128 * 4)?,
-            blkk: dev_alloc(drv, keep, na * stride * 128 * 2)?,
+            idxk: dev_alloc(drv, keep, slots.alloc_bytes(SlotBuf::QsaIdxk))?,
+            blkk: dev_alloc(drv, keep, slots.alloc_bytes(SlotBuf::QsaBlkk))?,
             gqa_ml: dev_alloc(drv, keep, MM * 16 * 8 * 2 * 4)?,
             gqa_acc: dev_alloc(drv, keep, MM * 16 * 8 * 256 * 4)?,
             stride,
@@ -133,12 +127,12 @@ impl<'d> Qwen4Exec<'d> {
             qs.idx_proj,
             a.index_q_layernorm.ptr,
             qs.qidx,
-            qs.idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
+            self.sp().idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
         );
         let mut p = kargs![ip, qn, meta, qi, ik];
         unsafe { qs.k.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, &self.stream, &mut p)? };
         // 3) 4번째 토큰에서 블록 키 완성(FP16)
-        let (kn, bk) = (a.index_k_layernorm.ptr, qs.blkk + (ai * qs.stride * 128 * 2) as u64);
+        let (kn, bk) = (a.index_k_layernorm.ptr, self.sp().blkk + (ai * qs.stride * 128 * 2) as u64);
         let mut p = kargs![ik, kn, meta, bk];
         unsafe { qs.k.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
         // 4) 점수(FP16 TC 1회 blkk 공유 로드, blkk 대역폭 8× 절감) + 5) 2패스 FP16 radix 선택
@@ -152,7 +146,7 @@ impl<'d> Qwen4Exec<'d> {
         // 6) Q4 GQA-8Q 공유 KV + Split-KV(8) 어텐션(FP16 KV / INT8 KV 분기)
         let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let (kq, vq) = (self.b.kq + kvo, self.b.vq + kvo);
+        let (kq, vq) = (self.sp().kq + kvo, self.sp().vq + kvo);
         let (pml, pacc) = (qs.gqa_ml, qs.gqa_acc);
         if self.cfg.kv_fp16 {
             let mut p = kargs![q_in, kq, vq, meta, sel, pml, pacc];
@@ -161,10 +155,58 @@ impl<'d> Qwen4Exec<'d> {
             };
         } else {
             let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-            let (ks, vs) = (self.b.ks + so, self.b.vs + so);
+            let (ks, vs) = (self.sp().ks + so, self.sp().vs + so);
             let mut p = kargs![q_in, kq, ks, vq, vs, meta, sel, pml, pacc];
             unsafe {
                 qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
+            };
+        }
+        let mut p = kargs![pml, pacc, g_in, out];
+        unsafe { qs.k.launch("qwen4_attn_qsa_gqa_merge_f32", [16, m as u32, 1], 256, 0, &self.stream, &mut p) }
+    }
+
+    /// C4 배치 AR(행 r = 슬롯 `slot[r]`의 위치 `pos[r]`)의 QSA 어텐션 본체. 인덱서 투영은 `full_attn_m`이 이미 계산했다.
+    /// 원시/블록 키·점수·선택·GQA는 행별 슬롯 파티션에 접근하는 `*_batch_slot_*` 커널(M=1 산술 그대로), 병합은 행 독립이라 공용.
+    pub(crate) fn qsa_attn_batch(
+        &self,
+        ai: usize,
+        a: &Qwen4FullAttn,
+        q_in: u64,
+        g_in: u64,
+        out: u64,
+        m: usize,
+    ) -> Result<(), String> {
+        let qs = self.qsa.as_ref().ok_or("배치 AR은 QSA 활성(slot_ctx > 2051)이 필요하다")?;
+        let (ctx, sb, l) = (self.cfg.max_ctx, self.slot_base, &self.slots);
+        let bm = self.batch_meta_ptr()?;
+        let (ip, qn, qi) = (qs.idx_proj, a.index_q_layernorm.ptr, qs.qidx);
+        let (ik, iks) = (sb.idxk + (ai * QSA_IKC_RING * 128 * 4) as u64, l.stride(SlotBuf::QsaIdxk) as u64);
+        let mut p = kargs![ip, qn, bm, qi, ik, iks];
+        unsafe { qs.k.launch("qwen4_qsa_prep_batch_slot_f32", [5, m as u32, 1], 128, 0, &self.stream, &mut p)? };
+        let (kn, bk, bks) = (a.index_k_layernorm.ptr, sb.blkk + (ai * qs.stride * 128 * 2) as u64, l.stride(SlotBuf::QsaBlkk) as u64);
+        let mut p = kargs![ik, iks, kn, bm, bk, bks];
+        unsafe { qs.k.launch("qwen4_qsa_blockkey_batch_slot_f32", [m as u32, 1, 1], 128, 0, &self.stream, &mut p)? };
+        let (sc, stride, sel) = (qs.scores, qs.stride as i32, qs.sel);
+        let gx = (ctx / QSA_RATIO).div_ceil(64).min(256) as u32;
+        let mut p = kargs![qi, bk, bks, bm, sc, stride];
+        unsafe { qs.k.launch("qwen4_qsa_score_tc_batch_slot_f16", [gx, m as u32, 1], 128, 0, &self.stream, &mut p)? };
+        let mut p = kargs![sc, bm, sel, stride];
+        unsafe { qs.k.launch("qwen4_qsa_select_batch_slot_f16", [m as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
+        let (kq, vq, kvs) = (sb.kq + kvo, sb.vq + kvo, l.stride(SlotBuf::Kq) as u64);
+        let (pml, pacc) = (qs.gqa_ml, qs.gqa_acc);
+        if self.cfg.kv_fp16 {
+            let mut p = kargs![q_in, kq, vq, kvs, bm, sel, pml, pacc];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_f16_tc_batch_slot_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
+            };
+        } else {
+            let so = (ai * ctx * KV_SCALE_BYTES) as u64;
+            let (ks, vs, scs) = (sb.ks + so, sb.vs + so, l.stride(SlotBuf::Ks) as u64);
+            let mut p = kargs![q_in, kq, ks, vq, vs, kvs, scs, bm, sel, pml, pacc];
+            unsafe {
+                qs.k.launch("qwen4_attn_qsa_gqa_i8_tc_batch_slot_part", [2, m as u32, 8], 128, 0, &self.stream, &mut p)?
             };
         }
         let mut p = kargs![pml, pacc, g_in, out];

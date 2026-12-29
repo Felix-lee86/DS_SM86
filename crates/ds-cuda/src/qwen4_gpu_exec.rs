@@ -20,6 +20,7 @@ use crate::driver::{
 };
 use crate::qwen4_fitq_gpu::{packed_nw, rows_wpr, QWEN4_CUBIN_STEM};
 use crate::qwen4_forward_ref::{qwen4_ple_rows, PleHash};
+use crate::qwen4_slots::{SlotBuf, SlotLayout};
 use crate::qwen4_weights::{
     GpuExact, GpuLinear, LinearKind, Qwen4Hc, Qwen4Layer, Qwen4Mixer, Qwen4Weights, QWEN4_NUM_EXPERTS,
 };
@@ -149,7 +150,6 @@ pub(crate) struct Bufs {
     pub(crate) emb_rot: u64,
     pub(crate) key_rot: u64,
     pub(crate) val_rot: u64,
-    pub(crate) ple_hist: u64,
     pub(crate) hfin: u64,
     pub(crate) hrot: u64,
     pub(crate) logits: u64,
@@ -159,14 +159,54 @@ pub(crate) struct Bufs {
     /// `[emb 2048 f32][ple 2048 f32][meta 4 i32]`
     pub(crate) inbuf: u64,
     pub(crate) dump: u64,
+}
+
+/// 시퀀스(슬롯)별 상태 버퍼의 주소 묶음. [`Qwen4Exec::sp`]가 활성 슬롯 주소를, `slot_base`가 슬롯 0(= 종류별 할당 시작)을 준다.
+/// 단일 경로(AR·검증창·트리·청크 프리필)는 활성 슬롯만 보고, 배치 AR 커널은 `slot_base + slot × stride`로 행별 슬롯에 접근한다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotPtrs {
     pub(crate) gdn_s: u64,
     pub(crate) gdn_ring: u64,
+    pub(crate) ple_hist: u64,
     pub(crate) kq: u64,
     pub(crate) ks: u64,
     pub(crate) vq: u64,
     pub(crate) vs: u64,
     /// M-RoPE 디코드 위치 오프셋(`i32` 1개, 텍스트=0, 이미지=mrope_delta).
     pub(crate) rope_delta: u64,
+    /// QSA 원시 인덱서 키 링 `[na][QSA_IKC_RING][128]` f32(QSA 비활성이면 0).
+    pub(crate) idxk: u64,
+    /// QSA 블록 키 `[na][ctx/4 + 1][128]` f16(QSA 비활성이면 0).
+    pub(crate) blkk: u64,
+}
+
+impl SlotPtrs {
+    /// 슬롯 0 기준 주소에 슬롯 `s`의 파티션 오프셋을 더한다.
+    fn at(&self, l: &SlotLayout, s: usize) -> Result<Self, String> {
+        let off = |b: SlotBuf, base: u64| -> Result<u64, String> {
+            if base == 0 { return Ok(0); }
+            Ok(base + l.range(b, s)?.0 as u64)
+        };
+        Ok(Self {
+            gdn_s: off(SlotBuf::GdnS, self.gdn_s)?,
+            gdn_ring: off(SlotBuf::GdnRing, self.gdn_ring)?,
+            ple_hist: off(SlotBuf::PleHist, self.ple_hist)?,
+            kq: off(SlotBuf::Kq, self.kq)?,
+            ks: off(SlotBuf::Ks, self.ks)?,
+            vq: off(SlotBuf::Vq, self.vq)?,
+            vs: off(SlotBuf::Vs, self.vs)?,
+            rope_delta: off(SlotBuf::RopeDelta, self.rope_delta)?,
+            idxk: off(SlotBuf::QsaIdxk, self.idxk)?,
+            blkk: off(SlotBuf::QsaBlkk, self.blkk)?,
+        })
+    }
+}
+
+/// 비활성 슬롯이 보관하는 캡처 그래프(슬롯 전환 시 활성 캐시와 맞바꾼다 → 재캡처 0).
+#[derive(Default)]
+pub(crate) struct SlotGraphs<'d> {
+    ar: Option<CudaGraphExec<'d>>,
+    v8: HashMap<usize, CudaGraphExec<'d>>,
 }
 
 pub(crate) const INBUF_BYTES: usize = (D + PLE_DIM) * 4 + 16;
@@ -254,6 +294,17 @@ pub struct Qwen4Exec<'d> {
     pub host_prep_s: Cell<f64>,
     /// 디코드 입력 행(임베딩·PLE) 병렬 조회용 고정 스레드풀(콜드 PLE 폴트 지연을 큐 깊이만큼 겹친다).
     pub(crate) host_pool: crate::host_pool::HostPool,
+    /// 슬롯 파티션 레이아웃(`n_slots == 1`이면 기존 단일 할당과 동일).
+    pub(crate) slots: SlotLayout,
+    /// 슬롯 0 주소(= 종류별 할당 시작). 배치 커널 인자.
+    pub(crate) slot_base: SlotPtrs,
+    /// 활성 슬롯 주소(단일 경로가 읽는다).
+    sp: Cell<SlotPtrs>,
+    active_slot: Cell<usize>,
+    /// 비활성 슬롯의 캡처 그래프 보관소(`[n_slots]`, 활성 슬롯 칸은 비어 있다).
+    slot_graphs: RefCell<Vec<SlotGraphs<'d>>>,
+    /// 배치 AR(M=B≤4) 상태(`n_slots > 1`일 때만).
+    pub(crate) bst: Option<crate::qwen4_batch::BatchState<'d>>,
 }
 
 /// O(1) GPU Prefix 스냅샷 버퍼(방안 ③: GDN S 60M + GDN ring 15M + PLE hist 1M + 선택 드래프터 링 40M = 116 MiB).
@@ -342,6 +393,12 @@ pub(crate) fn token_inputs_at(
 
 impl<'d> Qwen4Exec<'d> {
     pub fn new(drv: &'d CudaDriver, w: &'d Qwen4Weights<'d>, cfg: ExecConfig) -> Result<Self, String> {
+        Self::new_slots(drv, w, cfg, 1)
+    }
+
+    /// `n_slots`(1..=4)개 시퀀스 슬롯의 상태 버퍼를 고정 파티션으로 할당한다(`cfg.max_ctx` = 슬롯당 컨텍스트).
+    /// `n_slots == 1`이면 [`Self::new`]와 같다(할당 바이트·실행 경로 동일).
+    pub fn new_slots(drv: &'d CudaDriver, w: &'d Qwen4Weights<'d>, cfg: ExecConfig, n_slots: usize) -> Result<Self, String> {
         let stream = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let side = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let ev_fork = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
@@ -384,8 +441,7 @@ impl<'d> Qwen4Exec<'d> {
         if w.layers.len() != N_LAYERS {
             return Err(format!("층 수 {} != {N_LAYERS}", w.layers.len()));
         }
-        let ctx = cfg.max_ctx;
-        let kvb = if cfg.kv_fp16 { 2 } else { 1 };
+        let slots = SlotLayout::new(n_slots, cfg.max_ctx, na, ng, cfg.kv_fp16)?;
         let b = Bufs {
             res: a(f(WIDE))?,
             res_b: a(f(WIDE))?,
@@ -425,7 +481,6 @@ impl<'d> Qwen4Exec<'d> {
             emb_rot: a(f(PLE_DIM))?,
             key_rot: a(f(WIDE))?,
             val_rot: a(f(D))?,
-            ple_hist: a(f(PLE_HIST_SLOTS * WIDE))?,
             hfin: a(f(D))?,
             hrot: a(f(D))?,
             logits: a(f(VOCAB))?,
@@ -434,21 +489,30 @@ impl<'d> Qwen4Exec<'d> {
             next_tok: a(16)?,
             inbuf: a(INBUF_BYTES)?,
             dump: a(f(DUMP_SLOTS * WIDE))?,
-            gdn_s: a(ng * 32 * 16384 * 4)?,
-            gdn_ring: a(ng * GDN_RING_SLOTS * WIDE * 4)?,
-            kq: a(na * ctx * KV_TOK_BYTES * kvb)?,
-            ks: a(na * ctx * KV_SCALE_BYTES)?,
-            vq: a(na * ctx * KV_TOK_BYTES * kvb)?,
-            vs: a(na * ctx * KV_SCALE_BYTES)?,
-            rope_delta: a(16)?,
+        };
+        let mut sa = |buf: SlotBuf| dev_alloc(drv, &mut keep, slots.alloc_bytes(buf));
+        let mut slot_base = SlotPtrs {
+            gdn_s: sa(SlotBuf::GdnS)?,
+            gdn_ring: sa(SlotBuf::GdnRing)?,
+            kq: sa(SlotBuf::Kq)?,
+            ks: sa(SlotBuf::Ks)?,
+            vq: sa(SlotBuf::Vq)?,
+            vs: sa(SlotBuf::Vs)?,
+            rope_delta: sa(SlotBuf::RopeDelta)?,
+            ple_hist: sa(SlotBuf::PleHist)?,
+            idxk: 0,
+            blkk: 0,
         };
         let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
-        let qsa = if cfg.max_ctx > crate::qwen4_qsa::QSA_DENSE_MAX {
+        let qsa = if slots.qsa() {
             let k = KMod::load(drv, crate::qwen4_qsa::QWEN4_QSA_STEM)?;
-            Some(crate::qwen4_qsa::QsaState::new(drv, &mut keep, k, na, cfg.max_ctx)?)
+            let q = crate::qwen4_qsa::QsaState::new(drv, &mut keep, k, &slots)?;
+            (slot_base.idxk, slot_base.blkk) = (q.idxk, q.blkk);
+            Some(q)
         } else {
             None
         };
+        let bst = if n_slots > 1 { Some(crate::qwen4_batch::BatchState::new(drv, &mut keep, n_slots)?) } else { None };
         let smp = crate::qwen4_sampling::SamplingScratch::new(drv, &mut keep, VOCAB)?;
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
@@ -493,7 +557,16 @@ impl<'d> Qwen4Exec<'d> {
             qsa,
             host_prep_s: Cell::new(0.0),
             host_pool: crate::host_pool::HostPool::new(crate::host_pool::decode_queue_depth() - 1),
+            slots,
+            slot_base,
+            sp: Cell::new(slot_base),
+            active_slot: Cell::new(0),
+            slot_graphs: RefCell::new((0..n_slots).map(|_| SlotGraphs::default()).collect()),
+            bst,
         };
+        for s in 1..n_slots {
+            ex.reset_slot(s)?;
+        }
         ex.reset()?;
         Ok(ex)
     }
@@ -521,9 +594,9 @@ impl<'d> Qwen4Exec<'d> {
     /// 현재 시점의 재귀 상태(GDN S/ring + PLE hist + 드래프터 링)를 GPU D2D로 스냅샷에 저장한다(~0.14 ms).
     pub fn save_prefix_state(&self, dst: &PrefixStateBuf<'d>, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<(), String> {
         let st = &self.stream;
-        self.drv.memcpy_dtod_async_at(dst.gdn_s.as_raw(), self.b.gdn_s, dst.gdn_s.len(), st).map_err(|e| e.to_string())?;
-        self.drv.memcpy_dtod_async_at(dst.gdn_ring.as_raw(), self.b.gdn_ring, dst.gdn_ring.len(), st).map_err(|e| e.to_string())?;
-        self.drv.memcpy_dtod_async_at(dst.ple_hist.as_raw(), self.b.ple_hist, dst.ple_hist.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(dst.gdn_s.as_raw(), self.sp().gdn_s, dst.gdn_s.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(dst.gdn_ring.as_raw(), self.sp().gdn_ring, dst.gdn_ring.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(dst.ple_hist.as_raw(), self.sp().ple_hist, dst.ple_hist.len(), st).map_err(|e| e.to_string())?;
         if let (Some(d), Some(rk), Some(rv)) = (dr, &dst.dr_rk, &dst.dr_rv) {
             let (sk, sv) = d.ring_ptrs();
             self.drv.memcpy_dtod_async_at(rk.as_raw(), sk, rk.len(), st).map_err(|e| e.to_string())?;
@@ -535,9 +608,10 @@ impl<'d> Qwen4Exec<'d> {
     /// 저장된 스냅샷을 GPU D2D로 복원한다(KV·QSA blkk는 위치 0..chk-1에 이미 상주, ~0.14 ms).
     pub fn restore_prefix_state(&self, src: &PrefixStateBuf<'d>, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<(), String> {
         let st = &self.stream;
-        self.drv.memcpy_dtod_async_at(self.b.gdn_s, src.gdn_s.as_raw(), src.gdn_s.len(), st).map_err(|e| e.to_string())?;
-        self.drv.memcpy_dtod_async_at(self.b.gdn_ring, src.gdn_ring.as_raw(), src.gdn_ring.len(), st).map_err(|e| e.to_string())?;
-        self.drv.memcpy_dtod_async_at(self.b.ple_hist, src.ple_hist.as_raw(), src.ple_hist.len(), st).map_err(|e| e.to_string())?;
+        let sp = self.sp();
+        self.drv.memcpy_dtod_async_at(sp.gdn_s, src.gdn_s.as_raw(), src.gdn_s.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(sp.gdn_ring, src.gdn_ring.as_raw(), src.gdn_ring.len(), st).map_err(|e| e.to_string())?;
+        self.drv.memcpy_dtod_async_at(sp.ple_hist, src.ple_hist.as_raw(), src.ple_hist.len(), st).map_err(|e| e.to_string())?;
         if let (Some(d), Some(rk), Some(rv)) = (dr, &src.dr_rk, &src.dr_rv) {
             let (dk, dv) = d.ring_ptrs();
             self.drv.memcpy_dtod_async_at(dk, rk.as_raw(), rk.len(), st).map_err(|e| e.to_string())?;
@@ -552,15 +626,16 @@ impl<'d> Qwen4Exec<'d> {
         self.keep.iter().map(|b| b.len()).sum()
     }
 
-    /// 새 시퀀스 시작: GDN 상태·conv 링·PLE 히스토리·라우터 카운터를 0으로 되돌린다(KV는 pos 기반이라 불필요).
+    /// 새 시퀀스 시작(활성 슬롯): GDN 상태·conv 링·PLE 히스토리·라우터 카운터를 0으로 되돌린다(KV는 pos 기반이라 불필요).
     pub fn reset(&self) -> Result<(), String> {
         let b = &self.b;
+        let sp = self.sp();
         let ng = self.gdn_index.iter().flatten().count();
-        zero_fill(self.drv, &self.stream, b.gdn_s, ng * 32 * 16384 * 4)?;
-        zero_fill(self.drv, &self.stream, b.gdn_ring, ng * GDN_RING_SLOTS * WIDE * 4)?;
-        zero_fill(self.drv, &self.stream, b.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
+        zero_fill(self.drv, &self.stream, sp.gdn_s, ng * 32 * 16384 * 4)?;
+        zero_fill(self.drv, &self.stream, sp.gdn_ring, ng * GDN_RING_SLOTS * WIDE * 4)?;
+        zero_fill(self.drv, &self.stream, sp.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
         zero_fill(self.drv, &self.stream, b.counter, 16)?;
-        zero_fill(self.drv, &self.stream, b.rope_delta, 16)?;
+        zero_fill(self.drv, &self.stream, sp.rope_delta, 16)?;
         if let Some(fq) = &self.fq2 {
             zero_fill(self.drv, &self.stream, fq.hc_cnt, 64)?;
         }
@@ -568,11 +643,70 @@ impl<'d> Qwen4Exec<'d> {
         Ok(())
     }
 
+    /// 슬롯 `s`의 시퀀스 상태(GDN S·링, PLE 히스토리, M-RoPE 델타)만 0으로 되돌린다. 다른 슬롯·공유 스크래치는 무접촉.
+    /// KV·QSA 키는 위치 인덱스라 지울 필요가 없다(새 시퀀스는 위치 0부터 덮어쓴다).
+    pub fn reset_slot(&self, s: usize) -> Result<(), String> {
+        let p = self.slot_base.at(&self.slots, s)?;
+        let l = &self.slots;
+        zero_fill(self.drv, &self.stream, p.gdn_s, l.bytes(SlotBuf::GdnS))?;
+        zero_fill(self.drv, &self.stream, p.gdn_ring, l.bytes(SlotBuf::GdnRing))?;
+        zero_fill(self.drv, &self.stream, p.ple_hist, l.bytes(SlotBuf::PleHist))?;
+        zero_fill(self.drv, &self.stream, p.rope_delta, l.bytes(SlotBuf::RopeDelta))
+    }
+
+    /// 활성 슬롯 주소(단일 경로 전용).
+    #[inline]
+    pub(crate) fn sp(&self) -> SlotPtrs {
+        self.sp.get()
+    }
+
+    /// 슬롯 수(`DS_MAX_RUNNING`).
+    pub fn n_slots(&self) -> usize {
+        self.slots.n_slots
+    }
+
+    /// 현재 활성 슬롯(단일 경로 AR·Spec·청크 프리필의 대상).
+    pub fn active_slot(&self) -> usize {
+        self.active_slot.get()
+    }
+
+    /// 단일 경로(AR·검증창·트리·청크 프리필·Prefix 스냅샷)의 대상 슬롯을 바꾼다. 같은 슬롯이면 no-op.
+    /// 상태 주소를 교체하고 캡처 그래프 캐시를 슬롯별 보관소와 맞바꾼다(재캡처 0). 트리 그래프는 폐기(lazy 재캡처).
+    /// 드래프터 컨텍스트는 슬롯별이 아니다 → 호출자가 B=1 복귀 계약(`ctx_pending` 재동기화)을 책임진다.
+    pub fn select_slot(&self, s: usize) -> Result<(), String> {
+        let cur = self.active_slot.get();
+        if s == cur {
+            return Ok(());
+        }
+        let next = self.slot_base.at(&self.slots, s)?;
+        let mut store = self.slot_graphs.borrow_mut();
+        store[cur].ar = self.graph.borrow_mut().take();
+        store[cur].v8 = self.v8.take_graphs();
+        *self.graph.borrow_mut() = store[s].ar.take();
+        self.v8.put_graphs(std::mem::take(&mut store[s].v8));
+        if let Some(t) = self.t16.borrow().as_ref() {
+            t.clear_graphs();
+        }
+        self.sp.set(next);
+        self.active_slot.set(s);
+        Ok(())
+    }
+
+    /// 모든 슬롯 보관 그래프·배치 그래프를 폐기한다(α·탭 등 그래프에 구운 설정 변경 시).
+    pub(crate) fn clear_stored_graphs(&self) {
+        for g in self.slot_graphs.borrow_mut().iter_mut() {
+            *g = SlotGraphs::default();
+        }
+        if let Some(bs) = &self.bst {
+            bs.clear_graphs();
+        }
+    }
+
     /// M-RoPE 디코드 위치 오프셋을 설정한다(텍스트=0, 이미지=mrope_delta; 그래프 무효화 불필요).
     pub fn set_mrope_delta(&self, delta: i32) -> Result<(), String> {
         let bytes = delta.to_le_bytes();
         self.drv
-            .memcpy_h2d_async_at(self.b.rope_delta, &bytes, &self.stream)
+            .memcpy_h2d_async_at(self.sp().rope_delta, &bytes, &self.stream)
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())
     }
@@ -591,6 +725,7 @@ impl<'d> Qwen4Exec<'d> {
             if let Some(t) = self.t16.borrow().as_ref() {
                 t.clear_graphs();
             }
+            self.clear_stored_graphs();
         }
     }
 
@@ -837,8 +972,8 @@ impl<'d> Qwen4Exec<'d> {
         self.gemv_lin(if self.fq2.is_some() { b.blk_in } else { b.xrot }, &g.in_proj_z, b.zbuf)?;
         let (qkv, z, x, qo, zo) = (b.qkv, b.zbuf, b.blk_in, g.in_proj_qkv.out_signs, g.in_proj_z.out_signs);
         let (wa, wb, cw, al, dt, nw) = (g.in_proj_a.ptr, g.in_proj_b.ptr, g.conv1d.ptr, g.a_log.ptr, g.dt_bias.ptr, g.norm.ptr);
-        let ring = b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
-        let s = b.gdn_s + (gi * 32 * 16384 * 4) as u64;
+        let ring = self.sp().gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
+        let s = self.sp().gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (meta, out) = (b.inbuf + OFF_META, b.gated);
         let mut p = kargs![qkv, z, x, qo, zo, wa, wb, cw, al, dt, nw, ring, s, meta, out];
         unsafe { self.lay.launch("qwen4_gdn_step_fused_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
@@ -864,8 +999,9 @@ impl<'d> Qwen4Exec<'d> {
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let kvo = (ai * max_ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * max_ctx * KV_SCALE_BYTES) as u64;
-        let (kq, ks, vq, vs) = (b.kq + kvo, b.ks + so, b.vq + kvo, b.vs + so);
-        let (zero_ptr, rd) = (0u64, b.rope_delta);
+        let sp = self.sp();
+        let (kq, ks, vq, vs) = (sp.kq + kvo, sp.ks + so, sp.vq + kvo, sp.vs + so);
+        let (zero_ptr, rd) = (0u64, sp.rope_delta);
         let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, zero_ptr, rd];
         unsafe { self.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, 1, 1], 256, 0, &self.stream, &mut p)? };
         let (qi, gi_, out) = (b.qbuf, b.gbuf, b.attn_out);
@@ -948,7 +1084,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         let (res, kr, vr, ko, vo) = (self.resp(), b.key_rot, b.val_rot, p.key_proj.out_signs, p.value_proj.out_signs);
         let (nk, nq, nc, cw, hist, meta) =
-            (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, b.ple_hist, b.inbuf + OFF_META);
+            (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, self.sp().ple_hist, b.inbuf + OFF_META);
         let (gs, mode) = (self.v8.ple_gated_ptr(), 0i32);
         let mut a = kargs![res, kr, vr, ko, vo, nk, nq, nc, cw, hist, meta, gs, mode];
         unsafe { self.lay.launch("qwen4_ple_fused_f32", [1, 1, 1], 1024, 0, &self.stream, &mut a) }

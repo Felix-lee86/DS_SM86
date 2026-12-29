@@ -224,7 +224,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let na = ex.attn_index.iter().flatten().count();
         let mut pool: Vec<(u64, usize)> = if ex.cfg.kv_fp16 {
             let bytes = na * ex.cfg.max_ctx * KV_SCALE_BYTES;
-            vec![(ex.b.ks, bytes), (ex.b.vs, bytes)]
+            vec![(ex.sp().ks, bytes), (ex.sp().vs, bytes)]
         } else {
             Vec::new()
         };
@@ -871,8 +871,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             None if !rotated => self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?,
             None => {}
         }
-        let ring = ex.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
-        let sst = ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64;
+        let ring = ex.sp().gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
+        let sst = ex.sp().gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (qkv, cw, meta, cvb, mi) = (b.qkv, g.conv1d.ptr, b.meta, b.cvb, m as i32);
         let mut p = kargs![qkv, ring, cw, meta, cvb, mi];
         unsafe { self.pf.launch("pf_gdn_conv_norm", [m.div_ceil(64) as u32, 32, 1], 256, 0, st, &mut p)? };
@@ -971,7 +971,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let kvm = if ex.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
         let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-        let (kq, ks, vq, vs) = (ex.b.kq + kvo, ex.b.ks + so, ex.b.vq + kvo, ex.b.vs + so);
+        let sp = ex.sp();
+        let (kq, ks, vq, vs) = (sp.kq + kvo, sp.ks + so, sp.vq + kvo, sp.vs + so);
         if self.mrope_on.get() {
             let (mr, zero_rd) = (b.mrope, 0u64);
             let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd];
@@ -995,11 +996,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 b.idx_proj,
                 a.index_q_layernorm.ptr,
                 b.qidx,
-                qs.idxk_ptr() + (ai * QSA_IKC_RING * 128 * 4) as u64,
+                ex.sp().idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
             );
             let mut p = kargs![ip, iqn, meta, qi, ik];
             unsafe { self.qk.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, st, &mut p)? };
-            let (ikn, bk) = (a.index_k_layernorm.ptr, qs.blkk_ptr() + (ai * qs.stride() * 128 * 2) as u64);
+            let (ikn, bk) = (a.index_k_layernorm.ptr, ex.sp().blkk + (ai * qs.stride() * 128 * 2) as u64);
             let mut p = kargs![ik, ikn, meta, bk];
             unsafe { self.qk.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, st, &mut p)? };
             if pos0 + m > QSA_DENSE_MAX {
@@ -1221,7 +1222,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
         }
         let (ko, vo) = (p.key_proj.out_signs, p.value_proj.out_signs);
-        let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.b.ple_hist);
+        let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.sp().ple_hist);
         let nsb = m.div_ceil(PLE_SUB);
         let meta_base = b.meta + (4 * (2 + self.m.div_ceil(QSA_QB) + 1)) as u64;
         for sb in 0..nsb {
@@ -1352,7 +1353,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     /// 디버그: 층 `l`(GDN)의 상태 S [32][16384].
     pub fn read_gdn_state(&self, l: usize) -> Result<Vec<f32>, String> {
         let gi = self.ex.gdn_index[l].ok_or("GDN 층 아님")?;
-        self.ex.read_f32(self.ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64, 32 * 16384)
+        self.ex.read_f32(self.ex.sp().gdn_s + (gi * 32 * 16384 * 4) as u64, 32 * 16384)
     }
 
     /// 디버그: 중간 버퍼 `[rows][행 길이]`(이름은 `Qwen4Exec::read_buf8`와 같다).
@@ -1489,6 +1490,25 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         })
     }
 
+    /// C4 스케줄러용 bounded 프리필 1스텝(Basalt #4753): 슬롯 `slot`을 활성화하고 `tokens[start_pos..end]`만 처리한다
+    /// (`end = min(len, start_pos + max_chunk_tokens)`). 활성 디코드가 있으면 호출자가 128~256, 유휴면 큰 값을 준다.
+    /// `start_pos == 0`이면 그 슬롯을 리셋한다. 위치는 선형 전진이라 쪼개 호출해도 상태가 이어진다(Prefix 재개와 같은 경로).
+    /// head(lm_head·argmax)는 `run_head && end == len`일 때만 실행한다. 드래프터 탭은 기록하지 않는다(멀티 슬롯 계약).
+    pub fn prefill_step(
+        &self,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        max_chunk_tokens: usize,
+        run_head: bool,
+    ) -> Result<PrefillStep, String> {
+        let (next_pos, last) = prefill_step_bounds(tokens.len(), start_pos, max_chunk_tokens)?;
+        self.ex.select_slot(slot)?;
+        let head = run_head && last;
+        let out = self.prefill_from(&tokens[..next_pos], start_pos, None, false, head)?;
+        Ok(PrefillStep { next_pos, done: last, out })
+    }
+
     /// `start_pos == 0`이면 `reset()`, `> 0`이면 기존 상태(Prefix 복원 직후)에서 `start_pos..`만 청크 프리필한다.
     /// `run_head == false`면 마지막 토큰 head(lm_head)를 생략하고 상태만 `tokens.len()`까지 전진시킨다(체크포인트 저장용).
     pub fn prefill_from(
@@ -1601,6 +1621,29 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
         Ok(PrefillOut { next, last_logits, seconds: t0.elapsed().as_secs_f64(), windows: nch })
     }
+}
+
+/// [`ChunkPrefill::prefill_step`] 결과.
+#[derive(Debug)]
+pub struct PrefillStep {
+    /// 다음 호출의 `start_pos`(= 이번에 처리한 끝 위치).
+    pub next_pos: usize,
+    /// 프롬프트 끝까지 처리했는가.
+    pub done: bool,
+    /// head를 돌린 마지막 스텝이면 `next`가 첫 생성 토큰(그 외 0).
+    pub out: PrefillOut,
+}
+
+/// bounded 프리필 1스텝의 끝 위치와 마지막 여부(`max_chunk_tokens == 0`·범위 밖이면 오류).
+pub fn prefill_step_bounds(len: usize, start_pos: usize, max_chunk_tokens: usize) -> Result<(usize, bool), String> {
+    if max_chunk_tokens == 0 {
+        return Err("max_chunk_tokens는 1 이상이어야 한다".into());
+    }
+    if start_pos >= len {
+        return Err(format!("프리필 시작 위치 {start_pos} ≥ 프롬프트 길이 {len}"));
+    }
+    let end = len.min(start_pos.saturating_add(max_chunk_tokens));
+    Ok((end, end == len))
 }
 
 /// 핀드 버퍼 포인터(호스트 입력 생산 스레드로 넘기는 용도). 소비(H2D)와 생산은 링 슬롯 수명 규약으로 겹치지 않는다.
@@ -1733,6 +1776,27 @@ mod tests {
         for c in ["t4", "t5", "t6"] {
             assert_eq!(tier_frac(c), 0.5);
         }
+    }
+
+    #[test]
+    fn prefill_step_bounds_split_prompt_into_bounded_chunks() {
+        // 활성 디코드가 있을 때 256 토큰씩 쪼개면 위치가 겹침·누락 없이 끝까지 전진한다.
+        let (len, cap) = (1000usize, 256usize);
+        let (mut pos, mut steps) = (0usize, Vec::new());
+        loop {
+            let (end, last) = prefill_step_bounds(len, pos, cap).unwrap();
+            assert!(end > pos && end - pos <= cap);
+            steps.push((pos, end));
+            pos = end;
+            if last {
+                break;
+            }
+        }
+        assert_eq!(steps, vec![(0, 256), (256, 512), (512, 768), (768, 1000)]);
+        // 유휴 시 큰 청크 한 번.
+        assert_eq!(prefill_step_bounds(len, 0, usize::MAX).unwrap(), (1000, true));
+        assert!(prefill_step_bounds(len, 1000, 256).is_err());
+        assert!(prefill_step_bounds(len, 0, 0).is_err());
     }
 
     #[test]

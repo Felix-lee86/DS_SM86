@@ -36,6 +36,7 @@ use ds_cuda::qwen4_vision::{
 use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
+use super::slots;
 
 /// 기본 512K 컨텍스트(INT8 KV + DFlash2 + 116 MiB O(1) GPU Prefix 캐시, 피크 VRAM ~22,493 MiB ≤ 23,000 MiB).
 pub const QWEN4_DEFAULT_CTX: usize = 524_288;
@@ -152,6 +153,8 @@ pub struct Qwen4RuntimeInfo {
     pub prefix_cache: bool,
     pub vram_weights_bytes: u64,
     pub cublas: bool,
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`, 기본 1). `ctx`는 슬롯당 컨텍스트.
+    pub max_running: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +297,8 @@ pub struct Qwen4GpuRuntime {
     tree_edge_scale: f32,
     prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`).
+    max_running: usize,
 }
 
 // SAFETY: 런타임은 `InferenceEngine`의 단일 소유자이며 서버에서는 뮤텍스로 직렬화된다.
@@ -336,13 +341,33 @@ impl Qwen4GpuRuntime {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0);
-        let ctx = match ctx_env {
-            Some(v) => v,
-            None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776),
-                weights.stats.resident_bytes + weights.stats.extra_bytes, ctx_request, kv_fp16),
-            None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
-        };
-        if ctx_env.is_none() {
+        let max_running = slots::parse_max_running(std::env::var("DS_MAX_RUNNING").ok().as_deref())?;
+        let slot_ctx_env = slots::parse_slot_ctx(std::env::var("DS_SLOT_CTX").ok().as_deref())?;
+        if max_running == 1 && slot_ctx_env.is_some() {
+            eprintln!("[qwen4] DS_SLOT_CTX는 DS_MAX_RUNNING>1에서만 쓴다 — 단일 모드는 기존 ctx 결정(DS_QWEN4_CTX/자동) 유지");
+        }
+        let weights_total = weights.stats.resident_bytes + weights.stats.extra_bytes;
+        let plan = slots::plan_qwen4_ctx(
+            max_running,
+            slot_ctx_env,
+            || match ctx_env {
+                Some(v) => v,
+                None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776), weights_total, ctx_request, kv_fp16),
+                None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
+            },
+            || {
+                let free = free_mib.unwrap_or(11776);
+                slots::auto_slot_ctx(free, weights_total, fitq2_reserve_mib(free, kv_fp16), max_running, ctx_request, kv_fp16)
+            },
+        )?;
+        let ctx = plan.slot_ctx;
+        if max_running > 1 {
+            eprintln!(
+                "[qwen4-c4] 동시성 {max_running}슬롯 × slot_ctx {ctx} ({}), kv={}",
+                if slot_ctx_env.is_some() { "DS_SLOT_CTX" } else { "VRAM 자동" },
+                if kv_fp16 { "fp16" } else { "int8" }
+            );
+        } else if ctx_env.is_none() {
             if let Some(f) = free_mib {
                 eprintln!(
                     "[qwen4-vram] 가용 VRAM {f} MiB, kv={} → 자동 ctx={ctx} (DS_QWEN4_CTX로 직접 지정 가능)",
@@ -371,7 +396,8 @@ impl Qwen4GpuRuntime {
             dn_nw: 2,
         };
         let exec: &'static Qwen4Exec<'static> = Box::leak(Box::new(
-            Qwen4Exec::new(drv, weights, cfg).map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
+            Qwen4Exec::new_slots(drv, weights, cfg, max_running)
+                .map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
         ));
 
         let spec_env = std::env::var("DS_SPEC_DECODE").ok();
@@ -523,6 +549,7 @@ impl Qwen4GpuRuntime {
             tree_edge_scale,
             prefix_cache,
             req: None,
+            max_running,
         };
         if let Some(pack) = &weights.fitq2_pack {
             warm_host_tables(pack);
@@ -550,7 +577,23 @@ impl Qwen4GpuRuntime {
             prefix_cache: self.prefix_cache.is_some(),
             vram_weights_bytes: self.weights_bytes(),
             cublas: self.chunk.is_some_and(|c| c.has_cublas()),
+            max_running: self.max_running,
         }
+    }
+
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`).
+    pub fn max_running(&self) -> usize {
+        self.max_running
+    }
+
+    /// GPU 실행기(Phase 1-B 스케줄러: `select_slot`·`reset_slot`·`step_batch_ar`).
+    pub fn exec(&self) -> &'static Qwen4Exec<'static> {
+        self.exec
+    }
+
+    /// 청크 프리필(Phase 1-B 스케줄러: `prefill_step`).
+    pub fn chunk_prefill(&self) -> Option<&'static ChunkPrefill<'static, 'static>> {
+        self.chunk
     }
 
     pub fn ctx(&self) -> usize {
@@ -1859,20 +1902,25 @@ fn warm_fits(available: u64, bytes: u64) -> bool {
 // 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
 fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
     let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 64 + 64);
-    let reserve = if !fp16 && free_mib >= 21_500 {
-        3_200
-    } else if !fp16 && free_mib < 13_000 {
-        // M=512에서 드래프터·그래프 포함 실측 약 1,320 MiB에 여유 30 MiB를 둔다.
-        1_350
-    } else {
-        2_400
-    };
+    let reserve = fitq2_reserve_mib(free_mib, fp16);
     let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
     let cap = [1048576, 524288, 393216, 262144, 131072, 65536, 32768, 16384]
         .into_iter()
         .find(|&n| n <= capacity)
         .unwrap_or(8192);
     requested.min(cap as usize).max(1)
+}
+
+/// 드래프터·청크 스크래치·GDN·CUDA 컨텍스트·그래프 공유 예약(MiB). 단일(`fitq2_ctx`)·다중 슬롯 산정 공용.
+fn fitq2_reserve_mib(free_mib: u64, fp16: bool) -> u64 {
+    if !fp16 && free_mib >= 21_500 {
+        3_200
+    } else if !fp16 && free_mib < 13_000 {
+        // M=512에서 드래프터·그래프 포함 실측 약 1,320 MiB에 여유 30 MiB를 둔다.
+        1_350
+    } else {
+        2_400
+    }
 }
 
 /// 가용 VRAM(`free_mib`)과 KV dtype에 따른 Qwen4 자동 컨텍스트 결정(`DS_QWEN4_CTX` 미지정 시).
@@ -1929,6 +1977,24 @@ mod auto_ctx_tests {
         assert_eq!(fitq2_ctx(23_847, 16_521_128_704, 524_288, false), 393_216);
         assert_eq!(fitq2_ctx(23_847, limit, 524_288, false), 393_216);
         assert_eq!(fitq2_ctx(23_847, limit + 1, 524_288, false), 262_144);
+    }
+
+    #[test]
+    fn multi_slot_reserve_tiers_match_single_slot() {
+        // 다중 슬롯 자동 산정은 단일 경로와 같은 공유 예약을 쓴다(24GB 3,200 / 16GB 2,400 / 12GB 1,350 MiB).
+        assert_eq!(fitq2_reserve_mib(23_847, false), 3_200);
+        assert_eq!(fitq2_reserve_mib(16_384, false), 2_400);
+        assert_eq!(fitq2_reserve_mib(11_776, false), 1_350);
+        assert_eq!(fitq2_reserve_mib(23_847, true), 2_400);
+        let w375 = 16_521_128_704u64;
+        let w175 = 7_540u64 << 20;
+        for (free, w, want) in [(23_847u64, w375, 65_536usize), (23_847, w175, 262_144), (16_384, w175, 131_072), (11_776, w175, 32_768)] {
+            let got = slots::auto_slot_ctx(free, w, fitq2_reserve_mib(free, false), 4, 1_048_576, false).unwrap();
+            assert_eq!(got, want, "free={free}");
+        }
+        // max_running=1 비회귀: 단일 경로 결과는 그대로(24GB 384K / 12GB 256K).
+        assert_eq!(slots::plan_qwen4_ctx(1, None, || fitq2_ctx(23_847, w375, 524_288, false), || unreachable!()).unwrap().slot_ctx, 393_216);
+        assert_eq!(slots::plan_qwen4_ctx(1, None, || fitq2_ctx(11_776, w175, 524_288, false), || unreachable!()).unwrap().slot_ctx, 262_144);
     }
 
     #[test]
