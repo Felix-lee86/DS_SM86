@@ -42,6 +42,7 @@ pub mod hy41_fast_cache;
 pub mod low_vram;
 pub mod gpu_profile;
 pub mod gpu_worker;
+mod host_pool;
 pub mod kv_ref;
 pub mod muse_gpu_exec;
 pub mod ops_ref;

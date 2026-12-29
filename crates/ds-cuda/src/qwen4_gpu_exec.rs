@@ -252,6 +252,8 @@ pub struct Qwen4Exec<'d> {
     pub(crate) qsa: Option<crate::qwen4_qsa::QsaState<'d>>,
     /// 호스트 입력(임베딩·PLE) 준비에 쓴 누적 시간(초).
     pub host_prep_s: Cell<f64>,
+    /// 디코드 입력 행(임베딩·PLE) 병렬 조회용 고정 스레드풀(콜드 PLE 폴트 지연을 큐 깊이만큼 겹친다).
+    pub(crate) host_pool: crate::host_pool::HostPool,
 }
 
 /// O(1) GPU Prefix 스냅샷 버퍼(방안 ③: GDN S 60M + GDN ring 15M + PLE hist 1M + 선택 드래프터 링 40M = 116 MiB).
@@ -490,6 +492,7 @@ impl<'d> Qwen4Exec<'d> {
             smp,
             qsa,
             host_prep_s: Cell::new(0.0),
+            host_pool: crate::host_pool::HostPool::new(crate::host_pool::decode_queue_depth() - 1),
         };
         ex.reset()?;
         Ok(ex)
@@ -600,6 +603,75 @@ impl<'d> Qwen4Exec<'d> {
         ple_dst: &mut [f32; PLE_DIM],
     ) -> Result<(), String> {
         token_inputs_into(&self.w.host, &self.ple_hash, self.ple_rows_per_shard, tokens, pos, emb_dst, ple_dst)
+    }
+
+    /// 토큰 `tokens[pos..pos+m]`의 임베딩·PLE n-gram 입력을 고정 풀로 **행 단위 병렬** 조회해 `buf`에 LE f32로 쓴다.
+    /// 토큰 i의 임베딩은 `buf[i·D·4..]`, PLE는 `buf[ple_off + i·PLE_DIM·4..]`. 값은 직렬 조회와 비트 동일하다
+    /// (같은 행 디코드를 같은 위치에 쓸 뿐이며 순서만 다르다). 콜드 PLE에서는 메이저 폴트가 큐 깊이만큼 겹친다.
+    pub(crate) fn fill_host_rows(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        m: usize,
+        buf: &mut [u8],
+        ple_off: usize,
+    ) -> Result<(), String> {
+        #[derive(Clone, Copy)]
+        enum Row {
+            Emb(usize),
+            Ple(usize, usize),
+        }
+        let host = &self.w.host;
+        let rps = self.ple_rows_per_shard;
+        if m > 8 || m * D * 4 > ple_off || ple_off > buf.len().saturating_sub(m * PLE_DIM * 4) {
+            return Err("호스트 입력 버퍼 범위 오류".into());
+        }
+        // 1) 직렬: 해시로 행 목록과 겹치지 않는 목적지 구간을 정한다(디스크 접근 없음).
+        let mut rows: Vec<(Row, usize, usize)> = Vec::with_capacity(m * 17);
+        for i in 0..m {
+            rows.push((Row::Emb(tokens[pos + i] as usize), i * D * 4, D));
+            let mut col = 0usize;
+            for r in qwen4_ple_rows(&self.ple_hash, tokens, pos + i) {
+                let (shard, lo) = (r / rps, r % rps);
+                let d = host.ple_shard_cols(shard).ok_or_else(|| format!("PLE 호스트 샤드 shard_{shard} 없음"))?;
+                if d > D || d > PLE_DIM - col {
+                    return Err(format!("PLE 행 너비 오류 {d}"));
+                }
+                rows.push((Row::Ple(shard, lo), ple_off + (i * PLE_DIM + col) * 4, d));
+                col += d;
+            }
+            if col != PLE_DIM {
+                return Err(format!("입력 PLE 길이 오류 {col} != {PLE_DIM}"));
+            }
+        }
+        // 2) 병렬: 참여 스레드 수(큐 깊이)로 행을 스트라이드 분배한다.
+        let base = buf.as_mut_ptr() as usize;
+        let groups = (self.host_pool.workers() + 1).min(rows.len()).max(1);
+        let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let task = |g: usize| {
+            let mut tmp = [0f32; D];
+            for &(row, off, cols) in rows.iter().skip(g).step_by(groups) {
+                let r = match row {
+                    Row::Emb(t) => host.embed_into(t, &mut tmp),
+                    Row::Ple(shard, lo) => host.ple_shard_into(shard, lo, &mut tmp).map(|_| ()),
+                };
+                match r {
+                    // SAFETY: 행마다 [off, off+cols·4) 구간이 서로 겹치지 않고(행 목록 구성) buf 범위 안이며(위 검사),
+                    // buf는 `run`이 반환할 때까지 살아 있다.
+                    Ok(()) => copy_f32_le(&tmp[..cols], unsafe {
+                        std::slice::from_raw_parts_mut((base + off) as *mut u8, cols * 4)
+                    }),
+                    Err(e) => {
+                        err.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                    }
+                }
+            }
+        };
+        self.host_pool.run(groups, &task)?;
+        match err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// 토큰 1개의 입력을 핀드 버퍼(링)에 쓰고 디바이스 `inbuf`로 비동기 복사한다.

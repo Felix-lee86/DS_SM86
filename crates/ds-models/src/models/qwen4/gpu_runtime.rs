@@ -524,6 +524,9 @@ impl Qwen4GpuRuntime {
             prefix_cache,
             req: None,
         };
+        if let Some(pack) = &weights.fitq2_pack {
+            warm_host_tables(pack);
+        }
         Ok(rt)
     }
 
@@ -946,6 +949,11 @@ impl Qwen4GpuRuntime {
                 .map_err(|e| format!("Qwen4 청크 프리필 실패: {e}"))?
         };
         let prefill_s = t0.elapsed().as_secs_f64();
+        if self.spec_log {
+            let host_ms = self.exec.host_prep_s.replace(0.0) * 1e3
+                + self.chunk.map_or(0.0, |c| c.host_s.replace(0.0) * 1e3);
+            eprintln!("[qwen4-prefill] host_prep_ms={host_ms:.3}");
+        }
         self.init_req_state(prompt.to_vec(), out, last_win_rows, pen, sampling, sampler)?;
         Ok((prefill_s, cached_toks))
     }
@@ -1728,13 +1736,20 @@ impl Qwen4GpuRuntime {
     pub fn end_request(&mut self) {
         if self.spec_log {
             if let Some(st) = &self.req {
+                // 명시적인 검증 모드에서만 생성 ID를 남긴다. 프롬프트와 다음 미확정 root는 제외한다.
+                if env_flag("DS_QWEN4_LOG_TOKEN_IDS") {
+                    let start = st.committed.saturating_sub(st.log_tokens as usize);
+                    if let Some(ids) = st.seq.get(start..st.committed) {
+                        eprintln!("[qwen4-ids] {ids:?}");
+                    }
+                }
                 let avg = if st.log_spec_rounds > 0 {
                     st.log_acc as f64 / st.log_spec_rounds as f64
                 } else {
                     0.0
                 };
                 eprintln!(
-                    "[qwen4-spec] tokens={} rounds={} spec={} ar={} acc={} prop={} avg_acc={:.3} committed={}",
+                    "[qwen4-spec] tokens={} rounds={} spec={} ar={} acc={} prop={} avg_acc={:.3} committed={} host_prep_ms={:.3}",
                     st.log_tokens,
                     st.log_rounds,
                     st.log_spec_rounds,
@@ -1742,7 +1757,8 @@ impl Qwen4GpuRuntime {
                     st.log_acc,
                     st.log_prop,
                     avg,
-                    st.committed
+                    st.committed,
+                    self.exec.host_prep_s.replace(0.0) * 1e3
                 );
             }
         }
@@ -1805,6 +1821,40 @@ fn sparse_from_topk(
     filtered_probs_sparse(&row.cands, cfg, total)
 }
 
+// 가중치가 이미 소유한 요청용 mmap과 선택 샤드만 공유한다. GPU 포인터는 전달하지 않는다.
+fn warm_host_tables(pack: &std::sync::Arc<ds_core::fitq2_pack::Fitq2Pack>) {
+    if !cfg!(target_os = "linux") || std::env::var("DS_QWEN4_PLE_WARM").as_deref() == Ok("0") {
+        return;
+    }
+    let pack = pack.clone();
+    let run = move || {
+        let start = Instant::now();
+        let mf = pack.manifest();
+        let mut ids: Vec<_> = mf.tensors.values()
+            .filter(|t| matches!(t.role.as_str(), "embedding" | "table"))
+            .map(|t| t.shard).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let bytes: u64 = ids.iter().map(|&i| mf.shards[i].bytes).sum();
+        let available = ds_core::fitq2_pack::meminfo_bytes("MemAvailable").unwrap_or(0);
+        if !warm_fits(available, bytes) {
+            eprintln!("[qwen4-ple] 워밍 생략 가용={available} B 대상={bytes} B");
+            return;
+        }
+        let loaded = pack.warm_host_shards(&ids);
+        let status = if loaded == bytes { "완료" } else { "일부 적재" };
+        eprintln!("[qwen4-ple] 워밍 {status} {:.3}s {loaded}/{bytes} B 샤드={}", start.elapsed().as_secs_f64(), ids.len());
+    };
+    if let Err(e) = std::thread::Builder::new().name("q4-ple-warm".into()).spawn(run) {
+        eprintln!("[qwen4-ple] 워밍 스레드 생성 실패 {e}");
+    }
+}
+
+fn warm_fits(available: u64, bytes: u64) -> bool {
+    // 워밍은 선택 사항이다. 다른 요청·프로세스용으로 최소 4 GiB를 남긴다.
+    available.saturating_sub(bytes) >= 4 << 30
+}
+
 // 10개 전역 어텐션층의 K/V, 2×16 FP16 스케일, QSA 4토큰당 128 FP16 블록 키.
 // 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
 fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
@@ -1818,7 +1868,7 @@ fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize
         2_400
     };
     let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
-    let cap = [1048576, 524288, 262144, 131072, 65536, 32768, 16384]
+    let cap = [1048576, 524288, 393216, 262144, 131072, 65536, 32768, 16384]
         .into_iter()
         .find(|&n| n <= capacity)
         .unwrap_or(8192);
@@ -1864,6 +1914,22 @@ pub fn qwen4_ctx_from(requested_max_context: usize) -> usize {
 #[cfg(test)]
 mod auto_ctx_tests {
     use super::*;
+
+    #[test]
+    fn warm_guard() {
+        assert!(!warm_fits(0, 39 << 30));
+        assert!(!warm_fits((43 << 30) - 1, 39 << 30));
+        assert!(warm_fits(43 << 30, 39 << 30));
+    }
+
+    #[test]
+    fn fitq2_24gb_auto_ctx() {
+        // 384K INT8 KV + 스케일 + QSA = 4320 MiB.
+        let limit = (23_847 - 3_200 - 4_320) << 20;
+        assert_eq!(fitq2_ctx(23_847, 16_521_128_704, 524_288, false), 393_216);
+        assert_eq!(fitq2_ctx(23_847, limit, 524_288, false), 393_216);
+        assert_eq!(fitq2_ctx(23_847, limit + 1, 524_288, false), 262_144);
+    }
 
     #[test]
     fn fitq2_12gb_auto_ctx() {

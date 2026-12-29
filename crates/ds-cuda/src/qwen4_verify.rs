@@ -108,6 +108,8 @@ pub(crate) struct VerifyState<'d> {
     skip_head: Cell<bool>,
     /// true면 `head_m`이 argmax 2커널(7.95 MB 스캔)을 생략한다(T>0 샘플링 라운드 전용).
     skip_argmax: Cell<bool>,
+    /// true면(AR M=1 그래프 캡처 중) GDN rec가 상태 S를 제자리 전진시킨다 → 별도 replay 패스 제거(H5, 비트 동일).
+    ar_commit: Cell<bool>,
     n_gdn: usize,
 }
 
@@ -190,6 +192,7 @@ impl<'d> VerifyState<'d> {
             taps_on: Cell::new(false),
             skip_head: Cell::new(false),
             skip_argmax: Cell::new(false),
+            ar_commit: Cell::new(false),
             n_gdn,
         })
     }
@@ -442,20 +445,20 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { self.lay.launch("qwen4_gdn_verify_prep_f32", [32, 1, 1], 256, 0, &self.stream, &mut p)? };
         }
         {
+            // AR M=1(그래프 캡처 중): 같은 산술로 S를 제자리 전진 → 별도 replay 패스 제거(H5, replay(k=1)와 비트 동일).
+            let rec = if self.v8.ar_commit.get() && m == 1 { "qwen4_gdn_ar_rec_commit_f32" } else { "qwen4_gdn_verify_rec_f32" };
             let mut p = kargs![sst, q_tmp, cache, so_buf, mi];
-            unsafe { self.lay.launch("qwen4_gdn_verify_rec_f32", [32, 8, 1], 32, 0, &self.stream, &mut p)? };
+            unsafe { self.lay.launch(rec, [32, 8, 1], 32, 0, &self.stream, &mut p)? };
         }
         if self.fq2.is_some() {
-            let mut p = kargs![so_buf, z_tmp, nw, grot];
-            unsafe { self.fq2.as_ref().unwrap().pf.launch("pf_gdn_gate", [32, m as u32, 1], 128, 0, &self.stream, &mut p)? };
+            // 게이트(RMSNorm×sigmoid) + out_proj 입력 H128+A8 1커널(H2): FP32 gated 왕복·양자화 런치 제거, 비트 동일.
+            self.batch(&self.stream, m).gdn_gate_dense(so_buf, z_tmp, nw, &g.out_proj, v.mixer_rot)?;
         } else {
-            {
-                let out_sign = g.out_proj.sign_in;
-                let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
-                unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
-            }
+            let out_sign = g.out_proj.sign_in;
+            let mut p = kargs![so_buf, z_tmp, nw, out_sign, grot];
+            unsafe { self.lay.launch("qwen4_gdn_gate_rot_f32", [2, m as u32, 1], 256, 0, &self.stream, &mut p)? };
+            self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
         }
-        self.gemv_lin_m(v.gated_rot, &g.out_proj, v.mixer_rot, m)?;
         Ok(g.out_proj.out_signs)
     }
 
@@ -752,15 +755,8 @@ impl<'d> Qwen4Exec<'d> {
         {
             let mut ps = vs.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
-            let mut emb = [0f32; D];
-            let mut ple = [0f32; PLE_DIM];
-            for i in 0..m {
-                self.token_inputs_into(tokens, pos + i, &mut emb, &mut ple)?;
-                let eo = i * D * 4;
-                crate::qwen4_gpu_exec::copy_f32_le(&emb, &mut buf[eo..eo + D * 4]);
-                let po = OFF8_PLE as usize + i * PLE_DIM * 4;
-                crate::qwen4_gpu_exec::copy_f32_le(&ple, &mut buf[po..po + PLE_DIM * 4]);
-            }
+            // 임베딩 1 + PLE 16행/토큰을 고정 풀로 병렬 조회(콜드 PLE 메이저 폴트를 큐 깊이만큼 겹침, 값은 직렬과 비트 동일).
+            self.fill_host_rows(tokens, pos, m, buf, OFF8_PLE as usize)?;
             if m < MM {
                 buf[m * D * 4..MM * D * 4].fill(0);
                 let po0 = OFF8_PLE as usize + m * PLE_DIM * 4;
@@ -847,7 +843,15 @@ impl<'d> Qwen4Exec<'d> {
         if self.graph.borrow().is_none() {
             self.synchronize()?;
             self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
-            let r = self.enqueue_m(1, None).and_then(|()| self.commit_window_all());
+            // AR은 토큰을 항상 수락하므로 GDN rec가 S를 제자리 전진시킨다(H5: replay(k=1)와 비트 동일, 60 MiB 재읽기 제거).
+            let r = if self.fq2.is_some() {
+                self.v8.ar_commit.set(true);
+                let result = self.enqueue_m(1, None);
+                self.v8.ar_commit.set(false);
+                result
+            } else {
+                self.enqueue_m(1, None).and_then(|()| self.commit_window_all())
+            };
             let g = self.stream.end_capture().map_err(s)?;
             r?;
             let exec = g.instantiate(0).map_err(s)?;

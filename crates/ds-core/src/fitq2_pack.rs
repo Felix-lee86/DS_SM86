@@ -2352,33 +2352,71 @@ impl Fitq2Pack {
     pub fn populate_read(&self) -> u64 {
         #[cfg(target_os = "linux")]
         {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let mut shards: Vec<_> = self.shards.iter().flatten().collect();
-            shards.sort_by_key(|s| std::cmp::Reverse(s.mmap.len()));
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = (0..shards.len().min(4))
-                    .map(|_| {
-                        sc.spawn(|| {
-                            let mut done = 0u64;
-                            while let Some(s) = shards.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                let _ = s.mmap.advise(memmap2::Advice::Sequential);
-                                if s.mmap.advise(memmap2::Advice::PopulateRead).is_ok() {
-                                    done += s.mmap.len() as u64;
-                                }
-                                let _ = s.mmap.advise(memmap2::Advice::Random);
-                            }
-                            done
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+            let shards = self.shards.iter().flatten().collect();
+            Self::populate_parallel(shards, |s| {
+                let _ = s.mmap.advise(memmap2::Advice::Sequential);
+                let ok = s.mmap.advise(memmap2::Advice::PopulateRead).is_ok();
+                let _ = s.mmap.advise(memmap2::Advice::Random);
+                ok
             })
         }
         #[cfg(not(target_os = "linux"))]
+        { 0 }
+    }
+
+    /// 요청 매핑은 MADV_RANDOM을 유지한다. 파일을 앞에서부터 읽은 뒤 원본 매핑에
+    /// PTE를 채운다. 반환값은 PopulateRead가 성공한 샤드 바이트 합(상주 보장량은 아님).
+    pub fn warm_host_shards(&self, indices: &[usize]) -> u64 {
+        #[cfg(target_os = "linux")]
         {
-            0
+            use std::io::Read;
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            let shards: Vec<_> = self.shards.iter().enumerate()
+                .filter(|(i, _)| indices.contains(i))
+                .filter_map(|(_, shard)| shard.as_ref()).collect();
+            // 큰 선읽기 중 회수된 앞 샤드가 남지 않도록 먼저 파일 캐시를 채운다.
+            // 별도 핸들의 선읽기만 끄고 연속 4페이지씩 요청해 큰 연속 메모리 할당을 피한다.
+            Self::populate_parallel(shards.clone(), |s| {
+                let Ok(mut file) = File::open(self.dir.join(&s.meta.file)) else { return false };
+                // SAFETY: 유효한 별도 fd. Linux POSIX_FADV_RANDOM=1. 조언 실패도 정확성에는 영향이 없다.
+                unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 1) };
+                let mut buf = [0u8; 16 << 10];
+                for off in (0..s.mmap.len()).step_by(buf.len()) {
+                    let len = buf.len().min(s.mmap.len() - off);
+                    if file.read_exact(&mut buf[..len]).is_err() { return false; }
+                }
+                true
+            });
+            // 파일 읽기가 모두 끝난 시점에서 원본 PTE를 설치한다. 그 사이 회수된 페이지도
+            // 여기서 요청용 mmap으로 직접 읽으므로 별도 매핑이나 상주 고정(mlock)이 필요 없다.
+            Self::populate_parallel(shards, |s| s.mmap.advise(memmap2::Advice::PopulateRead).is_ok())
         }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = indices; 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn populate_parallel(mut shards: Vec<&Fitq2Shard>, fill: impl Fn(&Fitq2Shard) -> bool + Sync) -> u64 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        shards.sort_by_key(|s| std::cmp::Reverse(s.mmap.len()));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..shards.len().min(4))
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut done = 0;
+                        while let Some(s) = shards.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if fill(s) { done += s.mmap.len() as u64; }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+        })
     }
 
     /// 오픈된 샤드 파일 총 바이트(`populate_read` 대상 = 전량 RAM 상주 시 필요한 페이지캐시).
@@ -2445,6 +2483,31 @@ impl Fitq2Pack {
 
     /// mmap 뷰를 반환한다. packed F16 행 스케일은 커널 ABI에 맞춰 FP32로 한 번만 확장한다.
     pub fn part_bytes(&self, tensor: &str, part: &str) -> Result<&[u8]> {
+        let (_, shard, entry, s, e) = self.locate(tensor, part)?;
+        let bytes = &shard.mmap[s..e];
+        if part == "s_row" && entry.dtype == "F16" {
+            let rows = entry.rows.get_or_init(|| bytes.chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect());
+            // FP32 저장소의 수명은 이 샤드와 동일하다.
+            return Ok(unsafe { std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * 4) });
+        }
+        Ok(bytes)
+    }
+
+    /// 파트의 `(샤드 인덱스, 시작, 끝)` 절대 바이트 위치(mmap 범위 검증 완료).
+    /// 핫패스는 이 위치를 미리 캐시해 [`Self::shard_bytes`]로 자르면 텐서·파트·헤더 이름 조회 3회를 건너뛴다.
+    /// F16 `s_row`의 FP32 확장 뷰는 대상이 아니다(원본 바이트 위치만 돌려준다).
+    pub fn part_span(&self, tensor: &str, part: &str) -> Result<(usize, usize, usize)> {
+        let (i, _, _, s, e) = self.locate(tensor, part)?;
+        Ok((i, s, e))
+    }
+
+    /// 열린 샤드의 전체 mmap 바이트(미로드·범위 밖이면 `None`).
+    pub fn shard_bytes(&self, idx: usize) -> Option<&[u8]> {
+        self.shards.get(idx)?.as_ref().map(|s| &s.mmap[..])
+    }
+
+    fn locate(&self, tensor: &str, part: &str) -> Result<(usize, &Fitq2Shard, &SafetensorEntry, usize, usize)> {
         let rec = self
             .manifest
             .tensors
@@ -2489,15 +2552,10 @@ impl Fitq2Pack {
             .ok_or_else(|| invalid("파트 종료 오프셋 오버플로"))?;
         let s = usize::try_from(start).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
         let e = usize::try_from(end).map_err(|_| invalid("파트 오프셋 usize 변환 실패"))?;
-        let bytes = shard.mmap.get(s..e)
-            .ok_or_else(|| invalid("파트 바이트 범위가 mmap 범위를 벗어남"))?;
-        if part == "s_row" && entry.dtype == "F16" {
-            let rows = entry.rows.get_or_init(|| bytes.chunks_exact(2)
-                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect());
-            // FP32 저장소의 수명은 이 샤드와 동일하다.
-            return Ok(unsafe { std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * 4) });
+        if shard.mmap.get(s..e).is_none() {
+            return Err(invalid("파트 바이트 범위가 mmap 범위를 벗어남"));
         }
-        Ok(bytes)
+        Ok((rec.shard, shard, entry, s, e))
     }
 }
 
@@ -3347,6 +3405,8 @@ mod tests {
         std::fs::write(&shard1_file, &saved).unwrap();
         let pack_all = Fitq2Pack::open_selected(&dir, &[1, 0, 1]).unwrap();
         assert_eq!(pack_all.opened_shards(), vec![0, 1]);
+        assert_eq!(pack_all.warm_host_shards(&[]), 0);
+        assert_eq!(pack.warm_host_shards(&[1, 999]), 0);
         assert_eq!(
             pack_all
                 .part_bytes("model.embed_tokens.weight", "data")

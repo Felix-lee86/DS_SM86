@@ -1272,10 +1272,12 @@ qwen4_gdn_verify_prep_f32(const float* __restrict__ qkv_rot, const float* __rest
   }
 }
 
-// 2단계(rec): V-차원 128을 8분할(grid=(32,8)=256 CTA, block=32=1워프)해 상태 S(60 MB/30층) DRAM 병렬도 8×. 연산 순서 100% 비트 일치.
-extern "C" __global__ void __launch_bounds__(32)
-qwen4_gdn_verify_rec_f32(const float* __restrict__ S, const float* __restrict__ q_in,
-                         const float* __restrict__ cache, float* __restrict__ so_out, int M) {
+// 2단계(rec) 본문: V-차원 128을 8분할(grid=(32,8)=256 CTA, block=32=1워프)해 상태 S(60 MB/30층) DRAM 병렬도 8×. 연산 순서 100% 비트 일치.
+// COMMIT이면 마지막 토큰까지 전진한 S를 읽은 위치에 그대로 되쓴다(스레드가 자기 원소만 읽고 쓰므로 경합 없음).
+// 상태 갱신 산술(decay → kv FMA 순서 → shfl_xor → d → FMA 갱신)은 qwen4_gdn_replay_f32와 같아 S가 비트 동일하다.
+template <bool COMMIT>
+__device__ __forceinline__ void q4l_gdn_rec_body(const float* S, float* S_w, const float* __restrict__ q_in,
+                                                 const float* __restrict__ cache, float* __restrict__ so_out, int M) {
   __shared__ float sq[8][128], sk[8][128], sv[8][16];
   __shared__ float sdec[8], sbet[8];
   const int h = blockIdx.x, v0 = blockIdx.y * 16;
@@ -1337,6 +1339,28 @@ qwen4_gdn_verify_rec_f32(const float* __restrict__ S, const float* __restrict__ 
     o += __shfl_xor_sync(0xffffffffu, o, 1);
     if (half == 0) so_out[(size_t)m * 4096 + h * 128 + vi] = o;
   }
+  if (COMMIT) {
+    float* Sw = S_w + (size_t)h * 16384;
+#pragma unroll
+    for (int kc = 0; kc < 16; ++kc) {
+      *reinterpret_cast<float4*>(Sw + (half * 16 + kc) * 512 + vi * 4) =
+          make_float4(srow[kc * 4 + 0], srow[kc * 4 + 1], srow[kc * 4 + 2], srow[kc * 4 + 3]);
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+qwen4_gdn_verify_rec_f32(const float* __restrict__ S, const float* __restrict__ q_in,
+                         const float* __restrict__ cache, float* __restrict__ so_out, int M) {
+  q4l_gdn_rec_body<false>(S, nullptr, q_in, cache, so_out, M);
+}
+
+// AR(M=1) 전용 rec + 제자리 커밋: 출력은 검증 rec와 같고 S는 qwen4_gdn_replay_f32(k=M) 결과와 비트 동일하다.
+// AR 그래프의 별도 replay 패스(30층 S 60 MiB 재읽기 + 쓰기, 커널 1개)를 없앤다. S는 읽기·쓰기 겸용이라 __restrict__ 없음.
+extern "C" __global__ void __launch_bounds__(32)
+qwen4_gdn_ar_rec_commit_f32(float* S, const float* __restrict__ q_in, const float* __restrict__ cache,
+                            float* __restrict__ so_out, int M) {
+  q4l_gdn_rec_body<true>(S, S, q_in, cache, so_out, M);
 }
 
 // 3단계(gate+rot 융합): 헤드별 RMSNorm(16스레드 반워프 shfl, 배리어 0) × sigmoid(z) + S_in·H_in(2048).

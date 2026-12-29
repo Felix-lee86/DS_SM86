@@ -9,7 +9,8 @@ use crate::qwen4_weights::{GpuLinear, Qwen4Hc, Qwen4Mlp};
 
 pub(crate) struct Fitq2Exec<'d> {
     k: KMod<'d>,
-    pub pf: KMod<'d>,
+    /// `fitq2_prefill_sm86`: 디코드에서도 쓰는 융합 커널(GDN 게이트+H128+A8, H2).
+    pf2: KMod<'d>,
     main: u64,
     side: u64,
     /// `hc_up_mix_quant`가 사전에 RHT128+A8 양자화해 두는 `blk_in[M,2048]` 전용 버퍼(main/side 무경합 공유).
@@ -23,7 +24,7 @@ impl<'d> Fitq2Exec<'d> {
     pub fn new(drv: &'d CudaDriver, keep: &mut Vec<DeviceBuf<'d>>) -> Result<Self, String> {
         Ok(Self {
             k: KMod::load(drv, "fitq2_sm86")?,
-            pf: KMod::load(drv, crate::qwen4_chunk_prefill::QWEN4_PREFILL_STEM)?,
+            pf2: KMod::load(drv, "fitq2_prefill_sm86")?,
             main: dev_alloc(drv, keep, 8 * 16384)?,
             side: dev_alloc(drv, keep, 8 * 16384)?,
             blk: dev_alloc(drv, keep, 8 * 16384)?,
@@ -215,6 +216,21 @@ impl<'a, 'd> Batch<'a, 'd> {
     pub fn dense(&self, x: u64, l: &GpuLinear, y: u64, defer: bool) -> Result<(), String> {
         let a8 = self.quant(x, l.sign_in, l.k as u32)?;
         self.dense_a8(a8, l, y, defer)
+    }
+
+    /// GDN 출력 게이트(헤드별 RMSNorm × sigmoid(z)) + out_proj 입력 H128+A8을 1커널로 만든 뒤 out_proj를 실행한다(H2).
+    /// `pf_gdn_gate` → FP32 → `fitq2_rht_quant_a8_b128_f32_kernel`과 합산 순서가 같아 A8·스케일·합이 비트 동일하다.
+    pub fn gdn_gate_dense(&self, o: u64, z: u64, norm: u64, l: &GpuLinear, y: u64) -> Result<(), String> {
+        if l.k != 4096 || self.rows > 8 || self.chunked {
+            return Err(format!("GDN 게이트 융합 범위 밖: K={} rows={}", l.k, self.rows));
+        }
+        let (a, sc, sum) = self.buffers();
+        let sign = l.sign_in;
+        let mut p = kargs![o, z, norm, sign, a, sc, sum];
+        unsafe {
+            self.fq.pf2.launch("fitq2_pf_gdn_gate_quant_kernel", [32, self.rows as u32, 1], 32, 0, self.st, &mut p)?;
+        }
+        self.dense_a8((a, sc, sum), l, y, l.rot_out == 128)
     }
 
     /// 같은 입력 `x`·`sign_in`을 공유하는 두 선형을 양자화 1회로 연속 실행한다(예: PLE key/value).
