@@ -266,6 +266,49 @@ pub struct PrefixStateBuf<'d> {
     pub total_bytes: usize,
 }
 
+/// Host RAM 멀티-세션 LRU Prefix/KV 캐시용 스냅샷 덤프.
+///
+/// 재귀 상태(`gdn_s`/`gdn_ring`/`ple_hist`/드래프터 링)는 반드시 체크포인트 시점의
+/// [`PrefixStateBuf`]에서 읽어와야 하며, Full-Attn KV(`0..checkpoint_len`)와
+/// QSA `blkk`(`0..checkpoint_len/4`)는 체크포인트 이후 읽기 전용이므로 VRAM에서
+/// 필요한 구간만 레이어별로 조밀하게 복사한다.
+#[derive(Clone, Debug)]
+pub struct Qwen4PrefixHostDump {
+    pub checkpoint_len: usize,
+    pub kv_fp16: bool,
+    pub gdn_s: Vec<u8>,
+    pub gdn_ring: Vec<u8>,
+    pub ple_hist: Vec<u8>,
+    pub dr_rk: Option<Vec<u8>>,
+    pub dr_rv: Option<Vec<u8>>,
+    pub kq: Vec<u8>,
+    pub vq: Vec<u8>,
+    pub ks: Vec<u8>,
+    pub vs: Vec<u8>,
+    pub qsa_blkk: Option<Vec<u8>>,
+}
+
+impl Qwen4PrefixHostDump {
+    /// 호스트 RAM 점유 바이트 합계.
+    pub fn approx_bytes(&self) -> usize {
+        self.gdn_s.len()
+            + self.gdn_ring.len()
+            + self.ple_hist.len()
+            + self.dr_rk.as_ref().map_or(0, Vec::len)
+            + self.dr_rv.as_ref().map_or(0, Vec::len)
+            + self.kq.len()
+            + self.vq.len()
+            + self.ks.len()
+            + self.vs.len()
+            + self.qsa_blkk.as_ref().map_or(0, Vec::len)
+    }
+
+    /// 드래프터 링 스냅샷 포함 여부.
+    pub fn has_drafter(&self) -> bool {
+        self.dr_rk.is_some() && self.dr_rv.is_some()
+    }
+}
+
 pub(crate) fn dev_alloc<'d>(drv: &'d CudaDriver, keep: &mut Vec<DeviceBuf<'d>>, bytes: usize) -> Result<u64, String> {
     let b = drv.mem_alloc(bytes.max(16)).map_err(|e| format!("VRAM {bytes} B 할당 실패: {e}"))?;
     let p = b.as_raw();
@@ -544,6 +587,281 @@ impl<'d> Qwen4Exec<'d> {
             self.drv.memcpy_dtod_async_at(dv, rv.as_raw(), rv.len(), st).map_err(|e| e.to_string())?;
         }
         self.reset_verify()?;
+        Ok(())
+    }
+
+    /// FP16 KV 사용 여부.
+    pub fn kv_fp16(&self) -> bool {
+        self.cfg.kv_fp16
+    }
+
+    /// 실행기 최대 컨텍스트 길이.
+    pub fn max_ctx(&self) -> usize {
+        self.cfg.max_ctx
+    }
+
+    /// 체크포인트 시점의 Host RAM 덤프 예상 바이트 수(다운로드 전 메모리 여유 검사에 사용).
+    pub fn estimate_prefix_dump_bytes(&self, prefix_buf: &PrefixStateBuf<'d>, checkpoint_len: usize) -> usize {
+        let na = self.attn_index.iter().flatten().count();
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let kv_bytes = na * checkpoint_len * KV_TOK_BYTES * kvb * 2;
+        let sc_bytes = if self.cfg.kv_fp16 {
+            0
+        } else {
+            na * checkpoint_len * KV_SCALE_BYTES * 2
+        };
+        let qsa_bytes = if self.qsa.is_some() {
+            na * (checkpoint_len / 4) * 128 * 2
+        } else {
+            0
+        };
+        prefix_buf.total_bytes + kv_bytes + sc_bytes + qsa_bytes
+    }
+
+    /// 체크포인트 `checkpoint_len`(4-정렬)의 재귀 상태(`prefix_buf`) + Full-Attn KV(`0..checkpoint_len`) +
+    /// QSA `blkk`(`0..checkpoint_len/4`)를 Host RAM으로 D2H 다운로드한다.
+    pub fn download_prefix_snapshot(
+        &self,
+        prefix_buf: &PrefixStateBuf<'d>,
+        checkpoint_len: usize,
+    ) -> Result<Qwen4PrefixHostDump, String> {
+        if checkpoint_len == 0 || checkpoint_len % 4 != 0 || checkpoint_len > self.cfg.max_ctx {
+            return Err(format!(
+                "Qwen4 Prefix D2H 체크포인트 범위 오류: {checkpoint_len} (max_ctx={})",
+                self.cfg.max_ctx
+            ));
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let st = &self.stream;
+        let na = self.attn_index.iter().flatten().count();
+        let ctx = self.cfg.max_ctx;
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let layer_kv_stride = ctx * KV_TOK_BYTES * kvb;
+        let len_kv = checkpoint_len * KV_TOK_BYTES * kvb;
+        let len_sc = checkpoint_len * KV_SCALE_BYTES;
+        let len_blk = (checkpoint_len / 4) * 128 * 2;
+
+        // 비동기 D2H 대상 버퍼를 모두 먼저 할당한 뒤 SyncOnDrop 가드를 선언한다.
+        // Rust는 지역 변수를 역순 드롭하므로, 중간 오류 발생 시에도 가드가 먼저 스트림을
+        // 동기화한 뒤에야 버퍼가 해제되어 DMA UAF를 원천 차단한다.
+        let mut gdn_s = vec![0u8; prefix_buf.gdn_s.len()];
+        let mut gdn_ring = vec![0u8; prefix_buf.gdn_ring.len()];
+        let mut ple_hist = vec![0u8; prefix_buf.ple_hist.len()];
+        let mut dr_rk = prefix_buf.dr_rk.as_ref().map(|b| vec![0u8; b.len()]);
+        let mut dr_rv = prefix_buf.dr_rv.as_ref().map(|b| vec![0u8; b.len()]);
+        let mut kq = vec![0u8; na * len_kv];
+        let mut vq = vec![0u8; na * len_kv];
+        let mut ks = if self.cfg.kv_fp16 { Vec::new() } else { vec![0u8; na * len_sc] };
+        let mut vs = if self.cfg.kv_fp16 { Vec::new() } else { vec![0u8; na * len_sc] };
+        let mut qsa_blkk = self.qsa.as_ref().map(|_| vec![0u8; na * len_blk]);
+
+        struct SyncOnDrop<'a, 'd>(&'a CudaStream<'d>, bool);
+        impl Drop for SyncOnDrop<'_, '_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.synchronize();
+                }
+            }
+        }
+        let mut sync_guard = SyncOnDrop(st, true);
+
+        self.drv
+            .memcpy_d2h_async_at(&mut gdn_s, prefix_buf.gdn_s.as_raw(), st)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_d2h_async_at(&mut gdn_ring, prefix_buf.gdn_ring.as_raw(), st)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_d2h_async_at(&mut ple_hist, prefix_buf.ple_hist.as_raw(), st)
+            .map_err(|e| e.to_string())?;
+        if let (Some(dst), Some(src)) = (dr_rk.as_mut(), prefix_buf.dr_rk.as_ref()) {
+            self.drv
+                .memcpy_d2h_async_at(dst, src.as_raw(), st)
+                .map_err(|e| e.to_string())?;
+        }
+        if let (Some(dst), Some(src)) = (dr_rv.as_mut(), prefix_buf.dr_rv.as_ref()) {
+            self.drv
+                .memcpy_d2h_async_at(dst, src.as_raw(), st)
+                .map_err(|e| e.to_string())?;
+        }
+        for ai in 0..na {
+            let src_off = (ai * layer_kv_stride) as u64;
+            let dst = ai * len_kv..(ai + 1) * len_kv;
+            self.drv
+                .memcpy_d2h_async_at(&mut kq[dst.clone()], self.b.kq + src_off, st)
+                .map_err(|e| e.to_string())?;
+            self.drv
+                .memcpy_d2h_async_at(&mut vq[dst], self.b.vq + src_off, st)
+                .map_err(|e| e.to_string())?;
+        }
+        // FP16 KV 모드에서는 b.ks/b.vs가 청크 프리필 스크래치 풀로 재활용되므로 INT8 모드에서만 보존한다.
+        if !self.cfg.kv_fp16 {
+            let layer_sc_stride = ctx * KV_SCALE_BYTES;
+            for ai in 0..na {
+                let src_off = (ai * layer_sc_stride) as u64;
+                let dst = ai * len_sc..(ai + 1) * len_sc;
+                self.drv
+                    .memcpy_d2h_async_at(&mut ks[dst.clone()], self.b.ks + src_off, st)
+                    .map_err(|e| e.to_string())?;
+                self.drv
+                    .memcpy_d2h_async_at(&mut vs[dst], self.b.vs + src_off, st)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let (Some(qs), Some(blkk)) = (&self.qsa, qsa_blkk.as_mut()) {
+            let layer_blk_stride = qs.stride() * 128 * 2;
+            for ai in 0..na {
+                let src_off = (ai * layer_blk_stride) as u64;
+                let dst = ai * len_blk..(ai + 1) * len_blk;
+                self.drv
+                    .memcpy_d2h_async_at(&mut blkk[dst], qs.blkk_ptr() + src_off, st)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        st.synchronize().map_err(|e| e.to_string())?;
+        sync_guard.1 = false;
+        drop(sync_guard);
+        Ok(Qwen4PrefixHostDump {
+            checkpoint_len,
+            kv_fp16: self.cfg.kv_fp16,
+            gdn_s,
+            gdn_ring,
+            ple_hist,
+            dr_rk,
+            dr_rv,
+            kq,
+            vq,
+            ks,
+            vs,
+            qsa_blkk,
+        })
+    }
+
+    /// Host RAM 스냅샷을 `dst_buf` 및 VRAM KV/QSA 버퍼로 H2D 복원하고 활성 GPU 상태(`b.gdn_s` 등)에 반영한다.
+    pub fn upload_prefix_snapshot(
+        &self,
+        dump: &Qwen4PrefixHostDump,
+        dst_buf: &PrefixStateBuf<'d>,
+        dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>,
+    ) -> Result<(), String> {
+        let sp = dump.checkpoint_len;
+        if sp == 0 || sp % 4 != 0 || sp > self.cfg.max_ctx {
+            return Err(format!("Qwen4 Prefix H2D 체크포인트 범위 오류: {sp}"));
+        }
+        if dump.kv_fp16 != self.cfg.kv_fp16 {
+            return Err("Qwen4 Prefix H2D KV dtype 불일치".into());
+        }
+        if dump.gdn_s.len() != dst_buf.gdn_s.len()
+            || dump.gdn_ring.len() != dst_buf.gdn_ring.len()
+            || dump.ple_hist.len() != dst_buf.ple_hist.len()
+        {
+            return Err("Qwen4 Prefix H2D 재귀 상태 크기 불일치".into());
+        }
+        if dump.dr_rk.is_some() != dst_buf.dr_rk.is_some()
+            || dump.dr_rv.is_some() != dst_buf.dr_rv.is_some()
+        {
+            return Err("Qwen4 Prefix H2D 드래프터 구성 불일치".into());
+        }
+        if dump.qsa_blkk.is_some() != self.qsa.is_some() {
+            return Err("Qwen4 Prefix H2D QSA 구성 불일치".into());
+        }
+        let na = self.attn_index.iter().flatten().count();
+        let ctx = self.cfg.max_ctx;
+        let kvb = if self.cfg.kv_fp16 { 2 } else { 1 };
+        let layer_kv_stride = ctx * KV_TOK_BYTES * kvb;
+        let len_kv = sp * KV_TOK_BYTES * kvb;
+        if dump.kq.len() != na * len_kv || dump.vq.len() != na * len_kv {
+            return Err("Qwen4 Prefix H2D KV 크기 불일치".into());
+        }
+        if !self.cfg.kv_fp16 {
+            let len_sc = sp * KV_SCALE_BYTES;
+            if dump.ks.len() != na * len_sc || dump.vs.len() != na * len_sc {
+                return Err("Qwen4 Prefix H2D KV 스케일 크기 불일치".into());
+            }
+        }
+        let st = &self.stream;
+        struct SyncOnDrop<'a, 'd>(&'a CudaStream<'d>, bool);
+        impl Drop for SyncOnDrop<'_, '_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.synchronize();
+                }
+            }
+        }
+        let mut sync_guard = SyncOnDrop(st, true);
+        self.drv
+            .memcpy_h2d_async_at(dst_buf.gdn_s.as_raw(), &dump.gdn_s, st)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_h2d_async_at(dst_buf.gdn_ring.as_raw(), &dump.gdn_ring, st)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_h2d_async_at(dst_buf.ple_hist.as_raw(), &dump.ple_hist, st)
+            .map_err(|e| e.to_string())?;
+        if let (Some(src), Some(dst)) = (&dump.dr_rk, &dst_buf.dr_rk) {
+            if src.len() != dst.len() {
+                return Err("Qwen4 Prefix H2D dr_rk 크기 불일치".into());
+            }
+            self.drv
+                .memcpy_h2d_async_at(dst.as_raw(), src, st)
+                .map_err(|e| e.to_string())?;
+        }
+        if let (Some(src), Some(dst)) = (&dump.dr_rv, &dst_buf.dr_rv) {
+            if src.len() != dst.len() {
+                return Err("Qwen4 Prefix H2D dr_rv 크기 불일치".into());
+            }
+            self.drv
+                .memcpy_h2d_async_at(dst.as_raw(), src, st)
+                .map_err(|e| e.to_string())?;
+        }
+        for ai in 0..na {
+            let dst_off = (ai * layer_kv_stride) as u64;
+            let src = ai * len_kv..(ai + 1) * len_kv;
+            self.drv
+                .memcpy_h2d_async_at(self.b.kq + dst_off, &dump.kq[src.clone()], st)
+                .map_err(|e| e.to_string())?;
+            self.drv
+                .memcpy_h2d_async_at(self.b.vq + dst_off, &dump.vq[src], st)
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.cfg.kv_fp16 {
+            let layer_sc_stride = ctx * KV_SCALE_BYTES;
+            let len_sc = sp * KV_SCALE_BYTES;
+            for ai in 0..na {
+                let dst_off = (ai * layer_sc_stride) as u64;
+                let src = ai * len_sc..(ai + 1) * len_sc;
+                self.drv
+                    .memcpy_h2d_async_at(self.b.ks + dst_off, &dump.ks[src.clone()], st)
+                    .map_err(|e| e.to_string())?;
+                self.drv
+                    .memcpy_h2d_async_at(self.b.vs + dst_off, &dump.vs[src], st)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let (Some(qs), Some(blkk)) = (&self.qsa, &dump.qsa_blkk) {
+            let blocks = sp / 4;
+            let layer_blk_stride = qs.stride() * 128 * 2;
+            let len_blk = blocks * 128 * 2;
+            if blkk.len() != na * len_blk {
+                return Err("Qwen4 Prefix H2D QSA blkk 크기 불일치".into());
+            }
+            for ai in 0..na {
+                let dst_off = (ai * layer_blk_stride) as u64;
+                let src = ai * len_blk..(ai + 1) * len_blk;
+                self.drv
+                    .memcpy_h2d_async_at(qs.blkk_ptr() + dst_off, &blkk[src], st)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.restore_prefix_state(dst_buf, dr)?;
+        // 멀티모달 요청 직후 텍스트 RAM 캐시를 복원할 때 이전 요청의 M-RoPE 오프셋·카운터 잔류를 방지한다.
+        zero_fill(self.drv, st, self.b.counter, 16)?;
+        zero_fill(self.drv, st, self.b.rope_delta, 16)?;
+        if let Some(fq) = &self.fq2 {
+            zero_fill(self.drv, st, fq.hc_cnt, 64)?;
+        }
+        st.synchronize().map_err(|e| e.to_string())?;
+        sync_guard.1 = false;
         Ok(())
     }
 

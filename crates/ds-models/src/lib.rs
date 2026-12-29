@@ -8,6 +8,7 @@ pub mod engine;
 pub mod guards;
 pub mod models;
 pub mod online_collect;
+pub mod qwen4_ram_kv_cache;
 pub mod ram_kv_cache;
 pub mod selective_prefill;
 pub mod spec_decode;

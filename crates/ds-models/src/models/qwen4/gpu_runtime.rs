@@ -28,6 +28,7 @@ use ds_core::{
 use ds_cuda::driver::{CudaDriver, CUcontext};
 use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{Qwen4Drafter, SpecStats};
+use crate::qwen4_ram_kv_cache::{Qwen4RamKvCache, Qwen4RamKvStats};
 use ds_cuda::qwen4_dflash_ref::DF_BLOCK;
 use ds_cuda::qwen4_gpu_exec::{ExecConfig, PrefixStateBuf, Qwen4Exec};
 use ds_cuda::qwen4_vision::{
@@ -293,6 +294,7 @@ pub struct Qwen4GpuRuntime {
     use_tree: bool,
     tree_edge_scale: f32,
     prefix_cache: Option<PrefixCacheSlot>,
+    ram_kv: Qwen4RamKvCache,
     req: Option<ReqState>,
 }
 
@@ -522,6 +524,7 @@ impl Qwen4GpuRuntime {
             use_tree,
             tree_edge_scale,
             prefix_cache,
+            ram_kv: Qwen4RamKvCache::from_env(),
             req: None,
         };
         if let Some(pack) = &weights.fitq2_pack {
@@ -597,6 +600,46 @@ impl Qwen4GpuRuntime {
         self.vision_max_tokens
     }
 
+    /// Host RAM 멀티-세션 LRU Prefix/KV 캐시 통계.
+    pub fn ram_kv_stats(&self) -> Qwen4RamKvStats {
+        self.ram_kv.stats()
+    }
+
+    /// 현재 GPU Prefix 슬롯(`pc`)이 유효하면 Host RAM LRU 캐시로 아카이브한다(실패 시 경고만 남기고 계속 진행).
+    fn archive_prefix_slot_to_ram(
+        exec: &Qwen4Exec<'static>,
+        ram_kv: &mut Qwen4RamKvCache,
+        pc: &PrefixCacheSlot,
+    ) {
+        let sp = pc.tokens.len();
+        if sp == 0 || sp % 4 != 0 {
+            return;
+        }
+        let est = exec.estimate_prefix_dump_bytes(&pc.buf, sp);
+        let avail = ds_core::fitq2_pack::meminfo_bytes("MemAvailable");
+        if !ram_kv.can_accept_estimate(sp, est, avail) {
+            return;
+        }
+        match exec.download_prefix_snapshot(&pc.buf, sp) {
+            Ok(dump) => {
+                let bytes = dump.approx_bytes();
+                if ram_kv.insert(pc.tokens.clone(), dump, avail) {
+                    let st = ram_kv.stats();
+                    eprintln!(
+                        "[qwen4-ram-kv] 아카이브 완료 tokens={sp} size={:.1} MiB entries={} used={:.1}/{:.1} MiB",
+                        bytes as f64 / 1_048_576.0,
+                        st.entries,
+                        st.used_bytes as f64 / 1_048_576.0,
+                        st.max_bytes as f64 / 1_048_576.0,
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[qwen4-ram-kv] D2H 아카이브 생략: {e}");
+            }
+        }
+    }
+
     /// 이미지 포함 요청을 처리한다(`images`가 비어 있으면 기존 `begin_request`와 100% 동일).
     /// 반환값: `(프리필 시간(초), 캐시 재사용 토큰 수, 실제 확장된 프롬프트 토큰 수)`.
     pub fn begin_request_with_images(
@@ -657,8 +700,9 @@ impl Qwen4GpuRuntime {
         }
         let (mrope_pos, mrope_delta) = qwen4_build_mrope_positions(&expanded, &grids)?;
 
-        // 3) 멀티모달 프리필 (Prefix 캐시 오염 방지: 캐시 무효화)
+        // 3) 멀티모달 프리필 (Prefix 캐시 오염 방지: 기존 텍스트 세션을 RAM에 보존 후 무효화)
         if let Some(ref mut pc) = self.prefix_cache {
+            Self::archive_prefix_slot_to_ram(self.exec, &mut self.ram_kv, pc);
             pc.tokens.clear();
         }
         let pen = Qwen4Penalties {
@@ -841,16 +885,44 @@ impl Qwen4GpuRuntime {
         let mut cached_toks: usize = 0;
         let out = if let Some(ref mut pc) = self.prefix_cache {
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
-            if !pc.tokens.is_empty()
+            let gpu_hit = !pc.tokens.is_empty()
                 && prompt.len() > pc.tokens.len()
-                && prompt[..pc.tokens.len()] == pc.tokens[..]
-            {
-                // Prefix HIT: KV·QSA blkk는 위치 0..sp-1에 이미 VRAM 상주 → 재귀 상태 116 MiB만 D2D 복원(~0.14 ms)
+                && prompt[..pc.tokens.len()] == pc.tokens[..];
+            let mut restored_sp: Option<usize> = None;
+            if gpu_hit {
+                // GPU Prefix HIT: KV·QSA blkk는 위치 0..sp-1에 이미 VRAM 상주 → 재귀 상태 116 MiB만 D2D 복원(~0.14 ms)
                 let sp = pc.tokens.len();
-                cached_toks = sp;
                 self.exec
                     .restore_prefix_state(&pc.buf, self.drafter)
                     .map_err(|e| format!("Qwen4 Prefix 복원 실패: {e}"))?;
+                restored_sp = Some(sp);
+            } else {
+                // GPU Prefix MISS: Host RAM 멀티-세션 LRU 캐시 조회 → 기존 GPU 슬롯 아카이브 → RAM HIT 시 H2D 복원
+                let ram_hit = self
+                    .ram_kv
+                    .take_best_match(prompt, self.exec.kv_fp16(), self.drafter.is_some());
+                Self::archive_prefix_slot_to_ram(self.exec, &mut self.ram_kv, pc);
+                if let Some(entry) = ram_hit {
+                    let sp = entry.tokens.len();
+                    match self.exec.upload_prefix_snapshot(&entry.payload, &pc.buf, self.drafter) {
+                        Ok(()) => {
+                            pc.tokens = entry.tokens;
+                            restored_sp = Some(sp);
+                            eprintln!(
+                                "[qwen4-ram-kv] HIT 복원 {sp}/{} 토큰 (잔여 {})",
+                                prompt.len(),
+                                prompt.len() - sp
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[qwen4-ram-kv] H2D 복원 실패(풀 프리필 폴백): {e}");
+                            pc.tokens.clear();
+                        }
+                    }
+                }
+            }
+            if let Some(sp) = restored_sp {
+                cached_toks = sp;
                 let rem = prompt.len() - sp;
                 let chk2 = (prompt.len() - 1) & !3;
                 if rem >= 16 && prompt.len() % 4 == 0 {
