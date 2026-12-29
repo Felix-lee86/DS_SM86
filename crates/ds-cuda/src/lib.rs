@@ -44,6 +44,7 @@ pub mod gpu_profile;
 pub mod gpu_worker;
 mod host_pool;
 pub mod kv_ref;
+pub mod l2_discard;
 pub mod muse_gpu_exec;
 pub mod muse_slots;
 pub mod ops_ref;
@@ -94,6 +95,7 @@ pub use driver::{
     CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_NON_BLOCKING,
     query_gpu_telemetry, GpuTelemetry, REQUIRED_SYMBOLS,
 };
+pub use l2_discard::{align_inner_128b, parse_l2_discard_env, L2Discard, L2_DISCARD_MIN_BYTES};
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
     HOST_ALIGN, WINDOW_ROWS,

@@ -319,6 +319,9 @@ struct SlotPrefill {
     pos: usize,
     /// 청크 프리필 구간 끝(`0..chunk_end`). 나머지 `chunk_end..len`은 M=8 검증창 꼬리([`slot_prefill_plan`]).
     chunk_end: usize,
+    /// C4-P26-1: 시스템 프롬프트 경계 체크포인트(`sys_end & !3`, `256 ≤ · < chunk_end`, `≤ near_cap`).
+    /// 이 위치에서도 공유 Prefix를 저장해 같은 시스템 + 다른 질문 요청이 적중하게 한다.
+    sys_checkpoint: Option<usize>,
     pen: Qwen4Penalties,
     sampling: bool,
     need_host_logits: bool,
@@ -1873,8 +1876,20 @@ impl Qwen4GpuRuntime {
         let sampling = !config.is_greedy() || pen.active();
         let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
         let (chunk_end, _) = slot_prefill_plan(prompt.len());
-        self.slot_prefill[slot] =
-            Some(SlotPrefill { prompt: prompt.to_vec(), pos: 0, chunk_end, pen, sampling, need_host_logits });
+        let sys_checkpoint = if self.shared_prefix.enabled() {
+            super::prefix_shared::system_checkpoint(prompt, chunk_end, self.exec.slot_layout().near_cap)
+        } else {
+            None
+        };
+        self.slot_prefill[slot] = Some(SlotPrefill {
+            prompt: prompt.to_vec(),
+            pos: 0,
+            chunk_end,
+            sys_checkpoint,
+            pen,
+            sampling,
+            need_host_logits,
+        });
         Ok((false, prompt.len()))
     }
 
@@ -1902,10 +1917,16 @@ impl Qwen4GpuRuntime {
         let out = if p.pos < p.chunk_end {
             // 청크 구간: bounded 전진. 꼬리 창이 남으면 head 없이 체크포인트까지만(단독 경로와 같은 드래프터 창 기준).
             let head = p.chunk_end == len;
+            // 시스템 경계 전이면 이번 스텝 끝을 경계에 맞춰 캡한다(정확히 `pos == sys_chk`에서 저장).
+            let sys_chk = p.sys_checkpoint.filter(|&c| p.pos < c);
+            let step_cap = sys_chk.map_or(max_chunk, |c| max_chunk.min(c - p.pos));
             let step = cp
-                .prefill_step(slot, &p.prompt[..p.chunk_end], p.pos, max_chunk, head, dr, head && p.need_host_logits)
+                .prefill_step(slot, &p.prompt[..p.chunk_end], p.pos, step_cap, head, dr, head && p.need_host_logits)
                 .map_err(|e| format!("Qwen4 슬롯 {slot} 청크 프리필 실패: {e}"))?;
             p.pos = step.next_pos;
+            if sys_chk == Some(p.pos) {
+                self.save_shared_prefix(slot, &p.prompt[..p.pos])?;
+            }
             if p.pos == p.chunk_end {
                 self.save_shared_prefix(slot, &p.prompt[..p.chunk_end])?;
             }

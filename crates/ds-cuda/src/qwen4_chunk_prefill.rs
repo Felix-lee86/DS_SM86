@@ -193,6 +193,8 @@ pub struct ChunkPrefill<'e, 'd> {
     fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
     /// 직전 FITQ2 HC가 blk_in을 이 `sign_in`으로 스크래치에 양자화해 두었는가(0 = 없음). 소비자가 `take`한다.
     fq2_pre: Cell<u64>,
+    /// C4-P26-1: 다 읽은 청크 입력(dead scratch) L2 discard(`DS_L2_DISCARD=0` 또는 mock이면 `None`).
+    l2: Option<crate::l2_discard::L2Discard<'d>>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -405,6 +407,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 None
             },
             fq2_pre: Cell::new(0),
+            l2: crate::l2_discard::L2Discard::load(drv),
         })
     }
 
@@ -1327,18 +1330,31 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             fill_inputs(ps[ring].as_mut_slice(), self.m, self.host_threads, &self.ex.w.host, &self.ex.ple_hash, self.ex.ple_rows_per_shard, tokens, pos0, m)?;
         }
         self.host_s.set(self.host_s.get() + t0.elapsed().as_secs_f64());
-        self.h2d_ring(ring)
+        self.h2d_ring(ring, m)
     }
 
-    /// 링 슬롯 `ring`의 채워진 입력을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
-    fn h2d_ring(&self, ring: usize) -> Result<(), String> {
+    /// 링 슬롯 `ring`의 채워진 입력(실제 `m`행)을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
+    /// `m < cap_m`이면 emb·ple 각 `m`행 + meta만 3분할 복사한다([`chunk_h2d_segments`], 커널 오프셋 불변).
+    fn h2d_ring(&self, ring: usize, m: usize) -> Result<(), String> {
         let meta_n = 2 + self.m.div_ceil(QSA_QB) + 2 + self.m.div_ceil(PLE_SUB) + 2;
         let bytes = 2 * self.m * D * 4 + meta_n * 4;
         let ps = self.pinned.borrow();
-        self.ex.drv.memcpy_h2d_async_at(self.b.inbuf, &ps[ring].as_slice()[..bytes], &self.ex.stream).map_err(s)?;
+        let host = &ps[ring].as_slice()[..bytes];
+        for (off, len) in chunk_h2d_segments(self.m, m, D, bytes) {
+            self.ex.drv.memcpy_h2d_async_at(self.b.inbuf + off as u64, &host[off..off + len], &self.ex.stream).map_err(s)?;
+        }
         self.pin_ev[ring].record(&self.ex.stream).map_err(s)?;
         self.pin_used[ring].set(true);
         Ok(())
+    }
+
+    /// 마지막 청크 입력(emb·ple 각 `m`행)은 enqueue된 커널이 다 읽었고 다음 청크 H2D가 덮어쓰므로 dead scratch다.
+    /// 같은 스트림 순서로 L2 discard(각 구간 ≥ 8 MiB일 때만, 그 외 no-op).
+    fn discard_inputs(&self, m: usize) -> Result<(), String> {
+        let Some(l2) = &self.l2 else { return Ok(()) };
+        let rows = m * D * 4;
+        l2.discard(&self.ex.stream, self.b.emb_in, rows)?;
+        l2.discard(&self.ex.stream, self.b.ple_in, rows)
     }
 
     // ───────────────────────────── 디버그 ─────────────────────────────
@@ -1452,7 +1468,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                         m,
                     )?;
                 }
-                self.h2d_ring(ring)?;
+                self.h2d_ring(ring, m)?;
                 let mrope_slice = &mrope_pos[pos0..pos0 + m];
                 let mrope_bytes = unsafe {
                     std::slice::from_raw_parts(mrope_slice.as_ptr().cast::<u8>(), mrope_slice.len() * 12)
@@ -1604,7 +1620,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     m_last = m;
                     rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
                     let ring = c % 3;
-                    self.h2d_ring(ring)?;
+                    self.h2d_ring(ring, m)?;
                     if c >= 1 {
                         self.pin_ev[(c - 1) % 3].synchronize().map_err(s)?;
                         let _ = tx_free.send(());
@@ -1635,6 +1651,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             run.map(|ml| (ml, total))
         })?;
         self.host_s.set(host_secs);
+        self.discard_inputs(m_last)?;
         if !run_head {
             ex.synchronize()?;
             return Ok(PrefillOut { next: 0, last_logits: Vec::new(), seconds: t0.elapsed().as_secs_f64(), windows: nch });
@@ -1686,6 +1703,17 @@ impl SendBuf {
     unsafe fn slice(&self) -> &mut [u8] {
         std::slice::from_raw_parts_mut(self.0, self.1)
     }
+}
+
+/// 입력 버퍼 `[emb cap_m·d·4][ple cap_m·d·4][meta]`(전체 `total_bytes`) 중 실제 `m`행 분량 H2D 구간 `(오프셋, 길이)`.
+/// 호스트·디바이스 레이아웃이 같아 오프셋을 공유한다. `m >= cap_m`이면 기존 단일 연속 복사 1회.
+pub fn chunk_h2d_segments(cap_m: usize, m: usize, d: usize, total_bytes: usize) -> Vec<(usize, usize)> {
+    let half = cap_m * d * 4;
+    if m >= cap_m || 2 * half > total_bytes {
+        return vec![(0, total_bytes)];
+    }
+    let rows = m * d * 4;
+    vec![(0, rows), (half, rows), (2 * half, total_bytes - 2 * half)]
 }
 
 /// 호스트 입력 한 청크(토큰별 임베딩·PLE f32 + 메타 i32)를 핀드 버퍼 `buf`에 채운다. `cap_m`은 버퍼 용량 청크 크기.
@@ -1826,6 +1854,25 @@ mod tests {
         assert_eq!(prefill_step_bounds(len, 0, usize::MAX).unwrap(), (1000, true));
         assert!(prefill_step_bounds(len, 1000, 256).is_err());
         assert!(prefill_step_bounds(len, 0, 0).is_err());
+    }
+
+    #[test]
+    fn chunk_h2d_segments_copy_only_live_rows() {
+        let meta_n = 2 + 4096usize.div_ceil(QSA_QB) + 2 + 4096usize.div_ceil(PLE_SUB) + 2;
+        let total = 2 * 4096 * D * 4 + meta_n * 4;
+        assert_eq!(total, 67_109_976, "nsys 실측 H2D 크기와 일치");
+        // m = cap_m: 기존 단일 연속 복사(4096청크 무회귀).
+        assert_eq!(chunk_h2d_segments(4096, 4096, D, total), vec![(0, total)]);
+        // m = 256: emb 2 MiB + ple 2 MiB + meta ~1.1 KB.
+        let seg = chunk_h2d_segments(4096, 256, D, total);
+        let half = 4096 * D * 4;
+        assert_eq!(seg, vec![(0, 2 << 20), (half, 2 << 20), (2 * half, meta_n * 4)]);
+        let sum: usize = seg.iter().map(|(_, l)| l).sum();
+        assert_eq!(sum, (4 << 20) + meta_n * 4);
+        assert!(meta_n * 4 < 1200);
+        for (off, len) in seg {
+            assert!(off + len <= total, "버퍼 밖 복사 금지");
+        }
     }
 
     #[test]

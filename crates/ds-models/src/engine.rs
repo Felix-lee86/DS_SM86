@@ -5346,6 +5346,11 @@ fn run_muse_gpu_prefill_batch(
     }
     if capture_dflash {
         commit_dflash_prefill_rows(gpu, df_start_pos, df_rows_u32, dflash_concat_buf)?;
+        // C4-P26-1: 5탭 BF16 concat(행 5·hidden·2 B)은 커밋이 같은 세션 스트림에서 다 읽었다 → dead scratch L2 discard.
+        let concat_bytes = df_rows_u32 as usize * 5 * hidden_dim as usize * 2;
+        gpu.session
+            .l2_discard_dead(dflash_concat_buf, concat_bytes)
+            .map_err(|err| EngineError::Gpu(format!("Muse 프리필 L2 discard 실패: {err}")))?;
     }
 
     if !last_batch {

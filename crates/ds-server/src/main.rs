@@ -5,6 +5,7 @@
 //! `--lego-kv`)과 오프라인 한국어 UI를 단일 바이너리로 제공한다.
 
 mod batch_scheduler;
+mod watchdog;
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -782,7 +783,11 @@ impl ServerInner {
             let exclusive = messages.iter().any(|m| !m.images.is_empty());
             let stats = sched
                 .run(req, exclusive, cancel, |piece| on_text(piece))
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("추론 실패: {e}")))?;
+                .map_err(|e| {
+                    let msg = format!("추론 실패: {e}");
+                    watchdog::observe_error_text(&msg);
+                    (StatusCode::INTERNAL_SERVER_ERROR, msg)
+                })?;
             self.counters.record_stats(&stats);
             return Ok(stats);
         }
@@ -817,10 +822,9 @@ impl ServerInner {
         }
         engine.set_reasoning_effort(previous_reasoning);
         let stats = result.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("추론 실패: {e}"),
-            )
+            let msg = format!("추론 실패: {e}");
+            watchdog::observe_error_text(&msg);
+            (StatusCode::INTERNAL_SERVER_ERROR, msg)
         })?;
         self.counters.record_stats(&stats);
         Ok(stats)
@@ -1201,6 +1205,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
         "default_reasoning_effort": default_reasoning_effort().as_str(),
+        "watchdog": watchdog::snapshot_json(),
     });
     (status, Json(body)).into_response()
 }
@@ -2795,6 +2800,8 @@ const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--m
 
 #[tokio::main]
 async fn main() {
+    // C4-P26-1: GPU 워커·스케줄러 스레드 패닉 → 카운터 기록 후 exit(2)(HTTP 스레드 패닉은 격리 유지).
+    watchdog::install_worker_panic_hook();
     let cli = match parse_cli_args(std::env::args().skip(1)) {
         Ok(v) => v,
         Err(e) => {

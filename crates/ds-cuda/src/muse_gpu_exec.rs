@@ -3183,6 +3183,8 @@ pub struct MuseGpuSession<'a> {
     fitq_splitws_splits: u32,
     kv_tree_descs_dev: Option<DeviceBuf<'a>>,
     kv_tree_descs_cache: Vec<KvCommitLayerDesc>,
+    /// C4-P26-1: 프리필 dead scratch L2 discard(`DS_L2_DISCARD=0` 또는 mock이면 `None`).
+    l2_discard: Option<crate::l2_discard::L2Discard<'a>>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
@@ -3210,7 +3212,9 @@ impl<'a> MuseGpuSession<'a> {
         let tree_result_dev = executor.driver.mem_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let tree_result_pinned = executor.driver.mem_host_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let cublas_bf16 = CublasBf16::load().ok();
+        let l2_discard = crate::l2_discard::L2Discard::load(&executor.driver);
         Ok(Self {
+            l2_discard,
             driver: &executor.driver,
             context: executor.context,
             stream,
@@ -3666,6 +3670,15 @@ impl<'a> MuseGpuSession<'a> {
     /// 세션 스트림 핸들.
     pub fn stream(&self) -> &CudaStream<'a> {
         &self.stream
+    }
+
+    /// C4-P26-1: 다 쓴 프리필 임시 스크래치 `[ptr, ptr+bytes)`를 세션 스트림 순서로 L2 discard(≥ 8 MiB만, 그 외 no-op).
+    /// 호출자는 활성 버퍼·KV·상태가 아닌 dead scratch만 넘긴다.
+    pub fn l2_discard_dead(&self, ptr: u64, bytes: usize) -> Result<(), String> {
+        match &self.l2_discard {
+            Some(l2) => l2.discard(&self.stream, ptr, bytes),
+            None => Ok(()),
+        }
     }
 
     /// 주어진 행 수로 배치 프리필을 실행할 수 있는지 판정한다.

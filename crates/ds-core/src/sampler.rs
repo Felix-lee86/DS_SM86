@@ -890,6 +890,182 @@ fn residual_distribution(p: &[f64], q: &[f64]) -> Vec<f64> {
     residual
 }
 
+// ───────────── C4-P26-1: Coupled Stateless Gumbel-Max 샘플러(전 모델 공용) ─────────────
+
+/// Gumbel 난수 `u`의 하한/상한(`ln(0)`·`ln(1)=0` 발산 방지).
+const GUMBEL_U_MIN: f64 = 1e-12;
+const GUMBEL_U_MAX: f64 = 1.0 - 1e-12;
+/// 이 온도 이하는 결정론적 greedy.
+const GUMBEL_GREEDY_TEMP: f32 = 0.01;
+
+/// `(seed, abs_pos, token_id)`만으로 정해지는 무상태 균등 난수 `u ∈ [1e-12, 1-1e-12]`.
+///
+/// 상태가 없으므로 배치 `B×K` 검증·CUDA Graph 재생·후보 순서와 무관하게 같은 위치·토큰은
+/// 항상 같은 Gumbel 잡음을 받는다(드래프트와 타깃이 같은 잡음을 공유 = coupled).
+pub fn gumbel_uniform(seed: u64, abs_pos: usize, token_id: u32) -> f64 {
+    let mut s = seed;
+    let a = splitmix64(&mut s);
+    s = a ^ (abs_pos as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let b = splitmix64(&mut s);
+    s = b ^ u64::from(token_id).wrapping_mul(0xA076_1D64_78BD_642F);
+    let c = splitmix64(&mut s);
+    // 상위 53비트 → (0, 1) 중앙값 격자.
+    let u = (((c >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64));
+    u.clamp(GUMBEL_U_MIN, GUMBEL_U_MAX)
+}
+
+/// 후보 `(token_id, logit)`에서 Coupled Stateless Gumbel-Max로 토큰 하나를 고른다.
+///
+/// - `NaN`/`±Inf` 로짓은 배제한다. 유한 로짓이 하나도 없으면 가장 작은 `token_id`(빈 입력은 0).
+/// - `temperature <= 0.01` 또는 비유한이면 greedy argmax(동률은 작은 `token_id`).
+/// - 그 외: `f64` softmax(`logit / T`) → `top_p ∈ (0, 1)`이면 nucleus(확률 내림차순·동률 작은 ID, 최소 1개)
+///   → `score = ln p + G(u)`, `G(u) = -ln(-ln u)`, `u = gumbel_uniform(seed, abs_pos, token_id)` 최대 토큰.
+///
+/// 정렬 키가 `(확률, token_id)`로 전순서이고 잡음이 `token_id`에만 의존하므로 `cands` 순서와 무관하다.
+/// `cands`는 내부 정렬로 순서가 바뀐다.
+pub fn sample_gumbel_max_top_k(
+    cands: &mut [(u32, f32)],
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    abs_pos: usize,
+) -> u32 {
+    // 유한 로짓 우선 → 로짓 내림차순 → token_id 오름차순.
+    cands.sort_unstable_by(|a, b| match (a.1.is_finite(), b.1.is_finite()) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.0.cmp(&b.0),
+        (true, true) => b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)),
+    });
+    let n = cands.iter().take_while(|c| c.1.is_finite()).count();
+    let Some(&(first_id, _)) = cands.first() else {
+        return 0;
+    };
+    if n == 0 || !(temperature.is_finite() && temperature > GUMBEL_GREEDY_TEMP) {
+        return first_id;
+    }
+    let finite = &cands[..n];
+    let inv_t = 1.0 / f64::from(temperature);
+    let max_x = f64::from(finite[0].1) * inv_t;
+    let weights: Vec<f64> = finite.iter().map(|c| (f64::from(c.1) * inv_t - max_x).exp()).collect();
+    let total: f64 = weights.iter().sum();
+    // 정렬 순서 = 확률 내림차순(같은 로짓 = 같은 확률이면 작은 ID 먼저) → nucleus 컷.
+    let keep = if top_p > 0.0 && top_p < 1.0 {
+        let target = f64::from(top_p) * total;
+        let mut acc = 0.0;
+        let mut k = 0;
+        for w in &weights {
+            acc += w;
+            k += 1;
+            if acc >= target {
+                break;
+            }
+        }
+        k.max(1)
+    } else {
+        n
+    };
+    let kept_total: f64 = weights[..keep].iter().sum();
+    let mut best: Option<(f64, u32)> = None;
+    for (c, w) in finite[..keep].iter().zip(&weights[..keep]) {
+        let p = w / kept_total;
+        if p <= 0.0 {
+            continue;
+        }
+        let u = gumbel_uniform(seed, abs_pos, c.0);
+        let score = p.ln() - (-u.ln()).ln();
+        let better = match best {
+            None => true,
+            Some((bs, bid)) => score > bs || (score == bs && c.0 < bid),
+        };
+        if better {
+            best = Some((score, c.0));
+        }
+    }
+    best.map_or(first_id, |(_, id)| id)
+}
+
+#[cfg(test)]
+mod gumbel_tests {
+    use super::*;
+
+    #[test]
+    fn greedy_is_deterministic_ties_small_id_and_skips_nan() {
+        let mut c = vec![(7, 1.0), (3, 2.0), (5, 2.0), (1, f32::NAN), (0, f32::INFINITY)];
+        for t in [0.0, 0.01, -1.0, f32::NAN, f32::INFINITY] {
+            let mut cc = c.clone();
+            assert_eq!(sample_gumbel_max_top_k(&mut cc, t, 1.0, 42, 9), 3, "T={t}");
+        }
+        assert_eq!(sample_gumbel_max_top_k(&mut c, 0.0, 0.5, 0, 0), 3);
+        let mut all_bad = vec![(9, f32::NAN), (4, f32::NEG_INFINITY)];
+        assert_eq!(sample_gumbel_max_top_k(&mut all_bad, 1.0, 1.0, 0, 0), 4);
+        assert_eq!(sample_gumbel_max_top_k(&mut [], 1.0, 1.0, 0, 0), 0);
+        // 샘플링 모드에서도 NaN/Inf 후보는 절대 선택되지 않는다.
+        for pos in 0..500 {
+            let mut cc = vec![(1, f32::NAN), (2, 0.0), (3, f32::INFINITY), (4, 0.0)];
+            let id = sample_gumbel_max_top_k(&mut cc, 1.0, 1.0, 1, pos);
+            assert!(id == 2 || id == 4);
+        }
+    }
+
+    #[test]
+    fn stateless_reproducible_and_diverse() {
+        let base: Vec<(u32, f32)> = (0..32).map(|i| (i, (i as f32 * 0.37).sin())).collect();
+        let draw = |seed, pos| sample_gumbel_max_top_k(&mut base.clone(), 0.8, 0.95, seed, pos);
+        for pos in 0..64 {
+            assert_eq!(draw(123, pos), draw(123, pos), "같은 (seed, pos) 100% 재현");
+        }
+        let by_pos: std::collections::HashSet<u32> = (0..64).map(|p| draw(123, p)).collect();
+        let by_seed: std::collections::HashSet<u32> = (0..64).map(|s| draw(s, 5)).collect();
+        assert!(by_pos.len() > 4, "abs_pos 다양성 {}", by_pos.len());
+        assert!(by_seed.len() > 4, "seed 다양성 {}", by_seed.len());
+        let u = gumbel_uniform(0, 0, 0);
+        assert!((GUMBEL_U_MIN..=GUMBEL_U_MAX).contains(&u));
+    }
+
+    #[test]
+    fn unbiased_frequencies_match_softmax() {
+        let probs = [0.5f64, 0.25, 0.15, 0.10];
+        let cands: Vec<(u32, f32)> = probs.iter().enumerate().map(|(i, p)| (i as u32 + 100, p.ln() as f32)).collect();
+        let n = 20_000usize;
+        let mut hist = [0usize; 4];
+        for pos in 0..n {
+            let id = sample_gumbel_max_top_k(&mut cands.clone(), 1.0, 1.0, 0xC4_0026, pos);
+            hist[(id - 100) as usize] += 1;
+        }
+        for (h, p) in hist.iter().zip(probs) {
+            let f = *h as f64 / n as f64;
+            assert!((f - p).abs() <= 0.015, "빈도 {f:.4} vs 이론 {p}");
+        }
+    }
+
+    #[test]
+    fn nucleus_keeps_top_mass_and_at_least_one() {
+        let probs = [0.5f64, 0.25, 0.15, 0.10];
+        let cands: Vec<(u32, f32)> = probs.iter().enumerate().map(|(i, p)| (i as u32, p.ln() as f32)).collect();
+        for pos in 0..2000 {
+            // top_p 0.7 → {0, 1}(누적 0.75 ≥ 0.7).
+            assert!(sample_gumbel_max_top_k(&mut cands.clone(), 1.0, 0.7, 7, pos) <= 1);
+            // 아주 작은 top_p → 최소 1개(최상위) 유지.
+            assert_eq!(sample_gumbel_max_top_k(&mut cands.clone(), 1.0, 1e-6, 7, pos), 0);
+        }
+    }
+
+    #[test]
+    fn draft_invariant_under_candidate_order() {
+        let base: Vec<(u32, f32)> = (0..16).map(|i| (i * 3 + 1, ((i * 7) % 5) as f32 * 0.4)).collect();
+        for pos in 0..200 {
+            let want = sample_gumbel_max_top_k(&mut base.clone(), 0.9, 0.9, 99, pos);
+            let mut rev = base.clone();
+            rev.reverse();
+            assert_eq!(sample_gumbel_max_top_k(&mut rev, 0.9, 0.9, 99, pos), want);
+            let mut rot = base.clone();
+            rot.rotate_left(pos % 16);
+            assert_eq!(sample_gumbel_max_top_k(&mut rot, 0.9, 0.9, 99, pos), want);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
