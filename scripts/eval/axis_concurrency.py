@@ -223,7 +223,7 @@ def run_concurrency_axis(base_url, model, timeout=180.0, max_tokens=96, prefix_r
     sampled_rows, sampled_wall = _concurrent_chat(client, model, sampled_specs, timeout)
     health_final = _health(client)
     wd_after = health_final['body'].get('watchdog') if health_final['ok'] and isinstance(health_final['body'].get('watchdog'), dict) else None
-    sampled_ok = all(r['ok'] for r in sampled_rows) and bool((r['content'] or r['finish_reason']) for r in sampled_rows)
+    sampled_ok = all(r['ok'] for r in sampled_rows) and all((r['content'] or r['finish_reason']) for r in sampled_rows)
     details['sampled_concurrent'] = {
         'temperature': 0.7, 'top_p': 0.95, 'concurrency': 2, 'ok': sampled_ok,
         'wall_ms': round(sampled_wall * 1000, 2),

@@ -81,10 +81,10 @@ def make_chart(output_path):
 
     ax1 = fig.add_subplot(2, 2, 1)
     style_axis(ax1, '① Muse 동시 처리량 (tok/s)', 'T=0 · 기준 AR 단독 → 신규 배치 Spec (B×K ≤ 16)', ACCENTS['p1'])
-    grouped_bars(ax1, ['C=1', 'C=2', 'C=4'], [46.4, 93.45, 162.1], [400.3, 474.55, 380.48],
-                 ['8.63×', '5.08×', '2.35×'], ACCENTS['p1'])
+    grouped_bars(ax1, ['C=1', 'C=2', 'C=4'], [398.7, 93.45, 162.1], [400.3, 474.55, 380.48],
+                 ['유지 (+0.4%)', '5.08×', '2.35×'], ACCENTS['p1'])
     ax1.text(0.5, -0.27,
-             'C1: B=1 Spec 398.7→400.3 유지 · C2 배치 Spec 2×8=M16 acc 8.35/라운드 · C4 배치 Spec 4×4=M16 K=4 전수락',
+             'C1: Spec 398.7→400.30 유지 (+0.4%, AR 46.4 tok/s) · C2 배치 Spec 2×8=M16 acc 8.35/라운드 · C4 배치 Spec 4×4=M16 K=4 전수락',
              transform=ax1.transAxes, ha='center', va='top', color=MUTED, fontsize=8.5)
 
     ax2 = fig.add_subplot(2, 2, 2)
@@ -124,6 +124,7 @@ def make_chart(output_path):
     style_axis(ax4, '④ 인터리빙 ITL 단축 + 핵심 불변량', '디코드 중 콜드 프리필 중첩 · p50 ITL (ms)', ACCENTS['p4'])
     grouped_bars(ax4, ['Muse\n3디코드+4K 콜드', 'Qwen4\n3디코드+4K 콜드'], [207.2, 81.5], [101.7, 72.2],
                  ['2.04×', '-9.3 ms'], ACCENTS['p4'])
+    ax4.set_ylabel('ITL (ms)', color=MUTED, fontsize=10)
     ax4.set_ylim(0, 300)
     ax4.legend(loc='upper right', bbox_to_anchor=(0.99, 0.86), frameon=False, fontsize=9, labelcolor=TEXT)
     for x, label in ((0.015, 'AR==Spec 비트동일'), (0.36, '비밀키 누수 0건'), (0.68, '1M×4 Far RAM')):
