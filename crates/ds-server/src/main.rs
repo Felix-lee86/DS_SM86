@@ -4124,7 +4124,7 @@ mod tests {
         assert!(res.starts_with("HTTP/1.1 200"), "res={res}");
         let body: Value = serde_json::from_str(res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["model_kind"], "Muse");
-        assert_eq!(body["kv_dtype"], "fp16");
+        assert_eq!(body["kv_dtype"], "int8");
         assert_eq!(body["prefix_cache"], true);
     }
 

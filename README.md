@@ -399,7 +399,7 @@ cargo build --release -p ds-server
 | `backend` | `cuda_sm86` | `cpu_sim`이면 GPU 미사용(폴백) |
 | `weights_loaded` | `true` | FITQ 가중치 VRAM 적재 여부 |
 | `ready` | `true` | 실모델 적재 실패 시 `false`(HTTP 503, `status:"degraded"`) |
-| `ctx` / `kv_dtype` | 예: `524288` / `int8` (Qwen4), `1048576` / `fp16` (Muse) | 실제 할당된 컨텍스트 길이 및 KV 정밀도 |
+| `ctx` / `kv_dtype` | 예: `524288` / `int8` (Qwen4), `1048576` / `int8` (Muse), `131072` / `int8` (Hy41) | 실제 할당된 컨텍스트 길이 및 KV 정밀도 |
 | `spec_decode` / `prefix_cache` | `true` | 투기적 디코드(DFlash2) 및 GPU Prefix 캐시 활성 여부 |
 | `cublas` / `draft_svd` | `true` | cuBLAS 프리필 가속 / 드래프터 준비 상태 |
 | `gpu_name` | 예: `NVIDIA GeForce RTX 3090` | CUDA 드라이버로 조회(실패 시 `null`) |

@@ -1799,7 +1799,7 @@ impl InferenceEngine {
         }
     }
 
-    /// KV 캐시 정밀도 라벨(`/health`용: Qwen4 `"int8"`/`"fp16"`, Muse `"fp16"`).
+    /// KV 캐시 정밀도 라벨(`/health`용: Qwen4 `"int8"`/`"fp16"`, Muse `"int8"`, Hy41 `"int8"`).
     pub fn kv_dtype_label(&self) -> &'static str {
         match self.kind {
             ModelKind::Qwen4 => self
@@ -1807,7 +1807,7 @@ impl InferenceEngine {
                 .as_deref()
                 .map(|runtime| runtime.info().kv_dtype)
                 .unwrap_or("int8"),
-            ModelKind::Muse => "fp16",
+            ModelKind::Muse => "int8",
             ModelKind::Hy41 => "int8",
         }
     }
