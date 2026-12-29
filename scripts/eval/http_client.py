@@ -51,7 +51,7 @@ class EvalClient:
   return self.stream_chat(body,timeout=timeout) if stream else self._chat(body,timeout=timeout)
  def _chat(self,body,timeout=None):
   r=self.post_json('/v1/chat/completions',body,timeout=timeout)
-  o={'ok':r.ok,'status':r.status,'error':r.error,'content':'','reasoning_content':'','tool_calls':[],'finish_reason':None,'usage':{},'elapsed_ms':r.elapsed_ms,'ttft_ms':r.elapsed_ms if r.ok else None,'decode_tps':None,'has_event_lines':False,'done_seen':False,'raw':r.data,'text':r.text()}
+  o={'ok':r.ok,'status':r.status,'error':r.error,'content':'','reasoning_content':'','tool_calls':[],'finish_reason':None,'usage':{},'elapsed_ms':r.elapsed_ms,'ttft_ms':r.elapsed_ms if r.ok else None,'decode_tps':None,'has_event_lines':False,'done_seen':False,'raw':r.data,'text':r.text(),'ds_sm86':r.data.get('ds_sm86') if isinstance(r.data,dict) and isinstance(r.data.get('ds_sm86'),dict) else {}}
   if not r.ok or not isinstance(r.data,dict):return o
   u=r.data.get('usage') if isinstance(r.data.get('usage'),dict) else {};o['usage']=u;ch=r.data.get('choices')
   if isinstance(ch,list) and ch:
@@ -67,7 +67,7 @@ class EvalClient:
  def stream_chat(self,body,timeout=None):
   body=dict(body,stream=True);body.setdefault('stream_options',{'include_usage':True})
   req=urllib.request.Request(self.url('/v1/chat/completions'),data=json.dumps(body,ensure_ascii=False).encode(),method='POST',headers={'Content-Type':'application/json','Accept':'text/event-stream'})
-  t=time.perf_counter();first=last=None;content,reasoning,usage,finish,calls,ev,done,status,error,raw_err=[], [], {}, None, {}, False, False, None, None, ''
+  t=time.perf_counter();first=last=None;content,reasoning,usage,finish,calls,ev,done,status,error,raw_err,server_stats=[], [], {}, None, {}, False, False, None, None, '', {}
   try:
    with urllib.request.urlopen(req,timeout=timeout or self.timeout) as r:
     status=r.status
@@ -82,6 +82,7 @@ class EvalClient:
      except ValueError:continue
      now=time.perf_counter()
      if isinstance(chunk.get('usage'),dict):usage=chunk['usage']
+     if isinstance(chunk.get('ds_sm86'),dict):server_stats=chunk['ds_sm86']
      ch=chunk.get('choices')
      if not isinstance(ch,list) or not ch:continue
      c=ch[0] or {}
@@ -114,4 +115,4 @@ class EvalClient:
   tps=None
   if dms and dms>0 and comp and comp>1:tps=(comp-1)/(dms/1000)
   elif comp and total>0:tps=comp/(total/1000)
-  return {'ok':status is not None and 200<=status<300 and not error,'status':status,'error':error,'content':''.join(content),'reasoning_content':''.join(reasoning),'tool_calls':[calls[i] for i in sorted(calls)],'finish_reason':finish,'usage':usage,'elapsed_ms':total,'ttft_ms':ttft,'decode_tps':tps,'has_event_lines':ev,'done_seen':done,'raw_error':raw_err}
+  return {'ok':status is not None and 200<=status<300 and not error,'status':status,'error':error,'content':''.join(content),'reasoning_content':''.join(reasoning),'tool_calls':[calls[i] for i in sorted(calls)],'finish_reason':finish,'usage':usage,'elapsed_ms':total,'ttft_ms':ttft,'decode_tps':tps,'has_event_lines':ev,'done_seen':done,'raw_error':raw_err,'ds_sm86':server_stats}

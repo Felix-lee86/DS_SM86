@@ -7,14 +7,15 @@ from axis_health import run_health_axis
 from axis_integrity import compare_dumps,dump_tokens,run_integrity_axis
 from axis_niah import run_niah_axis
 from axis_quality import detect_ngram_repeat, run_quality_axis
-from axis_speedbench import ThinkingOffProxy
+from axis_speedbench import ThinkingOffProxy, run_speedbench_axis
 from axis_tokenizer import run_tokenizer_axis
+from longctx_sweep import run_longctx_sweep
 from axis_tools import run_tools_axis
 import dolsoe_eval
 MODEL='mock-model'
 CODES=re.compile(r'\b[A-Z]{2,8}-\d{3,8}\b')
 class State:
- def __init__(self):self.faults,self.secret,self.counter,self.requests=set(),None,0,[]
+ def __init__(self):self.faults,self.secret,self.counter,self.requests=set(),None,0,[];self.ctx=None;self.longctx_prev=''
  def f(self,n):return n in self.faults
 def _txt(ms):return '\n'.join(m['content'] for m in ms if isinstance(m,dict) and isinstance(m.get('content'),str))
 class Hd(BaseHTTPRequestHandler):
@@ -24,17 +25,18 @@ class Hd(BaseHTTPRequestHandler):
  def _sse(self,o,ev):
   if ev:self.wfile.write(b'event: message\n')
   self.wfile.write(b'data: '+json.dumps(o,ensure_ascii=False).encode()+b'\n\n');self.wfile.flush()
- def _send(self,c,fin,ms,stream):
+ def _send(self,c,fin,ms,stream,cached=0):
   p=sum(len(m.get('content')) for m in ms if isinstance(m,dict) and isinstance(m.get('content'),str))//3+12;n=max(1,len(c or '')//2)
+  details={'cached_tokens':cached}
   if self.server.state.f('finish_length'):fin='length'
   if not stream:
-   self._json(200,{'id':'x','object':'chat.completion','model':MODEL,'choices':[{'index':0,'message':{'role':'assistant','content':c},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n}});return
+   self._json(200,{'id':'x','object':'chat.completion','model':MODEL,'choices':[{'index':0,'message':{'role':'assistant','content':c},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n,'prompt_tokens_details':details}});return
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Connection','close');self.end_headers()
   ev=self.server.state.f('sse_event_line');step=max(1,len(c)//4) if c else 1
   for i in range(0,len(c),step) if c else [0]:
    piece=c[i:i+step] if c else ''
    self._sse({'id':'x','object':'chat.completion.chunk','model':MODEL,'choices':[{'index':0,'delta':{'role':'assistant','content':piece},'finish_reason':None}]},ev)
-  self._sse({'id':'x','object':'chat.completion.chunk','model':MODEL,'choices':[{'index':0,'delta':{},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n}},ev)
+  self._sse({'id':'x','object':'chat.completion.chunk','model':MODEL,'choices':[{'index':0,'delta':{},'finish_reason':fin}],'usage':{'prompt_tokens':p,'completion_tokens':n,'total_tokens':p+n,'prompt_tokens_details':details}},ev)
   self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
  def do_OPTIONS(self):
   self.server.state.requests.append({'method':'OPTIONS','path':self.path});self.send_response(204);self.send_header('Content-Length','0');self.send_header('Connection','close')
@@ -42,7 +44,10 @@ class Hd(BaseHTTPRequestHandler):
    for k,v in (('Access-Control-Allow-Origin','*'),('Access-Control-Allow-Methods','GET, POST, OPTIONS'),('Access-Control-Allow-Headers','*')):self.send_header(k,v)
   self.end_headers()
  def do_GET(self):
-  if self.path.startswith('/health'):self._json(200,{'status':'ok','ready':True,'model':MODEL,'version':'2.1.5-mock','cublas':not self.server.state.f('cublas_false'),'draft_svd':True,'vram_used_bytes':20*1024**3});return
+  if self.path.startswith('/health'):
+   h={'status':'ok','ready':True,'model':MODEL,'version':'2.1.5-mock','cublas':not self.server.state.f('cublas_false'),'draft_svd':True,'vram_used_bytes':20*1024**3}
+   if self.server.state.ctx is not None:h['ctx']=self.server.state.ctx
+   self._json(200,h);return
   if self.path.startswith('/v1/models'):self._json(200,{'data':[{'id':MODEL}]});return
   self._json(404,{})
  def do_POST(self):
@@ -50,6 +55,12 @@ class Hd(BaseHTTPRequestHandler):
   try:b=json.loads(self.rfile.read(n).decode()) if n else {}
   except Exception:b={}
   s=self.server.state;s.requests.append({'method':'POST','path':self.path,'body':b});ms=b.get('messages') if isinstance(b.get('messages'),list) else [];t,tools,stream=_txt(ms),b.get('tools'),bool(b.get('stream'));stop,temp=b.get('stop'),b.get('temperature')
+  cached=0
+  if '[LONGCTX' in t:
+   prev=s.longctx_prev;ml=min(len(prev),len(t));k=0
+   while k<ml and prev[k]==t[k]:k+=1
+   cached=min(k//3,len(t)//3+12)
+   s.longctx_prev=t
   if s.f('niah_504') and '비밀 코드' in t:self._json(504,{});return
   if '비밀 코드' in t:
    cs=[]
@@ -85,7 +96,7 @@ class Hd(BaseHTTPRequestHandler):
   c='한국어 답변입니다.'
   if s.f('hanja_inject'):c+=' 漢字混入'
   if s.f('loop_inject'):c='가나다라마바사아'*4
-  self._send(c,'stop',ms,stream)
+  self._send(c,'stop',ms,stream,cached)
 class Mock:
  def __init__(self):
   self.state=State();self.h=ThreadingHTTPServer(('127.0.0.1',0),Hd);self.h.state,self.h.daemon_threads=self.state,True;threading.Thread(target=self.h.serve_forever,daemon=True).start()
@@ -111,7 +122,7 @@ class T(unittest.TestCase):
  def test_healthy_all(self):
   with tempfile.TemporaryDirectory() as tmp:
    jp,mp=Path(tmp)/'r.json',Path(tmp)/'r.md'
-   self.assertEqual(dolsoe_eval.main(['--base-url',self.url,'--model',MODEL,'--axes','all','--niah-lengths','256','--speedbench-bin',self._fake(tmp),'--output',str(jp),'--md',str(mp),'--quiet']),0)
+   self.assertEqual(dolsoe_eval.main(['--base-url',self.url,'--model',MODEL,'--axes','all','--niah-lengths','256','--speedbench-bin',self._fake(tmp),'--longctx-mode','off','--output',str(jp),'--md',str(mp),'--quiet']),0)
    rep=json.loads(jp.read_text(encoding='utf-8'));self.assertEqual(rep['summary']['status'],'PASS')
    for a,r in rep['axes'].items():self.assertEqual(r['status'],'PASS',a)
    self.assertEqual(rep['summary']['counts']['PASS'],7);sp=rep['axes']['speedbench']['details'];ex=sp['extreme_workloads']
@@ -169,3 +180,46 @@ class T(unittest.TestCase):
    if line.startswith('data:') and line[5:].strip()!='[DONE]':
     obj=json.loads(line[5:]);usage=obj.get('usage') or usage
   self.assertIsNotNone(usage);self.assertEqual(usage.get('completion_tokens'),1)
+ def test_longctx_cold_and_cumulative(self):
+  r=run_speedbench_axis(self.url,MODEL,only_longctx=True,longctx_mode='full',longctx_max_k=4,longctx_step_k=2,longctx_cold_k=(2,4),longctx_decode_tokens=8,timeout=10.0)
+  self.assertEqual(r['status'],'PASS')
+  self._c(r,'longctx_sweep','PASS')
+  lc=r['details']['longctx']
+  self.assertEqual(lc['tokenizer_mode'],'heuristic')
+  self.assertEqual([x['target_k'] for x in lc['cold_prefill']],[2,4])
+  self.assertEqual([x['target_k'] for x in lc['cumulative_longctx']],[2,4])
+  for row in lc['cold_prefill']+lc['cumulative_longctx']:
+   for key in ('prompt_tokens','ttft_ms','prefill_tps','decode_tps','cached_tokens','completion_tokens','vram_used_mib'):
+    self.assertIsNotNone(row[key],key)
+  self.assertEqual(lc['cold_prefill'][0]['cached_tokens'],0)
+  self.assertGreater(lc['cumulative_longctx'][1]['cached_tokens'],0)
+  self.assertGreater(lc['cumulative_longctx'][1]['cache_hit_pct'],0)
+  s=lc['summary'];self.assertIsNotNone(s['decode_retention_pct']);self.assertIsNotNone(s['avg_cache_hit_pct'])
+  md='\n'.join(dolsoe_eval._render_speedbench({'longctx':lc}))
+  for m in ('목표 K','입력 tok','프리필 tok/s','TTFT ms','디코드 tok/s','캐시 tok','VRAM MiB','구간 K','신규 tok','캐시 적중률(%)','누적 프리필/디코드 곡선'):
+   self.assertIn(m,md)
+ def test_dolsoe_speedbench_longctx_cli(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   jp,mp=Path(tmp)/'r.json',Path(tmp)/'r.md'
+   rc=dolsoe_eval.main(['--base-url',self.url,'--model',MODEL,'--axes','speedbench','--speedbench-bin',self._fake(tmp),'--longctx-mode','milestones','--longctx-cold-k','2','--longctx-milestones','2,4','--longctx-decode-tokens','4','--output',str(jp),'--md',str(mp),'--quiet'])
+   self.assertEqual(rc,0)
+   rep=json.loads(jp.read_text(encoding='utf-8'));lc=rep['axes']['speedbench']['details']['longctx']
+   self.assertEqual([x['target_k'] for x in lc['cold_prefill']],[2])
+   self.assertEqual([x['target_k'] for x in lc['cumulative_longctx']],[2,4])
+   md=mp.read_text(encoding='utf-8')
+   for m in ('콜드 프리필 구간별','목표 K','캐시 tok','누적 프리필/디코드 곡선','캐시 적중률(%)'):
+    self.assertIn(m,md)
+ def test_longctx_milestones_and_ctx_clamp(self):
+  self.st.ctx=8192
+  d=run_longctx_sweep(self.url,MODEL,mode='full',max_k=128,step_k=2,cold_k=(2,16),decode_tokens=4,timeout=10.0)
+  self.assertEqual(d['ctx_limit_k'],7)
+  self.assertEqual(d['max_k_effective'],7)
+  self.assertEqual([x['target_k'] for x in d['cumulative_longctx']],[2,4,6])
+  self.assertEqual([x['target_k'] for x in d['cold_prefill']],[2])
+  self.st.ctx=18432
+  d2=run_longctx_sweep(self.url,MODEL,mode='milestones',max_k=128,cold_k=(2,),decode_tokens=4,timeout=10.0)
+  self.assertEqual(d2['ctx_limit_k'],17)
+  self.assertEqual([x['target_k'] for x in d2['cumulative_longctx']],[2,8,10,16])
+  md='\n'.join(dolsoe_eval._render_speedbench({'longctx':d2}))
+  self.assertIn('2K',md);self.assertIn('16K',md)
+  self.assertNotIn('32K',md)
