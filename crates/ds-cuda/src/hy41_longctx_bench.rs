@@ -70,13 +70,33 @@ fn free_mib(driver: &CudaDriver) -> Result<f64> {
     Ok(mib(driver.mem_get_info().map_err(err)?.0 as usize))
 }
 
+/// 프리필 전후 프로세스 카운터. 각 파일을 한 번씩 읽어 측정 자체의 syscr 2건을 뺀다.
+fn proc_counts() -> Option<[u64; 3]> {
+    use std::io::Read;
+    let mut buf = [0u8; 4096];
+    let n = std::fs::File::open("/proc/self/stat").ok()?.read(&mut buf).ok()?;
+    let stat = std::str::from_utf8(&buf[..n]).ok()?;
+    let major = stat.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()?;
+    let n = std::fs::File::open("/proc/self/io").ok()?.read(&mut buf).ok()?;
+    let io = std::str::from_utf8(&buf[..n]).ok()?;
+    let count = |key: &str| io.lines().find_map(|l| l.strip_prefix(key))?.trim().parse::<u64>().ok();
+    Some([major, count("syscr:")?, count("read_bytes:")?])
+}
+
 fn prefill(e: &mut Hy41E2eExecutor<'_, '_>, driver: &CudaDriver, ids: &[u32]) -> Result<(Pf, Vec<f32>, Vec<f32>)> {
     let s = &e.cache.pf_stats;
     let (h0, b0, c0, g0) = (s.hit_experts, s.bus_experts, s.cpu_experts, s.bus_bytes);
     let p0 = e.pf_phase_s;
+    let lookup = e.engram_lookup_ms();
+    let before = proc_counts();
     let t = Instant::now();
     let (logits, hidden) = e.forward_prefill_chunked(ids)?;
     let wall = t.elapsed().as_secs_f64();
+    if let (Some(a), Some(z)) = (before, proc_counts()) {
+        eprintln!("LONGCTX_IO end={} n={} wall_s={wall:.6} wait_ms={:.3} majflt={} syscr={} read_bytes={} direct={}",
+            e.pos, ids.len(), e.engram_lookup_ms() - lookup, z[0]-a[0],
+            (z[1]-a[1]).saturating_sub(2), z[2]-a[2], e.engram_direct_io());
+    }
     let s = &e.cache.pf_stats;
     let pf = Pf {
         wall,
@@ -271,11 +291,10 @@ fn hy41_longctx_bench() -> Result<()> {
         let (p0, p1) = (i * step, (i + 1) * step);
         let res = (|| -> Result<()> {
             if e.pos < p0 {
-                let t = Instant::now();
                 std::env::set_var("HY41_PREFILL_CHUNK", adv.to_string());
                 let a0 = e.pos;
-                e.forward_prefill_chunked(&ids[a0..p0])?;
-                eprintln!("LONGCTX_ADV {a0}..{p0} chunk={adv} wall_s={:.2}", t.elapsed().as_secs_f64());
+                let (pf, _, _) = prefill(&mut e, &driver, &ids[a0..p0])?;
+                eprintln!("LONGCTX_ADV {a0}..{p0} chunk={adv} wall_s={:.2}", pf.wall);
             }
             if e.pos != p0 {
                 return Err(format!("pos 불일치 {} != {p0}", e.pos));

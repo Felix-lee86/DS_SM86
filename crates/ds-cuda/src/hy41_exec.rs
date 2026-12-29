@@ -3561,24 +3561,32 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         vision_spans: &[(usize, &[f32])],
         big: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let n_big = token_ids.len().div_ceil(big);
-        let mut last = (Vec::new(), Vec::new());
-        for (ci, chunk) in token_ids.chunks(big).enumerate() {
-            let c0 = ci * big;
-            let mut overrides: Vec<(usize, &[f32])> = Vec::new();
-            for &(span_start, emb) in vision_spans {
-                let span_end = span_start + emb.len() / D;
-                for g in span_start.max(c0)..span_end.min(c0 + chunk.len()) {
-                    let off = (g - span_start) * D;
-                    overrides.push((g - c0, &emb[off..off + D]));
+        std::thread::scope(|scope| {
+            let pipe = match &self.engram {
+                Some(eng) if hy41_pf_wide() > ROWS => crate::hy41_engram::prefill::Pipe::start(
+                    scope, eng, &self.token_history, self.pos, token_ids, big,
+                )?,
+                _ => None,
+            };
+            let n_big = token_ids.len().div_ceil(big);
+            let mut last = (Vec::new(), Vec::new());
+            for (ci, chunk) in token_ids.chunks(big).enumerate() {
+                let c0 = ci * big;
+                let mut overrides: Vec<(usize, &[f32])> = Vec::new();
+                for &(span_start, emb) in vision_spans {
+                    let span_end = span_start + emb.len() / D;
+                    for g in span_start.max(c0)..span_end.min(c0 + chunk.len()) {
+                        let off = (g - span_start) * D;
+                        overrides.push((g - c0, &emb[off..off + D]));
+                    }
+                }
+                let r = self.forward_superchunk(chunk, &overrides, ci + 1 == n_big, pipe.as_ref())?;
+                if ci + 1 == n_big {
+                    last = r;
                 }
             }
-            let r = self.forward_superchunk(chunk, &overrides, ci + 1 == n_big)?;
-            if ci + 1 == n_big {
-                last = r;
-            }
-        }
-        Ok(last)
+            Ok(last)
+        })
     }
 
     /// 그룹 상태 버퍼를 `groups`개 이상으로 보장한다.
@@ -3624,6 +3632,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         tokens: &[u32],
         overrides: &[(usize, &[f32])],
         want_last: bool,
+        pipe: Option<&crate::hy41_engram::prefill::Pipe>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let n = tokens.len();
         if self.pos + n > self.cap {
@@ -3640,7 +3649,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         self.token_history.truncate(start);
         self.token_history.extend_from_slice(tokens);
         if let Some(eng) = self.engram.as_mut() {
-            // 프리페치는 M<=16 단일 배치 전용 → 비활성화하고 그룹별 동기 조회를 쓴다.
+            // 디코드용 단일 배치 프리페치와 프리필 파이프는 별개다.
             eng.begin_prefetch(&[], &[], 0);
         }
         let a8_len = self.a8_scratch.len();
@@ -3652,7 +3661,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             Vec::new()
         };
         let mut eng_pre = match self.engram.as_mut() {
-            Some(eng) if !tiles.is_empty() => eng.prefill_lookups(&self.token_history, start, &spans),
+            Some(eng) if !tiles.is_empty() && pipe.is_none() => eng.prefill_lookups(&self.token_history, start, &spans),
             _ => Vec::new(),
         };
         let (mut t_a, mut t_moe, mut t_c) = (0f64, 0f64, 0f64);
@@ -3668,21 +3677,33 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         }
         for layer in 0..HY41_NUM_LAYERS {
             let moe = layer != 0;
+            let slot = crate::hy41_engram::layer_slot_idx(layer);
+            // 조회 대기 시간은 어텐션 측정에서 제외한다. 해당 층을 소비한 즉시 호스트 버퍼를 놓는다.
+            let mut items = Vec::new();
+            if let (Some(slot), Some(eng)) = (slot, self.engram.as_mut()) {
+                if let Some(pipe) = pipe {
+                    let wait = Instant::now();
+                    let (ready, _pages) = pipe.take_slot(slot)?;
+                    let ms = wait.elapsed().as_secs_f64() * 1e3;
+                    eng.lookup_ms += ms;
+                    items = ready;
+                    #[cfg(test)]
+                    eprintln!("[hy41-engram-pf] pos={start} slot={slot} wait_ms={ms:.3} pages={_pages}");
+                } else if !eng_pre.is_empty() {
+                    items = std::mem::take(&mut eng_pre[slot]);
+                }
+            }
             let t0 = Instant::now();
             let mut routes = Vec::with_capacity(if moe { ng } else { 0 });
             if !tiles.is_empty() {
-                // Engram은 타일 일괄 5투영(조회는 층 루프 전 병렬 선계산), 어텐션은 256행 타일,
-                // MoE는 청크 전체를 한 번에 처리한다(타일 버퍼와 청크 상태 분리).
-                let slot = crate::hy41_engram::layer_slot_idx(layer);
+                // Engram은 타일 일괄 5투영, MoE는 청크 전체를 한 번에 처리한다.
                 for &(o, mt) in &tiles {
                     let streams = self.pf.as_ref().ok_or("프리필 상태 미할당")?.streams.as_raw() + (o * 4 * D * 4) as u64;
-                    if let (Some(ew), Some(slot)) = (self.exec.w.layers[layer].engram.as_ref(), slot) {
-                        if self.engram.is_some() {
-                            let g_tile = mt.div_ceil(ROWS);
-                            let items: Vec<_> = eng_pre[slot].drain(0..g_tile).collect();
-                            let eng = self.engram.as_mut().unwrap();
-                            eng.apply_lookup_wide(layer, &mut self.exec, ew, items, mt, streams)?;
-                        }
+                    if let (Some(ew), Some(_), Some(eng)) =
+                        (self.exec.w.layers[layer].engram.as_ref(), slot, self.engram.as_mut())
+                    {
+                        let tile = items.drain(..mt.div_ceil(ROWS)).collect();
+                        eng.apply_lookup_wide(layer, &mut self.exec, ew, tile, mt, streams)?;
                     }
                     self.exec.run_attn_wide(layer, start + o, mt, streams)?;
                     if moe {

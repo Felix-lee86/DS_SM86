@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "hy41_engram_prefill.rs"]
+pub(crate) mod prefill;
+
 const D: usize = 3072;
 const HEAD_DIM: usize = 96;
 const N_COLS: usize = 16;
@@ -263,6 +267,8 @@ struct DirectTableFile {
     fd: i32,
     #[cfg(target_os = "linux")]
     direct: bool,
+    #[cfg(target_os = "linux")]
+    file_id: (u64, u64),
     #[cfg(not(target_os = "linux"))]
     file: File,
     data_offset: u64,
@@ -315,6 +321,9 @@ impl DirectTableFile {
         {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            let meta = f.metadata().map_err(err)?;
+            let file_id = (meta.dev(), meta.ino());
             extern "C" {
                 fn open(path: *const i8, oflag: i32, ...) -> i32;
                 fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
@@ -328,6 +337,7 @@ impl DirectTableFile {
                 return Ok(Self {
                     fd,
                     direct: true,
+                    file_id,
                     data_offset,
                     num_rows: expected_rows,
                 });
@@ -342,6 +352,7 @@ impl DirectTableFile {
             Ok(Self {
                 fd: fd2,
                 direct: false,
+                file_id,
                 data_offset,
                 num_rows: expected_rows,
             })
@@ -549,8 +560,13 @@ impl RowLruCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        let mut guard = m.lock().unwrap();
-        let inner = &mut *guard;
+        let hit = self.lookup_locked(&mut m.lock().unwrap(), tag, dst);
+        let counter = if hit { &self.hits } else { &self.misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+        hit
+    }
+
+    fn lookup_locked(&self, inner: &mut LruInner, tag: u64, dst: &mut [u8; ROW_BYTES]) -> bool {
         let idx = lru_set_index(tag, self.mask);
         inner.clock = inner.clock.wrapping_add(1);
         let c = inner.clock.max(1);
@@ -559,13 +575,9 @@ impl RowLruCache {
             if slot.stamp != 0 && slot.tag == tag {
                 slot.stamp = c;
                 dst.copy_from_slice(&slot.data);
-                drop(guard);
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
         }
-        drop(guard);
-        self.misses.fetch_add(1, Ordering::Relaxed);
         false
     }
 
@@ -574,8 +586,10 @@ impl RowLruCache {
         let Some(m) = &self.inner else {
             return;
         };
-        let mut guard = m.lock().unwrap();
-        let inner = &mut *guard;
+        self.insert_locked(&mut m.lock().unwrap(), tag, data);
+    }
+
+    fn insert_locked(&self, inner: &mut LruInner, tag: u64, data: &[u8; ROW_BYTES]) {
         let idx = lru_set_index(tag, self.mask);
         inner.clock = inner.clock.wrapping_add(1);
         let c = inner.clock.max(1);
@@ -703,15 +717,13 @@ pub(crate) fn layer_slot_idx(layer_id: usize) -> Option<usize> {
     ENGRAM_LAYERS.iter().position(|&l| l == layer_id)
 }
 
-fn compute_layer_lookup(
+fn hash_rows(
     ls: &EngramHostLayer,
-    layer_slot: usize,
-    lru: &RowLruCache,
     pad_id: u32,
     image_token_id: Option<u32>,
     prev_tokens: [Option<u32>; 2],
     cur_tokens: &[u32],
-) -> PrefetchItem {
+) -> (Vec<usize>, Vec<u8>) {
     let m = cur_tokens.len();
     let map_tok = |tok: u32| -> i64 {
         let idx = tok as usize;
@@ -762,6 +774,38 @@ fn compute_layer_lookup(
         }
     }
 
+    (row_ids, keep)
+}
+
+fn normalize_head(ls: &EngramHostLayer, col: usize, raw: &[u8; ROW_BYTES], dst: &mut [f32]) {
+    let mut vals = [0.0f32; HEAD_DIM];
+    if matches!(ls.table, EngramTable::Bf16(_)) {
+        for (v, b) in vals.iter_mut().zip(raw.chunks_exact(2)) {
+            *v = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        }
+    } else {
+        unpack_int4(raw, &mut vals);
+    }
+    let mut sq = 0.0f32;
+    for v in vals { sq += v * v; }
+    let inv = 1.0f32 / (sq / (HEAD_DIM as f32) + ENGRAM_NORM_EPS).sqrt();
+    let wn = &ls.head_norms[col];
+    for d in 0..HEAD_DIM {
+        dst[d] = vals[d] * inv * wn[d];
+    }
+}
+
+fn compute_layer_lookup(
+    ls: &EngramHostLayer,
+    layer_slot: usize,
+    lru: &RowLruCache,
+    pad_id: u32,
+    image_token_id: Option<u32>,
+    prev_tokens: [Option<u32>; 2],
+    cur_tokens: &[u32],
+) -> PrefetchItem {
+    let m = cur_tokens.len();
+    let (row_ids, keep) = hash_rows(ls, pad_id, image_token_id, prev_tokens, cur_tokens);
     // (layer_slot, col, row) 유니크 태그로 중복 제거 + LRU 선조회
     let mut uniq_tags: Vec<(u64, usize)> = Vec::with_capacity(m * N_COLS);
     for t in 0..m {
@@ -832,23 +876,8 @@ fn compute_layer_lookup(
                 .binary_search_by_key(&tag, |x| x.0)
                 .map_err(|_| "Engram LRU 유니크 태그 탐색 실패".to_string())?;
             let raw = &uniq_rows[ui];
-            let mut vals = [0.0f32; HEAD_DIM];
-            if matches!(ls.table, EngramTable::Bf16(_)) {
-                for (v, b) in vals.iter_mut().zip(raw.chunks_exact(2)) {
-                    *v = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
-                }
-            } else {
-                unpack_int4(raw, &mut vals);
-            }
-            let mut sq = 0.0f32;
-            for v in vals { sq += v * v; }
-            let inv = 1.0f32 / (sq / (HEAD_DIM as f32) + ENGRAM_NORM_EPS).sqrt();
-            let wn = &ls.head_norms[col];
-            let dst =
-                &mut emb_host[t * PLE_DIM + col * HEAD_DIM..t * PLE_DIM + (col + 1) * HEAD_DIM];
-            for d in 0..HEAD_DIM {
-                dst[d] = vals[d] * inv * wn[d];
-            }
+            let off = t * PLE_DIM + col * HEAD_DIM;
+            normalize_head(ls, col, raw, &mut emb_host[off..off + HEAD_DIM]);
         }
     }
     Ok((emb_host, keep, n_uniq as u64))
