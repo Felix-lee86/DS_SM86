@@ -561,6 +561,9 @@ impl<'d> Qwen4Exec<'d> {
         zero_fill(self.drv, &self.stream, b.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
         zero_fill(self.drv, &self.stream, b.counter, 16)?;
         zero_fill(self.drv, &self.stream, b.rope_delta, 16)?;
+        if let Some(fq) = &self.fq2 {
+            zero_fill(self.drv, &self.stream, fq.hc_cnt, 64)?;
+        }
         self.reset_verify()?;
         Ok(())
     }

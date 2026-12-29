@@ -19,6 +19,10 @@ pub(crate) struct Fitq2Exec<'d> {
     blk_x: Cell<u64>,
     blk_sign: Cell<u64>,
     blk_rows: Cell<usize>,
+    /// HC up 스트림 분할 판(`fitq2_hc_up_mix4_kernel`)의 스트림별 결과 `[16][4][8][128]` f32와 열 구간 카운터 16개.
+    /// 카운터는 런치마다 0으로 돌아오고 `Qwen4Exec::reset`이 0으로 맞춘다(메인 스트림 전용).
+    pub(crate) hc_ws: u64,
+    pub(crate) hc_cnt: u64,
 }
 
 impl<'d> Fitq2Exec<'d> {
@@ -32,6 +36,8 @@ impl<'d> Fitq2Exec<'d> {
             blk_x: Cell::new(0),
             blk_sign: Cell::new(0),
             blk_rows: Cell::new(0),
+            hc_ws: dev_alloc(drv, keep, 16 * 4 * 8 * 128 * 4)?,
+            hc_cnt: dev_alloc(drv, keep, 64)?,
         })
     }
 
@@ -407,7 +413,8 @@ impl<'a, 'd> Batch<'a, 'd> {
                 }
             }
             // 4) [lo 역-FHT128 + SiLU(/4) + hc.up A8 양자화(CTA 내 SMEM)] + hc.up + 역-FHT128
-            //    + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화 1커널 융합
+            //    + sigmoid*xn 4스트림 평균 + tap + 후속 blk_in A8 양자화 1커널 융합.
+            //    (열 구간 16 × 스트림 4) CTA로 나누고 W·xn을 선행 로드, 마지막 CTA가 4스트림 평균(같은 순서, 비트 동일).
             let (dos, usg) = (h.down.out_signs, h.up.sign_in);
             let (a_out, sc_out, sum_out) = if rot_sign != 0 {
                 self.buffers_at(self.fq.blk)
@@ -416,9 +423,10 @@ impl<'a, 'd> Batch<'a, 'd> {
             };
             {
                 let (wup, sup, uos, u) = (h.up.data, h.up.s_row, h.up.out_signs, h.up.unit);
-                let mut p = kargs![wup, sup, uos, lo, dos, usg, xn, blk, tap, rot_sign, a_out, sc_out, sum_out, u, m];
+                let (ws, cnt) = (self.fq.hc_ws, self.fq.hc_cnt);
+                let mut p = kargs![wup, sup, uos, lo, dos, usg, xn, blk, tap, rot_sign, a_out, sc_out, sum_out, u, m, ws, cnt];
                 unsafe {
-                    self.k.launch("fitq2_hc_up_mix_quant_kernel", [16, 1, 1], 512, 0, self.st, &mut p)?;
+                    self.k.launch("fitq2_hc_up_mix4_kernel", [16, 4, 1], 256, 0, self.st, &mut p)?;
                 }
             }
             if rot_sign != 0 {
@@ -534,16 +542,15 @@ impl<'a, 'd> Batch<'a, 'd> {
             if let Some([uids, umask, n_uniq]) = self.uniq.filter(|_| m >= 1 && m <= 8) {
                 let max_e = (top * m).min(64);
                 let mut p = kargs![table, ids, uids, umask, n_uniq, a, sc, sum, y, n, k, e, rot, route];
-                unsafe {
-                    self.k.launch(
-                        "fitq2_q4_moe_b128_kernel",
-                        [n / 128, max_e, 1],
-                        512,
-                        0,
-                        self.st,
-                        &mut p,
-                    )?;
-                }
+                // Phase 2B: kb행 협력 cp.async 판(같은 누산 순서 → 비트 동일). plain8 전문가가 있으면 기존 커널.
+                let (name, gx, block) = if set.codes.len() != 256 || set.codes.contains(&15) {
+                    ("fitq2_q4_moe_b128_kernel", n / 128, 512)
+                } else if rot == 128 {
+                    ("fitq2_q4d_moe8_kernel", n / 128, 256)
+                } else {
+                    ("fitq2_q4d_moe2_kernel", n / 32, 64)
+                };
+                unsafe { self.k.launch(name, [gx, max_e, 1], block, 0, self.st, &mut p)? };
                 continue;
             }
             let mut p = kargs![table, ids, a, sc, sum, y, n, k, m, e, top, rot, route];
