@@ -27,6 +27,8 @@
 
 > 측정 환경: `NVIDIA GeForce RTX 3090 24GB` (`sm_86`, `CUDA_VISIBLE_DEVICES=0` 단독) + `Xeon E5-2678 v3` (12C/24T, 125.6 GiB DDR3) + Samsung PM981 NVMe, 단일 바이너리 `ds-server v3.1.0` (**19 cubin 전원 `spill 0 B · stack 0 B`**, `cargo test --workspace` **582/582 PASS**, `scripts/eval` **15/15 PASS**).
 
+![돌쇠엔진 v3.1.0 Hy4.1-flash-FITQ2-3.05bpw 공식 실측 벤치마크](docs/BENCHMARK_HY41_v3.1.0_2026-12-29.png)
+
 ### `Hy4.1-flash-FITQ2-3.05bpw` 핵심 성과 (`84 GiB`, VRAM `22.72 GiB`, `128K` 자동)
 - **GPU Hot-LRU + PCIe Bus + AVX2 CPU 3-Way 하이브리드** + 자동 히트맵 + `kv_b` 원본 `fq5` 직독(`-689 MiB`, `+292` 슬롯) + Engram 4층 전역 4KiB 병합·Linux AIO 비동기 중첩(`128K` 프리필 `3.17×`) + DSA 다중 CTA 인덱서(`128K` 디코드 평탄) + 8K 선행 H2D(`+20%`) + 멀티턴 프리픽스 KV 재사용(`32K+128` TTFT `3.2×`, `0/120,832` 비트 동일).
 - **공식 SpeedBench Standard 8분야 개별 (`tok/s`, 고정 12문항 `12/12 PASS`, Hard 120K `869.7 PF / 34.21 Dec` PASS, NIAH 32K/64K `3/3` PASS, Tokenizer `5/5` 0오차, Tools `4/4` 결함 0):**
