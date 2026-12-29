@@ -38,6 +38,8 @@ pub const HY41_DSA_LAYERS: [usize; 12] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37
 pub const HY41_ENGRAM_LAYERS: [usize; 4] = [1, 11, 21, 31];
 /// 내장 `DFly2.1` 드래프터 층 수.
 pub const HY41_DFLY_LAYERS: usize = 5;
+/// DFly2.1 드래프터가 KV를 공유하는 타깃 DSA층 5개(모두 32-head DSA).
+pub const DFLY_TARGET_KV_LAYERS: [usize; HY41_DFLY_LAYERS] = [25, 29, 33, 37, 41];
 /// 내장 `SigLIP2` 비전 층 수.
 pub const HY41_VISION_LAYERS: usize = 27;
 /// Engram `value/query/key` 투영 출력 차원(`ple_dim`).
