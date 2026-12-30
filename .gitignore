@@ -17,3 +17,4 @@ online_collect_shards/
 *.nsys-rep
 *.sqlite
 *.tmp
+__pycache__/

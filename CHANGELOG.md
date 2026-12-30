@@ -8,6 +8,33 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.3.0] - 2026-12-30 (마이너 업데이트 — 12GB Muse 원클릭 `2.45bpw` · 2장 멀티 GPU 파이프라인 병렬(PP) · PR #4 비-Linux 빌드)
+
+### 추가 (Added)
+- **12GB Muse 원클릭 (`Muse-Glimmer-1.5-30B-FITQ2-2.45bpw`, 환경변수 0개)**:
+  - `--drafter-path`만 지정하면 Spec(DFlash2) + SVD512 자동 ON (`DS_SPEC_DECODE` 드래프터 지정 시 자동 `1`, PP·명시 `0` 제외).
+  - 12GB 자동 산정 `DS_G12_AUTO_FIT` (`rows,near`): 프리필 `1024행` · Near `32K`, VRAM **`10.35 / 12 GiB`**, 컨텍스트 `256K`.
+  - FITQ 1.0 `t4` Exact BF16 selector 코드북 직접 지원(`Muse DFlash2 t4` 드래프터 `1.44 GiB`), `fq6` 헤드는 `lmhead_svd512.bin` 불필요 안내 추가.
+- **`/health` 신규 필드**: `near_cap`(실제 Near 토큰 수), 실제 `ctx`, `pp`(PP 분할 상태). `DS_MAX_PROMPT_TOKENS`는 `serving_context_cap()`으로 엔진 컨텍스트 상한과 자동 정합(기존 고정 `32768` 폴백 제거, 모델별 상한 적용).
+- **2장 멀티 GPU 파이프라인 병렬 (PP, `ds-cuda::pp`)**: `CUDA_VISIBLE_DEVICES=0,1 DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1`.
+  - Muse FITQ2 `3.8bpw` 36/16층 (`3090 12.5 + 3060 6.8 GiB`) AR `31.1 tok/s`, Qwen4 FITQ2 `3.75bpw` 28/12층 (`11.5 + 5.3 GiB`) AR `101.1~102.0 tok/s`, 7.8K Far 통과. 커널 수정 0줄.
+  - 제약: PP는 `DS_MAX_RUNNING>=2`·FITQ1 거부, Spec 자동 활성화 제외.
+- **PR [#4](https://github.com/Felix-lee86/DS_SM86/pull/4) (`jamessmhong-droid`, `845dd21`)**: 비-Linux 빌드에서 Linux 전용 `hy41_exec` 헬퍼 게이팅 및 `DFLY_TARGET_KV_LAYERS` 이동(원저자 유지 병합).
+- **PR [#9](https://github.com/Felix-lee86/DS_SM86/pull/9)**: `/health`에 실제 OS Host RAM 텔레메트리 보고, Muse FITQ2 Split-K CTA를 GPU SM 수 기반으로 조정.
+- **PR [#7](https://github.com/Felix-lee86/DS_SM86/pull/7)**: Anthropic `/v1/messages` 공식 스펙 + OpenAI `/v1/responses` API.
+- **PR [#8](https://github.com/Felix-lee86/DS_SM86/pull/8)**: 외부 의존성 0 `response_format` JSON Schema 제약 디코딩(Muse·Qwen4·Hy4.1).
+- **PR [#5](https://github.com/Felix-lee86/DS_SM86/pull/5)**: 프리필 청크·디코드 중단 및 클라이언트 단절/타임아웃 전파.
+- 위 PR #4·#5·#7·#8·#9는 모두 기여자 `@jamessmhong-droid` 님의 원저자 커밋으로 리베이스·통합되었습니다. 감사드립니다.
+
+### 변경 (Changed)
+- `Cargo.toml` `workspace.package.version` `3.2.0 → 3.3.0`.
+- 문서: 레포 루트 `AGENTS.md`(AI 에이전트 전용 원스톱 가이드), `docs/RELEASE_QA_v3.3.0.md`, `README.md`·`docs/USER_CASES.md` 갱신, 공식 성적표 `docs/BENCHMARK_MUSE_12G_PP_v3.3.0_2026-12-30.png`.
+
+### 검증 (Verified)
+- 21 cubin 전원 `spill 0 B`, `cargo test --workspace` 고유 **763 PASS / 실패 0**, 경고 0.
+- 12GB Muse `2.45bpw` 공식 **8/8 PASS**, SpeedBench Thinking ON `207.2~282.9 tok/s`, 2K→128K 디코드 유지율 `98.2%`, 130K Hard `3/3`.
+- 40문항 지능·도구호출 A/B: 24GB `3.8bpw` **39/40** vs 12GB `2.45bpw` **39/40** (유지율 `100.0%`, 회귀 0).
+
 ## [3.2.0] - 2026-12-30 (마이너 업데이트 — 다중 동시성 `DS_MAX_RUNNING=1..4` · 배치 Spec · 능동 Far 1M×4 · 공유 Prefix · Unified 1-Pass)
 
 ### 추가 (Added)

@@ -3,10 +3,12 @@
 ## 목표와 정의
 
 - **목표:** 멀티 GPU·엔터프라이즈 카드 없이 **소비자용 단일 NVIDIA GPU 1장(`sm_86`, 12GB / 16GB / 24GB)**에서 **모델 체급(가중치) × 초장문 컨텍스트(128K~1M) × 실시간 속도**를 동시에 물리 한계까지 끌어쓰는 것.
-- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**19 cubin / 588 테스트 PASS · 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2/DFly2.1 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
+- **지원 구성 (`v3.3.0`):** 단일 GPU **12GB / 16GB / 24GB** + **2장 멀티 GPU 파이프라인 병렬(PP, 예: 3090+3060)**.
+- **AI 에이전트용 안내:** 이 레포를 처음 보는 AI 에이전트는 [`AGENTS.md`](AGENTS.md)(모델·빌드·실행·`/health` 검증 단일 진실원천)를 먼저 읽으세요.
+- **정의 (Direct Engine):** Python 런타임·범용 프레임워크 계층 없이 Rust 호스트 + `sm_86` 오프라인 `.cubin`(**21 cubin / 763 테스트 PASS · 전원 `spill 0 B`**)을 직접 구동하며, **FITQ 2.0 16종 통합 코덱(`fq0p5`..`fq6`, `plain8`, `int8row`) + FITQ 1.0 하위 호환** · Zero-VRAM 비전(`+0 B`) · 장문 O(1) 희소/INT8 KV · DFlash2/DFly2.1 투기 디코딩을 단일 바이너리(`ds-server`)에 통합.
 - OpenAI/Anthropic 호환 HTTP·SSE API(텍스트·비전 `image_url`·도구 호출)와 내장 한국어 UI 제공, `fitq_manifest.json` / `model.fitq` 자동 포맷·모델 분기.
 
-### 단일 카드 VRAM별 가중치 × 컨텍스트 라인업 (`v3.1.0` FITQ 2.0)
+### VRAM별 가중치 × 컨텍스트 라인업 (`v3.3.0` FITQ 2.0)
 
 | 구분 | 모델 (HuggingFace 공개) | 가중치 / 총 VRAM | 컨텍스트 | 특징 |
 |---|---|---|---|---|
@@ -14,13 +16,64 @@
 | `24GB 메인 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `15.79 / 21.57 GiB` | `1M` (`Near 512K`) | **공식 7/7 ALL PASS**, 부팅 `6.79s`(Lazy 비전), Spec `27.15ms` / `516~523 tok/s`, KL `0.0117` |
 | `24GB 메인 (MoE · 풀스펙)` | [`Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | `15.87 / 22.11 GiB` | **`384K` 자동** (`INT8 KV`) | **v3.1.0 대폭 가속**: SpeedBench `191~424 tok/s` (`+14~56%`), AR **`165.8`** (`+36%`), 16K PF **`6,952`** (`+54%`), PLE 100% RAM 상주, Zero-VRAM 비전, QSA |
 | `16GB 확장 (Dense · 1M)` | [`Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | `13.19 / 14.96 GiB` | `1M` (`Near 64K`) | `DS_EMBED_ON_HOST=1` · `DS_FITQ_PREFILL_ROWS=1024`, 기본 1M · SVD+비전 ON |
+| `12GB 원클릭 (Dense · 256K)` | [`Muse-Glimmer-1.5-30B-FITQ2-2.45bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-2.45bpw) | `10.35 / 12 GiB` | `256K` (`Near 32K`, `DS_G12_AUTO_FIT`) | **`v3.3.0` 신규**: 환경변수 0개 · `--drafter-path`만으로 Spec+SVD512 자동 ON, 공식 `8/8 PASS`, SpeedBench `207~283 tok/s`, 40문항 `39/40` (24GB 대비 유지율 `100%`) |
+| `2장 PP (3090+3060 / 12G+12G)` | `Muse 3.8bpw` · `Qwen4 3.75bpw` (FITQ2) | Muse `12.5+6.8 GiB` · Qwen4 `11.5+5.3 GiB` | 단독 기동과 동일 | **`v3.3.0` 신규**: `DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1`, Muse 36/16층 AR `31.1`, Qwen4 28/12층 AR `101.1~102.0 tok/s`, 커널 수정 0줄 |
 | `12GB 확장 (MoE · 256K)` | [`Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | `7.84 / 11.39 GiB` | **`256K` 자동** (`INT8 KV`) | **v3.1.0 대폭 가속**: SpeedBench `228~484 tok/s` (`+25~85%`), AR **`186.3`** (`+41%`), 16K PF `3,762`, 비전(`+0 B`), `AR==Spec 3/3` |
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
-운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.1.0.md`](docs/RELEASE_QA_v3.1.0.md)를 참고하세요.
+운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.3.0.md`](docs/RELEASE_QA_v3.3.0.md)(이전: [`v3.2.0`](docs/RELEASE_QA_v3.2.0.md) · [`v3.1.0`](docs/RELEASE_QA_v3.1.0.md))를 참고하세요.
 동시성(`DS_MAX_RUNNING`)·Far KV·공유 Prefix·배치 Spec 파라미터와 하드웨어별 실행 예시는 [`docs/CONCURRENCY_GUIDE.md`](docs/CONCURRENCY_GUIDE.md)를 참고하세요.
 
-**현재 버전:** [`v3.1.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.1.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+**현재 버전:** [`v3.3.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.3.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
+
+---
+
+## v3.3.0 마이너 업데이트 — 12GB Muse 원클릭(2.45bpw) · 2장 멀티 GPU 파이프라인 병렬(PP) · PR #4 비-Linux 빌드
+
+> 측정 환경: `RTX 3090 24GB` (`Muse 3.8bpw`, `290 W`) vs `RTX 3060 12GB` (`Muse 2.45bpw`, `170 W`) 1차 실측 + 2장 PP(`3090+3060`). 단일 바이너리 `ds-server v3.3.0` (**21 cubin 전원 `spill 0 B`**, `cargo test --workspace` 고유 **763 PASS / 실패 0**, 경고 0). 커널(`.cu`) 수정 0줄.
+
+> **v3.3.0 통합 PR (기여: `@jamessmhong-droid` 감사):** #4 비-Linux 빌드 · #9 `/health` OS Host RAM 텔레메트리 + SM 기반 Split-K CTA · #7 Anthropic `/v1/messages` + OpenAI `/v1/responses` · #8 외부 의존성 0 JSON Schema 제약 디코딩 · #5 프리필 청크·디코드 취소 및 클라이언트 단절 전파.
+
+![돌쇠엔진 v3.3.0 24GB vs 12GB 대조 및 2장 PP 공식 성적표](docs/BENCHMARK_MUSE_12G_PP_v3.3.0_2026-12-30.png)
+
+### 1. 12GB 원클릭 — [`Muse-Glimmer-1.5-30B-FITQ2-2.45bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-2.45bpw) (`10.35 / 12 GiB`, `256K`)
+- 환경변수 0개, `--drafter-path`만 지정하면 Spec(DFlash2) + SVD512 자동 ON. `DS_G12_AUTO_FIT`이 프리필 `1024행` · Near `32K`를 자동 산정. 공식 **`8/8 PASS`**.
+- **SpeedBench 8분야 개별 (Thinking ON, `tok/s`, 평균 단독 표기 없음):**
+
+| 분야 | 24GB `3.8bpw` (3090) | 12GB `2.45bpw` (3060) | 12GB / 24GB |
+|---|---:|---:|---:|
+| `reasoning` | 498.5 | **272.4** | 54.6% |
+| `prose` | 487.6 | **277.6** | 56.9% |
+| `random` | 467.9 | **261.5** | 55.9% |
+| `literature` | 466.6 | **243.6** | 52.2% |
+| `json` | 460.8 | **253.3** | 55.0% |
+| `code` | 413.3 | **282.9** | 68.4% |
+| `math` | 405.8 | **244.2** | 60.2% |
+| `pattern` | 282.8 | **207.2** | 73.3% |
+
+- **LongCTX 프리필 (`tok/s`, 24GB 콜드 / 12GB 누적):** `2K` 2,864 / 1,082 · `16K` 3,026 / 1,087 · `32K` 3,048 / 1,096 · `128K` 3,097 / 790 (12GB `64K` 883 · `96K` 809). 12GB 2K→128K 디코드 유지율 **`98.2%`** (`23.7 → 23.3 tok/s`).
+- **Hard 130K (`130,816` tok) 양쪽 `3/3` PASS:** 24GB 디코드 `136.2` vs 12GB `43.6 tok/s`.
+- **40문항 지능·도구호출 A/B (`T=0`, `max_tokens=4096`, 절단 0):** 24GB `3.8bpw` **39/40** vs 12GB `2.45bpw` **39/40** — 유지율 **`100.0%`**, 회귀 0 (도구호출 `11/12`·코딩 `10/10`·수학논리 `10/10`·한국어 `8/8` 동일).
+
+### 2. 2장 멀티 GPU 파이프라인 병렬 (PP) — `CUDA_VISIBLE_DEVICES=0,1 DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1`
+- **Muse `3.8bpw`:** 36/16층 분할, `3090 12.5 + 3060 6.8 GiB`, AR **`31.1 tok/s`**.
+- **Qwen4 `3.75bpw`:** 28/12층 분할, `3090 11.5 + 3060 5.3 GiB`, AR **`101.1~102.0 tok/s`**, 7.8K Far KV PASS.
+- 제약: PP는 `DS_MAX_RUNNING>=2`·FITQ1 모델을 거부하며 Spec 자동 활성화에서 제외됩니다. `/health`의 `pp`로 분할 상태를 확인하세요.
+
+### 3. PR #4 — 비-Linux 빌드 수정 (`845dd21`, 원저자 [`jamessmhong-droid`](https://github.com/jamessmhong-droid))
+- Linux 전용 `hy41_exec` 헬퍼를 `cfg` 게이팅하고 `DFLY_TARGET_KV_LAYERS`를 이동해 Windows 등 비-Linux 빌드 실패를 해소했습니다(3파일 +15/−8, 원저자 커밋 유지 병합).
+
+상세: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/RELEASE_QA_v3.3.0.md`](docs/RELEASE_QA_v3.3.0.md)
+
+---
+
+## v3.2.0 마이너 업데이트 — 다중 동시성(1..4슬롯) · 배치 Spec · 능동 Far 1M×4 · 공유 Prefix · Unified 1-Pass
+
+![돌쇠엔진 v3.2.0 동시성 공식 성적표](docs/BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png)
+
+- **`DS_MAX_RUNNING=1..4`** (기본 `1` 완전 비회귀): 4슬롯 Continuous Batcher + 배치 Spec(`B×K`). Muse `C=2` AR `93.45 → 483.25 tok/s`(`5.17×`), Qwen4 `C=4 T=0` `487.82 tok/s`(AR `401.14` 대비 `+21.6%`), `AR==Spec` Muse `7/7`·Qwen4 `10/10`.
+- **능동 Far Pinned RAM KV:** Muse `1M × 4슬롯`(`Near 128K + Far 896K`), Qwen4 4슬롯 `1M × 4`(`Near 32K + Far 992K`). **공유 Prefix** `DS_SHARED_PREFIX_MIB=512`: 8K 시스템 TTFT Muse `10.16×`, Qwen4 `15.4~16.1×` 단축. **Unified 1-Pass** `DS_UNIFIED_STEP_ROWS=64`: ITL `207.2 → 81.5 ms`.
+- 12종 Watchdog(`/health watchdog`), 21 cubin 전원 `spill 0 B`. 상세: [`docs/CONCURRENCY_GUIDE.md`](docs/CONCURRENCY_GUIDE.md) · [`docs/RELEASE_QA_v3.2.0.md`](docs/RELEASE_QA_v3.2.0.md)
 
 ---
 
@@ -165,6 +218,8 @@
 ---
 
 ## 빌드·기동 후 필수 확인 체크리스트 (사람 & AI 에이전트 공용)
+
+> AI 에이전트는 모델·빌드·실행 명령·`/health` 기준표 전체를 [`AGENTS.md`](AGENTS.md)에서 확인하세요. 추가 확인 항목: `/health`의 **`near_cap`**(실제 Near 토큰 수), **`pp`**(2장 PP 분할 상태, 단일 GPU는 비활성), **`watchdog.total == 0`**(치명 오류 0건).
 
 1. **반드시 `/health`에서 `"ready": true`와 함께 `"cublas": true`를 확인**합니다:
    ```bash
@@ -347,7 +402,11 @@
 | 모델 | HuggingFace 레포 | 용도 | 비고 |
 |---|---|---|---|
 | **Muse-Glimmer-1.5-30B-FITQ2-3.8bpw** | [`felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw) | 24GB 1M 메인 · 16GB 1M 확장 | `15.03 GiB` · `fq6` 비전 + `lmhead_svd512.bin` 동봉 |
+| **Muse-Glimmer-1.5-30B-FITQ2-2.45bpw** | [`felix86lee/Muse-Glimmer-1.5-30B-FITQ2-2.45bpw`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-FITQ2-2.45bpw) | 12GB 256K 원클릭 (`v3.3.0`) | `10.35 GiB`(총 VRAM) · 환경변수 0개 |
+| **Muse DFlash2 드래프터 t2** (권장, `817 MiB`) | [`felix86lee/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2) | Muse 전 티어 공용 드래프터 | `--drafter-path` (HF 미러, 원출처 `pora1245` HDLab Lightning) |
+| **Muse DFlash2 드래프터 t4** (Exact BF16, `1.44 GiB`) | [`bobmaster/Muse-Glimmer-1.5-30B-DFlash2-FITQ`](https://huggingface.co/bobmaster/Muse-Glimmer-1.5-30B-DFlash2-FITQ) | `v3.3.0` 직접 지원 | `plain8`/`t4` 헤드 전용 |
 | **Qwen4-35B-A3B-FITQ2-3.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-3.75bpw) | 24GB 256K 메인 | `15.87 GiB` · Zero-VRAM 비전 내장 |
+| **Qwen4 DFlash2 드래프터 8.00bpw** (`499 MiB`) | [`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake) | Qwen4 전 티어 공용 드래프터 | `--drafter-path` |
 | **Qwen4-35B-A3B-FITQ2-1.75bpw** | [`felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw`](https://huggingface.co/felix86lee/Qwen4-35B-A3B-FITQ2-1.75bpw) | 12GB 128K 확장 | `8.61 GiB` · 12GB 단일 카드 35B MoE + 비전 |
 
 ### FITQ 1.0 하위 호환 원클릭 다운로더 (`t4` / `t3` / 드래프터)
@@ -363,7 +422,7 @@ python3 scripts/download_models.py --dir /projects/models/fitq --tier t3   # 12G
 | 파일 | 출처 | 검증 |
 |---|---|---|
 | `model.fitq` (타깃) | [HF `…-FITQ-t4`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t4) (`--tier t3`: [`…-FITQ-t3`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-t3)) | 동봉 `model.fitq.sha256` |
-| `drafter.fitq` | [HF `pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2) | 동봉 `drafter.fitq.sha256` |
+| `drafter.fitq` | [HF `felix86lee/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2`](https://huggingface.co/felix86lee/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2) | 동봉 `drafter.fitq.sha256` |
 | `lmhead_svd512.bin` (97,754,688 B) | [Release v2.0.0](https://github.com/Felix-lee86/DS_SM86/releases/tag/v2.0.0) | `857b96d478b79ecb1078db70834ccd06775cc06c46d247d92ea387a8c40f8298` |
 | `vision.safetensors` (3.58 GiB) | HF `meta-models/Muse-Glimmer-1.5-30B` 의 `model-00012-of-00012.safetensors` 에서 비전 텐서 809개만 추출 | `f20caf48080d2466f715501cab9b5811d709002c9f9bc72d7f2ed63d97c3406d` |
 
@@ -379,7 +438,7 @@ python3 scripts/download_models.py --dir /projects/models/fitq --tier t3   # 12G
 # 1) sm_86 커널 15종 cubin 빌드 및 SASS 감사 (build/sm86-cubins/sass_audit.tsv)
 bash scripts/build_sm86_cubins.sh
 
-# 2) 테스트 (472 PASS) 및 릴리스 빌드
+# 2) 테스트 (763 PASS) 및 릴리스 빌드
 cargo test --workspace --offline
 cargo build --release --offline -p ds-server
 ```
@@ -392,6 +451,8 @@ cubin 준비는 **둘 중 하나**:
 
 1. **NVCC 직접 빌드** — CUDA Toolkit 12.x 설치 후 `nvcc`가 PATH에 있으면 `cargo build`가 `kernels/sm86/*.cu`를 자동 컴파일합니다.
 2. **사전 컴파일 cubin(NVCC 없이)** — Linux 등에서 `bash scripts/build_sm86_cubins.sh`로 만든 `<stem>.cubin` 전체(`kernels/sm86/*.cu` 대응 9종)를 한 디렉터리에 두고 `DS_CUBIN_DIR`로 지정합니다. 하나라도 누락/빈 파일이면 **누락 목록을 출력하며 빌드가 실패**합니다. 통과한 cubin은 바이너리에 내장(`include_bytes!`)되어 실행 시 외부 경로가 필요 없습니다.
+
+> `v3.3.0`부터 비-Linux 빌드는 Linux 전용 `hy41_exec` 헬퍼가 게이팅되어(PR #4 `845dd21`) 그대로 통과합니다(Hy4.1 실행은 Linux 전용). 전체 빌드·실행 절차는 [`AGENTS.md`](AGENTS.md) 참고.
 
 > NVCC도 `DS_CUBIN_DIR`도 없으면 mock 빌드(`cargo check`/테스트 전용, GPU 실행 불가)로 통과하며 경고에 `DS_CUBIN_DIR` 사용법이 출력됩니다.
 
@@ -439,6 +500,7 @@ cargo build --release -p ds-server
 | [③ 24GB 병렬 운용](docs/USER_CASES.md#케이스--24gb-병렬-운용--comfyui-등-타-gpu-프로세스-동시-상주-muse-fitq-t3-128k) | 24GB + ComfyUI 동시 상주 | `Muse t3` | `128K`, 프로세스 `13,560 MiB` (여유 `~10.6 GiB`) |
 | [④ 16GB / 12GB 저-VRAM](docs/USER_CASES.md#케이스--16gb--12gb-저-vram-muse-fitq-t3) | 16GB · 12GB Linux/Windows | `Muse t3` | 자동 감지 `12G`/`16G` · 12GB `DS_DRAFT_SVD_HEAD=0` |
 | [⑤ 정확도·무손실 최우선](docs/USER_CASES.md#케이스--정확도무손실-최우선-옵션) | 전 VRAM 공통 | 공통 | `DS_FA2_SPARSE_TOPK=0` · `DS_BLOCK_KV=0` · `DS_KV_DTYPE=fp16` |
+| [⑥ 두 장 묶기 (2장 PP)](docs/USER_CASES.md#케이스--두-장-묶기-2장-pp) | 3090+3060 / 12G+12G | `Muse 3.8bpw` · `Qwen4 3.75bpw` | `DS_PP_DEVICES=0,1` · `DS_PP_SPLIT=auto` · `DS_MAX_RUNNING=1` |
 
 ---
 ## 주요 환경변수
@@ -448,9 +510,14 @@ cargo build --release -p ds-server
 | `DS_REQUIRE_GPU` / `--require-gpu` | `0` | `1`/`true`/`on`이면 GPU 초기화·가중치 적재 실패 시 `cpu_sim` 폴백 없이 즉시 종료 |
 | `DS_CUBIN_DIR` | 없음 | **빌드 시** NVCC 없이 사용할 사전 컴파일 `<stem>.cubin` 디렉터리(누락 시 빌드 실패) |
 | `DS_CUBLAS_PATH` | 자동 탐색 | **런타임** cuBLAS 라이브러리 절대 경로 최우선 지정(예: `/usr/local/cuda/lib64/libcublas.so.12`); 미지정 시 표준 CUDA 경로·`CUDA_HOME`/`CUDA_PATH` 자동 탐색 |
+| `DS_PP_DEVICES` / `DS_PP_SPLIT` | 없음 / `auto` | 2장 파이프라인 병렬. 예: `CUDA_VISIBLE_DEVICES=0,1 DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1` (Muse·Qwen4 FITQ2 한정, Spec 자동 ON 제외, `DS_MAX_RUNNING>=2`·FITQ1 거부) |
+| `DS_G12_AUTO_FIT` | 12GB 자동 `rows,near` | 12GB 카드 프리필 행(`1024`)·Near(`32K`) 자동 산정(`0`이면 기존 고정값 복귀) |
+| `DS_MAX_RUNNING` | `1` | 동시 실행 슬롯 `1..4` (`1`은 단독 경로 100% 보존, `2..4`는 Continuous Batcher·배치 Spec) |
+| `DS_KV_FAR_RAM` | `1` | Pinned Host RAM Far KV 확장 (`0`이면 VRAM 전용) |
+| `DS_SHARED_PREFIX_MIB` | `512` | 다중 슬롯 공유 Prefix 스냅샷 예산(MiB, `0`이면 끔) |
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | 자동 (`24G`: `524288`/`262144`, `16G`: `65536`, `12G`: `16384`; 미탑재 시 `32768`) | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`). GPU 자동 감지가 미지정 시 주입하며 사용자 값이 최우선 |
-| `DS_MAX_PROMPT_TOKENS` | 요청별 컨텍스트 상한 | 환경변수 → TOML `max_prompt_tokens` → 엔진 상한 순으로 적용한다. 엔진 상한을 넘는 값은 상한으로 제한하고 상한 미확인 시 기본값은 `32768`이다. |
+| `DS_MAX_PROMPT_TOKENS` | 요청별 컨텍스트 상한 | 환경변수 → TOML `max_prompt_tokens` → 엔진 상한(`serving_context_cap()`) 순으로 적용한다. 엔진 상한을 넘는 값은 상한으로 자동 정합되고 상한 미확인(모델 미적재) 시에만 `32768`이다. |
 | `DS_DEFAULT_MAX_TOKENS` | `8192` | 요청에 출력 토큰 한도가 없을 때 적용 |
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |

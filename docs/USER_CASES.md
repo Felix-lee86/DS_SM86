@@ -3,7 +3,7 @@
 > 이 문서는 [`README.md`](../README.md)에서 분리한 사용자 케이스 · OS×VRAM 프리셋 · 목적별 실행 예시를 한곳에 정리한 문서입니다.
 > 모든 수치는 **돌쇠엔진(DS_SM86) 단독 실측 기준**입니다. 사용자가 명시한 환경변수는 항상 자동 감지값보다 최우선입니다.
 
-## 내 환경에 맞는 케이스 고르기 (`v3.1.0` FITQ 2.0 권장)
+## 내 환경에 맞는 케이스 고르기 (`v3.3.0` FITQ 2.0 권장)
 
 | GPU VRAM | OS · 상태 | 추천 모델 (`FITQ 2.0` / `1.0`) | 예상 VRAM · 여유 | 케이스 |
 |---|---|---|---|---|
@@ -13,11 +13,13 @@
 | **24GB 단독** | Windows 11 WDDM / 모니터 연결 (`20.0~22.4 GiB`) | **`Muse 3.8bpw`** (`Near 256K` 자동) · **`Qwen4 3.75bpw`** (`256K`) | 자동 안전 하향 (OOM 방지) | [케이스 ①](#케이스--24gb-단독-풀스펙--qwen4-35b-a3b) · [케이스 ②](#케이스--24gb-단독-초장문--muse-glimmer-15-30b) |
 | **24GB 병렬 상주** (ComfyUI 등 동시) | Linux 헤드리스 / Docker | `Muse 3.8bpw` (`16G` 프리셋 `14.96 GiB`, 기본 `1M`) · `Muse t3` (`13.56 GiB`) | **여유 `9~10.6 GiB`** | [케이스 ③](#케이스--24gb-병렬-운용--comfyui-등-타-gpu-프로세스-동시-상주-muse-fitq-t3-128k) |
 | **16GB** (RTX 4080 16GB / A4000) | Linux 헤드리스 / Windows | **`Muse 3.8bpw`** (**기본 `1M`**, `DS_FITQ_PREFILL_ROWS=1024`) | **`14.96 GiB`** (SVD+비전 ON) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
+| **12GB 원클릭** (RTX 3060 12GB 등) | Linux 헤드리스 / Windows | **`Muse 2.45bpw`** (`256K`, Near `32K`, `8/8 PASS`) | **`10.35 GiB`** (환경변수 0개, Spec+SVD512 자동) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) · 아래 `⑥` 예시 |
+| **2장 PP** (`RTX 3090 + 3060` / `12GB + 12GB`) | Linux 헤드리스 | **`Muse 3.8bpw`** (36/16층) · **`Qwen4 3.75bpw`** (28/12층) | Muse `12.5 + 6.8 GiB` · Qwen4 `11.5 + 5.3 GiB` | [케이스 ⑥](#케이스--두-장-묶기-2장-pp) · 아래 `⑦` 예시 |
 | **12GB** (RTX 3060 12GB / A2000 / 3080 Ti 12GB) | Linux / Windows | **`Qwen4 1.75bpw`** (**`256K` 자동**, `11.37 GiB`) · `Muse t3` (`11.05 GiB`) | 12GB 단일 카드 `256K` 풀기능(비전+Spec) | [케이스 ④](#케이스--16gb--12gb-저-vram-muse-fitq-t3) |
 
 ---
 
-## FITQ 2.0 (`v3.1.0`) 빠른 기동 예시 5종
+## FITQ 2.0 (`v3.3.0`) 빠른 기동 예시 7종
 
 > `ds-server`는 모델 디렉토리에 `fitq_manifest.json`이 있으면 자동으로 **FITQ 2.0**, `.fitq`이면 **FITQ 1.0**으로 분기합니다.
 
@@ -64,6 +66,22 @@ DS_SPEC_DECODE=1 DS_REQUIRE_GPU=1 DS_VRAM_BUDGET_MIB=11776 DS_MAX_PROMPT_TOKENS=
   --bind 0.0.0.0:8096 \
   --model-path /projects/models/fitq2/Qwen4-35B-A3B-FITQ2-1.75bpw \
   --drafter-path /projects/models/fitq/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw
+
+# ⑥ 12GB Muse 2.45bpw 원클릭 (환경변수 0개, 10.35 GiB, 256K, Near 32K, 8/8 PASS)
+#    ※ --drafter-path만으로 Spec+SVD512 자동 ON, DS_G12_AUTO_FIT이 1024행/Near 32K 자동 산정
+./target/release/ds-server \
+  --require-gpu \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Muse-Glimmer-1.5-30B-FITQ2-2.45bpw \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2
+
+# ⑦ 2장 PP (RTX 3090 + 3060) — Muse 3.8bpw (Qwen4 3.75bpw는 --model-path/--drafter-path만 교체)
+CUDA_VISIBLE_DEVICES=0,1 DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1 \
+./target/release/ds-server \
+  --require-gpu \
+  --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw \
+  --drafter-path /projects/models/fitq/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2
 ```
 
 ---
@@ -219,7 +237,11 @@ DS_SPEC_DECODE=1 DS_DRAFT_SVD_HEAD=1 \
 | **12GB** (`--tier t3`, RTX 3060 12GB/A2000/3080 Ti 12GB 등) | Linux 헤드리스 | 32GB+ | `262144~524288` | `16384` *(자동)* | 총−`512` *(자동)* | — |
 | **12GB** (`t3`) | Linux / Windows 11 (16GB RAM 또는 모니터 연결·비전 병행) | 16GB | `131072~262144` | `16384` *(자동)* | Windows 모니터 연결 시 총−`1024` 권장 | `2048` |
 
-> 12GB Linux 헤드리스는 `DS_DDTREE=0`, `DS_EMBED_ON_HOST=1`이 자동 적용됩니다. 16GB·12GB는 `DS_MAX_PROMPT_TOKENS`(기본 `32768`)을 실제 프롬프트 길이에 맞춰 함께 올려야 초장문 요청이 수락됩니다.
+> 12GB Linux 헤드리스는 `DS_DDTREE=0`, `DS_EMBED_ON_HOST=1`이 자동 적용됩니다.
+>
+> **`v3.3.0` Muse `2.45bpw` 12GB 자동 산정:** `DS_G12_AUTO_FIT`(기본 `rows,near`)이 프리필 `1024행` · Near `32K`를 자동으로 정해 총 VRAM `10.35 / 12 GiB`에 맞추고(`0`이면 기존 고정값 복귀), `--drafter-path`만으로 Spec+SVD512가 자동 ON됩니다. 실제 값은 `/health`의 `near_cap`·`ctx`로 확인하세요.
+>
+> **`DS_MAX_PROMPT_TOKENS` 정정:** 구버전 문서의 "기본 `32768` 고정"은 더 이상 적용되지 않습니다. `v3.3.0`은 `serving_context_cap()`이 엔진 컨텍스트 상한(예: 12GB Muse `256K`)과 자동 정합하며, 명시값이 엔진 상한을 넘으면 상한으로 제한됩니다. `32768`은 모델 미적재 시에만 쓰이는 폴백입니다.
 
 ### 자동 감지 기본값 요약 (미지정 변수만 채움)
 
@@ -241,6 +263,30 @@ DS_SPEC_DECODE=1 DS_DRAFT_SVD_HEAD=1 \
 - 반복 동일 문서의 중간 내용을 바꿔 연속 질의할 때 엄격 무손실이 필요하면 `DS_BLOCK_KV=0`을 지정하세요(블록 KV 조립은 문맥이 달라진 블록을 재사용하는 근사 설계).
 - `DS_EOM_GUARD=1`(기본 ON)은 `to=self`/`to=commentary` 직후 `<|eot|>`를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성합니다(`0`으로 해제).
 - `DS_KV_DTYPE=fp16`은 Qwen4에서 FP16 KV 무손실 폴백을 활성화합니다(가용 VRAM별 자동 상한: `>= 22.5 GiB` → `256K`, `19.5~22.4 GiB` → `128K`, `< 19.5 GiB` → `32K`; 약 `21.88 KiB/tok`).
+
+---
+
+## 케이스 ⑥ 두 장 묶기 (2장 PP)
+
+12GB+12GB(또는 `3090 24GB + 3060 12GB`) 두 장의 VRAM에 모델 층을 나눠 올리는 파이프라인 병렬(Pipeline Parallel)입니다. 커널 수정 없이 층 경계에서 활성만 전달합니다.
+
+| 모델 (FITQ2) | 분할 | VRAM (`3090 + 3060`) | 실측 |
+|---|---|---|---|
+| `Muse 3.8bpw` | 36 / 16층 | `12.5 + 6.8 GiB` | AR `31.1 tok/s` |
+| `Qwen4 3.75bpw` | 28 / 12층 | `11.5 + 5.3 GiB` | AR `101.1~102.0 tok/s`, 7.8K Far KV 통과 |
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 DS_PP_DEVICES=0,1 DS_PP_SPLIT=auto DS_MAX_RUNNING=1 \
+./target/release/ds-server \
+  --require-gpu --bind 0.0.0.0:8096 \
+  --model-path /projects/models/fitq2/Qwen4-35B-A3B-FITQ2-3.75bpw \
+  --drafter-path /projects/models/fitq/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw
+```
+
+- **제약:** `DS_MAX_RUNNING>=2`와 FITQ1 모델은 PP에서 거부됩니다. PP에서는 Spec 자동 활성화가 제외됩니다(`DS_SPEC_DECODE`는 명시한 경우에만 의미).
+- **확인:** `/health`의 `pp`(분할 상태), `ready: true`, `cublas: true`, `watchdog.total == 0`. 두 GPU의 `nvidia-smi` 사용량이 위 표와 비슷한지 확인하세요.
+- `DS_PP_SPLIT`은 `auto`(미지정과 동일) 또는 첫 스테이지에 둘 층 수(`1 <= split < 전체 층`, 양의 정수)입니다. 범위를 벗어나면 기동 시 오류로 중단됩니다. 위 실측은 모두 `auto`입니다.
+- `/health`의 `pp`는 단일 GPU에서는 `null`이고, `near_cap`은 Muse에서만 값이 채워집니다(Qwen4는 `null`).
 
 ---
 

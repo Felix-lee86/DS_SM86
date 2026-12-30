@@ -18,7 +18,7 @@ from pathlib import Path
 
 HF = "https://huggingface.co"
 TARGET_REPOS = {"t4": "pora1245/Muse-Glimmer-1.5-30B-FITQ-t4", "t3": "pora1245/Muse-Glimmer-1.5-30B-FITQ-t3"}
-DRAFTER_REPO = "pora1245/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2"
+DRAFTER_REPO = "felix86lee/Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2"
 VISION_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 VISION_SHARD = "model-00012-of-00012.safetensors"
 VISION_PREFIXES = ("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")
