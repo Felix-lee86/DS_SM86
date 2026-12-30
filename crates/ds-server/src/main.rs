@@ -231,6 +231,8 @@ struct ServerInner {
     qwen4_info: Option<Qwen4RuntimeInfo>,
     /// Hy41 GPU 런타임 컨텍스트 상한(미적재면 `None`).
     hy41_ctx: Option<usize>,
+    /// Muse 2장 Pipeline Parallel 상태(`DS_PP_DEVICES` 미지정이면 `None`).
+    pp: Option<ds_models::engine::MusePpInfo>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -315,6 +317,7 @@ impl AppState {
         let vision_max_tokens = engine.vision_max_tokens();
         let qwen4_info = engine.qwen4_runtime_info();
         let hy41_ctx = engine.hy41_context_cap();
+        let pp = engine.muse_pp_info();
         let engine = Arc::new(Mutex::new(engine));
         let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
         let scheduler = if let Some(layout) = muse_layout {
@@ -364,6 +367,7 @@ impl AppState {
                 vision_max_tokens,
                 qwen4_info,
                 hy41_ctx,
+                pp,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(max_running)),
@@ -1204,10 +1208,25 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
+        "pp": pp_health_json(state.inner.pp.as_ref()),
         "default_reasoning_effort": default_reasoning_effort().as_str(),
         "watchdog": watchdog::snapshot_json(),
     });
     (status, Json(body)).into_response()
+}
+
+/// `/health` `pp` 필드: 단일 GPU면 `null`, 2장 PP면 디바이스·분할점·전송 방식·스테이지별 VRAM.
+fn pp_health_json(pp: Option<&ds_models::engine::MusePpInfo>) -> Value {
+    pp.map_or(Value::Null, |p| {
+        json!({
+            "devices": p.devices,
+            "split_layer": p.split_layer,
+            "transport": p.transport,
+            "stage0_vram_bytes": p.stage0_vram_bytes,
+            "stage1_vram_bytes": p.stage1_vram_bytes,
+            "near_cells": p.near_cells,
+        })
+    })
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
@@ -3136,6 +3155,33 @@ mod tests {
         assert!(state.inner.scheduler.is_none());
         assert_eq!(state.inner.max_running, 1);
         assert_eq!(state.infer_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn health_pp_field_is_null_on_single_gpu_and_object_on_pp() {
+        // DS_PP_DEVICES 미지정(기본 1장): `pp: null`.
+        let state = test_state(ModelKind::Muse, false);
+        assert!(state.inner.pp.is_none());
+        let res = health(State(state)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(v["pp"].is_null(), "{v}");
+        // 2장 PP: 계약 필드 노출.
+        let info = ds_models::engine::MusePpInfo {
+            devices: [0, 1],
+            split_layer: 36,
+            transport: "pinned",
+            stage0_vram_bytes: 20 << 30,
+            stage1_vram_bytes: 9 << 30,
+            near_cells: 32_768,
+        };
+        let pp = pp_health_json(Some(&info));
+        assert_eq!(pp["devices"], json!([0, 1]));
+        assert_eq!(pp["split_layer"], 36);
+        assert_eq!(pp["transport"], "pinned");
+        assert_eq!(pp["stage0_vram_bytes"], 20u64 << 30);
+        assert_eq!(pp["stage1_vram_bytes"], 9u64 << 30);
+        assert_eq!(pp["near_cells"], 32_768);
     }
 
     #[tokio::test]

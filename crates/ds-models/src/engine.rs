@@ -6,8 +6,10 @@
 //! 프롬프트 포맷 → 레고 캐시 매칭 → 프리필 → 디코드 → 통계 산출 E2E를 보장한다.
 
 mod muse_batch;
+mod muse_pp;
 use muse_batch::MuseBatch;
 pub use muse_batch::{MuseBatchInput, UnifiedOutput, UnifiedPrefill, UnifiedShape};
+pub use muse_pp::MusePpInfo;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
@@ -193,6 +195,9 @@ struct MuseGpuState {
     vision: Option<VisionState>,
     /// 현재 요청의 이미지 임베딩 구간(프리필 임베딩 직후 덮어쓴다). 텍스트 요청은 항상 비어 있다.
     image_spans: Vec<ImageEmbedSpan>,
+    /// 2장 PP 스테이지 1(GPU `d1`: 층 `[split..52)` + LM-head). `DS_PP_DEVICES` 미지정이면 `None`.
+    /// 자체 실행기를 소유하며 스테이지 0 `executor`보다 먼저 drop된다.
+    pp_stage1: Option<muse_pp::MusePpStage1>,
     executor: Box<MuseGpuExecutor>,
 }
 
@@ -328,7 +333,12 @@ impl MuseGpuState {
     fn open() -> std::result::Result<Self, MuseExecError> {
         let registry = ds_cuda::load_default_registry()?;
         let arena = GenerationArena::new(ArenaConfig::default());
-        let executor = Box::new(MuseGpuExecutor::new(registry, arena)?);
+        // DS_PP_DEVICES 미지정이면 0번(기존 `MuseGpuExecutor::new`와 동일).
+        let executor = Box::new(MuseGpuExecutor::new_on_device(
+            muse_pp::stage0_device()?,
+            registry,
+            arena,
+        )?);
         // SAFETY: `executor`는 Box라 이후 `MuseGpuState`가 이동해도 주소가 고정되며,
         // `session`/`weights`/버퍼 필드는 모두 `executor`보다 먼저 drop된다.
         let executor_ref: &'static MuseGpuExecutor =
@@ -367,6 +377,7 @@ impl MuseGpuState {
             dflash: None,
             vision: None,
             image_spans: Vec::new(),
+            pp_stage1: None,
             executor,
         })
     }
@@ -375,13 +386,20 @@ impl MuseGpuState {
         self.fitq.is_some()
     }
 
+    /// 스테이지 0(이 실행기)이 실행하는 층 수(단일 GPU = 52, PP = 분할점).
+    fn stage0_layer_count(&self) -> u32 {
+        self.pp_stage1.as_ref().map_or(MUSE_NUM_LAYERS, |pp| pp.split())
+    }
+
     /// 드래프터용 Hybrid SVD LM-Head(`lmhead_svd512.bin`/`384.bin`)가 VRAM에 적재되었는지 여부.
     fn draft_svd_loaded(&self) -> bool {
         self.fitq.as_ref().is_some_and(|f| f.lm_svd.is_some())
     }
 
     fn vram_weights_bytes(&self) -> u64 {
-        self.fitq.as_ref().map_or(0, |f| f.vram_bytes) + self.fitq_drafter_vram
+        self.fitq.as_ref().map_or(0, |f| f.vram_bytes)
+            + self.fitq_drafter_vram
+            + self.pp_stage1.as_ref().map_or(0, |pp| pp.weights_bytes())
     }
 
     /// 임베딩/최종 norm/LM-head 포인터·스케일 추출(FITQ 모드 호환).
@@ -410,6 +428,10 @@ impl MuseGpuState {
         memory: MusePlan,
         meta: &MuseMeta,
     ) -> std::result::Result<u64, String> {
+        if muse_pp::pp_requested()? {
+            return Err("DS_PP_DEVICES 2장 PP는 FITQ 2.0(fitq_manifest.json) 팩 전용입니다".into());
+        }
+        self.pp_stage1 = None;
         if let Some(df) = drafter.as_ref() {
             ds_core::fitq_pack::verify_drafter_pairing(&target, df)
                 .map_err(|err| format!("FITQ 드래프터 페어링 검증 실패: {err}"))?;
@@ -635,6 +657,9 @@ impl MuseGpuState {
             df.clear_draft_graphs();
         }
         self.dflash = None;
+        // 2장 PP: 기존 스테이지 1을 먼저 반납한 뒤 스테이지 1 실행기 생성·가용 VRAM 기반 분할 확정.
+        self.pp_stage1 = None;
+        let pp = muse_pp::MusePpLoader::open(self, slots)?;
 
         let context = self.executor.context();
         // SAFETY: `executor`는 Box로 주소가 고정되어 있으며, 아래에서 빌린 자원은
@@ -649,9 +674,25 @@ impl MuseGpuState {
             || embed_env.as_deref() == Some("1")
             || (embed_env.as_deref() != Some("0") && ds_cuda::fitq2_pack_has_exact_bf16_head(&target));
 
-        let fitq = FitqVramWeights::load_v2(driver, context, target, embed_on_host)
-            .map_err(|err| format!("FITQ2 타깃 VRAM 적재 실패: {err}"))?;
-        let drafter_weights = match drafter {
+        let stage1_target = pp.as_ref().map(|_| std::sync::Arc::clone(&target));
+        let fitq = match pp.as_ref() {
+            None => FitqVramWeights::load_v2(driver, context, target, embed_on_host),
+            // PP 스테이지 0: 임베딩 + 층 [0..split)만 적재(LM-head는 스테이지 1).
+            Some(loader) => FitqVramWeights::load_v2_range(
+                driver,
+                context,
+                target,
+                embed_on_host,
+                0..loader.split(),
+                true,
+                false,
+            ),
+        }
+        .map_err(|err| format!("FITQ2 타깃 VRAM 적재 실패: {err}"))?;
+        if pp.is_some() && (drafter.is_some() || drafter_v1.is_some()) {
+            eprintln!("[pp] 2장 PP 모드는 DFlash2 드래프터를 적재하지 않습니다(AR 디코드, Spec는 후속 단계)");
+        }
+        let drafter_weights = if pp.is_some() { None } else { match drafter {
             Some(df) => match ds_cuda::FitqDrafterWeights::load_v2(
                 driver,
                 context,
@@ -682,6 +723,16 @@ impl MuseGpuState {
                 },
                 None => None,
             },
+        } };
+        // PP: 스테이지 1(층 [split..52) + LM-head) 적재 → 병목 스테이지 기준 Near KV 확정 → 스테이지 0 계획으로 대체.
+        let mut memory = memory;
+        let mut pp_stage1 = match (pp, stage1_target) {
+            (Some(loader), Some(stage1_target)) => {
+                let stage1 = loader.finish(driver, context, stage1_target, &memory, meta)?;
+                memory = stage1.stage0_memory;
+                Some(stage1)
+            }
+            _ => None,
         };
 
         let mut drafter_weights = drafter_weights;
@@ -744,9 +795,14 @@ impl MuseGpuState {
 
         *self.executor.arena_mut() = arena;
         if slots == 1 {
-            let head = fitq.lm_head;
+            // PP 스테이지 0은 본체 FITQ2 커널·임베딩 스크래치만 쓰고 헤드 커널은 실행하지 않는다
+            // (헤드 메타만 스테이지 1에서 빌려 동일 버퍼 형상으로 설정).
+            let (head, head_bf16, head_bf16_rows) = match pp_stage1.as_ref() {
+                Some(stage1) => stage1.head_binding(),
+                None => (fitq.lm_head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows),
+            };
             self.session
-                .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
+                .configure_fitq_with_bf16_head(head, head_bf16, head_bf16_rows)
                 .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
             self.dflash = match drafter_weights {
                 Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
@@ -773,6 +829,11 @@ impl MuseGpuState {
         self.logits_host = vec![0.0f32; logits_host_len];
         self.precomputed_token = None;
         let _ = meta;
+        if let Some(stage1) = pp_stage1.as_mut() {
+            stage1.record_stage0_vram(driver, context);
+        }
+        let stage1_vram = pp_stage1.as_ref().map_or(0, |stage1| stage1.weights_bytes());
+        self.pp_stage1 = pp_stage1;
         if let Some(budget_mib) = low_vram {
             driver
                 .ctx_set_current(context)
@@ -782,7 +843,7 @@ impl MuseGpuState {
                 .map_err(|err| format!("저-VRAM 가드 메모리 조회 실패: {err}"))?;
             ds_cuda::check_vram_budget(total.saturating_sub(free), budget_mib)?;
         }
-        Ok(fitq_vram + drafter_vram)
+        Ok(fitq_vram + drafter_vram + stage1_vram)
     }
 }
 
@@ -1545,6 +1606,12 @@ impl InferenceEngine {
             // 기존 RAM/블록 아카이브는 풀의 절대 시작 주소를 참조한다.
             self.prefix_cache_enabled = false;
         }
+        // 2장 PP: 엔진 계획을 스테이지 0(층 [0..split)) KV 계획으로 대체하고,
+        // 단일 풀 절대 주소를 전제로 하는 Prefix/RAM/블록 KV 캐시는 끈다.
+        if let (Some(pp), ModelRuntime::Muse { plan, .. }) = (&gpu.pp_stage1, &mut self.runtime) {
+            plan.memory = pp.stage0_memory;
+            self.prefix_cache_enabled = false;
+        }
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
         if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
@@ -1753,6 +1820,10 @@ impl InferenceEngine {
             if !gpu.weights_loaded() {
                 return Ok(());
             }
+            // 2장 PP는 Spec 검증(M=17) 경로를 쓰지 않으므로 Spec 워밍업을 건너뛴다.
+            if gpu.pp_stage1.is_some() {
+                return Ok(());
+            }
             let ModelRuntime::Muse { plan, state: _ } = runtime else {
                 return Ok(());
             };
@@ -1902,6 +1973,11 @@ impl InferenceEngine {
         self.muse_gpu
             .as_ref()
             .and_then(|state| state.executor.arena().regions())
+    }
+
+    /// 2장 Pipeline Parallel 상태(`/health` `pp`). 단일 GPU면 `None`.
+    pub fn muse_pp_info(&self) -> Option<MusePpInfo> {
+        self.muse_gpu.as_ref()?.pp_stage1.as_ref().map(|pp| pp.info())
     }
 
     /// 누적 CUDA Graph 통계 `(hits, captures)`.
@@ -3184,6 +3260,7 @@ impl InferenceEngine {
                     && adaptive_spec_gate.should_speculate()
                     && gpu_spec_verify_enabled(&sampler.config)
                     && (sampler.config.is_greedy() || sample_mode == GpuSampleMode::Topkp)
+                    && gpu.pp_stage1.is_none()
                     && draft_k > 0;
                 if spec_active {
                     let draft_started = Instant::now();
@@ -4413,6 +4490,20 @@ fn compose_layer_bindings(
     bases: MuseArenaBases,
     plan: &MuseExecutionPlan,
 ) -> Result<MuseLayerBindings> {
+    compose_layer_bindings_at(layer, 0, weight_binding, regions, bases, plan)
+}
+
+/// [`compose_layer_bindings`]의 스테이지 로컬 버전: KV/WindowKvScratch 오프셋을
+/// `layer_start`(이 아레나가 맡는 첫 전역 층) 기준 로컬 인덱스로 잡는다.
+/// 단일 GPU(`layer_start = 0`)는 기존 식(`layer / 4`, `layer - layer / 4`)과 동일하다.
+fn compose_layer_bindings_at(
+    layer: u32,
+    layer_start: u32,
+    weight_binding: &MuseLayerBindings,
+    regions: &ArenaRegions,
+    bases: MuseArenaBases,
+    plan: &MuseExecutionPlan,
+) -> Result<MuseLayerBindings> {
     let meta = &plan.meta;
     let rows = u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows()));
     let hidden = u64::from(meta.hidden_size);
@@ -4523,12 +4614,14 @@ fn compose_layer_bindings(
         return Err(EngineError::InvalidConfig("Muse KV 셀 바이트 0".into()));
     }
     // 3 SWA + 1 Global 패턴에서 각 종류별로 독립된 KV 이력을 유지한다.
-    if layer >= MUSE_NUM_LAYERS {
+    if layer >= MUSE_NUM_LAYERS || layer < layer_start {
         return Err(EngineError::InvalidConfig("Muse 레이어 범위 초과".into()));
     }
+    let local = layer - layer_start;
+    let globals_before = muse_pp::muse_globals_in(layer_start, layer);
     let global = matches!(MuseLayerPlan::from_index(layer).kind, ds_cuda::MuseLayerKind::GlobalNoPe);
-    let global_idx = if global { u64::from(layer / 4) } else { 0 };
-    let swa_idx = if global { 0 } else { u64::from(layer - layer / 4) };
+    let global_idx = if global { u64::from(globals_before) } else { 0 };
+    let swa_idx = if global { 0 } else { u64::from(local - globals_before) };
     let near_bytes = u64::from(plan.memory.near_cells) * cell_bytes;
     let ring_bytes = u64::from(meta.swa_window) * cell_bytes;
     let far_bytes = checked_mul_u64(u64::from(plan.memory.far_cells), cell_bytes, "Far KV")
@@ -4615,7 +4708,7 @@ fn compose_layer_bindings(
     bindings.attn_splitkv_scratch = scratch_ptr(attn_splitkv_scratch_off)?;
     bindings.ctx = plan.memory.max_context;
     bindings.far_at = plan.memory.near_cells;
-    bindings.kv_scratch = scratch_ptr(u64::from(layer) * rows * cell_bytes)?;
+    bindings.kv_scratch = scratch_ptr(u64::from(local) * rows * cell_bytes)?;
     bindings.near_kv = kv_ptr(near_kv_off, near_bytes, "near KV")?;
     bindings.global_near = kv_ptr(near_kv_off, near_bytes, "global near KV")?;
     bindings.global_bounds = if global && per_layer_bounds_bytes > 0 {
@@ -5086,6 +5179,25 @@ fn update_muse_global_block_bounds_for_positions(
     start_pos: u32,
     rows: u32,
 ) -> Result<()> {
+    update_global_block_bounds_with(
+        &gpu.session,
+        plan,
+        0..gpu.stage0_layer_count(),
+        |layer| compose_muse_gpu_layer(gpu, plan, layer, regions, bases),
+        start_pos,
+        rows,
+    )
+}
+
+/// 층 범위 `layers`의 Global 층 64토큰 블록 바운드를 갱신한다(1장·PP 스테이지 공용).
+fn update_global_block_bounds_with(
+    session: &MuseGpuSession<'static>,
+    plan: &MuseExecutionPlan,
+    layers: std::ops::Range<u32>,
+    compose: impl Fn(u32) -> Result<MuseLayerBindings>,
+    start_pos: u32,
+    rows: u32,
+) -> Result<()> {
     if rows == 0 || plan.memory.global_bounds_bytes == 0 {
         return Ok(());
     }
@@ -5096,16 +5208,16 @@ fn update_muse_global_block_bounds_for_positions(
     }
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
         .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
-    for layer in 0..MUSE_NUM_LAYERS {
+    for layer in layers {
         let layer_plan = MuseLayerPlan::from_index(layer);
         if !matches!(layer_plan.kind, ds_cuda::MuseLayerKind::GlobalNoPe) {
             continue;
         }
-        let bindings = compose_muse_gpu_layer(gpu, plan, layer, regions, bases)?;
+        let bindings = compose(layer)?;
         if bindings.global_bounds == 0 || bindings.global_near == 0 {
             continue;
         }
-        gpu.session
+        session
             .update_global_block_bounds(
                 bindings.global_near,
                 bindings.far_host,
@@ -5217,6 +5329,109 @@ fn engine_embed_tokens(
     )
 }
 
+/// 최종 norm·LM-head 가중치 포인터(1장 = 스테이지 0 FITQ, PP = 스테이지 1 FITQ).
+#[derive(Debug, Clone, Copy)]
+struct MuseHeadWeights {
+    output_norm: u64,
+    lm_head: u64,
+    lm_head_scales: u64,
+    lm_head_tensor_scale: f32,
+}
+
+/// 최종 norm → LM-head → GPU argmax / GPU Top-K·P 샘플 / 호스트 로짓 D2H 공용 헤드(1장·PP 스테이지 1 공용).
+///
+/// 반환: GPU가 확정한 다음 토큰(호스트 로짓 경로면 `None`). `label`은 오류 메시지 접두어.
+#[allow(clippy::too_many_arguments)]
+fn run_muse_head(
+    session: &mut MuseGpuSession<'static>,
+    logits_dev: Option<&DeviceBuf<'static>>,
+    token_ids: Option<&DeviceBuf<'static>>,
+    logits_host: &mut [f32],
+    hidden_last: u64,
+    norm_out: u64,
+    eps: f32,
+    head: MuseHeadWeights,
+    hidden_dim: u32,
+    sample_mode: GpuSampleMode,
+    sampler_cfg: &SamplerConfig,
+    step: u32,
+    label: &str,
+) -> Result<Option<u32>> {
+    let vocab = MUSE_VOCAB_SIZE as u32;
+    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
+    let logits_dev =
+        logits_dev.ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
+    match sample_mode {
+        GpuSampleMode::Argmax => session
+            .final_norm_and_lm_head_argmax(
+                hidden_last,
+                head.output_norm,
+                norm_out,
+                head.lm_head,
+                head.lm_head_scales,
+                logits_dev,
+                hidden_dim,
+                vocab,
+                sample_vocab,
+                eps,
+                head.lm_head_tensor_scale,
+            )
+            .map(Some)
+            .map_err(|err| EngineError::Gpu(format!("{label} 최종 norm/LM-head argmax 실패: {err}"))),
+        GpuSampleMode::Topkp => {
+            let token_ids_dev = token_ids
+                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
+            session
+                .final_norm_and_lm_head_sample_topkp_single(
+                    hidden_last,
+                    head.output_norm,
+                    norm_out,
+                    head.lm_head,
+                    head.lm_head_scales,
+                    logits_dev,
+                    token_ids_dev,
+                    hidden_dim,
+                    vocab,
+                    sample_vocab,
+                    eps,
+                    head.lm_head_tensor_scale,
+                    sampler_cfg.seed,
+                    step,
+                    sampler_cfg.top_k,
+                    sampler_cfg.temperature,
+                    sampler_cfg.top_p,
+                    sampler_cfg.min_p,
+                )
+                .map(Some)
+                .map_err(|err| {
+                    EngineError::Gpu(format!("{label} 최종 norm/LM-head topkp 샘플 실패: {err}"))
+                })
+        }
+        GpuSampleMode::Host => {
+            let logits_len = MUSE_VOCAB_SIZE as usize;
+            if logits_host.len() < logits_len {
+                return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
+            }
+            session
+                .final_norm_and_lm_head(
+                    hidden_last,
+                    head.output_norm,
+                    norm_out,
+                    head.lm_head,
+                    head.lm_head_scales,
+                    logits_dev,
+                    &mut logits_host[..logits_len],
+                    hidden_dim,
+                    vocab,
+                    eps,
+                    head.lm_head_tensor_scale,
+                )
+                .map(|_| None)
+                .map_err(|err| EngineError::Gpu(format!("{label} 최종 norm/LM-head 실패: {err}")))
+        }
+    }
+}
+
 fn run_muse_gpu_prefill_batch(
     gpu: &mut MuseGpuState,
     plan: &MuseExecutionPlan,
@@ -5271,7 +5486,6 @@ fn run_muse_gpu_prefill_batch(
 
     let hidden_dim = plan.meta.hidden_size;
     let vocab = MUSE_VOCAB_SIZE as u32;
-    let sample_vocab = MUSE_LOGICAL_VOCAB_SIZE as u32;
     let (
         embed_packed,
         embed_scales,
@@ -5311,18 +5525,20 @@ fn run_muse_gpu_prefill_batch(
 
     let cell_bytes = u32::try_from(plan.memory.kv_cell_bytes)
         .map_err(|_| EngineError::InvalidConfig("Muse KV 셀 바이트 범위 초과".into()))?;
+    // PP면 스테이지 0은 층 [0..split)만 실행한다(단일 GPU = 52층 전체).
+    let stage0_layers = gpu.stage0_layer_count();
     let mut layer_bindings = [bindings0; MUSE_NUM_LAYERS as usize];
-    for layer in 1..MUSE_NUM_LAYERS {
+    for layer in 1..stage0_layers {
         layer_bindings[layer as usize] = compose_muse_gpu_layer(gpu, plan, layer, &regions, bases)?;
     }
     // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
-    gpu.session.link_fitq_graph_layers(&mut layer_bindings);
+    gpu.session.link_fitq_graph_layers(&mut layer_bindings[..stage0_layers as usize]);
     let dflash_concat_buf = dflash_prefill_concat_buf(plan, &bindings0);
     let df_skip = rows.saturating_sub(2048);
     let df_rows_u32 = (rows - df_skip) as u32;
     let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;
     let df_start_pos = start_pos + df_skip as u32;
-    for layer in 0..MUSE_NUM_LAYERS {
+    for layer in 0..stage0_layers {
         let layer_plan = MuseLayerPlan::from_index(layer);
         let bindings = &layer_bindings[layer as usize];
         gpu.session
@@ -5355,6 +5571,19 @@ fn run_muse_gpu_prefill_batch(
             .map_err(|err| EngineError::Gpu(format!("Muse 프리필 L2 discard 실패: {err}")))?;
     }
 
+    let last_step = u32::try_from(end - 1)
+        .map_err(|_| EngineError::InvalidConfig("배치 프리필 마지막 위치 범위 초과".into()))?;
+    if gpu.pp_stage1.is_some() {
+        // 2장 PP: 잔차를 스테이지 1로 넘겨 층 [split..52)과 (마지막 청크면) 헤드를 실행한다.
+        let head = last_batch.then(|| (gpu_sample_mode(sampler_cfg), sampler_cfg, last_step, "Muse 배치"));
+        return muse_pp::pp_run_stage1(
+            gpu,
+            bindings0.attn_norm_in,
+            rows_u32,
+            muse_pp::Stage1Step::Prefill { start_pos },
+            head,
+        );
+    }
     if !last_batch {
         return Ok(());
     }
@@ -5372,85 +5601,26 @@ fn run_muse_gpu_prefill_batch(
         token_ids,
         ..
     } = gpu;
-    let logits_dev = logits_dev
-        .as_ref()
-        .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-    let sample_mode = gpu_sample_mode(sampler_cfg);
-    if sample_mode == GpuSampleMode::Argmax {
-        let token_id = session
-            .final_norm_and_lm_head_argmax(
-                hidden_last,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                hidden_dim,
-                vocab,
-                sample_vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head argmax 실패: {err}"))
-            })?;
-        *precomputed_token = Some(token_id);
-    } else if sample_mode == GpuSampleMode::Topkp {
-        let token_ids_dev = token_ids
-            .as_ref()
-            .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-        let last_step = u32::try_from(end - 1).map_err(|_| {
-            EngineError::InvalidConfig("배치 프리필 마지막 위치 범위 초과".into())
-        })?;
-        let token_id = session
-            .final_norm_and_lm_head_sample_topkp_single(
-                hidden_last,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                token_ids_dev,
-                hidden_dim,
-                vocab,
-                sample_vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-                sampler_cfg.seed,
-                last_step,
-                sampler_cfg.top_k,
-                sampler_cfg.temperature,
-                sampler_cfg.top_p,
-                sampler_cfg.min_p,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head topkp 샘플 실패: {err}"))
-            })?;
-        *precomputed_token = Some(token_id);
-    } else {
-        let logits_len = MUSE_VOCAB_SIZE as usize;
-        if logits_host.len() < logits_len {
-            return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
-        }
-        session
-            .final_norm_and_lm_head(
-                hidden_last,
-                output_norm_ptr,
-                bindings0.attn_norm_out,
-                lm_head_ptr,
-                lm_head_scales_ptr,
-                logits_dev,
-                &mut logits_host[..logits_len],
-                hidden_dim,
-                vocab,
-                bindings0.eps,
-                lm_head_tensor_scale,
-            )
-            .map_err(|err| {
-                EngineError::Gpu(format!("Muse 배치 최종 norm/LM-head 실패: {err}"))
-            })?;
-        *precomputed_token = None;
-    }
+    *precomputed_token = run_muse_head(
+        session,
+        logits_dev.as_ref(),
+        token_ids.as_ref(),
+        logits_host,
+        hidden_last,
+        bindings0.attn_norm_out,
+        bindings0.eps,
+        MuseHeadWeights {
+            output_norm: output_norm_ptr,
+            lm_head: lm_head_ptr,
+            lm_head_scales: lm_head_scales_ptr,
+            lm_head_tensor_scale,
+        },
+        hidden_dim,
+        gpu_sample_mode(sampler_cfg),
+        sampler_cfg,
+        last_step,
+        "Muse 배치",
+    )?;
     Ok(())
 }
 
@@ -5529,6 +5699,7 @@ fn run_muse_gpu_token(
     let graph_eligible = run_head && !debug_trace
         && !in_image_span(gpu, position)
         && !gpu.fitq_host_embed
+        && gpu.pp_stage1.is_none()
         && muse_cuda_graph_enabled()
         && !gpu.graph_capture_failed
         && muse_decode_graph_eligible(position, near_cells, meta.valid_rows, far_needed);
@@ -5811,7 +5982,7 @@ fn run_muse_gpu_token(
         eprintln!("{}", stats.format_line("after_embed"));
     }
 
-    for layer in 0..MUSE_NUM_LAYERS {
+    for layer in 0..gpu.stage0_layer_count() {
         let layer_plan = MuseLayerPlan::from_index(layer);
         let bindings = if layer == 0 {
             bindings0
@@ -5843,6 +6014,17 @@ fn run_muse_gpu_token(
     }
     commit_dflash_rows(gpu, position, 1)?;
     update_muse_global_block_bounds_for_positions(gpu, plan, &regions, bases, position, 1)?;
+    if gpu.pp_stage1.is_some() {
+        // 2장 PP: 잔차(20 KB)를 스테이지 1로 넘겨 층 [split..52) + 헤드를 실행한다.
+        let head = run_head.then(|| (sample_mode, sampler_cfg, position, "Muse GPU"));
+        return muse_pp::pp_run_stage1(
+            gpu,
+            bindings0.attn_norm_in,
+            1,
+            muse_pp::Stage1Step::Decode { meta: &meta },
+            head,
+        );
+    }
     if !run_head { return Ok(()); }
 
     let MuseGpuState {
@@ -5853,87 +6035,26 @@ fn run_muse_gpu_token(
         token_ids,
         ..
     } = gpu;
-    let logits_dev = logits_dev
-        .as_ref()
-        .ok_or_else(|| EngineError::Gpu("Muse 로짓 디바이스 버퍼 누락".into()))?;
-    match sample_mode {
-        GpuSampleMode::Argmax => {
-            let token_id = session
-                .final_norm_and_lm_head_argmax(
-                    bindings0.attn_norm_in,
-                    output_norm_ptr,
-                    bindings0.attn_norm_out,
-                    lm_head_ptr,
-                    lm_head_scales_ptr,
-                    logits_dev,
-                    hidden_dim,
-                    vocab,
-                    sample_vocab,
-                    bindings0.eps,
-                    lm_head_tensor_scale,
-                )
-                .map_err(|err| {
-                    EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head argmax 실패: {err}"))
-                })?;
-            *precomputed_token = Some(token_id);
-        }
-        GpuSampleMode::Topkp => {
-            let token_ids_dev = token_ids
-                .as_ref()
-                .ok_or_else(|| EngineError::Gpu("Muse 토큰 ID 디바이스 버퍼 누락".into()))?;
-            let token_id = session
-                .final_norm_and_lm_head_sample_topkp_single(
-                    bindings0.attn_norm_in,
-                    output_norm_ptr,
-                    bindings0.attn_norm_out,
-                    lm_head_ptr,
-                    lm_head_scales_ptr,
-                    logits_dev,
-                    token_ids_dev,
-                    hidden_dim,
-                    vocab,
-                    sample_vocab,
-                    bindings0.eps,
-                    lm_head_tensor_scale,
-                    sampler_cfg.seed,
-                    position,
-                    sampler_cfg.top_k,
-                    sampler_cfg.temperature,
-                    sampler_cfg.top_p,
-                    sampler_cfg.min_p,
-                )
-                .map_err(|err| {
-                    EngineError::Gpu(format!(
-                        "Muse GPU 최종 norm/LM-head topkp 샘플 실패: {err}"
-                    ))
-                })?;
-            *precomputed_token = Some(token_id);
-        }
-        GpuSampleMode::Host => {
-            let logits_len = MUSE_VOCAB_SIZE as usize;
-            if logits_host.len() < logits_len {
-                return Err(EngineError::Gpu("Muse 로짓 호스트 버퍼 부족".into()));
-            }
-            session
-                .final_norm_and_lm_head(
-                    bindings0.attn_norm_in,
-                    output_norm_ptr,
-                    bindings0.attn_norm_out,
-                    lm_head_ptr,
-                    lm_head_scales_ptr,
-                    logits_dev,
-                    &mut logits_host[..logits_len],
-                    hidden_dim,
-                    vocab,
-                    bindings0.eps,
-                    lm_head_tensor_scale,
-                )
-                .map_err(|err| {
-                    EngineError::Gpu(format!("Muse GPU 최종 norm/LM-head 실패: {err}"))
-                })?;
-            *precomputed_token = None;
-        }
-    }
+    *precomputed_token = run_muse_head(
+        session,
+        logits_dev.as_ref(),
+        token_ids.as_ref(),
+        logits_host,
+        bindings0.attn_norm_in,
+        bindings0.attn_norm_out,
+        bindings0.eps,
+        MuseHeadWeights {
+            output_norm: output_norm_ptr,
+            lm_head: lm_head_ptr,
+            lm_head_scales: lm_head_scales_ptr,
+            lm_head_tensor_scale,
+        },
+        hidden_dim,
+        sample_mode,
+        sampler_cfg,
+        position,
+        "Muse GPU",
+    )?;
     if debug_trace {
         let stats = gpu
             .session

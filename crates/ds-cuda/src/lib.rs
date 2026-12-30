@@ -13,6 +13,7 @@
 //! - [`muse_gpu_exec`]: FITQ Muse-Glimmer 1.5 GPU 커널 디스패치·DFlash2 드래프터.
 //! - [`vision`]: Muse-Glimmer 비전 ViT 제로-VRAM 스트리밍 인코더.
 //! - [`embed_ref`]: BF16 임베딩 룩업 + LM-Head GEMV + 샘플링 CPU 참조.
+//! - [`pp`]: 모델 비의존 2장 멀티 GPU Pipeline Parallel 계획·경계 전송기.
 
 pub mod attn_ref;
 pub mod arena;
@@ -49,6 +50,7 @@ pub mod topk_gpu;
 pub mod muse_gpu_exec;
 pub mod muse_slots;
 pub mod ops_ref;
+pub mod pp;
 pub mod qwen4_batch;
 pub mod qwen4_chunk_prefill;
 pub mod qwen4_cublas;
@@ -94,7 +96,12 @@ pub use driver::{
     CudaDriver, CudaError, CudaEvent, CudaFunc, CudaGraph, CudaGraphExec, CudaModule,
     CudaResult, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode, CU_MEMHOSTALLOC_DEVICEMAP,
     CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_NON_BLOCKING,
-    query_gpu_telemetry, GpuTelemetry, REQUIRED_SYMBOLS,
+    query_gpu_telemetry, GpuTelemetry, CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED,
+    CUDA_ERROR_PEER_ACCESS_UNSUPPORTED, OPTIONAL_PEER_SYMBOLS, REQUIRED_SYMBOLS,
+};
+pub use pp::{
+    auto_split, chunk_spans, parse_pp_devices, parse_pp_split, resolve_split, select_transport,
+    PpBridge, PpEndpoint, PpPlan, PpSide, PpSplitSpec, PpStats, PpTransport, PP_STAGING_BYTES,
 };
 pub use l2_discard::{align_inner_128b, parse_l2_discard_env, L2Discard, L2_DISCARD_MIN_BYTES};
 pub use arena::{

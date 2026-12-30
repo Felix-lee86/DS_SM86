@@ -8,6 +8,7 @@
 //! - [`FitqProjBinding`]: `fitq_sm86.cu` GEMM 1건의 디바이스 포인터/스칼라.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -583,6 +584,8 @@ pub struct FitqVramWeights<'a> {
     v2_host_tables: Option<Fitq2HostTables>,
     v2_embed_name: Option<String>,
     pub is_fitq2: bool,
+    /// `layers[0]`의 전역 층 번호(단일 GPU = 0, PP 스테이지 1 = 분할점).
+    pub layer_start: usize,
     pub layers: Vec<MuseLayerBindings>,
     pub embedding_ptr: Option<u64>,
     pub output_norm_ptr: u64,
@@ -710,6 +713,7 @@ impl<'a> FitqVramWeights<'a> {
             v2_host_tables: None,
             v2_embed_name: None,
             is_fitq2: false,
+            layer_start: 0,
             layers,
             embedding_ptr,
             output_norm_ptr,
@@ -733,6 +737,26 @@ impl<'a> FitqVramWeights<'a> {
         pack: Arc<Fitq2Pack>,
         embed_on_host: bool,
     ) -> Result<Self, String> {
+        Self::load_v2_range(driver, context, pack, embed_on_host, 0..usize::MAX, true, true)
+    }
+
+    /// [`Self::load_v2`]의 층 범위 버전(멀티 GPU PP 스테이지 적재).
+    ///
+    /// - `layer_range`: VRAM에 올릴 전역 층 범위(검출된 층 수로 잘라냄, 비면 오류).
+    ///   범위 밖 `{layers}{l}.*` 가중치는 업로드하지 않는다(회전 부호 등 비층 텐서는 유지).
+    /// - `load_embed == false`: 임베딩(VRAM·호스트 테이블 모두) 미적재 → `embedding_ptr = None`.
+    /// - `load_head == false`: LM-head·SVD 헤드 미적재 → `lm_head` 기본값, `output_norm_ptr = 0`.
+    ///
+    /// `load_v2`는 `0..MAX, true, true`로 호출하므로 단일 GPU 경로는 기존과 동일하다.
+    pub fn load_v2_range(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        pack: Arc<Fitq2Pack>,
+        embed_on_host: bool,
+        layer_range: Range<usize>,
+        load_embed: bool,
+        load_head: bool,
+    ) -> Result<Self, String> {
         let names = pack.manifest().names.clone();
         if names.layers.is_empty() || names.embedding.is_empty() || names.head.is_empty() {
             return Err("FITQ2 meta.names 빈 값".into());
@@ -750,7 +774,8 @@ impl<'a> FitqVramWeights<'a> {
             .ok_or_else(|| format!("FITQ2 LM-head 텐서 누락: {head_name}"))?;
         let head_is_exact_bf16 =
             muse_v2_head_is_exact_bf16(&head_meta.storage, &head_meta.shape);
-        let head_needs_pad = !head_is_exact_bf16
+        let head_needs_pad = load_head
+            && !head_is_exact_bf16
             && head_meta.shape.len() == 2
             && head_meta.shape[0] == MUSE_LOGICAL_VOCAB_SIZE
             && MUSE_LOGICAL_VOCAB_SIZE < MUSE_VOCAB_SIZE;
@@ -759,26 +784,26 @@ impl<'a> FitqVramWeights<'a> {
             if meta.role == "vision" || is_muse_vision_tensor(tname) {
                 return false;
             }
-            if (embed_on_host || embed_is_int8row) && tname == embedding_name {
+            if (!load_embed || embed_on_host || embed_is_int8row) && tname == embedding_name {
                 return false;
             }
-            if head_needs_pad && tname == head_name {
+            if (!load_head || head_needs_pad) && tname == head_name {
                 return false;
             }
-            true
+            layer_index_of(tname, &layer_prefix).map_or(true, |l| layer_range.contains(&l))
         })?;
 
         let mut extra_bufs = Vec::new();
         let mut extra_vram = 0u64;
 
-        let v2_host_tables = if embed_on_host {
+        let v2_host_tables = if load_embed && embed_on_host {
             Some(Fitq2HostTables::from_pack(Arc::clone(&pack), |tname, _| {
                 tname == embedding_name
             })?)
         } else {
             None
         };
-        let embedding_ptr = if embed_on_host {
+        let embedding_ptr = if !load_embed || embed_on_host {
             None
         } else if embed_is_int8row {
             let (buf, bytes) =
@@ -799,17 +824,23 @@ impl<'a> FitqVramWeights<'a> {
             ),
             "model.norm.weight".to_string(),
         ];
-        let output_norm_ptr = output_norm_candidates
-            .iter()
-            .find_map(|cand| arena.exact_ptr(cand).ok())
-            .ok_or_else(|| {
-                format!(
-                    "FITQ2 output_norm 텐서 누락(후보: {:?})",
-                    output_norm_candidates
-                )
-            })?;
+        let output_norm_ptr = if !load_head {
+            0
+        } else {
+            output_norm_candidates
+                .iter()
+                .find_map(|cand| arena.exact_ptr(cand).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "FITQ2 output_norm 텐서 누락(후보: {:?})",
+                        output_norm_candidates
+                    )
+                })?
+        };
 
-        let (lm_head, lm_head_bf16, lm_head_bf16_rows) = if head_is_exact_bf16 {
+        let (lm_head, lm_head_bf16, lm_head_bf16_rows) = if !load_head {
+            (FitqProjBinding::default(), 0, 0)
+        } else if head_is_exact_bf16 {
             // exact BF16 head: cuBLAS BF16 GEMM(FP32 누산)으로 실행, 로짓 stride는 MUSE_VOCAB_SIZE(ldc) 유지.
             let ptr = arena.exact_ptr(&head_name)?;
             let k = u32::try_from(head_meta.shape[1]).map_err(|_| "FITQ2 LM-head K u32 초과".to_string())?;
@@ -868,7 +899,14 @@ impl<'a> FitqVramWeights<'a> {
             ));
         }
 
-        let mut layers = Vec::with_capacity(num_layers as usize);
+        let layer_end = layer_range.end.min(num_layers as usize);
+        if layer_range.start >= layer_end {
+            return Err(format!(
+                "FITQ2 층 범위 {:?}가 검출 층 수 {num_layers}와 겹치지 않음",
+                layer_range
+            ));
+        }
+        let mut layers = Vec::with_capacity(layer_end - layer_range.start);
         let slots: [(MuseProjection, &str); MUSE_PROJECTION_COUNT] = [
             (MuseProjection::Q, "self_attn.q_proj.weight"),
             (MuseProjection::K, "self_attn.k_proj.weight"),
@@ -879,7 +917,7 @@ impl<'a> FitqVramWeights<'a> {
             (MuseProjection::Down, "mlp.down_proj.weight"),
             (MuseProjection::AttnGate, "self_attn.gate_proj.weight"),
         ];
-        for l in 0..num_layers {
+        for l in layer_range.start..layer_end {
             let p = format!("{layer_prefix}{l}.");
             let mut b = MuseLayerBindings::default();
             b.fitq_enabled = true;
@@ -899,7 +937,8 @@ impl<'a> FitqVramWeights<'a> {
             layers.push(b);
         }
 
-        let lm_svd = if lm_head_bf16 == 0
+        let lm_svd = if load_head
+            && lm_head_bf16 == 0
             && lm_head.v2.is_some_and(|v| v.code_id == FQ2_CODE_PLAIN8 && v.rot_out == 1)
         {
             load_lm_head_svd(
@@ -953,6 +992,7 @@ impl<'a> FitqVramWeights<'a> {
             v2_host_tables,
             v2_embed_name: Some(embedding_name),
             is_fitq2: true,
+            layer_start: layer_range.start,
             layers,
             embedding_ptr,
             output_norm_ptr,
@@ -1002,8 +1042,14 @@ impl<'a> FitqVramWeights<'a> {
         Self::load(driver, context, file, embed_on_host)
     }
 
+    /// 전역 층 번호 `index`의 바인딩(이 적재 범위 밖이면 `None`).
     pub fn layer(&self, index: usize) -> Option<&MuseLayerBindings> {
-        self.layers.get(index)
+        self.layers.get(index.checked_sub(self.layer_start)?)
+    }
+
+    /// 적재된 전역 층 범위.
+    pub fn layer_range(&self) -> Range<usize> {
+        self.layer_start..self.layer_start + self.layers.len()
     }
 
     /// 호스트 임베딩 모드에서 선택 토큰의 BF16 행 바이트 슬라이스(v1 / v2 exact BF16).
@@ -1049,6 +1095,19 @@ impl<'a> FitqVramWeights<'a> {
         }
         true
     }
+}
+
+/// `"{layer_prefix}{l}.…"` 형태 텐서 이름의 층 번호(층 텐서가 아니면 `None`).
+pub fn layer_index_of(tname: &str, layer_prefix: &str) -> Option<usize> {
+    if layer_prefix.is_empty() {
+        return None;
+    }
+    let rest = tname.strip_prefix(layer_prefix)?;
+    let (digits, tail) = rest.split_once('.')?;
+    if digits.is_empty() || tail.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Muse 비전 타워/어댑터/프로젝션 텐서 및 비전 전용 회전 부호(`VISION.*`) 여부.
@@ -2395,6 +2454,42 @@ mod fitq2_muse_tests {
         let expected_first = ((5 * 128) % 37) as f32 - 18.0;
         assert!((row[0] - expected_first * 0.0625).abs() < 1e-2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer_index_of_parses_only_layer_tensors() {
+        let p = "model.language_model.layers.";
+        assert_eq!(layer_index_of("model.language_model.layers.0.self_attn.q_proj.weight", p), Some(0));
+        assert_eq!(layer_index_of("model.language_model.layers.51.mlp.down_proj.weight", p), Some(51));
+        assert_eq!(layer_index_of("model.language_model.norm.weight", p), None);
+        assert_eq!(layer_index_of("model.language_model.layers.x.q", p), None);
+        assert_eq!(layer_index_of("model.language_model.layers.3", p), None);
+        assert_eq!(layer_index_of("L3.in.ffn", p), None, "회전 부호 등 비층 텐서는 유지");
+        assert_eq!(layer_index_of("lm_head.weight", ""), None);
+    }
+
+    #[test]
+    fn mini_muse_v2_pp_stage_range_filter_keeps_only_stage_layers_and_signs() {
+        // PP 스테이지 1([2..4)) 적재 술어: 범위 밖 층 가중치·임베딩·(스테이지 0이면) 헤드 제외, 부호 유지.
+        let dir = temp_dir("cpu_pp4l");
+        build_mini_muse_v2(&dir, 4);
+        let pack = Arc::new(Fitq2Pack::open(&dir).expect("FITQ2 미니 Muse 열기"));
+        let names = pack.manifest().names.clone();
+        let range = 2usize..4;
+        let plans = plan_gpu_slabs(&pack, |t, _| {
+            t != names.embedding
+                && layer_index_of(t, &names.layers).map_or(true, |l| range.contains(&l))
+        })
+        .unwrap();
+        let bases: Vec<u64> = (0..plans.len()).map(|i| 0x1000_0000u64 + (i as u64) * 0x100_0000).collect();
+        let idx = Fitq2ArenaIndex::build(&pack, &plans, &bases).unwrap();
+        for l in 0..4 {
+            let q = idx.proj_binding(&format!("{}{l}.self_attn.q_proj.weight", names.layers));
+            assert_eq!(q.is_ok(), range.contains(&l), "층 {l} 적재 여부");
+        }
+        assert!(idx.proj_binding(&names.head).is_ok(), "스테이지 1은 LM-head 유지");
+        assert!(idx.exact_ptr(&names.embedding).is_err(), "스테이지 1은 임베딩 제외");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
