@@ -130,7 +130,7 @@ impl InferenceEngine {
         if tokens.len() != self.committed_kv_len() as usize {
             return Err(gpu_error("공유 프리픽스 확정 길이 불일치"));
         }
-        let greedy = gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax;
+        let greedy = self.muse_sample_mode() == GpuSampleMode::Argmax;
         let g = self.muse_gpu.as_deref_mut().unwrap();
         let Some(b) = &g.batch else { return Ok(()) };
         if b.prefix.limit == 0
@@ -173,7 +173,7 @@ impl InferenceEngine {
 
     pub fn restore_slot_prefix(&mut self, slot: usize, prompt: &[u32]) -> Result<usize> {
         self.select_slot(slot)?;
-        let greedy = gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax;
+        let greedy = self.muse_sample_mode() == GpuSampleMode::Argmax;
         let g = self.muse_gpu.as_deref_mut().unwrap();
         let Some(b) = &mut g.batch else { return Ok(0) };
         if !g.image_spans.is_empty() {

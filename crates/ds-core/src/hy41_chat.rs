@@ -324,6 +324,11 @@ pub fn render_hy41_chat(
     } else {
         render_tools_prompt(tools, ordered_tools)?
     };
+    let rf_guidance = messages
+        .first()
+        .and_then(|m| m.response_format.as_ref())
+        .and_then(|rf| crate::json_grammar::parse_response_format(Some(rf)).ok().flatten())
+        .and_then(|fmt| fmt.prompt_guidance());
     let preserve_thinking = options
         .preserve_thinking
         .unwrap_or(!tools.is_empty());
@@ -344,6 +349,12 @@ pub fn render_hy41_chat(
         out.push_str(HY_MIDDLE);
         if !tools_prompt.is_empty() {
             out.push_str(&tools_prompt);
+        }
+        if let Some(ref guidance) = rf_guidance {
+            if !tools_prompt.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(guidance);
         }
         out.push_str(REASONING_MODE);
         out.push_str("reasoning_effort:");
@@ -368,6 +379,12 @@ pub fn render_hy41_chat(
                 }
                 out.push_str(&content);
                 if is_leading {
+                    if let Some(ref guidance) = rf_guidance {
+                        if !content.is_empty() || !tools_prompt.is_empty() {
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(guidance);
+                    }
                     out.push_str(REASONING_MODE);
                     out.push_str("reasoning_effort:");
                     out.push_str(effort);

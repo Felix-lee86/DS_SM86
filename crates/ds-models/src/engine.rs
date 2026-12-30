@@ -187,6 +187,9 @@ struct MuseGpuState {
     graph: GraphStateMachine,
     /// 캡처 실패 후에는 같은 세션에서 재시도하지 않고 eager 경로를 유지한다.
     graph_capture_failed: bool,
+    /// `response_format` JSON 제약 요청 중이면 LM-head를 항상 전체 로짓 D2H(Host) 모드로 실행한다.
+    /// 마스킹은 호스트 로짓에서만 가능하므로 Argmax/GPU Top-K 헤드는 `logits_host`를 갱신하지 않는다.
+    json_host_logits: bool,
     /// Near KV M=16 검증창 전용 그래프 상태 머신(세션 `verify_graph`/`verify_sparse_graph`
     /// 슬롯 연동, 인덱스 0=Dense / 1=Near-Sparse).
     verify_graph_state: [GraphStateMachine; 2],
@@ -383,6 +386,7 @@ impl MuseGpuState {
             decode_graph_sparse: None,
             graph: GraphStateMachine::new(),
             graph_capture_failed: false,
+            json_host_logits: false,
             verify_graph_state: std::array::from_fn(|_| GraphStateMachine::new()),
             verify_graph_taps: [None, None],
             verify_graph_topkp: [None, None],
@@ -1227,6 +1231,12 @@ pub struct InferenceEngine {
     online_model_type: String,
     online_config_sha: String,
     online_step: u64,
+    /// 요청별 `response_format` JSON Schema 제약 설정(요청 종료 시 자동 초기화).
+    response_format: Option<ds_core::ResponseFormat>,
+    /// 토크나이저 어휘 첫 바이트 256버킷 인덱스(최초 JSON 제약 요청 시 1회 지연 생성).
+    vocab_byte_index: Option<std::sync::Arc<ds_core::VocabByteIndex>>,
+    /// Muse 디코드 루프용 활성 JSON 로짓 마스커.
+    active_json_masker: Option<ds_core::JsonLogitMasker>,
 }
 
 impl InferenceEngine {
@@ -1333,6 +1343,9 @@ impl InferenceEngine {
             online_model_type: "muse-glimmer".to_string(),
             online_config_sha: String::new(),
             online_step: 0,
+            response_format: None,
+            vocab_byte_index: None,
+            active_json_masker: None,
         })
     }
 
@@ -1373,6 +1386,89 @@ impl InferenceEngine {
     /// 다음 요청의 Reasoning 수준을 설정한다(서버가 요청 단위로 설정·복원).
     pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
         self.reasoning_effort = effort;
+    }
+
+    /// 다음 요청의 `response_format` 제약을 설정한다(요청 종료 시 자동 초기화).
+    pub fn set_response_format(&mut self, fmt: Option<ds_core::ResponseFormat>) {
+        self.response_format = fmt;
+    }
+
+    /// 요청에 JSON 제약이 설정되어 있으면 어휘 인덱스를 지연 구축하고 [`ds_core::JsonLogitMasker`]를 생성한다.
+    /// 미지정 요청은 필드 확인 1회 후 `None`(종료 토큰 조회·어휘 인덱스 생성 없음). 다중 슬롯 스케줄러도 같은 함수를 쓴다.
+    pub fn json_masker_for(
+        &mut self,
+        messages: &[ChatMessage],
+        effort: ReasoningEffort,
+    ) -> Result<Option<ds_core::JsonLogitMasker>> {
+        let fmt = if let Some(ref f) = self.response_format {
+            Some(f.clone())
+        } else if let Some(raw) = messages.first().and_then(|m| m.response_format.as_ref()) {
+            ds_core::parse_response_format(Some(raw)).map_err(EngineError::InvalidConfig)?
+        } else {
+            None
+        };
+        let Some(fmt) = fmt else {
+            return Ok(None);
+        };
+        let Some(grammar) = fmt.compile_grammar().map_err(EngineError::InvalidConfig)? else {
+            return Ok(None);
+        };
+        let stop_ids = self.decode_stop_token_ids()?;
+        let vocab = if let Some(ref idx) = self.vocab_byte_index {
+            idx.clone()
+        } else {
+            let built = std::sync::Arc::new(ds_core::VocabByteIndex::build(&self.tokenizer));
+            self.vocab_byte_index = Some(built.clone());
+            built
+        };
+        // Muse는 Off + 도구 없음일 때만 프롬프트가 ` to=user<|message|>`로 끝나므로 즉시 활성화한다.
+        let muse_header_prefilled = !effort.is_enabled() && messages.first().is_none_or(|m| m.tools.is_empty());
+        let activation = match self.kind {
+            ModelKind::Muse if self.template == ChatTemplate::MuseGlimmer && !muse_header_prefilled => {
+                ds_core::MaskActivation::PendingMuseFinal
+            }
+            ModelKind::Qwen4 if effort.is_enabled() => {
+                ds_core::MaskActivation::PendingQwen4ThinkEnd
+            }
+            ModelKind::Hy41 if effort.is_enabled() => {
+                ds_core::MaskActivation::PendingHy41ThinkEnd
+            }
+            _ => ds_core::MaskActivation::Immediate,
+        };
+        Ok(Some(ds_core::JsonLogitMasker::new(vocab, stop_ids, &grammar, activation)))
+    }
+
+    /// Muse 활성 JSON 마스커를 설치/해제하고 LM-head 호스트 로짓 강제 플래그를 함께 맞춘다(단일 진입점).
+    fn install_json_masker(&mut self, masker: Option<ds_core::JsonLogitMasker>) {
+        if let Some(gpu) = self.muse_gpu.as_deref_mut() {
+            gpu.json_host_logits = masker.is_some();
+        }
+        self.active_json_masker = masker;
+    }
+
+    /// 다중 슬롯 스케줄러(Muse, 배타 B=1)용: 슬롯 요청의 JSON 제약을 엔진 디코드 경로에 설치한다.
+    /// 반환값은 제약 활성 여부. 해제는 [`Self::clear_slot_json`].
+    pub fn begin_slot_json(&mut self, messages: &[ChatMessage], effort: ReasoningEffort) -> Result<bool> {
+        let masker = self.json_masker_for(messages, effort)?;
+        let on = masker.is_some();
+        self.install_json_masker(masker);
+        Ok(on)
+    }
+
+    /// 다중 슬롯 스케줄러(Muse)용: JSON 제약이 설치되어 있는지(배치 B≥2 진입 방어).
+    pub fn slot_json_active(&self) -> bool {
+        self.active_json_masker.is_some()
+    }
+
+    /// 다중 슬롯 스케줄러(Muse)용: 슬롯 요청 종료 시 JSON 제약을 해제한다.
+    pub fn clear_slot_json(&mut self) {
+        self.install_json_masker(None);
+    }
+
+    /// Muse 헤드 샘플 모드: JSON 제약 중이면 Host, 아니면 샘플러 설정 기준.
+    fn muse_sample_mode(&self) -> GpuSampleMode {
+        let forced = self.muse_gpu.as_deref().is_some_and(|g| g.json_host_logits);
+        head_sample_mode(forced, &self.sampler.config)
     }
 
     /// Reasoning 수준을 지정해 엔진을 구성한다(테스트·빌더용).
@@ -2305,6 +2401,10 @@ impl InferenceEngine {
         self.model_sampler = ContractSampler {
             temperature_milli: temperature_milli(&sampler_cfg),
         };
+        // JSON 제약은 프리필 헤드부터 Host 로짓이 필요하고, greedy 전용 완전 일치 복원(argmax만 보존)도 꺼야 하므로
+        // Prefix/RAM KV 조회·프리필 전에 설치한다(미지정이면 `None` 설치 = 기존 경로 그대로).
+        let json_masker = self.json_masker_for(messages, self.reasoning_effort)?;
+        self.install_json_masker(json_masker);
 
         // 2) 레고 KV 매칭: Exact/Approx 복원·재계산 계획 수립.
         let plan = if has_images {
@@ -2746,6 +2846,7 @@ impl InferenceEngine {
             .map(|img| (img.rgb.clone(), img.width, img.height))
             .collect();
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        let mut json_masker = self.json_masker_for(messages, self.reasoning_effort)?;
         // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
         // Hy41 GPU 상태(KV/토큰 히스토리)를 초기화한다.
         let engine_ptr: *mut Self = self;
@@ -2798,6 +2899,9 @@ impl InferenceEngine {
         let prefill_toks = prompt_tokens.len().saturating_sub(cached_toks);
         let prefill_tps = prefill_toks as f64 / prefill_secs.max(1e-9);
 
+        if let Some(m) = json_masker.as_ref() {
+            m.mask_logits(&mut logits);
+        }
         let mut anchor = self.sampler.sample(&mut logits);
         let decode_started = Instant::now();
         let mut batch: Vec<u32> = Vec::new();
@@ -2814,7 +2918,8 @@ impl InferenceEngine {
         {
             if !has_batch {
                 let round_started = Instant::now();
-                let use_spec = self.sampler.config.is_greedy()
+                let use_spec = json_masker.is_none()
+                    && self.sampler.config.is_greedy()
                     && self
                         .hy41_gpu
                         .as_deref()
@@ -2831,6 +2936,9 @@ impl InferenceEngine {
                         gpu.step_dfly_spec(anchor, &hidden, k, sampler)
                     } else {
                         let mut logits = gpu.step_ar(anchor).map_err(EngineError::Gpu)?;
+                        if let Some(m) = json_masker.as_ref() {
+                            m.mask_logits(&mut logits);
+                        }
                         let token = sampler.sample(&mut logits);
                         Ok((vec![token], hidden.clone()))
                     }
@@ -2860,6 +2968,9 @@ impl InferenceEngine {
                 };
                 match output_filter.push_token(token, token_bytes.as_deref()) {
                     TokenFlow::Continue(piece) => {
+                        if let Some(m) = json_masker.as_mut() {
+                            m.accept_token(token, (!piece.is_empty()).then_some(piece.as_str()));
+                        }
                         decode_toks += 1;
                         if !piece.is_empty() {
                             output.push_str(&piece);
@@ -2973,6 +3084,7 @@ impl InferenceEngine {
             )));
         }
         let stop_ids = self.template.stop_token_ids(&self.tokenizer)?;
+        let mut json_masker = self.json_masker_for(messages, self.reasoning_effort)?;
         // 정상·오류·취소/panic 어느 경로로 끝나도 스트림 동기화 후
         // Qwen4 GPU 상태(KV/GDN/PLE/QSA/드래프터)를 초기화한다.
         let engine_ptr: *mut Self = self;
@@ -2998,8 +3110,15 @@ impl InferenceEngine {
             let gpu = qwen4_gpu
                 .as_deref_mut()
                 .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-            gpu.begin_request_with_images(&prompt_tokens, &all_images, &sampler_cfg, penalties, sampler)
-                .map_err(EngineError::Gpu)?
+            gpu.begin_request_with_images_constrained(
+                &prompt_tokens,
+                &all_images,
+                &sampler_cfg,
+                penalties,
+                sampler,
+                json_masker.as_mut(),
+            )
+            .map_err(EngineError::Gpu)?
         };
         let prefill_secs = prefill_started.elapsed().as_secs_f64().max(prefill_s);
 
@@ -3028,7 +3147,8 @@ impl InferenceEngine {
                 let gpu = qwen4_gpu
                     .as_deref_mut()
                     .ok_or_else(|| EngineError::Gpu("Qwen4 GPU 실행기 누락".into()))?;
-                gpu.step_decode(sampler).map_err(EngineError::Gpu)?
+                gpu.step_decode_constrained(sampler, json_masker.as_mut())
+                    .map_err(EngineError::Gpu)?
             };
             engine_decode_secs += round_started.elapsed().as_secs_f64();
             decode_rounds += 1;
@@ -3262,6 +3382,7 @@ impl InferenceEngine {
                     online_model_type,
                     online_config_sha,
                     online_step,
+                    active_json_masker,
                     ..
                 } = self;
                 let gpu = muse_gpu
@@ -3276,7 +3397,7 @@ impl InferenceEngine {
                         "Muse GPU 로짓 버퍼가 비어 있음".into(),
                     ));
                 }
-                let sample_mode = gpu_sample_mode(&sampler.config);
+                let sample_mode = head_sample_mode(gpu.json_host_logits, &sampler.config);
                 let fast_sample = sample_mode != GpuSampleMode::Host;
                 if !fast_sample
                     && reject_non_finite_logits(
@@ -3296,6 +3417,9 @@ impl InferenceEngine {
                 } else {
                     None
                 };
+                if let Some(m) = active_json_masker.as_ref() {
+                    m.mask_logits(&mut gpu.logits_host[..sample_len]);
+                }
                 let next_token = if fast_sample {
                     match gpu.precomputed_token.take() {
                         Some(token) => token,
@@ -3305,6 +3429,13 @@ impl InferenceEngine {
                     gpu.precomputed_token = None;
                     sampler.sample(&mut gpu.logits_host[..sample_len])
                 };
+                // 단일 경로와 다중 슬롯(B=1) 경로가 공유하는 유일한 커밋 지점에서 문법 상태를 전진한다.
+                // 구조 토큰(`<|message|>` 등)은 특수 토큰 원문으로 넘겨 사고→답변 전환 마커를 인식한다.
+                if let Some(m) = active_json_masker.as_mut() {
+                    let raw = tokenizer.token_bytes(next_token, false).ok().flatten();
+                    let piece = raw.as_deref().map(String::from_utf8_lossy);
+                    m.accept_token(next_token, piece.as_deref());
+                }
                 if sample_mode == GpuSampleMode::Host
                     && std::env::var("DS_DEBUG_STRUCT_PROBS").ok().as_deref() == Some("1")
                 {
@@ -3341,7 +3472,8 @@ impl InferenceEngine {
                 .min(15);
                 // temp > 0은 공식 Top-K/Top-P 범위에서 GPU 샘플링+거절 검증을
                 // 사용하고, 범위 밖/DS_DEBUG_LOGITS는 호스트 단일 토큰 경로로 폴백한다.
-                let spec_active = spec_decode_enabled()
+                let spec_active = active_json_masker.is_none()
+                    && spec_decode_enabled()
                     && adaptive_spec_gate.should_speculate()
                     && gpu_spec_verify_enabled(&sampler.config)
                     && (sampler.config.is_greedy() || sample_mode == GpuSampleMode::Topkp)
@@ -3651,7 +3783,7 @@ impl InferenceEngine {
         // RAM KV가 프리필 경계 상태와 첫 argmax를 그대로 복원한다).
         let exact_repeat = lcp + 1 == prompt_tokens.len()
             && self.prefix_cache.tokens.get(..prompt_tokens.len()) == Some(prompt_tokens);
-        if exact_repeat && gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax {
+        if exact_repeat && self.muse_sample_mode() == GpuSampleMode::Argmax {
             return 0;
         }
         lcp
@@ -3670,7 +3802,7 @@ impl InferenceEngine {
         let require_dflash = dflash_info.is_some();
         let dflash_ring_cells = dflash_info.unwrap_or(0);
         if prompt_tokens.len() <= near_cells as usize
-            && gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax
+            && self.muse_sample_mode() == GpuSampleMode::Argmax
         {
             if let Some(index) = self.ram_kv.exact_greedy_match(prompt_tokens, require_dflash) {
                 return Some((index, prompt_tokens.len()));
@@ -3744,7 +3876,7 @@ impl InferenceEngine {
                 stride: u64::from(near_cells) * cell_bytes,
                 layer_bytes,
                 tokens: prompt.to_vec(),
-                greedy_token: if gpu_sample_mode(&self.sampler.config) == GpuSampleMode::Argmax {
+                greedy_token: if head_sample_mode(gpu.json_host_logits, &self.sampler.config) == GpuSampleMode::Argmax {
                     gpu.precomputed_token
                 } else {
                     None
@@ -4442,6 +4574,8 @@ impl InferenceEngine {
     /// DFlash2 호스트 탭 캡처 상태를 초기화한다(정상·오류·취소 공통).
     fn finish_request_cleanup(&mut self) {
         // 비정상 요청은 1-슬롯 Prefix 캐시를 무조건 무효화한다.
+        self.response_format = None;
+        self.install_json_masker(None);
         self.invalidate_prefix_cache();
         if let Some(gpu) = self.qwen4_gpu.as_deref_mut() {
             gpu.end_request();
@@ -5681,9 +5815,10 @@ fn run_muse_gpu_prefill_batch(
 
     let last_step = u32::try_from(end - 1)
         .map_err(|_| EngineError::InvalidConfig("배치 프리필 마지막 위치 범위 초과".into()))?;
+    let sample_mode = head_sample_mode(gpu.json_host_logits, sampler_cfg);
     if gpu.pp_stage1.is_some() {
         // 2장 PP: 잔차를 스테이지 1로 넘겨 층 [split..52)과 (마지막 청크면) 헤드를 실행한다.
-        let head = last_batch.then(|| (gpu_sample_mode(sampler_cfg), sampler_cfg, last_step, "Muse 배치"));
+        let head = last_batch.then_some((sample_mode, sampler_cfg, last_step, "Muse 배치"));
         return muse_pp::pp_run_stage1(
             gpu,
             bindings0.attn_norm_in,
@@ -5724,7 +5859,7 @@ fn run_muse_gpu_prefill_batch(
             lm_head_tensor_scale,
         },
         hidden_dim,
-        gpu_sample_mode(sampler_cfg),
+        sample_mode,
         sampler_cfg,
         last_step,
         "Muse 배치",
@@ -5753,7 +5888,7 @@ fn run_muse_gpu_token(
     let sample_mode = if debug_trace {
         GpuSampleMode::Host
     } else {
-        gpu_sample_mode(sampler_cfg)
+        head_sample_mode(gpu.json_host_logits, sampler_cfg)
     };
     let regions = gpu
         .executor
@@ -7496,6 +7631,15 @@ fn debug_struct_probs(tokenizer: &Tokenizer, logits: &[f32], temperature: f32, c
     );
 }
 
+/// Muse 헤드 샘플 모드 단일 판정: JSON 제약(`json_host_logits`)이면 Host, 아니면 [`gpu_sample_mode`].
+fn head_sample_mode(json_host_logits: bool, config: &SamplerConfig) -> GpuSampleMode {
+    if json_host_logits {
+        GpuSampleMode::Host
+    } else {
+        gpu_sample_mode(config)
+    }
+}
+
 /// 샘플러 설정과 `DS_DEBUG_LOGITS`로 GPU 샘플링 모드를 결정한다.
 ///
 /// `DS_DEBUG_LOGITS=1`이면 기존 전체 로짓 D2H 진단 경로를 유지한다.
@@ -7556,6 +7700,18 @@ fn temperature_milli(cfg: &SamplerConfig) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_constraint_forces_host_head_and_none_keeps_existing_mode() {
+        // 제약 중이면 Argmax/GPU Top-K 헤드가 `logits_host`를 갱신하지 않으므로 항상 Host여야 한다.
+        let greedy = SamplerConfig::greedy();
+        let topk = SamplerConfig { temperature: 0.7, top_k: 20, top_p: 0.95, ..greedy };
+        for cfg in [greedy, topk] {
+            assert_eq!(head_sample_mode(true, &cfg), GpuSampleMode::Host);
+            // 미지정(`false`)은 기존 판정과 비트 동일(제로 오버헤드·비회귀).
+            assert_eq!(head_sample_mode(false, &cfg), gpu_sample_mode(&cfg));
+        }
+    }
 
     fn pack_header(arch: &str) -> PackHeader {
         PackHeader {

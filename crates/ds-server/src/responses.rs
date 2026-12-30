@@ -102,6 +102,8 @@ fn validate_responses_text_format(req: &Value) -> Result<Option<Value>, Response
                     "text.format(json_schema)에는 schema 객체가 필요합니다",
                 ));
             }
+            // 미해결 $ref·잘못된 스키마는 스트리밍 시작 전에 400으로 막는다(평면 Responses 형식 그대로 파싱).
+            ds_core::parse_response_format(Some(fmt)).map_err(|e| json_error(StatusCode::BAD_REQUEST, &e))?;
             Ok(Some(fmt.clone()))
         }
         other => Err(json_error(

@@ -168,6 +168,10 @@ impl SlotBackend for MuseBackend<'_> {
         self.eng
             .set_slot_sampler(slot, req.sampler)
             .map_err(|e| e.to_string())?;
+        // JSON 제약(배타 입장 B=1): 프리필 헤드 Host 로짓 + `step_single_slot` 마스킹. 공유 Prefix 조회 전에 설치한다.
+        self.eng
+            .begin_slot_json(&req.messages, req.reasoning)
+            .map_err(|e| e.to_string())?;
         let tok = self.eng.tokenizer();
         let prompt =
             crate::format_chat_prompt(crate::ModelKind::Muse, tok, &req.messages, req.reasoning)?;
@@ -310,6 +314,9 @@ impl SlotBackend for MuseBackend<'_> {
                     token,
                 });
             }
+            if self.eng.slot_json_active() {
+                return Err("JSON 제약 슬롯은 단독(B=1)으로만 디코드한다".into());
+            }
             // [C4-P26-2A2] B=2..4 + DFlash2 → 배치 Spec(B×K ≤ 16, 슬롯당 acc_b 토큰). 아니면 기존 배치 AR.
             if self.eng.batch_spec_ready(&inputs) {
                 self.eng.step_batch_spec(&inputs).map_err(|e| e.to_string())?
@@ -340,6 +347,7 @@ impl SlotBackend for MuseBackend<'_> {
         if let Err(e) = self.eng.reset_slot(slot) {
             eprintln!("[Muse] 슬롯 {slot} 초기화 실패: {e}")
         }
+        self.eng.clear_slot_json();
         let Some(mut r) = self.runs[slot].take() else {
             return Default::default();
         };

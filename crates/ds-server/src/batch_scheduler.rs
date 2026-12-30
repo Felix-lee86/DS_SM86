@@ -424,6 +424,8 @@ pub struct Qwen4Run {
     engine_secs: f64,
     stopped: bool,
     abnormal: bool,
+    /// `response_format` JSON 제약 마스커(배타 입장 B=1 슬롯에서만 존재).
+    json: Option<ds_core::JsonLogitMasker>,
 }
 
 impl Qwen4Run {
@@ -505,10 +507,14 @@ impl SlotBackend for Qwen4Backend<'_> {
             engine_secs: 0.0,
             stopped: false,
             abnormal: false,
+            json: self
+                .eng
+                .json_masker_for(&req.messages, req.reasoning)
+                .map_err(|e| format!("response_format 마스커 생성 실패: {e}"))?,
         };
         let gpu = self.gpu()?;
         run.ctx = gpu.ctx();
-        let r = gpu.slot_begin(slot, &tokens, &images, &req.sampler, pen, &mut run.sampler);
+        let r = gpu.slot_begin(slot, &tokens, &images, &req.sampler, pen, &mut run.sampler, run.json.as_mut());
         let (ready, eff) = match r {
             Ok(v) => v,
             Err(e) => {
@@ -529,7 +535,7 @@ impl SlotBackend for Qwen4Backend<'_> {
         let mut run = self.runs[slot].take().ok_or_else(|| format!("슬롯 {slot} 실행 상태 없음"))?;
         // 다른 슬롯이 디코드 중이면 드래프터 컨텍스트를 건드리지 않는다(B=1 Spec 수락률 보호, 무손실이라 정확성 무관).
         let r = self.gpu().and_then(|g| {
-            let r = g.slot_prefill_step(slot, max_chunk, !decode_active, &mut run.sampler);
+            let r = g.slot_prefill_step(slot, max_chunk, !decode_active, &mut run.sampler, run.json.as_mut());
             run.cached = g.slot_cached_tokens(slot);
             r
         });
@@ -547,13 +553,18 @@ impl SlotBackend for Qwen4Backend<'_> {
         let t = Instant::now();
         let windows = {
             let mut samplers: Vec<&mut CoreSampler> = Vec::with_capacity(slots.len());
+            let mut masker: Option<&mut ds_core::JsonLogitMasker> = None;
             for (i, run) in self.runs.iter_mut().enumerate() {
                 if slots.contains(&i) {
-                    samplers.push(&mut run.as_mut().ok_or_else(|| format!("슬롯 {i} 실행 상태 없음"))?.sampler);
+                    let run = run.as_mut().ok_or_else(|| format!("슬롯 {i} 실행 상태 없음"))?;
+                    samplers.push(&mut run.sampler);
+                    if let Some(m) = run.json.as_mut() {
+                        masker = Some(m);
+                    }
                 }
             }
             let gpu = self.eng.qwen4_gpu_mut().ok_or("Qwen4 GPU 런타임 없음")?;
-            gpu.slot_decode(slots, &mut samplers)?
+            gpu.slot_decode(slots, &mut samplers, masker)?
         };
         let dt = t.elapsed().as_secs_f64();
         let tok = self.eng.tokenizer();

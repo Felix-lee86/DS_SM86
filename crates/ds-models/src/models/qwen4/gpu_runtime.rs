@@ -829,8 +829,21 @@ impl Qwen4GpuRuntime {
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
     ) -> Result<(f64, usize, usize), String> {
+        self.begin_request_with_images_constrained(prompt, images, config, penalties, sampler, None)
+    }
+
+    /// 선택 JSON 문법 마스커(`masker`)를 적용하며 이미지 포함/텍스트 프리필을 처리한다.
+    pub fn begin_request_with_images_constrained(
+        &mut self,
+        prompt: &[u32],
+        images: &[ds_core::ChatImage],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
+    ) -> Result<(f64, usize, usize), String> {
         if images.is_empty() {
-            let (s, c) = self.begin_request(prompt, config, penalties, sampler)?;
+            let (s, c) = self.begin_request_constrained(prompt, config, penalties, sampler, masker)?;
             return Ok((s, c, prompt.len()));
         }
         self.bind_ctx()?;
@@ -885,7 +898,8 @@ impl Qwen4GpuRuntime {
         }
         let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
-        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
+        let need_host_logits =
+            masker.is_some() || (sampling && (config.is_greedy() || topk_k_for(config).is_none()));
         let out = if let Some(pp) = &self.pp {
             pp.prefill(&expanded, need_host_logits, Some((&img_embeds, &mrope_pos, mrope_delta)))
         } else {
@@ -893,10 +907,11 @@ impl Qwen4GpuRuntime {
         }.map_err(|e| format!("Qwen4 멀티모달 청크 프리필 실패: {e}"))?;
         let prefill_s = t0.elapsed().as_secs_f64();
         let eff_len = expanded.len();
-        self.init_req_state(expanded, out, 1, pen, sampling, sampler)?;
+        self.init_req_state(expanded, out, 1, pen, sampling, sampler, masker)?;
         Ok((prefill_s, 0, eff_len))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_req_state(
         &mut self,
         mut seq: Vec<u32>,
@@ -905,6 +920,7 @@ impl Qwen4GpuRuntime {
         pen: Qwen4Penalties,
         sampling: bool,
         sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
     ) -> Result<(), String> {
         let prompt_len = seq.len();
         let mut counts: HashMap<u32, u32> = HashMap::new();
@@ -915,7 +931,46 @@ impl Qwen4GpuRuntime {
             }
             *counts.entry(t).or_insert(0) += 1;
         }
-        let root = if sampling {
+        let root = if let Some(m) = masker {
+            if out.last_logits.len() < VOCAB {
+                return Err(format!("프리필 로짓 길이 부족: {}", out.last_logits.len()));
+            }
+            let mut logits = out.last_logits;
+            if pen.active() {
+                let tmp = ReqState {
+                    seq: Vec::new(),
+                    committed: prompt_len,
+                    root: 0,
+                    sampling: true,
+                    penalties: pen,
+                    counts: counts.clone(),
+                    counts_keys: counts_keys.clone(),
+                    gen_seen: HashMap::new(),
+                    gen_keys: Vec::new(),
+                    ctx_pending: 0,
+                    ctx_sync_pos: prompt_len,
+                    prefetched_draft: false,
+                    suffix_cooldown: 0,
+                    mode: SpecMode::Spec,
+                    history: VecDeque::new(),
+                    ar_tokens: 0,
+                    probe_left: 0,
+                    probe_accepted: Vec::new(),
+                    probe_hint: false,
+                    log_rounds: 0,
+                    log_spec_rounds: 0,
+                    log_ar_rounds: 0,
+                    log_tokens: 0,
+                    log_acc: 0,
+                    log_prop: 0,
+                };
+                tmp.apply_penalties(&mut logits);
+            }
+            m.mask_logits(&mut logits);
+            let tok = sampler.sample(&mut logits);
+            m.accept_token(tok, (tok == ds_core::QWEN4_THINK_CLOSE_ID).then_some("</think>"));
+            tok
+        } else if sampling {
             let cfg = sampler.config;
             let mut gpu_tok: Option<u32> = None;
             if !cfg.is_greedy() {
@@ -1026,6 +1081,18 @@ impl Qwen4GpuRuntime {
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
     ) -> Result<(f64, usize), String> {
+        self.begin_request_constrained(prompt, config, penalties, sampler, None)
+    }
+
+    /// 선택 JSON 문법 마스커(`masker`)를 적용하며 프롬프트를 프리필한다.
+    pub fn begin_request_constrained(
+        &mut self,
+        prompt: &[u32],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
+    ) -> Result<(f64, usize), String> {
         self.bind_ctx()?;
         if prompt.is_empty() {
             return Err("빈 프롬프트".into());
@@ -1036,7 +1103,9 @@ impl Qwen4GpuRuntime {
         let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
         // GPU Top-K로 샘플링할 때는 호스트로 4~8 MB 로짓 D2H 복사가 불필요하므로 want_logits=false로 생략한다.
-        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
+        // JSON 문법 제약이 활성인 요청에서만 호스트 로짓을 요청한다(비제약 시 오버헤드 0).
+        let need_host_logits =
+            masker.is_some() || (sampling && (config.is_greedy() || topk_k_for(config).is_none()));
         let t0 = Instant::now();
         let last_win_rows: usize;
         let mut cached_toks: usize = 0;
@@ -1158,15 +1227,29 @@ impl Qwen4GpuRuntime {
                 + self.chunk.map_or(0.0, |c| c.host_s.replace(0.0) * 1e3);
             eprintln!("[qwen4-prefill] host_prep_ms={host_ms:.3}");
         }
-        self.init_req_state(prompt.to_vec(), out, last_win_rows, pen, sampling, sampler)?;
+        self.init_req_state(prompt.to_vec(), out, last_win_rows, pen, sampling, sampler, masker)?;
         Ok((prefill_s, cached_toks))
     }
 
     /// 디코드 1라운드를 실행하고 확정 토큰 창을 돌려준다.
     pub fn step_decode(&mut self, sampler: &mut CoreSampler) -> Result<CommittedWindow, String> {
+        self.step_decode_constrained(sampler, None)
+    }
+
+    /// 선택 JSON 문법 마스커(`masker`)를 적용해 디코드 1라운드를 실행한다.
+    /// 제약이 활성인 경우 호스트 로짓 AR 경로를 사용하고, `None`이면 기존 Spec/GPU 경로와 100% 동일하다.
+    pub fn step_decode_constrained(
+        &mut self,
+        sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
+    ) -> Result<CommittedWindow, String> {
         self.bind_ctx()?;
         let mut st = self.req.take().ok_or("Qwen4 요청 상태 없음")?;
-        let res = self.step_inner(&mut st, sampler);
+        let res = if let Some(m) = masker {
+            self.ar_round_constrained(&mut st, sampler, m)
+        } else {
+            self.step_inner(&mut st, sampler)
+        };
         self.req = Some(st);
         res
     }
@@ -1488,6 +1571,53 @@ impl Qwen4GpuRuntime {
             },
             acc,
         )))
+    }
+
+    /// JSON 문법 제약 활성 시 호스트 로짓 기반 AR M=1 스텝.
+    fn ar_round_constrained(
+        &self,
+        st: &mut ReqState,
+        sampler: &mut CoreSampler,
+        masker: &mut ds_core::JsonLogitMasker,
+    ) -> Result<CommittedWindow, String> {
+        st.prefetched_draft = false;
+        let pos = st.committed;
+        if pos >= self.ctx {
+            return Err(format!("컨텍스트 한계 도달({})", self.ctx));
+        }
+        let root = st.root;
+        // 2장 PP면 두 스테이지를 모두 실행하고 로짓은 마지막 스테이지(`output_exec`)에서 읽는다(`ar_round`와 동일).
+        if let Some(pp) = &self.pp {
+            pp.step(&st.seq, pos)
+        } else {
+            self.exec.step_graph(&st.seq, pos)
+        }
+        .map_err(|e| format!("Qwen4 AR 스텝 실패: {e}"))?;
+        st.note_context_token(root);
+        let mut logits = self
+            .output_exec()
+            .read_logits()
+            .map_err(|e| format!("Qwen4 로짓 읽기 실패: {e}"))?;
+        if logits.len() < VOCAB {
+            return Err(format!("Qwen4 로짓 길이 {} < {VOCAB}", logits.len()));
+        }
+        if st.penalties.active() {
+            st.apply_penalties(&mut logits);
+        }
+        masker.mask_logits(&mut logits);
+        let next = sampler.sample(&mut logits);
+        masker.accept_token(next, (next == ds_core::QWEN4_THINK_CLOSE_ID).then_some("</think>"));
+        st.seq.truncate(pos);
+        st.seq.push(root);
+        st.seq.push(next);
+        st.committed = pos + 1;
+        st.root = next;
+        st.note_ar_round();
+        Ok(CommittedWindow {
+            tokens: vec![root],
+            accepted_draft_tokens: 0,
+            proposed_draft_tokens: 0,
+        })
     }
 
     /// AR M=1 한 토큰(탐욕 또는 호스트 샘플링).
@@ -1943,6 +2073,8 @@ impl Qwen4GpuRuntime {
 
     /// 슬롯 요청 시작. 텍스트는 bounded 프리필 대기 상태로 두고 `false`, 이미지는 단독 경로로 즉시 프리필하고 `true`.
     /// 반환 `(디코드 준비 여부, 실제 프롬프트 길이)`. 이미지 요청은 호출자가 다른 활성 슬롯이 없을 때만 넣는다.
+    /// `masker`: JSON 제약 요청이면 프리필 마지막 로짓을 호스트로 받도록 표시한다(이미지 경로는 즉시 첫 토큰까지 적용).
+    #[allow(clippy::too_many_arguments)]
     pub fn slot_begin(
         &mut self,
         slot: usize,
@@ -1951,6 +2083,7 @@ impl Qwen4GpuRuntime {
         config: &SamplerConfig,
         penalties: Qwen4Penalties,
         sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
     ) -> Result<(bool, usize), String> {
         self.check_slot(slot)?;
         self.slot_prepare()?;
@@ -1960,7 +2093,7 @@ impl Qwen4GpuRuntime {
         self.exec.select_slot(slot)?;
         if !images.is_empty() {
             self.req = None;
-            let r = self.begin_request_with_images(prompt, images, config, penalties, sampler);
+            let r = self.begin_request_with_images_constrained(prompt, images, config, penalties, sampler, masker);
             self.slot_reqs[slot] = self.req.take();
             return r.map(|(_, _, eff)| (true, eff));
         }
@@ -1972,7 +2105,8 @@ impl Qwen4GpuRuntime {
         }
         let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
-        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
+        let need_host_logits =
+            masker.is_some() || (sampling && (config.is_greedy() || topk_k_for(config).is_none()));
         let (chunk_end, _) = slot_prefill_plan(prompt.len());
         let sys_checkpoint = if self.shared_prefix.enabled() {
             super::prefix_shared::system_checkpoint(prompt, chunk_end, self.exec.slot_layout().near_cap)
@@ -1993,12 +2127,14 @@ impl Qwen4GpuRuntime {
 
     /// 슬롯 프리필을 최대 `max_chunk` 토큰 전진한다. 끝나면 첫 토큰을 확정하고 `true`(디코드 준비).
     /// `with_drafter`면 드래프터 컨텍스트도 채운다(다른 슬롯이 디코드 중일 때는 끄는 것이 호출자 정책).
+    /// `masker`: JSON 제약 요청이면 첫 토큰을 호스트 로짓 마스킹으로 확정한다(`slot_begin`과 같은 값).
     pub fn slot_prefill_step(
         &mut self,
         slot: usize,
         max_chunk: usize,
         with_drafter: bool,
         sampler: &mut CoreSampler,
+        masker: Option<&mut ds_core::JsonLogitMasker>,
     ) -> Result<bool, String> {
         self.check_slot(slot)?;
         self.slot_prepare()?;
@@ -2042,20 +2178,25 @@ impl Qwen4GpuRuntime {
                 .map_err(|e| format!("Qwen4 슬롯 {slot} 창 프리필 실패: {e}"))?
         };
         self.req = None;
-        let r = self.init_req_state(p.prompt, out, last_rows, p.pen, p.sampling, sampler);
+        let r = self.init_req_state(p.prompt, out, last_rows, p.pen, p.sampling, sampler, masker);
         self.slot_reqs[slot] = self.req.take();
         r.map(|()| true)
     }
 
     /// 디코드 1라운드(슬롯 B개). `B == 1`은 단독 경로(Spec/AR, 검증↔커밋 원자) 그대로, `B ≥ 2`는 배치 AR(M=B).
     /// `samplers[i]`는 `slots[i]`의 샘플러.
+    /// `masker`: JSON 제약 슬롯(배타 입장이라 항상 B=1)의 마스커. B≥2 배치(AR/Spec)에는 마스킹 경로가 없으므로 거부한다.
     pub fn slot_decode(
         &mut self,
         slots: &[usize],
         samplers: &mut [&mut CoreSampler],
+        masker: Option<&mut ds_core::JsonLogitMasker>,
     ) -> Result<Vec<CommittedWindow>, String> {
         if slots.is_empty() || slots.len() != samplers.len() {
             return Err(format!("슬롯 {}개 / 샘플러 {}개 불일치", slots.len(), samplers.len()));
+        }
+        if masker.is_some() && slots.len() > 1 {
+            return Err("JSON 제약 슬롯은 단독(B=1)으로만 디코드한다".into());
         }
         for &s in slots {
             self.check_slot(s)?;
@@ -2069,7 +2210,7 @@ impl Qwen4GpuRuntime {
             }
             self.exec.select_slot(s)?;
             self.req = Some(self.slot_reqs[s].take().ok_or_else(|| format!("슬롯 {s} 디코드 상태 없음"))?);
-            let r = self.step_decode(samplers[0]);
+            let r = self.step_decode_constrained(samplers[0], masker);
             self.slot_reqs[s] = self.req.take();
             self.slot_last_b1 = r.is_ok().then_some(s);
             return r.map(|w| vec![w]);
@@ -2618,7 +2759,7 @@ mod auto_ctx_tests {
         assert!(spec_greedy_t(0.0) && spec_greedy_t(0.01) && spec_greedy_t(f32::NAN) && !spec_greedy_t(0.7));
         // B≥2: 배치 Spec 우선, 미지원 조건은 배치 AR 폴백. B=1 단독 경로는 그 앞에서 반환(무변경).
         let src = include_str!("gpu_runtime.rs");
-        let b1 = src.find("let r = self.step_decode(samplers[0]);").unwrap();
+        let b1 = src.find("let r = self.step_decode_constrained(samplers[0], masker);").unwrap();
         let spec = src.find("Some(k) => self.batch_spec_round(").unwrap();
         let ar = src.find("None => self.batch_round(").unwrap();
         assert!(b1 < spec && spec < ar);

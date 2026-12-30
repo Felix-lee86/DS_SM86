@@ -10,6 +10,7 @@ pub mod fitq2_pack;
 pub mod fitq_pack;
 pub mod glimmer_tools;
 pub mod hy41_chat;
+pub mod json_grammar;
 pub mod error;
 pub mod lego_kv;
 pub mod meta;
@@ -52,6 +53,10 @@ pub use hy41_chat::{
     parse_hy41_response, parse_hy41_tool_calls, render_hy41_chat, Hy41ChatOptions,
     Hy41Response, Hy41StreamParser, Hy41ToolCall, HY41_BOS_ID, HY41_EOS_ID, HY41_PAD_ID,
     HY41_THINK_CLOSE_ID, HY41_THINK_OPEN_ID,
+};
+pub use json_grammar::{
+    parse_response_format, JsonGrammar, JsonGrammarState, JsonLogitMasker, MaskActivation,
+    ResponseFormat, VocabByteIndex,
 };
 pub use qwen4_chat::{
     parse_qwen4_tool_calls, qwen4_effort_str, render_qwen4_chat, Qwen4ChatOptions, Qwen4StreamParser,
