@@ -19,6 +19,7 @@
 | `DS_SHARED_PREFIX_MIB` | `512` | 다중 슬롯 공유 Prefix 스냅샷 예산(MiB). `0`이면 비활성 | `0` 또는 `64..1024` 권장. Qwen4는 시스템 턴 경계 체크포인트, Muse는 공유 Prefix D2D 복원 사용 |
 | `DS_PREFILL_INTERLEAVE_CHUNK` | Qwen4 `256` / Muse `64` | 활성 Decode가 있을 때 프리필 1스텝 상한(토큰). 작을수록 디코드 ITL이 좋아지고 프리필이 길어짐 | Muse는 기본 64(`M<=64` 패킹 직독 상한), Qwen4는 기본 256 권장. `>0` 정수 |
 | `DS_MUSE_BATCH_SPEC` | 활성(`1`) | Muse `B>=2` 배치 Spec(`B×K<=16`) 사용. `0`이면 기존 배치 AR 폴백 | `0` 또는 `1`. `B=1` 단독 경로는 영향 없음. (참고: `DS_MUSE_BATCH_SPEC_GRAPH=0`은 그래프 대신 eager) |
+| `DS_UNIFIED_STEP_ROWS` | `64` | Muse 디코드(B≤3)+프리필 1슬롯 통합 1-Pass 목표 행 수 `M=D+P`(디코드 Spec `D=B×K` + 프리필 `P`). `0`이면 기존 분리(디코드 라운드 + 프리필 청크) | `0` 또는 `32`/`64`(그 외 값은 16·32·64로 올림, 16은 진단용). GPU0 실측(3슬롯 디코드 중 4K 콜드): 64는 프리필 −3%·ITL −21%, 32는 ITL −50%·프리필 −44% → 기본 64. Qwen4는 미적용(MoE·GDN `M≤8`) |
 | `DS_MUSE_PACKED_PREFILL_MAX` | `64` | Muse 패킹 직독 프리필 적용 상한 행 수. `17..max` 행이 `m32` 패킹 직독 경로, `0`은 기존 경로 | `0` 또는 `17..64`. 커널 상한 64(`m64`는 레지스터 스필로 기각, `m32` 2회 런치) |
 | `DS_QWEN4_BATCH_SPEC` | `3` | Qwen4 배치 Spec을 적용할 최대 동시 슬롯 수 `B`. 미지정·`1`은 `3`, `0`은 끔(배치 AR) | `0` 또는 `2..4`. 실측상 `B=4`는 드래프터 직렬 병목으로 `0.98×` → 기본 `3` 권장 |
 | `DS_L2_DISCARD` | `0`(옵트인) | dead scratch에 `discard.global.L2` (`CCTL.E.RML2`) 적용 | `0`(끔) 권장. `1/true/on` 옵트인. 8K A/B 실측 `Muse 2,873.3 vs 2,872.0`, `Qwen4 6,406.6 vs 6,424.0 tok/s`로 이득 없음 |

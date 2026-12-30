@@ -1,6 +1,6 @@
 //! Muse GPU 슬롯 어댑터. 엔진이 샘플러와 다음 토큰을 슬롯별로 보존한다.
 use super::*;
-use ds_models::engine::MuseBatchInput;
+use ds_models::engine::{MuseBatchInput, UnifiedPrefill};
 use ds_models::selective_prefill::{select_prompt_tokens, SelectivePrefillConfig};
 
 pub fn spawn_muse(
@@ -55,6 +55,107 @@ struct Run {
 struct MuseBackend<'a> {
     eng: &'a mut InferenceEngine,
     runs: &'a mut [Option<Run>],
+}
+
+impl Run {
+    /// 이번 프리필 구간 끝: 시스템 경계(공유 Prefix 저장 지점) 전이면 경계, 아니면 프롬프트 끝.
+    fn chunk_end(&self) -> usize {
+        if self.pos < self.boundary {
+            self.boundary
+        } else {
+            self.tokens.len()
+        }
+    }
+}
+
+impl MuseBackend<'_> {
+    /// 동시 입장 후 첫 슬롯이 새로 저장한 스냅샷도 첫 프리필 직전에 조회한다.
+    fn restore_first(&mut self, slot: usize) -> Result<(), String> {
+        let r = self.runs[slot].as_mut().ok_or("Muse 요청 없음")?;
+        if r.pos == 0 && r.cache {
+            r.pos = self
+                .eng
+                .restore_slot_prefix(slot, &r.tokens)
+                .map_err(|e| e.to_string())?;
+            r.stats.cached_toks = r.pos;
+        }
+        Ok(())
+    }
+
+    /// 프리필 `n`토큰 확정: 구간 끝이면 공유 Prefix 저장.
+    fn advance_prefill(&mut self, slot: usize, n: usize, head: bool) -> Result<(), String> {
+        let r = self.runs[slot].as_mut().ok_or("Muse 요청 없음")?;
+        let end = r.chunk_end();
+        r.pos += n;
+        r.stats.prefill_toks += n;
+        if r.cache && r.pos == end {
+            self.eng
+                .save_slot_prefix(slot, &r.tokens[..end], head)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 프롬프트 끝까지 확정됐으면 디코드 시계를 시작하고 `true`.
+    fn prefill_done(&mut self, slot: usize) -> bool {
+        let Some(r) = self.runs[slot].as_mut() else { return false };
+        let done = r.pos == r.tokens.len();
+        if done {
+            r.decode_start = Some(Instant::now())
+        }
+        done
+    }
+
+    /// 디코드 창(커밋 토큰) → 출력 필터·통계 → 슬롯별 텍스트. `dt`: 이번 라운드 엔진 시간(ms).
+    fn emit_windows(
+        &mut self,
+        slots: &[usize],
+        windows: Vec<ds_core::CommittedWindow>,
+        dt: f64,
+    ) -> Result<Vec<SlotStep>, String> {
+        let mut steps = Vec::with_capacity(slots.len());
+        for (&s, w) in slots.iter().zip(windows) {
+            let r = self.runs[s].as_mut().unwrap();
+            let stats = &mut r.stats;
+            stats.decode_rounds += 1;
+            stats.spec_rounds += usize::from(w.proposed_draft_tokens > 0);
+            stats.engine_round_ms += dt;
+            r.pos += w.tokens.len();
+            r.stopped = w.tokens.is_empty();
+            let mut text = String::new();
+            for token in w.tokens {
+                let bytes = if r.filter.is_stop_token(token) {
+                    None
+                } else {
+                    self.eng
+                        .tokenizer()
+                        .token_bytes(token, false)
+                        .map_err(|e| e.to_string())?
+                };
+                match r.filter.push_token(token, bytes.as_deref()) {
+                    TokenFlow::Continue(piece) => {
+                        stats.decode_toks += 1;
+                        text.push_str(&piece)
+                    }
+                    TokenFlow::Stop { emitted, reason } => {
+                        text.push_str(&emitted);
+                        stats.decode_toks += usize::from(reason != StopReason::StopToken);
+                        r.stopped = true;
+                        break;
+                    }
+                }
+                if stats.decode_toks >= r.limit {
+                    break;
+                }
+            }
+            stats.output.push_str(&text);
+            steps.push(SlotStep {
+                text,
+                done: r.stopped || stats.decode_toks >= r.limit,
+            });
+        }
+        Ok(steps)
+    }
 }
 
 impl SlotBackend for MuseBackend<'_> {
@@ -143,35 +244,53 @@ impl SlotBackend for MuseBackend<'_> {
     }
 
     fn prefill(&mut self, slot: usize, max_chunk: usize, _: bool) -> Result<bool, String> {
+        self.restore_first(slot)?;
         let r = self.runs[slot].as_mut().ok_or("Muse 요청 없음")?;
-        // 동시 입장 후 첫 슬롯이 새로 저장한 스냅샷도 첫 프리필 직전에 조회한다.
-        if r.pos == 0 && r.cache {
-            r.pos = self
-                .eng
-                .restore_slot_prefix(slot, &r.tokens)
-                .map_err(|e| e.to_string())?;
-            r.stats.cached_toks = r.pos;
-        }
         let len = r.tokens.len();
         if r.pos < len {
-            let end = if r.pos < r.boundary { r.boundary } else { len };
+            let end = r.chunk_end();
             let head = end == len && len - r.pos <= max_chunk;
             let n = self
                 .eng
                 .prefill_step(slot, &r.tokens[r.pos..end], r.pos, max_chunk, head)
                 .map_err(|e| e.to_string())?;
-            r.pos += n;
-            r.stats.prefill_toks += n;
-            if r.cache && r.pos == end {
-                self.eng
-                    .save_slot_prefix(slot, &r.tokens[..end], head)
-                    .map_err(|e| e.to_string())?;
-            }
+            self.advance_prefill(slot, n, head)?;
         }
-        if r.pos == len {
-            r.decode_start = Some(Instant::now())
+        Ok(self.prefill_done(slot))
+    }
+
+    /// [C4-P27-2] 디코드 슬롯(≤3) 1라운드 + 프리필 슬롯 P행을 통합 1-Pass로. 부적격이면 토큰을 꺼내기 전에 `None`.
+    fn unified_step(
+        &mut self,
+        slots: &[usize],
+        pf: usize,
+        max_chunk: usize,
+    ) -> Result<Option<(Vec<SlotStep>, bool)>, String> {
+        self.restore_first(pf)?;
+        let r = self.runs[pf].as_ref().ok_or("Muse 요청 없음")?;
+        let len = r.tokens.len();
+        if r.pos >= len {
+            return Ok(None);
         }
-        Ok(r.pos == len)
+        let stop = r.chunk_end().min(r.pos + max_chunk);
+        let upf = UnifiedPrefill { slot: pf, pos: r.pos, tokens: &r.tokens[r.pos..stop], ends_prompt: stop == len };
+        let mut pairs = Vec::with_capacity(slots.len());
+        for &s in slots {
+            pairs.push((s, self.runs[s].as_ref().ok_or("Muse 요청 없음")?.pos));
+        }
+        let Some(shape) = self.eng.plan_unified(&pairs, &upf) else {
+            return Ok(None);
+        };
+        let t = Instant::now();
+        let mut inputs = Vec::with_capacity(slots.len());
+        for &(slot, pos) in &pairs {
+            let token = self.eng.slot_next_token(slot).map_err(|e| e.to_string())?;
+            inputs.push(MuseBatchInput { slot, pos, token });
+        }
+        let out = self.eng.step_unified(&inputs, upf, shape).map_err(|e| e.to_string())?;
+        self.advance_prefill(pf, out.prefilled, shape.head)?;
+        let steps = self.emit_windows(slots, out.windows, t.elapsed().as_secs_f64() * 1000.)?;
+        Ok(Some((steps, self.prefill_done(pf))))
     }
 
     fn decode(&mut self, slots: &[usize]) -> Result<Vec<SlotStep>, String> {
@@ -214,49 +333,7 @@ impl SlotBackend for MuseBackend<'_> {
                     .collect()
             }
         };
-        let dt = t.elapsed().as_secs_f64() * 1000.;
-        let mut steps = Vec::with_capacity(slots.len());
-        for (&s, w) in slots.iter().zip(windows) {
-            let r = self.runs[s].as_mut().unwrap();
-            let stats = &mut r.stats;
-            stats.decode_rounds += 1;
-            stats.spec_rounds += usize::from(w.proposed_draft_tokens > 0);
-            stats.engine_round_ms += dt;
-            r.pos += w.tokens.len();
-            r.stopped = w.tokens.is_empty();
-            let mut text = String::new();
-            for token in w.tokens {
-                let bytes = if r.filter.is_stop_token(token) {
-                    None
-                } else {
-                    self.eng
-                        .tokenizer()
-                        .token_bytes(token, false)
-                        .map_err(|e| e.to_string())?
-                };
-                match r.filter.push_token(token, bytes.as_deref()) {
-                    TokenFlow::Continue(piece) => {
-                        stats.decode_toks += 1;
-                        text.push_str(&piece)
-                    }
-                    TokenFlow::Stop { emitted, reason } => {
-                        text.push_str(&emitted);
-                        stats.decode_toks += usize::from(reason != StopReason::StopToken);
-                        r.stopped = true;
-                        break;
-                    }
-                }
-                if stats.decode_toks >= r.limit {
-                    break;
-                }
-            }
-            stats.output.push_str(&text);
-            steps.push(SlotStep {
-                text,
-                done: r.stopped || stats.decode_toks >= r.limit,
-            });
-        }
-        Ok(steps)
+        self.emit_windows(slots, windows, t.elapsed().as_secs_f64() * 1000.)
     }
 
     fn finish(&mut self, slot: usize, cancelled: bool) -> (String, CompletionStats) {

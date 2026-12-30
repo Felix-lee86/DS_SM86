@@ -15,7 +15,7 @@ pub fn muse_batch_spec_enabled_from(v: Option<&str>) -> bool {
     v.map(str::trim) != Some("0")
 }
 
-fn muse_batch_spec_enabled() -> bool {
+pub(super) fn muse_batch_spec_enabled() -> bool {
     muse_batch_spec_enabled_from(std::env::var("DS_MUSE_BATCH_SPEC").ok().as_deref())
 }
 
@@ -25,7 +25,7 @@ fn spec_graph_enabled() -> bool {
 }
 
 /// `sample_gumbel_max_top_k`의 greedy 임계와 같다(`T <= 0.01` 또는 비유한 → argmax).
-fn is_greedy(t: f32) -> bool {
+pub(super) fn is_greedy(t: f32) -> bool {
     !(t.is_finite() && t > 0.01)
 }
 
@@ -59,40 +59,12 @@ impl InferenceEngine {
         let l = self.muse_slot_layout().ok_or_else(|| gpu_error("DS_MAX_RUNNING ≥ 2 필요"))?;
         let slots: Vec<SpecSlot> = inputs.iter().map(|r| SpecSlot { slot: r.slot, base_pos: r.pos }).collect();
         let meta = encode_batch_spec_meta(&slots, k, l.n_slots, l.slot_ctx).map_err(EngineError::InvalidConfig)?;
+        // ① 슬롯별 드래프트.
+        let (ids, cfgs) = self.draft_rows(inputs, k)?;
         let ModelRuntime::Muse { state, plan } = &mut self.runtime else {
             unreachable!()
         };
         let gpu = self.muse_gpu.as_deref_mut().unwrap();
-
-        // ① 슬롯별 드래프트: 슬롯 링으로 전환 후 앵커 x_0(위치 pos)에서 K-1개(타깃과 동일한 절대 위치; 방출은 항상 타깃 표본이라 무편향).
-        let mut ids: Vec<i32> = Vec::with_capacity(rows);
-        let mut cfgs = Vec::with_capacity(n);
-        for r in inputs {
-            switch(gpu, state, &mut self.sampler, &mut self.verifier, r.slot)?;
-            if r.pos != state.committed_kv_len as usize || r.token as u64 >= MUSE_LOGICAL_VOCAB_SIZE {
-                return Err(EngineError::InvalidConfig(format!(
-                    "Muse 슬롯 {} 위치 {} (확정 {}) 또는 루트 토큰 오류",
-                    r.slot, r.pos, state.committed_kv_len
-                )));
-            }
-            cfgs.push(self.sampler.config);
-            let cfg = self.sampler.config;
-            let drafts = if is_greedy(cfg.temperature) {
-                gpu_dflash_proposals(gpu, r.token, r.pos as u32, k - 1, None)
-                    .map(|p| p.tokens).unwrap_or_default()
-            } else {
-                gpu.dflash.as_mut().unwrap().draft_coupled(
-                    &gpu.session, gpu.fitq.as_ref(), r.token, r.pos as u32, k - 1,
-                    cfg,
-                ).map_err(gpu_error)?.tokens
-            };
-            ids.push(r.token as i32);
-            for j in 0..k - 1 {
-                // 초안이 모자라면 마지막 초안(없으면 루트)으로 채운다 — 거절될 뿐 정확성 무관.
-                let d = drafts.get(j).or(drafts.last()).copied().unwrap_or(r.token);
-                ids.push(d as i32);
-            }
-        }
 
         // ② 슬롯 0 기준 바인딩으로 52층 배치 Spec.
         switch(gpu, state, &mut self.sampler, &mut self.verifier, 0)?;
@@ -180,15 +152,7 @@ impl InferenceEngine {
         }
 
         // ③ 슬롯별 최장 일치 접두사와 타깃 보너스 토큰.
-        let mut accs = Vec::with_capacity(n);
-        let mut outs = Vec::with_capacity(n);
-        for b in 0..n {
-            let row0 = b * k;
-            let drafts: Vec<u32> = ids[row0 + 1..row0 + k].iter().map(|&t| t as u32).collect();
-            let (acc, emitted) = ds_core::spec_accept_by(&drafts, |i| sampled[row0 + i]);
-            accs.push(acc);
-            outs.push(emitted);
-        }
+        let (accs, outs) = accept_rows(&ids, &sampled, n, k);
 
         // 수락 행만 KV 커밋 + 완료 블록 바운드 갱신.
         let commit = batch_spec_commit_plan(&slots, k, &accs).map_err(EngineError::InvalidConfig)?;
@@ -207,14 +171,73 @@ impl InferenceEngine {
         gpu.session.enqueue_batch_bounds(&layers[3], n as u32, l).map_err(gpu_error)?;
 
         // 슬롯별 드래프터 링 커밋(수락 행 탭만) + 호스트 상태 전진.
-        let mut windows = Vec::with_capacity(n);
-        for (b, ((r, &acc), emitted)) in inputs.iter().zip(&accs).zip(outs).enumerate() {
+        self.finish_spec_slots(inputs, &ids, k, &accs, outs, Some(rows))
+    }
+
+    /// ① 슬롯별 드래프트: 슬롯 링으로 전환 후 앵커 x_0(위치 pos)에서 K-1개(타깃과 동일한 절대 위치; 방출은 항상 타깃
+    /// 표본이라 무편향). 반환 `ids` = 슬롯마다 `[루트, 초안 K-1개]`, `cfgs` = 슬롯 샘플러 설정. `k == 1`(AR)은 루트만.
+    pub(super) fn draft_rows(&mut self, inputs: &[MuseBatchInput], k: usize) -> Result<(Vec<i32>, Vec<SamplerConfig>)> {
+        let ModelRuntime::Muse { state, .. } = &mut self.runtime else {
+            unreachable!()
+        };
+        let gpu = self.muse_gpu.as_deref_mut().unwrap();
+        let mut ids: Vec<i32> = Vec::with_capacity(inputs.len() * k);
+        let mut cfgs = Vec::with_capacity(inputs.len());
+        for r in inputs {
+            switch(gpu, state, &mut self.sampler, &mut self.verifier, r.slot)?;
+            if r.pos != state.committed_kv_len as usize || r.token as u64 >= MUSE_LOGICAL_VOCAB_SIZE {
+                return Err(EngineError::InvalidConfig(format!(
+                    "Muse 슬롯 {} 위치 {} (확정 {}) 또는 루트 토큰 오류",
+                    r.slot, r.pos, state.committed_kv_len
+                )));
+            }
+            cfgs.push(self.sampler.config);
+            let cfg = self.sampler.config;
+            let drafts = if k == 1 {
+                Vec::new()
+            } else if is_greedy(cfg.temperature) {
+                gpu_dflash_proposals(gpu, r.token, r.pos as u32, k - 1, None)
+                    .map(|p| p.tokens).unwrap_or_default()
+            } else {
+                gpu.dflash.as_mut().unwrap().draft_coupled(
+                    &gpu.session, gpu.fitq.as_ref(), r.token, r.pos as u32, k - 1,
+                    cfg,
+                ).map_err(gpu_error)?.tokens
+            };
+            ids.push(r.token as i32);
+            for j in 0..k - 1 {
+                // 초안이 모자라면 마지막 초안(없으면 루트)으로 채운다 — 거절될 뿐 정확성 무관.
+                let d = drafts.get(j).or(drafts.last()).copied().unwrap_or(r.token);
+                ids.push(d as i32);
+            }
+        }
+        Ok((ids, cfgs))
+    }
+
+    /// ③ 슬롯별 확정: 수락 행 탭만 드래프터 링에 커밋(`tap_rows` = 탭 버퍼에 캡처된 행 수, `None`이면 링 커밋 생략)
+    /// + 드래프터 이력·다음 루트·확정 길이 전진.
+    pub(super) fn finish_spec_slots(
+        &mut self,
+        inputs: &[MuseBatchInput],
+        ids: &[i32],
+        k: usize,
+        accs: &[usize],
+        outs: Vec<Vec<u32>>,
+        tap_rows: Option<usize>,
+    ) -> Result<Vec<ds_core::CommittedWindow>> {
+        let ModelRuntime::Muse { state, .. } = &mut self.runtime else {
+            unreachable!()
+        };
+        let gpu = self.muse_gpu.as_deref_mut().unwrap();
+        let mut windows = Vec::with_capacity(inputs.len());
+        for (b, ((r, &acc), emitted)) in inputs.iter().zip(accs).zip(outs).enumerate() {
             switch(gpu, state, &mut self.sampler, &mut self.verifier, r.slot)?;
             let committed: Vec<u32> = ids[b * k..b * k + acc].iter().map(|&t| t as u32).collect();
-            let df = gpu.dflash.as_mut().unwrap();
-            df.mark_taps_captured(rows, 0x1f);
-            let path: Vec<usize> = (b * k..b * k + acc).collect();
-            df.commit_rows_path(&gpu.session, r.pos as i64, &path).map_err(gpu_error)?;
+            if let (Some(rows), Some(df)) = (tap_rows, gpu.dflash.as_mut()) {
+                df.mark_taps_captured(rows, 0x1f);
+                let path: Vec<usize> = (b * k..b * k + acc).collect();
+                df.commit_rows_path(&gpu.session, r.pos as i64, &path).map_err(gpu_error)?;
+            }
             gpu.drafter.record_committed(&committed);
             gpu.precomputed_token = emitted.last().copied();
             state.committed_kv_len = (r.pos + acc) as u32;
@@ -226,6 +249,17 @@ impl InferenceEngine {
         }
         Ok(windows)
     }
+}
+
+/// 슬롯별 최장 일치 접두사와 타깃 보너스 토큰(`ids`/`sampled` 행 = 슬롯 b의 `[b*K, (b+1)*K)`).
+pub(super) fn accept_rows(ids: &[i32], sampled: &[u32], n: usize, k: usize) -> (Vec<usize>, Vec<Vec<u32>>) {
+    (0..n)
+        .map(|b| {
+            let row0 = b * k;
+            let drafts: Vec<u32> = ids[row0 + 1..row0 + k].iter().map(|&t| t as u32).collect();
+            ds_core::spec_accept_by(&drafts, |i| sampled[row0 + i])
+        })
+        .unzip()
 }
 
 #[cfg(test)]

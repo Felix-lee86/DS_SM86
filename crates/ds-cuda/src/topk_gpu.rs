@@ -5,7 +5,7 @@ use ds_core::{sample_gumbel_max_top_k, SamplerConfig};
 
 const K: usize = 128;
 const ROW_BYTES: usize = K * 8 + 8;
-const MAX_ROWS: usize = 16;
+pub(crate) const MAX_ROWS: usize = 16;
 const SYMBOL: &str = "ds_row_topk_f32";
 
 fn grid(rows: usize, stride: usize, vocab: usize) -> Result<[u32; 3], String> {

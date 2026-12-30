@@ -3,6 +3,8 @@ use super::*;
 use ds_core::MemoryBudget;
 mod prefix;
 mod spec;
+mod unified;
+pub use unified::{UnifiedOutput, UnifiedPrefill, UnifiedShape};
 use prefix::PrefixCache;
 use ds_cuda::muse_gpu_exec::MuseSlotGraphs;
 use ds_cuda::muse_slots::{
@@ -90,9 +92,9 @@ impl MuseBatch {
             .ok()
             .map(|s| s.parse::<u64>().map_err(|_| "DS_VRAM_BUDGET_MIB 숫자 오류"))
             .transpose()?;
-        // 배치 Spec(B×K ≤ 16행)도 같은 입력 버퍼를 쓴다.
+        // 배치 Spec(B×K ≤ 16행)·Unified(D+P ≤ 64행)도 같은 입력 버퍼를 쓴다.
         let input_ids = driver
-            .mem_alloc(n.max(ds_cuda::muse_slots::BATCH_SPEC_MAX_ROWS) * 4)
+            .mem_alloc(n.max(ds_cuda::muse_slots::BATCH_SPEC_MAX_ROWS).max(ds_cuda::muse_slots::UNIFIED_MAX_ROWS) * 4)
             .map_err(|e| e.to_string())?;
         let (free, total) = driver.mem_get_info().map_err(|e| e.to_string())?;
         let used = total.saturating_sub(free);

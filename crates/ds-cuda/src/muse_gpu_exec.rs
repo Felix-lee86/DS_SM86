@@ -5481,10 +5481,15 @@ impl<'a> MuseGpuSession<'a> {
     pub fn sample_batch_topk(
         &self, logits: &DeviceBuf<'_>, rows: &[(ds_core::SamplerConfig, usize)], tokens: &mut [u32],
     ) -> Result<(), MuseExecError> {
-        if logits.len() < rows.len() * MUSE_VOCAB_SIZE as usize * 4 {
+        if logits.len() < rows.len() * MUSE_VOCAB_SIZE as usize * 4 || tokens.len() != rows.len() {
             return Err(MuseExecError::InvalidConfig("Top-K 로짓 버퍼 부족".into()));
         }
-        self.sample_batch_at(logits.as_raw(), rows, tokens)
+        // Top-K 상태는 16행 단위다. Unified(디코드 16행 + 프리필 끝 1행 = 17행)는 16행씩 나눠 뽑는다(행별 seed·위치라 표본 동일).
+        let row_bytes = MUSE_VOCAB_SIZE * 4;
+        for (i, (r, t)) in rows.chunks(crate::topk_gpu::MAX_ROWS).zip(tokens.chunks_mut(crate::topk_gpu::MAX_ROWS)).enumerate() {
+            self.sample_batch_at(logits.as_raw() + (i * crate::topk_gpu::MAX_ROWS) as u64 * row_bytes, r, t)?;
+        }
+        Ok(())
     }
 
     fn sample_batch_at(
@@ -9705,6 +9710,11 @@ impl<'a> DflashGpuState<'a> {
     /// CUDA Graph 재생으로 탭 복사가 수행됐음을 호스트 상태에 반영한다.
     pub fn mark_taps_captured(&mut self, rows: usize, mask: u8) {
         merge_tap_capture_state(&mut self.captured_rows, &mut self.capture_mask, rows, mask);
+    }
+
+    /// [C4-P27-2] 슬롯 링 전환(`reset_session`) 뒤 concat 프리필 탭 누적 상태를 복원한다.
+    pub fn mark_prefill_taps_captured(&mut self, rows: usize, mask: u8) {
+        merge_tap_capture_state(&mut self.prefill_rows, &mut self.prefill_mask, rows, mask);
     }
 
     /// 타깃 레이어 실행 직후 은닉 상태(잔차 FP32 `[rows, H]`)를 선할당 캡처

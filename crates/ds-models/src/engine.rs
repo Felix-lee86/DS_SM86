@@ -7,7 +7,7 @@
 
 mod muse_batch;
 use muse_batch::MuseBatch;
-pub use muse_batch::MuseBatchInput;
+pub use muse_batch::{MuseBatchInput, UnifiedOutput, UnifiedPrefill, UnifiedShape};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
@@ -4697,6 +4697,20 @@ fn compose_muse_gpu_layer(
     compose_layer_bindings(layer, weight_binding, regions, bases, plan)
 }
 
+/// DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
+/// w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
+fn dflash_prefill_concat_buf(plan: &MuseExecutionPlan, bindings0: &MuseLayerBindings) -> u64 {
+    let m = &plan.meta;
+    let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
+    let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
+    let hidden = u64::from(m.hidden_size);
+    let inter = u64::from(m.intermediate_size);
+    let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
+    let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
+    let (_, concat_off) = ds_cuda::out2_layout(m_cap, max_n, inter, hidden);
+    bindings0.w8a8_out2_i32 + concat_off
+}
+
 /// 프리필 배치(소배치·대형배치 공용)의 타깃 5개 탭을 DFlash2 링 입력으로 수집한다.
 fn capture_dflash_prefill_tap(
     gpu: &mut MuseGpuState,
@@ -5303,19 +5317,7 @@ fn run_muse_gpu_prefill_batch(
     }
     // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
-    // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
-    // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
-    let (_, concat_off) = {
-        let m = &plan.meta;
-        let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
-        let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
-        let hidden = u64::from(m.hidden_size);
-        let inter = u64::from(m.intermediate_size);
-        let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
-        let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
-        ds_cuda::out2_layout(m_cap, max_n, inter, hidden)
-    };
-    let dflash_concat_buf = bindings0.w8a8_out2_i32 + concat_off;
+    let dflash_concat_buf = dflash_prefill_concat_buf(plan, &bindings0);
     let df_skip = rows.saturating_sub(2048);
     let df_rows_u32 = (rows - df_skip) as u32;
     let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;

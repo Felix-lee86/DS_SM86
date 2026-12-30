@@ -306,6 +306,89 @@ pub fn batch_spec_commit_plan(slots: &[SpecSlot], k: usize, accepted: &[usize]) 
         .collect()
 }
 
+// ===== [C4-P27-2] Unified Decode+Prefill 1-Pass(M = D + P ≤ 64) 메타·행 계획 =====
+
+/// Unified 메타 1구역 폭: `[0..64) pos`, `[64..128) slot`, `[128..192) k`. 앞 64워드가 위치라 RoPE 테이블이 그대로 쓴다.
+pub const UNIFIED_META_STRIDE: usize = 64;
+pub const UNIFIED_META_I32: usize = 3 * UNIFIED_META_STRIDE;
+/// 통합 패스 행 상한(m32 융합 MMA 2회 = 가중치 1회 읽기 상한, `fitq2_fused_symbols`).
+pub const UNIFIED_MAX_ROWS: usize = 64;
+/// DFlash2 탭 버퍼 행 수(`DFLASH_CAPTURE_ROWS`). `M` 초과 시 디코드 행은 탭, 프리필 행은 concat 경로로 나눈다.
+pub const UNIFIED_TAP_ROWS: usize = crate::dflash_weights::DFLASH_CAPTURE_ROWS;
+
+/// `DS_UNIFIED_STEP_ROWS`: `0`=기존 분리(폴백), 그 외 목표 행 수(16·32·64로 올림 정규화, 기본 [`UNIFIED_STEP_ROWS_DEFAULT`]).
+/// 16은 m16 융합 MMA만 쓰는 진단용(B=1 K8 + P8).
+pub const UNIFIED_STEP_ROWS_DEFAULT: usize = 64;
+pub fn unified_step_rows_from(v: Option<&str>) -> usize {
+    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(n) if n <= 16 => 16,
+        Some(n) if n <= 32 => 32,
+        Some(_) => 64,
+        None => UNIFIED_STEP_ROWS_DEFAULT,
+    }
+}
+
+/// 통합 패스의 디코드 슬롯당 행 수 `K`: DFlash2 Spec이면 B=1→8, 2→8(D=16), 3→5(D=15), AR이면 1(D=B).
+/// 프리필 슬롯이 1개 있으므로 디코드 슬롯은 최대 3개.
+pub const fn unified_decode_k(b: usize, spec: bool) -> Option<usize> {
+    match (b, spec) {
+        (1..=3, false) => Some(1),
+        (1 | 2, true) => Some(8),
+        (3, true) => Some(5),
+        _ => None,
+    }
+}
+
+/// 프리필 행 수 `P = min(target - D, remaining)`. `P < 2`(FA2 프리필 하한)면 `None`(분리 폴백).
+/// `M > 32`이면 프리필 행은 concat 탭 경로(`P > 32`)를 타야 하므로 `P <= 32`인 꼬리는 `M <= 32`로 줄인다.
+pub fn unified_prefill_rows(d: usize, remaining: usize, target: usize) -> Option<usize> {
+    let target = target.min(UNIFIED_MAX_ROWS);
+    let mut p = target.checked_sub(d)?.min(remaining);
+    if d + p > UNIFIED_TAP_ROWS && p <= UNIFIED_TAP_ROWS {
+        p = p.min(UNIFIED_TAP_ROWS.saturating_sub(d));
+    }
+    (p >= 2).then_some(p)
+}
+
+/// 통합 패스 슬롯 블록 1개: 슬롯 `slot`의 위치 `base..base+rows`(같은 슬롯 행은 연속, 인과).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedBlock {
+    pub slot: usize,
+    pub base: usize,
+    pub rows: usize,
+}
+
+/// 블록 순서대로 행을 채운다. 행 r = 슬롯 블록 시작 + k, `committed = pos - k = base`.
+pub fn encode_unified_meta(
+    blocks: &[UnifiedBlock],
+    n_slots: usize,
+    slot_ctx: usize,
+) -> Result<[i32; UNIFIED_META_I32], String> {
+    let m: usize = blocks.iter().map(|b| b.rows).sum();
+    if blocks.is_empty() || m > UNIFIED_MAX_ROWS || blocks.len() > n_slots.min(MUSE_MAX_SLOTS) {
+        return Err(format!("Unified 형상 오류: 블록 {}, M={m} (≤{UNIFIED_MAX_ROWS})", blocks.len()));
+    }
+    let mut meta = [0i32; UNIFIED_META_I32];
+    let mut seen = [false; MUSE_MAX_SLOTS];
+    let mut r = 0;
+    for b in blocks {
+        if b.rows == 0 || b.slot >= n_slots || std::mem::replace(&mut seen[b.slot], true) {
+            return Err(format!("Unified 슬롯 {} 범위 밖·중복 또는 빈 블록", b.slot));
+        }
+        if b.base + b.rows > slot_ctx {
+            return Err(format!("슬롯 {} 위치 {}+{} > 슬롯 컨텍스트 {slot_ctx}", b.slot, b.base, b.rows));
+        }
+        for k in 0..b.rows {
+            meta[r] = (b.base + k) as i32;
+            meta[UNIFIED_META_STRIDE + r] = b.slot as i32;
+            meta[2 * UNIFIED_META_STRIDE + r] = k as i32;
+            r += 1;
+        }
+    }
+    Ok(meta)
+}
+
 /// DFlash2 슬롯 링 `[시작, 끝)` 오프셋(슬롯마다 독립 BF16 K/V 링, `DflashGpuState::swap_slot_ring`과 같은 공식).
 pub const fn dflash_slot_ring_range(slot: usize) -> (u64, u64) {
     (slot as u64 * DFLASH_RING_BYTES, (slot as u64 + 1) * DFLASH_RING_BYTES)
@@ -390,6 +473,83 @@ mod batch_spec_tests {
         assert!(body.contains("b.kv_scratch") && body.contains("\"muse_qkv_prep_append_kernel\""));
         assert!(host.contains("\"attn_mma_i8_batch_spec_kernel\""));
         assert_eq!(MUSE_SWA_RING_SLOT_BYTES, MUSE_NUM_SWA_LAYERS as u64 * MUSE_SWA_WINDOW as u64 * CELL);
+    }
+
+    #[test]
+    fn unified_env_k_and_prefill_rows() {
+        assert_eq!(unified_step_rows_from(None), UNIFIED_STEP_ROWS_DEFAULT);
+        assert_eq!(unified_step_rows_from(Some(" 0 ")), 0, "0 = 기존 분리 폴백");
+        assert_eq!(unified_step_rows_from(Some("32")), 32);
+        assert_eq!(unified_step_rows_from(Some("17")), 32);
+        assert_eq!(unified_step_rows_from(Some("8")), 16, "진단용 m16 전용");
+        assert_eq!(unified_step_rows_from(Some("64")), 64);
+        assert_eq!(unified_step_rows_from(Some("4096")), 64, "커널 상한 64");
+        assert_eq!(unified_step_rows_from(Some("x")), UNIFIED_STEP_ROWS_DEFAULT);
+        // Spec: B=1→K8, B=2→K8(D16), B=3→K5(D15). AR: D=B. 프리필 슬롯이 있으면 디코드 ≤ 3.
+        assert_eq!((unified_decode_k(1, true), unified_decode_k(2, true), unified_decode_k(3, true)), (Some(8), Some(8), Some(5)));
+        assert_eq!(unified_decode_k(3, false), Some(1));
+        assert_eq!((unified_decode_k(0, true), unified_decode_k(4, true), unified_decode_k(4, false)), (None, None, None));
+        for b in 1..=3 {
+            for spec in [false, true] {
+                let d = b * unified_decode_k(b, spec).unwrap();
+                assert!(d <= ATTN_ROWS_FOR_TEST, "디코드 행 D={d}는 split-KV 부분합 16행 안");
+            }
+        }
+        // 64 목표: D=15 → P=49, D=16 → P=48, 꼬리 잔여 그대로.
+        assert_eq!(unified_prefill_rows(15, 4096, 64), Some(49));
+        assert_eq!(unified_prefill_rows(16, 4096, 64), Some(48));
+        assert_eq!(unified_prefill_rows(8, 4096, 32), Some(24));
+        assert_eq!(unified_prefill_rows(16, 4096, 32), Some(16));
+        assert_eq!(unified_prefill_rows(15, 40, 64), Some(40), "P>32면 concat 탭");
+        assert_eq!(unified_prefill_rows(15, 30, 64), Some(17), "M>32·P≤32 꼬리는 M=32로 축소");
+        assert_eq!(unified_prefill_rows(3, 1, 64), None, "P<2는 분리 폴백");
+        assert_eq!(unified_prefill_rows(16, 9999, 16), None);
+        for d in 1..=16 {
+            for rem in 2..200 {
+                for t in [32, 64] {
+                    if let Some(p) = unified_prefill_rows(d, rem, t) {
+                        let m = d + p;
+                        assert!(p >= 2 && p <= rem && m <= t);
+                        assert!(m <= UNIFIED_TAP_ROWS || p > UNIFIED_TAP_ROWS, "탭 경로 분리 불변식 d={d} rem={rem}");
+                    }
+                }
+            }
+        }
+    }
+    const ATTN_ROWS_FOR_TEST: usize = BATCH_SPEC_MAX_ROWS;
+
+    #[test]
+    fn unified_meta_layout_and_rejects() {
+        let blocks = [
+            UnifiedBlock { slot: 2, base: 100, rows: 5 },
+            UnifiedBlock { slot: 0, base: 7, rows: 5 },
+            UnifiedBlock { slot: 1, base: 9, rows: 5 },
+            UnifiedBlock { slot: 3, base: 640, rows: 49 },
+        ];
+        let m = encode_unified_meta(&blocks, 4, 8192).unwrap();
+        let mut r = 0;
+        for b in blocks {
+            for k in 0..b.rows {
+                assert_eq!(m[r] as usize, b.base + k, "앞 64워드 = 위치(RoPE)");
+                assert_eq!(m[UNIFIED_META_STRIDE + r] as usize, b.slot);
+                assert_eq!(m[2 * UNIFIED_META_STRIDE + r] as usize, k);
+                // 커널: committed = pos - k = base, 스테이징 블록 시작 = r - k.
+                assert_eq!(m[r] - m[2 * UNIFIED_META_STRIDE + r], b.base as i32);
+                r += 1;
+            }
+        }
+        assert_eq!(r, 64);
+        let s = |slot, base, rows| UnifiedBlock { slot, base, rows };
+        assert!(encode_unified_meta(&[s(0, 0, 60), s(1, 0, 5)], 4, 4096).is_err(), "65행");
+        assert!(encode_unified_meta(&[s(0, 0, 4), s(0, 9, 4)], 4, 4096).is_err(), "슬롯 중복");
+        assert!(encode_unified_meta(&[s(4, 0, 4)], 4, 4096).is_err(), "슬롯 범위");
+        assert!(encode_unified_meta(&[s(1, 4090, 8)], 4, 4096).is_err(), "컨텍스트 초과");
+        assert!(encode_unified_meta(&[s(1, 0, 0)], 4, 4096).is_err(), "빈 블록");
+        let cu = include_str!("../../../kernels/sm86/attn_sm86.cu");
+        let k = cu.find("attn_mma_i8_unified_kernel").expect("커널");
+        let body = &cu[k..];
+        assert!(body.contains("meta[meta_stride + row]") && body.contains("meta[2 * meta_stride + row]"));
+        assert!(body.contains("pos - k") && body.contains("row - k"));
     }
 
     #[test]

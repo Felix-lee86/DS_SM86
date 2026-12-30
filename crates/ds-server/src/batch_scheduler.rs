@@ -8,6 +8,7 @@
 //! tick 규칙(Basalt #4753/#4754):
 //! 1. 회수: 취소(클라이언트 끊김·stop hit)·타임아웃 슬롯을 즉시 `finish` → Parked(배치 M에서 제외, 패딩 0).
 //! 2. 입장: 빈 슬롯에 대기 Job 배정. 배타 Job(이미지)은 활성 슬롯이 0일 때만 들어가고, 그동안 다른 입장은 없다.
+//! 2.5 [C4-P27-2] Decode와 Prefill이 함께 있으면 `unified_step`(1-Pass)을 먼저 시도하고, `None`이면 3·4로 분리 실행.
 //! 3. Decode 우선: Decode 슬롯 전원을 한 번에 1라운드(B=1 단독 Spec/AR, B≥2 배치 AR).
 //! 4. Bounded Prefill: Prefill 슬롯 1개(가장 먼저 들어온 것)만 전진. Decode가 있으면 `interleave_chunk`(256), 없으면 `idle_chunk`(4096).
 
@@ -61,6 +62,17 @@ pub trait SlotBackend {
     fn decode(&mut self, slots: &[usize]) -> Result<Vec<SlotStep>, String>;
     /// 슬롯 회수(GPU·호스트 상태 초기화). 반환 `(남은 꼬리 텍스트, 통계)`.
     fn finish(&mut self, slot: usize, cancelled: bool) -> (String, Self::Stats);
+    /// [C4-P27-2] Decode 슬롯 전원 1라운드 + Prefill 슬롯 최대 `max_chunk` 토큰을 1-Pass로 실행.
+    /// `Ok(Some((steps, pf_done)))`: `steps`는 `decode_slots` 순서, `pf_done`이면 프리필 슬롯이 Decode 준비.
+    /// `Ok(None)`: 미지원(모델·형상·버퍼) → 스케줄러가 기존 분리 `decode` + `prefill`을 실행한다.
+    fn unified_step(
+        &mut self,
+        _decode_slots: &[usize],
+        _prefill_slot: usize,
+        _max_chunk: usize,
+    ) -> Result<Option<(Vec<SlotStep>, bool)>, String> {
+        Ok(None)
+    }
 }
 
 /// 스케줄러 설정.
@@ -164,6 +176,42 @@ impl<R, S> Scheduler<R, S> {
         rep.finished.push(slot);
     }
 
+    /// 디코드 1라운드 결과를 슬롯별 텍스트로 내보내고 완료·끊김·오류 슬롯을 회수한다.
+    fn emit_decode<B: SlotBackend<Req = R, Stats = S>>(
+        &mut self,
+        b: &mut B,
+        decode: &[usize],
+        steps: Result<Vec<SlotStep>, String>,
+        rep: &mut TickReport,
+    ) {
+        match steps {
+            Ok(steps) if steps.len() == decode.len() => {
+                for (&s, step) in decode.iter().zip(steps) {
+                    let run = self.slots[s].as_ref().expect("decode 슬롯");
+                    let lost = !step.text.is_empty() && run.job.events.send(SchedEvent::Text(step.text)).is_err();
+                    if lost {
+                        run.job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    if step.done || lost {
+                        self.retire(b, s, None, rep);
+                    }
+                }
+            }
+            Ok(steps) => {
+                let e = format!("디코드 결과 {}개 ≠ 슬롯 {}개", steps.len(), decode.len());
+                for &s in decode {
+                    self.retire(b, s, Some(e.clone()), rep);
+                }
+            }
+            Err(e) => {
+                for &s in decode {
+                    self.retire(b, s, Some(e.clone()), rep);
+                }
+            }
+        }
+        rep.decoded = decode.to_vec();
+    }
+
     /// 스케줄 1스텝.
     pub fn tick<B: SlotBackend<Req = R, Stats = S>>(&mut self, b: &mut B) -> TickReport {
         let mut rep = TickReport::default();
@@ -213,38 +261,8 @@ impl<R, S> Scheduler<R, S> {
                 }
             }
         }
-        // 3) Decode 우선: Decode 슬롯 전원 1라운드.
         let decode: Vec<usize> =
             (0..self.slots.len()).filter(|&s| matches!(&self.slots[s], Some(r) if r.phase == Phase::Decode)).collect();
-        if !decode.is_empty() {
-            match b.decode(&decode) {
-                Ok(steps) if steps.len() == decode.len() => {
-                    for (&s, step) in decode.iter().zip(steps) {
-                        let run = self.slots[s].as_ref().expect("decode 슬롯");
-                        let lost = !step.text.is_empty() && run.job.events.send(SchedEvent::Text(step.text)).is_err();
-                        if lost {
-                            run.job.cancel.store(true, Ordering::Relaxed);
-                        }
-                        if step.done || lost {
-                            self.retire(b, s, None, &mut rep);
-                        }
-                    }
-                }
-                Ok(steps) => {
-                    let e = format!("디코드 결과 {}개 ≠ 슬롯 {}개", steps.len(), decode.len());
-                    for &s in &decode {
-                        self.retire(b, s, Some(e.clone()), &mut rep);
-                    }
-                }
-                Err(e) => {
-                    for &s in &decode {
-                        self.retire(b, s, Some(e.clone()), &mut rep);
-                    }
-                }
-            }
-            rep.decoded = decode;
-        }
-        // 4) Bounded Prefill: 가장 먼저 들어온 Prefill 슬롯 1개만.
         let pf = (0..self.slots.len())
             .filter_map(|s| match &self.slots[s] {
                 Some(r) if r.phase == Phase::Prefill => Some((r.order, s)),
@@ -252,6 +270,34 @@ impl<R, S> Scheduler<R, S> {
             })
             .min()
             .map(|(_, s)| s);
+        // 2.5) [C4-P27-2] Decode + Prefill 동시 존재 → 1-Pass 통합(미지원이면 아래 분리 경로).
+        if let (Some(s), false) = (pf, decode.is_empty()) {
+            let cap = self.cfg.interleave_chunk;
+            match b.unified_step(&decode, s, cap) {
+                Ok(None) => {}
+                Ok(Some((steps, pf_done))) => {
+                    self.emit_decode(b, &decode, Ok(steps), &mut rep);
+                    if pf_done {
+                        if let Some(r) = self.slots[s].as_mut() {
+                            r.phase = Phase::Decode;
+                        }
+                    }
+                    rep.prefilled = Some((s, cap));
+                    return rep;
+                }
+                Err(e) => {
+                    self.emit_decode(b, &decode, Err(e.clone()), &mut rep);
+                    self.retire(b, s, Some(e), &mut rep);
+                    return rep;
+                }
+            }
+        }
+        // 3) Decode 우선: Decode 슬롯 전원 1라운드.
+        if !decode.is_empty() {
+            let steps = b.decode(&decode);
+            self.emit_decode(b, &decode, steps, &mut rep);
+        }
+        // 4) Bounded Prefill: 가장 먼저 들어온 Prefill 슬롯 1개만.
         if let Some(s) = pf {
             let decode_active = self.slots.iter().flatten().any(|r| r.phase == Phase::Decode);
             let cap = if decode_active { self.cfg.interleave_chunk } else { self.cfg.idle_chunk };
@@ -581,6 +627,8 @@ mod tests {
         slots: Vec<Option<(String, usize, usize, usize)>>,
         log: Vec<String>,
         resets: Vec<usize>,
+        /// `Some(true)`: 통합 1-Pass 지원, `Some(false)`: 통합 실패(Err), `None`: 미지원(기본 폴백).
+        unified: Option<bool>,
     }
 
     #[derive(Clone)]
@@ -629,6 +677,25 @@ mod tests {
         fn finish(&mut self, slot: usize, _cancelled: bool) -> (String, usize) {
             self.resets.push(slot);
             (String::new(), self.slots[slot].take().map_or(0, |s| s.2))
+        }
+        fn unified_step(
+            &mut self,
+            decode_slots: &[usize],
+            prefill_slot: usize,
+            max_chunk: usize,
+        ) -> Result<Option<(Vec<SlotStep>, bool)>, String> {
+            match self.unified {
+                None => Ok(None),
+                Some(false) => Err("통합 패스 실패".into()),
+                Some(true) => {
+                    let n = self.log.len();
+                    let steps = self.decode(decode_slots)?;
+                    let done = self.prefill(prefill_slot, max_chunk, true)?;
+                    let parts: Vec<String> = self.log.drain(n..).collect();
+                    self.log.push(format!("U{}", parts.join("+")));
+                    Ok(Some((steps, done)))
+                }
+            }
         }
     }
 
@@ -789,6 +856,69 @@ mod tests {
         for rx in &rxs {
             assert!(matches!(drain(rx).1, Some(Ok(40))));
         }
+    }
+
+    /// 3디코드 + 8K 콜드 프리필을 끝까지 돌려 (슬롯별 출력, 로그)를 반환한다.
+    fn interleave_run(unified: Option<bool>) -> (Vec<(String, Option<Result<usize, String>>)>, Vec<String>) {
+        let mut s = Scheduler::new(cfg(4));
+        let mut b = Mock { unified, ..Mock::new(4) };
+        let mut rxs = Vec::new();
+        for i in 0..3 {
+            let (j, rx, _) = job(&format!("D{i}"), 0, 40);
+            s.submit(j);
+            rxs.push(rx);
+        }
+        s.tick(&mut b);
+        let (j, rx, _) = job("COLD", 8192, 3);
+        s.submit(j);
+        rxs.push(rx);
+        run_to_idle(&mut s, &mut b);
+        (rxs.iter().map(drain).collect(), b.log)
+    }
+
+    #[test]
+    fn unified_step_runs_decode_and_prefill_in_one_call_with_same_outputs() {
+        let (sep, sep_log) = interleave_run(None);
+        let (uni, uni_log) = interleave_run(Some(true));
+        assert_eq!(uni, sep, "통합 경로도 슬롯별 출력·완료 통계가 분리 경로와 같다");
+        // 디코드+프리필이 함께 있는 tick은 전부 통합 1회(U), 분리 D/P가 같은 tick에 섞이지 않는다.
+        let u: Vec<_> = uni_log.iter().filter(|l| l.starts_with('U')).collect();
+        assert_eq!(u.len(), 8192 / 256, "프리필 청크마다 통합 1회: {uni_log:?}");
+        assert!(u.iter().all(|l| l.contains("+P3:256:d")), "{u:?}");
+        assert!(!uni_log.iter().any(|l| l.starts_with('P')), "디코드 중 분리 프리필 없음");
+        assert!(sep_log.iter().any(|l| l.starts_with("P3:256:d")) && !sep_log.iter().any(|l| l.starts_with('U')));
+        // 기본(미지원) 백엔드는 기존 순서 그대로: 디코드 직후 프리필.
+        let first_p = sep_log.iter().position(|l| l.starts_with('P')).unwrap();
+        assert!(sep_log[first_p - 1].starts_with('D'));
+    }
+
+    #[test]
+    fn unified_step_error_retires_decode_and_prefill_slots() {
+        let mut s = Scheduler::new(cfg(4));
+        let mut b = Mock { unified: Some(false), ..Mock::new(4) };
+        let (j, rx_d, _) = job("DEC", 0, 40);
+        s.submit(j);
+        s.tick(&mut b);
+        let (j, rx_p, _) = job("PF", 1024, 3);
+        s.submit(j);
+        s.tick(&mut b);
+        let rep = s.tick(&mut b);
+        assert!(s.is_idle(), "{rep:?}");
+        assert!(matches!(drain(&rx_d).1, Some(Err(e)) if e.contains("통합")));
+        assert!(matches!(drain(&rx_p).1, Some(Err(e)) if e.contains("통합")));
+        assert_eq!(b.resets.len(), 2);
+    }
+
+    #[test]
+    fn unified_not_called_without_both_phases() {
+        // 디코드만 / 프리필만이면 통합 경로를 타지 않는다(실패 백엔드여도 정상 완료).
+        let mut s = Scheduler::new(cfg(4));
+        let mut b = Mock { unified: Some(false), ..Mock::new(4) };
+        let (j, rx, _) = job("SOLO", 5000, 3);
+        s.submit(j);
+        run_to_idle(&mut s, &mut b);
+        assert!(matches!(drain(&rx).1, Some(Ok(3))));
+        assert!(!b.log.iter().any(|l| l.starts_with('U')));
     }
 
     #[test]
