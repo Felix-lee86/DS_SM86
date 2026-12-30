@@ -34,6 +34,18 @@ def align64(n: int) -> int:
     return (n + 63) & ~63
 
 
+def unsupported_head_message(kind: str, head_name: str) -> str:
+    """plain8 이외 lm_head(fq6 등)용 안내문. 런타임 SVD 드래프터 헤드는 plain8 u8 행을 __dp4a로
+    정확 재평가하므로(`muse_gpu_exec.rs` target_v2_plain8), 다른 형식은 SVD 파일을 만들어도 쓰이지 않는다."""
+    return (
+        f"[build_lmhead_svd] {head_name}의 kind={kind!r}은 지원하지 않습니다(plain8 전용).\n"
+        "  SVD 드래프터 헤드는 Core/Special/Tail 재평가를 원본 plain8 lm_head(u8 + s_row)로 계산하므로\n"
+        f"  {kind} 헤드용 lmhead_svd*.bin은 만들어도 엔진이 사용하지 않습니다.\n"
+        "  이 모델은 SVD 파일 없이 그대로 기동하면 됩니다(드래프터는 표준 lm_head 경로로 자동 폴백, 출력 무손실).\n"
+        "  SVD 가속이 필요하면 plain8 lm_head 체크포인트(예: Full/t4 계열)를 사용하세요."
+    )
+
+
 def load_lm_head(model_path: str):
     """FITQ 1.0 (.fitq) 또는 FITQ 2.0 (디렉토리 / fitq_manifest.json)에서 plain8 lm_head를 로드한다."""
     manifest_path = None
@@ -53,7 +65,8 @@ def load_lm_head(model_path: str):
             mf = json.load(f)
         head_name = mf["meta"]["names"]["head"]
         lm = mf["tensors"][head_name]
-        assert lm["kind"] == "plain8", f"FITQ2 SVD는 plain8 lm_head만 지원(실제 {lm['kind']})"
+        if lm["kind"] != "plain8":
+            raise SystemExit(unsupported_head_message(lm["kind"], head_name))
         V, K = lm["shape"]
         shard_file = os.path.join(v2_dir, mf["meta"]["shards"][lm["shard"]]["file"])
         u8_key = lm["parts"]["u8"]

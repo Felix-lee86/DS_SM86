@@ -144,6 +144,8 @@ struct MuseGpuState {
     fitq_drafter: Option<ds_cuda::FitqDrafterWeights<'static>>,
     fitq_drafter_vram: u64,
     fitq_host_embed: bool,
+    /// 12GB 자동 산정으로 다시 세운 메모리 계획(엔진 `plan.memory` 반영 대기).
+    fit_memory: Option<MusePlan>,
     session: MuseGpuSession<'static>,
     kv_pool: Option<DeviceBuf<'static>>,
     scratch: Option<DeviceBuf<'static>>,
@@ -341,6 +343,7 @@ impl MuseGpuState {
             fitq_drafter: None,
             fitq_drafter_vram: 0,
             fitq_host_embed: false,
+            fit_memory: None,
             session,
             kv_pool: None,
             scratch: None,
@@ -400,6 +403,43 @@ impl MuseGpuState {
             ));
         }
         None
+    }
+
+    /// 12GB 자동 산정: 가중치 적재 직후 실가용 VRAM으로 (프리필 행, Near)를 확정하고 계획을 다시 세운다.
+    /// `DS_G12_AUTO_FIT` 미설정·다중 슬롯·저-VRAM 예산 없음이면 입력 계획을 그대로 돌려준다(기존 동작).
+    fn g12_refit(
+        &mut self,
+        driver: &CudaDriver,
+        memory: MusePlan,
+        meta: &MuseMeta,
+        slots: usize,
+    ) -> std::result::Result<MusePlan, String> {
+        self.fit_memory = None;
+        let (auto_rows, auto_near) =
+            ds_cuda::parse_g12_auto_fit(std::env::var("DS_G12_AUTO_FIT").ok().as_deref());
+        let Some(budget_mib) = ds_cuda::low_vram_budget_mib() else {
+            return Ok(memory);
+        };
+        if slots != 1 || !(auto_rows || auto_near) {
+            return Ok(memory);
+        }
+        let (free, total) = driver
+            .mem_get_info()
+            .map_err(|err| format!("12GB 자동 산정 메모리 조회 실패: {err}"))?;
+        let avail = ds_cuda::g12_fit_avail_bytes(free, total, budget_mib);
+        let user_rows = (!auto_rows).then(ds_cuda::muse_scratch_rows);
+        let user_near = (!auto_near).then_some(memory.near_cells);
+        let (rows, near, plan) = g12_fit_plan(meta, memory.max_context, avail, user_rows, user_near)?;
+        if auto_rows {
+            ds_cuda::set_auto_scratch_rows(rows);
+        }
+        eprintln!(
+            "[gpu-profile] 12GB 자동 산정: 가용 {} MiB(예산 {budget_mib}, 여유 {} MiB 제외) → 프리필 행 {rows}, Near {near}",
+            avail / (1024 * 1024),
+            ds_cuda::low_vram::G12_FIT_RESERVE_MIB
+        );
+        self.fit_memory = Some(plan);
+        Ok(plan)
     }
 
     /// `.fitq` 타깃(+선택 드래프터)을 VRAM에 적재하고 아레나를 선할당한다.
@@ -487,6 +527,7 @@ impl MuseGpuState {
         };
 
         mark("드래프터 적재 후");
+        let memory = self.g12_refit(driver, memory, meta, slots)?;
         let mut drafter_weights = drafter_weights;
         let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
         let (config, budget, batch) = if slots == 1 {
@@ -684,6 +725,7 @@ impl MuseGpuState {
             },
         };
 
+        let memory = self.g12_refit(driver, memory, meta, slots)?;
         let mut drafter_weights = drafter_weights;
         let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
         let (config, budget, batch) = if slots == 1 {
@@ -1488,6 +1530,10 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq_weights(target, drafter, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(fit), ModelRuntime::Muse { plan, state }) = (gpu.fit_memory.take(), &mut self.runtime) {
+            plan.memory = fit;
+            state.kv_resident = fit.near_cells;
+        }
         if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
             plan.memory = batch.memory;
             *state = batch.initial_state();
@@ -1539,6 +1585,10 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq2_weights(target, drafter, drafter_v1, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(fit), ModelRuntime::Muse { plan, state }) = (gpu.fit_memory.take(), &mut self.runtime) {
+            plan.memory = fit;
+            state.kv_resident = fit.near_cells;
+        }
         if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
             plan.memory = batch.memory;
             *state = batch.initial_state();
@@ -4361,6 +4411,29 @@ fn checked_mul_u64(a: u64, b: u64, what: &str) -> std::result::Result<u64, Strin
 }
 
 /// Muse 실행 계획과 실제 가중치 매핑 크기로부터 `GenerationArena` 설정을 만든다.
+/// 12GB 자동 산정(순수): 후보 (행, Near)마다 실제 아레나(KV 풀 + 스크래치) 바이트를 계획으로 계산해
+/// `avail` 안에 드는 첫 조합과 그 계획을 돌려준다.
+fn g12_fit_plan(
+    meta: &MuseMeta,
+    max_context: u32,
+    avail: u64,
+    user_rows: Option<u32>,
+    user_near: Option<u32>,
+) -> std::result::Result<(u32, u32, MusePlan), String> {
+    use crate::models::muse_glimmer::plan::plan_muse_with_rows;
+    let cfg = |near: u32| RuntimeConfig { max_context, kv_resident: near };
+    let cost = |rows: u32, near: u32| -> u64 {
+        plan_muse_with_rows(meta, &cfg(near), rows)
+            .ok()
+            .and_then(|p| muse_arena_config(0, &p).ok())
+            .map_or(u64::MAX, |c| c.kv_pool_bytes.saturating_add(c.scratch_bytes))
+    };
+    let (rows, near) = ds_cuda::g12_auto_fit(avail, max_context, user_rows, user_near, cost);
+    let plan = plan_muse_with_rows(meta, &cfg(near), rows)
+        .map_err(|err| format!("12GB 자동 산정 계획 실패(행 {rows}, Near {near}): {err}"))?;
+    Ok((rows, near, plan))
+}
+
 fn muse_arena_config(
     weights_bytes: u64,
     memory: &MusePlan,
@@ -8068,6 +8141,45 @@ mod tests {
         assert!(!engine.weights_loaded());
         assert_eq!(engine.vram_weights_bytes(), 0);
     }
+    /// 12GB(RTX A2000 12GB / 3060) 가중치 8.5~9.8 GiB 시나리오: 실가용으로 (행, Near) 자동 산정.
+    #[test]
+    fn g12_fit_plan_scenarios_for_12gb_cards() {
+        use crate::models::muse_glimmer::MuseMeta;
+        const MIB: u64 = 1024 * 1024;
+        let meta = MuseMeta::from_static().expect("Muse 메타");
+        let ctx = 262_144u32;
+        // 총 12,288 MiB, 예산 11,776, 기준 사용(컨텍스트·모듈) 400 MiB + 가중치.
+        let avail_for = |weights_mib: u64, total_mib: u64| {
+            let total = total_mib * MIB;
+            let used = (400 + weights_mib) * MIB;
+            ds_cuda::g12_fit_avail_bytes(total - used, total, 11_776)
+        };
+        let fit = |avail: u64| {
+            let (r, n, plan) = g12_fit_plan(&meta, ctx, avail, None, None).expect("산정");
+            let c = muse_arena_config(0, &plan).expect("아레나");
+            (r, n, plan, c.kv_pool_bytes + c.scratch_bytes)
+        };
+        let mut prev = (u32::MAX, u32::MAX);
+        for (w_mib, total) in [(8_704u64, 12_288u64), (9_216, 12_288), (9_728, 12_288), (10_035, 12_288), (10_035, 11_909)] {
+            let avail = avail_for(w_mib, total);
+            let (r, n, plan, bytes) = fit(avail);
+            eprintln!("w={w_mib} MiB total={total} avail={} MiB → rows {r}, near {n}, arena {} MiB", avail / MIB, bytes / MIB);
+            assert!(crate::models::muse_glimmer::plan::plan_muse_with_rows(&meta, &RuntimeConfig { max_context: ctx, kv_resident: n }, r).is_ok());
+            assert_eq!(plan.near_cells, n);
+            assert!([2048, 1024, 512].contains(&r) && [32_768, 16_384, 8_192].contains(&n));
+            // 맞는 조합이면 예산 안, 가중치가 늘수록 (Near, 행)은 단조 비증가.
+            if bytes <= avail {
+                assert!((n, r) <= prev, "단조성 위반: {:?} -> {:?}", prev, (n, r));
+            }
+            prev = (n, r);
+        }
+        // 가중치 8.5 GiB: 32K Near 확보.
+        assert_eq!(fit(avail_for(8_704, 12_288)).1, 32_768);
+        // 사용자 지정 차원은 그대로 유지.
+        let (r, n, _) = g12_fit_plan(&meta, ctx, 0, Some(1024), Some(16_384)).unwrap();
+        assert_eq!((r, n), (1024, 16_384));
+    }
+
     #[test]
     fn muse_arena_config_preallocates_within_default_plan_budget() {
         use crate::models::muse_glimmer::plan::plan_muse;

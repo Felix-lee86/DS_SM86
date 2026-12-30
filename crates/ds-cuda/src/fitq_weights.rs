@@ -1451,6 +1451,45 @@ fn decode_plain8_to_bf16(meta: &FitqTensorMeta, bytes_u8: &[u8], bytes_s: &[u8])
     Ok(out)
 }
 
+/// FITQ 1.0 selector 코드북을 BF16 행렬 바이트로 만든다.
+/// `plain8`(u8 + s_row fp16)은 CPU 디코드, `exact BF16`(`data`)은 크기 검증 후 그대로 쓴다.
+/// `part`는 파트 이름 → 원본 바이트 조회 함수다.
+fn selector_book_bf16<'b>(
+    meta: &FitqTensorMeta,
+    part: impl Fn(&str) -> Result<&'b [u8], String>,
+) -> Result<Vec<u8>, String> {
+    let name = &meta.name;
+    match &meta.kind {
+        FitqKind::Plain8 => decode_plain8_to_bf16(meta, part("u8")?, part("s_row")?),
+        FitqKind::Exact { dtype } if dtype == "BF16" => {
+            let data = part("data")?;
+            check_exact_bf16_book(meta, data.len())?;
+            Ok(data.to_vec())
+        }
+        other => Err(format!(
+            "FITQ 코드북 형식 미지원 {name}: {other:?} (plain8 | exact BF16만)"
+        )),
+    }
+}
+
+/// exact BF16 코드북의 `data` 길이가 `[rows, cols]` BF16과 정확히 일치하는지 검증한다.
+fn check_exact_bf16_book(meta: &FitqTensorMeta, data_len: usize) -> Result<(), String> {
+    let name = &meta.name;
+    if meta.shape.len() != 2 {
+        return Err(format!("FITQ 코드북 shape 오류 {name}: {:?}", meta.shape));
+    }
+    let want = meta.shape[0]
+        .checked_mul(meta.shape[1])
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| format!("FITQ 코드북 크기 오버플로 {name}"))?;
+    if data_len as u64 != want {
+        return Err(format!(
+            "FITQ 코드북 exact BF16 크기 불일치 {name}: {data_len} != {want}"
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> FitqDrafterWeights<'a> {
     /// `load_selector=false`(저-VRAM 12GB급 DDTree off)이면 selector 코드북을 적재하지 않는다.
     /// `skip_codebook_upload`=true이면 코드북 원본(u8/s_row)도 VRAM에 올리지 않는다
@@ -1536,7 +1575,7 @@ impl<'a> FitqDrafterWeights<'a> {
                 ffn_down,
             });
         }
-        // selector 코드북(pred/succ)은 plain8 룩업 테이블이므로 적재 시 BF16으로 디코드한다.
+        // selector 코드북(pred/succ): plain8은 적재 시 BF16으로 디코드, exact BF16은 그대로 쓴다.
         let mut _codebook_bufs = Vec::new();
         let decode_book = |name: &str,
                            bufs: &mut Vec<DeviceBuf<'a>>|
@@ -1544,13 +1583,22 @@ impl<'a> FitqDrafterWeights<'a> {
             let meta = file
                 .tensor(name)
                 .ok_or_else(|| format!("FITQ 코드북 누락: {name}"))?;
-            let u8 = file
-                .part_bytes(name, "u8")
-                .map_err(|e| format!("FITQ 코드북 u8 조회 실패 {name}: {e}"))?;
-            let sr = file
-                .part_bytes(name, "s_row")
-                .map_err(|e| format!("FITQ 코드북 s_row 조회 실패 {name}: {e}"))?;
-            let decoded = decode_plain8_to_bf16(meta, u8, sr)?;
+            // exact BF16 코드북이 이미 업로드됐으면 그 주소를 그대로 쓴다(load_v2와 동일).
+            if matches!(&meta.kind, FitqKind::Exact { dtype } if dtype == "BF16") {
+                let ptr = ptrs.opt(name, "data");
+                if ptr != 0 {
+                    let len = file
+                        .part_bytes(name, "data")
+                        .map_err(|e| format!("FITQ 코드북 data 조회 실패 {name}: {e}"))?
+                        .len();
+                    check_exact_bf16_book(meta, len)?;
+                    return Ok(ptr);
+                }
+            }
+            let decoded = selector_book_bf16(meta, |part| {
+                file.part_bytes(name, part)
+                    .map_err(|e| format!("FITQ 코드북 {part} 조회 실패 {name}: {e}"))
+            })?;
             let dev = driver
                 .mem_alloc(decoded.len())
                 .map_err(|e| format!("FITQ 코드북 VRAM 할당 실패 {name}: {e}"))?;
@@ -1877,6 +1925,87 @@ mod low_sm_tests {
         assert!(msg.contains("DS_DRAFT_SVD_PATH"));
         assert!(msg.contains("\"draft_svd\": true"));
         assert!(msg.contains("/m/model"));
+    }
+}
+
+#[cfg(test)]
+mod selector_book_tests {
+    use super::{f32_to_bf16_bits, selector_book_bf16};
+    use ds_core::fitq_pack::{FitqKind, FitqTensorMeta};
+    use std::collections::BTreeMap;
+
+    fn meta(kind: FitqKind, shape: Vec<u64>) -> FitqTensorMeta {
+        FitqTensorMeta {
+            name: "candidate_selector.predecessor_codebook".into(),
+            kind,
+            layer: -1,
+            role: "draft".into(),
+            shape,
+            parts: BTreeMap::new(),
+            offset: 0,
+            nbytes: 0,
+            sha256: String::new(),
+            rot_in: 1,
+            rot_out: 1,
+            sign_ref: None,
+            unit: None,
+            centre: None,
+            effort: None,
+            l: None,
+            ks: None,
+            v: None,
+        }
+    }
+
+    fn bf16(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|&x| f32_to_bf16_bits(x).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn plain8_book_decodes_to_bf16() {
+        // 2x2, s_row = [1.0, 0.5](fp16), u8 128 기준 부호화.
+        let m = meta(FitqKind::Plain8, vec![2, 2]);
+        let u8s = [129u8, 126, 132, 128];
+        let s_row = [0x00u8, 0x3c, 0x00, 0x38];
+        let out = selector_book_bf16(&m, |p| match p {
+            "u8" => Ok(&u8s[..]),
+            "s_row" => Ok(&s_row[..]),
+            _ => Err(format!("unexpected {p}")),
+        })
+        .unwrap();
+        assert_eq!(out, bf16(&[1.0, -2.0, 2.0, 0.0]));
+    }
+
+    #[test]
+    fn exact_bf16_book_is_passed_through() {
+        let m = meta(FitqKind::Exact { dtype: "BF16".into() }, vec![2, 3]);
+        let data = bf16(&[0.5, -1.0, 3.0, 0.0, 7.0, -0.25]);
+        let out = selector_book_bf16(&m, |p| match p {
+            "data" => Ok(&data[..]),
+            _ => Err(format!("unexpected {p}")),
+        })
+        .unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn exact_bf16_book_rejects_wrong_size_and_rank() {
+        let data = vec![0u8; 10];
+        let m = meta(FitqKind::Exact { dtype: "BF16".into() }, vec![2, 3]);
+        let e = selector_book_bf16(&m, |_| Ok(&data[..])).unwrap_err();
+        assert!(e.contains("크기 불일치"), "{e}");
+        let m = meta(FitqKind::Exact { dtype: "BF16".into() }, vec![5]);
+        let e = selector_book_bf16(&m, |_| Ok(&data[..])).unwrap_err();
+        assert!(e.contains("shape"), "{e}");
+    }
+
+    #[test]
+    fn book_rejects_unsupported_dtype_and_kind() {
+        let data = vec![0u8; 24];
+        let m = meta(FitqKind::Exact { dtype: "F32".into() }, vec![2, 3]);
+        assert!(selector_book_bf16(&m, |_| Ok(&data[..])).unwrap_err().contains("미지원"));
+        let m = meta(FitqKind::Int8Row, vec![2, 3]);
+        assert!(selector_book_bf16(&m, |_| Ok(&data[..])).unwrap_err().contains("미지원"));
     }
 }
 

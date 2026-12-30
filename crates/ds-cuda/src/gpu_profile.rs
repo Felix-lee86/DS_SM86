@@ -5,7 +5,8 @@
 //! (>=23 GiB: 512K, 그 미만: 256K). 예산(`DS_VRAM_BUDGET_MIB`)을 명시하면 기존 저-VRAM 경로를 탄다.
 
 use crate::low_vram::{
-    parse_low_vram_budget, LOW_VRAM_12G_MAX_MIB, LOW_VRAM_12G_NEAR_CELLS, LOW_VRAM_12G_ROWS,
+    parse_low_vram_budget, G12_AUTO_MIN_VRAM_MIB, G12_NEAR_CANDIDATES, G12_ROWS_CANDIDATES,
+    LOW_VRAM_12G_MAX_MIB, LOW_VRAM_12G_NEAR_CELLS, LOW_VRAM_12G_ROWS,
     LOW_VRAM_16G_NEAR_CELLS, LOW_VRAM_16G_ROWS,
 };
 
@@ -70,6 +71,8 @@ pub struct GpuProfile {
     pub m_cap: u32,
     pub near_cells: u32,
     pub low_sm: bool,
+    /// 12GB 자동 산정 활성(가중치 적재 후 실가용 VRAM으로 행·Near를 확정). 이때 `m_cap`/`near_cells`는 상한 목표.
+    pub auto_fit: bool,
 }
 
 /// 환경변수 조회 추상화(테스트 주입용).
@@ -131,6 +134,22 @@ pub fn resolve_with_free(
     } else {
         (LOW_VRAM_16G_ROWS, LOW_VRAM_16G_NEAR_CELLS)
     };
+    // 12GB급 자동 산정: 자동 감지 12GB 등급(8GB급 제외), 예산 사용자 미지정일 때.
+    // 사용자가 지정한 차원(DS_FITQ_PREFILL_ROWS / DS_KV_RESIDENT)은 자동 대상에서 뺀다.
+    let auto_rows = get("DS_FITQ_PREFILL_ROWS").is_none();
+    let auto_near = get("DS_KV_RESIDENT").is_none();
+    let g12_auto = tier == GpuTier::G12
+        && user_budget.is_none()
+        && vram_mib > G12_AUTO_MIN_VRAM_MIB
+        && (auto_rows || auto_near);
+    let g12_auto_val = match (auto_rows, auto_near) {
+        (true, true) => "rows,near",
+        (true, false) => "rows",
+        _ => "near",
+    };
+    let auto_fit = g12_auto
+        && crate::low_vram::parse_g12_auto_fit(get("DS_G12_AUTO_FIT").as_deref().or(Some(g12_auto_val)))
+            != (false, false);
     let m_cap = env_u32(get, "DS_FITQ_PREFILL_ROWS").unwrap_or(rows_def);
     let near_cells = env_u32(get, "DS_KV_RESIDENT").unwrap_or(near_def);
     let ddtree = match get("DS_DDTREE") {
@@ -139,7 +158,12 @@ pub fn resolve_with_free(
     };
     let mut g24_near_set: Option<u32> = None;
     if budget.is_some() {
-        put("DS_FITQ_PREFILL_ROWS", rows_def.to_string());
+        if g12_auto {
+            // 행은 엔진이 가중치 적재 후 정한다(미확정 시 예산 등급 기본 512행).
+            put("DS_G12_AUTO_FIT", g12_auto_val.to_string());
+        } else {
+            put("DS_FITQ_PREFILL_ROWS", rows_def.to_string());
+        }
         // kv_resident가 max_context를 넘으면 설정 검증이 실패하므로 max_context로 상한을 둔다.
         // 12G 등급은 사용자가 미지정이면 256K를 기본으로 채운다(사용자 값 최우선).
         if tier == GpuTier::G12 {
@@ -169,8 +193,17 @@ pub fn resolve_with_free(
         budget_mib: budget,
         host_embed: budget.is_some(),
         ddtree,
-        m_cap: if budget.is_some() { m_cap } else { crate::muse_gpu_exec::MUSE_PREFILL_BATCH_ROWS },
-        near_cells: if budget.is_some() {
+        m_cap: if auto_fit && auto_rows {
+            G12_ROWS_CANDIDATES[0]
+        } else if budget.is_some() {
+            m_cap
+        } else {
+            crate::muse_gpu_exec::MUSE_PREFILL_BATCH_ROWS
+        },
+        near_cells: if auto_fit && auto_near {
+            let ctx = env_u32(get, "DS_MAX_CONTEXT").unwrap_or(G12_DEFAULT_MAX_CONTEXT);
+            G12_NEAR_CANDIDATES[0].min(ctx.max(1))
+        } else if budget.is_some() {
             near_cells
         } else if let Some(v) = g24_near_set {
             v
@@ -180,6 +213,7 @@ pub fn resolve_with_free(
             32_768
         },
         low_sm,
+        auto_fit,
     };
     (profile, set)
 }
@@ -187,7 +221,7 @@ pub fn resolve_with_free(
 /// 기동 로그 1줄.
 pub fn log_line(p: &GpuProfile) -> String {
     format!(
-        "[gpu-profile] vram={} MiB, sm={}, tier={}, budget={}, host_embed={}, ddtree={}, m_cap={}, near={}, low_sm={}",
+        "[gpu-profile] vram={} MiB, sm={}, tier={}, budget={}, host_embed={}, ddtree={}, m_cap={}, near={}, low_sm={}, auto_fit={}",
         p.vram_mib,
         p.sm_count,
         p.tier.label(),
@@ -196,7 +230,8 @@ pub fn log_line(p: &GpuProfile) -> String {
         p.ddtree,
         p.m_cap,
         p.near_cells,
-        p.low_sm
+        p.low_sm,
+        p.auto_fit
     )
 }
 
@@ -264,13 +299,43 @@ mod tests {
         let (p, set) = run(12_288, 28, &[]);
         assert_eq!(p.tier, GpuTier::G12);
         assert_eq!(p.budget_mib, Some(11_776));
-        assert!(p.host_embed && !p.ddtree && p.low_sm);
-        assert_eq!((p.m_cap, p.near_cells), (512, 16_384));
+        assert!(p.host_embed && !p.ddtree && p.low_sm && p.auto_fit);
+        // 자동 산정 상한 목표(2048행·32K). 실제 값은 가중치 적재 후 엔진이 확정한다.
+        assert_eq!((p.m_cap, p.near_cells), (2048, 32_768));
         assert_eq!(set["DS_VRAM_BUDGET_MIB"], "11776");
         assert_eq!(set["DS_DDTREE"], "0");
-        assert_eq!(set["DS_FITQ_PREFILL_ROWS"], "512");
+        assert_eq!(set["DS_G12_AUTO_FIT"], "rows,near");
+        assert!(!set.contains_key("DS_FITQ_PREFILL_ROWS"));
+        // 자동 산정 미적용 경로(DS_MAX_RUNNING>1 등)의 안전 기본값.
         assert_eq!(set["DS_KV_RESIDENT"], "16384");
         assert_eq!(set["DS_LOW_SM"], "1");
+    }
+
+    #[test]
+    fn tier_12g_auto_fit_respects_user_dims_and_opt_out() {
+        let (p, set) = run(12_288, 28, &[("DS_FITQ_PREFILL_ROWS", "1024")]);
+        assert_eq!(set["DS_G12_AUTO_FIT"], "near");
+        assert_eq!((p.m_cap, p.near_cells), (1024, 32_768));
+        let (p, set) = run(12_288, 28, &[("DS_KV_RESIDENT", "8192")]);
+        assert_eq!(set["DS_G12_AUTO_FIT"], "rows");
+        assert_eq!((p.m_cap, p.near_cells), (2048, 8192));
+        let (_, set) = run(12_288, 28, &[("DS_FITQ_PREFILL_ROWS", "512"), ("DS_KV_RESIDENT", "16384")]);
+        assert!(!set.contains_key("DS_G12_AUTO_FIT"));
+        // DS_G12_AUTO_FIT=0: 기존 고정값으로 복귀(행 512는 예산 등급 기본값).
+        let (p, set) = run(12_288, 28, &[("DS_G12_AUTO_FIT", "0")]);
+        assert!(!p.auto_fit);
+        assert_eq!((p.m_cap, p.near_cells), (512, 16_384));
+        assert!(!set.contains_key("DS_G12_AUTO_FIT"));
+    }
+
+    #[test]
+    fn tier_8g_keeps_legacy_fixed_defaults() {
+        let (p, set) = run(8_192, 20, &[]);
+        assert_eq!(p.tier, GpuTier::G12);
+        assert!(!p.auto_fit);
+        assert_eq!((p.m_cap, p.near_cells), (512, 16_384));
+        assert_eq!(set["DS_FITQ_PREFILL_ROWS"], "512");
+        assert!(!set.contains_key("DS_G12_AUTO_FIT"));
     }
 
     #[test]
@@ -403,7 +468,7 @@ mod tests {
     fn log_line_has_fields() {
         let (p, _) = run(12_288, 28, &[]);
         let l = log_line(&p);
-        for k in ["vram=12288", "sm=28", "tier=12G", "host_embed=true", "ddtree=false", "m_cap=512", "near=16384"] {
+        for k in ["vram=12288", "sm=28", "tier=12G", "host_embed=true", "ddtree=false", "m_cap=2048", "near=32768", "auto_fit=true"] {
             assert!(l.contains(k), "{k} 누락: {l}");
         }
     }

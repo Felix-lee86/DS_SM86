@@ -2,6 +2,8 @@
 //!
 //! 미설정이면 모든 함수가 기존 24GB 동작과 동일한 값을 돌려준다.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::muse_gpu_exec::MUSE_PREFILL_BATCH_ROWS;
 
 /// 저-VRAM 모드로 간주하는 예산 상한(MiB, 16GB 카드 포함).
@@ -49,12 +51,79 @@ pub fn ddtree_default_off() -> bool {
     low_vram_budget_mib().map_or(false, |b| b <= LOW_VRAM_12G_MAX_MIB)
 }
 
+/// 12GB 자동 산정(`set_auto_scratch_rows`)이 정한 프리필 행(0 = 미설정).
+static AUTO_SCRATCH_ROWS: AtomicU32 = AtomicU32::new(0);
+
+/// 12GB 자동 산정 결과 프리필 행을 기록한다. `DS_FITQ_PREFILL_ROWS`(사용자 지정)가 있으면 그쪽이 우선한다.
+pub fn set_auto_scratch_rows(rows: u32) {
+    AUTO_SCRATCH_ROWS.store(rows, Ordering::Relaxed);
+}
+
 /// 현재 프로세스 환경 기준 프리필 스크래치 행 용량.
+/// 우선순위: `DS_FITQ_PREFILL_ROWS` > 12GB 자동 산정 > 예산 등급 기본값.
 pub fn muse_scratch_rows() -> u32 {
-    scratch_rows_for(
-        low_vram_budget_mib(),
-        std::env::var("DS_FITQ_PREFILL_ROWS").ok().as_deref(),
-    )
+    let env = std::env::var("DS_FITQ_PREFILL_ROWS").ok();
+    let auto = AUTO_SCRATCH_ROWS.load(Ordering::Relaxed);
+    let auto_s = (auto > 0).then(|| auto.to_string());
+    scratch_rows_for(low_vram_budget_mib(), env.as_deref().or(auto_s.as_deref()))
+}
+
+/// 12GB 자동 산정 후보: Near 우선(32K → 16K → 8K), 같은 Near 안에서 프리필 행(2048 → 1024 → 512).
+pub const G12_NEAR_CANDIDATES: [u32; 3] = [32_768, 16_384, 8_192];
+pub const G12_ROWS_CANDIDATES: [u32; 3] = [2048, 1024, 512];
+/// 아레나(KV 풀·스크래치) 밖에서 기동 후 추가로 잡히는 VRAM 안전 여유(MiB):
+/// 로짓(25 MiB)·FITQ2 프리필 wbuf(127 MiB)·LM-head/드래프터 상태·CUDA Graph·WDDM 변동 흡수용 추정치.
+pub const G12_FIT_RESERVE_MIB: u64 = 768;
+/// 12GB 자동 산정 대상 최소 총 VRAM(MiB). 이 미만(8GB급)은 기존 고정값(512행·16K)을 유지한다.
+pub const G12_AUTO_MIN_VRAM_MIB: u32 = 10_240;
+
+/// `DS_G12_AUTO_FIT` 값 해석: 자동 산정할 차원 `(rows, near)`. 미설정·`0`이면 둘 다 false.
+pub fn parse_g12_auto_fit(v: Option<&str>) -> (bool, bool) {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty() && *v != "0") else {
+        return (false, false);
+    };
+    if v == "1" {
+        return (true, true);
+    }
+    let has = |k: &str| v.split(',').any(|t| t.trim() == k);
+    (has("rows"), has("near"))
+}
+
+/// 가중치 적재 후 아레나에 쓸 수 있는 바이트 = min(실가용, 예산 − 현재 사용) − 안전 여유.
+pub fn g12_fit_avail_bytes(free: u64, total: u64, budget_mib: u32) -> u64 {
+    let used = total.saturating_sub(free);
+    let by_budget = (u64::from(budget_mib) * MIB).saturating_sub(used);
+    free.min(by_budget).saturating_sub(G12_FIT_RESERVE_MIB * MIB)
+}
+
+/// 12GB 자동 산정(순수 함수): `cost(rows, near)`(아레나 바이트)가 `avail` 안에 드는 첫 조합.
+///
+/// `user_rows`/`user_near`가 Some이면 그 차원은 고정(사용자 최우선). Near 후보는 `max_context`로 상한.
+/// 어떤 조합도 맞지 않으면 최소 조합을 돌려주고 기동 후 하드 가드(`check_vram_budget`)가 판정한다.
+pub fn g12_auto_fit(
+    avail: u64,
+    max_context: u32,
+    user_rows: Option<u32>,
+    user_near: Option<u32>,
+    cost: impl Fn(u32, u32) -> u64,
+) -> (u32, u32) {
+    let cap = |n: u32| n.min(max_context.max(1));
+    let nears: Vec<u32> = match user_near {
+        Some(n) => vec![n],
+        None => G12_NEAR_CANDIDATES.iter().map(|&n| cap(n)).collect(),
+    };
+    let rows: Vec<u32> = match user_rows {
+        Some(r) => vec![r],
+        None => G12_ROWS_CANDIDATES.to_vec(),
+    };
+    for &n in &nears {
+        for &r in &rows {
+            if cost(r, n) <= avail {
+                return (r, n);
+            }
+        }
+    }
+    (*rows.last().unwrap_or(&LOW_VRAM_12G_ROWS), *nears.last().unwrap_or(&8_192))
 }
 
 /// `w8a8_out2_i32` 영역의 `(총 바이트, DFlash 5탭 누적 오프셋)`.
@@ -155,6 +224,53 @@ mod tests {
         assert_eq!(weight_i8_n_split_for(true, hidden, inter), 2);
         assert_eq!(weight_i8_n_split_for(true, hidden, 4096), 1);
         assert_eq!(weight_i8_n_split_for(true, 8704, hidden), 1);
+    }
+
+    #[test]
+    fn g12_auto_fit_flag_parse() {
+        assert_eq!(parse_g12_auto_fit(None), (false, false));
+        assert_eq!(parse_g12_auto_fit(Some("0")), (false, false));
+        assert_eq!(parse_g12_auto_fit(Some("1")), (true, true));
+        assert_eq!(parse_g12_auto_fit(Some("rows,near")), (true, true));
+        assert_eq!(parse_g12_auto_fit(Some("rows")), (true, false));
+        assert_eq!(parse_g12_auto_fit(Some(" near ")), (false, true));
+    }
+
+    #[test]
+    fn g12_avail_takes_min_of_free_and_budget_minus_reserve() {
+        let (total, budget) = (12_288 * MIB, 11_776u32);
+        // 사용 9,000 MiB → 실가용 3,288, 예산 여유 2,776 → min 2,776 − 768 = 2,008 MiB
+        assert_eq!(g12_fit_avail_bytes(total - 9_000 * MIB, total, budget), 2_008 * MIB);
+        // 예산을 이미 넘긴 경우 0
+        assert_eq!(g12_fit_avail_bytes(total - 12_000 * MIB, total, budget), 0);
+    }
+
+    /// 선형 비용 모형: 행당 1 MiB, Near 셀당 32 KiB, 고정 100 MiB.
+    fn lin(r: u32, n: u32) -> u64 {
+        100 * MIB + u64::from(r) * MIB + u64::from(n) * 32 * 1024
+    }
+
+    #[test]
+    fn g12_auto_fit_prefers_near_32k_then_shrinks_rows_then_near() {
+        // 32K Near = 1,024 MiB. 여유 3,200 → (2048, 32K)
+        assert_eq!(g12_auto_fit(3_200 * MIB, 262_144, None, None, lin), (2048, 32_768));
+        // 여유 2,200 → 2048행 불가(3,172), 1024행(2,148) → (1024, 32K)
+        assert_eq!(g12_auto_fit(2_200 * MIB, 262_144, None, None, lin), (1024, 32_768));
+        // 여유 1,700 → 32K는 512행(1,636)까지 → (512, 32K)
+        assert_eq!(g12_auto_fit(1_700 * MIB, 262_144, None, None, lin), (512, 32_768));
+        // 여유 1,200 → 32K 불가, 16K(512 MiB)+1024행 = 1,636 불가, 512행 1,124 → (512, 16K)
+        assert_eq!(g12_auto_fit(1_200 * MIB, 262_144, None, None, lin), (512, 16_384));
+        // 여유 900 → 8K(256 MiB)+512행 = 868 → (512, 8K)
+        assert_eq!(g12_auto_fit(900 * MIB, 262_144, None, None, lin), (512, 8_192));
+        // 아무것도 안 맞으면 최소 조합
+        assert_eq!(g12_auto_fit(100 * MIB, 262_144, None, None, lin), (512, 8_192));
+    }
+
+    #[test]
+    fn g12_auto_fit_user_values_win_and_max_context_caps() {
+        assert_eq!(g12_auto_fit(3_200 * MIB, 262_144, Some(256), None, lin), (256, 32_768));
+        assert_eq!(g12_auto_fit(100 * MIB, 262_144, None, Some(65_536), lin), (512, 65_536));
+        assert_eq!(g12_auto_fit(3_200 * MIB, 8_000, None, None, lin), (2048, 8_000));
     }
 
     #[test]
