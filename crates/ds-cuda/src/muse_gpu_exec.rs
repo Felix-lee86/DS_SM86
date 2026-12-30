@@ -2692,8 +2692,17 @@ impl MuseGpuExecutor {
     /// 드라이버가 없는 환경에서는 `MuseExecError::Driver(DriverUnavailable)`를
     /// 반환하며 어떤 GPU 호출도 수행하지 않는다.
     pub fn new(registry: CubinRegistry, arena: GenerationArena) -> Result<Self, MuseExecError> {
+        Self::new_on_device(0, registry, arena)
+    }
+
+    /// 지정 CUDA 순번(`ordinal`) 디바이스의 Primary Context로 실행기를 구성한다(멀티 GPU PP 스테이지용).
+    pub fn new_on_device(
+        ordinal: i32,
+        registry: CubinRegistry,
+        arena: GenerationArena,
+    ) -> Result<Self, MuseExecError> {
         let driver = CudaDriver::load()?;
-        Self::from_driver(driver, registry, arena)
+        Self::from_driver_on_device(driver, ordinal, registry, arena)
     }
 
     /// 이미 로드된 [`CudaDriver`]로 실행기를 구성한다.
@@ -2702,11 +2711,27 @@ impl MuseGpuExecutor {
         registry: CubinRegistry,
         arena: GenerationArena,
     ) -> Result<Self, MuseExecError> {
+        Self::from_driver_on_device(driver, 0, registry, arena)
+    }
+
+    /// 이미 로드된 [`CudaDriver`]로 `ordinal` 디바이스 실행기를 구성한다.
+    pub fn from_driver_on_device(
+        driver: CudaDriver,
+        ordinal: i32,
+        registry: CubinRegistry,
+        arena: GenerationArena,
+    ) -> Result<Self, MuseExecError> {
         driver.init()?;
-        if driver.device_count()? == 0 {
+        let count = driver.device_count()?;
+        if count == 0 {
             return Err(MuseExecError::NoDevice);
         }
-        let device = driver.device(0)?;
+        if ordinal < 0 || ordinal as u32 >= count {
+            return Err(MuseExecError::InvalidConfig(format!(
+                "CUDA 디바이스 순번 {ordinal} 범위 초과(가용 {count}장)"
+            )));
+        }
+        let device = driver.device(ordinal)?;
         let context = driver.primary_ctx_retain(device)?;
         if let Err(err) = driver.ctx_set_current(context) {
             let _ = driver.primary_ctx_release(device);
@@ -2724,6 +2749,11 @@ impl MuseGpuExecutor {
     /// 내부 드라이버 참조.
     pub fn driver(&self) -> &CudaDriver {
         &self.driver
+    }
+
+    /// 실행기가 바인딩한 CUDA 디바이스 핸들.
+    pub fn device(&self) -> i32 {
+        self.device
     }
 
     /// 현 실행기가 보유한 Primary CUDA 컨텍스트 핸들.

@@ -8,6 +8,72 @@ use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_gpu_exec::{dev_alloc, kargs, KMod, Pend, Qwen4Exec};
 use crate::qwen4_weights::{GpuLinear, Qwen4Hc, Qwen4Mlp};
 
+/// 전역 층 번호를 유지하고 PLE와 임베딩은 첫 구간만 읽는다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4Stage {
+    pub(crate) layers: std::ops::Range<usize>,
+    pub(crate) load_embed: bool,
+    pub(crate) load_ple: bool,
+    pub(crate) load_head: bool,
+}
+
+impl Qwen4Stage {
+    pub const LAYERS: usize = crate::qwen4_gpu_exec::N_LAYERS;
+    pub const FULL_INTERVAL: usize = 4;
+    pub const PLE_LAYER: usize = 1;
+
+    pub(crate) fn all() -> Self {
+        Self { layers: 0..Self::LAYERS, load_embed: true, load_ple: true, load_head: true }
+    }
+
+    pub fn partition(plan: &crate::pp::PpPlan) -> Result<[Self; 2], String> {
+        if plan.n_layers != Self::LAYERS || plan.split >= Self::LAYERS || plan.split <= Self::PLE_LAYER {
+            return Err(format!("Qwen4 DS_PP_SPLIT={} 오류: PLE(층 1)는 첫 GPU에 있어야 하므로 2..=39 필요", plan.split));
+        }
+        Ok([0, 1].map(|i| Self {
+            layers: plan.stage_range(i),
+            load_embed: i == 0,
+            load_ple: i == 0,
+            load_head: i == 1,
+        }))
+    }
+
+    pub fn full_count(&self) -> usize {
+        self.layers.end / Self::FULL_INTERVAL - self.layers.start / Self::FULL_INTERVAL
+    }
+
+    /// 전역 번호를 실행기 내부 GDN 또는 FullAttn 풀의 0 기반 번호로 변환한다.
+    pub(crate) fn local_index(&self, global: usize) -> (bool, usize) {
+        let prior_full = global / Self::FULL_INTERVAL - self.layers.start / Self::FULL_INTERVAL;
+        if (global + 1) % Self::FULL_INTERVAL == 0 {
+            (true, prior_full)
+        } else {
+            (false, global - self.layers.start - prior_full)
+        }
+    }
+
+    pub(crate) fn layout(&self, slots: usize, ctx: usize, fp16: bool, near: usize) -> Result<crate::qwen4_slots::SlotLayout, String> {
+        let na = self.full_count();
+        let mut layout = crate::qwen4_slots::SlotLayout::new(slots, ctx, na, self.layers.len() - na, fp16)?;
+        layout.has_ple = self.load_ple;
+        layout.with_near(near)
+    }
+
+    pub(crate) fn includes(&self, name: &str) -> bool {
+        if name == "model.language_model.embed_tokens.weight" {
+            return self.load_embed;
+        }
+        if let Some(rest) = name.strip_prefix("model.language_model.layers.") {
+            return rest.split_once('.').is_some_and(|(index, suffix)| {
+                index.parse::<usize>().is_ok_and(|i| self.layers.contains(&i))
+                    && (self.load_ple || !suffix.starts_with("ple."))
+            });
+        }
+        // 최종 HC 믹서와 lm_head. 비전·MTP·부호는 별도 역할 필터에서 처리한다.
+        self.load_head
+    }
+}
+
 pub(crate) struct Fitq2Exec<'d> {
     k: KMod<'d>,
     /// `fitq2_prefill_sm86`: 디코드에서도 쓰는 융합 커널(GDN 게이트+H128+A8, H2).
@@ -574,5 +640,84 @@ mod tests {
         assert_eq!(std::mem::size_of::<Q4dArgs>(), 264);
         assert_eq!(std::mem::offset_of!(Q4dArgs, d), 40);
         assert_eq!(std::mem::offset_of!(Q4dDesc, unit), 48);
+    }
+}
+
+#[cfg(test)]
+mod pp_tests {
+    use super::Qwen4Stage;
+    use crate::pp::{PpPlan, auto_split};
+    use crate::qwen4_slots::{SlotBuf, SlotLayout};
+
+    fn plan(split: usize) -> PpPlan {
+        PpPlan { devices: [0, 1], split, n_layers: 40 }
+    }
+
+    #[test]
+    fn pp_auto_split_and_ple_boundary() {
+        for (v1, expected) in [(12, 28), (24, 20)] {
+            assert_eq!(auto_split(40, 24 << 30, v1 << 30, Qwen4Stage::FULL_INTERVAL), Ok(expected));
+        }
+        for split in [0, 1, 40] {
+            assert!(Qwen4Stage::partition(&plan(split)).unwrap_err().contains("PLE"));
+        }
+        let [a, b] = Qwen4Stage::partition(&plan(2)).unwrap();
+        assert!(a.layers.contains(&1) && a.load_ple && !b.load_ple);
+    }
+
+    #[test]
+    fn pp_slot_state_and_far_partition_exactly_even_off_alignment() {
+        for split in 2..40 {
+            let [a, b] = Qwen4Stage::partition(&plan(split)).unwrap();
+            for (ctx, near, fp16) in [(1024, 1024, false), (131072, 65536, false), (32768, 32768, true)] {
+                let full = Qwen4Stage::all().layout(1, ctx, fp16, near).unwrap();
+                let left = a.layout(1, ctx, fp16, near).unwrap();
+                let right = b.layout(1, ctx, fp16, near).unwrap();
+                assert_eq!((left.ng + right.ng, left.na + right.na), (30, 10));
+                assert_eq!(left.far_alloc_bytes() + right.far_alloc_bytes(), full.far_alloc_bytes());
+                assert_eq!(right.bytes(SlotBuf::PleHist), 0);
+                for buf in SlotBuf::ALL {
+                    // 위치 델타는 GPU마다 한 개씩 필요하다.
+                    if buf == SlotBuf::RopeDelta { continue; }
+                    assert_eq!(left.alloc_bytes(buf) + right.alloc_bytes(buf), full.alloc_bytes(buf));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pp_indices_are_dense_from_zero_and_match_legacy_layer_order() {
+        let check = |stage: Qwen4Stage| {
+            let (mut gdn, mut attn) = (0, 0);
+            for l in stage.layers.clone() {
+                let (full, idx) = stage.local_index(l);
+                assert_eq!(full, l % 4 == 3);
+                let counter = if full { &mut attn } else { &mut gdn };
+                assert_eq!(idx, *counter);
+                *counter += 1;
+            }
+            assert_eq!(attn, stage.full_count());
+            assert_eq!(gdn + attn, stage.layers.len());
+        };
+        check(Qwen4Stage::all());
+        for split in 2..40 {
+            for stage in Qwen4Stage::partition(&plan(split)).unwrap() {
+                check(stage);
+            }
+        }
+    }
+
+    #[test]
+    fn layer_start_zero_keeps_legacy_single_gpu_layout() {
+        for slots in 1..=4 {
+            let legacy = SlotLayout::new(slots, 131072, 10, 30, false).unwrap().with_near(65536).unwrap();
+            let current = Qwen4Stage::all().layout(slots, 131072, false, 65536).unwrap();
+            assert_eq!(current, legacy);
+            for buf in SlotBuf::ALL {
+                for i in 0..slots {
+                    assert_eq!(current.range(buf, i), legacy.range(buf, i));
+                }
+            }
+        }
     }
 }

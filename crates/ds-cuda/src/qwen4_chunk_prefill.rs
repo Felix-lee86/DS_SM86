@@ -261,8 +261,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         };
         let f = |n: usize| n * 4 * m;
         let stride = (ex.cfg.max_ctx / 4 + 1).next_multiple_of(8);
-        let meta_n = 2 + m.div_ceil(QSA_QB) + 2 + m.div_ceil(PLE_SUB) + 2;
-        let inbuf = a(2 * m * D * 4 + meta_n * 4)?;
+        let meta_n = 2 + m.div_ceil(QSA_QB)
+            + if ex.w.stage.load_ple { 2 + m.div_ceil(PLE_SUB) + 2 } else { 0 };
+        let input_rows = if ex.w.stage.load_embed { 2 * m * D * 4 } else { 0 };
+        let in_bytes = input_rows + meta_n * 4;
+        let inbuf = a(in_bytes)?;
         let wl_cap = (8 * m).div_ceil(PF_TB) + NEXP;
         // 수명이 겹치지 않는 버퍼 상호 배타 별칭 (M=4096 스크래치 -656 MiB 절감 → 512K에서도 M=4096 기본 수용!):
         // - qc = [qkv|cvb] (256M@4K): HC 때는 xn/xr, FullAttn 때는 qrot, MoE 때는 y_dn으로 재사용
@@ -279,8 +282,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let b = CBufs {
             inbuf,
             emb_in: inbuf,
-            ple_in: inbuf + (m * D * 4) as u64,
-            meta: inbuf + (2 * m * D * 4) as u64,
+            ple_in: if ex.w.stage.load_ple { inbuf + (m * D * 4) as u64 } else { 0 },
+            meta: inbuf + input_rows as u64,
             res: a(f(WIDE))?,
             xn: qc,
             xr: qc + f(WIDE) as u64,
@@ -350,7 +353,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             hc_inv: a(f(4))?,
             mrope: a(m * 12)?,
         };
-        let in_bytes = 2 * m * D * 4 + meta_n * 4;
         let mut pinned = Vec::new();
         let mut pin_ev = Vec::new();
         for _ in 0..3 {
@@ -885,7 +887,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let nch = m.div_ceil(64);
         let ms = self.m;
         let aq_bytes = 32 * nch * 64 * 64 * 4;
-        if self.wy.get() && l >= self.wy_from.get() && ms >= 64 && aq_bytes + 32 * ms * 4 <= 4096 * 4 * ms {
+        if self.wy.get() && ex.w.layers[l].index >= self.wy_from.get() && ms >= 64 && aq_bytes + 32 * ms * 4 <= 4096 * 4 * ms {
             // Ũ/W → qkv 버퍼(conv·링 커밋 후 죽음, [32][ms][128] × 2), Aqkᵀ·g → gated 버퍼(게이트 전까지 비어 있음).
             let (ut, wt) = (b.qkv, b.qkv + (32 * ms * 128 * 4) as u64);
             let (aq, gl, msi) = (b.gated, b.gated + aq_bytes as u64, ms as i32);
@@ -1259,21 +1261,19 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     fn enqueue_chunk(&self, pos0: usize, m: usize) -> Result<(), String> {
         let ex = self.ex;
         let b = &self.b;
-        {
+        if ex.w.stage.load_embed {
             let (emb, res) = (b.emb_in, b.res);
             let mut p = kargs![emb, res];
             unsafe { ex.lay.launch("qwen4_embed_init_m_f32", [32, m as u32, 1], 256, 0, &ex.stream, &mut p)? };
         }
         let mut pend: Option<Pend> = None;
         for (l, ly) in ex.w.layers.iter().enumerate() {
-            if l == 1 {
+            if ex.w.ple.as_ref().is_some_and(|p| p.layer == ly.index) {
                 if let Some(p) = pend.take() {
                     if p.osign != 0 {
                         return Err("층 1 직전 대기 블록은 회전 기저가 아니어야 한다".into());
                     }
-                    let (res, blk, inj) = (b.res, p.blk, p.inj);
-                    let mut a = kargs![res, blk, inj];
-                    unsafe { ex.lay.launch("qwen4_hc_combine_f32", [32, m as u32, 1], 256, 0, &ex.stream, &mut a)? };
+                    ex.combine_rows(b.res, p.blk, p.inj, m)?;
                 }
                 self.ple(m)?;
             }
@@ -1282,7 +1282,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 Qwen4Mixer::Full(a) => a.q_proj.sign_in,
             };
             let tap = if self.taps_on.get() {
-                match TAP_LAYERS.iter().position(|&t| t + 1 == l) {
+                match TAP_LAYERS.iter().position(|&t| t + 1 == ly.index) {
                     Some(k) => b.taps + (k * D * 4) as u64,
                     None => 0,
                 }
@@ -1318,7 +1318,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     // ───────────────────────────── 호스트 입력 ─────────────────────────────
 
     /// 동기 업로드(디버그·단발 경로): 링 슬롯을 채우고 H2D까지 직접 수행한다.
-    fn upload(&self, tokens: &[u32], pos0: usize, m: usize) -> Result<(), String> {
+    fn upload(&self, tokens: &[u32], pos0: usize, m: usize, images: Option<&std::collections::HashMap<usize, Vec<f32>>>) -> Result<(), String> {
         let ring = self.pin_ring.get();
         self.pin_ring.set((ring + 1) % 3);
         if self.pin_used[ring].get() {
@@ -1327,7 +1327,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let t0 = Instant::now();
         {
             let mut ps = self.pinned.borrow_mut();
-            fill_inputs(ps[ring].as_mut_slice(), self.m, self.host_threads, &self.ex.w.host, &self.ex.ple_hash, self.ex.ple_rows_per_shard, tokens, pos0, m)?;
+            let buf = ps[ring].as_mut_slice();
+            if self.ex.w.stage.load_embed {
+                fill_inputs_inner(buf, self.m, self.host_threads, &self.ex.w.host, self.ex.ple_hash()?,
+                    self.ex.ple_rows_per_shard, tokens, images, pos0, m)?;
+            } else {
+                fill_positions(buf, pos0, m);
+            }
         }
         self.host_s.set(self.host_s.get() + t0.elapsed().as_secs_f64());
         self.h2d_ring(ring, m)
@@ -1336,12 +1342,14 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     /// 링 슬롯 `ring`의 채워진 입력(실제 `m`행)을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
     /// `m < cap_m`이면 emb·ple 각 `m`행 + meta만 3분할 복사한다([`chunk_h2d_segments`], 커널 오프셋 불변).
     fn h2d_ring(&self, ring: usize, m: usize) -> Result<(), String> {
-        let meta_n = 2 + self.m.div_ceil(QSA_QB) + 2 + self.m.div_ceil(PLE_SUB) + 2;
-        let bytes = 2 * self.m * D * 4 + meta_n * 4;
         let ps = self.pinned.borrow();
-        let host = &ps[ring].as_slice()[..bytes];
-        for (off, len) in chunk_h2d_segments(self.m, m, D, bytes) {
-            self.ex.drv.memcpy_h2d_async_at(self.b.inbuf + off as u64, &host[off..off + len], &self.ex.stream).map_err(s)?;
+        let host = ps[ring].as_slice();
+        if self.ex.w.stage.load_embed {
+            for (off, len) in chunk_h2d_segments(self.m, m, D, host.len()) {
+                self.ex.drv.memcpy_h2d_async_at(self.b.inbuf + off as u64, &host[off..off + len], &self.ex.stream).map_err(s)?;
+            }
+        } else {
+            self.ex.drv.memcpy_h2d_async_at(self.b.meta, host, &self.ex.stream).map_err(s)?;
         }
         self.pin_ev[ring].record(&self.ex.stream).map_err(s)?;
         self.pin_used[ring].set(true);
@@ -1361,7 +1369,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
 
     /// 디버그: 청크 하나를 `(layer, stage)` 직후까지만 실행한다(호출 전 `ex.reset()` 필요). 중간 버퍼는 `read_buf`로 읽는다.
     pub fn debug_stop(&self, tokens: &[u32], pos0: usize, m: usize, layer: usize, stage: u32) -> Result<(), String> {
-        self.upload(tokens, pos0, m)?;
+        self.upload(tokens, pos0, m, None)?;
         self.stop.set(Some((layer, stage)));
         let r = self.enqueue_chunk(pos0, m);
         self.stop.set(None);
@@ -1419,6 +1427,65 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.prefill_from(tokens, 0, dr, want_logits, true)
     }
 
+    fn upload_mrope(&self, positions: &[[i32; 3]]) -> Result<(), String> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(positions.as_ptr().cast::<u8>(), std::mem::size_of_val(positions))
+        };
+        self.ex.drv.memcpy_h2d_async_at(self.b.mrope, bytes, &self.ex.stream).map_err(s)
+    }
+
+    /// PP에서는 짧은 프롬프트도 같은 청크 경로를 쓴다. 각 GPU에 위치를 올리고 HC만 전달한다.
+    pub fn prefill_pp(
+        &self, dst: &Self, bridge: &mut crate::pp::PpBridge<'d>, ctx0: crate::driver::CUcontext,
+        tokens: &[u32], want_logits: bool,
+        mm: Option<(&std::collections::HashMap<usize, Vec<f32>>, &[[i32; 3]], i32)>,
+    ) -> Result<PrefillOut, String> {
+        let len = tokens.len();
+        if len == 0 || len > self.ex.cfg.max_ctx.min(dst.ex.cfg.max_ctx) || self.m != dst.m
+            || mm.is_some_and(|(_, pos, _)| pos.len() != len) {
+            return Err(format!("Qwen4 PP 프리필 범위 오류: {len}"));
+        }
+        let t0 = Instant::now();
+        self.ex.check_pp_pair(dst.ex)?;
+        let mut last = 0;
+        for pos in (0..len).step_by(self.m) {
+            let m = self.m.min(len - pos);
+            last = m;
+            self.ex.drv.ctx_set_current(ctx0).map_err(s)?;
+            if pos == 0 {
+                self.ex.reset()?;
+            }
+            self.upload(tokens, pos, m, mm.map(|x| x.0))?;
+            self.enqueue_pp_chunk(pos, m, mm.map(|x| x.1))?;
+            let b = &self.b;
+            self.ex.combine_rows(b.res, b.blk_moe, b.inj_m, m)?;
+            if let Some((_, _, delta)) = mm.filter(|_| pos + m == len) {
+                self.ex.set_mrope_delta(delta)?;
+            }
+            self.ex.pp_transfer(dst.ex, bridge, b.res, dst.b.res, m)?;
+            if pos == 0 {
+                dst.ex.reset()?;
+            }
+            dst.upload(tokens, pos, m, None)?;
+            dst.enqueue_pp_chunk(pos, m, mm.map(|x| x.1))?;
+            if pos + m < len {
+                // Peer 복사는 송신 스트림을 쓰므로 다음 전송 전 수신 버퍼 사용 완료를 보장한다.
+                dst.ex.synchronize()?;
+            }
+        }
+        dst.final_row(last, want_logits, t0, len.div_ceil(self.m), mm.map(|x| x.2))
+    }
+
+    fn enqueue_pp_chunk(&self, pos: usize, m: usize, positions: Option<&[[i32; 3]]>) -> Result<(), String> {
+        if let Some(rows) = positions {
+            self.upload_mrope(&rows[pos..pos + m])?;
+        }
+        self.mrope_on.set(positions.is_some());
+        let result = self.enqueue_chunk(pos, m);
+        self.mrope_on.set(false);
+        result
+    }
+
     /// 멀티모달(비전) 청크 프리필: `img_embeds`에 등록된 위치의 토큰 임베딩을 ViT 출력(`2048` f32)으로 교체하고
     /// 3D 인터리브 M-RoPE(`mrope_pos`)로 프리필한 뒤, 디코드용 `rope_delta`를 설정한다.
     pub fn prefill_mm(
@@ -1460,7 +1527,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                         self.m,
                         self.host_threads,
                         &ex.w.host,
-                        &ex.ple_hash,
+                        ex.ple_hash()?,
                         ex.ple_rows_per_shard,
                         tokens,
                         img_embeds,
@@ -1469,13 +1536,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     )?;
                 }
                 self.h2d_ring(ring, m)?;
-                let mrope_slice = &mrope_pos[pos0..pos0 + m];
-                let mrope_bytes = unsafe {
-                    std::slice::from_raw_parts(mrope_slice.as_ptr().cast::<u8>(), mrope_slice.len() * 12)
-                };
-                ex.drv
-                    .memcpy_h2d_async_at(self.b.mrope, mrope_bytes, &ex.stream)
-                    .map_err(s)?;
+                self.upload_mrope(&mrope_pos[pos0..pos0 + m])?;
                 let need_taps = dr.is_some() && pos0 + m > drafter_from;
                 self.taps_on.set(need_taps && self.b.taps != 0);
                 self.enqueue_chunk(pos0, m)?;
@@ -1497,22 +1558,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         })();
         self.mrope_on.set(false);
         run_res?;
-        let b = &self.b;
-        let last = m_last - 1;
-        ex.head_last_row(
-            b.res + (last * WIDE * 4) as u64,
-            b.blk_moe + (last * D * 4) as u64,
-            b.inj_m + (last * 16) as u64,
-        )?;
-        ex.set_mrope_delta(mrope_delta)?;
-        let next = *ex.read_verify_tokens(1)?.last().ok_or("빈 검증 토큰")?;
-        let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
-        Ok(PrefillOut {
-            next,
-            last_logits,
-            seconds: t0.elapsed().as_secs_f64(),
-            windows: nch,
-        })
+        self.final_row(m_last, want_logits, t0, nch, Some(mrope_delta))
     }
 
     /// C4 스케줄러용 bounded 프리필 1스텝(Basalt #4753): 슬롯 `slot`을 활성화하고 `tokens[start_pos..end]`만 처리한다
@@ -1588,7 +1634,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 })
                 .collect()
         };
-        let (host, ph, shards, cap_m, threads) = (&ex.w.host, &ex.ple_hash, ex.ple_rows_per_shard, self.m, self.host_threads);
+        let (host, ph, shards, cap_m, threads) = (&ex.w.host, ex.ple_hash()?, ex.ple_rows_per_shard, self.m, self.host_threads);
         let (tx_ready, rx_ready) = std::sync::mpsc::channel::<Result<(), String>>();
         let (tx_free, rx_free) = std::sync::mpsc::channel::<()>();
         let (m_last, host_secs) = std::thread::scope(|sc| -> Result<(usize, f64), String> {
@@ -1656,6 +1702,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             ex.synchronize()?;
             return Ok(PrefillOut { next: 0, last_logits: Vec::new(), seconds: t0.elapsed().as_secs_f64(), windows: nch });
         }
+        self.final_row(m_last, want_logits, t0, nch, None)
+    }
+
+    fn final_row(&self, m_last: usize, want_logits: bool, t0: Instant, nch: usize, delta: Option<i32>) -> Result<PrefillOut, String> {
+        let ex = self.ex;
         let b = &self.b;
         let last = m_last - 1;
         ex.head_last_row(
@@ -1663,6 +1714,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             b.blk_moe + (last * D * 4) as u64,
             b.inj_m + (last * 16) as u64,
         )?;
+        if let Some(delta) = delta {
+            ex.set_mrope_delta(delta)?;
+        }
         let next = *ex.read_verify_tokens(1)?.last().ok_or("빈 검증 토큰")?;
         let last_logits = if want_logits { ex.read_verify_logits(1)?[..VOCAB].to_vec() } else { Vec::new() };
         Ok(PrefillOut { next, last_logits, seconds: t0.elapsed().as_secs_f64(), windows: nch })
@@ -1809,21 +1863,40 @@ fn fill_inputs_inner(
             None => Ok(()),
         }
     })?;
+    fill_positions(meta_bytes, pos0, m);
+    let ple_base = 2 + cap_m.div_ceil(QSA_QB) + 1;
+    for sb in 0..m.div_ceil(PLE_SUB) {
+        let off = (ple_base + sb) * 4;
+        meta_bytes[off..off + 4].copy_from_slice(&((pos0 + sb * PLE_SUB) as i32).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// 두 번째 구간은 임베딩과 PLE 없이 이 위치 메타만 업로드한다.
+fn fill_positions(meta_bytes: &mut [u8], pos0: usize, m: usize) {
     let mut put = |i: usize, v: usize| meta_bytes[4 * i..4 * i + 4].copy_from_slice(&(v as i32).to_le_bytes());
     put(0, pos0);
     for sb in 0..m.div_ceil(QSA_QB) {
         put(1 + sb, pos0 + sb * QSA_QB);
     }
-    let ple_base = 2 + cap_m.div_ceil(QSA_QB) + 1;
-    for sb in 0..m.div_ceil(PLE_SUB) {
-        put(ple_base + sb, pos0 + sb * PLE_SUB);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pp_stage1_positions_cover_short_tail_and_each_qsa_subblock() {
+        for (pos0, m) in [(0, 1usize), (4096, 4096), (8192, QSA_QB + 1)] {
+            let mut buf = vec![0; (2 + m.div_ceil(QSA_QB)) * 4];
+            fill_positions(&mut buf, pos0, m);
+            let get = |i: usize| i32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+            assert_eq!(get(0), pos0);
+            for sb in 0..m.div_ceil(QSA_QB) {
+                assert_eq!(get(1 + sb), pos0 + sb * QSA_QB);
+            }
+        }
+    }
 
     #[test]
     fn tier_frac_matches_kernel_centres() {

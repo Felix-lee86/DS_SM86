@@ -70,6 +70,8 @@ pub struct SlotLayout {
     pub na: usize,
     /// GDN 층 수(Qwen4 = 30).
     pub ng: usize,
+    /// 두 번째 PP 구간은 PLE 히스토리를 갖지 않는다.
+    pub(crate) has_ple: bool,
     pub kv_fp16: bool,
     /// VRAM 상주 KV 토큰 수(`≤ slot_ctx`). 나머지 `slot_ctx − near_cap`은 Far Pinned RAM.
     pub near_cap: usize,
@@ -92,7 +94,7 @@ impl SlotLayout {
         if slot_ctx == 0 {
             return Err("슬롯 컨텍스트는 1 이상이어야 한다".into());
         }
-        Ok(Self { n_slots, slot_ctx, na, ng, kv_fp16, near_cap: slot_ctx })
+        Ok(Self { n_slots, slot_ctx, na, ng, has_ple: true, kv_fp16, near_cap: slot_ctx })
     }
 
     /// VRAM Near 상한을 `near_cap`으로 줄인다(나머지는 Far). Far는 INT8 KV + QSA 활성(`near_cap > 2051`)에서만 허용.
@@ -220,7 +222,7 @@ impl SlotLayout {
         match b {
             SlotBuf::GdnS => ng * 32 * 16384 * 4,
             SlotBuf::GdnRing => ng * GDN_RING_SLOTS * WIDE * 4,
-            SlotBuf::PleHist => PLE_HIST_SLOTS * WIDE * 4,
+            SlotBuf::PleHist => usize::from(self.has_ple) * PLE_HIST_SLOTS * WIDE * 4,
             SlotBuf::Kq | SlotBuf::Vq => na * self.near_cap * KV_TOK_BYTES * kvb,
             SlotBuf::Ks | SlotBuf::Vs => na * self.near_cap * KV_SCALE_BYTES,
             SlotBuf::RopeDelta => SLOT_ROPE_BYTES,

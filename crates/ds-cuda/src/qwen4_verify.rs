@@ -142,9 +142,11 @@ impl<'d> VerifyState<'d> {
         drv: &'d crate::driver::CudaDriver,
         keep: &mut Vec<DeviceBuf<'d>>,
         n_gdn: usize,
+        has_input: bool,
     ) -> Result<Self, String> {
         let mut a = |bytes: usize| dev_alloc(drv, keep, bytes);
         let f = |n: usize| n * 4 * MM;
+        let input_bytes = if has_input { INBUF8_BYTES } else { 16 };
         let b = Bufs8 {
             res: a(f(WIDE))?,
             xn: a(f(WIDE))?,
@@ -183,26 +185,26 @@ impl<'d> VerifyState<'d> {
             sh_h: a(f(512))?,
             y_sh: a(f(D))?,
             blk_moe: a(f(D))?,
-            emb_rot: a(f(PLE_DIM))?,
-            key_rot: a(f(WIDE))?,
-            val_rot: a(f(D))?,
-            ple_gated: a(f(WIDE))?,
+            emb_rot: if has_input { a(f(PLE_DIM))? } else { 0 },
+            key_rot: if has_input { a(f(WIDE))? } else { 0 },
+            val_rot: if has_input { a(f(D))? } else { 0 },
+            ple_gated: if has_input { a(f(WIDE))? } else { 0 },
             hfin: a(f(D))?,
             hrot: a(f(D))?,
             logits: a(f(VOCAB))?,
             part_val: a(f(256))?,
             part_idx: a(f(256))?,
             next_tok: a(f(1))?,
-            inbuf: a(INBUF8_BYTES)?,
+            inbuf: a(input_bytes)?,
             taps: a(f(TAP_STRIDE))?,
-            gdn_cache: a(n_gdn * MM * 32 * GDN_CACHE_ROW * 4)?,
+            gdn_cache: if n_gdn > 0 { a(n_gdn * MM * 32 * GDN_CACHE_ROW * 4)? } else { 0 },
             p8_part: a(8 * MM * 256 * 4)?,
             kg_vh: a(MM * 4)?,
         };
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
         for _ in 0..PIN_RING {
-            pinned.push(drv.mem_host_alloc(INBUF8_BYTES).map_err(|e| e.to_string())?);
+            pinned.push(drv.mem_host_alloc(input_bytes).map_err(|e| e.to_string())?);
             pin_events.push(drv.event_create(0).map_err(|e| e.to_string())?);
         }
         Ok(Self {
@@ -464,6 +466,10 @@ impl<'d> Qwen4Exec<'d> {
         self.stream.wait_event(&self.ev_join).map_err(s)
     }
 
+    fn verify_meta(&self) -> u64 {
+        self.v8.b.inbuf + if self.w.stage.load_embed { OFF8_META } else { 0 }
+    }
+
     fn gdn_m(&self, l: usize, g: &Qwen4Gdn, m: usize) -> Result<u64, String> {
         let v = &self.v8.b;
         let gi = self.gdn_index[l].ok_or("GDN 인덱스")?;
@@ -490,7 +496,7 @@ impl<'d> Qwen4Exec<'d> {
         let st_base = if batch { self.slot_base } else { self.sp() };
         let ring = st_base.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
         let sst = st_base.gdn_s + (gi * 32 * 16384 * 4) as u64;
-        let meta = v.inbuf + OFF8_META;
+        let meta = self.verify_meta();
         let cache = v.gdn_cache + (gi * MM * 32 * GDN_CACHE_ROW * 4) as u64;
         // FullAttn 전용 스크래치(attn_rot=q_out, attn_out=z_out)를 GDN 층에서 무경합 재사용(추가 VRAM 0 B).
         let (q_tmp, z_tmp, so_buf, grot) = (v.attn_rot, v.attn_out, v.gated, v.gated_rot);
@@ -568,7 +574,7 @@ impl<'d> Qwen4Exec<'d> {
             self.stream.wait_event(&self.ev_join).map_err(s)?;
         }
         let (qr, qo, kr, vr, qn, kn, meta) =
-            (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, v.inbuf + OFF8_META);
+            (v.qrot, a.q_proj.out_signs, v.kraw, v.vraw, a.q_norm.ptr, a.k_norm.ptr, self.verify_meta());
         let (qb, gb) = (v.qbuf, v.gbuf);
         let kvm = if self.cfg.kv_fp16 { 1i32 } else { 0i32 };
         let near = self.slots.near_cap as i32;
@@ -755,7 +761,7 @@ impl<'d> Qwen4Exec<'d> {
             return Ok(());
         }
         let (nk, nq, nc, cw, hist, meta, gs) =
-            (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, self.sp().ple_hist, v.inbuf + OFF8_META, v.ple_gated);
+            (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, self.sp().ple_hist, self.verify_meta(), v.ple_gated);
         for mode in [1i32, 2i32] {
             let mut a = kargs![res, kr, vr, ko, vo, nk, nq, nc, cw, hist, meta, gs, mode];
             unsafe { self.lay.launch("qwen4_ple_fused_f32", [1, m as u32, 1], 1024, 0, &self.stream, &mut a)? };
@@ -765,8 +771,7 @@ impl<'d> Qwen4Exec<'d> {
 
     fn head_m(&self, pend: Option<Pend>, m: usize) -> Result<(), String> {
         let v = &self.v8.b;
-        let fm = &self.w.final_mixer;
-        let lm = &self.w.lm_head;
+        let (fm, lm) = self.w.output()?;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, zero, xn, xr) = (v.res, fm.hc_norm.ptr, 0u64, v.xn, v.xr);
         let mut p = kargs![res, pb, pi, po, hcn, zero, xn, xr];
@@ -847,14 +852,14 @@ impl<'d> Qwen4Exec<'d> {
     /// 검증창 한 번(토큰 M개)의 전 과정을 스트림에 쌓는다(이거·캡처 공통).
     pub(crate) fn enqueue_m(&self, m: usize, stop: Option<(usize, u32)>) -> Result<(), String> {
         let v = &self.v8.b;
-        {
+        if self.w.stage.load_embed {
             let (emb, res) = (v.inbuf, v.res);
             let mut p = kargs![emb, res];
             unsafe { self.lay.launch("qwen4_embed_init_m_f32", [32, m as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
         let mut pend: Option<Pend> = None;
         for (l, ly) in self.w.layers.iter().enumerate() {
-            if l == 1 {
+            if self.w.ple.as_ref().is_some_and(|p| p.layer == ly.index) {
                 if let Some(p) = pend.take() {
                     // 대기 중인 블록 출력을 잔차에 즉시 반영(PLE가 잔차를 읽는다): 역회전 → combine
                     let (blk, inj) = if p.osign != 0 {
@@ -863,9 +868,7 @@ impl<'d> Qwen4Exec<'d> {
                     } else {
                         (p.blk, p.inj)
                     };
-                    let res = v.res;
-                    let mut a = kargs![res, blk, inj];
-                    unsafe { self.lay.launch("qwen4_hc_combine_f32", [32, m as u32, 1], 256, 0, &self.stream, &mut a)? };
+                    self.combine_rows(v.res, blk, inj, m)?;
                 }
                 self.ple_m(m)?;
             }
@@ -873,7 +876,7 @@ impl<'d> Qwen4Exec<'d> {
                 Qwen4Mixer::Gdn(g) => g.in_proj_qkv.sign_in,
                 Qwen4Mixer::Full(a) => a.q_proj.sign_in,
             };
-            self.hc_mix_m(&ly.attn_hc, pend.take(), v.inj_a, rot_sign, self.v8.tap_ptr(l), m)?;
+            self.hc_mix_m(&ly.attn_hc, pend.take(), v.inj_a, rot_sign, self.v8.tap_ptr(ly.index), m)?;
             if stop == Some((l, 1)) {
                 return Ok(());
             }
@@ -903,6 +906,9 @@ impl<'d> Qwen4Exec<'d> {
         if let Some(fq) = &self.fq2 {
             fq.clear_blk_cache();
         }
+        if !self.w.stage.load_head {
+            return self.combine_rows(v.res, v.blk_moe, v.inj_m, m);
+        }
         self.head_m(pend, m)
     }
 
@@ -927,14 +933,16 @@ impl<'d> Qwen4Exec<'d> {
             let mut ps = vs.pinned.borrow_mut();
             let buf = ps[ring].as_mut_slice();
             // 임베딩 1 + PLE 16행/토큰을 고정 풀로 병렬 조회(콜드 PLE 메이저 폴트를 큐 깊이만큼 겹침, 값은 직렬과 비트 동일).
-            self.fill_host_rows(tokens, pos, m, buf, OFF8_PLE as usize)?;
-            if m < MM {
-                buf[m * D * 4..MM * D * 4].fill(0);
-                let po0 = OFF8_PLE as usize + m * PLE_DIM * 4;
-                let po1 = OFF8_PLE as usize + MM * PLE_DIM * 4;
-                buf[po0..po1].fill(0);
+            if self.w.stage.load_embed {
+                self.fill_host_rows(tokens, pos, m, buf, OFF8_PLE as usize)?;
+                if m < MM {
+                    buf[m * D * 4..MM * D * 4].fill(0);
+                    let po0 = OFF8_PLE as usize + m * PLE_DIM * 4;
+                    let po1 = OFF8_PLE as usize + MM * PLE_DIM * 4;
+                    buf[po0..po1].fill(0);
+                }
             }
-            let mo = OFF8_META as usize;
+            let mo = if self.w.stage.load_embed { OFF8_META as usize } else { 0 };
             buf[mo..mo + 4].copy_from_slice(&(pos as i32).to_le_bytes());
             buf[mo + 4..mo + 8].copy_from_slice(&(m as i32).to_le_bytes());
             buf[mo + 8..mo + 12].copy_from_slice(&(m as i32).to_le_bytes()); // 기본 수락 길이 = m
@@ -942,7 +950,7 @@ impl<'d> Qwen4Exec<'d> {
         self.host_prep_s.set(self.host_prep_s.get() + t0.elapsed().as_secs_f64());
         let ps = vs.pinned.borrow();
         self.drv
-            .memcpy_h2d_async_at(vs.b.inbuf, &ps[ring].as_slice()[..INBUF8_BYTES], &self.stream)
+            .memcpy_h2d_async_at(vs.b.inbuf, ps[ring].as_slice(), &self.stream)
             .map_err(s)?;
         vs.pin_events[ring].record(&self.stream).map_err(s)?;
         vs.pin_used[ring].set(true);
@@ -1008,6 +1016,25 @@ impl<'d> Qwen4Exec<'d> {
         Ok((ids, i32::from_le_bytes([nu[0], nu[1], nu[2], nu[3]])))
     }
 
+    /// PP는 단일 GPU FITQ2 AR과 같은 in-place GDN 커밋을 캡처 없이 양쪽에서 실행한다.
+    pub fn step_pp(&self, dst: &Self, bridge: &mut crate::pp::PpBridge<'d>, tokens: &[u32], pos: usize) -> Result<(), String> {
+        self.check_pp_pair(dst)?;
+        self.ar_v8.set(true);
+        self.upload_inputs_m(tokens, pos, 1)?;
+        self.enqueue_ar_commit()?;
+        self.pp_transfer(dst, bridge, self.v8.b.res, dst.v8.b.res, 1)?;
+        dst.ar_v8.set(true);
+        dst.upload_inputs_m(tokens, pos, 1)?;
+        dst.enqueue_ar_commit()
+    }
+
+    fn enqueue_ar_commit(&self) -> Result<(), String> {
+        self.v8.ar_commit.set(true);
+        let result = self.enqueue_m(1, None);
+        self.v8.ar_commit.set(false);
+        result
+    }
+
     /// AR M=1(FITQ1·FITQ2 공통): 검증창(M=8)과 동일한 커널·누적 순서로 단일 토큰을 실행하고 GDN 상태를 전진시킨다.
     pub(crate) fn step_verify_ar_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
         self.upload_inputs_m(tokens, pos, 1)?;
@@ -1016,10 +1043,7 @@ impl<'d> Qwen4Exec<'d> {
             self.stream.begin_capture(StreamCaptureMode::ThreadLocal).map_err(s)?;
             // AR은 토큰을 항상 수락하므로 GDN rec가 S를 제자리 전진시킨다(H5: replay(k=1)와 비트 동일, 60 MiB 재읽기 제거).
             let r = if self.fq2.is_some() {
-                self.v8.ar_commit.set(true);
-                let result = self.enqueue_m(1, None);
-                self.v8.ar_commit.set(false);
-                result
+                self.enqueue_ar_commit()
             } else {
                 self.enqueue_m(1, None).and_then(|()| self.commit_window_all())
             };
@@ -1091,7 +1115,7 @@ impl<'d> Qwen4Exec<'d> {
     /// 방금 실행한 창의 **전체 m행**을 수락한 것으로 GDN 상태를 전진시킨다(메타 수락 길이 = m 기본값 사용, H2D·동기화 없음).
     pub fn commit_window_all(&self) -> Result<(), String> {
         let vs = &self.v8;
-        let (sa, cache, meta, ng) = (self.sp().gdn_s, vs.b.gdn_cache, vs.b.inbuf + OFF8_META, vs.n_gdn as u32);
+        let (sa, cache, meta, ng) = (self.sp().gdn_s, vs.b.gdn_cache, self.verify_meta(), vs.n_gdn as u32);
         let mut p = kargs![sa, cache, meta];
         unsafe { self.lay.launch("qwen4_gdn_replay_f32", [32, ng, 1], 256, 0, &self.stream, &mut p) }
     }

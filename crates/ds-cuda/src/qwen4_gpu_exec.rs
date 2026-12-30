@@ -291,7 +291,7 @@ pub struct Qwen4Exec<'d> {
     pub(crate) res_cur: Cell<usize>,
     pub(crate) alpha: Cell<f32>,
     pub(crate) graph: RefCell<Option<CudaGraphExec<'d>>>,
-    pub(crate) ple_hash: PleHash,
+    pub(crate) ple_hash: Option<PleHash>,
     pub(crate) ple_rows_per_shard: usize,
     pub(crate) gdn_index: Vec<Option<usize>>,
     pub(crate) attn_index: Vec<Option<usize>>,
@@ -427,49 +427,57 @@ impl<'d> Qwen4Exec<'d> {
         n_slots: usize,
         near_cap: usize,
     ) -> Result<Self, String> {
+        if w.stage.layers.len() != N_LAYERS && n_slots != 1 {
+            return Err("Qwen4 PP는 단일 슬롯 전용이다".into());
+        }
         let stream = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let side = drv.stream_create(CU_STREAM_NON_BLOCKING).map_err(|e| e.to_string())?;
         let ev_fork = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
         let ev_join = drv.event_create(CU_EVENT_DISABLE_TIMING).map_err(|e| e.to_string())?;
         let fit = KMod::load(drv, QWEN4_CUBIN_STEM)?;
         let lay = KMod::load(drv, QWEN4_LAYERS_STEM)?;
-        let ple = w.ple.as_ref().ok_or("PLE 가중치가 없다")?;
-        if ple.layer != 1 {
-            return Err(format!("PLE 층이 1이 아니다: {}", ple.layer));
-        }
-        let shard0 = format!("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.shard_0.weight", ple.layer);
-        let rows = w.host.tables.get(&shard0).ok_or("PLE shard_0 호스트 테이블이 없다")?.rows;
-        let ple_hash = PleHash {
-            eos: 248044,
-            ngram: 3,
-            heads_per_ngram: 8,
-            multipliers: ple.layer_multipliers.clone(),
-            offsets: ple.ngram_heads_offsets.clone(),
-            vocab_sizes: ple.ngram_heads_vocab_sizes.clone(),
+        let (ple_hash, rows) = if w.stage.load_ple {
+            let ple = w.ple.as_ref().ok_or("PLE 가중치가 없다")?;
+            if ple.layer != 1 {
+                return Err(format!("PLE 층이 1이 아니다: {}", ple.layer));
+            }
+            let shard0 = format!("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.shard_0.weight", ple.layer);
+            let rows = w.host.tables.get(&shard0).ok_or("PLE shard_0 호스트 테이블이 없다")?.rows;
+            let ple_hash = PleHash {
+                eos: 248044,
+                ngram: 3,
+                heads_per_ngram: 8,
+                multipliers: ple.layer_multipliers.clone(),
+                offsets: ple.ngram_heads_offsets.clone(),
+                vocab_sizes: ple.ngram_heads_vocab_sizes.clone(),
+            };
+            (Some(ple_hash), rows)
+        } else {
+            (None, 0)
         };
 
         let mut keep: Vec<DeviceBuf<'d>> = Vec::new();
         let mut a = |bytes: usize| dev_alloc(drv, &mut keep, bytes);
         let f = |n: usize| n * 4;
-        let mut gdn_index = vec![None; N_LAYERS];
-        let mut attn_index = vec![None; N_LAYERS];
-        let (mut ng, mut na) = (0usize, 0usize);
-        for (i, l) in w.layers.iter().enumerate() {
-            match l.mixer {
-                Qwen4Mixer::Gdn(_) => {
-                    gdn_index[i] = Some(ng);
-                    ng += 1;
-                }
-                Qwen4Mixer::Full(_) => {
-                    attn_index[i] = Some(na);
-                    na += 1;
-                }
+        if w.layers.len() != w.stage.layers.len() || w.stage.layers.end > N_LAYERS
+            || (w.fitq_version == 1 && w.layers.len() != N_LAYERS) {
+            return Err(format!("Qwen4 층 범위 불일치: {:?}", w.stage.layers));
+        }
+        let slots = w.stage.layout(n_slots, cfg.max_ctx, cfg.kv_fp16, near_cap)?;
+        let ng = slots.ng;
+        let mut gdn_index = vec![None; w.layers.len()];
+        let mut attn_index = vec![None; w.layers.len()];
+        for (i, layer) in w.layers.iter().enumerate() {
+            let (full, local) = w.stage.local_index(w.stage.layers.start + i);
+            if layer.index != w.stage.layers.start + i || full != matches!(layer.mixer, Qwen4Mixer::Full(_)) {
+                return Err(format!("Qwen4 층 {} GDN/FullAttn 순서 불일치", layer.index));
+            }
+            if full {
+                attn_index[i] = Some(local);
+            } else {
+                gdn_index[i] = Some(local);
             }
         }
-        if w.layers.len() != N_LAYERS {
-            return Err(format!("층 수 {} != {N_LAYERS}", w.layers.len()));
-        }
-        let slots = SlotLayout::new(n_slots, cfg.max_ctx, na, ng, cfg.kv_fp16)?.with_near(near_cap)?;
         let far = match slots.far_alloc_bytes() {
             0 => None,
             n => Some(
@@ -513,19 +521,22 @@ impl<'d> Qwen4Exec<'d> {
             sh_h: a(f(512))?,
             y_sh: a(f(D))?,
             blk_moe: a(f(D))?,
-            emb_rot: a(f(PLE_DIM))?,
-            key_rot: a(f(WIDE))?,
-            val_rot: a(f(D))?,
+            emb_rot: if slots.has_ple { a(f(PLE_DIM))? } else { 0 },
+            key_rot: if slots.has_ple { a(f(WIDE))? } else { 0 },
+            val_rot: if slots.has_ple { a(f(D))? } else { 0 },
             hfin: a(f(D))?,
             hrot: a(f(D))?,
             logits: a(f(VOCAB))?,
             part_val: a(f(256))?,
             part_idx: a(f(256))?,
             next_tok: a(16)?,
-            inbuf: a(INBUF_BYTES)?,
+            inbuf: if slots.has_ple { a(INBUF_BYTES)? } else { 0 },
             dump: a(f(DUMP_SLOTS * WIDE))?,
         };
-        let mut sa = |buf: SlotBuf| dev_alloc(drv, &mut keep, slots.alloc_bytes(buf));
+        let mut sa = |buf: SlotBuf| match slots.alloc_bytes(buf) {
+            0 => Ok(0),
+            bytes => dev_alloc(drv, &mut keep, bytes),
+        };
         let mut slot_base = SlotPtrs {
             gdn_s: sa(SlotBuf::GdnS)?,
             gdn_ring: sa(SlotBuf::GdnRing)?,
@@ -538,8 +549,8 @@ impl<'d> Qwen4Exec<'d> {
             idxk: 0,
             blkk: 0,
         };
-        let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng)?;
-        let qsa = if slots.qsa() {
+        let v8 = crate::qwen4_verify::VerifyState::new(drv, &mut keep, ng, slots.has_ple)?;
+        let qsa = if slots.na > 0 && slots.qsa() {
             let k = KMod::load(drv, crate::qwen4_qsa::QWEN4_QSA_STEM)?;
             let q = crate::qwen4_qsa::QsaState::new(drv, &mut keep, k, &slots)?;
             (slot_base.idxk, slot_base.blkk) = (q.idxk, q.blkk);
@@ -551,7 +562,7 @@ impl<'d> Qwen4Exec<'d> {
         let smp = crate::qwen4_sampling::SamplingScratch::new(drv, &mut keep, VOCAB)?;
         let mut pinned = Vec::new();
         let mut pin_events = Vec::new();
-        for _ in 0..PIN_RING {
+        for _ in 0..if slots.has_ple { PIN_RING } else { 0 } {
             pinned.push(drv.mem_host_alloc(INBUF_BYTES).map_err(|e| e.to_string())?);
             pin_events.push(drv.event_create(0).map_err(|e| e.to_string())?);
         }
@@ -591,7 +602,9 @@ impl<'d> Qwen4Exec<'d> {
             smp,
             qsa,
             host_prep_s: Cell::new(0.0),
-            host_pool: crate::host_pool::HostPool::new(crate::host_pool::decode_queue_depth() - 1),
+            host_pool: crate::host_pool::HostPool::new(if w.stage.load_embed {
+                crate::host_pool::decode_queue_depth() - 1
+            } else { 0 }),
             slots,
             slot_base,
             sp: Cell::new(slot_base),
@@ -609,6 +622,9 @@ impl<'d> Qwen4Exec<'d> {
 
     /// O(1) GPU Prefix 스냅샷 슬롯 1개를 VRAM에 할당한다(약 76 MiB, 드래프터 포함 시 116 MiB).
     pub fn alloc_prefix_buf(&self, dr: Option<&crate::qwen4_dflash::Qwen4Drafter<'_, 'd>>) -> Result<PrefixStateBuf<'d>, String> {
+        if self.w.stage.layers.len() != N_LAYERS {
+            return Err("Qwen4 PP는 Prefix 캐시를 지원하지 않는다".into());
+        }
         let ng = self.gdn_index.iter().flatten().count();
         let sz_s = ng * 32 * 16384 * 4;
         let sz_r = ng * GDN_RING_SLOTS * WIDE * 4;
@@ -669,7 +685,7 @@ impl<'d> Qwen4Exec<'d> {
         let ng = self.gdn_index.iter().flatten().count();
         zero_fill(self.drv, &self.stream, sp.gdn_s, ng * 32 * 16384 * 4)?;
         zero_fill(self.drv, &self.stream, sp.gdn_ring, ng * GDN_RING_SLOTS * WIDE * 4)?;
-        zero_fill(self.drv, &self.stream, sp.ple_hist, PLE_HIST_SLOTS * WIDE * 4)?;
+        zero_fill(self.drv, &self.stream, sp.ple_hist, self.slots.bytes(SlotBuf::PleHist))?;
         zero_fill(self.drv, &self.stream, b.counter, 16)?;
         zero_fill(self.drv, &self.stream, sp.rope_delta, 16)?;
         if let Some(fq) = &self.fq2 {
@@ -863,6 +879,10 @@ impl<'d> Qwen4Exec<'d> {
 
     // ───────────────────────────── 호스트 입력 ─────────────────────────────
 
+    pub(crate) fn ple_hash(&self) -> Result<&PleHash, String> {
+        self.ple_hash.as_ref().ok_or_else(|| "Qwen4 두 번째 PP 구간은 토큰 입력을 받지 않는다".into())
+    }
+
     /// 위치 `pos`(= `tokens.len()-1` 또는 임의 위치)의 임베딩 행·PLE n-gram 임베딩을 0-alloc으로 채운다.
     #[inline]
     pub(crate) fn token_inputs_into(
@@ -872,7 +892,7 @@ impl<'d> Qwen4Exec<'d> {
         emb_dst: &mut [f32; D],
         ple_dst: &mut [f32; PLE_DIM],
     ) -> Result<(), String> {
-        token_inputs_into(&self.w.host, &self.ple_hash, self.ple_rows_per_shard, tokens, pos, emb_dst, ple_dst)
+        token_inputs_into(&self.w.host, self.ple_hash()?, self.ple_rows_per_shard, tokens, pos, emb_dst, ple_dst)
     }
 
     /// 토큰 `tokens[pos..pos+m]`의 임베딩·PLE n-gram 입력을 고정 풀로 **행 단위 병렬** 조회해 `buf`에 LE f32로 쓴다.
@@ -893,6 +913,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         let host = &self.w.host;
         let rps = self.ple_rows_per_shard;
+        let ph = self.ple_hash()?;
         if m > 8 || m * D * 4 > ple_off || ple_off > buf.len().saturating_sub(m * PLE_DIM * 4) {
             return Err("호스트 입력 버퍼 범위 오류".into());
         }
@@ -901,7 +922,7 @@ impl<'d> Qwen4Exec<'d> {
         for i in 0..m {
             rows.push((Row::Emb(tokens[pos + i] as usize), i * D * 4, D));
             let mut col = 0usize;
-            for r in qwen4_ple_rows(&self.ple_hash, tokens, pos + i) {
+            for r in qwen4_ple_rows(ph, tokens, pos + i) {
                 let (shard, lo) = (r / rps, r % rps);
                 let d = host.ple_shard_cols(shard).ok_or_else(|| format!("PLE 호스트 샤드 shard_{shard} 없음"))?;
                 if d > D || d > PLE_DIM - col {
@@ -946,6 +967,9 @@ impl<'d> Qwen4Exec<'d> {
 
     /// 토큰 1개의 입력을 핀드 버퍼(링)에 쓰고 디바이스 `inbuf`로 비동기 복사한다.
     fn upload_inputs(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
+        if self.w.stage.layers.len() != N_LAYERS {
+            return Err("Qwen4 PP는 step_pp 경로 전용이다".into());
+        }
         let ring = self.pin_ring.get();
         self.pin_ring.set((ring + 1) % PIN_RING);
         if self.pin_used[ring].get() {
@@ -1047,9 +1071,12 @@ impl<'d> Qwen4Exec<'d> {
     }
 
     fn combine(&self, blk: u64, inj: u64) -> Result<(), String> {
-        let res = self.resp();
+        self.combine_rows(self.resp(), blk, inj, 1)
+    }
+
+    pub(crate) fn combine_rows(&self, res: u64, blk: u64, inj: u64, m: usize) -> Result<(), String> {
         let mut p = kargs![res, blk, inj];
-        unsafe { self.lay.launch("qwen4_hc_combine_f32", [32, 1, 1], 256, 0, &self.stream, &mut p) }
+        unsafe { self.lay.launch("qwen4_hc_combine_f32", [32, m as u32, 1], 256, 0, &self.stream, &mut p) }
     }
 
     /// 대기 중인 블록 출력을 잔차에 즉시 반영한다(회전 기저 출력이면 역회전 후).
@@ -1060,6 +1087,25 @@ impl<'d> Qwen4Exec<'d> {
         } else {
             self.combine(p.blk, p.inj)
         }
+    }
+
+    pub(crate) fn check_pp_pair(&self, dst: &Self) -> Result<(), String> {
+        let (first, second) = (&self.w.stage, &dst.w.stage);
+        if !first.load_embed || first.load_head || second.load_embed || !second.load_head
+            || first.layers.end != second.layers.start || self.cfg.max_ctx != dst.cfg.max_ctx {
+            return Err("Qwen4 PP 송수신 구간 또는 컨텍스트 불일치".into());
+        }
+        Ok(())
+    }
+
+    /// 마지막 MoE의 지연 합산을 끝낸 HC 잔차만 전송한다. 반환 시 수신 컨텍스트가 활성이다.
+    pub(crate) fn pp_transfer(&self, dst: &Self, bridge: &mut crate::pp::PpBridge<'d>, src_res: u64, dst_res: u64, m: usize) -> Result<(), String> {
+        use crate::pp::PpSide;
+        bridge.copy(
+            PpSide { driver: self.drv, stream: &self.stream }, src_res,
+            PpSide { driver: dst.drv, stream: &dst.stream }, dst_res,
+            m * WIDE * size_of::<f32>(),
+        ).map_err(|e| format!("Qwen4 PP 잔차 전송 실패: {e}"))
     }
 
     fn dump_res(&self, slot: usize) -> Result<(), String> {
@@ -1227,8 +1273,7 @@ impl<'d> Qwen4Exec<'d> {
 
     fn head(&self, pend: Option<Pend>) -> Result<(), String> {
         let b = &self.b;
-        let fm = &self.w.final_mixer;
-        let lm = &self.w.lm_head;
+        let (fm, lm) = self.w.output()?;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, zero, xn, xr, inj) = (self.resp(), fm.hc_norm.ptr, 0u64, b.xn, b.xr, b.inj_a);
         let mut p = kargs![res, pb, pi, po, hcn, zero, zero, xn, xr, inj];
@@ -1274,7 +1319,7 @@ impl<'d> Qwen4Exec<'d> {
         }
         let mut pend: Option<Pend> = None;
         for (l, ly) in self.w.layers.iter().enumerate() {
-            if l == 1 {
+            if self.w.ple.as_ref().is_some_and(|p| p.layer == ly.index) {
                 if let Some(p) = pend.take() {
                     self.apply_pending(p)?;
                 }
@@ -1384,6 +1429,9 @@ impl<'d> Qwen4Exec<'d> {
     /// 기본은 검증창(M=8)과 같은 커널·누적 순서의 M=1 경로라 AR 출력이 Spec(검증창 argmax)과 비트 동일하다.
     /// FITQ1의 전용 M=1 GEMV 경로는 누적 순서가 달라 근소차 토큰에서 argmax가 갈린다(`DS_QWEN4_AR_VERIFY=0`으로만 사용).
     pub fn step_graph(&self, tokens: &[u32], pos: usize) -> Result<(), String> {
+        if self.w.stage.layers.len() != N_LAYERS {
+            return Err("Qwen4 PP는 CUDA Graph 대신 step_pp를 사용한다".into());
+        }
         let via_verify = self.fq2.is_some() || ar_verify_default();
         self.ar_v8.set(via_verify);
         if via_verify {
@@ -1450,6 +1498,13 @@ impl<'d> Qwen4Exec<'d> {
 
     pub fn synchronize(&self) -> Result<(), String> {
         self.sync()
+    }
+
+    /// PP 종료 시 오류로 합류하지 못한 공유 전문가 보조 스트림도 비운다.
+    pub fn synchronize_for_drop(&self) -> Result<(), String> {
+        let main = self.sync();
+        let side = self.side.synchronize().map_err(|e| e.to_string());
+        main.and(side)
     }
 
     /// 프롬프트를 소비하고 `n_gen`개를 탐욕 생성한다. `use_graph`로 이거/그래프를 고른다.

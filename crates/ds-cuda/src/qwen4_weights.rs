@@ -15,7 +15,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::sync::Arc;
-use ds_core::fitq2_pack::{detect_fitq_format, FitqFormatVersion, Fitq2Storage, Fitq2Pack};
+use ds_core::fitq2_pack::{detect_fitq_format, FitqFormatVersion, Fitq2Storage, Fitq2Pack, Fitq2Manifest, Fitq2TensorMeta};
 use crate::fitq2_weights::{Fitq2GpuArena, Fitq2HostTables, Fitq2HostTable};
 
 use serde_json::Value;
@@ -23,6 +23,7 @@ use serde_json::Value;
 use crate::driver::{CudaDriver, DeviceBuf, CU_STREAM_NON_BLOCKING};
 use crate::qwen4_fitq_ref::{decode_int8row_row, FitqFileRef, FitqTier};
 use crate::qwen4_forward_ref::KoGate;
+pub use crate::qwen4_fitq2::Qwen4Stage;
 
 /// 라우티드 전문가 수(층당).
 pub const QWEN4_NUM_EXPERTS: usize = 256;
@@ -775,6 +776,29 @@ impl Registry {
 
 // ───────────────────────────── 로더 본체 ─────────────────────────────
 
+impl Qwen4Stage {
+    fn resident_filter<'a>(&'a self, mf: &'a Fitq2Manifest) -> impl Fn(&str, &Fitq2TensorMeta) -> bool + 'a {
+        // 비전/MTP의 부호도 role=signs이므로 본체가 참조하는 부호만 선택한다.
+        let mut signs = HashSet::new();
+        for (_, t) in mf
+            .tensors
+            .iter()
+            .filter(|(name, t)| self.includes(name) && !matches!(t.role.as_str(), "vision" | "mtp"))
+        {
+            if let Fitq2Storage::Packed { sign_in: Some(s), .. } | Fitq2Storage::Plain8 { sign_in: Some(s), .. } =
+                &t.storage
+            {
+                signs.insert(s.as_str());
+            }
+        }
+        move |name: &str, t: &Fitq2TensorMeta| match t.role.as_str() {
+            "signs" => signs.contains(name),
+            "table" | "table_const" | "embedding" | "vision" | "mtp" => false,
+            _ => self.includes(name),
+        }
+    }
+}
+
 /// Qwen4 VRAM 상주 가중치 묶음. 필드 소유권 = 디바이스 슬랩(드롭 시 VRAM 반납).
 pub struct Qwen4Weights<'d> {
     pub fitq_version: u8,
@@ -785,8 +809,8 @@ pub struct Qwen4Weights<'d> {
     pub tensors: HashMap<String, Qwen4Tensor>,
     pub layers: Vec<Qwen4Layer>,
     pub ple: Option<Qwen4Ple>,
-    pub final_mixer: Qwen4FinalMixer,
-    pub lm_head: GpuLinear,
+    pub(crate) stage: Qwen4Stage,
+    output: Option<(Qwen4FinalMixer, GpuLinear)>,
     pub ko_gate: Option<Qwen4KoGate<'d>>,
     pub host: Qwen4HostTables,
     pub stats: Qwen4LoadStats,
@@ -800,7 +824,8 @@ impl<'d> Qwen4Weights<'d> {
         let t0 = Instant::now();
         let dir = model_dir.as_ref();
         if detect_fitq_format(dir) == FitqFormatVersion::V2 {
-            return Self::load_v2(driver, dir, t0);
+            let pack = Arc::new(Fitq2Pack::open(dir).map_err(|e| e.to_string())?);
+            return Self::load_stage(driver, dir, pack, Qwen4Stage::all(), t0);
         }
         let fitq_path: PathBuf = dir.join("model.fitq");
         let fq = FitqFileRef::open(&fitq_path)?;
@@ -902,11 +927,11 @@ impl<'d> Qwen4Weights<'d> {
             name.strip_prefix("model.language_model.layers.")?.split_once(".ple.")?.0.parse().ok()
         }).unwrap_or(1);
         let host = Qwen4HostTables::new(Some(file), None, host_tables, ple_layer);
-        Self::assemble(driver, dir, t0, reg, stats, bufs, host, None, None, stream, |name| fq.read_exact_i64(name))
+        Self::assemble(driver, dir, t0, reg, stats, bufs, host, None, None, Qwen4Stage::all(), stream, |name| fq.read_exact_i64(name))
     }
 
-    fn load_v2(driver: &'d CudaDriver, dir: &Path, t0: Instant) -> Result<Self, String> {
-        let pack = Arc::new(Fitq2Pack::open(dir).map_err(|e| e.to_string())?);
+    /// 두 GPU가 한 팩의 매핑을 공유한다. 현재 GPU에 해당 구간만 적재한다.
+    pub fn load_stage(driver: &'d CudaDriver, dir: &Path, pack: Arc<Fitq2Pack>, stage: Qwen4Stage, t0: Instant) -> Result<Self, String> {
         let mf = pack.manifest();
         if mf.model_type() != Some("qwen4_moe")
             || mf.names.embedding != EMBED_NAME
@@ -917,7 +942,7 @@ impl<'d> Qwen4Weights<'d> {
         {
             return Err("Qwen4 FITQ2 이름 또는 A8 블록 계약 불일치".into());
         }
-        let h = Fitq2HostTables::from_pack(pack.clone(), |_, t| matches!(t.role.as_str(), "table" | "embedding"))?;
+        let h = Fitq2HostTables::from_pack(pack.clone(), |name, t| matches!(t.role.as_str(), "table" | "embedding") && stage.includes(name))?;
         let mut tables = HashMap::new();
         for name in mf.tensors.keys() {
             if let Some(t) = h.table(name) {
@@ -934,35 +959,18 @@ impl<'d> Qwen4Weights<'d> {
             }
         }
         let host = Qwen4HostTables::new(None, Some(h), tables, 1);
-        if host.ple_shards.len() != 128
+        if host.ple_shards.len() != 128 * usize::from(stage.load_ple)
             || host.ple_shards.iter().any(|t| t.d != 128)
-            || host.embed.as_ref().map(|t| (t.rows, t.d)) != Some((248320, 2048))
-            || host.tables.len() != 129
+            || host.embed.as_ref().map(|t| (t.rows, t.d)) != stage.load_embed.then_some((248320, 2048))
+            || host.tables.len() != host.ple_shards.len() + usize::from(stage.load_embed)
         {
             return Err("FITQ2 임베딩 또는 128개 PLE 샤드 불일치".into());
         }
-        // 비전/MTP의 부호도 role=signs이므로 본체가 참조하는 부호만 선택한다.
-        let mut signs = HashSet::new();
-        for t in mf
-            .tensors
-            .values()
-            .filter(|t| !matches!(t.role.as_str(), "vision" | "mtp"))
-        {
-            if let Fitq2Storage::Packed { sign_in: Some(s), .. } | Fitq2Storage::Plain8 { sign_in: Some(s), .. } =
-                &t.storage
-            {
-                signs.insert(s.as_str());
-            }
-        }
-        let resident = |name: &str, t: &ds_core::fitq2_pack::Fitq2TensorMeta| match t.role.as_str() {
-            "signs" => signs.contains(name),
-            "table" | "table_const" | "embedding" | "vision" | "mtp" => false,
-            _ => true,
-        };
+        let resident = stage.resident_filter(mf);
         if mf.tensors.values().filter(|t| t.role == "table_const").count() != 3 {
             return Err("FITQ2 PLE 상수 개수 불일치".into());
         }
-        let arena = Fitq2GpuArena::load_on_current_ctx(driver, &pack, resident)?;
+        let arena = Fitq2GpuArena::load_on_current_ctx(driver, &pack, &resident)?;
         let mut reg = Registry {
             map: HashMap::new(),
             claimed: HashSet::new(),
@@ -1010,6 +1018,7 @@ impl<'d> Qwen4Weights<'d> {
             };
             reg.map.insert(name.clone(), tensor);
         }
+        drop(resident);
         let stats = Qwen4LoadStats {
             resident_bytes: arena.total_vram_bytes(),
             spans: arena.slab_count(),
@@ -1031,6 +1040,7 @@ impl<'d> Qwen4Weights<'d> {
             host,
             Some(pack.clone()),
             Some(arena),
+            stage,
             stream,
             |name| {
                 if !matches!(pack.tensor(name).map(|t| &t.storage), Some(Fitq2Storage::Exact { dtype }) if dtype == "I64")
@@ -1052,7 +1062,7 @@ impl<'d> Qwen4Weights<'d> {
 
     fn assemble(driver: &'d CudaDriver, dir: &Path, t0: Instant, mut reg: Registry,
         mut stats: Qwen4LoadStats, bufs: Vec<DeviceBuf<'d>>, host: Qwen4HostTables,
-        fitq2_pack: Option<Arc<Fitq2Pack>>, arena: Option<Fitq2GpuArena<'d>>,
+        fitq2_pack: Option<Arc<Fitq2Pack>>, arena: Option<Fitq2GpuArena<'d>>, mut stage: Qwen4Stage,
         stream: crate::driver::CudaStream<'d>, read_i64: impl Fn(&str) -> Result<Vec<i64>, String>) -> Result<Self, String> {
         // 4) 층 구조 조립
         let lm = "model.language_model.layers.";
@@ -1064,10 +1074,15 @@ impl<'d> Qwen4Weights<'d> {
             .max()
             .map(|m| m + 1)
             .ok_or_else(|| "층 텐서가 없다".to_string())?;
-        let mut layers = Vec::with_capacity(n_layers);
+        if fitq2_pack.is_none() {
+            stage.layers.end = n_layers;
+        } else if n_layers != stage.layers.end {
+            return Err(format!("FITQ2 구간 {:?}의 마지막 층 누락", stage.layers));
+        }
+        let mut layers = Vec::with_capacity(stage.layers.len());
         let mut table_bytes: Vec<u8> = Vec::new();
         let mut ple = None;
-        for l in 0..n_layers {
+        for l in stage.layers.clone() {
             let p = format!("{lm}{l}");
             let attn_hc = reg.hc(&format!("{p}.attn_hyper_connection"))?;
             let mlp_hc = reg.hc(&format!("{p}.mlp_hyper_connection"))?;
@@ -1132,13 +1147,17 @@ impl<'d> Qwen4Weights<'d> {
             }
             layers.push(Qwen4Layer { index: l, attn_hc, mlp_hc, mixer, mlp });
         }
-        let fm = "model.language_model.hyper_connection_mixer";
-        let final_mixer = Qwen4FinalMixer {
-            hc_norm: reg.ex(format!("{fm}.hc_norm.weight"))?,
-            down: reg.ex(format!("{fm}.input_mix_weight_down.weight"))?,
-            up: reg.ex(format!("{fm}.input_mix_weight_up.weight"))?,
+        let output = if stage.load_head {
+            let fm = "model.language_model.hyper_connection_mixer";
+            let mixer = Qwen4FinalMixer {
+                hc_norm: reg.ex(format!("{fm}.hc_norm.weight"))?,
+                down: reg.ex(format!("{fm}.input_mix_weight_down.weight"))?,
+                up: reg.ex(format!("{fm}.input_mix_weight_up.weight"))?,
+            };
+            Some((mixer, reg.lin("lm_head.weight".to_string())?))
+        } else {
+            None
         };
-        let lm_head = reg.lin("lm_head.weight".to_string())?;
 
         // 5) 전문가 포인터 테이블 업로드 후 주소 확정
         let tables = if table_bytes.is_empty() {
@@ -1159,7 +1178,7 @@ impl<'d> Qwen4Weights<'d> {
 
         // 6) KO-Gate(선택)
         let ko_path = dir.join("ko_gate_rank1.bin");
-        let ko_gate = if ko_path.is_file() {
+        let ko_gate = if stage.load_head && ko_path.is_file() {
             let bytes = std::fs::read(&ko_path).map_err(|e| format!("KO-Gate 읽기 실패: {e}"))?;
             let ko = KoGate::parse(&bytes)?;
             let up = |data: &[f32]| -> Result<DeviceBuf<'d>, String> {
@@ -1187,13 +1206,13 @@ impl<'d> Qwen4Weights<'d> {
         unclaimed.sort();
         stats.unclaimed = unclaimed;
 
-        if fitq2_pack.is_some() && (!stats.unclaimed.is_empty() || n_layers != 40
+        if fitq2_pack.is_some() && (!stats.unclaimed.is_empty() || stage.load_ple != ple.is_some()
             || layers.iter().any(|l| {
                 let m = &l.mlp;
                 !m.gate_up.sign_in_shared || (m.gate_up.n, m.gate_up.k, m.down.n, m.down.k) != (1024, 2048, 2048, 512)
                     || m.shared_gate_proj.quant.is_none() || m.shared_up_proj.quant.is_none()
                     || m.shared_down_proj.quant.is_none()
-            }) || lm_head.n != 248320 || lm_head.k != 2048) {
+            }) || output.as_ref().is_some_and(|(_, lm)| (lm.n, lm.k) != (248320, 2048))) {
             return Err(format!("FITQ2 층/전문가/헤드 계약 불일치 또는 미귀속 {:?}", stats.unclaimed));
         }
         stats.host_table_bytes = host.total_bytes();
@@ -1206,12 +1225,17 @@ impl<'d> Qwen4Weights<'d> {
             tensors: reg.map,
             layers,
             ple,
-            final_mixer,
-            lm_head,
+            stage,
+            output,
             ko_gate,
             host,
             stats,
         })
+    }
+
+    /// 첫 PP 구간에는 최종 HC 믹서와 출력 투영이 없다.
+    pub fn output(&self) -> Result<(&Qwen4FinalMixer, &GpuLinear), String> {
+        self.output.as_ref().map(|(fm, lm)| (fm, lm)).ok_or_else(|| "Qwen4 첫 PP 구간에는 헤드가 없다".into())
     }
 
     /// 이름으로 선형 텐서를 찾는다(검증/벤치용).
@@ -1234,6 +1258,58 @@ impl<'d> Qwen4Weights<'d> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pp_weight_filter_has_one_owner_per_layer_and_endpoint() {
+        let plan = crate::pp::PpPlan { devices: [0, 1], split: 28, n_layers: 40 };
+        let stages = Qwen4Stage::partition(&plan).unwrap();
+        for i in 0..40 {
+            for suffix in ["mlp.experts.255.down", "attn_hyper_connection.hc_norm.weight"] {
+                let name = format!("model.language_model.layers.{i}.{suffix}");
+                assert!(Qwen4Stage::all().includes(&name));
+                assert_eq!(stages.each_ref().map(|s| s.includes(&name)), [i < 28, i >= 28]);
+            }
+        }
+        for name in [EMBED_NAME, "model.language_model.layers.1.ple.key_proj.weight",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight"] {
+            assert_eq!(stages.each_ref().map(|s| s.includes(name)), [true, false]);
+        }
+        for name in ["lm_head.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight"] {
+            assert_eq!(stages.each_ref().map(|s| s.includes(name)), [false, true]);
+        }
+    }
+
+    /// 실팩이 있으면 GPU 없이 슬랩·공유 부호·투영 바인딩까지 전수 검증한다.
+    #[test]
+    fn pp_pack_cpu_slab_bindings() -> Result<(), String> {
+        use crate::fitq2_weights::{plan_gpu_slabs, Fitq2ArenaIndex};
+        let Some(dir) = std::env::var_os("DS_QWEN4_PP_TEST_PACK") else { return Ok(()) };
+        let pack = Fitq2Pack::open(Path::new(&dir)).map_err(|e| e.to_string())?;
+        let mf = pack.manifest();
+        let stages = Qwen4Stage::partition(&crate::pp::PpPlan { devices: [0, 1], split: 28, n_layers: 40 })?;
+        let all = Qwen4Stage::all();
+        let full = all.resident_filter(mf);
+        let mut covered = HashSet::new();
+        for stage in stages {
+            let filter = stage.resident_filter(mf);
+            let plans = plan_gpu_slabs(&pack, &filter)?;
+            let bases: Vec<_> = (1..=plans.len() as u64).map(|i| i << 40).collect();
+            let index = Fitq2ArenaIndex::build(&pack, &plans, &bases)?;
+            let mut projections = 0;
+            for (name, t) in &mf.tensors {
+                if !filter(name, t) { continue; }
+                assert!(full(name, t));
+                assert!(covered.insert(name) || t.role == "signs", "중복 적재: {name}");
+                if matches!(t.storage, Fitq2Storage::Packed { .. } | Fitq2Storage::Plain8 { .. }) {
+                    index.proj_binding(name)?;
+                    projections += 1;
+                }
+            }
+            eprintln!("Qwen4 PP {:?} 투영 {projections}개, 슬랩 {} B", stage.layers, index.total_vram_bytes());
+        }
+        assert_eq!(covered.len(), mf.tensors.iter().filter(|(n, t)| full(n, t)).count());
+        Ok(())
+    }
 
     #[test]
     fn merge_spans_joins_small_gaps_only() {

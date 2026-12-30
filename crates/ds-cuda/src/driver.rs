@@ -243,6 +243,49 @@ type FnCuGraphInstantiateWithFlags =
 type FnCuGraphLaunch = unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult;
 type FnCuGraphDestroy = unsafe extern "C" fn(CUgraph) -> CUresult;
 type FnCuGraphExecDestroy = unsafe extern "C" fn(CUgraphExec) -> CUresult;
+type FnCuDeviceCanAccessPeer = unsafe extern "C" fn(*mut c_int, CUdevice, CUdevice) -> CUresult;
+type FnCuCtxEnablePeerAccess = unsafe extern "C" fn(CUcontext, c_uint) -> CUresult;
+type FnCuMemcpyPeerAsync = unsafe extern "C" fn(
+    CUdeviceptr,
+    CUcontext,
+    CUdeviceptr,
+    CUcontext,
+    usize,
+    CUstream,
+) -> CUresult;
+
+/// 선택 로드(멀티 GPU P2P) 심볼 목록. 하나라도 없으면 P2P 기능만 비활성(필수 아님).
+pub const OPTIONAL_PEER_SYMBOLS: [&str; 3] =
+    ["cuDeviceCanAccessPeer", "cuCtxEnablePeerAccess", "cuMemcpyPeerAsync"];
+/// `CUDA_ERROR_PEER_ACCESS_UNSUPPORTED`(P2P 미지원 토폴로지).
+pub const CUDA_ERROR_PEER_ACCESS_UNSUPPORTED: CUresult = 217;
+/// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED`(이미 활성 — 성공으로 취급).
+pub const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
+
+/// 멀티 GPU P2P 선택 심볼 묶음(3개 모두 있을 때만 `Some`).
+#[derive(Clone, Copy)]
+struct PeerSymbols {
+    can_access: FnCuDeviceCanAccessPeer,
+    enable: FnCuCtxEnablePeerAccess,
+    memcpy_async: FnCuMemcpyPeerAsync,
+}
+
+impl PeerSymbols {
+    fn load(library: &Library) -> Option<Self> {
+        // SAFETY: 심볼 시그니처는 CUDA Driver API 공개 헤더(cuda.h)와 동일하다.
+        unsafe {
+            Some(Self {
+                can_access: *library
+                    .get::<FnCuDeviceCanAccessPeer>(b"cuDeviceCanAccessPeer")
+                    .ok()?,
+                enable: *library
+                    .get::<FnCuCtxEnablePeerAccess>(b"cuCtxEnablePeerAccess")
+                    .ok()?,
+                memcpy_async: *library.get::<FnCuMemcpyPeerAsync>(b"cuMemcpyPeerAsync").ok()?,
+            })
+        }
+    }
+}
 
 struct DriverSymbols {
     cu_init: FnCuInit,
@@ -284,6 +327,8 @@ struct DriverSymbols {
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_destroy: FnCuGraphDestroy,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
+    /// 선택 P2P 심볼(부재 시 `None` → Pinned 경유 폴백).
+    peer: Option<PeerSymbols>,
 }
 
 macro_rules! load_symbol {
@@ -449,6 +494,7 @@ impl DriverSymbols {
                 "cuGraphExecDestroy",
                 FnCuGraphExecDestroy
             ),
+            peer: PeerSymbols::load(library),
         })
     }
 }
@@ -985,6 +1031,60 @@ impl CudaDriver {
         })
     }
 
+    /// P2P 선택 심볼(`cuDeviceCanAccessPeer`/`cuCtxEnablePeerAccess`/`cuMemcpyPeerAsync`) 로드 여부.
+    pub fn peer_symbols_available(&self) -> bool {
+        self.symbols.peer.is_some()
+    }
+
+    fn peer(&self, what: &str) -> CudaResult<PeerSymbols> {
+        self.symbols
+            .peer
+            .ok_or_else(|| CudaError::MissingSymbol(format!("{what}: P2P 선택 심볼 부재")))
+    }
+
+    /// `cuDeviceCanAccessPeer` — `device`가 `peer`의 메모리를 직접 접근할 수 있는지.
+    pub fn device_can_access_peer(&self, device: CUdevice, peer: CUdevice) -> CudaResult<bool> {
+        let sym = self.peer("cuDeviceCanAccessPeer")?;
+        let mut can: c_int = 0;
+        check("cuDeviceCanAccessPeer", unsafe { (sym.can_access)(&mut can, device, peer) })?;
+        Ok(can != 0)
+    }
+
+    /// `cuCtxEnablePeerAccess` — 현재 컨텍스트에서 `peer_ctx` 메모리 접근 활성화
+    /// (`ALREADY_ENABLED`는 성공으로 취급).
+    pub fn ctx_enable_peer_access(&self, peer_ctx: CUcontext) -> CudaResult<()> {
+        let sym = self.peer("cuCtxEnablePeerAccess")?;
+        match unsafe { (sym.enable)(peer_ctx, 0) } {
+            CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => Ok(()),
+            code => check("cuCtxEnablePeerAccess", code),
+        }
+    }
+
+    /// `cuMemcpyPeerAsync` — 서로 다른 컨텍스트(디바이스) 간 비동기 복사.
+    pub fn memcpy_peer_async(
+        &self,
+        dst: CUdeviceptr,
+        dst_ctx: CUcontext,
+        src: CUdeviceptr,
+        src_ctx: CUcontext,
+        bytes: usize,
+        stream: &CudaStream<'_>,
+    ) -> CudaResult<()> {
+        self.ensure_same_driver(stream.driver)?;
+        let sym = self.peer("cuMemcpyPeerAsync")?;
+        if dst == 0 || src == 0 {
+            return Err(CudaError::InvalidArgument(
+                "memcpy_peer_async 포인터가 0입니다".into(),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        check("cuMemcpyPeerAsync", unsafe {
+            (sym.memcpy_async)(dst, dst_ctx, src, src_ctx, bytes, stream.handle)
+        })
+    }
+
     /// `cuGraphLaunch` — 인스턴스화된 그래프를 스트림에 제출.
     pub fn graph_launch(
         &self,
@@ -1454,6 +1554,16 @@ mod tests {
         ] {
             assert!(REQUIRED_SYMBOLS.contains(&required), "누락: {required}");
         }
+    }
+
+    #[test]
+    fn optional_peer_symbols_are_not_required() {
+        // P2P 심볼은 선택 로드: 필수 목록(38개)에 섞이지 않아야 기존 단일 GPU 기동이 불변이다.
+        for sym in OPTIONAL_PEER_SYMBOLS {
+            assert!(!REQUIRED_SYMBOLS.contains(&sym), "선택 심볼이 필수 목록에 포함: {sym}");
+        }
+        assert_eq!(CUDA_ERROR_PEER_ACCESS_UNSUPPORTED, 217);
+        assert_eq!(CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED, 704);
     }
 
     #[test]

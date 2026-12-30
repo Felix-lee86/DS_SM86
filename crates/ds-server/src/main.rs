@@ -231,6 +231,8 @@ struct ServerInner {
     serving_ctx: Option<usize>,
     /// Muse 재산정 후의 Near 셀 수. 다중 슬롯에서는 슬롯별 상한을 우선한다.
     muse_near: Option<usize>,
+    /// Muse·Qwen4 2장 Pipeline Parallel 상태(`DS_PP_DEVICES` 미지정이면 `None`).
+    pp: Option<ds_models::engine::PpHealthInfo>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -316,6 +318,7 @@ impl AppState {
         let qwen4_info = engine.qwen4_runtime_info();
         let serving_ctx = engine.serving_context_cap();
         let muse_near = engine.muse_near_cells().map(|n| n as usize);
+        let pp = engine.pp_info();
         let engine = Arc::new(Mutex::new(engine));
         let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
         let scheduler = if let Some(layout) = muse_layout {
@@ -366,6 +369,7 @@ impl AppState {
                 qwen4_info,
                 serving_ctx,
                 muse_near,
+                pp,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(max_running)),
@@ -1207,10 +1211,25 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_used_bytes": gpu.as_ref().map(|g| g.used_bytes),
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
+        "pp": pp_health_json(state.inner.pp.as_ref()),
         "default_reasoning_effort": default_reasoning_effort().as_str(),
         "watchdog": watchdog::snapshot_json(),
     });
     (status, Json(body)).into_response()
+}
+
+/// `/health` `pp` 필드: 단일 GPU면 `null`, 2장 PP면 디바이스·분할점·전송 방식·스테이지별 VRAM.
+fn pp_health_json(pp: Option<&ds_models::engine::PpHealthInfo>) -> Value {
+    pp.map_or(Value::Null, |p| {
+        json!({
+            "devices": p.devices,
+            "split_layer": p.split_layer,
+            "transport": p.transport,
+            "stage0_vram_bytes": p.stage0_vram_bytes,
+            "stage1_vram_bytes": p.stage1_vram_bytes,
+            "near_cells": p.near_cells,
+        })
+    })
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
@@ -2490,6 +2509,11 @@ fn load_engine(
         .model_path
         .as_deref()
         .and_then(|raw| ds_models::models::resolve_fitq2_dir(Path::new(raw)));
+    let qwen4_pp = kind == ModelKind::Qwen4
+        && ds_cuda::parse_pp_devices(std::env::var("DS_PP_DEVICES").ok().as_deref())?.is_some();
+    if qwen4_pp && fitq2_target_dir.is_none() {
+        return Err("Qwen4 DS_PP_DEVICES 2장은 FITQ 2.0(fitq_manifest.json) 팩 전용입니다".into());
+    }
     let fitq_target_path = if fitq2_target_dir.is_some() {
         None
     } else {
@@ -2534,6 +2558,9 @@ fn load_engine(
                     );
                 }
                 Err(err) => {
+                    if qwen4_pp {
+                        return Err(format!("Qwen4 DS_PP_DEVICES 2장 적재 실패: {err}"));
+                    }
                     if require_gpu {
                         return Err(format!("--require-gpu: Qwen4 GPU 적재 실패: {err}"));
                     }
@@ -3206,6 +3233,52 @@ mod tests {
             assert_eq!(engine.serving_context_cap(), None);
             assert_eq!(base.clamp_to_cap(engine.serving_context_cap(), false, true).max_prompt_tokens, 32_768);
         }
+    }
+
+    #[tokio::test]
+    async fn health_pp_field_is_null_on_single_gpu_and_object_on_pp() {
+        // DS_PP_DEVICES 미지정(기본 1장): `pp: null`.
+        let state = test_state(ModelKind::Muse, false);
+        assert!(state.inner.pp.is_none());
+        let res = health(State(state)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(v["pp"].is_null(), "{v}");
+        // 2장 PP: 계약 필드 노출.
+        let info = ds_models::engine::PpHealthInfo {
+            devices: [0, 1],
+            split_layer: 36,
+            transport: "pinned",
+            stage0_vram_bytes: 20 << 30,
+            stage1_vram_bytes: 9 << 30,
+            near_cells: 32_768,
+        };
+        let pp = pp_health_json(Some(&info));
+        assert_eq!(pp["devices"], json!([0, 1]));
+        assert_eq!(pp["split_layer"], 36);
+        assert_eq!(pp["transport"], "pinned");
+        assert_eq!(pp["stage0_vram_bytes"], 20u64 << 30);
+        assert_eq!(pp["stage1_vram_bytes"], 9u64 << 30);
+        assert_eq!(pp["near_cells"], 32_768);
+    }
+
+    #[tokio::test]
+    async fn qwen4_health_reports_common_pp_fields() {
+        let mut state = test_state(ModelKind::Qwen4, false);
+        assert!(state.inner.pp.is_none());
+        let info = ds_models::engine::PpHealthInfo {
+            devices: [1, 0], split_layer: 28, transport: "peer",
+            stage0_vram_bytes: 15 << 30, stage1_vram_bytes: 8 << 30, near_cells: 65536,
+        };
+        Arc::get_mut(&mut state.inner).unwrap().pp = Some(info);
+        let res = health(State(state)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["pp"], json!({
+            "devices": [1, 0], "split_layer": 28, "transport": "peer",
+            "stage0_vram_bytes": 15u64 << 30, "stage1_vram_bytes": 8u64 << 30,
+            "near_cells": 65536
+        }));
     }
 
     #[tokio::test]
