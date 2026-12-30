@@ -24,6 +24,9 @@ pub struct EngineConfig {
     /// 최대 컨텍스트 길이(토큰).
     #[serde(default = "default_max_context")]
     pub max_context: usize,
+    /// 서버 프롬프트 상한. 미지정 시 적재한 모델의 컨텍스트를 사용한다.
+    #[serde(default)]
+    pub max_prompt_tokens: Option<usize>,
     /// VRAM 상주 KV 길이(토큰).
     #[serde(default = "default_kv_resident")]
     pub kv_resident: usize,
@@ -72,6 +75,7 @@ impl Default for EngineConfig {
             model_path: None,
             bind_addr: default_bind_addr(),
             max_context: default_max_context(),
+            max_prompt_tokens: None,
             kv_resident: default_kv_resident(),
             lego_kv_exact: true,
             lego_kv_approx: false,
@@ -100,6 +104,9 @@ impl EngineConfig {
             return Err(EngineError::InvalidConfig(
                 "allow_gpu1=true 거부: 보조 GPU(3060)는 0 B 격리".to_string(),
             ));
+        }
+        if self.max_prompt_tokens == Some(0) {
+            return Err(EngineError::InvalidConfig("max_prompt_tokens는 양수여야 합니다".into()));
         }
         if self.kv_resident > self.max_context {
             return Err(EngineError::InvalidConfig(format!(

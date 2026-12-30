@@ -176,6 +176,11 @@ fn nvfp4_weight_bytes(params: u64, group_size: u64) -> Result<u64> {
 
 /// Dense NVFP4 모델의 3090/Pinned RAM 예산을 산출한다.
 pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
+    plan_muse_with_rows(meta, cfg, ds_cuda::muse_scratch_rows())
+}
+
+/// 프리필 스크래치 행(`scratch_rows`)을 명시해 계획한다(12GB 자동 산정의 후보 비용 계산용).
+pub fn plan_muse_with_rows(meta: &MuseMeta, cfg: &RuntimeConfig, scratch_rows: u32) -> Result<MusePlan> {
     meta.validate()?;
 
     if cfg.max_context == 0 {
@@ -282,14 +287,14 @@ pub fn plan_muse(meta: &MuseMeta, cfg: &RuntimeConfig) -> Result<MusePlan> {
         "드래프터 링 바이트",
     )?;
     let window_scratch_bytes = checked_mul(
-        checked_mul(layers, u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows())), "WindowKvScratch")?,
+        checked_mul(layers, u64::from(meta.spec_verify_rows.max(scratch_rows)), "WindowKvScratch")?,
         kv_cell_bytes,
         "WindowKvScratch 바이트",
     )?;
 
     let workspace_bytes = workspace_bytes_for_rows(
         meta,
-        u64::from(meta.spec_verify_rows.max(ds_cuda::muse_scratch_rows())),
+        u64::from(meta.spec_verify_rows.max(scratch_rows)),
     );
 
     // Zero-Copy Pinned Far KV: GPU 커널이 DEVICEMAP Pinned RAM의 소수 선별 블록만

@@ -82,13 +82,11 @@ fn env_positive_usize(name: &str, default: usize) -> usize {
 }
 
 impl GuardConfig {
-    /// 엔진 런타임 컨텍스트 상한(`cap`, Hy41)을 단일 진실원천으로 프롬프트 가드·타임아웃에 전파한다.
-    /// 명시 env가 우선하되 프롬프트 상한은 cap을 넘지 못한다(가드 통과 후 엔진 InvalidConfig 불일치 제거).
-    fn from_env_with_cap(cap: Option<usize>) -> Self {
-        Self::from_env().clamp_to_cap(
+    fn from_env_with_cap(cap: Option<usize>, configured: Option<usize>, scale_timeout: bool) -> Self {
+        Self::from_env(configured).clamp_to_cap(
             cap,
-            std::env::var("DS_MAX_PROMPT_TOKENS").is_ok(),
-            std::env::var("DS_REQUEST_TIMEOUT_SECS").is_ok(),
+            configured.is_some() || std::env::var("DS_MAX_PROMPT_TOKENS").is_ok(),
+            !scale_timeout || std::env::var("DS_REQUEST_TIMEOUT_SECS").is_ok(),
         )
     }
 
@@ -106,10 +104,10 @@ impl GuardConfig {
         self
     }
 
-    fn from_env() -> Self {
+    fn from_env(configured: Option<usize>) -> Self {
         let max_queue_depth = env_positive_usize("DS_MAX_QUEUE_DEPTH", DEFAULT_MAX_QUEUE_DEPTH);
         let max_prompt_tokens =
-            env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS);
+            env_positive_usize("DS_MAX_PROMPT_TOKENS", configured.unwrap_or(DEFAULT_MAX_PROMPT_TOKENS));
         let timeout_secs = env_positive_usize(
             "DS_REQUEST_TIMEOUT_SECS",
             DEFAULT_REQUEST_TIMEOUT_SECS as usize,
@@ -229,8 +227,10 @@ struct ServerInner {
     vision_max_tokens: Option<usize>,
     /// Qwen4 GPU 런타임 정적 정보(미적재면 `None`).
     qwen4_info: Option<Qwen4RuntimeInfo>,
-    /// Hy41 GPU 런타임 컨텍스트 상한(미적재면 `None`).
-    hy41_ctx: Option<usize>,
+    /// 적재한 모델의 요청별 컨텍스트 상한(미적재면 `None`).
+    serving_ctx: Option<usize>,
+    /// Muse 재산정 후의 Near 셀 수. 다중 슬롯에서는 슬롯별 상한을 우선한다.
+    muse_near: Option<usize>,
     /// 워밍업 스모크 테스트 통과 전에는 false.
     ready: AtomicBool,
 }
@@ -314,7 +314,8 @@ impl AppState {
             && gpu_error.is_some();
         let vision_max_tokens = engine.vision_max_tokens();
         let qwen4_info = engine.qwen4_runtime_info();
-        let hy41_ctx = engine.hy41_context_cap();
+        let serving_ctx = engine.serving_context_cap();
+        let muse_near = engine.muse_near_cells().map(|n| n as usize);
         let engine = Arc::new(Mutex::new(engine));
         let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
         let scheduler = if let Some(layout) = muse_layout {
@@ -363,7 +364,8 @@ impl AppState {
                 degraded,
                 vision_max_tokens,
                 qwen4_info,
-                hy41_ctx,
+                serving_ctx,
+                muse_near,
                 ready: AtomicBool::new(false),
             }),
             infer_sem: Arc::new(Semaphore::new(max_running)),
@@ -384,12 +386,11 @@ impl AppState {
         &self.inner.model_id
     }
 
-    /// 서빙 컨텍스트 상한(헬스·`/v1/models` 공통): Hy41 런타임 cap → Qwen4 ctx → 설정값.
+    /// 헬스·모델 목록과 프롬프트 가드가 같은 런타임 상한을 사용한다.
     fn context_len(&self) -> usize {
-        self.inner
-            .hy41_ctx
-            .or_else(|| self.inner.muse_layout.map(|l| l.slot_ctx))
-            .unwrap_or_else(|| self.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(self.inner.cfg.max_context))
+        self.inner.muse_layout.map(|l| l.slot_ctx)
+            .or(self.inner.serving_ctx)
+            .unwrap_or(self.inner.cfg.max_context)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -1178,7 +1179,9 @@ async fn health(State(state): State<AppState>) -> Response {
         "max_running": state.inner.max_running,
         "slot_ctx": state.context_len(),
         "near_cap": (state.inner.model_kind == ModelKind::Muse).then(|| {
-            state.inner.muse_layout.map_or(state.inner.cfg.kv_resident, |l| l.near_cap)
+            state.inner.muse_layout.map(|l| l.near_cap)
+                .or(state.inner.muse_near)
+                .unwrap_or(state.inner.cfg.kv_resident)
         }),
         "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
@@ -2495,15 +2498,6 @@ fn load_engine(
             .and_then(|raw| resolve_fitq_file_path(Path::new(raw), "model.fitq"))
     };
     let tokenizer = load_tokenizer(cfg, tokenizer_override)?;
-    if kind == ModelKind::Muse {
-        if let Some(msg) = far_prefill_warning(
-            cfg.kv_resident,
-            env_positive_usize("DS_MAX_PROMPT_TOKENS", DEFAULT_MAX_PROMPT_TOKENS),
-            std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
-        ) {
-            eprintln!("{msg}");
-        }
-    }
     let pack = PackHeader {
         magic: *b"FITQFILE",
         format_version: 1,
@@ -2798,8 +2792,14 @@ const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--m
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)
   Hy41은 require-gpu가 기본이며 DS_HY41_ALLOW_CPU_SIM=1일 때만 cpu_sim 폴백을 허용";
 
-#[tokio::main]
-async fn main() {
+fn auto_enable_muse_spec(kind: ModelKind, drafter: Option<&str>, explicit: bool, pp: Option<&str>) -> bool {
+    kind == ModelKind::Muse
+        && !explicit
+        && drafter.is_some_and(|path| !path.trim().is_empty())
+        && !pp.is_some_and(|devices| devices.contains(','))
+}
+
+fn main() {
     // C4-P26-1: GPU 워커·스케줄러 스레드 패닉 → 카운터 기록 후 exit(2)(HTTP 스레드 패닉은 격리 유지).
     watchdog::install_worker_panic_hook();
     let cli = match parse_cli_args(std::env::args().skip(1)) {
@@ -2848,13 +2848,27 @@ async fn main() {
     } else {
         preview_cfg
     };
-    let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
     let drafter_override = cli
         .drafter_path
         .as_deref()
         .map(str::to_string)
         .or_else(|| std::env::var("DS_DRAFTER_PATH").ok())
         .map(|p| ds_core::paths::expand_tilde(&p));
+    // CUDA 적재와 디코드가 같은 토글을 읽도록 런타임 스레드 생성 전에 한 번만 적용한다.
+    if auto_enable_muse_spec(
+        kind,
+        drafter_override.as_deref(),
+        std::env::var_os("DS_SPEC_DECODE").is_some(),
+        std::env::var("DS_PP_DEVICES").ok().as_deref(),
+    ) {
+        std::env::set_var("DS_SPEC_DECODE", "1");
+    }
+    serve(cfg, kind, cli, drafter_override);
+}
+
+#[tokio::main]
+async fn serve(cfg: EngineConfig, kind: ModelKind, cli: CliArgs, drafter_override: Option<String>) {
+    let lego_on = cfg.lego_kv_exact || cfg.lego_kv_approx;
     let tokenizer_override = cli
         .tokenizer_path
         .as_deref()
@@ -2874,8 +2888,18 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // 컨텍스트 상한 단일 진실원천: 엔진 런타임 cap(Hy41) → 프롬프트 가드·타임아웃·/v1/models·헬스.
-    let guards = GuardConfig::from_env_with_cap(engine.hy41_context_cap().or_else(|| engine.muse_slot_layout().map(|l| l.slot_ctx)));
+    // 기존 Hy41·Muse 다중 슬롯에만 프리필 시간 보정을 적용한다.
+    let scale_timeout = engine.hy41_context_cap().is_some() || engine.muse_slot_layout().is_some();
+    let guards = GuardConfig::from_env_with_cap(engine.serving_context_cap(), cfg.max_prompt_tokens, scale_timeout);
+    if kind == ModelKind::Muse {
+        if let Some(msg) = far_prefill_warning(
+            engine.muse_near_cells().map_or(cfg.kv_resident, |n| n as usize),
+            guards.max_prompt_tokens,
+            std::env::var("DS_FA2_SPARSE_TOPK").ok().as_deref(),
+        ) {
+            eprintln!("{msg}");
+        }
+    }
     let skip_warmup = std::env::var("DS_SKIP_WARMUP").ok().as_deref() == Some("1");
     let addr = cfg.bind_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -3136,6 +3160,52 @@ mod tests {
         assert!(state.inner.scheduler.is_none());
         assert_eq!(state.inner.max_running, 1);
         assert_eq!(state.infer_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn muse_health_uses_single_slot_plan_over_initial_config() {
+        let mut state = test_state(ModelKind::Muse, false);
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        // 테스트 엔진은 Near 64셀을 할당한다. 초기 설정만 절반으로 달리 둔다.
+        inner.cfg.kv_resident = 32;
+        let res = health(State(state)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["near_cap"], 64);
+    }
+
+    #[test]
+    fn muse_spec_auto_requires_explicit_path_and_no_override_or_pp() {
+        let path = Some("draft.fitq");
+        assert!(auto_enable_muse_spec(ModelKind::Muse, path, false, None));
+        assert!(!auto_enable_muse_spec(ModelKind::Muse, None, false, None));
+        assert!(!auto_enable_muse_spec(ModelKind::Muse, Some(" "), false, None));
+        assert!(!auto_enable_muse_spec(ModelKind::Muse, path, false, Some("0,1")));
+        assert!(!auto_enable_muse_spec(ModelKind::Muse, path, true, None));
+        for raw in ["0", "false", "off"] {
+            assert!(!ds_models::spec_decode::spec_decode_enabled_from(Some(raw)));
+        }
+        for kind in [ModelKind::Qwen4, ModelKind::Hy41] {
+            assert!(!auto_enable_muse_spec(kind, path, false, None));
+        }
+    }
+
+    #[test]
+    fn prompt_guard_tracks_loaded_context_and_toml_override() {
+        let base = GuardConfig::default();
+        let cap = Some(262_144);
+        let long = GuardConfig::from_env_with_cap(cap, None, false);
+        assert_eq!(long.max_prompt_tokens, 262_144);
+        assert_eq!(long.request_timeout, base.request_timeout);
+        let cfg = EngineConfig::from_toml_str("max_prompt_tokens = 65536").unwrap();
+        let custom = GuardConfig::from_env_with_cap(cap, cfg.max_prompt_tokens, false);
+        assert_eq!(custom.max_prompt_tokens, 65_536);
+        assert_eq!(custom.clamp_to_cap(Some(4096), true, true).max_prompt_tokens, 4096);
+        for kind in [ModelKind::Muse, ModelKind::Qwen4, ModelKind::Hy41] {
+            let engine = test_engine(kind);
+            assert_eq!(engine.serving_context_cap(), None);
+            assert_eq!(base.clamp_to_cap(engine.serving_context_cap(), false, true).max_prompt_tokens, 32_768);
+        }
     }
 
     #[tokio::test]
