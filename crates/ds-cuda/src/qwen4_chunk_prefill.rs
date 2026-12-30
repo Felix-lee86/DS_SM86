@@ -1439,6 +1439,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         &self, dst: &Self, bridge: &mut crate::pp::PpBridge<'d>, ctx0: crate::driver::CUcontext,
         tokens: &[u32], want_logits: bool,
         mm: Option<(&std::collections::HashMap<usize, Vec<f32>>, &[[i32; 3]], i32)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<PrefillOut, String> {
         let len = tokens.len();
         if len == 0 || len > self.ex.cfg.max_ctx.min(dst.ex.cfg.max_ctx) || self.m != dst.m
@@ -1449,6 +1450,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.ex.check_pp_pair(dst.ex)?;
         let mut last = 0;
         for pos in (0..len).step_by(self.m) {
+            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                // 두 GPU 스트림을 모두 비운 뒤 중단한다(다음 요청은 pos 0에서 두 스테이지 모두 reset).
+                self.ex.drv.ctx_set_current(ctx0).map_err(s)?;
+                let _ = self.ex.synchronize();
+                let _ = dst.ex.synchronize();
+                return Err(crate::CANCELLED_ERR.into());
+            }
             let m = self.m.min(len - pos);
             last = m;
             self.ex.drv.ctx_set_current(ctx0).map_err(s)?;
@@ -1497,10 +1505,28 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
     ) -> Result<PrefillOut, String> {
+        self.prefill_mm_cancellable(tokens, img_embeds, mrope_pos, mrope_delta, dr, want_logits, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 청크 경계마다 검사하며 멀티모달 청크 프리필을 수행한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_mm_cancellable(
+        &self,
+        tokens: &[u32],
+        img_embeds: &std::collections::HashMap<usize, Vec<f32>>,
+        mrope_pos: &[[i32; 3]],
+        mrope_delta: i32,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
         let ex = self.ex;
         if p == 0 || p > ex.cfg.max_ctx || mrope_pos.len() != p {
             return Err(format!("멀티모달 프리필 범위 오류: len={p}, mrope={}, max_ctx={}", mrope_pos.len(), ex.cfg.max_ctx));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         ex.reset()?;
         self.prof_acc.borrow_mut().clear();
@@ -1513,6 +1539,10 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.mrope_on.set(true);
         let run_res = (|| -> Result<(), String> {
             for c in 0..nch {
+                if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = ex.synchronize();
+                    return Err(crate::CANCELLED_ERR.into());
+                }
                 let pos0 = c * self.m;
                 let m = (p - pos0).min(self.m);
                 m_last = m;
@@ -1579,7 +1609,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let (next_pos, last) = prefill_step_bounds(tokens.len(), start_pos, max_chunk_tokens)?;
         self.ex.select_slot(slot)?;
         let head = run_head && last;
-        let out = self.prefill_span(tokens, start_pos, next_pos, dr, want_logits && head, head)?;
+        let out = self.prefill_span(tokens, start_pos, next_pos, dr, want_logits && head, head, None)?;
         Ok(PrefillStep { next_pos, done: last, out })
     }
 
@@ -1593,10 +1623,24 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         want_logits: bool,
         run_head: bool,
     ) -> Result<PrefillOut, String> {
-        self.prefill_span(tokens, start_pos, tokens.len(), dr, want_logits, run_head)
+        self.prefill_from_cancellable(tokens, start_pos, dr, want_logits, run_head, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 생산 스레드와 GPU 소비 루프 양쪽에서 청크 경계마다 검사하며 [`Self::prefill_from`]을 수행한다.
+    pub fn prefill_from_cancellable(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        run_head: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PrefillOut, String> {
+        self.prefill_span(tokens, start_pos, tokens.len(), dr, want_logits, run_head, cancel)
     }
 
     /// `tokens[start_pos..end]`만 청크 프리필한다(드래프터 탭 창은 `tokens.len()` 기준). `end == len`이면 [`Self::prefill_from`]과 같다.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_span(
         &self,
         tokens: &[u32],
@@ -1605,6 +1649,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
         run_head: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<PrefillOut, String> {
         let p = end;
         let ex = self.ex;
@@ -1614,6 +1659,9 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 tokens.len(),
                 ex.cfg.max_ctx
             ));
+        }
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         if start_pos == 0 {
             ex.reset()?;
@@ -1642,7 +1690,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let producer = sc.spawn(move || -> f64 {
                 let mut total = 0.0f64;
                 for c in 0..nch {
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        break;
+                    }
                     if c >= 3 && rx_free.recv().is_err() {
+                        break;
+                    }
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
                         break;
                     }
                     let pos0 = start_pos + c * cap_m;
@@ -1661,10 +1715,27 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             let run = (|| -> Result<usize, String> {
                 let mut m_last = 0usize;
                 for c in 0..nch {
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        let _ = ex.synchronize();
+                        return Err(crate::CANCELLED_ERR.into());
+                    }
                     let pos0 = start_pos + c * self.m;
                     let m = (p - pos0).min(self.m);
                     m_last = m;
-                    rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
+                    match rx_ready.recv() {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                                let _ = ex.synchronize();
+                                return Err(crate::CANCELLED_ERR.into());
+                            }
+                            return Err("호스트 입력 생산 스레드 종료".to_string());
+                        }
+                    }
+                    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        let _ = ex.synchronize();
+                        return Err(crate::CANCELLED_ERR.into());
+                    }
                     let ring = c % 3;
                     self.h2d_ring(ring, m)?;
                     if c >= 1 {

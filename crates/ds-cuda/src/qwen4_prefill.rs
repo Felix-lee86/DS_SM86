@@ -5,6 +5,7 @@
 //! (HANDOFF Phase 2A-3) 창 프리필 = AR 프리필이다. 창 안에서 가중치를 8토큰이 공유하므로 처리량이 AR의 수 배다.
 //! 드래프터가 주어지면 프리필 끝의 마지막 ≤2048+8 위치 구간만 창마다 탭 8행을 드래프터 컨텍스트에 적재한다.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::qwen4_dflash::Qwen4Drafter;
@@ -46,9 +47,24 @@ impl<'d> Qwen4Exec<'d> {
         dr: Option<&Qwen4Drafter<'_, '_>>,
         want_logits: bool,
     ) -> Result<PrefillOut, String> {
+        self.prefill_windows_from_cancellable(tokens, start_pos, dr, want_logits, None)
+    }
+
+    /// 취소 플래그(`cancel`)를 창 경계마다 검사하며 창 프리필을 수행한다.
+    pub fn prefill_windows_from_cancellable(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PrefillOut, String> {
         let p = tokens.len();
         if p == 0 || start_pos >= p || p > self.cfg.max_ctx {
             return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", self.cfg.max_ctx));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         if start_pos == 0 {
             self.reset()?;
@@ -58,6 +74,10 @@ impl<'d> Qwen4Exec<'d> {
         let nwin = rem.div_ceil(MM);
         let drafter_from = p.saturating_sub(DRAFTER_WINDOW + MM);
         for w in 0..nwin {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = self.synchronize();
+                return Err(crate::CANCELLED_ERR.into());
+            }
             let pos = start_pos + w * MM;
             let m = (p - pos).min(MM);
             if w + 1 == nwin {

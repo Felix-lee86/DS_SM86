@@ -3718,8 +3718,19 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     /// 직전 생성 토큰(디코드 경로 KV)은 모두 다시 프리필된다. Engram·DFly sel은 히스토리와 재개 프리필이
     /// 그대로 복원한다. 반환: `(logits, hidden, 재사용 토큰 수)`.
     pub fn prefill_reuse(&mut self, prompt: &[u32]) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        self.prefill_reuse_cancellable(prompt, None)
+    }
+    /// 취소 플래그(`cancel`)를 청크 경계마다 검사하며 재사용 프리필을 수행한다.
+    pub fn prefill_reuse_cancellable(
+        &mut self,
+        prompt: &[u32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<f32>, Vec<f32>, usize)> {
         if prompt.is_empty() {
             return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+        }
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         let keep = reuse_resume_point(self.reuse_ckpt, &self.token_history, prompt);
         match keep {
@@ -3740,7 +3751,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             self.exec.snap_done = 0;
         }
         let start = self.pos;
-        let r = self.forward_prefill_chunked(&prompt[start..]);
+        let r = self.forward_prefill_chunked_cancellable(&prompt[start..], cancel);
         self.exec.snap_at = None;
         let (logits, hidden) = r?;
         if c_new.is_some() && self.exec.snap_done == self.exec.swa_layer_count() {
@@ -3750,7 +3761,15 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
     }
     /// 임의 길이 프롬프트를 16토큰 청크로 프리필하고 마지막 토큰의 `(logits[VOCAB], hidden[D])`를 반환한다.
     pub fn forward_prefill_chunked(&mut self, token_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.forward_prefill_with_vision(token_ids, &[])
+        self.forward_prefill_with_vision_cancellable(token_ids, &[], None)
+    }
+    /// 취소 플래그(`cancel`)를 청크 경계마다 검사하며 프리필한다.
+    pub fn forward_prefill_chunked_cancellable(
+        &mut self,
+        token_ids: &[u32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_prefill_with_vision_cancellable(token_ids, &[], cancel)
     }
     /// 임의 길이 프롬프트를 16토큰 청크로 프리필하되, `vision_spans`의 `(시작 토큰 인덱스,
     /// [n_vis*3072] f32)` 구간은 토큰 임베딩 대신 비전 임베딩으로 주입한다.
@@ -3759,8 +3778,20 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         token_ids: &[u32],
         vision_spans: &[(usize, &[f32])],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_prefill_with_vision_cancellable(token_ids, vision_spans, None)
+    }
+    /// 취소 플래그(`cancel`)를 청크/슈퍼청크 경계마다 검사하며 비전 포함 프리필을 수행한다.
+    pub fn forward_prefill_with_vision_cancellable(
+        &mut self,
+        token_ids: &[u32],
+        vision_spans: &[(usize, &[f32])],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         if token_ids.is_empty() {
             return Err("Hy41 빈 프롬프트는 프리필 불가".into());
+        }
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::CANCELLED_ERR.into());
         }
         if self.pos + token_ids.len() > self.cap {
             return Err(format!(
@@ -3788,7 +3819,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         // 경로 선택은 전체 길이(pos + len) 기준: 재개 프리필도 새 프리필과 같은 경로를 탄다.
         let big = hy41_prefill_chunk().min(self.pf_chunk);
         if big > ROWS && self.pos + token_ids.len() > ROWS && self.cache.tier2().is_none() {
-            let r = self.prefill_superchunks(token_ids, vision_spans, big);
+            let r = self.prefill_superchunks(token_ids, vision_spans, big, cancel);
             // 선행 장치 버퍼는 프리필 동안만 보유한다(디코드 VRAM 여유 원복, 오류 경로 포함).
             let rel = self.cache.release_prefetch();
             let out = r?;
@@ -3799,6 +3830,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         let mut last_logits = Vec::new();
         let mut last_hidden = Vec::new();
         for (ci, chunk) in token_ids.chunks(ROWS).enumerate() {
+            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                let _ = self.exec.stream().synchronize();
+                return Err(crate::CANCELLED_ERR.into());
+            }
             let is_last = ci + 1 == n_chunks;
             let chunk_start = ci * ROWS;
             let chunk_end = chunk_start + chunk.len();
@@ -3829,6 +3864,7 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
         token_ids: &[u32],
         vision_spans: &[(usize, &[f32])],
         big: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         std::thread::scope(|scope| {
             let pipe = match &self.engram {
@@ -3840,6 +3876,10 @@ impl<'w, 'd> Hy41E2eExecutor<'w, 'd> {
             let n_big = token_ids.len().div_ceil(big);
             let mut last = (Vec::new(), Vec::new());
             for (ci, chunk) in token_ids.chunks(big).enumerate() {
+                if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = self.exec.stream().synchronize();
+                    return Err(crate::CANCELLED_ERR.into());
+                }
                 let c0 = ci * big;
                 let mut overrides: Vec<(usize, &[f32])> = Vec::new();
                 for &(span_start, emb) in vision_spans {

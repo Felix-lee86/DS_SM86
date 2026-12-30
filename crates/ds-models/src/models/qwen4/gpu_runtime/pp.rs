@@ -301,6 +301,7 @@ impl Pipeline {
         tokens: &[u32],
         want_logits: bool,
         mm: Option<(&HashMap<usize, Vec<f32>>, &[[i32; 3]], i32)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ds_cuda::qwen4_prefill::PrefillOut, String> {
         self.first.chunk().prefill_pp(
             self.second.chunk(),
@@ -309,6 +310,7 @@ impl Pipeline {
             tokens,
             want_logits,
             mm,
+            cancel,
         )
     }
 
@@ -363,7 +365,7 @@ mod tests {
             "pp.is_none() && qwen4_prefix_cache_enabled_from",
             "let shared_prefix_env = if max_running > 1",
             "pp.step(&st.seq, pos)\n        } else {\n            self.exec.step_graph",
-            "pp.prefill(prompt, need_host_logits, None)?",
+            "pp.prefill(prompt, need_host_logits, None, cancel)?",
         ] {
             assert!(src.contains(needle), "PP 분기 누락: {needle}");
         }

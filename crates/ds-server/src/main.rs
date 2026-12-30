@@ -838,10 +838,16 @@ fn parse_stop(req: &Value) -> Result<Vec<String>, Response> {
     Ok(values.into_iter().filter(|s| !s.is_empty()).collect())
 }
 
-// 첫 텍스트가 나오기 전에도 HTTP 핸들러/SSE 스트림 드롭을 스케줄러에 전달한다.
+// 첫 텍스트가 나오기 전에도 HTTP 핸들러/SSE 스트림 드롭을 스케줄러·엔진(프리필 청크 경계)에 전달한다.
 struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+}
+
+/// 추론 워커 종료 시 스트리밍 타임아웃 워치독 태스크를 함께 정리한다.
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { self.0.abort(); }
 }
 
 async fn spawn_streaming_response<FDelta, FDone>(
@@ -905,9 +911,18 @@ where
     let (tx, rx) = mpsc::channel::<Event>(64);
     let cancel = Arc::<AtomicBool>::default();
     let disconnect = CancelOnDrop(cancel.clone());
+    // 스트리밍은 핸들러가 즉시 반환하므로, 프리필 도중 타임아웃도 같은 취소 플래그로 전파한다.
+    let timeout_watchdog = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            tokio::time::sleep_until(deadline).await;
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
     let inner = state.inner.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _watchdog = AbortOnDrop(timeout_watchdog.abort_handle());
         for event in initial_events {
             if tx.blocking_send(event).is_err() {
                 return;
@@ -924,7 +939,7 @@ where
             sampler,
             reasoning,
             penalties,
-            cancel,
+            cancel.clone(),
             |piece| {
                 if std::time::Instant::now() >= worker_deadline {
                     timed_out = true;
@@ -961,6 +976,8 @@ where
                 true
             },
         );
+        // 워치독/스케줄러가 기한에 취소했으면(프리필 중 포함) 콜백을 거치지 않았어도 타임아웃으로 확정한다.
+        timed_out |= std::time::Instant::now() >= worker_deadline;
         if !timed_out && result.is_ok() && !stop_filter.hit {
             if let Some(parser) = parser.as_mut() {
                 for delta in parser.finish() {
@@ -1084,6 +1101,9 @@ impl ServerInner {
         engine.set_reasoning_effort(reasoning);
         engine.set_qwen4_penalties(penalties.0, penalties.1);
         engine.set_response_format(rf);
+        // 단일 취소 계약: 핸들러/SSE 드롭(`CancelOnDrop`)·타임아웃 워치독이 세우는 같은 플래그를
+        // 엔진이 프리필 청크·디코드 라운드 경계에서 검사한다(다중 슬롯은 스케줄러 tick이 같은 플래그를 검사).
+        engine.set_cancel_flag(Some(cancel));
         let allow_approx = self.lego_on && self.cfg.lego_kv_approx;
         let result = engine.run_completion_streaming(
             messages,
@@ -1098,14 +1118,19 @@ impl ServerInner {
             },
         );
         engine.set_response_format(None);
+        engine.set_cancel_flag(None);
         if max_tokens.is_some() {
             engine.set_max_new_tokens(previous_max);
         }
         engine.set_reasoning_effort(previous_reasoning);
-        let stats = result.map_err(|e| {
-            let msg = format!("추론 실패: {e}");
-            watchdog::observe_error_text(&msg);
-            (StatusCode::INTERNAL_SERVER_ERROR, msg)
+        let stats = result.map_err(|e| match e {
+            // 취소는 엔진 오류가 아니다(클라이언트 단절·타임아웃): 감시 오류 카운트에 넣지 않는다.
+            ds_core::EngineError::Cancelled => (StatusCode::REQUEST_TIMEOUT, "요청이 취소되었습니다".to_string()),
+            e => {
+                let msg = format!("추론 실패: {e}");
+                watchdog::observe_error_text(&msg);
+                (StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
         })?;
         self.counters.record_stats(&stats);
         Ok(stats)
@@ -4830,5 +4855,61 @@ mod tests {
             let rb = request(addr, &post_req("/v1/chat/completions", bad)).await;
             assert!(rb.starts_with("HTTP/1.1 400"), "bad={bad} res={rb}");
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_abort_guards_fire_on_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(CancelOnDrop(flag.clone()));
+        assert!(flag.load(Ordering::Relaxed), "핸들러/SSE 드롭은 취소 플래그를 세운다");
+
+        let task = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(3600)).await });
+        drop(AbortOnDrop(task.abort_handle()));
+        assert!(task.await.unwrap_err().is_cancelled(), "워커 종료 시 타임아웃 워치독도 정리된다");
+    }
+
+    #[test]
+    fn engine_path_honours_cancel_flag_and_next_request_is_clean() {
+        let state = test_state(ModelKind::Muse, true);
+        assert!(state.inner.scheduler.is_none(), "단일 엔진 경로 검증");
+        let msgs = vec![ChatMessage::user("hi")];
+        let pre = Arc::new(AtomicBool::new(true));
+        let err = state
+            .inner
+            .run_completion_streaming_sync(&msgs, Some(4), SamplerConfig::greedy(), ReasoningEffort::None, (1.0, 0.0), pre, |_| true)
+            .expect_err("사전 취소는 프리필 전에 중단");
+        assert_eq!(err.0, StatusCode::REQUEST_TIMEOUT, "{err:?}");
+
+        // 디코드 중 취소: 첫 조각 직후 플래그만 세워도(콜백은 계속 true) 라운드 경계에서 멈춘다.
+        let mid = Arc::new(AtomicBool::new(false));
+        let stats = state
+            .inner
+            .run_completion_streaming_sync(&msgs, Some(8), SamplerConfig::greedy(), ReasoningEffort::None, (1.0, 0.0), mid.clone(), |_| {
+                mid.store(true, Ordering::Relaxed);
+                true
+            })
+            .expect("디코드 취소는 부분 통계로 종료");
+
+        // 엔진에 남은 플래그가 없어 다음 요청은 끝까지 생성한다.
+        let next = state
+            .inner
+            .run_completion_streaming_sync(&msgs, Some(8), SamplerConfig::greedy(), ReasoningEffort::None, (1.0, 0.0), Arc::default(), |_| true)
+            .expect("후속 요청 정상");
+        assert!(stats.decode_toks < next.decode_toks, "조기 중단: {} vs {}", stats.decode_toks, next.decode_toks);
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_mid_stream_releases_slot_for_next_request() {
+        let state = test_state(ModelKind::Muse, true);
+        let addr = spawn_server_with_state(state.clone()).await;
+        let body = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        {
+            let mut stream = TcpStream::connect(addr).await.expect("연결");
+            stream.write_all(post_req("/v1/chat/completions", body).as_bytes()).await.expect("전송");
+            // 응답을 읽지 않고 즉시 끊는다 → SSE 스트림 드롭 → CancelOnDrop 취소 전파.
+        }
+        let body2 = r#"{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"next"}],"max_tokens":2}"#;
+        let res = request(addr, &post_req("/v1/chat/completions", body2)).await;
+        assert!(res.starts_with("HTTP/1.1 200"), "후속 요청 실패: {res}");
     }
 }

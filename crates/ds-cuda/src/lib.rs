@@ -72,6 +72,14 @@ pub mod qwen4_vision;
 pub mod qwen4_weights;
 pub mod vision;
 
+/// 프리필/디코드 중 요청 취소로 정상 중단될 때 사용하는 표준 오류 문구.
+pub const CANCELLED_ERR: &str = "요청이 취소되었습니다";
+
+/// CUDA 계층 오류 문자열이 요청 취소(`CANCELLED_ERR`)인지 판정한다.
+pub fn is_cancelled_err(msg: &str) -> bool {
+    msg.contains(CANCELLED_ERR)
+}
+
 pub use attn_ref::{
     attn_global_nope_i8_launch, attn_global_nope_i8_ref,
     attn_global_nope_i8_splitkv_ref, attn_splitkv_launch, attn_splitkv_split_range,

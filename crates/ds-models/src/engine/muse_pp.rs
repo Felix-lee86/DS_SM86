@@ -181,6 +181,13 @@ pub(super) struct MusePpStage1 {
     executor: Box<MuseGpuExecutor>,
 }
 
+impl MusePpStage1 {
+    /// 스테이지 1 스트림을 드레인한다(요청 취소·종료 시 스테이지 0과 함께 호출).
+    pub(super) fn synchronize(&self) -> ds_cuda::CudaResult<()> {
+        self.session.synchronize()
+    }
+}
+
 impl Drop for MusePpStage1 {
     fn drop(&mut self) {
         // 스테이지 1 자원(세션·버퍼·Pinned)은 자기 컨텍스트를 current로 둔 채 반납한다.
