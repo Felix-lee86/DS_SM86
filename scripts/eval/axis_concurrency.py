@@ -169,12 +169,19 @@ def run_concurrency_axis(base_url, model, timeout=180.0, max_tokens=96, prefix_r
         detail=f"자기 키 {own_match}/{iso_c} 일치 · 교차 누수 {len(leaks)}건" + (f" {leaks[:2]}" if leaks else ''),
     ))
 
-    # ③ 공유 Prefix(동일 긴 시스템 + 서로 다른 질문) 2회 순차 — cached_tokens>0 · TTFT 단축 배수 · VRAM 변화
+    # ③ 공유 Prefix(동일 긴 시스템 + 서로 다른 질문) 3회 순차 — cached_tokens>0 · TTFT 단축 배수 · 반복 적중 VRAM 누수 0
     paragraph = "아래 규칙을 항상 지키세요: 간결하고 정확하게 한국어로 답한다. "
     system_text = f"공유 시스템 지침[{salt}]: " + (paragraph * max(1, int(prefix_repeats)))
-    vram_before = body.get('vram_used_bytes') if isinstance(body.get('vram_used_bytes'), int) else None
+    health_pre = _health(client)
+    vram_before = health_pre['body'].get('vram_used_bytes') if health_pre['ok'] and isinstance(health_pre['body'].get('vram_used_bytes'), int) else None
     prefix_rows = []
-    for i, question in enumerate(('대한민국의 수도는 어디인가요? 한 단어로 답하세요.', '일본의 수도는 어디인가요? 한 단어로 답하세요.')):
+    vram_samples = []
+    questions = (
+        '대한민국의 수도는 어디인가요? 한 단어로 답하세요.',
+        '일본의 수도는 어디인가요? 한 단어로 답하세요.',
+        '프랑스의 수도는 어디인가요? 한 단어로 답하세요.',
+    )
+    for i, question in enumerate(questions):
         resp = client.chat(
             [{'role': 'system', 'content': system_text}, {'role': 'user', 'content': question}],
             model, stream=True, timeout=timeout, temperature=0.0, max_tokens=min(32, max_tokens),
@@ -186,28 +193,41 @@ def run_concurrency_axis(base_url, model, timeout=180.0, max_tokens=96, prefix_r
             'ttft_ms': resp.get('ttft_ms'), 'cached_tokens': _cached_tokens(resp),
             'prompt_tokens': usage.get('prompt_tokens'), 'content': (resp.get('content') or '')[:80],
         })
+        h_now = _health(client)
+        v_now = h_now['body'].get('vram_used_bytes') if h_now['ok'] and isinstance(h_now['body'].get('vram_used_bytes'), int) else None
+        vram_samples.append(v_now)
     health_after = _health(client)
-    vram_after = health_after['body'].get('vram_used_bytes') if health_after['ok'] and isinstance(health_after['body'].get('vram_used_bytes'), int) else None
+    vram_after = vram_samples[-1] if vram_samples else None
     vram_delta_mib = round((vram_after - vram_before) / 1024 ** 2, 3) if vram_before is not None and vram_after is not None else None
+    # 반복 적중(warm1 → warm2) 간 VRAM 증분이 0(허용 오차 ≤16 MiB)이어야 진짜 무누수다.
+    vram_repeat_delta_mib = (
+        round((vram_samples[2] - vram_samples[1]) / 1024 ** 2, 3)
+        if len(vram_samples) >= 3 and vram_samples[1] is not None and vram_samples[2] is not None
+        else None
+    )
     ok_rows = all(r['ok'] and r['ttft_ms'] is not None for r in prefix_rows)
     cold, warm = prefix_rows[0], prefix_rows[1]
     ttft_speedup = round(cold['ttft_ms'] / warm['ttft_ms'], 2) if ok_rows and warm['ttft_ms'] and warm['ttft_ms'] > 0 else None
-    prefix_ok = ok_rows and warm['cached_tokens'] > 0 and ttft_speedup is not None and ttft_speedup > 1.0
+    prefix_ok = ok_rows and warm['cached_tokens'] > 0 and prefix_rows[2]['cached_tokens'] > 0 and ttft_speedup is not None and ttft_speedup > 1.0
     details['shared_prefix'] = {
         'prefix_repeats': prefix_repeats, 'system_chars': len(system_text), 'rows': prefix_rows,
         'ttft_speedup': ttft_speedup, 'vram_before_bytes': vram_before, 'vram_after_bytes': vram_after,
-        'vram_delta_mib': vram_delta_mib,
+        'vram_delta_mib': vram_delta_mib, 'vram_repeat_delta_mib': vram_repeat_delta_mib,
     }
     checks.append(check(
         'shared_prefix_cache', prefix_ok,
         detail=(
-            f"cached {cold['cached_tokens']}→{warm['cached_tokens']} · TTFT {cold['ttft_ms']:.1f}→{warm['ttft_ms']:.1f} ms ({ttft_speedup:.2f}×)"
+            f"cached {cold['cached_tokens']}→{warm['cached_tokens']}/{prefix_rows[2]['cached_tokens']} · TTFT {cold['ttft_ms']:.1f}→{warm['ttft_ms']:.1f} ms ({ttft_speedup:.2f}×)"
             if ok_rows and ttft_speedup is not None else
             f"공유 Prefix 실패 rows={[(r['status'], r['error']) for r in prefix_rows]} cached={[r['cached_tokens'] for r in prefix_rows]}"
         ),
     ))
-    if vram_delta_mib is not None:
-        checks.append(check('shared_prefix_vram_delta', abs(vram_delta_mib) <= 512.0, detail=f"VRAM Δ {vram_delta_mib:+.3f} MiB"))
+    if vram_repeat_delta_mib is not None:
+        vram_ok = abs(vram_repeat_delta_mib) <= 16.0 and (vram_delta_mib is None or vram_delta_mib <= 576.0)
+        checks.append(check(
+            'shared_prefix_vram_delta', vram_ok,
+            detail=f"반복 적중 Δ {vram_repeat_delta_mib:+.3f} MiB (총 Δ {vram_delta_mib:+.3f} MiB)",
+        ))
     else:
         checks.append(info_check('shared_prefix_vram_delta', 'VRAM 계측 불가'))
 
