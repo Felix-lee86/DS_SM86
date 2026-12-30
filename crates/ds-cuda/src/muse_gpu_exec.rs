@@ -295,16 +295,32 @@ fn fitq2_fused_gate_s1() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FITQ2_FUSED_GATE_S1").ok().as_deref() != Some("0"))
 }
 
-/// split-K 목표 CTA 수(RTX 3090 82 SM × 2 CTA/SM = 164 1-웨이브 정렬: Q+G+K+V 68×2=136, O/down 52×3=156). `DS_FITQ2_SPLITK_CTAS`로 A/B.
-fn fitq2_splitk_target_ctas() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
+/// GPU SM 수에 따른 FITQ2 split-K 기본 목표 CTA 수.
+/// RTX 3090/3090 Ti/4090 등 82 SM 이상(또는 미확인 0)은 기존 검증치 136을 유지하고,
+/// 3060/3070/3080/5070 Ti 등 저-SM GPU는 1-웨이브(~82% × 2 CTA/SM)에 맞춰 비례 축소한다.
+pub fn default_fitq2_splitk_target_ctas(sm_count: u32) -> u32 {
+    if sm_count == 0 || sm_count >= 82 {
+        136
+    } else {
+        ((sm_count * 2) * 82 / 100).max(32)
+    }
+}
+
+/// split-K 목표 CTA 수(`DS_FITQ2_SPLITK_CTAS` 명시 시 최우선, 미지정 시 GPU SM 수 기반 자동 산정).
+fn fitq2_splitk_target_ctas(sm_count: u32) -> u32 {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
         std::env::var("DS_FITQ2_SPLITK_CTAS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(136)
-    })
+    });
+    resolve_fitq2_splitk_ctas(ov, sm_count)
+}
+
+/// 환경변수 명시값(있으면 최우선) → 없으면 SM 수 기반 기본값.
+fn resolve_fitq2_splitk_ctas(env_override: Option<u32>, sm_count: u32) -> u32 {
+    env_override.unwrap_or_else(|| default_fitq2_splitk_target_ctas(sm_count))
 }
 
 /// FITQ2 프리필 Dense 언팩 버퍼: Muse 최대 투영(gate/up/down) 19968 × 6656 B ≈ 127 MiB.
@@ -3179,6 +3195,8 @@ struct KvCommitLayerDesc {
 pub struct MuseGpuSession<'a> {
     driver: &'a CudaDriver,
     context: usize,
+    /// 감지된 GPU SM 개수(미확인 시 0 → 136 CTA 기본값 폴백).
+    sm_count: u32,
     stream: CudaStream<'a>,
     modules: MuseModules<'a>,
     /// greedy argmax/검증 배치 결과 토큰 ID(`MAX_STEP_ROWS`행)를 담는 선할당 디바이스 버퍼.
@@ -3269,11 +3287,17 @@ impl<'a> MuseGpuSession<'a> {
         let tree_result_pinned = executor.driver.mem_host_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let cublas_bf16 = CublasBf16::load().ok();
         let l2_discard = crate::l2_discard::L2Discard::load(&executor.driver);
+        // 실행기가 바인딩한 디바이스(PP 스테이지별 GPU) 기준 SM 수 — GPU0 고정 조회 금지.
+        let sm_count = executor
+            .driver
+            .device_sm_count(executor.device)
+            .unwrap_or(0);
         Ok(Self {
             l2_discard,
             batch_topk: Default::default(),
             driver: &executor.driver,
             context: executor.context,
+            sm_count,
             stream,
             modules,
             argmax_dev,
@@ -3632,7 +3656,7 @@ impl<'a> MuseGpuSession<'a> {
                         ws.len(),
                         cnt_ptr,
                         self.fitq_splitws_tiles as u32,
-                        fitq2_splitk_target_ctas(),
+                        fitq2_splitk_target_ctas(self.sm_count),
                         fitq2_fused_gate_s1(),
                     )
                     .map_err(MuseExecError::InvalidConfig)?
@@ -3683,7 +3707,7 @@ impl<'a> MuseGpuSession<'a> {
                             ws.len(),
                             cnt_ptr,
                             self.fitq_splitws_tiles as u32,
-                            fitq2_splitk_target_ctas(),
+                            fitq2_splitk_target_ctas(self.sm_count),
                             fitq2_fused_gate_s1(),
                         )
                         .map_err(MuseExecError::InvalidConfig)?
@@ -3704,7 +3728,7 @@ impl<'a> MuseGpuSession<'a> {
                             rows,
                             ws.as_raw(),
                             ws.len(),
-                            fitq2_splitk_target_ctas(),
+                            fitq2_splitk_target_ctas(self.sm_count),
                         )
                         .map_err(MuseExecError::InvalidConfig)?
                 {
@@ -3721,7 +3745,7 @@ impl<'a> MuseGpuSession<'a> {
                         rows,
                         ws.as_raw(),
                         ws.len(),
-                        fitq2_splitk_target_ctas(),
+                        fitq2_splitk_target_ctas(self.sm_count),
                     )
                     .map_err(MuseExecError::InvalidConfig)?
                 {
@@ -8254,7 +8278,7 @@ impl<'a> MuseGpuSession<'a> {
                             let s = if fitq2_fused_gate_s1() && total_tiles >= 128 {
                                 1
                             } else {
-                                fitq2_splitk_target_ctas()
+                                fitq2_splitk_target_ctas(self.sm_count)
                                     .div_ceil(total_tiles)
                                     .max(1)
                                     .min((nb / 2).max(1))
@@ -8284,7 +8308,7 @@ impl<'a> MuseGpuSession<'a> {
                                         ws.len(),
                                         cnt_ptr,
                                         self.fitq_splitws_tiles as u32,
-                                        fitq2_splitk_target_ctas(),
+                                        fitq2_splitk_target_ctas(self.sm_count),
                                         fitq2_fused_gate_s1(),
                                     )
                                     .map_err(MuseExecError::InvalidConfig)?
@@ -12213,5 +12237,31 @@ mod fitq2_a8_scratch_tests {
         assert!(fitq2_a8_b128_scratch_bytes(2048) >= 2048 * 156 * 4);
         // 소배치도 드래프터 fc(256행 × 260블록)를 수용
         assert!(fitq2_a8_b128_scratch_bytes(32) >= 256 * 260 * 4);
+    }
+
+    #[test]
+    fn default_splitk_target_ctas_scales_by_sm_count_and_preserves_3090() {
+        use super::default_fitq2_splitk_target_ctas;
+        // 미확인(0) 및 RTX 3090(82) / 3090 Ti(84) / 4090(128)은 기존 검증치 136 유지
+        assert_eq!(default_fitq2_splitk_target_ctas(0), 136);
+        assert_eq!(default_fitq2_splitk_target_ctas(82), 136);
+        assert_eq!(default_fitq2_splitk_target_ctas(84), 136);
+        assert_eq!(default_fitq2_splitk_target_ctas(128), 136);
+        // 5070 Ti(70), 3080(68), 3070(46), 3060(28), 초저-SM 하한(32)
+        assert_eq!(default_fitq2_splitk_target_ctas(70), 114);
+        assert_eq!(default_fitq2_splitk_target_ctas(68), 111);
+        assert_eq!(default_fitq2_splitk_target_ctas(46), 75);
+        assert_eq!(default_fitq2_splitk_target_ctas(28), 45);
+        assert_eq!(default_fitq2_splitk_target_ctas(12), 32);
+    }
+
+    #[test]
+    fn splitk_env_override_always_wins_over_sm_count() {
+        use super::resolve_fitq2_splitk_ctas;
+        // 2장 PP: GPU0(82 SM)=136, GPU1(28 SM)=45, 명시 env는 SM 무관 최우선
+        assert_eq!(resolve_fitq2_splitk_ctas(None, 82), 136);
+        assert_eq!(resolve_fitq2_splitk_ctas(None, 28), 45);
+        assert_eq!(resolve_fitq2_splitk_ctas(Some(164), 82), 164);
+        assert_eq!(resolve_fitq2_splitk_ctas(Some(164), 28), 164);
     }
 }
