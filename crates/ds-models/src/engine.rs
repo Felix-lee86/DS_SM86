@@ -1923,6 +1923,20 @@ impl InferenceEngine {
             || self.hy41_gpu.is_some()
     }
 
+    /// 적재 중 재산정한 Muse 메모리 계획의 Near 셀 수.
+    pub fn muse_near_cells(&self) -> Option<u32> {
+        matches!(self.runtime, ModelRuntime::Muse { .. }).then(|| self.runtime.near_cells())
+    }
+
+    /// 요청 하나가 쓸 수 있는 적재 후 컨텍스트. 미적재 시 서버 기본값을 유지한다.
+    pub fn serving_context_cap(&self) -> Option<usize> {
+        self.hy41_context_cap()
+            .or_else(|| self.qwen4_runtime_info().map(|info| info.ctx))
+            .or_else(|| self.muse_slot_layout().map(|layout| layout.slot_ctx))
+            .or_else(|| self.weights_loaded().then(|| self.runtime.max_context() as usize))
+            .filter(|&cap| cap > 0)
+    }
+
     /// 실제 업로드된 Muse/Qwen4/Hy41 가중치 VRAM 바이트 수(미적재 시 0).
     pub fn vram_weights_bytes(&self) -> u64 {
         self.muse_gpu

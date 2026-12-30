@@ -237,7 +237,7 @@
 | `DS_QWEN4_CHUNK_M` | 자동 (`fp16`·가용`<21.5G` → `2048`, 그 외 `4096`) | 청크 프리필 배치 크기(스크래치 별칭으로 512K INT8에서도 `4096` 기본 수용, 여유 적을 때 `1024`/`2048`) |
 | `DS_QWEN4_SPEC_LOG` | `0` | `1`이면 요청 종료마다 `[qwen4-spec]` 라운드·수락률 진단 1줄 출력 |
 
-> **참고**: `DS_MAX_PROMPT_TOKENS`(기본 `32768`), `DS_DEFAULT_MAX_TOKENS`(기본 `8192`), `DS_DEFAULT_REASONING_EFFORT`(기본 `high`, Qwen4는 `medium` 요청을 `high`로 안전 매핑), `DS_REQUEST_TIMEOUT_SECS`(기본 `180`), `DS_MAX_BODY_MIB`(기본 `32`), `DS_CUBLAS_PATH`는 Qwen4와 Muse 공통으로 적용됩니다.
+> **참고**: `DS_MAX_PROMPT_TOKENS`(기본은 적재한 모델의 요청별 컨텍스트 상한, 미적재 시 `32768`), `DS_DEFAULT_MAX_TOKENS`(기본 `8192`), `DS_DEFAULT_REASONING_EFFORT`(기본 `high`, Qwen4는 `medium` 요청을 `high`로 안전 매핑), `DS_REQUEST_TIMEOUT_SECS`(기본 `180`), `DS_MAX_BODY_MIB`(기본 `32`), `DS_CUBLAS_PATH`는 Qwen4와 Muse 공통으로 적용됩니다.
 
 ---
 
@@ -450,11 +450,11 @@ cargo build --release -p ds-server
 | `DS_CUBLAS_PATH` | 자동 탐색 | **런타임** cuBLAS 라이브러리 절대 경로 최우선 지정(예: `/usr/local/cuda/lib64/libcublas.so.12`); 미지정 시 표준 CUDA 경로·`CUDA_HOME`/`CUDA_PATH` 자동 탐색 |
 | `DS_MAX_CONTEXT` | `1048576` | 최대 논리 컨텍스트 토큰 수 (최대 1M) |
 | `DS_KV_RESIDENT` | 자동 (`24G`: `524288`/`262144`, `16G`: `65536`, `12G`: `16384`; 미탑재 시 `32768`) | VRAM 상주 Near KV 토큰 수 (RTX 3090에서 최대 `524288`). GPU 자동 감지가 미지정 시 주입하며 사용자 값이 최우선 |
-| `DS_MAX_PROMPT_TOKENS` | `32768` | 서버가 수락할 최대 프롬프트 토큰 수 |
+| `DS_MAX_PROMPT_TOKENS` | 요청별 컨텍스트 상한 | 환경변수 → TOML `max_prompt_tokens` → 엔진 상한 순으로 적용한다. 엔진 상한을 넘는 값은 상한으로 제한하고 상한 미확인 시 기본값은 `32768`이다. |
 | `DS_DEFAULT_MAX_TOKENS` | `8192` | 요청에 출력 토큰 한도가 없을 때 적용 |
 | `DS_DEFAULT_REASONING_EFFORT` | `high` | 요청에 추론 강도가 없을 때 적용 |
 | `DS_MAX_BODY_MIB` | `32` | HTTP 요청 최대 본문 크기(MiB, 1M 입력 시 `64` 권장) |
-| `DS_SPEC_DECODE` / `DS_DDTREE` | `0` / `1` | DFlash2 동적 트리 투기 디코딩 활성 (`1`) |
+| `DS_SPEC_DECODE` / `DS_DDTREE` | 드래프터 지정 시 `1`, 그 외 `0` / `1` | Muse 서버는 `--drafter-path` 또는 `DS_DRAFTER_PATH` 지정 시 Spec을 자동으로 켠다. 다중 GPU PP는 자동 활성화에서 제외하며 `0`·`false`·`off` 명시 시 꺼진다. |
 | `DS_DRAFT_SVD_HEAD` | `1`(파일 있으면 자동) | SVD 드래프터 LM-Head. 모델 폴더의 `lmhead_svd512.bin`(없으면 `384`)을 적재하며 `0`이면 끈다. `FITQ-t4`(`plain8`)뿐 아니라 `FITQ-t3`(`t4` LM-Head)도 지원하며 VRAM `+93.2 MiB`(12GB 극한 환경은 `0`으로 `+0 MiB` 유지 가능). **`DS_SPEC_DECODE=1`인데 파일이 없으면 기동 로그에 `[fitq-svd] 경고:`가 나오고 `/health`의 `draft_svd`가 `false`**(한국어 디코드 `~125 → ~70 tok/s`) |
 | `DS_EOM_GUARD` | `1` | Glimmer 형식 가드. `to=self`/`to=commentary` 메시지 직후의 `<|eot|>`(학습 형식에 없는 턴 종료)를 `<|eom|>`으로 바꿔 같은 요청 안에서 이어 생성한다(`0`이면 끔, A/B 측정용). 한 요청당 최대 8회 |
 | `DS_DEBUG_RAW_TOKENS` | `0` | `1`이면 요청마다 확정 토큰 ID 전량과 구조 토큰 포함 원문을 stderr에 `[raw-out]` 한 줄로 남긴다(진단용) |
