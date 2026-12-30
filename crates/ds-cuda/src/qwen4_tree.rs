@@ -769,8 +769,7 @@ impl<'d> Qwen4Exec<'d> {
 
     fn head_t16(&self, ts: &TreeState<'d>, pend: Option<Pend>) -> Result<(), String> {
         let v = &ts.b;
-        let fm = &self.w.final_mixer;
-        let lm = &self.w.lm_head;
+        let (fm, lm) = self.w.output()?;
         let (pb, pi, po) = pend.map_or((0, 0, 0), |p| (p.blk, p.inj, p.osign));
         let (res, hcn, zero, xn, xr) = (v.res, fm.hc_norm.ptr, 0u64, v.xn, v.xr);
         let mut p = kargs![res, pb, pi, po, hcn, zero, xn, xr];

@@ -5,11 +5,26 @@
 //! 실제 GPU 커널은 후속 Phase에서 연결하되, 본 모듈은 CPU 시뮬레이션으로
 //! 프롬프트 포맷 → 레고 캐시 매칭 → 프리필 → 디코드 → 통계 산출 E2E를 보장한다.
 
+/// `/health` `pp` 필드 원천.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PpHealthInfo {
+    pub devices: [i32; 2],
+    pub split_layer: u32,
+    pub transport: &'static str,
+    /// 스테이지별 이 엔진이 점유한 VRAM(적재 전후 `cuMemGetInfo` 여유량 차이).
+    pub stage0_vram_bytes: u64,
+    pub stage1_vram_bytes: u64,
+    /// 병목 스테이지 기준으로 확정한 Near(VRAM 상주) KV 셀.
+    pub near_cells: u32,
+}
+
+/// 기존 Muse 전용 호출자 호환용.
+pub type MusePpInfo = PpHealthInfo;
+
 mod muse_batch;
 mod muse_pp;
 use muse_batch::MuseBatch;
 pub use muse_batch::{MuseBatchInput, UnifiedOutput, UnifiedPrefill, UnifiedShape};
-pub use muse_pp::MusePpInfo;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
@@ -1976,6 +1991,10 @@ impl InferenceEngine {
     }
 
     /// 2장 Pipeline Parallel 상태(`/health` `pp`). 단일 GPU면 `None`.
+    pub fn pp_info(&self) -> Option<PpHealthInfo> {
+        self.qwen4_gpu.as_ref().and_then(|rt| rt.pp_info()).or_else(|| self.muse_pp_info())
+    }
+
     pub fn muse_pp_info(&self) -> Option<MusePpInfo> {
         self.muse_gpu.as_ref()?.pp_stage1.as_ref().map(|pp| pp.info())
     }

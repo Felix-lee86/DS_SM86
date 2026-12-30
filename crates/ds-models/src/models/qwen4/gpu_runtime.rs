@@ -16,6 +16,8 @@
 //!      동기화해 프로브 시 상태 정합성을 보장한다.
 //! 3. [`Qwen4GpuRuntime::end_request`]: 스트림 동기화 후 KV/GDN/PLE/QSA/드래프터 상태를 초기화한다.
 
+mod pp;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -282,10 +284,11 @@ struct PrefixCacheSlot {
 
 /// Qwen4 GPU 실행기·가중치·드래프터·청크 프리필을 소유하는 서빙 런타임.
 ///
-/// CUDA 자원은 프로세스 수명 동안 유지하도록 `Box::leak`로 'static 참조를 만든다
+/// PP는 두 GPU의 자원을 직접 소유한다. 단일 GPU는 프로세스 수명 동안 유지하도록 `Box::leak`로 'static 참조를 만든다
 /// (서버는 프로세스당 단일 Qwen4 모델만 적재). 모든 GPU 진입점에서 호출 스레드에
 /// Primary Context를 바인딩하므로 `spawn_blocking` 스레드 풀에서 안전하게 호출된다.
 pub struct Qwen4GpuRuntime {
+    pp: Option<pp::Pipeline>,
     drv: &'static CudaDriver,
     cx: usize,
     weights: &'static Qwen4Weights<'static>,
@@ -380,46 +383,64 @@ impl Qwen4GpuRuntime {
     ) -> Result<Self, String> {
         let dir = normalize_model_dir(model_path)?;
         let kv_fp16 = qwen4_kv_fp16_from(std::env::var("DS_KV_DTYPE").ok().as_deref());
+        let devices = ds_cuda::parse_pp_devices(std::env::var("DS_PP_DEVICES").ok().as_deref())?;
+        let max_running = slots::parse_max_running(std::env::var("DS_MAX_RUNNING").ok().as_deref())?;
+        if devices.is_some() {
+            pp::validate(max_running, dir.join("fitq_manifest.json").is_file())?;
+        }
         let drv0 = CudaDriver::load().map_err(|e| format!("CUDA 드라이버 로드 실패: {e}"))?;
         drv0.init().map_err(|e| format!("CUDA 초기화 실패: {e}"))?;
-        let dev = drv0.device(0).map_err(|e| format!("CUDA 디바이스 조회 실패: {e}"))?;
-        let cx = drv0
-            .primary_ctx_retain(dev)
-            .map_err(|e| format!("CUDA Primary Context 획득 실패: {e}"))?;
-        drv0.ctx_set_current(cx)
-            .map_err(|e| format!("CUDA 컨텍스트 설정 실패: {e}"))?;
-        let free_mib = drv0
-            .mem_get_info()
-            .ok()
-            .map(|(free, _total)| free / (1024 * 1024));
-        let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
-        let cx_addr = cx as usize;
         let t0 = Instant::now();
-        let weights: &'static Qwen4Weights<'static> = Box::leak(Box::new(
-            Qwen4Weights::load(drv, &dir).map_err(|e| format!("Qwen4 가중치 적재 실패: {e}"))?,
-        ));
+        let (drv, cx_addr, weights, free_mib, mut pp) = if let Some(devices) = devices {
+            let pp = pp::Pipeline::load(drv0, devices, &dir)?;
+            let (drv, cx, weights) = pp.stage0();
+            (drv, cx, weights, Some(pp.free_mib()), Some(pp))
+        } else {
+            let dev = drv0.device(0).map_err(|e| format!("CUDA 디바이스 조회 실패: {e}"))?;
+            let cx = drv0
+                .primary_ctx_retain(dev)
+                .map_err(|e| format!("CUDA Primary Context 획득 실패: {e}"))?;
+            drv0.ctx_set_current(cx)
+                .map_err(|e| format!("CUDA 컨텍스트 설정 실패: {e}"))?;
+            let free_mib = drv0
+                .mem_get_info()
+                .ok()
+                .map(|(free, _total)| free / (1024 * 1024));
+            let drv: &'static CudaDriver = Box::leak(Box::new(drv0));
+            let cx_addr = cx as usize;
+            let weights: &'static Qwen4Weights<'static> = Box::leak(Box::new(
+                Qwen4Weights::load(drv, &dir).map_err(|e| format!("Qwen4 가중치 적재 실패: {e}"))?,
+            ));
+            (drv, cx_addr, weights, free_mib, None)
+        };
+        let budget = std::env::var("DS_VRAM_BUDGET_MIB").ok()
+            .and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0);
         let free_mib = if weights.fitq_version == 2 {
-            let budget = std::env::var("DS_VRAM_BUDGET_MIB").ok()
-                .and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0);
             free_mib.map(|f| f.min(budget.unwrap_or(f))).or(budget)
         } else { free_mib };
         let ctx_env = std::env::var("DS_QWEN4_CTX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0);
-        let max_running = slots::parse_max_running(std::env::var("DS_MAX_RUNNING").ok().as_deref())?;
+        if pp.is_some() && ctx_env.is_some_and(|n| n > slots::QWEN4_CTX_LIMIT) {
+            return Err("Qwen4 PP DS_QWEN4_CTX는 최대 1048576이다".into());
+        }
         let slot_ctx_env = slots::parse_slot_ctx(std::env::var("DS_SLOT_CTX").ok().as_deref())?;
         if max_running == 1 && slot_ctx_env.is_some() {
             eprintln!("[qwen4] DS_SLOT_CTX는 DS_MAX_RUNNING>1에서만 쓴다 — 단일 모드는 기존 ctx 결정(DS_QWEN4_CTX/자동) 유지");
         }
-        let weights_total = weights.stats.resident_bytes + weights.stats.extra_bytes;
+        let head = pp.as_ref().map_or(weights, pp::Pipeline::head_weights);
+        let weights_total = weights.stats.resident_bytes + weights.stats.extra_bytes
+            + pp.as_ref().map_or(0, |_| head.stats.resident_bytes + head.stats.extra_bytes);
+        let pp_budget = pp.as_ref().map(|p| p.kv_budget(kv_fp16, budget)).transpose()?;
         let plan = slots::plan_qwen4_ctx(
             max_running,
             slot_ctx_env,
-            || match ctx_env {
-                Some(v) => v,
-                None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776), weights_total, ctx_request, kv_fp16),
-                None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
+            || match (ctx_env, pp_budget) {
+                (Some(v), _) => v,
+                (None, Some(bytes)) => ctx_for_budget(bytes, ctx_request, kv_fp16),
+                (None, None) if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776), weights_total, ctx_request, kv_fp16),
+                (None, None) => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
             },
             || {
                 let free = free_mib.unwrap_or(11776);
@@ -429,13 +450,17 @@ impl Qwen4GpuRuntime {
         // C4-P2.5A: VRAM Near 최대화 → 가용 RAM 비례 Far Pinned RAM 확장 → 사용자 명시 최우선(DS_KV_FAR_RAM=0이면 기존 그대로).
         let far_ram = slots::parse_far_ram(std::env::var("DS_KV_FAR_RAM").ok().as_deref());
         let resident = slots::parse_kv_resident(std::env::var("DS_KV_RESIDENT").ok().as_deref())?;
+        if pp.is_some() && resident.is_some_and(|n| n > slots::QWEN4_CTX_LIMIT) {
+            return Err("Qwen4 PP DS_KV_RESIDENT는 최대 1048576이다".into());
+        }
         let mem_available = std::fs::read_to_string("/proc/meminfo")
             .map(|s| ds_cuda::muse_slots::mem_available_bytes(&s))
             .unwrap_or(0);
         let free = free_mib.unwrap_or(11776);
         let kv = slots::plan_qwen4_slots(&slots::KvPlanInput {
             max_running,
-            vram_avail: (free.saturating_sub(fitq2_reserve_mib(free, kv_fp16)) << 20).saturating_sub(weights_total),
+            vram_avail: pp_budget.unwrap_or_else(||
+                (free.saturating_sub(fitq2_reserve_mib(free, kv_fp16)) << 20).saturating_sub(weights_total)),
             mem_available,
             cap: ctx_request,
             base_ctx: plan.slot_ctx,
@@ -444,6 +469,16 @@ impl Qwen4GpuRuntime {
             far_enabled: far_ram && !kv_fp16 && weights.fitq_version == 2 && plan.slot_ctx > ds_cuda::qwen4_qsa::QSA_DENSE_MAX,
         })?;
         let ctx = kv.slot_ctx;
+        if let Some(bytes) = pp_budget {
+            let need = if kv_fp16 {
+                ctx as u64 * slots::slot_token_bytes(true)
+            } else {
+                slots::slot_vram_bytes(1, kv.near_cap, ctx)?
+            };
+            if need > bytes {
+                return Err(format!("Qwen4 PP KV VRAM 부족(10층 환산): {need} B > {bytes} B"));
+            }
+        }
         if kv.far_cap() > 0 {
             eprintln!(
                 "[qwen4-far] {max_running}슬롯 × slot_ctx {ctx} = Near {} (VRAM) + Far {} (Pinned RAM {:.2} GiB, MemAvailable {:.1} GiB)",
@@ -467,7 +502,7 @@ impl Qwen4GpuRuntime {
                 );
             }
         }
-        let ko_gate_loaded = weights.ko_gate.is_some();
+        let ko_gate_loaded = head.ko_gate.is_some();
         let alpha_env = ko_gate_alpha_from(std::env::var("DS_KO_GATE_ALPHA").ok().as_deref())
             .map_err(|e| e.to_string())?;
         let ko_gate_alpha = if ko_gate_loaded {
@@ -487,13 +522,26 @@ impl Qwen4GpuRuntime {
             gu_nw: 4,
             dn_nw: 2,
         };
-        let exec: &'static Qwen4Exec<'static> = Box::leak(Box::new(
-            Qwen4Exec::new_slots_far(drv, weights, cfg, max_running, kv.near_cap)
-                .map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
-        ));
+        // M=4096 스크래치가 상호 배타 별칭으로 ~1.35 GiB로 절감되어 512K INT8에서도 기본 M=4096을 23 GiB 안에 수용한다.
+        let default_chunk_m = if free_mib.is_some_and(|f| f < 13_000) {
+            512
+        } else if kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
+            2048
+        } else {
+            4096
+        };
+        let chunk_m = env_usize("DS_QWEN4_CHUNK_M", default_chunk_m);
+        let (exec, pp_chunk) = if let Some(p) = &mut pp {
+            let (exec, chunk) = p.init(cfg, kv.near_cap, chunk_m)?;
+            (exec, Some(chunk))
+        } else {
+            let exec = Qwen4Exec::new_slots_far(drv, weights, cfg, max_running, kv.near_cap)
+                .map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?;
+            (&*Box::leak(Box::new(exec)), None)
+        };
 
         let spec_env = std::env::var("DS_SPEC_DECODE").ok();
-        let spec_enabled = qwen4_spec_decode_enabled_from(spec_env.as_deref());
+        let spec_enabled = pp.is_none() && qwen4_spec_decode_enabled_from(spec_env.as_deref());
         let drafter = match drafter_path {
             Some(path) if spec_enabled => {
                 let ddir = normalize_drafter_dir(path)?;
@@ -523,21 +571,13 @@ impl Qwen4GpuRuntime {
         if drafter.is_some() {
             exec.set_taps(true);
         }
-        // M=4096 스크래치가 상호 배타 별칭으로 ~1.35 GiB로 절감되어 512K INT8에서도 기본 M=4096을 23 GiB 안에 수용한다.
-        let default_chunk_m = if free_mib.is_some_and(|f| f < 13_000) {
-            512
-        } else if kv_fp16 || free_mib.is_some_and(|f| f < 21_500) {
-            2048
-        } else {
-            4096
+        let chunk = match pp_chunk {
+            Some(cp) => Some(cp),
+            None => Some(&*Box::leak(Box::new(ChunkPrefill::new(exec, chunk_m, drafter.is_some())
+                .map_err(|e| format!("Qwen4 청크 프리필 초기화 실패: {e}"))?))),
         };
-        let chunk_m = env_usize("DS_QWEN4_CHUNK_M", default_chunk_m);
-        let chunk: Option<&'static ChunkPrefill<'static, 'static>> = Some(Box::leak(Box::new(
-            ChunkPrefill::new(exec, chunk_m, drafter.is_some())
-                .map_err(|e| format!("Qwen4 청크 프리필 초기화 실패: {e}"))?,
-        )));
         let adaptive_env = std::env::var("DS_ADAPTIVE_SPEC").ok();
-        let adaptive_spec = qwen4_adaptive_spec_enabled_from(adaptive_env.as_deref());
+        let adaptive_spec = pp.is_none() && qwen4_adaptive_spec_enabled_from(adaptive_env.as_deref());
         let adapt_window = env_usize("DS_ADAPT_WINDOW", ADAPT_WINDOW);
         let adapt_down_avg = env_f64("DS_ADAPT_DOWN_AVG", ADAPT_DOWN_AVG);
         let adapt_up_avg = env_f64("DS_ADAPT_UP_AVG", ADAPT_UP_AVG);
@@ -554,7 +594,7 @@ impl Qwen4GpuRuntime {
         let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE") && kv.far_cap() == 0;
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
-        let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
+        let prefix_cache_req = pp.is_none() && qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
         let prefix_cache_on = if max_running > 1 {
             // Prefix 스냅샷은 직전 요청 KV가 같은 슬롯에 상주한다는 전제 → 슬롯이 바뀌면 오염. 다중 슬롯에서는 끈다.
             if prefix_cache_req {
@@ -602,7 +642,11 @@ impl Qwen4GpuRuntime {
                         eprintln!(
                             "[qwen4-vision] Zero-VRAM ViT 활성(상주 VRAM +0 MiB, 스크래치 재활용, max_tokens={cap})"
                         );
-                        (Some(&*Box::leak(Box::new(v))), Some(cap))
+                        let v = match &mut pp {
+                            Some(p) => p.vision(v),
+                            None => &*Box::leak(Box::new(v)),
+                        };
+                        (Some(v), Some(cap))
                     }
                     Ok(None) => (None, None),
                     Err(e) => {
@@ -613,6 +657,9 @@ impl Qwen4GpuRuntime {
             }
             _ => (None, None),
         };
+        if let Some(p) = &mut pp {
+            p.finish(kv.near_cap)?;
+        }
         eprintln!(
             "[qwen4] 적재 완료 {:.1}s dir={} ctx={} kv={} chunk={} spec={} adaptive={} ko_alpha={} qsa={} vision={} vram_weights={} MiB",
             t0.elapsed().as_secs_f64(),
@@ -625,12 +672,13 @@ impl Qwen4GpuRuntime {
             ko_gate_alpha,
             qsa_budget,
             vision.is_some(),
-            (weights.stats.resident_bytes + weights.stats.extra_bytes
+            (weights_total
                 + drafter.map(|d| d.weight_bytes).unwrap_or(0)) / (1024 * 1024)
         );
         // 공유 Prefix LRU는 다중 슬롯 전용(단독은 기존 O(1) 스냅샷 캐시).
         let shared_prefix_env = if max_running > 1 { std::env::var("DS_SHARED_PREFIX_MIB").ok() } else { Some("0".into()) };
         let rt = Self {
+            pp,
             drv,
             cx: cx_addr,
             weights,
@@ -679,6 +727,15 @@ impl Qwen4GpuRuntime {
             .map_err(|e| format!("CUDA 컨텍스트 바인딩 실패: {e}"))
     }
 
+    pub fn pp_info(&self) -> Option<crate::engine::PpHealthInfo> {
+        self.pp.as_ref()?.info
+    }
+
+    /// 전송 직후에는 두 번째 GPU가 현재 컨텍스트다. 헤드·페널티·샘플링을 모두 그곳에서 수행한다.
+    fn output_exec(&self) -> &Qwen4Exec<'static> {
+        self.pp.as_ref().map_or(self.exec, pp::Pipeline::head)
+    }
+
     /// 정적 런타임 정보(/health용).
     pub fn info(&self) -> Qwen4RuntimeInfo {
         Qwen4RuntimeInfo {
@@ -704,12 +761,13 @@ impl Qwen4GpuRuntime {
 
     /// GPU 실행기(Phase 1-B 스케줄러: `select_slot`·`reset_slot`·`step_batch_ar`).
     pub fn exec(&self) -> &'static Qwen4Exec<'static> {
+        assert!(self.pp.is_none(), "PP 실행기는 단일 GPU 스케줄러에 전달할 수 없다");
         self.exec
     }
 
     /// 청크 프리필(Phase 1-B 스케줄러: `prefill_step`).
     pub fn chunk_prefill(&self) -> Option<&'static ChunkPrefill<'static, 'static>> {
-        self.chunk
+        self.chunk.filter(|_| self.pp.is_none())
     }
 
     pub fn ctx(&self) -> usize {
@@ -739,11 +797,16 @@ impl Qwen4GpuRuntime {
     pub fn weights_bytes(&self) -> u64 {
         self.weights.stats.resident_bytes
             + self.weights.stats.extra_bytes
+            + self.pp.as_ref().map_or(0, |p| {
+                let stats = &p.head_weights().stats;
+                stats.resident_bytes + stats.extra_bytes
+            })
             + self.drafter.map(|d| d.weight_bytes).unwrap_or(0)
     }
 
     pub fn state_bytes(&self) -> usize {
         self.exec.state_bytes()
+            + self.pp.as_ref().map_or(0, pp::Pipeline::state_bytes)
             + self.drafter.map(|d| d.state_bytes()).unwrap_or(0)
             + self.chunk.map(|c| c.scratch_bytes()).unwrap_or(0)
     }
@@ -823,9 +886,11 @@ impl Qwen4GpuRuntime {
         let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
         let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
-        let out = cp
-            .prefill_mm(&expanded, &img_embeds, &mrope_pos, mrope_delta, self.drafter, need_host_logits)
-            .map_err(|e| format!("Qwen4 멀티모달 청크 프리필 실패: {e}"))?;
+        let out = if let Some(pp) = &self.pp {
+            pp.prefill(&expanded, need_host_logits, Some((&img_embeds, &mrope_pos, mrope_delta)))
+        } else {
+            cp.prefill_mm(&expanded, &img_embeds, &mrope_pos, mrope_delta, self.drafter, need_host_logits)
+        }.map_err(|e| format!("Qwen4 멀티모달 청크 프리필 실패: {e}"))?;
         let prefill_s = t0.elapsed().as_secs_f64();
         let eff_len = expanded.len();
         self.init_req_state(expanded, out, 1, pen, sampling, sampler)?;
@@ -856,7 +921,7 @@ impl Qwen4GpuRuntime {
             if !cfg.is_greedy() {
                 if let Some(k_top) = topk_k_for(&cfg) {
                     if pen.active() {
-                        self.exec
+                        self.output_exec()
                             .apply_verify_penalties(
                                 last_win_rows,
                                 &counts_keys,
@@ -870,8 +935,7 @@ impl Qwen4GpuRuntime {
                             )
                             .map_err(|e| format!("Qwen4 프리필 GPU 페널티 실패: {e}"))?;
                     }
-                    let rows = self
-                        .exec
+                    let rows = self.output_exec()
                         .extract_verify_topk(last_win_rows, k_top, 1.0 / cfg.temperature)
                         .map_err(|e| format!("Qwen4 프리필 로짓 추출 실패: {e}"))?;
                     if let Some(row) = rows.last() {
@@ -976,7 +1040,10 @@ impl Qwen4GpuRuntime {
         let t0 = Instant::now();
         let last_win_rows: usize;
         let mut cached_toks: usize = 0;
-        let out = if let Some(ref mut pc) = self.prefix_cache {
+        let out = if let Some(pp) = &self.pp {
+            last_win_rows = 1;
+            pp.prefill(prompt, need_host_logits, None)?
+        } else if let Some(ref mut pc) = self.prefix_cache {
             let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
             if !pc.tokens.is_empty()
                 && prompt.len() > pc.tokens.len()
@@ -1431,9 +1498,11 @@ impl Qwen4GpuRuntime {
             return Err(format!("컨텍스트 한계 도달({})", self.ctx));
         }
         let root = st.root;
-        self.exec
-            .step_graph(&st.seq, pos)
-            .map_err(|e| format!("Qwen4 AR 스텝 실패: {e}"))?;
+        if let Some(pp) = &self.pp {
+            pp.step(&st.seq, pos)
+        } else {
+            self.exec.step_graph(&st.seq, pos)
+        }.map_err(|e| format!("Qwen4 AR 스텝 실패: {e}"))?;
         let next = if st.sampling {
             st.note_context_token(root);
             let cfg = sampler.config;
@@ -1441,7 +1510,7 @@ impl Qwen4GpuRuntime {
             if !cfg.is_greedy() {
                 if let Some(k_top) = topk_k_for(&cfg) {
                     if st.penalties.active() {
-                        self.exec
+                        self.output_exec()
                             .apply_ar_penalties(
                                 &st.counts_keys,
                                 &st.gen_keys,
@@ -1450,8 +1519,7 @@ impl Qwen4GpuRuntime {
                             )
                             .map_err(|e| format!("Qwen4 AR GPU 페널티 실패: {e}"))?;
                     }
-                    let rows = self
-                        .exec
+                    let rows = self.output_exec()
                         .extract_ar_topk(k_top, 1.0 / cfg.temperature)
                         .map_err(|e| format!("Qwen4 AR 로짓 추출 실패: {e}"))?;
                     if let Some(row) = rows.first() {
@@ -1466,8 +1534,7 @@ impl Qwen4GpuRuntime {
             if let Some(tok) = gpu_tok {
                 tok
             } else {
-                let mut logits = self
-                    .exec
+                let mut logits = self.output_exec()
                     .read_logits()
                     .map_err(|e| format!("Qwen4 로짓 읽기 실패: {e}"))?;
                 if logits.len() < VOCAB {
@@ -1480,7 +1547,7 @@ impl Qwen4GpuRuntime {
                 sampler.sample(&mut logits)
             }
         } else {
-            self.exec
+            self.output_exec()
                 .read_next_token()
                 .map_err(|e| format!("Qwen4 argmax 읽기 실패: {e}"))?
         };
@@ -1865,6 +1932,9 @@ impl Qwen4GpuRuntime {
     }
 
     fn check_slot(&self, slot: usize) -> Result<(), String> {
+        if self.pp.is_some() {
+            return Err("Qwen4 PP에서는 배치 슬롯을 사용할 수 없다".into());
+        }
         if slot >= self.max_running {
             return Err(format!("슬롯 {slot} ≥ DS_MAX_RUNNING {}", self.max_running));
         }
@@ -2291,7 +2361,14 @@ impl Qwen4GpuRuntime {
             }
         }
         self.req = None;
-        let _ = self.bind_ctx();
+        if let Some(pp) = &self.pp {
+            if let Err(e) = pp.reset_head() {
+                eprintln!("[qwen4-pp] 두 번째 GPU 요청 종료 실패: {e}");
+            }
+        }
+        if self.bind_ctx().is_err() {
+            return;
+        }
         if let Err(e) = self.exec.synchronize() {
             eprintln!("[qwen4] 요청 종료 동기화 실패: {e}");
         }
@@ -2386,9 +2463,12 @@ fn warm_fits(available: u64, bytes: u64) -> bool {
 // 10개 전역 어텐션층의 K/V, 2×16 FP16 스케일, QSA 4토큰당 128 FP16 블록 키.
 // 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
 fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
-    let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 64 + 64);
     let reserve = fitq2_reserve_mib(free_mib, fp16);
-    let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
+    ctx_for_budget((free_mib.saturating_sub(reserve) << 20).saturating_sub(weights), requested, fp16)
+}
+
+fn ctx_for_budget(bytes: u64, requested: usize, fp16: bool) -> usize {
+    let capacity = bytes / slots::slot_token_bytes(fp16);
     let cap = [1048576, 524288, 393216, 262144, 131072, 65536, 32768, 16384]
         .into_iter()
         .find(|&n| n <= capacity)

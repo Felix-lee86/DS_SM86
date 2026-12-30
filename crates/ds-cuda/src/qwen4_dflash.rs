@@ -308,8 +308,9 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             }
         }
         let expected_rot = if ex.fq2.is_some() { 128 } else { 2048 };
-        if ex.w.lm_head.rot_in != expected_rot || ex.w.lm_head.n != VOCAB {
-            return Err(format!("lm_head 계약 위반: rot_in {} n {}", ex.w.lm_head.rot_in, ex.w.lm_head.n));
+        let (_, lm) = ex.w.output()?;
+        if lm.rot_in != expected_rot || lm.n != VOCAB {
+            return Err(format!("lm_head 계약 위반: rot_in {} n {}", lm.rot_in, lm.n));
         }
 
         let km = KMod::load(drv, QWEN4_DFLASH_STEM)?;
@@ -630,14 +631,14 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             }
             b.xn
         };
+        let (_, lm) = self.ex.w.output()?;
         if self.ex.fq2.is_none() {
-            let (x, sg, y) = (hn1, self.ex.w.lm_head.sign_in, b.hrot);
+            let (x, sg, y) = (hn1, lm.sign_in, b.hrot);
             let mut p = kargs![x, sg, y];
             unsafe { self.ex.lay.launch("qwen4_rot_in2048_f32", [1, head as u32, 1], 256, 0, st, &mut p)? };
         }
         // 타깃과 동일한 KO-Gate(alpha)를 드래프터 로짓에도 적용(rank-1이면 lm_head 커널 내 1방 융합: apply_ko_gate 7 MB R+W 제거!).
         let alpha = self.ex.alpha.get();
-        let lm = &self.ex.w.lm_head;
         // KO-Gate rank-1 헤드 융합: FITQ2는 lm_head 에필로그(H14, 타깃과 같은 커널), FITQ1은 TC GEMV.
         let fused_kg = alpha != 0.0
             && self.ex.w.ko_gate.as_ref().is_some_and(|kg| kg.rank == 1)
@@ -665,9 +666,9 @@ impl<'a, 'd: 'a> Qwen4Drafter<'a, 'd> {
             unsafe { self.km.launch("qwen4_dflash2_gemv_tc_kw1_kg", [blk as u32, 1, 1], 128, 0, st, &mut args)? };
         } else {
             if self.ex.fq2.is_some() {
-                self.ex.batch(st, head).dense(hn1, &self.ex.w.lm_head, b.logits, false)?;
+                self.ex.batch(st, head).dense(hn1, lm, b.logits, false)?;
             } else {
-                self.gemm(b.hrot, &[(&self.ex.w.lm_head, b.logits)], head, 1)?;
+                self.gemm(b.hrot, &[(lm, b.logits)], head, 1)?;
             }
             if alpha != 0.0 {
                 if let Some(kg) = self.ex.w.ko_gate.as_ref() {

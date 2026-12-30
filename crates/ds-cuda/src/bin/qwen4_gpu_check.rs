@@ -410,7 +410,7 @@ fn do_check<'d>(drv: &'d CudaDriver, st: &CudaStream<'_>, k: &Qwen4Kernels<'_>, 
         let e = w.exact(&name)?.clone();
         check_exact(drv, st, k, &fq, &name, &e, &ms, &mut rows)?;
     }
-    check_lm_head(drv, st, k, &fq, &w.lm_head, &mut rows)?;
+    check_lm_head(drv, st, k, &fq, w.output()?.1, &mut rows)?;
     check_ko(drv, st, k, w, dir, &mut rows)?;
     let bad: Vec<&Row> = rows.iter().filter(|r| !r.pass()).collect();
     println!("\n== 정확도 게이트(cos ≥ {COS_GATE}, rel_l2 ≤ {REL_GATE:e}): 행 {}개 중 FAIL {}개 ==", rows.len(), bad.len());
@@ -548,7 +548,7 @@ fn do_bench<'d>(drv: &'d CudaDriver, st: &CudaStream<'d>, k: &Qwen4Kernels<'_>, 
         report(label, v.len(), format!("[{},{}]", v[0].n, v[0].k), us, v.iter().map(packed_bytes).sum::<f64>() / v.len() as f64);
     }
     {
-        let l = &w.lm_head;
+        let l = w.output()?.1;
         let us = b.time_graph(20, |_| k.gemv_plain8(st, dx.as_raw(), l.data, l.s_row, dy.as_raw(), 1, l.n, l.k).map(|_| ()))?;
         // lm_head 출력 버퍼는 248320 float 필요
         report("plain8 lm_head", 1, format!("[{},{}]", l.n, l.k), us, packed_bytes(l));

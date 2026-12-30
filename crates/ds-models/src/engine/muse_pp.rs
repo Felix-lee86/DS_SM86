@@ -22,19 +22,6 @@ const MUSE_PP_MIN_NEAR_CELLS: u32 = 4_096;
 /// Near 셀 산정 단위(Global 블록 바운드 64토큰 정렬).
 const MUSE_PP_NEAR_ALIGN: u32 = 64;
 
-/// `/health` `pp` 필드 원천.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MusePpInfo {
-    pub devices: [i32; 2],
-    pub split_layer: u32,
-    pub transport: &'static str,
-    /// 스테이지별 이 엔진이 점유한 VRAM(적재 전후 `cuMemGetInfo` 여유량 차이).
-    pub stage0_vram_bytes: u64,
-    pub stage1_vram_bytes: u64,
-    /// 병목 스테이지 기준으로 확정한 Near(VRAM 상주) KV 셀.
-    pub near_cells: u32,
-}
-
 /// `DS_PP_DEVICES`가 2장 PP를 요청했는지(형식 오류는 그대로 전달).
 pub(super) fn pp_requested() -> std::result::Result<bool, String> {
     ds_cuda::parse_pp_devices(std::env::var("DS_PP_DEVICES").ok().as_deref()).map(|d| d.is_some())
@@ -426,8 +413,8 @@ impl MusePpStage1 {
         }
     }
 
-    pub(super) fn info(&self) -> MusePpInfo {
-        MusePpInfo {
+    pub(super) fn info(&self) -> PpHealthInfo {
+        PpHealthInfo {
             devices: self.plan.devices,
             split_layer: self.split(),
             transport: self.bridge.transport().as_str(),
