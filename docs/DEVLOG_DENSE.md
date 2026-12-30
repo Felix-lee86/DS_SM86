@@ -66,3 +66,7 @@
 - **SWA 링=창 스테이징 커밋 교훈:** SWA 링 셀 수가 창(`2048`)과 같아 드래프트 KV를 링에 직접 쓰면 확정 셀을 덮는다 → 기존 `muse_qkv_prep_append_kernel`로 스테이징하고 수락분만 `kv_commit_batch_kernel` 슬롯 오프셋 커밋(롤백 복사 `0 B`).
 - **L2 discard 정직한 기각:** `DS_L2_DISCARD` 8K A/B `2,873.3 vs 2,872.0 tok/s`로 이득 없음 → 기본 `"0"`(옵트인).
 
+
+### v3.2.0 고도화 누적 (`[C4-P27-1/2]`, `2c04abc` · `67f8eb4`)
+- **GPU Top-K + 드래프터 Coupled Gumbel-Max (`2c04abc`):** `C=4 T=0.7 p=0.95` **`100.73 → 269.55 tok/s` (`2.68×`)**, 혼합 `0/0/0.7/0.7` `193.01 tok/s` (자기 키 `4/4`, 누수 0), `C=1/2/4 T=0` `400.91 / 483.25 / 392.80 tok/s` (`AR==Spec 7/7`).
+- **Unified Decode+Prefill 1-Pass (`67f8eb4`, `DS_UNIFIED_STEP_ROWS=64` 기본):** 3슬롯 디코드 중 4K 콜드 프리필 ITL 분리 `103.2ms` → **Unified `M=64` `81.5ms (-21%, 종전 207.2ms 대비 2.54×)`** (창 내 디코드 `110→142 tok/s +29%`, 4K PF `621→604 -3%`), **`M=32` `51.0ms (-51%, 종전 대비 4.06×)`** (창 내 디코드 `195 +77%`, 4K PF `359 -42%`). 동시 수정: `commit_batch_spec_kv`의 `global_bounds` 슬롯 오프셋 누락 및 GPU Top-K 17행 분할 처리.

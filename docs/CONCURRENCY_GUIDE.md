@@ -3,7 +3,7 @@
 > **가장 중요한 기본값:** `DS_MAX_RUNNING=1` (미지정 시 기본). 단독 1명 경로는 100% 그대로 보존되며, 24GB 단독 자동 컨텍스트(`Muse 1M` / `Qwen4 384K`)·SpeedBench·`AR==Spec` 동작에 아무 영향이 없습니다.
 > 동시성을 켜려면 `DS_MAX_RUNNING=2..4`를 명시합니다. 이때만 Continuous Batcher·4슬롯 파티션·공유 Prefix·배치 Spec이 활성화됩니다.
 
-모든 수치/동작은 `feat/concurrency-max4` (`7b1c01e`) 코드 기준이며, 실측 검증 구성은 **RTX 3090 24GB + 128GB DDR4**입니다. 아래 12/16GB·32/64GB 예시는 같은 자동 산정 규칙 기반의 기동 예시이며, 실기 검증은 24GB/128GB 조합만 수행했습니다.
+모든 수치/동작은 `feat/concurrency-max4` (`67f8eb4`, `v3.2.0`) 코드 기준이며, 실측 검증 구성은 **RTX 3090 24GB + 128GB DDR4**입니다. 아래 12/16GB·32/64GB 예시는 같은 자동 산정 규칙 기반의 기동 예시이며, 실기 검증은 24GB/128GB 조합만 수행했습니다.
 
 ---
 
@@ -21,7 +21,7 @@
 | `DS_MUSE_BATCH_SPEC` | 활성(`1`) | Muse `B>=2` 배치 Spec(`B×K<=16`) 사용. `0`이면 기존 배치 AR 폴백 | `0` 또는 `1`. `B=1` 단독 경로는 영향 없음. (참고: `DS_MUSE_BATCH_SPEC_GRAPH=0`은 그래프 대신 eager) |
 | `DS_UNIFIED_STEP_ROWS` | `64` | Muse 디코드(B≤3)+프리필 1슬롯 통합 1-Pass 목표 행 수 `M=D+P`(디코드 Spec `D=B×K` + 프리필 `P`). `0`이면 기존 분리(디코드 라운드 + 프리필 청크) | `0` 또는 `32`/`64`(그 외 값은 16·32·64로 올림, 16은 진단용). GPU0 실측(3슬롯 디코드 중 4K 콜드): 64는 프리필 −3%·ITL −21%, 32는 ITL −50%·프리필 −44% → 기본 64. Qwen4는 미적용(MoE·GDN `M≤8`) |
 | `DS_MUSE_PACKED_PREFILL_MAX` | `64` | Muse 패킹 직독 프리필 적용 상한 행 수. `17..max` 행이 `m32` 패킹 직독 경로, `0`은 기존 경로 | `0` 또는 `17..64`. 커널 상한 64(`m64`는 레지스터 스필로 기각, `m32` 2회 런치) |
-| `DS_QWEN4_BATCH_SPEC` | `3` | Qwen4 배치 Spec을 적용할 최대 동시 슬롯 수 `B`. 미지정·`1`은 `3`, `0`은 끔(배치 AR) | `0` 또는 `2..4`. 실측상 `B=4`는 드래프터 직렬 병목으로 `0.98×` → 기본 `3` 권장 |
+| `DS_QWEN4_BATCH_SPEC` | `4` | Qwen4 배치 Spec을 적용할 최대 동시 슬롯 수 `B`. 미지정·`1`은 `4`, `0`은 끔(배치 AR) | `0` 또는 `2..4`. 다중 슬롯 배치 드래프터 통합(`2c04abc`)으로 `B=4` 실측 `487.82 tok/s`(동회 AR `401.14` 대비 `+21.6%`) 달성 → 기본값 `4` |
 | `DS_L2_DISCARD` | `0`(옵트인) | dead scratch에 `discard.global.L2` (`CCTL.E.RML2`) 적용 | `0`(끔) 권장. `1/true/on` 옵트인. 8K A/B 실측 `Muse 2,873.3 vs 2,872.0`, `Qwen4 6,406.6 vs 6,424.0 tok/s`로 이득 없음 |
 | `DS_PREFILL_IDLE_CHUNK` | `4096` | 활성 Decode가 없을 때 프리필 1스텝 상한(보조 설정) | 기본 유지 권장. `>= DS_PREFILL_INTERLEAVE_CHUNK` |
 
@@ -174,5 +174,5 @@ python scripts/eval/dolsoe_eval.py --base-url http://127.0.0.1:8096 --model <mod
 ```
 
 - `/health`: `max_running`(실제 활성 슬롯 수), `slot_ctx`, `near_cap`, `prefix_cache`, `watchdog`(치명 오류 12종 카운터 + `total`).
-- `cargo test --workspace`: **676 PASS / 경고 0**. 로컬 평가 테스트: `python -m unittest discover -s scripts/eval -p "test_*.py"`.
+- `cargo test --workspace`: **687 PASS / 경고 0**. 로컬 평가 테스트: `python -m unittest discover -s scripts/eval -p "test_*.py"`.
 - 공식 실측 장표: [`docs/BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png`](BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png) · 릴리스 Q&A: [`docs/RELEASE_QA_v3.2.0.md`](RELEASE_QA_v3.2.0.md)

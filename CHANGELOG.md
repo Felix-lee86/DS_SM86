@@ -8,6 +8,33 @@
 - **마이너 (`X.Y.0`)**: 하위 호환 신규 기능·성능 트랙 추가
 - **패치 (`X.Y.Z`)**: 버그픽스·문제해결
 
+## [3.2.0] - 2026-12-30 (마이너 업데이트 — 다중 동시성 `DS_MAX_RUNNING=1..4` · 배치 Spec · 능동 Far 1M×4 · 공유 Prefix · Unified 1-Pass)
+
+### 추가 (Added)
+- **다중 동시성 Continuous Batcher (`DS_MAX_RUNNING=1..4`, 기본값 `1` 완전 비회귀 — `crates/ds-server/src/batch_scheduler*.rs`, `crates/ds-cuda/src/{muse_slots,muse_batch,qwen4_slots}.rs`)**:
+  - `DS_MAX_RUNNING=1` 미지정 기본값은 기존 단독 경로를 100% 보존. `2..4` 지정 시 4슬롯 고정 파티션, FIFO 입장, 배타 이미지 격리, Bounded Prefill 인터리빙, 취소/타임아웃 즉시 회수 가동.
+- **능동 Far Pinned RAM KV 자동 산정 (`plan_qwen4_slots`, `plan_muse_slots`, `DS_KV_FAR_RAM=1` 기본, `DS_KV_RESIDENT`, `DS_SLOT_CTX`)**:
+  - Qwen4 `MemAvailable − 42 GiB(PLE) − 16 GiB` / Muse `MemAvailable − 16 GiB` 예산 내에서 Near VRAM 최대화 + Far Pinned RAM Zero-Copy(`*_far` 5커널 `0 spill / 0 LDL·STL`)로 자동 확장.
+  - 24GB/128GB 실측: **Muse `1M × 4슬롯` (`Near 128K + Far 896K`)**, **Qwen4 단독 `1M` (`Near 384K + Far 640K`) · 4슬롯 `1M × 4슬롯` (`Near 32K + Far 992K`)**, 반복 요청 VRAM Δ `0 B`.
+- **다중 슬롯 공유 Prefix D2D 복원 (`DS_SHARED_PREFIX_MIB=512`, `prefix_shared.rs`)**:
+  - 선두 연속 시스템 턴 경계 체크포인트 저장 + 해시·원문 일치 검증 LRU.
+  - 8K 시스템 + 다른 질문 실측: **Qwen4 TTFT `1,419.9 → 88~92 ms` (`15.4~16.1×` 단축, `cached 8,208`, 정답 `4/4`, VRAM Δ `0 B`)**, **Muse `1,834 → 180.5 ms` (`10.16×`)**.
+- **다중 슬롯 배치 Spec (`B×K`) · 파이프라인 공통 `T>0` GPU Top-K + Coupled Stateless Gumbel-Max · Qwen4 다중 슬롯 배치 드래프터 (`kernels/sm86/{common_sm86,qwen4_dflash_batch_sm86,fitq2_sm86,attn_sm86}.cu`, `crates/ds-cuda/src/topk_gpu.rs`, `crates/ds-core/src/sampler.rs`)**:
+  - `fitq2_mma_m32_fused(_group)_kernel` (`119/102 regs, 0 spill`), `attn_mma_i8_batch_spec_kernel` (`183 regs, 0 spill`), `ds_row_topk_f32` (`29 regs, 0 spill`, `Z_all` 직접 nucleus 절단 + 경계 행만 원본 폴백), `qwen4_dflash_batch_sm86.cu` 4커널 (`0 spill`).
+  - **Muse (`3.8bpw + DFlash2`):** `C=2 T=0` **`93.45 → 483.25 tok/s (5.17×)`**, `C=4 T=0` **`162.1 → 392.80 tok/s (2.42×)`**, **`C=4 T=0.7` `100.73 → 269.55 tok/s (2.68×)`**, 혼합 `0/0/0.7/0.7` `193.01 tok/s` 자기 키 `4/4` 누수 `0`, `AR==Spec 7/7`.
+  - **Qwen4 (`3.75bpw + DFlash2`):** `C=2` **`257.3 → 531.12 (2.06×)`**, `C=3` **`319.6 → 438.01 (1.37×)`**, **`C=4` `374.55(AR 384) → 487.82 tok/s` (동회 AR `401.14` 대비 `+21.6%`, `DS_QWEN4_BATCH_SPEC=4` 기본 복원)**, **`C=4 T=0.7` `75.54 → 448.47 tok/s (5.94×)`**, `AR==Spec 10/10`, 문서 키 `4/4` 누수 `0`.
+- **파이프라인 공통 `SlotBackend::unified_step` + Muse Unified Decode+Prefill 1-Pass (`DS_UNIFIED_STEP_ROWS=64` 기본 / `32` 저지연 옵션, `attn_mma_i8_unified_kernel` `183 regs, 0 spill`)**:
+  - 3슬롯 디코드 중 4K 콜드 프리필 실측: 이전 분리(`207.2 ms`) → 분리 64청크(`103.2 ms`) → **Unified `M=64`(기본) `ITL 81.5 ms` (`2.54×` 단축, 창 내 디코드 `+29%`, 4K PF `-3%`)**, **Unified `M=32` `ITL 51.0 ms` (`4.06×` 단축, 창 내 디코드 `+77%`)**. Qwen4는 3분할 H2D(`67.11MB→4MB`)로 `ITL 81.5→72.2 ms`, 256청크 최적 유지 실측 확정.
+- **운영 안정성 & 공식 평가/문서:**
+  - 12종 치명 오류 Watchdog (`crates/ds-server/src/watchdog.rs`, `/health watchdog`, sticky/패닉 시 `exit(2)`).
+  - `DS_L2_DISCARD` (`discard.global.L2`, 8K A/B 이득 없음 실측 → 기본 `"0"` 옵트인).
+  - 8번째 공식 평가 축 `scripts/eval/axis_concurrency.py` (`dolsoe_eval.py` 통합, 단위 테스트 18 PASS), `docs/CONCURRENCY_GUIDE.md`, `docs/RELEASE_QA_v3.2.0.md`, 순우리말 조선 성적표 `docs/BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png` (`scripts/eval/make_concurrency_chart.py` + `scripts/eval/fonts/Shilla_Culture(B/M).ttf`).
+
+### 수정 (Fixed)
+- **Muse 배치 Spec 커밋 `global_bounds` 슬롯 오프셋 누락 수정 (`crates/ds-cuda/src/muse_batch.rs::slot_bindings`)**: 64토큰 블록 완성 시 타 슬롯의 블록 요약이 슬롯 0 바운드에 덮어써지던 잠재 오염을 공용 `slot_bindings`로 근본 수정.
+- **GPU Top-K 17행 초과 분할 처리 (`crates/ds-cuda/src/muse_gpu_exec.rs`)**: Unified `B=2(D=16) + head=1` (17행) `T>0` 시 16행 단위 안전 분할 실행.
+- **검증 게이트:** 21 cubin 630함수 전원 `spill 0 B`, `cargo test --workspace` **687 PASS / 경고 0**, `ds-server --release` 경고 0.
+
 ## [3.1.0] - 2026-12-29 (마이너 업데이트 — `Hy4.1-flash` 235B MoE 단일 24GB 공식 지원 · `Qwen4 FITQ2` 대규모 무손실 가속 · 공식 LongCTX 통합)
 
 ### 추가 (Added)

@@ -69,3 +69,10 @@
 | **Far 가상 기저 Zero-Copy 5커널** | `qwen4_attn_prep_kv_mrope_far_f32`, `qwen4_attn_prep_kv_batch_slot_far_f32`, `qwen4_attn_qsa_gqa_i8_tc_far_part`, `qwen4_attn_qsa_gqa_i8_tc_batch_slot_far_part`, `pf_attn_tc2_i8_far` | `pos/tk < near_cap`이면 VRAM, `>= near_cap`이면 슬롯 Far Pinned RAM 가상 기저를 그대로 전달(Zero-Copy, 커널 분기 1회). `far_cap == 0`이면 기존 심볼 호출(SASS 100% 동일) | Qwen4 단독 `Near 384K + Far 640K = 1M`, 4슬롯 `Near 32K + Far 992K = 1M×4`, Far 경계 `Near 4096 + Far 4096` 비밀키 `4/4` 누수 0 |
 | **반증: `discard.global.L2` (`CCTL.E.RML2`)** | `common_sm86.cu` (`l2_discard`), `ds-cuda::l2_discard` | 128B 단위 discard, 8 MiB 미만 no-op, 안쪽 정렬. dead scratch(청크 입력 emb/ple, DFlash 5탭 concat)에만 연결, 기존 19 cubin BYTE-SAME | Qwen4 8K `6,406.6(on) vs 6,424.0(off)`, Muse 8K `2,873.3 vs 2,872.0 tok/s` → **프리필 이득 없음 실측 반증**. 기본 옵트인 `"0"`(성능 레버로 재시도 금지) |
 
+
+### v3.2.0 고도화 신규 커널 감사 (`[C4-P27-1/2]`, `2c04abc` · `67f8eb4`, 총 21 cubin 630함수 `spill 0 B`)
+| 커널 (`kernels/sm86/`) | `regs` | `smem` | `stack / spill / LDL·STL` | 핵심 원리 & 실측 |
+|---|---:|---:|---|---|
+| `common_sm86.cu::ds_row_topk_f32` | 29 | ~4 KB | `0 / 0·0 / 0·0` | 행당 1 CTA 8-bit 기수 선택 + 256 비토닉 정렬 + `f64` Z 합산(`4.43e-8` 상대오차), M16 D2H `16.5 KB` → Muse `T0.7 2.68×` / Qwen4 `T0.7 5.94×` |
+| `qwen4_dflash_batch_sm86.cu` (`q4db_{conv,prep,attn,select}`) | 19/26/166/38 | ≤32 KB | `0 / 0·0 / 0·0` | `qwen4_dflash_ops.cuh` 산술 공유 + 슬롯별 컨볼루션·링 경계 분리, 단독 cubin 100% BYTE-SAME → Qwen4 `B=4` 엔진 `16.68→12.70 ms` |
+| `attn_sm86.cu::attn_mma_i8_unified_kernel` | 183 | 25,472 B | `0 / 0·0 / 0·0` | 기존 13함수 SASS 100% 보존, `meta_stride=64` 래퍼 24줄로 `D≤16` 디코드 처리 + 프리필 `P`행 기존 FA2 재사용 → Muse ITL `103.2→81.5ms` (`M32 51.0ms`) |

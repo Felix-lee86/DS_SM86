@@ -1,162 +1,351 @@
-"""동시성 Phase 3 공식 2×2 벤치마크 장표 생성 (RTX 3090 24GB + 128GB DDR4 1차 실측 전용)."""
-import argparse
-from pathlib import Path
+#!/usr/bin/env python3
+"""돌쇠엔진 v3.2.0 공식 동시성 벤치마크 성적표 생성기 (순우리말 조선 한지 서식).
 
+- 신라문화체(scripts/eval/fonts/Shilla_Culture(B/M).ttf)를 직접 로드해 OS 무관 100% 동일 재현.
+- 모든 수치는 RTX 3090 24GB + 128GB DDR4 1차 GPU0 실측치(feat/concurrency-max4 67f8eb4).
+"""
+
+import math
+import os
+from pathlib import Path
+import numpy as np
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
+from PIL import Image, ImageDraw, ImageFont
 
-BG = '#0b1220'
-PANEL = '#111b2e'
-GRID = '#26364f'
-TEXT = '#e6edf8'
-MUTED = '#93a4bd'
-BEFORE = '#64748b'
-ACCENTS = {'p1': '#38bdf8', 'p2': '#a78bfa', 'p3': '#34d399', 'p4': '#fbbf24'}
+ROOT = Path(__file__).resolve().parents[2]
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
+SHILLA_B = str(FONT_DIR / "Shilla_Culture(B).ttf")
+SHILLA_M = str(FONT_DIR / "Shilla_Culture(M).ttf")
+OUT_PATH = ROOT / "docs" / "BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png"
+TMP_CHART = Path(__file__).resolve().parent / "_tmp_chart_v320.png"
 
-FONT_CANDIDATES = [
-    ('C:/Windows/Fonts/malgun.ttf', 'C:/Windows/Fonts/malgunbd.ttf', 'Malgun Gothic'),
-    ('/usr/share/fonts/truetype/nanum/NanumGothic.ttf', '/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf', 'NanumGothic'),
-    ('/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf', '/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf', 'NanumBarunGothic'),
-    ('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', 'Noto Sans CJK KR'),
-]
+if not (os.path.exists(SHILLA_B) and os.path.exists(SHILLA_M)):
+    raise FileNotFoundError(f"신라문화체 TTF 누락: {FONT_DIR}")
 
-
-def setup_font():
-    for regular, bold, family in FONT_CANDIDATES:
-        if Path(regular).is_file():
-            font_manager.fontManager.addfont(regular)
-            if Path(bold).is_file():
-                font_manager.fontManager.addfont(bold)
-            plt.rcParams['font.family'] = family
-            plt.rcParams['axes.unicode_minus'] = False
-            return family
-    plt.rcParams['axes.unicode_minus'] = False
-    return 'DejaVu Sans'
+font_manager.fontManager.addfont(SHILLA_B)
+font_manager.fontManager.addfont(SHILLA_M)
+SHILLA_M_NAME = font_manager.FontProperties(fname=SHILLA_M).get_name()
 
 
-def style_axis(ax, title, subtitle, accent):
-    ax.set_facecolor(PANEL)
-    for spine in ax.spines.values():
-        spine.set_color(GRID)
-        spine.set_linewidth(0.8)
-    ax.tick_params(colors=TEXT, labelsize=10)
-    ax.grid(True, axis='y', color=GRID, linewidth=0.7, alpha=0.8)
-    ax.set_axisbelow(True)
-    ax.set_title(title, color=TEXT, fontsize=14, fontweight='bold', loc='left', pad=26)
-    ax.text(0.0, 1.02, subtitle, transform=ax.transAxes, color=MUTED, fontsize=9.2, va='bottom')
+def make_hanji_bg(w: int, h: int, seed: int = 20261230) -> Image.Image:
+    """따뜻한 한지 질감 + 닥나무 섬유결 + 은은한 고서 바램 생성."""
+    rng = np.random.default_rng(seed)
+    base = np.zeros((h, w, 3), dtype=np.float32)
+    base[:, :, 0] = 243.0
+    base[:, :, 1] = 234.0
+    base[:, :, 2] = 211.0
+
+    low = rng.normal(0, 1.0, (h // 32 + 1, w // 32 + 1)).astype(np.float32)
+    low_img = Image.fromarray(((low - low.min()) / (low.max() - low.min() + 1e-6) * 255).astype(np.uint8))
+    low_up = np.asarray(low_img.resize((w, h), Image.BICUBIC), dtype=np.float32) / 255.0 - 0.5
+    base += low_up[:, :, None] * np.array([12.0, 11.0, 9.0], dtype=np.float32)
+    base += rng.normal(0, 2.2, (h, w, 1)).astype(np.float32)
+
+    h_fib = rng.normal(0, 1.2, (h, w // 8 + 1)).astype(np.float32)
+    h_img = Image.fromarray(np.clip(128 + h_fib * 20, 0, 255).astype(np.uint8)).resize((w, h), Image.BILINEAR)
+    h_arr = (np.asarray(h_img, dtype=np.float32) - 128.0) / 20.0
+    base += h_arr[:, :, None] * np.array([1.4, 1.2, 0.8], dtype=np.float32)
+
+    yy, xx = np.mgrid[0:h, 0:w]
+    nx = (xx - w * 0.5) / (w * 0.5)
+    ny = (yy - h * 0.5) / (h * 0.5)
+    r2 = np.clip(nx * nx * 0.7 + ny * ny * 0.7, 0.0, 1.5)
+    vig = np.clip((r2 - 0.55) * 18.0, 0.0, 22.0)
+    base[:, :, 0] -= vig * 0.65
+    base[:, :, 1] -= vig * 0.85
+    base[:, :, 2] -= vig * 1.15
+
+    img = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(img, "RGBA")
+    for _ in range(260):
+        x0 = int(rng.integers(0, w))
+        y0 = int(rng.integers(0, h))
+        ang = rng.uniform(0, 2 * math.pi)
+        length = rng.uniform(10, 42)
+        x1 = int(x0 + math.cos(ang) * length)
+        y1 = int(y0 + math.sin(ang) * length)
+        shade = int(rng.integers(185, 220))
+        alpha = int(rng.integers(18, 42))
+        draw.line([(x0, y0), (x1, y1)], fill=(shade, shade - 12, shade - 28, alpha), width=1)
+    return img
 
 
-def grouped_bars(ax, categories, before, after, notes, accent, fmt_before='{:.1f}', fmt_after='{:.2f}'):
-    xs = range(len(categories))
-    width = 0.34
-    b1 = ax.bar([x - width / 2 for x in xs], before, width, color=BEFORE, label='기준 (이전)', zorder=3)
-    b2 = ax.bar([x + width / 2 for x in xs], after, width, color=accent, label='신규 (Phase 3)', zorder=3)
-    ax.set_xticks(list(xs))
-    ax.set_xticklabels(categories, color=TEXT, fontsize=10.5)
-    ax.set_ylabel('tok/s', color=MUTED, fontsize=10)
-    for rect, value in zip(b1, before):
-        ax.text(rect.get_x() + rect.get_width() / 2, value, fmt_before.format(value), ha='center', va='bottom',
-                color=MUTED, fontsize=8.5)
-    top = max(after + before) if (after or before) else 1
-    for rect, value, note in zip(b2, after, notes):
-        ax.text(rect.get_x() + rect.get_width() / 2, value, f"{fmt_after.format(value)}\n{note}", ha='center',
-                va='bottom', color=TEXT, fontsize=9, fontweight='bold', linespacing=1.1)
-    ax.set_ylim(0, top * 1.28)
-    ax.legend(loc='upper right', frameon=False, fontsize=9, labelcolor=TEXT, ncol=1)
-    return b1, b2
+def draw_traditional_frame(img: Image.Image) -> Image.Image:
+    """전통 홍사란 이중 붉은 테두리 + 네 모서리 전통 꺾쇠 문양."""
+    w, h = img.size
+    draw = ImageDraw.Draw(img, "RGBA")
+    red_dark = (152, 40, 32, 225)
+    red_soft = (176, 56, 44, 175)
+    ink_soft = (64, 52, 40, 140)
+
+    m1, m2 = 44, 60
+    draw.rectangle([m1, m1, w - m1, h - m1], outline=red_dark, width=6)
+    draw.rectangle([m2, m2, w - m2, h - m2], outline=red_soft, width=2)
+
+    cs = 28
+    for cx, cy, sx, sy in [
+        (m2, m2, 1, 1),
+        (w - m2, m2, -1, 1),
+        (m2, h - m2, 1, -1),
+        (w - m2, h - m2, -1, -1),
+    ]:
+        draw.line([(cx + sx * cs, cy), (cx + sx * cs, cy + sy * cs), (cx, cy + sy * cs)], fill=red_dark, width=3)
+        draw.line(
+            [(cx + sx * (cs - 10), cy + sy * 10), (cx + sx * (cs - 10), cy + sy * (cs - 10)), (cx + sx * 10, cy + sy * (cs - 10))],
+            fill=red_soft,
+            width=2,
+        )
+
+    hy = 236
+    draw.line([(m2 + 30, hy), (w - m2 - 30, hy)], fill=red_dark, width=3)
+    draw.line([(m2 + 30, hy + 8), (w - m2 - 30, hy + 8)], fill=red_soft, width=1)
+
+    fy = h - 208
+    draw.line([(m2 + 30, fy), (w - m2 - 30, fy)], fill=ink_soft, width=2)
+    return img
 
 
-def make_chart(output_path):
-    family = setup_font()
-    fig = plt.figure(figsize=(14.5, 9.8), dpi=160, facecolor=BG)
-    fig.subplots_adjust(left=0.065, right=0.975, top=0.855, bottom=0.145, hspace=0.72, wspace=0.20)
+def make_seal(chars: list[str], size: int = 138, seed: int = 88) -> Image.Image:
+    """2x2 순우리말 주묵 사각 직인 (인주 결 질감 포함)."""
+    rng = np.random.default_rng(seed)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    crimson = (182, 34, 28, 234)
+    pad = 8
+    draw.rounded_rectangle([pad, pad, size - pad, size - pad], radius=8, outline=crimson, width=8)
+    draw.rounded_rectangle([pad + 11, pad + 11, size - pad - 11, size - pad - 11], radius=4, outline=crimson, width=2)
 
-    fig.text(0.065, 0.955, '돌쇠엔진 동시성 Phase 3 공식 실측 — 단일 RTX 3090 24GB · 최대 4명 동시 서빙',
-             color=TEXT, fontsize=21, fontweight='bold')
-    fig.text(0.065, 0.922,
-             'RTX 3090 24GB + 128GB DDR4 · feat/concurrency-max4 @ 7b1c01e · Muse-Glimmer-1.5-30B FITQ2 3.8bpw + DFlash2 / Qwen4-35B-A3B FITQ2 3.75bpw + DFlash2 8bpw',
-             color=MUTED, fontsize=10)
+    font = ImageFont.truetype(SHILLA_B, int(size * 0.30))
+    positions = [
+        (size * 0.31, size * 0.30, chars[0]),
+        (size * 0.69, size * 0.30, chars[1]),
+        (size * 0.31, size * 0.69, chars[2]),
+        (size * 0.69, size * 0.69, chars[3]),
+    ]
+    for cx, cy, ch in positions:
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text((cx - tw / 2 - bbox[0], cy - th / 2 - bbox[1]), ch, fill=crimson, font=font)
 
-    ax1 = fig.add_subplot(2, 2, 1)
-    style_axis(ax1, '① Muse 동시 처리량 (tok/s)', 'T=0 · 기준 AR 단독 → 신규 배치 Spec (B×K ≤ 16)', ACCENTS['p1'])
-    grouped_bars(ax1, ['C=1', 'C=2', 'C=4'], [398.7, 93.45, 162.1], [400.3, 474.55, 380.48],
-                 ['유지 (+0.4%)', '5.08×', '2.35×'], ACCENTS['p1'])
-    ax1.text(0.5, -0.27,
-             'C1: Spec 398.7→400.30 유지 (+0.4%, AR 46.4 tok/s) · C2 배치 Spec 2×8=M16 acc 8.35/라운드 · C4 배치 Spec 4×4=M16 K=4 전수락',
-             transform=ax1.transAxes, ha='center', va='top', color=MUTED, fontsize=8.5)
+    arr = np.asarray(canvas).copy()
+    mask = arr[:, :, 3] > 0
+    noise = rng.random((size, size))
+    drop = mask & (noise < 0.085)
+    arr[drop, 3] = (arr[drop, 3] * rng.uniform(0.15, 0.55, drop.sum())).astype(np.uint8)
+    speck = mask & (noise > 0.92)
+    arr[speck, 0] = np.clip(arr[speck, 0].astype(int) - 18, 0, 255)
+    return Image.fromarray(arr, mode="RGBA").rotate(5.5, resample=Image.BICUBIC, expand=True)
 
-    ax2 = fig.add_subplot(2, 2, 2)
-    style_axis(ax2, '② Qwen4 동시 처리량 (tok/s)', 'T=0 (C=4 T=0.7 top_p=0.95 포함) · 기준 AR → 신규 배치 Spec', ACCENTS['p2'])
-    grouped_bars(ax2, ['C=1', 'C=2', 'C=3', 'C=4', 'C=4\nT=0.7'], [165.17, 257.3, 319.6, 384.0, 22.75],
-                 [165.86, 466.4, 342.6, 384.0, 75.54], ['+0.4%', '1.81×', '1.07×', '유지', '3.32×'], ACCENTS['p2'])
-    ax2.text(0.5, -0.27,
-             'C1 비회귀: AR 165.17→165.86 · Spec 759.94→762.35 (최신 768.7 tok/s) · C4 기본 배치 Spec 상한 B=3 (B=4 강제 0.98×)',
-             transform=ax2.transAxes, ha='center', va='top', color=MUTED, fontsize=8.5)
 
-    ax3 = fig.add_subplot(2, 2, 3)
-    style_axis(ax3, '③ 공유 Prefix 8K TTFT 단축 (ms, 로그)', '동일 긴 시스템 + 서로 다른 질문 순차 · 낮을수록 빠름', ACCENTS['p3'])
-    cats3 = ['Muse 8K\n공유 Prefix', 'Qwen4 8K\n공유 Prefix']
-    before3, after3, notes3 = [1834.0, 1419.9], [180.5, 90.0], ['10.16×', '15.4~16.1×']
-    xs = range(2)
-    width = 0.34
-    b1 = ax3.bar([x - width / 2 for x in xs], before3, width, color=BEFORE, label='기준 (콜드)', zorder=3)
-    b2 = ax3.bar([x + width / 2 for x in xs], after3, width, color=ACCENTS['p3'], label='신규 (캐시 적중)', zorder=3)
-    ax3.set_yscale('log')
-    ax3.set_ylim(40, 6500)
-    ax3.tick_params(axis='y', labelsize=9)
-    ax3.set_xticks(list(xs))
-    ax3.set_xticklabels(cats3, color=TEXT, fontsize=10.5)
-    ax3.set_ylabel('TTFT (ms, log)', color=MUTED, fontsize=10)
-    for rect, value in zip(b1, before3):
-        ax3.text(rect.get_x() + rect.get_width() / 2, value * 1.12, f'{value:,.1f} ms', ha='center', va='bottom',
-                 color=MUTED, fontsize=8.8)
-    for rect, value, note in zip(b2, after3, notes3):
-        ax3.text(rect.get_x() + rect.get_width() / 2, value * 1.12, f'{value:,.1f} ms\n{note}', ha='center',
-                 va='bottom', color=TEXT, fontsize=9, fontweight='bold', linespacing=1.1)
-    ax3.legend(loc='upper right', frameon=False, fontsize=9, labelcolor=TEXT)
-    ax3.text(0.5, -0.27,
-             'Qwen4 cached 8,208 · 정답 4/4 · VRAM Δ0 B (동시 4건 8,208×4 전부 적중) · Muse Near 128K + Far 896K = 1M×4',
-             transform=ax3.transAxes, ha='center', va='top', color=MUTED, fontsize=8.5)
+def render_charts(w: int, h: int, dpi: int = 160) -> None:
+    """투명 배경 위에 2x2 실측 차트 렌더링 (v3.2.0 최종 실측치)."""
+    plt.rcParams["font.family"] = SHILLA_M_NAME
+    plt.rcParams["axes.unicode_minus"] = False
 
-    ax4 = fig.add_subplot(2, 2, 4)
-    style_axis(ax4, '④ 인터리빙 ITL 단축 + 핵심 불변량', '디코드 중 콜드 프리필 중첩 · p50 ITL (ms)', ACCENTS['p4'])
-    grouped_bars(ax4, ['Muse\n3디코드+4K 콜드', 'Qwen4\n3디코드+4K 콜드'], [207.2, 81.5], [101.7, 72.2],
-                 ['2.04×', '-9.3 ms'], ACCENTS['p4'])
-    ax4.set_ylabel('ITL (ms)', color=MUTED, fontsize=10)
-    ax4.set_ylim(0, 300)
-    ax4.legend(loc='upper right', bbox_to_anchor=(0.99, 0.86), frameon=False, fontsize=9, labelcolor=TEXT)
-    for x, label in ((0.015, 'AR==Spec 비트동일'), (0.36, '비밀키 누수 0건'), (0.68, '1M×4 Far RAM')):
-        ax4.text(x, 0.965, label, transform=ax4.transAxes, color=TEXT, fontsize=8.3, fontweight='bold',
-                 va='top', ha='left', bbox={'boxstyle': 'round,pad=0.35', 'facecolor': '#1b2b44',
-                                            'edgecolor': ACCENTS['p4'], 'linewidth': 0.9})
-    ax4.text(0.5, -0.27,
-             'Muse 진행 토큰 21→42~71 (2~3.5×) · Qwen4 67.11MB→4MB 3분할 H2D (4K PF 2,537→2,751 tok/s +8.4%)',
-             transform=ax4.transAxes, ha='center', va='top', color=MUTED, fontsize=8.5)
+    fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi)
+    fig.patch.set_alpha(0.0)
 
-    fig.text(0.065, 0.022,
-             '검증: AR == 배치 Spec C1/C2/C4 Muse·Qwen4 7/7 비트 동일 (Qwen4 C3 3/3) · 비밀키 4/4 교차 누수 0 · '
-             'DS_L2_DISCARD A/B 무효(기본 "0") · cargo test --workspace 676 PASS / 경고 0 · 전 수치 GPU0 1차 실측',
-             color=MUTED, fontsize=8.2)
-    fig.text(0.975, 0.022, f'font: {family}', color=GRID, fontsize=7, ha='right')
+    gs = fig.add_gridspec(
+        2, 2,
+        left=0.075, right=0.955,
+        top=0.815, bottom=0.165,
+        wspace=0.21, hspace=0.34,
+    )
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=160, facecolor=BG)
+    INK = "#241E18"
+    MUTED = "#5E5042"
+    OLD_C = "#4B6B7C"     # 쪽빛 (이전 판)
+    NEW_C = "#B53627"     # 연지·주홍 (새 판 기본)
+    GOLD_C = "#A67322"    # 황토금 (보조/분리)
+    GREEN_C = "#38684B"   # 송엽녹 (저지연 M=32 / 검증)
+    CARD_BG = (0.985, 0.968, 0.922, 0.72)
+    BORDER = "#C8B38E"
+    GRID_C = "#D6C6A8"
+
+    title_fp = font_manager.FontProperties(fname=SHILLA_B, size=15.0)
+    ylabel_fp = font_manager.FontProperties(fname=SHILLA_M, size=10.8)
+
+    def style_ax(ax, title: str, ylabel: str) -> None:
+        ax.set_facecolor(CARD_BG)
+        for sp in ["top", "right"]:
+            ax.spines[sp].set_visible(False)
+        for sp in ["left", "bottom"]:
+            ax.spines[sp].set_color("#8E7A60")
+            ax.spines[sp].set_linewidth(1.1)
+        ax.grid(axis="y", color=GRID_C, linestyle="--", linewidth=0.8, alpha=0.85, zorder=0)
+        ax.set_axisbelow(True)
+        ax.tick_params(colors=INK, labelsize=10.5)
+        ax.set_title(title, fontproperties=title_fp, color=INK, pad=14, loc="left")
+        ax.set_ylabel(ylabel, fontproperties=ylabel_fp, color=MUTED, labelpad=6)
+
+    # ── 첫째. 여럿 함께 돌리기 속도 (T=0) ──
+    ax1 = fig.add_subplot(gs[0, 0])
+    style_ax(ax1, "첫째. 여럿 함께 돌리기 속도 (T=0)", "초당 글자 수 (tok/s)")
+    labels1 = ["Muse\nC=1", "Muse\nC=2", "Muse\nC=4", "Qwen4\nC=2", "Qwen4\nC=3", "Qwen4\nC=4"]
+    old1 = [398.7, 93.45, 162.1, 257.3, 319.6, 384.0]
+    new1 = [400.91, 483.25, 392.80, 531.12, 438.01, 487.82]
+    badges1 = ["유지", "5.17배", "2.42배", "2.06배", "1.37배", "1.27배"]
+    x1 = np.arange(len(labels1))
+    bw = 0.36
+    b_old = ax1.bar(x1 - bw / 2, old1, bw, label="이전 판 (기준)", color=OLD_C, edgecolor="#2F4652", linewidth=0.8, zorder=3)
+    b_new = ax1.bar(x1 + bw / 2, new1, bw, label="새 판 (v3.2.0)", color=NEW_C, edgecolor="#7B2016", linewidth=0.8, zorder=3)
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(labels1, fontsize=9.8, color=INK)
+    ax1.set_ylim(0, 665)
+    ax1.legend(frameon=True, facecolor="#FAF5E6", edgecolor=BORDER, fontsize=9.5, loc="upper left", ncol=2)
+    for i, (bo, bn, bg) in enumerate(zip(b_old, b_new, badges1)):
+        ax1.text(bo.get_x() + bo.get_width() / 2, old1[i] + 10, f"{old1[i]:.0f}", ha="center", va="bottom", fontsize=8.3, color=OLD_C)
+        ax1.text(bn.get_x() + bn.get_width() / 2, new1[i] + 10, f"{new1[i]:.0f}", ha="center", va="bottom", fontsize=8.8, color=NEW_C)
+        top_y = max(old1[i], new1[i]) + 46
+        c_bg = "#F2E2BA" if bg == "유지" else NEW_C
+        c_fg = MUTED if bg == "유지" else "#FFF9EC"
+        ax1.text(
+            x1[i] + 0.06, top_y, bg, ha="center", va="bottom", fontsize=8.5,
+            color=c_fg, bbox=dict(boxstyle="round,pad=0.22", facecolor=c_bg, edgecolor="none"),
+        )
+
+    # ── 둘째. 온도 켜기 속도 끌어올리기 (C=4 · T=0.7) ──
+    ax2 = fig.add_subplot(gs[0, 1])
+    style_ax(ax2, "둘째. 온도 켜기 속도 끌어올리기 (C=4 · T=0.7)", "초당 글자 수 (tok/s)")
+    labels2 = ["Muse (C=4 · T=0.7 · p=0.95)", "Qwen4 (C=4 · T=0.7 · p=0.95)"]
+    old2 = [100.73, 75.54]
+    new2 = [269.55, 448.47]
+    badges2 = ["2.68배 빨라짐", "5.94배 빨라짐"]
+    x2 = np.arange(len(labels2))
+    bw2 = 0.30
+    ax2.bar(x2 - bw2 / 2, old2, bw2, label="CPU 정렬 방식", color=OLD_C, edgecolor="#2F4652", linewidth=0.9, zorder=3)
+    ax2.bar(x2 + bw2 / 2, new2, bw2, label="GPU 상위 묶음 뽑기", color=NEW_C, edgecolor="#7B2016", linewidth=0.9, zorder=3)
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(labels2, fontsize=10.2, color=INK)
+    ax2.set_ylim(0, 620)
+    ax2.legend(frameon=True, facecolor="#FAF5E6", edgecolor=BORDER, fontsize=9.5, loc="upper left")
+    for i in range(len(labels2)):
+        ax2.text(x2[i] - bw2 / 2, old2[i] + 10, f"{old2[i]:.1f}", ha="center", va="bottom", fontsize=10, color=OLD_C)
+        ax2.text(x2[i] + bw2 / 2, new2[i] + 10, f"{new2[i]:.1f}", ha="center", va="bottom", fontsize=10.5, color=NEW_C)
+        ax2.text(
+            x2[i] + bw2 / 2, new2[i] + 52, badges2[i], ha="center", va="bottom", fontsize=9.8,
+            color="#FFF9EC", bbox=dict(boxstyle="round,pad=0.28", facecolor=NEW_C, edgecolor="none"),
+        )
+    ax2.text(
+        0.02, 0.77, "혼합 온도(0/0/0.7/0.7) · 비밀글 4/4 · 누수 0",
+        transform=ax2.transAxes, ha="left", va="top", fontsize=8.8, color=GREEN_C,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#EBF2E8", edgecolor="#9AB8A2", linewidth=0.8),
+    )
+
+    # ── 셋째. 같은 앞머리 바로 되살리기 (8K 바탕글) ──
+    ax3 = fig.add_subplot(gs[1, 0])
+    style_ax(ax3, "셋째. 같은 앞머리 바로 되살리기 (8K 바탕글)", "첫 글자 나오는 시간 (ms · 낮을수록 좋음)")
+    labels3 = ["처음 읽기\n(8,234글자)", "되살리기 2번째\n(26글자만 읽기)", "되살리기 3번째\n(26글자만 읽기)", "되살리기 4번째\n(26글자만 읽기)"]
+    vals3 = [1419.9, 88.0, 90.0, 92.0]
+    cols3 = [OLD_C, NEW_C, NEW_C, NEW_C]
+    x3 = np.arange(len(labels3))
+    ax3.bar(x3, vals3, 0.48, color=cols3, edgecolor="#3B2E22", linewidth=0.8, zorder=3)
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels(labels3, fontsize=9.4, color=INK)
+    ax3.set_ylim(0, 1740)
+    for i, v in enumerate(vals3):
+        ax3.text(x3[i], v + 32, f"{v:,.1f} ms", ha="center", va="bottom", fontsize=9.8, color=cols3[i])
+    ax3.annotate(
+        "16.1배 빨라짐!",
+        xy=(1.02, 235), xytext=(1.95, 860),
+        ha="center", va="center", fontsize=12, color="#FFF9EC",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor=NEW_C, edgecolor="none"),
+        arrowprops=dict(arrowstyle="->", color=NEW_C, lw=2.2, connectionstyle="arc3,rad=-0.18"),
+    )
+    ax3.text(
+        0.43, 0.92,
+        "• Qwen4: 8,208글자 적중 · 정답 4/4\n• Muse: 앞머리 되살리기 10.16배\n• 반복 실행 VRAM 늘어난 양: 0 B",
+        transform=ax3.transAxes, ha="left", va="top", fontsize=9.0, color=INK,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#FAF3DF", edgecolor=GOLD_C, linewidth=1.0),
+    )
+
+    # ── 넷째. 끼어들기 버벅임 줄이기 (4K 긴 글 끼어듦, Unified 1-Pass 최종) ──
+    ax4 = fig.add_subplot(gs[1, 1])
+    style_ax(ax4, "넷째. 끼어들기 버벅임 줄이기 (4K 긴 글 끼어듦)", "글자 사이 기다림 ITL (ms · 낮을수록 좋음)")
+    labels4 = [
+        "Muse\n이전 판",
+        "Muse\n한 번에(기본)",
+        "Muse\n저지연(M32)",
+        "Qwen4\n이전 판",
+        "Qwen4\n새 판(256)",
+    ]
+    vals4 = [207.2, 81.5, 51.0, 81.5, 72.2]
+    cols4 = [OLD_C, NEW_C, GREEN_C, OLD_C, GOLD_C]
+    badges4 = ["", "2.54배 줄임", "4.06배 줄임", "", "9.3ms 줄임"]
+    x4 = np.arange(len(labels4))
+    ax4.bar(x4, vals4, 0.54, color=cols4, edgecolor="#3B2E22", linewidth=0.8, zorder=3)
+    ax4.set_xticks(x4)
+    ax4.set_xticklabels(labels4, fontsize=9.2, color=INK)
+    ax4.set_ylim(0, 265)
+    for i, (v, col, bg) in enumerate(zip(vals4, cols4, badges4)):
+        ax4.text(x4[i], v + 5, f"{v:.1f} ms", ha="center", va="bottom", fontsize=9.2, color=col)
+        if bg:
+            ax4.text(
+                x4[i], v + 26, bg, ha="center", va="bottom", fontsize=8.3,
+                color="#FFF9EC", bbox=dict(boxstyle="round,pad=0.22", facecolor=col, edgecolor="none"),
+            )
+    ax4.text(
+        0.34, 0.94,
+        "• Muse 기본(M64): 창 내 답 속도 +29% · 4K 읽기 -3%\n• Muse 저지연(M32): 창 내 답 속도 +77% (ITL 51ms)\n• Qwen4: 256묶음 최적 유지 (4K 2,667 tok/s)",
+        transform=ax4.transAxes, ha="left", va="top", fontsize=8.4, color=INK,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#FAF3DF", edgecolor=BORDER, linewidth=0.9),
+    )
+
+    fig.savefig(TMP_CHART, dpi=dpi, transparent=True)
     plt.close(fig)
-    return out
 
 
-def main(argv=None):
-    default = Path(__file__).resolve().parents[2] / 'docs' / 'BENCHMARK_CONCURRENCY_v3.2.0_2026-12-30.png'
-    ap = argparse.ArgumentParser(description='동시성 Phase 3 공식 실측 2×2 장표 PNG 생성')
-    ap.add_argument('--output', default=str(default))
-    args = ap.parse_args(argv)
-    out = make_chart(args.output)
-    print(out)
-    return 0
+def main() -> None:
+    W, H = 2400, 1760
+    bg = draw_traditional_frame(make_hanji_bg(W, H))
+
+    render_charts(W, H, dpi=160)
+    chart_layer = Image.open(TMP_CHART).convert("RGBA")
+    bg_rgba = bg.convert("RGBA")
+    bg_rgba.alpha_composite(chart_layer)
+
+    draw = ImageDraw.Draw(bg_rgba)
+    INK = (32, 26, 20, 255)
+    SUB = (90, 74, 58, 255)
+    RED = (164, 42, 34, 240)
+
+    title_font = ImageFont.truetype(SHILLA_B, 58)
+    sub_font = ImageFont.truetype(SHILLA_M, 25)
+
+    title_txt = "돌쇠엔진 v3.2.0 여럿 함께 돌리기 성적표"
+    tb = draw.textbbox((0, 0), title_txt, font=title_font)
+    draw.text(((W - (tb[2] - tb[0])) / 2, 92), title_txt, fill=INK, font=title_font)
+
+    sub_txt = "RTX 3090 한 장 실측 · 기존과 새 판 견주기 · 4슬롯 가림 확인 마침"
+    sb = draw.textbbox((0, 0), sub_txt, font=sub_font)
+    draw.text(((W - (sb[2] - sb[0])) / 2, 176), sub_txt, fill=SUB, font=sub_font)
+
+    top_seal = make_seal(["으", "뜸", "합", "격"], size=118, seed=19)
+    bg_rgba.alpha_composite(top_seal, (W - 224, 86))
+
+    note_font = ImageFont.truetype(SHILLA_M, 21)
+    draw.text((104, H - 182), "• 실측 자리: RTX 3090 한 장 (24 GB) · 128 GB RAM · Muse 3.8bpw + DFlash2 · Qwen4 3.75bpw + DFlash2", fill=SUB, font=note_font)
+    draw.text((104, H - 146), "• 무결성 확인: 4슬롯 비밀글 4/4 (누수 0) · AR==배치Spec 일치 · 21 cubin spill 0 · 단위 시험 687건 통과", fill=SUB, font=note_font)
+    draw.text((104, H - 110), "• 기본값 DS_MAX_RUNNING=1 (혼자 돌리기 100% 유지) · 2~4 지정 시 4슬롯 + 능동 Far 1M×4 자동 가동", fill=RED, font=note_font)
+
+    date_font = ImageFont.truetype(SHILLA_M, 26)
+    sign_font = ImageFont.truetype(SHILLA_B, 46)
+    draw.text((W - 560, H - 184), "2026년 12월 30일", fill=SUB, font=date_font)
+    draw.text((W - 560, H - 142), "돌 쇠  올 림", fill=INK, font=sign_font)
+
+    main_seal = make_seal(["돌", "쇠", "백", "!"], size=138, seed=88)
+    bg_rgba.alpha_composite(main_seal, (W - 252, H - 196))
+
+    final_img = bg_rgba.convert("RGB")
+    final_img.save(OUT_PATH, "PNG", optimize=True)
+    if TMP_CHART.exists():
+        TMP_CHART.unlink()
+    print(f"Saved: {OUT_PATH} ({OUT_PATH.stat().st_size:,} bytes, {final_img.size})")
 
 
-if __name__ == '__main__':
-    raise SystemExit(main())
+if __name__ == "__main__":
+    main()
