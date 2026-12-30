@@ -57,3 +57,23 @@
 1. **MoE M=1 워프 간 K-분할:** 정수 내적을 워프 간 K로 4분할하고 P1 순서로 누산해 워프당 16블록 직렬 체인을 1/4로 단축.
 2. **HC 이웃 커널 에필로그 흡수:** `norm/mix`를 인접 GEMV 에필로그로 흡수해 전역 왕복 사슬 단계 수 자체를 축소.
 3. **Gemma 4 `head_dim=512` Global 어텐션 + `raw Wk·x` 재구성:** SM86 SMEM/레지스터 압박을 피하기 위해 SWA(`hd=256`)와 커널 분리, `0 spill` + `ncu` 선검증 필수.
+
+---
+
+## 5. v3.2.0 동시성 Phase 3 — SM86 커널 누적 (2026-12-30, `feat/concurrency-max4` `7b1c01e`)
+
+| 패턴 / 사례 | 커널 (`kernels/sm86/`) | 핵심 원리 | 실측 · 판정 |
+|---|---|---|---|
+| **`m32` 패킹 직독 융합 MMA** | `fitq2_sm86.cu` (`fitq2_mma_m32_fused(_group)_kernel`) | `m16_fused` 본문 순서 그대로, 가중치 타일 디코드 1회를 16행 타일 2개가 공유(MT=2). `ptxas` 119/102 reg, smem 34,048 B, `spill 0` | `M=33..64`는 m32 32행씩 2회 런치로 가중치 읽기 1/2, S는 M=1 계획과 동일(행별 결과 m16과 비트 동일). **`m64`(MT=4, 256,2)는 128reg 상한에서 spill → 기각** |
+| **배치 Spec 검증 어텐션** | `attn_sm86.cu` (`attn_mma_i8_batch_spec_kernel`) | 메타 `i32[48]`(`pos/slot/k`), `committed = pos - k`, 같은 슬롯 스테이징 행만 참조, 기존 `attn_mma_i8_body` 재사용(0 spill) | Muse 배치 Spec `M=B×K≤16` 검증창에 사용. **SWA 링 셀 수 = 창(2048)이라 드래프트 KV 직접 기록 금지** → 스테이징 후 수락분만 `kv_commit_batch_kernel` 슬롯 오프셋 커밋(롤백 복사 `0 B`) |
+| **Far 가상 기저 Zero-Copy 5커널** | `qwen4_attn_prep_kv_mrope_far_f32`, `qwen4_attn_prep_kv_batch_slot_far_f32`, `qwen4_attn_qsa_gqa_i8_tc_far_part`, `qwen4_attn_qsa_gqa_i8_tc_batch_slot_far_part`, `pf_attn_tc2_i8_far` | `pos/tk < near_cap`이면 VRAM, `>= near_cap`이면 슬롯 Far Pinned RAM 가상 기저를 그대로 전달(Zero-Copy, 커널 분기 1회). `far_cap == 0`이면 기존 심볼 호출(SASS 100% 동일) | Qwen4 단독 `Near 384K + Far 640K = 1M`, 4슬롯 `Near 32K + Far 992K = 1M×4`, Far 경계 `Near 4096 + Far 4096` 비밀키 `4/4` 누수 0 |
+| **반증: `discard.global.L2` (`CCTL.E.RML2`)** | `common_sm86.cu` (`l2_discard`), `ds-cuda::l2_discard` | 128B 단위 discard, 8 MiB 미만 no-op, 안쪽 정렬. dead scratch(청크 입력 emb/ple, DFlash 5탭 concat)에만 연결, 기존 19 cubin BYTE-SAME | Qwen4 8K `6,406.6(on) vs 6,424.0(off)`, Muse 8K `2,873.3 vs 2,872.0 tok/s` → **프리필 이득 없음 실측 반증**. 기본 옵트인 `"0"`(성능 레버로 재시도 금지) |
+
+
+### v3.2.0 고도화 신규 커널 감사 (`[C4-P27-1/2]`, `2c04abc` · `67f8eb4`, 총 21 cubin 630함수 `spill 0 B`)
+| 커널 (`kernels/sm86/`) | `regs` | `smem` | `stack / spill / LDL·STL` | 핵심 원리 & 실측 |
+|---|---:|---:|---|---|
+| `common_sm86.cu::ds_row_topk_f32` | 29 | ~4 KB | `0 / 0·0 / 0·0` | 행당 1 CTA 8-bit 기수 선택 + 256 비토닉 정렬 + `f64` Z 합산(`4.43e-8` 상대오차), M16 D2H `16.5 KB` → Muse `T0.7 2.68×` / Qwen4 `T0.7 5.94×` |
+| `qwen4_dflash_batch_sm86.cu` (`q4db_{conv,prep,attn,select}`) | 19/26/166/38 | ≤32 KB | `0 / 0·0 / 0·0` | `qwen4_dflash_ops.cuh` 산술 공유 + 슬롯별 컨볼루션·링 경계 분리, 단독 cubin 100% BYTE-SAME → Qwen4 `B=4` 엔진 `16.68→12.70 ms` |
+| `attn_sm86.cu::attn_mma_i8_unified_kernel` | 183 | 25,472 B | `0 / 0·0 / 0·0` | 기존 13함수 SASS 100% 보존, `meta_stride=64` 래퍼 24줄로 `D≤16` 디코드 처리 + 프리필 `P`행 기존 FA2 재사용 → Muse ITL `103.2→81.5ms` (`M32 51.0ms`) |
+| **반증: `512T m64` 패킹 직독 (`C4-P27-3`, 폐기)** | `fitq2_mma_m64_fused(_group)` (`N=128, 512T, 1 blk/SM`, `126/108 regs, 0 spill, 72/72 비트 동일`) | `1 blk/SM` 웨이브 2배(`GateUp 312/82=3.8웨이브`) + 16워프 `sa`(`stride=36` 4-way 뱅크 충돌)·`spack` 2배 중복 수행 | GPU0 단독 실측 `GateUp m32×2 0.676ms vs m64×1 0.959ms (+42% 역행)`, `Down 0.320 vs 0.400ms (+25%)`, 풀 모델 `u64 81.57ms` / `s64 105.2ms` → **폐기·재시도 금지** (향후 도전 시 `128T 4워프 + N_block=64 + sa XOR 스위즐` 별도 구조 필요) |

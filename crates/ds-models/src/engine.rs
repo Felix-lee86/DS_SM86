@@ -5,6 +5,9 @@
 //! 실제 GPU 커널은 후속 Phase에서 연결하되, 본 모듈은 CPU 시뮬레이션으로
 //! 프롬프트 포맷 → 레고 캐시 매칭 → 프리필 → 디코드 → 통계 산출 E2E를 보장한다.
 
+mod muse_batch;
+use muse_batch::MuseBatch;
+pub use muse_batch::{MuseBatchInput, UnifiedOutput, UnifiedPrefill, UnifiedShape};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ds_core::{
@@ -136,6 +139,7 @@ pub struct CompletionStats {
 /// 필드(`weights`/`session`/버퍼들)를 `executor`보다 먼저 선언해 drop 순서를
 /// 보장한다(구조체 필드는 선언 순서대로 drop된다).
 struct MuseGpuState {
+    batch: Option<MuseBatch>,
     fitq: Option<FitqVramWeights<'static>>,
     fitq_drafter: Option<ds_cuda::FitqDrafterWeights<'static>>,
     fitq_drafter_vram: u64,
@@ -332,6 +336,7 @@ impl MuseGpuState {
         let session = executor_ref.open_session()?;
         session.synchronize()?;
         Ok(Self {
+            batch: None,
             fitq: None,
             fitq_drafter: None,
             fitq_drafter_vram: 0,
@@ -410,6 +415,10 @@ impl MuseGpuState {
                 .map_err(|err| format!("FITQ 드래프터 페어링 검증 실패: {err}"))?;
         }
         // 기존 그래프/드래프터 상태 초기화
+        let slots = crate::models::qwen4::slots::parse_max_running(
+            std::env::var("DS_MAX_RUNNING").ok().as_deref(),
+        )?;
+        self.batch = None;
         self.cuda_graph = None;
         self.decode_graph_taps = None;
         self.decode_graph_sparse = None;
@@ -478,8 +487,13 @@ impl MuseGpuState {
         };
 
         mark("드래프터 적재 후");
-        let config = muse_arena_config(0, &memory)?;
-        let budget = memory.budget;
+        let mut drafter_weights = drafter_weights;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let (config, budget, batch) = if slots == 1 {
+            (muse_arena_config(0, &memory)?, memory.budget, None)
+        } else {
+            self.prepare_muse_batch(driver, slots, memory, &fitq, drafter_weights.take())?
+        };
         let mut arena = GenerationArena::new(config);
         let layout = arena
             .plan(budget)
@@ -533,28 +547,29 @@ impl MuseGpuState {
 
         mark("KV풀·스크래치·로짓 할당 후");
         *self.executor.arena_mut() = arena;
-        let head = fitq.lm_head;
-        self.session
-            .configure_fitq(head)
-            .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
-        mark("세션 configure_fitq 후");
+        if slots == 1 {
+            let head = fitq.lm_head;
+            self.session
+                .configure_fitq(head)
+                .map_err(|err| format!("FITQ 세션 설정 실패: {err}"))?;
+            mark("세션 configure_fitq 후");
+            self.dflash = match drafter_weights {
+                Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        eprintln!("[dflash-fallback] FITQ 드래프터 상태 초기화 실패, 폴백: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
+        self.batch = batch;
         let fitq_vram = fitq.vram_bytes;
-        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
-        let dflash = match drafter_weights {
-            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    eprintln!("[dflash-fallback] FITQ 드래프터 상태 초기화 실패, 폴백: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
         self.fitq = Some(fitq);
         self.fitq_drafter = None;
         self.fitq_drafter_vram = drafter_vram;
         self.fitq_host_embed = embed_on_host;
-        self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
         self.pinned_host = pinned_host;
@@ -595,6 +610,10 @@ impl MuseGpuState {
         memory: MusePlan,
         meta: &MuseMeta,
     ) -> std::result::Result<u64, String> {
+        let slots = crate::models::qwen4::slots::parse_max_running(
+            std::env::var("DS_MAX_RUNNING").ok().as_deref(),
+        )?;
+        self.batch = None;
         self.cuda_graph = None;
         self.decode_graph_taps = None;
         self.decode_graph_sparse = None;
@@ -665,8 +684,13 @@ impl MuseGpuState {
             },
         };
 
-        let config = muse_arena_config(0, &memory)?;
-        let budget = memory.budget;
+        let mut drafter_weights = drafter_weights;
+        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
+        let (config, budget, batch) = if slots == 1 {
+            (muse_arena_config(0, &memory)?, memory.budget, None)
+        } else {
+            self.prepare_muse_batch(driver, slots, memory, &fitq, drafter_weights.take())?
+        };
         let mut arena = GenerationArena::new(config);
         let layout = arena
             .plan(budget)
@@ -719,27 +743,28 @@ impl MuseGpuState {
             .map_err(|_| "FITQ2 로짓 원소 수 usize 초과".to_string())?;
 
         *self.executor.arena_mut() = arena;
-        let head = fitq.lm_head;
-        self.session
-            .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
-            .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
+        if slots == 1 {
+            let head = fitq.lm_head;
+            self.session
+                .configure_fitq_with_bf16_head(head, fitq.lm_head_bf16, fitq.lm_head_bf16_rows)
+                .map_err(|err| format!("FITQ2 세션 설정 실패: {err}"))?;
+            self.dflash = match drafter_weights {
+                Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        eprintln!("[dflash-fallback] FITQ2 드래프터 상태 초기화 실패, 폴백: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
+        self.batch = batch;
         let fitq_vram = fitq.vram_bytes;
-        let drafter_vram = drafter_weights.as_ref().map_or(0, |w| w.vram_bytes);
-        let dflash = match drafter_weights {
-            Some(w) => match DflashGpuState::load_fitq(driver, context, w) {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    eprintln!("[dflash-fallback] FITQ2 드래프터 상태 초기화 실패, 폴백: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
         self.fitq = Some(fitq);
         self.fitq_drafter = None;
         self.fitq_drafter_vram = drafter_vram;
         self.fitq_host_embed = embed_on_host;
-        self.dflash = dflash;
         self.kv_pool = kv_pool;
         self.scratch = scratch;
         self.pinned_host = pinned_host;
@@ -1413,6 +1438,21 @@ impl InferenceEngine {
         self.qwen4_gpu.as_deref().map(Qwen4GpuRuntime::info)
     }
 
+    /// C4 다중 슬롯 스케줄러용 Qwen4 GPU 런타임 접근(미적재면 `None`).
+    pub fn qwen4_gpu_mut(&mut self) -> Option<&mut Qwen4GpuRuntime> {
+        self.qwen4_gpu.as_deref_mut()
+    }
+
+    /// 엔진 토크나이저(프롬프트 인코딩·토큰 바이트 복원 공용).
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// 채팅 템플릿 종료 토큰 ID(디코드 출력 필터용).
+    pub fn decode_stop_token_ids(&self) -> Result<Vec<u32>> {
+        Ok(self.template.stop_token_ids(&self.tokenizer)?)
+    }
+
     /// Muse FITQ(`.fitq`) 타깃(+선택 DFlash2 드래프터) 가중치를 VRAM에 적재한다.
     pub fn load_muse_fitq_weights(
         &mut self,
@@ -1448,6 +1488,12 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq_weights(target, drafter, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
+            plan.memory = batch.memory;
+            *state = batch.initial_state();
+            // 기존 RAM/블록 아카이브는 풀의 절대 시작 주소를 참조한다.
+            self.prefix_cache_enabled = false;
+        }
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
         if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
@@ -1493,6 +1539,12 @@ impl InferenceEngine {
             .ok_or_else(|| EngineError::Gpu("Muse CUDA 실행기 누락".into()))?;
         gpu.load_fitq2_weights(target, drafter, drafter_v1, memory, &meta)
             .map_err(EngineError::Gpu)?;
+        if let (Some(batch), ModelRuntime::Muse { plan, state }) = (&gpu.batch, &mut self.runtime) {
+            plan.memory = batch.memory;
+            *state = batch.initial_state();
+            // 기존 RAM/블록 아카이브는 풀의 절대 시작 주소를 참조한다.
+            self.prefix_cache_enabled = false;
+        }
         self.prefix_cache = PrefixCacheSlot::default();
         self.ram_kv.clear();
         if let Some(fitq) = self.muse_gpu.as_ref().and_then(|g| g.fitq.as_ref()) {
@@ -3263,6 +3315,7 @@ impl InferenceEngine {
                     next_token,
                     position,
                     debug_env,
+                    true,
                     &sampler.config,
                 )?;
                 if debug_top2_env_enabled() {
@@ -3378,6 +3431,7 @@ impl InferenceEngine {
                         chunk_tokens[offset],
                         position,
                         false,
+                        gpu.batch.is_none() || (is_final_chunk && remaining == 1),
                         sampler_cfg,
                     )?;
                     offset += 1;
@@ -4636,8 +4690,25 @@ fn compose_muse_gpu_layer(
         .as_ref()
         .and_then(|fitq| fitq.layer(layer as usize))
         .ok_or_else(|| EngineError::Gpu(format!("FITQ 레이어 {layer} 가중치 바인딩 누락")))?;
-    let bindings = compose_layer_bindings(layer, weight_binding, regions, bases, plan)?;
-    Ok(bindings)
+    if let Some(batch) = &gpu.batch {
+        let (regions, bases) = muse_batch::partition(batch.layout, *regions, bases, batch.active)?;
+        return compose_layer_bindings(layer, weight_binding, &regions, bases, plan);
+    }
+    compose_layer_bindings(layer, weight_binding, regions, bases, plan)
+}
+
+/// DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
+/// w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
+fn dflash_prefill_concat_buf(plan: &MuseExecutionPlan, bindings0: &MuseLayerBindings) -> u64 {
+    let m = &plan.meta;
+    let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
+    let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
+    let hidden = u64::from(m.hidden_size);
+    let inter = u64::from(m.intermediate_size);
+    let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
+    let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
+    let (_, concat_off) = ds_cuda::out2_layout(m_cap, max_n, inter, hidden);
+    bindings0.w8a8_out2_i32 + concat_off
 }
 
 /// 프리필 배치(소배치·대형배치 공용)의 타깃 5개 탭을 DFlash2 링 입력으로 수집한다.
@@ -5246,19 +5317,7 @@ fn run_muse_gpu_prefill_batch(
     }
     // 프리필에서도 레이어 간 PostFfwNorm + 다음 층 AttnNorm을 단일 커널로 융합한다.
     gpu.session.link_fitq_graph_layers(&mut layer_bindings);
-    // DFlash2 프리필 5탭 누적 버퍼: Up c_i32(최대 2368행=180.4MiB)와 겹치지 않도록
-    // w8a8_out2_i32(312MiB)의 182MiB 오프셋 후반부(130MiB=2048행×5탭)를 사용한다(추가 VRAM 0 B).
-    let (_, concat_off) = {
-        let m = &plan.meta;
-        let q_dim = u64::from(MUSE_NUM_Q_HEADS) * u64::from(m.head_dim);
-        let kv_dim = u64::from(m.num_kv_heads) * u64::from(m.head_dim);
-        let hidden = u64::from(m.hidden_size);
-        let inter = u64::from(m.intermediate_size);
-        let max_n = inter.max(2 * q_dim + 2 * kv_dim).max(hidden);
-        let m_cap = (u64::from(m.spec_verify_rows.max(ds_cuda::muse_scratch_rows())) + 15) & !15;
-        ds_cuda::out2_layout(m_cap, max_n, inter, hidden)
-    };
-    let dflash_concat_buf = bindings0.w8a8_out2_i32 + concat_off;
+    let dflash_concat_buf = dflash_prefill_concat_buf(plan, &bindings0);
     let df_skip = rows.saturating_sub(2048);
     let df_rows_u32 = (rows - df_skip) as u32;
     let df_residual = bindings0.attn_norm_in + (df_skip as u64) * u64::from(hidden_dim) * 4;
@@ -5289,6 +5348,11 @@ fn run_muse_gpu_prefill_batch(
     }
     if capture_dflash {
         commit_dflash_prefill_rows(gpu, df_start_pos, df_rows_u32, dflash_concat_buf)?;
+        // C4-P26-1: 5탭 BF16 concat(행 5·hidden·2 B)은 커밋이 같은 세션 스트림에서 다 읽었다 → dead scratch L2 discard.
+        let concat_bytes = df_rows_u32 as usize * 5 * hidden_dim as usize * 2;
+        gpu.session
+            .l2_discard_dead(dflash_concat_buf, concat_bytes)
+            .map_err(|err| EngineError::Gpu(format!("Muse 프리필 L2 discard 실패: {err}")))?;
     }
 
     if !last_batch {
@@ -5402,6 +5466,7 @@ fn run_muse_gpu_token(
     token_id: u32,
     position: u32,
     debug_trace: bool,
+    run_head: bool,
     sampler_cfg: &SamplerConfig,
 ) -> Result<()> {
     if !gpu.weights_loaded() {
@@ -5461,7 +5526,7 @@ fn run_muse_gpu_token(
         plan.memory.global_bounds_bytes > 0,
         bindings0.w8a8_out_i32 != 0,
     );
-    let graph_eligible = !debug_trace
+    let graph_eligible = run_head && !debug_trace
         && !in_image_span(gpu, position)
         && !gpu.fitq_host_embed
         && muse_cuda_graph_enabled()
@@ -5778,6 +5843,7 @@ fn run_muse_gpu_token(
     }
     commit_dflash_rows(gpu, position, 1)?;
     update_muse_global_block_bounds_for_positions(gpu, plan, &regions, bases, position, 1)?;
+    if !run_head { return Ok(()); }
 
     let MuseGpuState {
         session,

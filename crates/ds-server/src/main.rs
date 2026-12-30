@@ -4,6 +4,9 @@
 //! `/metrics`, 실시간 텔레메트리 SSE, CLI 설정(`--config`, `--bind`, `--model-kind`,
 //! `--lego-kv`)과 오프라인 한국어 UI를 단일 바이너리로 제공한다.
 
+mod batch_scheduler;
+mod watchdog;
+
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -191,7 +194,12 @@ impl Counters {
 }
 
 struct ServerInner {
-    engine: Mutex<InferenceEngine>,
+    engine: Arc<Mutex<InferenceEngine>>,
+    /// C4: `DS_MAX_RUNNING ≥ 2` + Qwen4/Muse GPU일 때만 존재하는 단일 GPU 스케줄러 창구(없으면 기존 단독 경로).
+    scheduler: Option<batch_scheduler::SchedHandle<batch_scheduler::Qwen4Req, CompletionStats>>,
+    /// 동시 실행 슬롯 수(1 = 기존 단독 경로).
+    max_running: usize,
+    muse_layout: Option<ds_cuda::muse_slots::MuseSlotLayout>,
     tokenizer: Tokenizer,
     counters: Counters,
     model_kind: ModelKind,
@@ -295,7 +303,8 @@ impl AppState {
         let cublas_available = engine.cublas_available();
         let draft_svd_loaded = engine.draft_svd_loaded();
         let spec_decode_active = engine.spec_decode_active();
-        let prefix_cache_active = engine.prefix_cache_active();
+        let muse_layout = engine.muse_slot_layout();
+        let prefix_cache_active = if muse_layout.is_some() { engine.shared_prefix_enabled() } else { engine.prefix_cache_active() };
         let kv_dtype = engine.kv_dtype_label();
         let gpu_error = engine.gpu_init_error().map(str::to_string);
         let degraded = (is_fitq_model_path(cfg.model_path.as_deref())
@@ -306,9 +315,34 @@ impl AppState {
         let vision_max_tokens = engine.vision_max_tokens();
         let qwen4_info = engine.qwen4_runtime_info();
         let hy41_ctx = engine.hy41_context_cap();
+        let engine = Arc::new(Mutex::new(engine));
+        let want_running = qwen4_info.as_ref().map_or(1, |i| i.max_running);
+        let scheduler = if let Some(layout) = muse_layout {
+            let cfg = batch_scheduler::SchedConfig::from_env_muse(layout.n_slots);
+            Some(batch_scheduler::spawn_muse(engine.clone(), cfg, guards.request_timeout)
+                .expect("Muse 다중 슬롯 스케줄러 시작 실패"))
+        } else if want_running > 1 && model_kind == ModelKind::Qwen4 && weights_loaded {
+            match batch_scheduler::spawn_qwen4(
+                engine.clone(),
+                batch_scheduler::SchedConfig::from_env(want_running),
+                guards.request_timeout,
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("[c4] 스케줄러 시작 실패 — 단독 경로로 동작: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let max_running = scheduler.as_ref().map_or(1, |h| h.max_slots());
         Self {
             inner: Arc::new(ServerInner {
-                engine: Mutex::new(engine),
+                engine,
+                scheduler,
+                max_running,
+                muse_layout,
                 tokenizer,
                 counters: Counters::default(),
                 model_kind,
@@ -332,7 +366,7 @@ impl AppState {
                 hy41_ctx,
                 ready: AtomicBool::new(false),
             }),
-            infer_sem: Arc::new(Semaphore::new(1)),
+            infer_sem: Arc::new(Semaphore::new(max_running)),
             waiting: Arc::new(AtomicUsize::new(0)),
             guards,
         }
@@ -354,6 +388,7 @@ impl AppState {
     fn context_len(&self) -> usize {
         self.inner
             .hy41_ctx
+            .or_else(|| self.inner.muse_layout.map(|l| l.slot_ctx))
             .unwrap_or_else(|| self.inner.qwen4_info.as_ref().map(|i| i.ctx).unwrap_or(self.inner.cfg.max_context))
     }
 
@@ -521,14 +556,16 @@ impl AppState {
         let deadline = tokio::time::Instant::now() + self.guards.request_timeout;
         let permit = self.acquire_inference(deadline).await?;
         let inner = self.inner.clone();
+        let cancel = Arc::<AtomicBool>::default();
+        let _disconnect = CancelOnDrop(cancel.clone());
         let mut join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if stops.is_empty() { return inner.run_completion_sync(&messages, max_tokens, sampler, reasoning, penalties); }
+            if stops.is_empty() { return inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, penalties, cancel, |_| true); }
             let template = chat_template_for(inner.model_kind, &inner.tokenizer);
             let tools = messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]);
             let mut parser = OutputParser::new(template, inner.model_kind, reasoning, tools);
             let mut filter = ContentStopFilter::new(stops);
-            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, penalties, |piece| {
+            inner.run_completion_streaming_sync(&messages, max_tokens, sampler, reasoning, penalties, cancel, |piece| {
                 if let Some(p) = parser.as_mut() {
                     for delta in p.feed(piece) { if delta.channel == OutputChannel::Content { filter.push(&delta.text); } }
                 } else { filter.push(piece); }
@@ -583,6 +620,12 @@ fn parse_stop(req: &Value) -> Result<Vec<String>, Response> {
     Ok(values.into_iter().filter(|s| !s.is_empty()).collect())
 }
 
+// 첫 텍스트가 나오기 전에도 HTTP 핸들러/SSE 스트림 드롭을 스케줄러에 전달한다.
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+}
+
 async fn spawn_streaming_response<FDelta, FDone>(
     state: &AppState,
     messages: Vec<ChatMessage>,
@@ -595,7 +638,7 @@ async fn spawn_streaming_response<FDelta, FDone>(
     penalties: (f32, f32),
     mut delta_event: FDelta,
     done_events: FDone,
-) -> Result<mpsc::Receiver<Event>, Response>
+) -> Result<(mpsc::Receiver<Event>, CancelOnDrop), Response>
 where
     FDelta: FnMut(OutputChannel, &str) -> Vec<Event> + Send + 'static,
     FDone: FnOnce(Result<CompletionStats, (StatusCode, String)>) -> Vec<Event> + Send + 'static,
@@ -606,6 +649,8 @@ where
     let worker_deadline = started_at + timeout;
     let permit = state.acquire_inference(deadline).await?;
     let (tx, rx) = mpsc::channel::<Event>(64);
+    let cancel = Arc::<AtomicBool>::default();
+    let disconnect = CancelOnDrop(cancel.clone());
     let inner = state.inner.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -625,6 +670,7 @@ where
             sampler,
             reasoning,
             penalties,
+            cancel,
             |piece| {
                 if std::time::Instant::now() >= worker_deadline {
                     timed_out = true;
@@ -685,12 +731,15 @@ where
             }
         }
     });
-    Ok(rx)
+    Ok((rx, disconnect))
 }
 
 /// `mpsc::Receiver<Event>`를 axum SSE 응답으로 감싼다(청크 도착 즉시 flush).
-fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
-    Sse::new(ReceiverStream::new(rx).map(|event| Ok::<Event, Infallible>(event)))
+fn sse_response((rx, disconnect): (mpsc::Receiver<Event>, CancelOnDrop)) -> Response {
+    Sse::new(ReceiverStream::new(rx).map(move |event| {
+        let _keep_alive = &disconnect;
+        Ok::<Event, Infallible>(event)
+    }))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
 }
@@ -705,7 +754,7 @@ impl ServerInner {
         reasoning: ReasoningEffort,
         penalties: (f32, f32),
     ) -> Result<CompletionStats, (StatusCode, String)> {
-        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, penalties, |_| true)
+        self.run_completion_streaming_sync(messages, max_tokens, sampler, reasoning, penalties, Arc::default(), |_| true)
     }
 
     /// 엔진 뮤텍스를 잡고 동기 추론 1건을 실행하며 확정 조각마다 콜백을 호출한다.
@@ -716,11 +765,32 @@ impl ServerInner {
         sampler: SamplerConfig,
         reasoning: ReasoningEffort,
         penalties: (f32, f32),
+        cancel: Arc<AtomicBool>,
         mut on_text: F,
     ) -> Result<CompletionStats, (StatusCode, String)>
     where
         F: FnMut(&str) -> bool,
     {
+        if let Some(sched) = &self.scheduler {
+            // C4 다중 슬롯: 스케줄러 스레드에 제출하고 확정 조각을 그대로 콜백에 흘린다(false면 슬롯 즉시 회수).
+            let req = batch_scheduler::Qwen4Req {
+                messages: messages.to_vec(),
+                sampler,
+                max_tokens,
+                reasoning,
+                penalties,
+            };
+            let exclusive = messages.iter().any(|m| !m.images.is_empty());
+            let stats = sched
+                .run(req, exclusive, cancel, |piece| on_text(piece))
+                .map_err(|e| {
+                    let msg = format!("추론 실패: {e}");
+                    watchdog::observe_error_text(&msg);
+                    (StatusCode::INTERNAL_SERVER_ERROR, msg)
+                })?;
+            self.counters.record_stats(&stats);
+            return Ok(stats);
+        }
         let mut engine = self.engine.lock().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -752,10 +822,9 @@ impl ServerInner {
         }
         engine.set_reasoning_effort(previous_reasoning);
         let stats = result.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("추론 실패: {e}"),
-            )
+            let msg = format!("추론 실패: {e}");
+            watchdog::observe_error_text(&msg);
+            (StatusCode::INTERNAL_SERVER_ERROR, msg)
         })?;
         self.counters.record_stats(&stats);
         Ok(stats)
@@ -1106,6 +1175,11 @@ async fn health(State(state): State<AppState>) -> Response {
         "model": state.model_id(),
         "model_kind": state.inner.model_kind.arch_id(),
         "ctx": state.context_len(),
+        "max_running": state.inner.max_running,
+        "slot_ctx": state.context_len(),
+        "near_cap": (state.inner.model_kind == ModelKind::Muse).then(|| {
+            state.inner.muse_layout.map_or(state.inner.cfg.kv_resident, |l| l.near_cap)
+        }),
         "spec_decode": state.inner.spec_decode_active,
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
@@ -1131,6 +1205,7 @@ async fn health(State(state): State<AppState>) -> Response {
         "vram_free_bytes": gpu.as_ref().map(|g| g.free_bytes),
         "vision": state.inner.vision_max_tokens.is_some(),
         "default_reasoning_effort": default_reasoning_effort().as_str(),
+        "watchdog": watchdog::snapshot_json(),
     });
     (status, Json(body)).into_response()
 }
@@ -2725,6 +2800,8 @@ const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--m
 
 #[tokio::main]
 async fn main() {
+    // C4-P26-1: GPU 워커·스케줄러 스레드 패닉 → 카운터 기록 후 exit(2)(HTTP 스레드 패닉은 격리 유지).
+    watchdog::install_worker_panic_hook();
     let cli = match parse_cli_args(std::env::args().skip(1)) {
         Ok(v) => v,
         Err(e) => {
@@ -2798,7 +2875,7 @@ async fn main() {
         }
     };
     // 컨텍스트 상한 단일 진실원천: 엔진 런타임 cap(Hy41) → 프롬프트 가드·타임아웃·/v1/models·헬스.
-    let guards = GuardConfig::from_env_with_cap(engine.hy41_context_cap());
+    let guards = GuardConfig::from_env_with_cap(engine.hy41_context_cap().or_else(|| engine.muse_slot_layout().map(|l| l.slot_ctx)));
     let skip_warmup = std::env::var("DS_SKIP_WARMUP").ok().as_deref() == Some("1");
     let addr = cfg.bind_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -2839,6 +2916,13 @@ async fn run_warmup(state: AppState, skip: bool) {
     let inner = state.inner.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if inner.scheduler.is_some() {
+            // C4 다중 슬롯: 워밍업도 스케줄러 경유(슬롯 상태를 단독 경로가 건드리지 않게).
+            return inner
+                .run_completion_sync(&[ChatMessage::user("hi")], Some(1), SamplerConfig::greedy(), default_reasoning_effort(), (1.0, 0.0))
+                .map(|_| ())
+                .map_err(|(_, e)| e);
+        }
         let allow_approx = inner.lego_on && inner.cfg.lego_kv_approx;
         let mut engine = inner
             .engine
@@ -3038,6 +3122,35 @@ mod tests {
         assert!(res.contains("muse-glimmer-1.5"));
         assert!(res.contains("\"cublas\":false"));
         assert!(res.contains("\"fitq_version\":1"));
+    }
+
+    #[tokio::test]
+    async fn health_exposes_default_single_slot_concurrency() {
+        // DS_MAX_RUNNING 미지정 = 1: 스케줄러 없음 + 기존 세마포어(1) 단독 경로 + /health max_running·slot_ctx 노출.
+        let addr = spawn_server().await;
+        let res = request(addr, &get_req("/health")).await;
+        assert!(res.starts_with("HTTP/1.1 200"));
+        assert!(res.contains("\"max_running\":1"), "{res}");
+        assert!(res.contains("\"slot_ctx\":"), "{res}");
+        let state = test_state(ModelKind::Muse, false);
+        assert!(state.inner.scheduler.is_none());
+        assert_eq!(state.inner.max_running, 1);
+        assert_eq!(state.infer_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn muse_health_uses_allocated_slot_layout() {
+        let mut state = test_state(ModelKind::Muse, false);
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        inner.muse_layout = Some(ds_cuda::muse_slots::MuseSlotLayout { n_slots: 4, near_cap: 131072, slot_ctx: 1048576 });
+        inner.max_running = 4;
+        let res = health(State(state)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["max_running"], 4);
+        assert_eq!(v["near_cap"], 131072);
+        assert_eq!(v["slot_ctx"], 1048576);
+        assert_eq!(v["ctx"], v["slot_ctx"]);
     }
 
     #[tokio::test]

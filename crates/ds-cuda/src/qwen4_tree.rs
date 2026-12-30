@@ -422,6 +422,7 @@ impl<'d> TreeState<'d> {
 impl<'d> Qwen4Exec<'d> {
     fn ensure_tree16(&self) -> Result<(), String> {
         if self.fq2.is_some() { return Err("FITQ2는 M=8 검증창을 사용하세요".into()); }
+        if self.far_on() { return Err("트리 검증창은 Far Pinned RAM KV 미지원(Near 전용)".into()); }
         if self.t16.borrow().is_none() {
             let st = TreeState::new(self)?;
             *self.t16.borrow_mut() = Some(st);
@@ -577,9 +578,9 @@ impl<'d> Qwen4Exec<'d> {
             g.dt_bias.ptr,
             g.norm.ptr,
         );
-        let ring = self.b.gdn_ring + (gi * 16 * WIDE * 4) as u64;
+        let ring = self.sp().gdn_ring + (gi * 16 * WIDE * 4) as u64;
         let raw_tree = v.gdn_raw_tree + (gi * TM * WIDE * 4) as u64;
-        let sst = self.b.gdn_s + (gi * 32 * 16384 * 4) as u64;
+        let sst = self.sp().gdn_s + (gi * 32 * 16384 * 4) as u64;
         let snap = v.gdn_s_snap;
         let tmeta = v.inbuf + OFF16_META;
         let cache = v.gdn_cache + (gi * TM * 32 * GDN_CACHE_ROW * 4) as u64;
@@ -635,7 +636,7 @@ impl<'d> Qwen4Exec<'d> {
             let mut p = kargs![qr, qo, kr, vr, qn, kn, tmeta, qb, gb, tkq, tks, tvq, tvs, kvm];
             unsafe { self.lay.launch("qwen4_attn_prep_kv_tree_f32", [18, TM as u32, 1], 256, 0, &self.stream, &mut p)? };
         }
-        if let Some(qs) = self.qsa.as_ref() {
+        if self.qsa.is_some() {
             let (ip, qn, qi, tik) = (
                 v.qsa_idx_proj,
                 a.index_q_layernorm.ptr,
@@ -644,7 +645,7 @@ impl<'d> Qwen4Exec<'d> {
             );
             let mut p = kargs![ip, qn, tmeta, qi, tik];
             unsafe { qk_mod.launch("qwen4_qsa_prep_tree_f32", [5, TM as u32, 1], 128, 0, &self.stream, &mut p)? };
-            let bk = qs.blkk_ptr() + (ai * v.qsa_stride * 128 * 2) as u64;
+            let bk = self.sp().blkk + (ai * v.qsa_stride * 128 * 2) as u64;
             let (sc, stride) = (v.qsa_scores_f16, v.qsa_stride as i32);
             let gx = (ctx / 4).div_ceil(64).min(128).max(1) as u32;
             let mut p = kargs![qi, bk, tmeta, sc, stride];
@@ -654,14 +655,14 @@ impl<'d> Qwen4Exec<'d> {
             unsafe { qk_mod.launch("qwen4_qsa_select_tree_f16", [TM as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
         }
         let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let (kq, vq) = (self.b.kq + kvo, self.b.vq + kvo);
+        let (kq, vq) = (self.sp().kq + kvo, self.sp().vq + kvo);
         let (qi, gi_, out, sel, pml, pacc) = (v.qbuf, v.gbuf, v.attn_out, v.qsa_sel, v.qsa_ml, v.qsa_acc);
         if self.cfg.kv_fp16 {
             let mut p = kargs![qi, kq, vq, tkq, tvq, tmeta, sel, pml, pacc];
             unsafe { qk_mod.launch("qwen4_attn_qsa_gqa_f16_tc_tree_part", [2, TM as u32, 8], 128, 0, &self.stream, &mut p)? };
         } else {
             let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-            let (ks, vs) = (self.b.ks + so, self.b.vs + so);
+            let (ks, vs) = (self.sp().ks + so, self.sp().vs + so);
             let mut p = kargs![qi, kq, ks, vq, vs, tkq, tks, tvq, tvs, tmeta, sel, pml, pacc];
             unsafe { qk_mod.launch("qwen4_attn_qsa_gqa_i8_tc_tree_part", [2, TM as u32, 8], 128, 0, &self.stream, &mut p)? };
         }
@@ -754,7 +755,7 @@ impl<'d> Qwen4Exec<'d> {
             p.norm_query.ptr,
             p.norm_conv.ptr,
             p.conv1d.ptr,
-            self.b.ple_hist,
+            self.sp().ple_hist,
             v.ple_tmp,
             v.inbuf + OFF16_META,
             v.ple_gated,
@@ -1022,21 +1023,21 @@ impl<'d> Qwen4Exec<'d> {
         let pm = ts.b.pmeta;
         // 1) PLE 히스토리 커밋
         {
-            let (ptmp, hist) = (ts.b.ple_tmp, self.b.ple_hist);
+            let (ptmp, hist) = (ts.b.ple_tmp, self.sp().ple_hist);
             let mut p = kargs![ptmp, hist, pm];
             unsafe { self.lay.launch("qwen4_ple_commit_tree_f32", [k as u32, 1, 1], 1024, 0, &self.stream, &mut p)? };
         }
         // 2) GDN S 재생 + conv 링 커밋
         {
             let (sa, ca, rg, rt, maxm, ng) =
-                (self.b.gdn_s, ts.b.gdn_cache, self.b.gdn_ring, ts.b.gdn_raw_tree, TM as i32, ts.n_gdn as u32);
+                (self.sp().gdn_s, ts.b.gdn_cache, self.sp().gdn_ring, ts.b.gdn_raw_tree, TM as i32, ts.n_gdn as u32);
             let mut p = kargs![sa, ca, rg, rt, pm, maxm];
             unsafe { self.lay.launch("qwen4_gdn_commit_tree_f32", [32, ng, 1], 256, 0, &self.stream, &mut p)? };
         }
         // 3) FullAttn KV 커밋
         {
             let (tkq, tks, tvq, tvs) = (ts.b.tmp_kq, ts.b.tmp_ks, ts.b.tmp_vq, ts.b.tmp_vs);
-            let (kq, ks, vq, vs) = (self.b.kq, self.b.ks, self.b.vq, self.b.vs);
+            let (kq, ks, vq, vs) = (self.sp().kq, self.sp().ks, self.sp().vq, self.sp().vs);
             let (mctx, kvm, na) = (self.cfg.max_ctx as i32, if self.cfg.kv_fp16 { 1i32 } else { 0i32 }, ts.n_attn as u32);
             let mut p = kargs![tkq, tks, tvq, tvs, kq, ks, vq, vs, pm, mctx, kvm];
             unsafe { self.lay.launch("qwen4_attn_kv_commit_tree_f32", [na, k as u32, 1], 256, 0, &self.stream, &mut p)? };
@@ -1045,9 +1046,9 @@ impl<'d> Qwen4Exec<'d> {
         if let Some(qs) = self.qsa.as_ref() {
             let (tik, ik, kptrs, bk, mblk, na) = (
                 ts.b.qsa_tmp_idxk,
-                qs.idxk_ptr(),
+                self.sp().idxk,
                 ts.b.qsa_knorm_ptrs,
-                qs.blkk_ptr(),
+                self.sp().blkk,
                 ts.b.qsa_stride as i32,
                 ts.n_attn as u32,
             );

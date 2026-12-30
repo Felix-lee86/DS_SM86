@@ -52,3 +52,21 @@
 ## 4. 차기 Dense 트랙(Gemma 4 31B/12B · 동시성 4명) 사전 메모
 - **동시성 4명 (`Muse 3.8bpw`):** Paged-KV 대신 4슬롯 고정 파티션(`128K×4 = 21.48 GiB`) + `M=1..4` 정확 CUDA Graph 버킷(`B=1` Spec 0% 회귀, `B≥2` 배치 AR) 권장.
 - **Gemma 4 Dense (`31B / 12B Unified`):** `RMSNorm` 직접 곱(`x*w`, `1+w` 아님), Global `head_dim=512` `attention_k_eq_v`는 `raw Wk·x` 1벡터만 INT8 캐시 후 어텐션 시 K/V 재구성해야 256K가 24GB에 수용됨(`5.08 / 1.06 GiB`), `p-RoPE 25%`·`scaling=1.0`, SentencePiece형 BPE 토크나이저 신규 구현 필수.
+
+---
+
+## 5. v3.2.0 동시성 Phase 3 — Muse 4슬롯 누적 (2026-12-30, `feat/concurrency-max4` `7b1c01e`)
+
+- **4슬롯 고정 파티션 + 능동 Far Pinned RAM (`637eddc`):** `DS_MAX_RUNNING=4`에서 `Near 128K + Far 896K = 1M × 4슬롯` 동시 수용(24GB/128GB), 반복 요청 VRAM Δ `0 B`. Far 예산은 `MemAvailable − 16 GiB`, Global 토큰당 `7,072 B`.
+- **공유 Prefix D2D (`DS_SHARED_PREFIX_MIB=512`):** 8K 공통 시스템 TTFT **`1,834 → 180.5 ms` (`10.16×` 단축)**, 반복 요청 VRAM Δ `0 B`.
+- **배치 Spec (`B×K ≤ 16`, `d258bdb`):** `C=2` `2×8=M16` 기준 AR `93.45 → 474.55 tok/s` (**`5.08×`**, `acc 8.35/라운드`), `C=4` `4×4=M16` `162.1 → 380.48 tok/s` (**`2.35×`**, `K=4` 전수락). `B=1` 비회귀 Spec `398.7 → 400.3 tok/s`, `AR==Spec 3/3`.
+- **무손실·샘플링:** `AR == 배치 Spec` `C1/C2/C4` **7/7 비트 동일**, 비밀키 4슬롯 **`4/4` 교차 누수 0**. `C=4 T=0.7 top_p=0.95` Coupled Gumbel-Max `100.7 tok/s`, 분포 편향 `0%`, 크래시 `0`.
+- **인터리빙:** 3슬롯 디코드 중 4K 콜드 프리필 ITL **`207.2 → 101.7 ms` (`2.04×` 단축)**, 진행 토큰 `21 → 42~71` (`2~3.5×`). Muse 인터리빙 기본 청크 `64`.
+- **패킹 직독 프리필 `m32` (`a332a1c`):** `M≤64`(17..64행)에서 `fitq2_mma_m32_fused` 0 spill 채택, `m64`는 레지스터 spill로 기각(아래 커널 일지 참조). `DS_MUSE_PACKED_PREFILL_MAX` 기본 64.
+- **SWA 링=창 스테이징 커밋 교훈:** SWA 링 셀 수가 창(`2048`)과 같아 드래프트 KV를 링에 직접 쓰면 확정 셀을 덮는다 → 기존 `muse_qkv_prep_append_kernel`로 스테이징하고 수락분만 `kv_commit_batch_kernel` 슬롯 오프셋 커밋(롤백 복사 `0 B`).
+- **L2 discard 정직한 기각:** `DS_L2_DISCARD` 8K A/B `2,873.3 vs 2,872.0 tok/s`로 이득 없음 → 기본 `"0"`(옵트인).
+
+
+### v3.2.0 고도화 누적 (`[C4-P27-1/2]`, `2c04abc` · `67f8eb4`)
+- **GPU Top-K + 드래프터 Coupled Gumbel-Max (`2c04abc`):** `C=4 T=0.7 p=0.95` **`100.73 → 269.55 tok/s` (`2.68×`)**, 혼합 `0/0/0.7/0.7` `193.01 tok/s` (자기 키 `4/4`, 누수 0), `C=1/2/4 T=0` `400.91 / 483.25 / 392.80 tok/s` (`AR==Spec 7/7`).
+- **Unified Decode+Prefill 1-Pass (`67f8eb4`, `DS_UNIFIED_STEP_ROWS=64` 기본):** 3슬롯 디코드 중 4K 콜드 프리필 ITL 분리 `103.2ms` → **Unified `M=64` `81.5ms (-21%, 종전 207.2ms 대비 2.54×)`** (창 내 디코드 `110→142 tok/s +29%`, 4K PF `621→604 -3%`), **`M=32` `51.0ms (-51%, 종전 대비 4.06×)`** (창 내 디코드 `195 +77%`, 4K PF `359 -42%`). 동시 수정: `commit_batch_spec_kv`의 `global_bounds` 슬롯 오프셋 누락 및 GPU Top-K 17행 분할 처리.

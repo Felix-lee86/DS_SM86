@@ -1,5 +1,6 @@
 import argparse, datetime, json, sys, time, traceback
 from pathlib import Path
+from axis_concurrency import run_concurrency_axis
 from axis_health import run_health_axis
 from axis_integrity import run_integrity_axis
 from axis_niah import parse_lengths as parse_niah_lengths, run_niah_axis
@@ -10,7 +11,7 @@ from axis_tools import run_tools_axis
 from common import check, make_result
 from http_client import EvalClient
 from longctx_sweep import DEFAULT_COLD_K, parse_k_list, render_longctx_markdown
-AXES = ('health', 'integrity', 'quality', 'niah', 'tools', 'tokenizer', 'speedbench')
+AXES = ('health', 'integrity', 'quality', 'niah', 'tools', 'tokenizer', 'speedbench', 'concurrency')
 def parse_axes(value):
  text = str(value if value is not None else 'all').strip()
  if text == 'all':
@@ -44,6 +45,8 @@ def run_evaluation(base_url, model=None, axes='all', niah_lengths=(32768,), spee
     result = run_tools_axis(base_url, model, timeout=timeout)
    elif axis == 'tokenizer':
     result = run_tokenizer_axis(base_url, model, timeout=timeout, tokenizer_json=tokenizer_json, reference_encoder=reference_encoder)
+   elif axis == 'concurrency':
+    result = run_concurrency_axis(base_url, model, timeout=timeout)
    else:
     result = run_speedbench_axis(base_url, model, speedbench_bin=speedbench_bin, timeout=timeout, command_timeout=speedbench_command_timeout, hard_input_tokens=speedbench_hard_input_tokens, requests=speedbench_requests, longctx_mode=longctx_mode, longctx_max_k=longctx_max_k, longctx_step_k=longctx_step_k, longctx_start_k=longctx_start_k, longctx_cold_k=longctx_cold_k, longctx_milestones=longctx_milestones, longctx_decode_tokens=longctx_decode_tokens)
   except Exception as exc:
@@ -89,6 +92,32 @@ def _render_speedbench(d):
  if lc:
   lines += render_longctx_markdown(lc)
  return lines
+def _render_concurrency(d):
+ lines = ['', '### 동시성 평가 (DS_MAX_RUNNING ≥ 2)']
+ if d.get('skipped'):
+  lines.append(f"- **SKIP:** 단독 모드 `DS_MAX_RUNNING={d.get('max_running')}` — 동시성 평가는 `DS_MAX_RUNNING>=2` 기동 시 수행")
+  return lines
+ lines.append(f"- `max_running={d.get('max_running')}`")
+ tp = d.get('throughput', {})
+ lines += ['', '#### C별 동시 처리량 (총 tok/s + 슬롯별 개별 tok/s)', '']
+ rows = []
+ for key in sorted(tp, key=lambda k: int(k)):
+  r = tp[key]
+  slots = ', '.join(_num(v) for v in (r.get('per_slot_tps') or []))
+  rows.append([f"C={r.get('concurrency')}", _num(r.get('total_tps')), f"[{slots}]", _num((r.get('wall_s') or 0) * 1000, '{:.0f}'), 'PASS' if r.get('ok') else 'FAIL'])
+ lines += _table(['동시 C', '총 tok/s', '슬롯별 tok/s', 'wall ms', '판정'], rows)
+ lines.append('- ※ 종합 평균 단독 표기 금지 — C별 총계와 슬롯별 개별 값을 함께 명시')
+ iso = d.get('secret_isolation', {})
+ lines += ['', '#### 문서형 고유 비밀키 동시 격리', f"- C={iso.get('concurrency')} · 자기 키 {iso.get('own_match')}/{iso.get('concurrency')} 일치 · 교차 누수 {iso.get('cross_leaks')}건"]
+ sp = d.get('shared_prefix', {})
+ lines += ['', '#### 공유 Prefix(동일 긴 시스템 + 서로 다른 질문)', '']
+ rows = [[r.get('index', i), _num(r.get('ttft_ms'), '{:.1f}'), r.get('cached_tokens'), r.get('prompt_tokens'), 'PASS' if r.get('ok') else 'FAIL'] for i, r in enumerate(sp.get('rows', []))]
+ lines += _table(['요청', 'TTFT ms', 'cached tok', 'prompt tok', '판정'], rows)
+ lines.append(f"- **TTFT 단축:** {_num(sp.get('ttft_speedup'), '{:.2f}')}× · **VRAM 변화:** {_num(sp.get('vram_delta_mib'), '{:+.3f}')} MiB")
+ sc = d.get('sampled_concurrent', {})
+ lines += ['', '#### 샘플링 동시 완주 검증', f"- `T={sc.get('temperature')} top_p={sc.get('top_p')} C={sc.get('concurrency')}` 완주={'PASS' if sc.get('ok') else 'FAIL'} · wall {_num(sc.get('wall_ms'), '{:.1f}')} ms"]
+ return lines
+
 def _render_axis_extra(axis, d):
  lines = []
  if axis == 'quality':
@@ -111,6 +140,8 @@ def _render_axis_extra(axis, d):
    lines.append(f"- 덤프 불일치 {len(d['mismatches'])}건: " + _esc(str(d['mismatches'][:2])[:400]))
  elif axis == 'speedbench':
   lines += _render_speedbench(d)
+ elif axis == 'concurrency':
+  lines += _render_concurrency(d)
  return lines
 def render_markdown(report):
  s = report.get('summary', {})
@@ -124,7 +155,7 @@ def render_markdown(report):
   lines += _render_axis_extra(axis, r.get('details', {}))
  return '\n'.join(lines) + '\n'
 def main(argv=None):
- ap = argparse.ArgumentParser(description='돌쇠엔진 6대 축 종합 평가·버그 진단 스위트')
+ ap = argparse.ArgumentParser(description='돌쇠엔진 8대 축 종합 평가·버그 진단 스위트')
  ap.add_argument('--base-url', default='http://127.0.0.1:8096')
  ap.add_argument('--axes', default='all')
  ap.add_argument('--model', default=None)

@@ -25,10 +25,11 @@ use ds_core::{
     Sampler as CoreSampler, SamplerConfig, SparseDist, SparseDistError, SparseRejection,
 };
 
-use ds_cuda::driver::{CudaDriver, CUcontext};
+use ds_cuda::driver::{CudaDriver, CUcontext, DeviceBuf};
 use ds_cuda::qwen4_chunk_prefill::ChunkPrefill;
 use ds_cuda::qwen4_dflash::{Qwen4Drafter, SpecStats};
 use ds_cuda::qwen4_dflash_ref::DF_BLOCK;
+use ds_cuda::qwen4_batch::BatchInput;
 use ds_cuda::qwen4_gpu_exec::{ExecConfig, PrefixStateBuf, Qwen4Exec};
 use ds_cuda::qwen4_vision::{
     qwen4_build_mrope_positions, Qwen4VisionExec, Q4V_OUT_DIM, QWEN4_IMAGE_TOKEN_ID,
@@ -36,6 +37,8 @@ use ds_cuda::qwen4_vision::{
 use ds_cuda::qwen4_weights::Qwen4Weights;
 
 use super::loader::ko_gate_alpha_from;
+use super::prefix_shared::PrefixLru;
+use super::slots;
 
 /// 기본 512K 컨텍스트(INT8 KV + DFlash2 + 116 MiB O(1) GPU Prefix 캐시, 피크 VRAM ~22,493 MiB ≤ 23,000 MiB).
 pub const QWEN4_DEFAULT_CTX: usize = 524_288;
@@ -72,6 +75,21 @@ pub fn qwen4_spec_decode_enabled_from(raw: Option<&str>) -> bool {
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
         Some("0") | Some("false") | Some("off") | Some("no")
     )
+}
+
+/// 드래프트 통합 후 GPU0 B=4에서 AR 401.14 → Spec 487.82 tok/s.
+/// 0은 배치 AR, 2·3은 명시 상한, 미지정·1·그 외는 4슬롯까지 허용한다.
+pub fn qwen4_batch_spec_max_b_from(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(n @ 2..=3) => n,
+        _ => ds_cuda::qwen4_slots::QWEN4_MAX_SLOTS,
+    }
+}
+
+/// 공통 `sample_gumbel_max_top_k`의 greedy 임계(`T <= 0.01` 또는 비유한 → argmax).
+fn spec_greedy_t(t: f32) -> bool {
+    !(t.is_finite() && t > 0.01)
 }
 
 /// `DS_ADAPTIVE_SPEC` 해석(Qwen4 기본 ON, `0`/`false`/`off`/`no`면 OFF).
@@ -152,6 +170,8 @@ pub struct Qwen4RuntimeInfo {
     pub prefix_cache: bool,
     pub vram_weights_bytes: u64,
     pub cublas: bool,
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`, 기본 1). `ctx`는 슬롯당 컨텍스트.
+    pub max_running: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +314,57 @@ pub struct Qwen4GpuRuntime {
     tree_edge_scale: f32,
     prefix_cache: Option<PrefixCacheSlot>,
     req: Option<ReqState>,
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`).
+    max_running: usize,
+    /// C4: 슬롯별 디코드 상태 보관소(활성 슬롯 처리 중에는 `req`로 옮겨진다).
+    slot_reqs: Vec<Option<ReqState>>,
+    /// C4: 슬롯별 진행 중 bounded 프리필.
+    slot_prefill: Vec<Option<SlotPrefill>>,
+    /// C4: 직전 작업이 이 슬롯의 B=1 디코드였는가(그 사이 다른 작업이 없으면 드래프트 프리페치를 그대로 쓴다).
+    slot_last_b1: Option<usize>,
+    /// C4-P27-1: `DS_QWEN4_BATCH_SPEC` → 배치 Spec 최대 B(0 = 끔, 기본 4).
+    batch_spec_max_b: usize,
+    /// C4-P2.5A: 다중 슬롯 공유 Prefix LRU(`DS_MAX_RUNNING ≥ 2`, `DS_SHARED_PREFIX_MIB`, 0이면 비활성).
+    shared_prefix: PrefixLru<DeviceBuf<'static>>,
+    /// C4-P2.5A: 슬롯별 공유 Prefix 복원 토큰 수(`cached_tokens` 보고).
+    slot_cached: Vec<usize>,
+}
+
+/// C4 슬롯 프리필 진행 상태(bounded chunk로 나눠 전진).
+struct SlotPrefill {
+    prompt: Vec<u32>,
+    pos: usize,
+    /// 청크 프리필 구간 끝(`0..chunk_end`). 나머지 `chunk_end..len`은 M=8 검증창 꼬리([`slot_prefill_plan`]).
+    chunk_end: usize,
+    /// C4-P26-1: 시스템 프롬프트 경계 체크포인트(`sys_end & !3`, `256 ≤ · < chunk_end`, `≤ near_cap`).
+    /// 이 위치에서도 공유 Prefix를 저장해 같은 시스템 + 다른 질문 요청이 적중하게 한다.
+    sys_checkpoint: Option<usize>,
+    pen: Qwen4Penalties,
+    sampling: bool,
+    need_host_logits: bool,
+}
+
+/// 단독 경로(Prefix MISS)와 같은 프리필 방식 분할 → `(청크 구간 끝, 마지막 창 행 수)`.
+/// ≤64토큰은 전부 검증창, 256+ 비정렬은 4-정렬 체크포인트까지 청크 + 꼬리 창, 그 외는 전부 청크.
+/// 같은 분할을 써야 다중 슬롯 출력이 단독(DS_MAX_RUNNING=1) 출력과 비트 동일하다(청크 GEMM과 검증창 산술이 다름).
+fn slot_prefill_plan(len: usize) -> (usize, usize) {
+    if len <= QWEN4_SHORT_PREFILL_MAX {
+        let r = len % VERIFY_M;
+        (0, if r == 0 { VERIFY_M } else { r })
+    } else if len >= 256 && len % 4 != 0 {
+        let chk = (len - 1) & !3;
+        (chk, len - chk)
+    } else {
+        (len, 1)
+    }
+}
+
+/// 페널티 입력 정규화(비정상 값 → 중립).
+fn sanitize_penalties(p: Qwen4Penalties) -> Qwen4Penalties {
+    Qwen4Penalties {
+        repeat_penalty: if p.repeat_penalty > 0.0 && p.repeat_penalty.is_finite() { p.repeat_penalty } else { 1.0 },
+        presence_penalty: if p.presence_penalty.is_finite() { p.presence_penalty } else { 0.0 },
+    }
 }
 
 // SAFETY: 런타임은 `InferenceEngine`의 단일 소유자이며 서버에서는 뮤텍스로 직렬화된다.
@@ -336,13 +407,59 @@ impl Qwen4GpuRuntime {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0);
-        let ctx = match ctx_env {
-            Some(v) => v,
-            None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776),
-                weights.stats.resident_bytes + weights.stats.extra_bytes, ctx_request, kv_fp16),
-            None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
-        };
-        if ctx_env.is_none() {
+        let max_running = slots::parse_max_running(std::env::var("DS_MAX_RUNNING").ok().as_deref())?;
+        let slot_ctx_env = slots::parse_slot_ctx(std::env::var("DS_SLOT_CTX").ok().as_deref())?;
+        if max_running == 1 && slot_ctx_env.is_some() {
+            eprintln!("[qwen4] DS_SLOT_CTX는 DS_MAX_RUNNING>1에서만 쓴다 — 단일 모드는 기존 ctx 결정(DS_QWEN4_CTX/자동) 유지");
+        }
+        let weights_total = weights.stats.resident_bytes + weights.stats.extra_bytes;
+        let plan = slots::plan_qwen4_ctx(
+            max_running,
+            slot_ctx_env,
+            || match ctx_env {
+                Some(v) => v,
+                None if weights.fitq_version == 2 => fitq2_ctx(free_mib.unwrap_or(11776), weights_total, ctx_request, kv_fp16),
+                None => select_qwen4_auto_ctx(free_mib, ctx_request, kv_fp16),
+            },
+            || {
+                let free = free_mib.unwrap_or(11776);
+                slots::auto_slot_ctx(free, weights_total, fitq2_reserve_mib(free, kv_fp16), max_running, ctx_request, kv_fp16)
+            },
+        )?;
+        // C4-P2.5A: VRAM Near 최대화 → 가용 RAM 비례 Far Pinned RAM 확장 → 사용자 명시 최우선(DS_KV_FAR_RAM=0이면 기존 그대로).
+        let far_ram = slots::parse_far_ram(std::env::var("DS_KV_FAR_RAM").ok().as_deref());
+        let resident = slots::parse_kv_resident(std::env::var("DS_KV_RESIDENT").ok().as_deref())?;
+        let mem_available = std::fs::read_to_string("/proc/meminfo")
+            .map(|s| ds_cuda::muse_slots::mem_available_bytes(&s))
+            .unwrap_or(0);
+        let free = free_mib.unwrap_or(11776);
+        let kv = slots::plan_qwen4_slots(&slots::KvPlanInput {
+            max_running,
+            vram_avail: (free.saturating_sub(fitq2_reserve_mib(free, kv_fp16)) << 20).saturating_sub(weights_total),
+            mem_available,
+            cap: ctx_request,
+            base_ctx: plan.slot_ctx,
+            slot_ctx: if max_running > 1 { slot_ctx_env } else { ctx_env },
+            resident,
+            far_enabled: far_ram && !kv_fp16 && weights.fitq_version == 2 && plan.slot_ctx > ds_cuda::qwen4_qsa::QSA_DENSE_MAX,
+        })?;
+        let ctx = kv.slot_ctx;
+        if kv.far_cap() > 0 {
+            eprintln!(
+                "[qwen4-far] {max_running}슬롯 × slot_ctx {ctx} = Near {} (VRAM) + Far {} (Pinned RAM {:.2} GiB, MemAvailable {:.1} GiB)",
+                kv.near_cap,
+                kv.far_cap(),
+                kv.far_bytes() as f64 / (1u64 << 30) as f64,
+                mem_available as f64 / (1u64 << 30) as f64
+            );
+        }
+        if max_running > 1 {
+            eprintln!(
+                "[qwen4-c4] 동시성 {max_running}슬롯 × slot_ctx {ctx} ({}), kv={}",
+                if slot_ctx_env.is_some() { "DS_SLOT_CTX" } else { "VRAM 자동" },
+                if kv_fp16 { "fp16" } else { "int8" }
+            );
+        } else if ctx_env.is_none() {
             if let Some(f) = free_mib {
                 eprintln!(
                     "[qwen4-vram] 가용 VRAM {f} MiB, kv={} → 자동 ctx={ctx} (DS_QWEN4_CTX로 직접 지정 가능)",
@@ -371,7 +488,8 @@ impl Qwen4GpuRuntime {
             dn_nw: 2,
         };
         let exec: &'static Qwen4Exec<'static> = Box::leak(Box::new(
-            Qwen4Exec::new(drv, weights, cfg).map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
+            Qwen4Exec::new_slots_far(drv, weights, cfg, max_running, kv.near_cap)
+                .map_err(|e| format!("Qwen4 GPU 실행기 초기화 실패: {e}"))?,
         ));
 
         let spec_env = std::env::var("DS_SPEC_DECODE").ok();
@@ -379,8 +497,18 @@ impl Qwen4GpuRuntime {
         let drafter = match drafter_path {
             Some(path) if spec_enabled => {
                 let ddir = normalize_drafter_dir(path)?;
-                let dr = Qwen4Drafter::load(exec, &ddir)
+                let mut dr = Qwen4Drafter::load(exec, &ddir)
                     .map_err(|e| format!("Qwen4 DFlash2 드래프터 적재 실패: {e}"))?;
+                if max_running > 1 {
+                    // C4-P26-2B: 슬롯별 드래프터 컨텍스트 링(슬롯 간 오염 0). 실패 시 공유 링 + 배치 Spec 비활성(배치 AR 폴백).
+                    match dr.enable_slots(max_running) {
+                        Ok(()) => eprintln!(
+                            "[qwen4-c4] 드래프터 슬롯 링 {max_running}개(+{} MiB)",
+                            (max_running - 1) * 2 * dr.ring_bytes() / (1 << 20)
+                        ),
+                        Err(e) => eprintln!("[qwen4-c4] 드래프터 슬롯 링 할당 실패({e}) — 배치 Spec 비활성"),
+                    }
+                }
                 let dr: &'static Qwen4Drafter<'static, 'static> = Box::leak(Box::new(dr));
                 Some(dr)
             }
@@ -423,11 +551,17 @@ impl Qwen4GpuRuntime {
         let use_suffix = std::env::var("DS_QWEN4_SUFFIX").map_or(true, |v| {
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
-        let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE");
+        let use_tree = weights.fitq_version == 1 && env_flag("DS_QWEN4_TREE") && kv.far_cap() == 0;
         let tree_edge_scale = env_f64("DS_QWEN4_TREE_SCALE", 0.6) as f32;
         let prefix_cache_env = std::env::var("DS_PREFIX_CACHE").ok();
         let prefix_cache_req = qwen4_prefix_cache_enabled_from(prefix_cache_env.as_deref());
-        let prefix_cache_on = if prefix_cache_req
+        let prefix_cache_on = if max_running > 1 {
+            // Prefix 스냅샷은 직전 요청 KV가 같은 슬롯에 상주한다는 전제 → 슬롯이 바뀌면 오염. 다중 슬롯에서는 끈다.
+            if prefix_cache_req {
+                eprintln!("[qwen4-c4] DS_MAX_RUNNING>1 — 단일 슬롯 전제 GPU Prefix 캐시 비활성");
+            }
+            false
+        } else if prefix_cache_req
             && prefix_cache_env.is_none()
             && free_mib.is_some_and(|f| f < QWEN4_PREFIX_CACHE_MIN_FREE_MIB)
         {
@@ -494,6 +628,8 @@ impl Qwen4GpuRuntime {
             (weights.stats.resident_bytes + weights.stats.extra_bytes
                 + drafter.map(|d| d.weight_bytes).unwrap_or(0)) / (1024 * 1024)
         );
+        // 공유 Prefix LRU는 다중 슬롯 전용(단독은 기존 O(1) 스냅샷 캐시).
+        let shared_prefix_env = if max_running > 1 { std::env::var("DS_SHARED_PREFIX_MIB").ok() } else { Some("0".into()) };
         let rt = Self {
             drv,
             cx: cx_addr,
@@ -523,6 +659,13 @@ impl Qwen4GpuRuntime {
             tree_edge_scale,
             prefix_cache,
             req: None,
+            max_running,
+            slot_reqs: (0..max_running).map(|_| None).collect(),
+            slot_prefill: (0..max_running).map(|_| None).collect(),
+            slot_last_b1: None,
+            batch_spec_max_b: qwen4_batch_spec_max_b_from(std::env::var("DS_QWEN4_BATCH_SPEC").ok().as_deref()),
+            shared_prefix: PrefixLru::new(shared_prefix_env.as_deref()),
+            slot_cached: vec![0; max_running],
         };
         if let Some(pack) = &weights.fitq2_pack {
             warm_host_tables(pack);
@@ -550,7 +693,23 @@ impl Qwen4GpuRuntime {
             prefix_cache: self.prefix_cache.is_some(),
             vram_weights_bytes: self.weights_bytes(),
             cublas: self.chunk.is_some_and(|c| c.has_cublas()),
+            max_running: self.max_running,
         }
+    }
+
+    /// 동시 실행 슬롯 수(`DS_MAX_RUNNING`).
+    pub fn max_running(&self) -> usize {
+        self.max_running
+    }
+
+    /// GPU 실행기(Phase 1-B 스케줄러: `select_slot`·`reset_slot`·`step_batch_ar`).
+    pub fn exec(&self) -> &'static Qwen4Exec<'static> {
+        self.exec
+    }
+
+    /// 청크 프리필(Phase 1-B 스케줄러: `prefill_step`).
+    pub fn chunk_prefill(&self) -> Option<&'static ChunkPrefill<'static, 'static>> {
+        self.chunk
     }
 
     pub fn ctx(&self) -> usize {
@@ -661,18 +820,7 @@ impl Qwen4GpuRuntime {
         if let Some(ref mut pc) = self.prefix_cache {
             pc.tokens.clear();
         }
-        let pen = Qwen4Penalties {
-            repeat_penalty: if penalties.repeat_penalty > 0.0 && penalties.repeat_penalty.is_finite() {
-                penalties.repeat_penalty
-            } else {
-                1.0
-            },
-            presence_penalty: if penalties.presence_penalty.is_finite() {
-                penalties.presence_penalty
-            } else {
-                0.0
-            },
-        };
+        let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
         let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
         let out = cp
@@ -821,18 +969,7 @@ impl Qwen4GpuRuntime {
         if prompt.len() > self.ctx {
             return Err(format!("프롬프트 {} 토큰 > ctx {}", prompt.len(), self.ctx));
         }
-        let pen = Qwen4Penalties {
-            repeat_penalty: if penalties.repeat_penalty > 0.0 && penalties.repeat_penalty.is_finite() {
-                penalties.repeat_penalty
-            } else {
-                1.0
-            },
-            presence_penalty: if penalties.presence_penalty.is_finite() {
-                penalties.presence_penalty
-            } else {
-                0.0
-            },
-        };
+        let pen = sanitize_penalties(penalties);
         let sampling = !config.is_greedy() || pen.active();
         // GPU Top-K로 샘플링할 때는 호스트로 4~8 MB 로짓 D2H 복사가 불필요하므로 want_logits=false로 생략한다.
         let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
@@ -1712,6 +1849,397 @@ impl Qwen4GpuRuntime {
         Ok(())
     }
 
+    // ───────────────────────────── C4 다중 슬롯(DS_MAX_RUNNING ≥ 2) ─────────────────────────────
+
+    /// 슬롯 작업 전 공통 준비: 컨텍스트 바인딩 + 드래프트 프리페치 무효화
+    /// (다른 슬롯 작업이 드래프터·검증창 스크래치를 바꾸므로 프리페치 결과를 재사용하지 않는다).
+    /// 보조 스트림 GDN 커밋은 Spec 라운드 안에서 이미 합류(`wait_side`)하므로 여기서 다시 기다리지 않는다
+    /// (`ev_join`은 그래프 캡처 중에도 기록되는 이벤트라 캡처 밖 대기는 INVALID_VALUE).
+    fn slot_prepare(&mut self) -> Result<(), String> {
+        self.bind_ctx()?;
+        self.slot_last_b1 = None;
+        for st in self.slot_reqs.iter_mut().flatten() {
+            st.prefetched_draft = false;
+        }
+        Ok(())
+    }
+
+    fn check_slot(&self, slot: usize) -> Result<(), String> {
+        if slot >= self.max_running {
+            return Err(format!("슬롯 {slot} ≥ DS_MAX_RUNNING {}", self.max_running));
+        }
+        Ok(())
+    }
+
+    /// 슬롯 요청 시작. 텍스트는 bounded 프리필 대기 상태로 두고 `false`, 이미지는 단독 경로로 즉시 프리필하고 `true`.
+    /// 반환 `(디코드 준비 여부, 실제 프롬프트 길이)`. 이미지 요청은 호출자가 다른 활성 슬롯이 없을 때만 넣는다.
+    pub fn slot_begin(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ds_core::ChatImage],
+        config: &SamplerConfig,
+        penalties: Qwen4Penalties,
+        sampler: &mut CoreSampler,
+    ) -> Result<(bool, usize), String> {
+        self.check_slot(slot)?;
+        self.slot_prepare()?;
+        self.slot_reqs[slot] = None;
+        self.slot_prefill[slot] = None;
+        self.slot_cached[slot] = 0;
+        self.exec.select_slot(slot)?;
+        if !images.is_empty() {
+            self.req = None;
+            let r = self.begin_request_with_images(prompt, images, config, penalties, sampler);
+            self.slot_reqs[slot] = self.req.take();
+            return r.map(|(_, _, eff)| (true, eff));
+        }
+        if prompt.is_empty() {
+            return Err("빈 프롬프트".into());
+        }
+        if prompt.len() > self.ctx {
+            return Err(format!("프롬프트 {} 토큰 > 슬롯 ctx {}", prompt.len(), self.ctx));
+        }
+        let pen = sanitize_penalties(penalties);
+        let sampling = !config.is_greedy() || pen.active();
+        let need_host_logits = sampling && (config.is_greedy() || topk_k_for(config).is_none());
+        let (chunk_end, _) = slot_prefill_plan(prompt.len());
+        let sys_checkpoint = if self.shared_prefix.enabled() {
+            super::prefix_shared::system_checkpoint(prompt, chunk_end, self.exec.slot_layout().near_cap)
+        } else {
+            None
+        };
+        self.slot_prefill[slot] = Some(SlotPrefill {
+            prompt: prompt.to_vec(),
+            pos: 0,
+            chunk_end,
+            sys_checkpoint,
+            pen,
+            sampling,
+            need_host_logits,
+        });
+        Ok((false, prompt.len()))
+    }
+
+    /// 슬롯 프리필을 최대 `max_chunk` 토큰 전진한다. 끝나면 첫 토큰을 확정하고 `true`(디코드 준비).
+    /// `with_drafter`면 드래프터 컨텍스트도 채운다(다른 슬롯이 디코드 중일 때는 끄는 것이 호출자 정책).
+    pub fn slot_prefill_step(
+        &mut self,
+        slot: usize,
+        max_chunk: usize,
+        with_drafter: bool,
+        sampler: &mut CoreSampler,
+    ) -> Result<bool, String> {
+        self.check_slot(slot)?;
+        self.slot_prepare()?;
+        let mut p = self.slot_prefill[slot].take().ok_or_else(|| format!("슬롯 {slot} 프리필 대기 없음"))?;
+        let cp = self.chunk.ok_or("Qwen4 청크 프리필 미초기화")?;
+        // 드래프터 링이 슬롯별이면 다른 슬롯 디코드 중에도 이 슬롯 링만 채운다(슬롯 격리, 배치 Spec 수락률).
+        let dr = if with_drafter || self.drafter.is_some_and(|d| d.slot_rings() > 1) { self.drafter } else { None };
+        let len = p.prompt.len();
+        let (_, last_rows) = slot_prefill_plan(len);
+        if p.pos == 0 {
+            // 동시 입장한 다른 슬롯이 방금 저장한 스냅샷도 첫 프리필 직전에 조회한다(L < len, L ≤ chunk_end 보장).
+            p.pos = self.restore_shared_prefix(slot, &p.prompt)?;
+            self.slot_cached[slot] = p.pos;
+        }
+        let out = if p.pos < p.chunk_end {
+            // 청크 구간: bounded 전진. 꼬리 창이 남으면 head 없이 체크포인트까지만(단독 경로와 같은 드래프터 창 기준).
+            let head = p.chunk_end == len;
+            // 시스템 경계 전이면 이번 스텝 끝을 경계에 맞춰 캡한다(정확히 `pos == sys_chk`에서 저장).
+            let sys_chk = p.sys_checkpoint.filter(|&c| p.pos < c);
+            let step_cap = sys_chk.map_or(max_chunk, |c| max_chunk.min(c - p.pos));
+            let step = cp
+                .prefill_step(slot, &p.prompt[..p.chunk_end], p.pos, step_cap, head, dr, head && p.need_host_logits)
+                .map_err(|e| format!("Qwen4 슬롯 {slot} 청크 프리필 실패: {e}"))?;
+            p.pos = step.next_pos;
+            if sys_chk == Some(p.pos) {
+                self.save_shared_prefix(slot, &p.prompt[..p.pos])?;
+            }
+            if p.pos == p.chunk_end {
+                self.save_shared_prefix(slot, &p.prompt[..p.chunk_end])?;
+            }
+            if !(step.done && head) {
+                self.slot_prefill[slot] = Some(p);
+                return Ok(false);
+            }
+            step.out
+        } else {
+            // 검증창 구간(≤64토큰 전체 또는 비정렬 꼬리 1~3토큰): 단독 경로와 같은 `prefill_windows_from`.
+            self.exec.select_slot(slot)?;
+            self.exec
+                .prefill_windows_from(&p.prompt, p.pos, dr, p.need_host_logits)
+                .map_err(|e| format!("Qwen4 슬롯 {slot} 창 프리필 실패: {e}"))?
+        };
+        self.req = None;
+        let r = self.init_req_state(p.prompt, out, last_rows, p.pen, p.sampling, sampler);
+        self.slot_reqs[slot] = self.req.take();
+        r.map(|()| true)
+    }
+
+    /// 디코드 1라운드(슬롯 B개). `B == 1`은 단독 경로(Spec/AR, 검증↔커밋 원자) 그대로, `B ≥ 2`는 배치 AR(M=B).
+    /// `samplers[i]`는 `slots[i]`의 샘플러.
+    pub fn slot_decode(
+        &mut self,
+        slots: &[usize],
+        samplers: &mut [&mut CoreSampler],
+    ) -> Result<Vec<CommittedWindow>, String> {
+        if slots.is_empty() || slots.len() != samplers.len() {
+            return Err(format!("슬롯 {}개 / 샘플러 {}개 불일치", slots.len(), samplers.len()));
+        }
+        for &s in slots {
+            self.check_slot(s)?;
+        }
+        if let [s] = *slots {
+            // 같은 슬롯 B=1 연속이면 프리페치 유지(단독 경로와 같은 비동기 드래프트 겹침), 아니면 무효화.
+            if self.slot_last_b1 == Some(s) {
+                self.bind_ctx()?;
+            } else {
+                self.slot_prepare()?;
+            }
+            self.exec.select_slot(s)?;
+            self.req = Some(self.slot_reqs[s].take().ok_or_else(|| format!("슬롯 {s} 디코드 상태 없음"))?);
+            let r = self.step_decode(samplers[0]);
+            self.slot_reqs[s] = self.req.take();
+            self.slot_last_b1 = r.is_ok().then_some(s);
+            return r.map(|w| vec![w]);
+        }
+        self.slot_prepare()?;
+        let mut sts = Vec::with_capacity(slots.len());
+        for &s in slots {
+            match self.slot_reqs[s].take() {
+                Some(st) => sts.push(st),
+                None => {
+                    for (&t, st) in slots.iter().zip(sts) {
+                        self.slot_reqs[t] = Some(st);
+                    }
+                    return Err(format!("슬롯 {s} 디코드 상태 없음"));
+                }
+            }
+        }
+        let r = match self.batch_spec_k(slots, &sts, samplers) {
+            Some(k) => self.batch_spec_round(slots, &mut sts, samplers, k),
+            None => self.batch_round(slots, &mut sts, samplers),
+        };
+        for (&s, st) in slots.iter().zip(sts) {
+            self.slot_reqs[s] = Some(st);
+        }
+        r
+    }
+
+    /// 배치 AR 1라운드: 진입 전 드래프터 미반영 탭 flush(활성 슬롯에서) → `step_batch_ar` → 슬롯별 샘플링·커밋.
+    fn batch_round(
+        &self,
+        slots: &[usize],
+        sts: &mut [ReqState],
+        samplers: &mut [&mut CoreSampler],
+    ) -> Result<Vec<CommittedWindow>, String> {
+        if let Some(dr) = self.drafter {
+            for (&s, st) in slots.iter().zip(sts.iter_mut()) {
+                if st.ctx_pending > 0 {
+                    self.exec.select_slot(s)?;
+                    self.flush_ctx(st, dr)?;
+                }
+            }
+        }
+        for st in sts.iter() {
+            if st.committed >= self.ctx {
+                return Err(format!("컨텍스트 한계 도달({})", self.ctx));
+            }
+        }
+        let rows: Vec<BatchInput<'_>> = slots
+            .iter()
+            .zip(sts.iter())
+            .map(|(&slot, st)| BatchInput { slot, tokens: &st.seq, pos: st.committed })
+            .collect();
+        self.exec.step_batch_ar(&rows).map_err(|e| format!("Qwen4 배치 AR 실패: {e}"))?;
+        drop(rows);
+        let b = slots.len();
+        let greedy_toks = if sts.iter().any(|st| !st.sampling) {
+            self.exec.read_batch_tokens(b).map_err(|e| format!("Qwen4 배치 argmax 읽기 실패: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let logits = if sts.iter().any(|st| st.sampling) {
+            self.exec.read_batch_logits(b).map_err(|e| format!("Qwen4 배치 로짓 읽기 실패: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(b);
+        for (i, st) in sts.iter_mut().enumerate() {
+            let pos = st.committed;
+            let root = st.root;
+            let next = if st.sampling {
+                st.note_context_token(root);
+                let mut row = logits[i * VOCAB..(i + 1) * VOCAB].to_vec();
+                st.apply_penalties(&mut row);
+                samplers[i].sample(&mut row)
+            } else {
+                greedy_toks[i]
+            };
+            st.prefetched_draft = false;
+            st.seq.truncate(pos);
+            st.seq.push(root);
+            st.seq.push(next);
+            st.committed = pos + 1;
+            st.root = next;
+            st.note_ar_round();
+            out.push(CommittedWindow { tokens: vec![root], accepted_draft_tokens: 0, proposed_draft_tokens: 0 });
+        }
+        Ok(out)
+    }
+
+    /// 배치 Spec 가능 여부 → 슬롯당 K(C4-P26-2B). 조건: `B ≤ DS_QWEN4_BATCH_SPEC`(기본 4), 드래프터 슬롯별 링, QSA 활성,
+    /// B=2..4, 모든 슬롯 페널티 없음·`min_p = 0`·`pos + K ≤ ctx`. 아니면 `None` → 기존 배치 AR 폴백.
+    fn batch_spec_k(&self, slots: &[usize], sts: &[ReqState], samplers: &[&mut CoreSampler]) -> Option<usize> {
+        let k = ds_cuda::qwen4_slots::batch_spec_k(slots.len())?;
+        let dr = self.drafter?;
+        let ok = slots.len() <= self.batch_spec_max_b
+            && dr.slot_rings() >= self.max_running
+            && self.exec.qsa_enabled()
+            && sts.iter().zip(samplers).all(|(st, sm)| {
+                !st.penalties.active()
+                    && st.committed + k <= self.ctx
+                    && (!st.sampling || sm.config.min_p <= 0.0)
+            });
+        ok.then_some(k)
+    }
+
+    /// 배치 Spec 1라운드(C4-P26-2B): ① B×K DFlash2 한 번(슬롯별 링·합성곱 경계) → ② M=B·K 검증 그래프 1회(슬롯 상태 읽기 전용)
+    /// → ③ 슬롯별 공통 `spec_accept_by`(T≤0.01 argmax 비트 동일, T>0 Coupled Gumbel-Max `(seed, pos+i+1)`) → 수락 행만
+    /// GDN S 커밋 + 슬롯 드래프터 링에 수락 탭 커밋. 방출 토큰은 항상 타깃 표본이라 무편향.
+    fn batch_spec_round(
+        &self,
+        slots: &[usize],
+        sts: &mut [ReqState],
+        samplers: &mut [&mut CoreSampler],
+        k: usize,
+    ) -> Result<Vec<CommittedWindow>, String> {
+        let dr = self.drafter.ok_or("배치 Spec 드래프터 없음")?;
+        let n = slots.len();
+        let mut inputs = Vec::with_capacity(n);
+        for ((&s, st), sm) in slots.iter().zip(sts.iter_mut()).zip(samplers.iter()) {
+            self.exec.select_slot(s)?;
+            self.flush_ctx(st, dr)?;
+            let mut cfg = sm.config;
+            if !st.sampling || spec_greedy_t(cfg.temperature) {
+                cfg.temperature = 0.0;
+            }
+            inputs.push(ds_cuda::qwen4_dflash::DraftSlot { slot: s, anchor: st.root, pos: st.committed, cfg });
+        }
+        let drafts = dr.draft_batch(&inputs).map_err(|e| format!("Qwen4 다중 슬롯 초안 실패: {e}"))?;
+        for (st, d) in sts.iter_mut().zip(drafts.chunks_exact(k - 1)) {
+            st.seq.truncate(st.committed);
+            st.seq.push(st.root);
+            st.seq.extend_from_slice(d);
+        }
+        let rows: Vec<BatchInput<'_>> = slots
+            .iter()
+            .zip(sts.iter())
+            .map(|(&slot, st)| BatchInput { slot, tokens: &st.seq, pos: st.committed })
+            .collect();
+        self.exec.step_batch_spec(&rows, k).map_err(|e| format!("Qwen4 배치 Spec 검증 실패: {e}"))?;
+        drop(rows);
+        let targets = dr.batch_targets(&inputs)?;
+        let mut commits = Vec::with_capacity(n);
+        let mut outs = Vec::with_capacity(n);
+        for (b, st) in sts.iter().enumerate() {
+            let (row0, pos) = (b * k, st.committed);
+            let (acc, emitted) = ds_core::spec_accept_by(&st.seq[pos + 1..pos + k], |i| targets[row0 + i]);
+            commits.push((slots[b], row0, acc));
+            outs.push(emitted);
+        }
+        self.exec.commit_batch_spec(&commits).map_err(|e| format!("Qwen4 배치 Spec GDN 커밋 실패: {e}"))?;
+        let mut windows = Vec::with_capacity(n);
+        for (((&s, st), &(_, row0, acc)), emitted) in slots.iter().zip(sts.iter_mut()).zip(&commits).zip(outs) {
+            let pos = st.committed;
+            let bonus = *emitted.last().ok_or("배치 Spec 방출 토큰 없음")?;
+            self.exec.select_slot(s)?;
+            dr.stage_taps_rows(row0, acc).map_err(|e| format!("Qwen4 배치 Spec 탭 스테이징 실패: {e}"))?;
+            dr.upload_round(bonus, pos + acc, pos, acc).map_err(|e| format!("Qwen4 배치 Spec 컨텍스트 메타 실패: {e}"))?;
+            dr.ctx_run(true).map_err(|e| format!("Qwen4 배치 Spec 컨텍스트 실행 실패: {e}"))?;
+            let committed = st.seq[pos..pos + acc].to_vec();
+            if st.sampling {
+                for &t in &committed {
+                    st.note_context_token(t);
+                }
+            }
+            st.seq.truncate(pos + acc);
+            st.seq.push(bonus);
+            st.committed = pos + acc;
+            st.root = bonus;
+            st.ctx_pending = 0;
+            st.ctx_sync_pos = pos + acc;
+            st.prefetched_draft = false;
+            st.log_rounds += 1;
+            st.log_spec_rounds += 1;
+            st.log_acc += (acc - 1) as u64;
+            st.log_prop += (k - 1) as u64;
+            st.log_tokens += acc as u64;
+            windows.push(CommittedWindow {
+                tokens: committed,
+                accepted_draft_tokens: (acc - 1) as u32,
+                proposed_draft_tokens: (k - 1) as u32,
+            });
+        }
+        Ok(windows)
+    }
+
+    /// 슬롯 `slot`이 공유 Prefix에서 복원한 토큰 수(`cached_tokens`).
+    pub fn slot_cached_tokens(&self, slot: usize) -> usize {
+        self.slot_cached.get(slot).copied().unwrap_or(0)
+    }
+
+    /// 공유 Prefix 적중 시 슬롯 파티션으로 D2D 복원하고 복원 길이(미적중 0)를 돌려준다.
+    fn restore_shared_prefix(&mut self, slot: usize, prompt: &[u32]) -> Result<usize, String> {
+        let ex = self.exec;
+        let Some(hit) = self.shared_prefix.lookup(prompt) else { return Ok(0) };
+        let len = hit.tokens.len();
+        ex.restore_slot_prefix(slot, hit.data.as_raw(), len)
+            .map_err(|e| format!("Qwen4 슬롯 {slot} 공유 Prefix 복원 실패: {e}"))?;
+        Ok(len)
+    }
+
+    /// 슬롯 `[0, len)`(4 배수, `≤ near_cap`)을 공유 Prefix로 저장한다. 예산·VRAM 여유(512 MiB 마진)가 없으면 생략.
+    fn save_shared_prefix(&mut self, slot: usize, tokens: &[u32]) -> Result<(), String> {
+        let len = tokens.len();
+        if !self.shared_prefix.enabled() || len == 0 || len % 4 != 0 || len > self.exec.slot_layout().near_cap {
+            return Ok(());
+        }
+        let bytes = self.exec.slot_prefix_bytes(len)? as u64;
+        if !self.shared_prefix.reserve(bytes, tokens) {
+            return Ok(());
+        }
+        let free = self.drv.mem_get_info().map_err(|e| e.to_string())?.0;
+        if free < bytes + (512 << 20) {
+            return Ok(());
+        }
+        let Ok(buf) = self.drv.mem_alloc(bytes as usize) else { return Ok(()) };
+        self.exec
+            .save_slot_prefix(slot, buf.as_raw(), len)
+            .map_err(|e| format!("Qwen4 슬롯 {slot} 공유 Prefix 저장 실패: {e}"))?;
+        self.shared_prefix.insert(tokens, bytes, buf);
+        Ok(())
+    }
+
+    /// 슬롯 요청 종료/취소: 스트림 동기화 후 그 슬롯의 GPU·호스트 상태만 초기화(다른 슬롯 무접촉).
+    pub fn slot_end(&mut self, slot: usize) {
+        if self.check_slot(slot).is_err() {
+            return;
+        }
+        let _ = self.bind_ctx();
+        self.slot_last_b1 = None;
+        if let Err(e) = self.exec.synchronize() {
+            eprintln!("[qwen4-c4] 슬롯 {slot} 종료 동기화 실패: {e}");
+        }
+        self.slot_reqs[slot] = None;
+        self.slot_prefill[slot] = None;
+        self.slot_cached[slot] = 0;
+        if let Err(e) = self.exec.reset_slot(slot) {
+            eprintln!("[qwen4-c4] 슬롯 {slot} 상태 초기화 실패: {e}");
+        }
+    }
+
     /// 코드 펜스/JSON 패턴 등장 시 AR 구간에서 Spec 프로브를 조기 트리거한다.
     pub fn note_output_text(&mut self, text: &str) {
         if text.is_empty() {
@@ -1859,20 +2387,25 @@ fn warm_fits(available: u64, bytes: u64) -> bool {
 // 드래프터, 청크 스크래치, GDN, CUDA 컨텍스트 및 그래프를 위한 고정 여유를 뺀다.
 fn fitq2_ctx(free_mib: u64, weights: u64, requested: usize, fp16: bool) -> usize {
     let per_token = 10 * (1024 * (if fp16 { 2 } else { 1 }) + 64 + 64);
-    let reserve = if !fp16 && free_mib >= 21_500 {
-        3_200
-    } else if !fp16 && free_mib < 13_000 {
-        // M=512에서 드래프터·그래프 포함 실측 약 1,320 MiB에 여유 30 MiB를 둔다.
-        1_350
-    } else {
-        2_400
-    };
+    let reserve = fitq2_reserve_mib(free_mib, fp16);
     let capacity = (free_mib.saturating_sub(reserve) << 20).saturating_sub(weights) / per_token;
     let cap = [1048576, 524288, 393216, 262144, 131072, 65536, 32768, 16384]
         .into_iter()
         .find(|&n| n <= capacity)
         .unwrap_or(8192);
     requested.min(cap as usize).max(1)
+}
+
+/// 드래프터·청크 스크래치·GDN·CUDA 컨텍스트·그래프 공유 예약(MiB). 단일(`fitq2_ctx`)·다중 슬롯 산정 공용.
+fn fitq2_reserve_mib(free_mib: u64, fp16: bool) -> u64 {
+    if !fp16 && free_mib >= 21_500 {
+        3_200
+    } else if !fp16 && free_mib < 13_000 {
+        // M=512에서 드래프터·그래프 포함 실측 약 1,320 MiB에 여유 30 MiB를 둔다.
+        1_350
+    } else {
+        2_400
+    }
 }
 
 /// 가용 VRAM(`free_mib`)과 KV dtype에 따른 Qwen4 자동 컨텍스트 결정(`DS_QWEN4_CTX` 미지정 시).
@@ -1932,6 +2465,41 @@ mod auto_ctx_tests {
     }
 
     #[test]
+    fn slot_prefill_plan_mirrors_single_path_prefix_miss() {
+        // ≤64: 전부 검증창(마지막 창 행 = len % 8, 0이면 8)
+        assert_eq!(slot_prefill_plan(1), (0, 1));
+        assert_eq!(slot_prefill_plan(40), (0, 8));
+        assert_eq!(slot_prefill_plan(64), (0, 8));
+        assert_eq!(slot_prefill_plan(63), (0, 7));
+        // 65..255: 전부 청크
+        assert_eq!(slot_prefill_plan(65), (65, 1));
+        assert_eq!(slot_prefill_plan(255), (255, 1));
+        // 256+ 정렬: 전부 청크 / 비정렬: 4-정렬 체크포인트 + 꼬리 창
+        assert_eq!(slot_prefill_plan(8192), (8192, 1));
+        assert_eq!(slot_prefill_plan(8193), (8192, 1));
+        assert_eq!(slot_prefill_plan(8195), (8192, 3));
+        assert_eq!(slot_prefill_plan(257), (256, 1));
+    }
+
+    #[test]
+    fn multi_slot_reserve_tiers_match_single_slot() {
+        // 다중 슬롯 자동 산정은 단일 경로와 같은 공유 예약을 쓴다(24GB 3,200 / 16GB 2,400 / 12GB 1,350 MiB).
+        assert_eq!(fitq2_reserve_mib(23_847, false), 3_200);
+        assert_eq!(fitq2_reserve_mib(16_384, false), 2_400);
+        assert_eq!(fitq2_reserve_mib(11_776, false), 1_350);
+        assert_eq!(fitq2_reserve_mib(23_847, true), 2_400);
+        let w375 = 16_521_128_704u64;
+        let w175 = 7_540u64 << 20;
+        for (free, w, want) in [(23_847u64, w375, 65_536usize), (23_847, w175, 262_144), (16_384, w175, 131_072), (11_776, w175, 32_768)] {
+            let got = slots::auto_slot_ctx(free, w, fitq2_reserve_mib(free, false), 4, 1_048_576, false).unwrap();
+            assert_eq!(got, want, "free={free}");
+        }
+        // max_running=1 비회귀: 단일 경로 결과는 그대로(24GB 384K / 12GB 256K).
+        assert_eq!(slots::plan_qwen4_ctx(1, None, || fitq2_ctx(23_847, w375, 524_288, false), || unreachable!()).unwrap().slot_ctx, 393_216);
+        assert_eq!(slots::plan_qwen4_ctx(1, None, || fitq2_ctx(11_776, w175, 524_288, false), || unreachable!()).unwrap().slot_ctx, 262_144);
+    }
+
+    #[test]
     fn fitq2_12gb_auto_ctx() {
         // 256K INT8 KV + 스케일 + QSA = 2,880 MiB. 경계에서 한 바이트라도 부족하면 하향한다.
         let weights = 7_540 << 20;
@@ -1955,6 +2523,25 @@ mod auto_ctx_tests {
         assert_eq!(select_qwen4_auto_ctx(Some(16_000), 524_288, false), 16_384);
         // 요청 상한이 더 작으면 요청 상한 준수
         assert_eq!(select_qwen4_auto_ctx(Some(23_788), 65_536, false), 65_536);
+    }
+
+    #[test]
+    fn batch_spec_toggle_greedy_threshold_and_routing() {
+        assert_eq!(qwen4_batch_spec_max_b_from(None), 4);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("1")), 4);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("2")), 2);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some(" 0 ")), 0);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("3")), 3);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("4")), 4);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("9")), 4);
+        assert_eq!(qwen4_batch_spec_max_b_from(Some("x")), 4);
+        assert!(spec_greedy_t(0.0) && spec_greedy_t(0.01) && spec_greedy_t(f32::NAN) && !spec_greedy_t(0.7));
+        // B≥2: 배치 Spec 우선, 미지원 조건은 배치 AR 폴백. B=1 단독 경로는 그 앞에서 반환(무변경).
+        let src = include_str!("gpu_runtime.rs");
+        let b1 = src.find("let r = self.step_decode(samplers[0]);").unwrap();
+        let spec = src.find("Some(k) => self.batch_spec_round(").unwrap();
+        let ar = src.find("None => self.batch_round(").unwrap();
+        assert!(b1 < spec && spec < ar);
     }
 
     #[test]

@@ -30,6 +30,20 @@ pub const SYM_GEMV_SPLITK_FINISH: &str = "fitq2_gemv_splitk_finish_kernel";
 pub const SYM_MMA_M16_SPLITK_PARTIAL: &str = "fitq2_mma_m16_splitk_partial_kernel";
 pub const SYM_MMA_M16_FUSED: &str = "fitq2_mma_m16_fused_kernel";
 pub const SYM_MMA_M16_FUSED_GROUP: &str = "fitq2_mma_m16_fused_group_kernel";
+pub const SYM_MMA_M32_FUSED: &str = "fitq2_mma_m32_fused_kernel";
+pub const SYM_MMA_M32_FUSED_GROUP: &str = "fitq2_mma_m32_fused_group_kernel";
+/// 패킹 직독 융합 MMA 행 상한(`M=33..64`는 m32 커널 32행씩 2회).
+pub const FITQ2_FUSED_MAX_M: u32 = 64;
+
+/// [C4-P26-2A] 융합 MMA 커널 선택(`(단일, 그룹, 1회 런치 행 수)`): `M<=16` m16, `17..=64` m32(2타일 공유, 32행 단위).
+/// m64(4타일)는 ptxas 실측 spill(128 레지스터 상한)로 기각. 같은 본문·kb 순서·S라 행별 결과는 m16과 비트 동일.
+pub fn fitq2_fused_symbols(m: u32) -> Option<(&'static str, &'static str, u32)> {
+    match m {
+        1..=16 => Some((SYM_MMA_M16_FUSED, SYM_MMA_M16_FUSED_GROUP, 16)),
+        17..=FITQ2_FUSED_MAX_M => Some((SYM_MMA_M32_FUSED, SYM_MMA_M32_FUSED_GROUP, 32)),
+        _ => None,
+    }
+}
 pub const SYM_PLAIN8_LMHEAD_M16: &str = "fitq2_plain8_lmhead_m16_kernel";
 pub const SYM_MMA_S8_B128: &str = "fitq2_mma_s8_b128_kernel";
 pub const SYM_UNPACK_S8: &str = "fitq2_unpack_s8_kernel";
@@ -1132,10 +1146,14 @@ impl<'d> Fitq2Kernels<'d> {
         target_ctas: u32,
         gate_s1: bool,
     ) -> Result<bool, String> {
-        let Some(s) = fitq2_m16_fused_plan(
+        let Some((sym, _, step)) = fitq2_fused_symbols(m) else {
+            return Ok(false);
+        };
+        // S는 M과 무관(M=1 계획)하므로 M=17..64도 m16과 같은 S → 행별 비트 동일.
+        let Some(mut s) = fitq2_m16_fused_plan(
             proj.n,
             proj.k,
-            m,
+            m.min(16),
             proj.code_id,
             proj.rot_out,
             target_ctas,
@@ -1145,9 +1163,13 @@ impl<'d> Fitq2Kernels<'d> {
         };
         let tiles = proj.n / 128;
         if s >= 2 {
-            let need = s as usize * m as usize * proj.n as usize * 4;
+            let need = s as usize * m.min(step) as usize * proj.n as usize * 4;
             if ws == 0 || need > ws_bytes || counters == 0 || tiles > counters_tiles {
-                return Ok(false);
+                if m <= 16 {
+                    return Ok(false);
+                }
+                // 프리필 소청크(M>16)는 작업공간이 모자라면 S=1 직결(작업공간 0 B)로 실행한다.
+                s = 1;
             }
         }
         if proj.streams == 0 || proj.s_row == 0 || a_i8 == 0 || a_scale == 0 || a_sum == 0 || y == 0
@@ -1155,6 +1177,36 @@ impl<'d> Fitq2Kernels<'d> {
             return Err("FITQ2 mma_m16_fused: 디바이스 포인터 0".into());
         }
         check_code_id(proj.code_id)?;
+        // 행 단위(16/32) 런치: 행 r0의 A(K B)·scale/sum(K/128 × 4 B)·y(N × 4 B) 오프셋. 런치는 같은 스트림 직렬이라
+        // part·counters(atom.inc 자동 래핑) 재사용이 안전하다.
+        let nb4 = u64::from(proj.k / 128) * 4;
+        for r0 in (0..m).step_by(step as usize) {
+            let r = u64::from(r0);
+            self.launch_fused_rows(
+                sym,
+                stream,
+                proj,
+                [a_i8 + r * u64::from(proj.k), a_scale + r * nb4, a_sum + r * nb4, y + r * u64::from(proj.n) * 4],
+                (ws, counters),
+                (m - r0).min(step),
+                s,
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_fused_rows(
+        &self,
+        sym: &str,
+        stream: &CudaStream<'_>,
+        proj: &Fitq2ProjBinding,
+        [a_i8, a_scale, a_sum, y]: [u64; 4],
+        (ws, counters): (u64, u64),
+        m: u32,
+        s: u32,
+    ) -> Result<(), String> {
+        let tiles = proj.n / 128;
         let (mut streams, mut s_row, mut out_signs) = (proj.streams, proj.s_row, proj.out_signs);
         let (mut a_i8, mut a_scale, mut a_sum, mut yy) = (a_i8, a_scale, a_sum, y);
         let (mut part, mut cnt) = (ws, counters);
@@ -1183,8 +1235,7 @@ impl<'d> Fitq2Kernels<'d> {
             block: [256, 1, 1],
             shared_mem_bytes: 0,
         };
-        self.launch(SYM_MMA_M16_FUSED, cfg, stream, &mut params)?;
-        Ok(true)
+        self.launch(sym, cfg, stream, &mut params)
     }
 
     pub(crate) fn splitk_finish(
@@ -1266,7 +1317,10 @@ impl Fitq2Kernels<'_> {
         target_ctas: u32,
         gate_s1: bool,
     ) -> Result<bool, String> {
-        if projs.is_empty() || projs.len() > 4 || m == 0 || m > 16 {
+        let Some((_, sym, step)) = fitq2_fused_symbols(m) else {
+            return Ok(false);
+        };
+        if projs.is_empty() || projs.len() > 4 {
             return Ok(false);
         }
         let k = projs[0].0.k;
@@ -1304,7 +1358,7 @@ impl Fitq2Kernels<'_> {
             total_tiles += p.n / 128;
         }
         let nb = k / 128;
-        let s = if gate_s1 && total_tiles >= 128 {
+        let mut s = if gate_s1 && total_tiles >= 128 {
             1
         } else {
             let max_s = (nb / 2).max(1);
@@ -1312,33 +1366,45 @@ impl Fitq2Kernels<'_> {
             want.min(max_s).min(16)
         };
         if s >= 2 {
-            let need = s as usize * m as usize * (total_tiles as usize * 128) * 4;
+            let need = s as usize * m.min(step) as usize * (total_tiles as usize * 128) * 4;
             if ws == 0 || need > ws_bytes || counters == 0 || total_tiles > counters_tiles {
-                return Ok(false);
+                if m <= 16 {
+                    return Ok(false);
+                }
+                s = 1;
             }
         }
         if a_i8 == 0 || a_scale == 0 || a_sum == 0 {
             return Err("FITQ2 mma_m16_fused_group: 입력 포인터 0".into());
         }
-        let mut args = Fitq2GroupArgsC {
-            a: a_i8,
-            scales: a_scale,
-            sums: a_sum,
-            part: ws,
-            counters,
-            k,
-            m,
-            count: projs.len() as u32,
-            s,
-            d,
-        };
-        let mut params: [*mut c_void; 1] = [(&mut args as *mut Fitq2GroupArgsC).cast()];
-        let cfg = Fitq2LaunchConfig {
-            grid: [total_tiles, s, 1],
-            block: [256, 1, 1],
-            shared_mem_bytes: 0,
-        };
-        self.launch(SYM_MMA_M16_FUSED_GROUP, cfg, stream, &mut params)?;
+        // 행 단위(16/32) 런치. 인자 구조체는 런치 시 값 복사되므로 행 오프셋만 바꿔 재사용한다.
+        let nb4 = u64::from(nb) * 4;
+        for r0 in (0..m).step_by(step as usize) {
+            let r = u64::from(r0);
+            let mut dd = d;
+            for desc in dd.iter_mut().take(projs.len()) {
+                desc.y += r * u64::from(desc.n) * 4;
+            }
+            let mut args = Fitq2GroupArgsC {
+                a: a_i8 + r * u64::from(k),
+                scales: a_scale + r * nb4,
+                sums: a_sum + r * nb4,
+                part: ws,
+                counters,
+                k,
+                m: (m - r0).min(step),
+                count: projs.len() as u32,
+                s,
+                d: dd,
+            };
+            let mut params: [*mut c_void; 1] = [(&mut args as *mut Fitq2GroupArgsC).cast()];
+            let cfg = Fitq2LaunchConfig {
+                grid: [total_tiles, s, 1],
+                block: [256, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            self.launch(sym, cfg, stream, &mut params)?;
+        }
         Ok(true)
     }
 }
@@ -1620,6 +1686,36 @@ impl Fitq2Kernels<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_symbol_tiers_m16_m32_m64() {
+        let m16 = Some((SYM_MMA_M16_FUSED, SYM_MMA_M16_FUSED_GROUP, 16));
+        let m32 = Some((SYM_MMA_M32_FUSED, SYM_MMA_M32_FUSED_GROUP, 32));
+        assert_eq!(fitq2_fused_symbols(0), None);
+        assert_eq!(fitq2_fused_symbols(1), m16);
+        assert_eq!(fitq2_fused_symbols(16), m16);
+        assert_eq!(fitq2_fused_symbols(17), m32);
+        assert_eq!(fitq2_fused_symbols(32), m32);
+        assert_eq!(fitq2_fused_symbols(33), m32, "33..64 = m32 2회");
+        assert_eq!(fitq2_fused_symbols(64), m32);
+        assert_eq!(fitq2_fused_symbols(65), None, "M>64는 기존 unpack_s8+cuBLAS");
+        // 행 분할: 64 → [32, 32], 48 → [32, 16], 20 → [20].
+        let split = |m: u32| -> Vec<u32> { (0..m).step_by(32).map(|r0| (m - r0).min(32)).collect() };
+        assert_eq!((split(64), split(48), split(20)), (vec![32, 32], vec![32, 16], vec![20]));
+        // 커널 소스: m32만 생성, spill 나는 m64(MT=4)는 없음.
+        let cu = include_str!("../../../kernels/sm86/fitq2_sm86.cu");
+        assert!(cu.contains("FQ2_MX_FUSED_KERNELS(m32, 2)") && !cu.contains("FQ2_MX_FUSED_KERNELS(m64"));
+        assert!(cu.contains("fitq2_mma_##NAME##_fused_kernel") && cu.contains("fitq2_mma_##NAME##_fused_group_kernel"));
+    }
+
+    #[test]
+    fn mx_fused_split_plan_is_m_independent() {
+        // M=17..64도 M=1 계획과 같은 S → 행별 부분합·합산 순서가 m16과 동일.
+        for (n, k) in [(4096u32, 6656u32), (6656, 19968), (19968, 6656), (256, 6656)] {
+            let s1 = fitq2_m16_fused_plan(n, k, 1, 9, 128, 136, true);
+            assert_eq!(fitq2_m16_fused_plan(n, k, 16, 9, 128, 136, true), s1);
+        }
+    }
 
     #[test]
     fn rht_quant_launch_matches_cu_contract() {

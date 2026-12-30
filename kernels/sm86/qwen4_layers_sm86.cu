@@ -1626,14 +1626,17 @@ __device__ __forceinline__ void q4l_mrope64(float* v256, int pt, int ph, int pw,
 // M-RoPE 지원 Full-Attn prep+KV 저장 커널(기존 qwen4_attn_prep_kv_f32와 동일 레이아웃, spill 0 B).
 // - mrope_pos != nullptr: 프리필용 3D 좌표 [M][3](pt, ph, pw) 적용.
 // - mrope_pos == nullptr: 디코드용 1D 좌표 (pos + *rope_delta) 적용(텍스트는 *rope_delta==0으로 기존과 비트 동일).
-extern "C" __global__ void __launch_bounds__(256)
-qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+// FAR = true: 위치 pos ≥ near_cap이면 KV를 Far Pinned RAM 가상 기저(kqf..vsf = Far 층 시작 − near_cap × 토큰 바이트)에 쓴다.
+// FAR = false 인스턴스는 기존 커널과 같은 본문이다(SASS 비회귀 게이트로 검증).
+template <bool FAR>
+__device__ __forceinline__ void q4l_prep_kv_mrope_body(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
                              const float* __restrict__ k_raw, const float* __restrict__ v_raw,
                              const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
                              const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
                              int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
                              __half* __restrict__ vs, int kv_mode,
-                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
+                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta,
+                             int8_t* kqf, __half* ksf, int8_t* vqf, __half* vsf, int near_cap) {
   __shared__ float sx[256];
   __shared__ float sg[256];
   __shared__ float red[8];
@@ -1641,6 +1644,9 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const int row = blockIdx.y;
   const int pos = meta[0] + row;
+  if constexpr (FAR) {
+    if (pos >= near_cap) { kq = kqf; ks = ksf; vq = vqf; vs = vsf; }
+  }
   int pt, ph, pw;
   if (mrope_pos != nullptr) {
     pt = mrope_pos[row * 3 + 0];
@@ -1713,6 +1719,32 @@ qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __
       if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
     }
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_mrope_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                             const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                             const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                             const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
+                             int8_t* __restrict__ kq, __half* __restrict__ ks, int8_t* __restrict__ vq,
+                             __half* __restrict__ vs, int kv_mode,
+                             const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta) {
+  q4l_prep_kv_mrope_body<false>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, meta, q_out, g_out, kq, ks, vq, vs, kv_mode,
+                                mrope_pos, rope_delta, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+// C4-P2.5A Far Pinned RAM KV: pos < near_cap → VRAM Near(kq..vs), pos ≥ near_cap → Far 가상 기저(kqf..vsf). INT8 KV 전용.
+// mrope_pos == nullptr && rope_delta == nullptr이면 qwen4_attn_prep_kv_f32와 비트 동일(1D 위치 = pos).
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_mrope_far_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                                 const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                 const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                                 const int* __restrict__ meta, float* __restrict__ q_out, float* __restrict__ g_out,
+                                 int8_t* kq, __half* ks, int8_t* vq, __half* vs, int kv_mode,
+                                 const int* __restrict__ mrope_pos, const int* __restrict__ rope_delta,
+                                 int8_t* kqf, __half* ksf, int8_t* vqf, __half* vsf, int near_cap) {
+  q4l_prep_kv_mrope_body<true>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, meta, q_out, g_out, kq, ks, vq, vs, kv_mode,
+                               mrope_pos, rope_delta, kqf, ksf, vqf, vsf, near_cap);
 }
 
 // 헤드 h(블록 1개, 워프 8개가 토큰을 나눠 맡는 online-softmax) 디코드 어텐션 + sigmoid(gate). n_kv = pos+1.
@@ -3372,4 +3404,388 @@ qwen4_gather_taps_path_f32(const float* __restrict__ taps_src, float* __restrict
   const int node = pmeta[2 + d];
   const int off = blk * 256 + t;
   cstage[(size_t)d * 10240 + off] = taps_src[(size_t)node * 10240 + off];
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// C4 동시성: 4슬롯 고정 파티션 배치 AR(M = B ≤ 4). 행 r = 슬롯 slot[r]의 위치 pos[r] 단일 토큰.
+// 배치 메타 bm(i32[16]): [0..4) pos, [4..8) slot, [8..12) pbase = pos − row, [12] rows (`qwen4_slots.rs`와 일치).
+// 본문은 기존 커널을 그대로 복제(M=1 고정)하거나 기존 템플릿 본문을 재사용해 슬롯 단독 AR M=1과 같은 연산 순서를 유지한다.
+// 기존 커널 함수는 한 줄도 바꾸지 않는다(SASS 동일).
+// ═════════════════════════════════════════════════════════════════════════════
+#define Q4B_POS 0
+#define Q4B_SLOT 4
+#define Q4B_PBASE 8
+
+// 슬롯 구간 시작 = 종류별 할당 시작 + slot × stride(바이트, 256 B 정렬).
+template <typename T>
+__device__ __forceinline__ T* q4b_slot_ptr(T* base, int slot, unsigned long long stride) {
+  return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(base) + (uintptr_t)slot * (uintptr_t)stride);
+}
+
+// GDN prep 배치: `qwen4_gdn_verify_prep_f32` 본문 복제(M=1). 행 r의 conv 링 = 슬롯 slot[r] 구간. grid = (32, B), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_gdn_prep_batch_slot_f32(const float* __restrict__ qkv_rot, const float* __restrict__ z_rot, const float* __restrict__ x,
+                              const uint32_t* __restrict__ qkv_osign, const uint32_t* __restrict__ z_osign,
+                              const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                              const uint16_t* __restrict__ conv_w, const uint16_t* __restrict__ a_log,
+                              const uint16_t* __restrict__ dt_bias, float* ring_base, unsigned long long ring_stride,
+                              const int* __restrict__ bm, float* __restrict__ q_out, float* __restrict__ z_out,
+                              float* __restrict__ cache) {
+  __shared__ float sq[8][128], sk[8][128], sv[8][128], sz[8][128];
+  __shared__ float redq[8][8], redk[8][8];
+  __shared__ float sab[8][2];
+  const int h = blockIdx.x, kh = h >> 1;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int row = blockIdx.y, M = 1;
+  const int pos = bm[Q4B_POS + row];
+  float* ring = q4b_slot_ptr(ring_base, bm[Q4B_SLOT + row], ring_stride);
+  qkv_rot += (size_t)row * 8192;
+  z_rot += (size_t)row * 4096;
+  x += (size_t)row * 2048;
+  q_out += (size_t)row * 4096;
+  z_out += (size_t)row * 4096;
+  cache += (size_t)row * 32 * 258;
+
+  for (int j = warp; j < 4 * M; j += 8) {
+    const int m = j >> 2, sec = j & 3;
+    const float* src;
+    const uint32_t* sg;
+    int gi0;
+    float* dst;
+    if (sec == 0) { src = qkv_rot + (size_t)m * 8192 + kh * 128; sg = qkv_osign; gi0 = kh * 128; dst = sq[m]; }
+    else if (sec == 1) { src = qkv_rot + (size_t)m * 8192 + 2048 + kh * 128; sg = qkv_osign; gi0 = 2048 + kh * 128; dst = sk[m]; }
+    else if (sec == 2) { src = qkv_rot + (size_t)m * 8192 + 4096 + h * 128; sg = qkv_osign; gi0 = 4096 + h * 128; dst = sv[m]; }
+    else { src = z_rot + (size_t)m * 4096 + h * 128; sg = z_osign; gi0 = h * 128; dst = sz[m]; }
+    float4 v = q4c_ld4(src + lane * 4);
+    v = q4c_h128_out(v, sg, gi0, lane);
+    *reinterpret_cast<float4*>(dst + lane * 4) = v;
+  }
+  for (int j = warp; j < 2 * M; j += 8) {
+    const int m = j >> 1, which = j & 1;
+    const uint16_t* w = (which ? wb : wa) + (size_t)h * 2048;
+    const float* xm = x + (size_t)m * 2048;
+    float acc = 0.f;
+    for (int c = lane; c < 256; c += 32) {
+      float f[8], xv[8];
+      q4c_ldbf8(w + c * 8, f);
+      q4c_ld8(xm + c * 8, xv);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc = fmaf(f[i], xv[i], acc);
+    }
+    acc = q4c_warp_sum(acc);
+    if (lane == 0) sab[m][which] = acc;
+  }
+  __syncthreads();
+
+  float cq[8], ck[8], cv[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) { cq[m] = 0.f; ck[m] = 0.f; cv[m] = 0.f; }
+  if (t < 128) {
+    const int cq_ch = kh * 128 + t, ck_ch = 2048 + kh * 128 + t, cv_ch = 4096 + h * 128 + t;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        float aq = 0.f, ak = 0.f, av = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int idx = m - (3 - k);
+          float vq, vk, vv;
+          if (idx >= 0) {
+            vq = sq[idx][t]; vk = sk[idx][t]; vv = sv[idx][t];
+          } else {
+            const float* r = ring + (size_t)((pos + idx) & 15) * 8192;
+            vq = r[cq_ch]; vk = r[ck_ch]; vv = r[cv_ch];
+          }
+          aq += q4c_bf16(conv_w, cq_ch * 4 + k) * vq;
+          ak += q4c_bf16(conv_w, ck_ch * 4 + k) * vk;
+          av += q4c_bf16(conv_w, cv_ch * 4 + k) * vv;
+        }
+        cq[m] = q4c_silu(aq);
+        ck[m] = q4c_silu(ak);
+        cv[m] = q4c_silu(av);
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      float* wr = ring + (size_t)((pos + m) & 15) * 8192;
+      if ((h & 1) == 0) {
+        wr[cq_ch] = sq[m][t];
+        wr[ck_ch] = sk[m][t];
+      }
+      wr[cv_ch] = sv[m][t];
+      z_out[(size_t)m * 4096 + h * 128 + t] = sz[m][t];
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    const float qw = q4c_warp_sum(cq[m] * cq[m]);
+    const float kw = q4c_warp_sum(ck[m] * ck[m]);
+    if (lane == 0) { redq[warp][m] = qw; redk[warp][m] = kw; }
+  }
+  if (t < M) {
+    const float a_v = sab[t][0], b_v = sab[t][1];
+    const float sp_in = a_v + q4c_bf16(dt_bias, h);
+    const float softplus = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+    const float g = -expf(q4c_bf16(a_log, h)) * softplus;
+    float* cc = cache + ((size_t)t * 32 + h) * 258;
+    cc[256] = expf(g);
+    cc[257] = q4c_sigmoid(b_v);
+  }
+  __syncthreads();
+  if (t < 128) {
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      if (m < M) {
+        float qs = 0.f, ks = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { qs += redq[w][m]; ks += redk[w][m]; }
+        const float qv = (cq[m] * (1.0f / sqrtf(qs + Q4L_EPS))) * (1.0f / sqrtf(128.0f));
+        const float kv = ck[m] * (1.0f / sqrtf(ks + Q4L_EPS));
+        q_out[(size_t)m * 4096 + h * 128 + t] = qv;
+        float* cc = cache + ((size_t)m * 32 + h) * 258;
+        cc[t] = kv;
+        cc[128 + t] = cv[m];
+      }
+    }
+  }
+}
+
+// GDN rec + 제자리 커밋 배치: `q4l_gdn_rec_body<true>` 재사용(AR M=1 `qwen4_gdn_ar_rec_commit_f32`와 같은 산술).
+// 행 r의 S = 슬롯 slot[r] 구간. grid = (32, 8, B), block = 32.
+extern "C" __global__ void __launch_bounds__(32)
+qwen4_gdn_rec_commit_batch_slot_f32(float* S_base, unsigned long long s_stride, const float* __restrict__ q_in,
+                                    const float* __restrict__ cache, float* __restrict__ so_out,
+                                    const int* __restrict__ bm) {
+  const int row = blockIdx.z;
+  float* S = q4b_slot_ptr(S_base, bm[Q4B_SLOT + row], s_stride);
+  q4l_gdn_rec_body<true>(S, S, q_in + (size_t)row * 4096, cache + (size_t)row * 32 * 258, so_out + (size_t)row * 4096, 1);
+}
+
+// FullAttn prep + KV append 배치: `qwen4_attn_prep_kv_mrope_f32` 디코드(1D, pos + rope_delta[slot]) 본문 복제.
+// 행 r의 KV·스케일 = 슬롯 slot[r] 구간, RoPE 델타 = 슬롯당 16 B 칸. grid = (18, B), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_batch_slot_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                                  const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                  const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                                  const int* __restrict__ bm, float* __restrict__ q_out, float* __restrict__ g_out,
+                                  int8_t* kq_base, __half* ks_base, int8_t* vq_base, __half* vs_base,
+                                  unsigned long long kv_stride, unsigned long long sc_stride, int kv_mode,
+                                  const int* __restrict__ rope_delta) {
+  __shared__ float sx[256];
+  __shared__ float sg[256];
+  __shared__ float red[8];
+  const int b = blockIdx.x;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int row = blockIdx.y;
+  const int pos = bm[Q4B_POS + row];
+  const int slot = bm[Q4B_SLOT + row];
+  int8_t* __restrict__ kq = q4b_slot_ptr(kq_base, slot, kv_stride);
+  int8_t* __restrict__ vq = q4b_slot_ptr(vq_base, slot, kv_stride);
+  __half* __restrict__ ks = q4b_slot_ptr(ks_base, slot, sc_stride);
+  __half* __restrict__ vs = q4b_slot_ptr(vs_base, slot, sc_stride);
+  const int rp = pos + rope_delta[slot * 4];
+  const int pt = rp, ph = rp, pw = rp;
+  q_rot += (size_t)row * 8192;
+  k_raw += (size_t)row * 512;
+  v_raw += (size_t)row * 512;
+  q_out += (size_t)row * 4096;
+  g_out += (size_t)row * 4096;
+  if (b < 16) {
+    if (warp < 4) {
+      float4 v = q4c_ld4(q_rot + b * 512 + warp * 128 + lane * 4);
+      v = q4c_h128_out(v, q_osign, b * 512 + warp * 128, lane);
+      float* dst = (warp < 2) ? &sx[warp * 128 + lane * 4] : &sg[(warp - 2) * 128 + lane * 4];
+      *reinterpret_cast<float4*>(dst) = v;
+    }
+    __syncthreads();
+    g_out[b * 256 + t] = sg[t];
+    const float x = sx[t];
+    const float ss = q4c_block_sum<256>(x * x, red);
+    const float inv = 1.0f / sqrtf(ss / 256.0f + Q4L_EPS);
+    const float xn = x * inv * (1.0f + q4c_bf16(q_norm, t));
+    __syncthreads();
+    sx[t] = xn;
+    __syncthreads();
+    q4l_mrope64(sx, pt, ph, pw, t);
+    __syncthreads();
+    q_out[b * 256 + t] = sx[t];
+    return;
+  }
+  const int kh = b - 16;
+  {
+    const float x = k_raw[kh * 256 + t];
+    const float ss = q4c_block_sum<256>(x * x, red);
+    const float inv = 1.0f / sqrtf(ss / 256.0f + Q4L_EPS);
+    sx[t] = x * inv * (1.0f + q4c_bf16(k_norm, t));
+    __syncthreads();
+    q4l_mrope64(sx, pt, ph, pw, t);
+    __syncthreads();
+    const float kval = sx[t];
+    if (kv_mode == 1) {
+      reinterpret_cast<__half*>(kq)[((size_t)pos * 2 + kh) * 256 + t] = __float2half(kval);
+    } else {
+      const float amax = q4c_warp_max(fabsf(kval));
+      const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
+      int q = __float2int_rn(kval / scale);
+      q = max(-127, min(127, q));
+      kq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
+      if (lane == 0) ks[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
+    }
+    __syncthreads();
+  }
+  {
+    const float vval = v_raw[kh * 256 + t];
+    if (kv_mode == 1) {
+      reinterpret_cast<__half*>(vq)[((size_t)pos * 2 + kh) * 256 + t] = __float2half(vval);
+    } else {
+      const float amax = q4c_warp_max(fabsf(vval));
+      const float scale = amax > 0.f ? amax / 127.0f : 1.0f;
+      int q = __float2int_rn(vval / scale);
+      q = max(-127, min(127, q));
+      vq[((size_t)pos * 2 + kh) * 256 + t] = (int8_t)q;
+      if (lane == 0) vs[((size_t)pos * 2 + kh) * 8 + warp] = __float2half(scale);
+    }
+  }
+}
+
+
+// C4-P2.5A 배치 Far: `q4l_prep_kv_mrope_body<true>` 재사용(meta = &pbase[row] → 본문의 `meta[0] + row` = pos[row],
+// RoPE 델타 = 슬롯 slot[row]의 16 B 칸 → 기존 배치 커널과 같은 산술). 행 r의 Near = 슬롯 구간, Far = 슬롯 0 가상 기저 + slot × far_stride.
+extern "C" __global__ void __launch_bounds__(256)
+qwen4_attn_prep_kv_batch_slot_far_f32(const float* __restrict__ q_rot, const uint32_t* __restrict__ q_osign,
+                                      const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                      const uint16_t* __restrict__ q_norm, const uint16_t* __restrict__ k_norm,
+                                      const int* __restrict__ bm, float* __restrict__ q_out, float* __restrict__ g_out,
+                                      int8_t* kq_base, __half* ks_base, int8_t* vq_base, __half* vs_base,
+                                      unsigned long long kv_stride, unsigned long long sc_stride, int kv_mode,
+                                      const int* __restrict__ rope_delta,
+                                      int8_t* kqf_base, __half* ksf_base, int8_t* vqf_base, __half* vsf_base,
+                                      unsigned long long far_stride, int near_cap) {
+  const int slot = bm[Q4B_SLOT + blockIdx.y];
+  q4l_prep_kv_mrope_body<true>(q_rot, q_osign, k_raw, v_raw, q_norm, k_norm, bm + Q4B_PBASE + blockIdx.y, q_out, g_out,
+                               q4b_slot_ptr(kq_base, slot, kv_stride), q4b_slot_ptr(ks_base, slot, sc_stride),
+                               q4b_slot_ptr(vq_base, slot, kv_stride), q4b_slot_ptr(vs_base, slot, sc_stride), kv_mode,
+                               nullptr, rope_delta + slot * 4,
+                               q4b_slot_ptr(kqf_base, slot, far_stride), q4b_slot_ptr(ksf_base, slot, far_stride),
+                               q4b_slot_ptr(vqf_base, slot, far_stride), q4b_slot_ptr(vsf_base, slot, far_stride), near_cap);
+}
+// PLE 배치: `qwen4_ple_fused_f32` 본문 복제(mode 1 앞단 / 2 뒷단, AR M=1과 같은 2런치). 행 r의 conv 히스토리 = 슬롯 slot[r] 구간.
+// grid = (1, B), block = 1024.
+extern "C" __global__ void __launch_bounds__(1024)
+qwen4_ple_fused_batch_slot_f32(float* __restrict__ res, const float* __restrict__ key_rot, const float* __restrict__ val_rot,
+                               const uint32_t* __restrict__ key_osign, const uint32_t* __restrict__ val_osign,
+                               const uint16_t* __restrict__ norm_key, const uint16_t* __restrict__ norm_query,
+                               const uint16_t* __restrict__ norm_conv, const uint16_t* __restrict__ conv_w,
+                               float* hist_base, unsigned long long hist_stride, const int* __restrict__ bm,
+                               float* gated_scratch, int mode) {
+  __shared__ float skey[8192];
+  __shared__ float sval[2048];
+  __shared__ float red[32];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = t >> 8;
+  const int e0 = t * 8, j0 = (t & 255) * 8;
+  const int pos = bm[Q4B_POS + blockIdx.y];
+  float* hist = q4b_slot_ptr(hist_base, bm[Q4B_SLOT + blockIdx.y], hist_stride);
+  res += (size_t)blockIdx.y * 8192;
+  key_rot += (size_t)blockIdx.y * 8192;
+  val_rot += (size_t)blockIdx.y * 2048;
+  gated_scratch += (size_t)blockIdx.y * 8192;
+  float rs[8], gated[8], normed[8];
+  q4c_ld8(res + e0, rs);
+
+  if (mode != 2) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int c = warp + r * 32;
+      float4 v = q4c_ld4(key_rot + c * 128 + lane * 4);
+      v = q4c_h128_out(v, key_osign, c * 128, lane);
+      *reinterpret_cast<float4*>(&skey[c * 128 + lane * 4]) = v;
+    }
+    if (warp < 16) {
+      float4 v = q4c_ld4(val_rot + warp * 128 + lane * 4);
+      v = q4c_h128_out(v, val_osign, warp * 128, lane);
+      *reinterpret_cast<float4*>(&sval[warp * 128 + lane * 4]) = v;
+    }
+    __syncthreads();
+
+    float key[8], nw[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) key[i] = skey[e0 + i];
+
+    // 그룹(스트림) 합: 워프 8개씩
+    auto gsum = [&](float v) -> float {
+      v = q4c_warp_sum(v);
+      if (lane == 0) red[warp] = v;
+      __syncthreads();
+      float r = 0.f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) r += red[g * 8 + w];
+      __syncthreads();
+      return r;
+    };
+
+    float kn[8], qn[8];
+    {
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) ss += key[i] * key[i];
+      const float inv = 1.0f / sqrtf(gsum(ss) / 2048.0f + Q4L_EPS);
+      q4c_ldbf8(norm_key + e0, nw);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) kn[i] = key[i] * inv * (1.0f + nw[i]);
+    }
+    {
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) ss += rs[i] * rs[i];
+      const float inv = 1.0f / sqrtf(gsum(ss) / 2048.0f + Q4L_EPS);
+      q4c_ldbf8(norm_query + e0, nw);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) qn[i] = rs[i] * inv * (1.0f + nw[i]);
+    }
+    float part = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part += kn[i] * qn[i];
+    const float sc = gsum(part) / sqrtf(2048.0f);
+    const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+    const float sgn = sc > 0.f ? mag : (sc < 0.f ? -mag : 0.f);
+    const float gate = q4c_sigmoid(sgn);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) gated[i] = sval[j0 + i] * gate;
+    {
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) ss += gated[i] * gated[i];
+      const float inv = 1.0f / sqrtf(gsum(ss) / 2048.0f + Q4L_EPS);
+      q4c_ldbf8(norm_conv + e0, nw);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) normed[i] = gated[i] * inv * (1.0f + nw[i]);
+    }
+    float* hw = hist + (size_t)(pos & 31) * 8192 + e0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hw[i] = normed[i];  // back>=3 슬롯과 겹치지 않으므로 conv 읽기 전에 써도 안전
+    if (mode == 1) {
+      q4c_st8(gated_scratch + e0, gated);
+      return;
+    }
+  } else {
+    q4c_ld8(gated_scratch + e0, gated);
+    q4c_ld8(hist + (size_t)(pos & 31) * 8192 + e0, normed);  // 앞단 런치가 기록한 현재 토큰의 norm_conv 결과
+  }
+
+  float acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int back = (3 - k) * 3;
+    if (pos >= back) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float v = (back == 0) ? normed[i] : hist[(size_t)((pos - back) & 31) * 8192 + e0 + i];
+        acc[i] += q4c_bf16(conv_w, (e0 + i) * 4 + k) * v;
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) rs[i] += gated[i] + q4c_silu(acc[i]);
+  q4c_st8(res + e0, rs);
 }

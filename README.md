@@ -18,6 +18,7 @@
 | `하위 호환 (FITQ 1.0)` | `Qwen4 3.20bpw` · `Muse t4/t3` | `13.46 / 16.0 / 11.0 GiB` | `128K~1M` | 기존 `.fitq` 체크포인트 무변경 자동 분기 지원 |
 
 운영 OS·상태별 기동 프리셋과 케이스별 실행 예시는 [`docs/USER_CASES.md`](docs/USER_CASES.md), 커뮤니티 Q&A 형식 릴리스 소개는 [`docs/RELEASE_QA_v3.1.0.md`](docs/RELEASE_QA_v3.1.0.md)를 참고하세요.
+동시성(`DS_MAX_RUNNING`)·Far KV·공유 Prefix·배치 Spec 파라미터와 하드웨어별 실행 예시는 [`docs/CONCURRENCY_GUIDE.md`](docs/CONCURRENCY_GUIDE.md)를 참고하세요.
 
 **현재 버전:** [`v3.1.0`](https://github.com/Felix-lee86/DS_SM86/releases/tag/v3.1.0) · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 버전관리: `메이저 X.0.0`(아키텍처·양자화 포맷·API 세대 전환) / `마이너 X.Y.0`(하위 호환 신규 기능·성능 트랙) / `패치 X.Y.Z`(버그픽스·문제해결)
 

@@ -44,8 +44,12 @@ pub mod gpu_profile;
 pub mod gpu_worker;
 mod host_pool;
 pub mod kv_ref;
+pub mod l2_discard;
+pub mod topk_gpu;
 pub mod muse_gpu_exec;
+pub mod muse_slots;
 pub mod ops_ref;
+pub mod qwen4_batch;
 pub mod qwen4_chunk_prefill;
 pub mod qwen4_cublas;
 pub mod qwen4_dflash;
@@ -59,6 +63,7 @@ pub mod qwen4_gpu_exec;
 pub mod qwen4_prefill;
 pub mod qwen4_qsa;
 pub mod qwen4_sampling;
+pub mod qwen4_slots;
 pub mod qwen4_tree;
 pub mod qwen4_verify;
 pub mod qwen4_vision;
@@ -91,6 +96,7 @@ pub use driver::{
     CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED, CU_STREAM_NON_BLOCKING,
     query_gpu_telemetry, GpuTelemetry, REQUIRED_SYMBOLS,
 };
+pub use l2_discard::{align_inner_128b, parse_l2_discard_env, L2Discard, L2_DISCARD_MIN_BYTES};
 pub use arena::{
     AddressRange, ArenaConfig, ArenaRegions, GenerationArena, WindowKvScratchLayout, DEVICE_ALIGN,
     HOST_ALIGN, WINDOW_ROWS,

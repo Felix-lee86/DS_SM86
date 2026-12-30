@@ -1609,3 +1609,75 @@ extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_sparse
         rows, num_q_heads, num_kv_heads, ring_cells, window, near_cells, far_cells,
         committed_len, cell_bytes, staged_kv);
 }
+
+// 배치 AR. 행별로 현재 토큰까지 확정했으므로 검증창·트리 마스크가 필요 없다.
+// Far stage는 별도 복사 없이 해당 슬롯의 매핑된 호스트 포인터를 사용한다.
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_batch_slot_kernel(
+    const float* q, const uint8_t* hist, const uint8_t* far_base,
+    const int32_t* meta, float* partials, int32_t rows, int32_t hq, int32_t hk,
+    int32_t ring_cells, int32_t window, int32_t near_cells, int32_t far_cells,
+    int32_t cell_bytes, int64_t slot_stride, int64_t far_stride
+) {
+    const int row = blockIdx.z;
+    if (row >= rows) return;
+    const int pos = meta[row];
+    const int slot = meta[4 + row];
+    const uint8_t* far = (!ring_cells && pos >= near_cells)
+        ? far_base + slot * far_stride : nullptr;
+    attn_mma_i8_body<false>(
+        q, hist + slot * slot_stride, far, nullptr, meta, nullptr, nullptr,
+        partials, rows, hq, hk, ring_cells, window, near_cells, far_cells,
+        pos + 1, cell_bytes, nullptr);
+}
+
+// ===== [C4-P26-2A] Muse 다중 슬롯 배치 Spec(B×K ≤ 16) — 기존 함수 무수정 =====
+// 메타 i32[48]: [0..16) abs_pos[r], [16..32) slot[r], [32..48) k[r](슬롯 내 행 순번 0..K-1).
+// 행 r = 슬롯 slot[r]의 (base + k). 확정 KV는 슬롯 링/Near/Far의 [0, base), 미확정(같은 슬롯의 0..k행)은
+// 스테이징 스크래치 행 [r-k .. r]에서 읽는다 → 슬롯 간 격리 + 인과 마스크가 본문(단일 슬롯 검증창)과 같은 산술로 성립.
+// SWA 링 셀 = 창(2048)이라 드래프트 KV를 링에 직접 쓰면 창 안의 확정 셀을 덮으므로 반드시 스테이징 후 수락분만 커밋한다.
+#define MUSE_BS_POS 0
+#define MUSE_BS_SLOT 16
+#define MUSE_BS_K 32
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_batch_spec_kernel(
+    const float* q, const uint8_t* hist, const uint8_t* far_base, const uint8_t* staged,
+    const int32_t* meta, float* partials, int32_t rows, int32_t hq, int32_t hk,
+    int32_t ring_cells, int32_t window, int32_t near_cells, int32_t far_cells,
+    int32_t cell_bytes, int64_t slot_stride, int64_t far_stride
+) {
+    const int row = blockIdx.z;
+    if (row >= rows) return;
+    const int pos = meta[MUSE_BS_POS + row];
+    const int kv_slot = meta[MUSE_BS_SLOT + row];
+    const int k = meta[MUSE_BS_K + row];
+    const int committed = pos - k;
+    const uint8_t* far = (!ring_cells && pos >= near_cells)
+        ? far_base + kv_slot * far_stride : nullptr;
+    attn_mma_i8_body<false>(
+        q, hist + kv_slot * slot_stride, far, staged + static_cast<int64_t>(row - k) * cell_bytes,
+        meta, nullptr, nullptr, partials, rows, hq, hk, ring_cells, window, near_cells, far_cells,
+        committed, cell_bytes, nullptr);
+}
+
+// ===== [C4-P27-2] Muse Unified Decode+Prefill 1-Pass — 기존 함수 무수정 =====
+// 메타 i32[3*S](S = meta_stride, 기본 64): [0..S) abs_pos[r], [S..2S) slot[r], [2S..3S) k[r](슬롯 블록 내 순번).
+// 앞 S워드가 위치라 RoPE 테이블 커널(`positions[row]`)이 M=D+P(<=64)행 그대로 쓴다.
+// 본문은 `rows <= ATTN_SPLITKV_MAX_ROWS(16)`·스테이징 역참조 `j - committed < rows`가 한계라
+// 이 커널은 디코드 행 [0, D)(D <= 16)만 처리하고, 프리필 행 [D, M)은 기존 FA2 프리필 커널이 슬롯 바인딩으로 처리한다.
+extern "C" __global__ void __launch_bounds__(AMMA_WARPS * 32) attn_mma_i8_unified_kernel(
+    const float* q, const uint8_t* hist, const uint8_t* far_base, const uint8_t* staged,
+    const int32_t* meta, float* partials, int32_t rows, int32_t hq, int32_t hk,
+    int32_t ring_cells, int32_t window, int32_t near_cells, int32_t far_cells,
+    int32_t cell_bytes, int64_t slot_stride, int64_t far_stride, int32_t meta_stride
+) {
+    const int row = blockIdx.z;
+    if (row >= rows) return;
+    const int pos = meta[row];
+    const int kv_slot = meta[meta_stride + row];
+    const int k = meta[2 * meta_stride + row];
+    const uint8_t* far = (!ring_cells && pos >= near_cells)
+        ? far_base + kv_slot * far_stride : nullptr;
+    attn_mma_i8_body<false>(
+        q, hist + kv_slot * slot_stride, far, staged + static_cast<int64_t>(row - k) * cell_bytes,
+        meta, nullptr, nullptr, partials, rows, hq, hk, ring_cells, window, near_cells, far_cells,
+        pos - k, cell_bytes, nullptr);
+}

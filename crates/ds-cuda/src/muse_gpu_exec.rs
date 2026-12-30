@@ -261,6 +261,30 @@ fn fitq2_a8_b128_scratch_bytes(prefill_rows: usize) -> usize {
 /// FITQ2 split-K 워크스페이스(S·M·N·4, 부족하면 호출자가 기존 경로로 폴백).
 /// 검증창 M=16: gate/up 5·16·19968·4 ≈ 6.4 MB, down 13·16·6656·4 ≈ 5.5 MB → 16 MiB.
 const FITQ2_SPLITK_WS_BYTES: usize = 16 << 20;
+
+/// [C4-P26-2A] 패킹 직독 프리필 상한(`DS_MUSE_PACKED_PREFILL_MAX`, 기본 64, 커널 상한 64).
+/// `0`이면 기존 경로(`unpack_s8 + cuBLAS` 등) 그대로(A/B 토글). 숫자 오류는 기본값.
+pub const MUSE_PACKED_PREFILL_MAX_DEFAULT: u32 = 64;
+pub fn muse_packed_prefill_max_from(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(MUSE_PACKED_PREFILL_MAX_DEFAULT)
+        .min(64)
+}
+fn muse_packed_prefill_max() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| muse_packed_prefill_max_from(std::env::var("DS_MUSE_PACKED_PREFILL_MAX").ok().as_deref()))
+}
+/// 프리필 청크 `17..=max` 행이 m32/m64 패킹 직독 융합 MMA를 탄다(`M<=16`은 기존 m16 경로 그대로).
+/// Muse 검증창은 `ATTN_SPLITKV_MAX_ROWS=16` 이하라 이 구간에 들어오지 않는다(AR==Spec 무영향).
+pub fn muse_packed_prefill_takes_with(rows: u32, max: u32) -> bool {
+    rows > 16 && rows <= max
+}
+fn muse_packed_prefill_takes(rows: u32) -> bool {
+    muse_packed_prefill_takes_with(rows, muse_packed_prefill_max())
+        && fitq2_splitk_enabled()
+        && fitq2_m16_fused_enabled()
+}
 fn fitq2_m16_fused_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FITQ2_M16_FUSED").ok().as_deref() != Some("0"))
@@ -3183,11 +3207,19 @@ pub struct MuseGpuSession<'a> {
     fitq_splitws_splits: u32,
     kv_tree_descs_dev: Option<DeviceBuf<'a>>,
     kv_tree_descs_cache: Vec<KvCommitLayerDesc>,
+    /// C4-P26-1: 프리필 dead scratch L2 discard(옵트인 `DS_L2_DISCARD=1`일 때만, 아니면·mock이면 `None`).
+    l2_discard: Option<crate::l2_discard::L2Discard<'a>>,
+    /// 배치 초안·검증의 공용 모듈은 세션과 같은 CUDA 컨텍스트에서만 사용한다.
+    batch_topk: std::cell::RefCell<Option<crate::topk_gpu::TopK<'a>>>,
 }
 
 // SAFETY: 세션은 소유권이 하나뿐이고 모든 드라이버 호출 전에 `launch_layer`/`synchronize`가
 // 실행 스레드에 Primary Context를 바인딩한다. 동시 호출은 `&self` 공유 없이 소유 이동으로만 가능하다.
 unsafe impl Send for MuseGpuSession<'_> {}
+
+#[path = "muse_batch.rs"]
+mod muse_batch;
+pub use muse_batch::MuseSlotGraphs;
 
 impl<'a> MuseGpuSession<'a> {
     /// 실행기에서 스트림을 생성하고 커널 모듈을 로드한다.
@@ -3206,7 +3238,10 @@ impl<'a> MuseGpuSession<'a> {
         let tree_result_dev = executor.driver.mem_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let tree_result_pinned = executor.driver.mem_host_alloc(TREE_VERIFY_RESULT_BYTES)?;
         let cublas_bf16 = CublasBf16::load().ok();
+        let l2_discard = crate::l2_discard::L2Discard::load(&executor.driver);
         Ok(Self {
+            l2_discard,
+            batch_topk: Default::default(),
             driver: &executor.driver,
             context: executor.context,
             stream,
@@ -3362,6 +3397,10 @@ impl<'a> MuseGpuSession<'a> {
 
     /// FITQ2 대형 프리필 cuBLAS INT8 경로 적격성(단일 층 내 Q/K/V/Gate/Up 양자화 포맷 일관성 보장).
     fn fitq2_cublas_prefill_ok(&self, rows: u32, rot_in: u32) -> bool {
+        // 소청크는 패킹 직독(block-128 A8)으로 간다 → per-row A8 양자화·cuBLAS 융합 소비자 전부 비활성.
+        if muse_packed_prefill_takes(rows) && self.fitq2_splitk_ws.is_some() {
+            return false;
+        }
         if rows < 48 || !fitq2_cublas_prefill_enabled() || !matches!(rot_in, 1 | 128) {
             return false;
         }
@@ -3531,6 +3570,7 @@ impl<'a> MuseGpuSession<'a> {
         rows: u32,
     ) -> Result<(), MuseExecError> {
         let (fitq2, _, _) = self.fitq2_ctx()?;
+        let packed = muse_packed_prefill_takes(rows);
         if self.fitq2_cublas_prefill_ok(rows, v2.rot_in)
             && v2.n % 128 == 0
             && v2.k % 128 == 0
@@ -3542,6 +3582,32 @@ impl<'a> MuseGpuSession<'a> {
                     return fitq2
                         .i32_epilogue_f32(&self.stream, out, a_scale, a_sum, v2, out, rows)
                         .map_err(MuseExecError::InvalidConfig);
+                }
+            }
+        }
+        // [C4-P26-2A] 소청크(M=17..64) 패킹 직독: 가중치 1회 디코드를 16행 타일 MT개가 공유(unpack_s8·cuBLAS 생략).
+        if packed {
+            if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
+                let cnt_ptr = self.fitq_splitws_counters.as_ref().map_or(0, DeviceBuf::as_raw);
+                if fitq2
+                    .mma_m16_fused(
+                        &self.stream,
+                        v2,
+                        a,
+                        a_scale,
+                        a_sum,
+                        out,
+                        rows,
+                        ws.as_raw(),
+                        ws.len(),
+                        cnt_ptr,
+                        self.fitq_splitws_tiles as u32,
+                        fitq2_splitk_target_ctas(),
+                        fitq2_fused_gate_s1(),
+                    )
+                    .map_err(MuseExecError::InvalidConfig)?
+                {
+                    return Ok(());
                 }
             }
         }
@@ -3568,7 +3634,8 @@ impl<'a> MuseGpuSession<'a> {
             if let Some(ws) = self.fitq2_splitk_ws.as_ref() {
                 // 융합 m16 (M=1..16 공용): splitk_finish 416회 제거 + S=1 직결 + S>=2 counters 고정순서 합산.
                 // M=1(AR)과 M=2..16(Spec)이 완전히 같은 커널/S를 타므로 AR==Spec 100% 비트 동일 + AR/Spec 동시 가속.
-                if fitq2_m16_fused_enabled() {
+                // M=17..64 소청크는 위 패킹 직독 분기 전용(토글 0이면 기존과 같이 이 블록을 건너뛴다).
+                if fitq2_m16_fused_enabled() && rows <= 16 {
                     let cnt_ptr = self
                         .fitq_splitws_counters
                         .as_ref()
@@ -3662,6 +3729,15 @@ impl<'a> MuseGpuSession<'a> {
     /// 세션 스트림 핸들.
     pub fn stream(&self) -> &CudaStream<'a> {
         &self.stream
+    }
+
+    /// C4-P26-1: 다 쓴 프리필 임시 스크래치 `[ptr, ptr+bytes)`를 세션 스트림 순서로 L2 discard(≥ 8 MiB만, 그 외 no-op).
+    /// 호출자는 활성 버퍼·KV·상태가 아닌 dead scratch만 넘긴다.
+    pub fn l2_discard_dead(&self, ptr: u64, bytes: usize) -> Result<(), String> {
+        match &self.l2_discard {
+            Some(l2) => l2.discard(&self.stream, ptr, bytes),
+            None => Ok(()),
+        }
     }
 
     /// 주어진 행 수로 배치 프리필을 실행할 수 있는지 판정한다.
@@ -4254,6 +4330,10 @@ impl<'a> MuseGpuSession<'a> {
                 &self.stream,
             )?;
         }
+        self.enqueue_rope_table(rows, bindings)
+    }
+
+    fn enqueue_rope_table(&self, rows: usize, bindings: &MuseLayerBindings) -> Result<(), MuseExecError> {
         let mut words = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut words, 0, bindings.positions);
         set_ptr(&mut words, 1, bindings.rope_table);
@@ -5397,6 +5477,34 @@ impl<'a> MuseGpuSession<'a> {
         Err(MuseExecError::InvalidConfig("FITQ 배치 LM-head 미설정".into()))
     }
 
+    /// 배치 검증 로짓의 패딩을 건너뛰고 논리 어휘만 표본 추출한다.
+    pub fn sample_batch_topk(
+        &self, logits: &DeviceBuf<'_>, rows: &[(ds_core::SamplerConfig, usize)], tokens: &mut [u32],
+    ) -> Result<(), MuseExecError> {
+        if logits.len() < rows.len() * MUSE_VOCAB_SIZE as usize * 4 || tokens.len() != rows.len() {
+            return Err(MuseExecError::InvalidConfig("Top-K 로짓 버퍼 부족".into()));
+        }
+        // Top-K 상태는 16행 단위다. Unified(디코드 16행 + 프리필 끝 1행 = 17행)는 16행씩 나눠 뽑는다(행별 seed·위치라 표본 동일).
+        let row_bytes = MUSE_VOCAB_SIZE * 4;
+        for (i, (r, t)) in rows.chunks(crate::topk_gpu::MAX_ROWS).zip(tokens.chunks_mut(crate::topk_gpu::MAX_ROWS)).enumerate() {
+            self.sample_batch_at(logits.as_raw() + (i * crate::topk_gpu::MAX_ROWS) as u64 * row_bytes, r, t)?;
+        }
+        Ok(())
+    }
+
+    fn sample_batch_at(
+        &self, ptr: u64, rows: &[(ds_core::SamplerConfig, usize)], tokens: &mut [u32],
+    ) -> Result<(), MuseExecError> {
+        self.driver.ctx_set_current(self.context as CUcontext)?;
+        let mut state = self.batch_topk.borrow_mut();
+        if state.is_none() {
+            *state = Some(crate::topk_gpu::TopK::new(self.driver).map_err(MuseExecError::InvalidConfig)?);
+        }
+        state.as_mut().unwrap().sample_at(
+            &self.stream, ptr, MUSE_VOCAB_SIZE as usize, MUSE_LOGICAL_VOCAB_SIZE as usize, rows, tokens,
+        ).map_err(MuseExecError::InvalidConfig)
+    }
+
     /// `[rows, vocab]` 로짓을 비동기 D2H 후 스트림을 동기화한다.
     pub fn copy_logits_rows_d2h_and_sync(
         &self,
@@ -6261,6 +6369,12 @@ impl<'a> MuseGpuSession<'a> {
         if self.fitq_gate_fusion_ok(bindings, rows) {
             return Ok(true);
         }
+        self.reduce_mma_partials(bindings, rows, cfg)?;
+        Ok(true)
+    }
+
+    fn reduce_mma_partials(&self, bindings: &MuseLayerBindings, rows: u32, cfg: &MuseExecConfig) -> Result<(), MuseExecError> {
+        let partials = bindings.attn_splitkv_scratch;
         let mut red = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
         set_ptr(&mut red, 0, partials);
         set_ptr(&mut red, 1, bindings.attn_out);
@@ -6275,8 +6389,7 @@ impl<'a> MuseGpuSession<'a> {
             0,
             &mut red,
             5,
-        )?;
-        Ok(true)
+        )
     }
 
     /// `attn_mma_i8_kernel` 경로 적격성(정적 조건만: 같은 레이어의 어텐션·AttnGate 단계가
@@ -8073,7 +8186,7 @@ impl<'a> MuseGpuSession<'a> {
             }
             // 혼합 비트율 FITQ 2.0 디코드/검증창(M=1..16 공용 → AR==Spec) 그룹 융합:
             // Q+AttnGate+K+V 4개→1회 런치, Gate+Up 2개→1회 런치(K/V tail 제거 + 런치 416→208 반감).
-            if rows <= 16
+            if (rows <= 16 || muse_packed_prefill_takes(rows))
                 && fitq_group_enabled()
                 && fitq2_splitk_enabled()
                 && fitq2_m16_fused_enabled()
@@ -8117,7 +8230,9 @@ impl<'a> MuseGpuSession<'a> {
                                     .min((nb / 2).max(1))
                                     .min(16)
                             };
+                            // M>16 소청크는 작업공간 부족 시 실행부가 S=1로 내려가므로 항상 적격.
                             let ws_ok = s == 1
+                                || rows > 16
                                 || (s as usize * rows as usize * total_tiles as usize * 128 * 4
                                     <= ws.len()
                                     && cnt_ptr != 0
@@ -9186,8 +9301,8 @@ fn merge_tap_capture_state(
     *capture_mask |= mask;
 }
 
-/// 드래프터 CUDA Graph 모드 수(0=greedy selector, 1=top-k/top-p 샘플링).
-const DFLASH_DRAFT_GRAPH_MODES: usize = 2;
+/// 드래프터 CUDA Graph 모드 수(0=greedy selector, 1=top-k/top-p 샘플링, 2=배치 결합 표본용 로짓).
+const DFLASH_DRAFT_GRAPH_MODES: usize = 3;
 /// `position`·`ring_min_pos`·`anchor`를 담는 선할당 디바이스 파라미터 버퍼 크기.
 const DFLASH_DRAFT_PARAMS_BYTES: usize = 32;
 /// 드래프터 D2H 결과(토큰/후보/호환성 점수)를 담는 선할당 Pinned 버퍼 크기.
@@ -9300,6 +9415,8 @@ pub struct DflashGpuState<'a> {
     compat_dev: DeviceBuf<'a>,
     /// greedy/topkp 모드별 드래프터 CUDA Graph 슬롯(재생 시 재캡처 없음).
     draft_graphs: [DflashDraftGraphSlot<'a>; DFLASH_DRAFT_GRAPH_MODES],
+    ring_slot: usize,
+    ring_slots: usize,
     ring_from: i64,
     ring_end: i64,
     captured_rows: usize,
@@ -9315,8 +9432,22 @@ impl<'a> DflashGpuState<'a> {
         context: CUcontext,
         fitq: FitqDrafterWeights<'a>,
     ) -> Result<Self, MuseExecError> {
+        Self::load_fitq_slots(driver, context, fitq, 1)
+    }
+
+    /// BF16 K/V 링은 INT8 타깃 아레나와 별개다. 공유 스크래치 끝에 슬롯별 K/V 쌍을 연속 배치한다.
+    pub fn load_fitq_slots(
+        driver: &'a CudaDriver,
+        context: CUcontext,
+        fitq: FitqDrafterWeights<'a>,
+        slots: usize,
+    ) -> Result<Self, MuseExecError> {
+        if !(1..=crate::muse_slots::MUSE_MAX_SLOTS).contains(&slots) {
+            return Err(MuseExecError::InvalidConfig("DFlash 슬롯 수 오류".into()));
+        }
         let spec = crate::dflash_weights::DflashShapeSpec::default();
-        let layout = DflashScratchLayout::for_shape(&spec)?;
+        let mut layout = DflashScratchLayout::for_shape(&spec)?;
+        layout.total_bytes += (slots - 1) as u64 * crate::muse_slots::DFLASH_RING_BYTES;
         driver.ctx_set_current(context)?;
         let scratch_bytes = usize::try_from(layout.total_bytes).map_err(|_| {
             MuseExecError::InvalidConfig(format!(
@@ -9401,10 +9532,9 @@ impl<'a> DflashGpuState<'a> {
             draft_cfg_dev,
             draft_params_dev,
             compat_dev,
-            draft_graphs: [
-                DflashDraftGraphSlot::new(),
-                DflashDraftGraphSlot::new(),
-            ],
+            ring_slot: 0,
+            ring_slots: slots,
+            draft_graphs: std::array::from_fn(|_| DflashDraftGraphSlot::new()),
             ring_from: 0,
             ring_end: 0,
             captured_rows: 0,
@@ -9445,10 +9575,7 @@ impl<'a> DflashGpuState<'a> {
 
     /// 가중치 재적재 시에만 드래프터 CUDA Graph 슬롯을 해제한다.
     pub fn clear_draft_graphs(&mut self) {
-        self.draft_graphs = [
-            DflashDraftGraphSlot::new(),
-            DflashDraftGraphSlot::new(),
-        ];
+        self.draft_graphs = std::array::from_fn(|_| DflashDraftGraphSlot::new());
     }
 
     /// 1-슬롯 프리픽스 재사용 시 드래프터 링을 `position`으로 되감는다.
@@ -9583,6 +9710,11 @@ impl<'a> DflashGpuState<'a> {
     /// CUDA Graph 재생으로 탭 복사가 수행됐음을 호스트 상태에 반영한다.
     pub fn mark_taps_captured(&mut self, rows: usize, mask: u8) {
         merge_tap_capture_state(&mut self.captured_rows, &mut self.capture_mask, rows, mask);
+    }
+
+    /// [C4-P27-2] 슬롯 링 전환(`reset_session`) 뒤 concat 프리필 탭 누적 상태를 복원한다.
+    pub fn mark_prefill_taps_captured(&mut self, rows: usize, mask: u8) {
+        merge_tap_capture_state(&mut self.prefill_rows, &mut self.prefill_mask, rows, mask);
     }
 
     /// 타깃 레이어 실행 직후 은닉 상태(잔차 FP32 `[rows, H]`)를 선할당 캡처
@@ -10041,6 +10173,32 @@ impl<'a> DflashGpuState<'a> {
         max_drafts: usize,
         sampling: Option<DflashDraftSampling>,
     ) -> Result<DflashDraftProposal, MuseExecError> {
+        self.draft_inner(session, target_fitq, anchor, position, max_drafts, sampling, None)
+    }
+
+    /// 배치 전용. 원본 LM-head에서 바로 결합 표본을 뽑고 단독 경로의 RNG 상태는 건드리지 않는다.
+    pub fn draft_coupled(
+        &mut self,
+        session: &MuseGpuSession<'a>,
+        target_fitq: Option<&FitqVramWeights<'_>>,
+        anchor: u32,
+        position: u32,
+        max_drafts: usize,
+        cfg: ds_core::SamplerConfig,
+    ) -> Result<DflashDraftProposal, MuseExecError> {
+        self.draft_inner(session, target_fitq, anchor, position, max_drafts, None, Some(cfg))
+    }
+
+    fn draft_inner(
+        &mut self,
+        session: &MuseGpuSession<'a>,
+        target_fitq: Option<&FitqVramWeights<'_>>,
+        anchor: u32,
+        position: u32,
+        max_drafts: usize,
+        sampling: Option<DflashDraftSampling>,
+        coupled: Option<ds_core::SamplerConfig>,
+    ) -> Result<DflashDraftProposal, MuseExecError> {
         let shape = self.weights.shape;
         let b = self.layout.block_rows;
         let available = b.saturating_sub(1);
@@ -10129,7 +10287,7 @@ impl<'a> DflashGpuState<'a> {
                 session.stream.synchronize()?;
             }
         }
-        let mode = usize::from(topkp);
+        let mode = if coupled.is_some() { 2 } else { usize::from(topkp) };
         let tf = target_fitq.ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ 드래프터 타깃 바인딩 누락".into())
         })?;
@@ -10154,7 +10312,7 @@ impl<'a> DflashGpuState<'a> {
             if self.draft_graphs[mode].exec.is_none()
                 && !self.draft_graphs[mode].capture_failed
             {
-                match session.capture_graph(|s| self.launch_draft_kernels(s, target_fitq, topkp)) {
+                match session.capture_graph(|s| self.launch_draft_kernels(s, target_fitq, mode)) {
                     Ok(exec) => self.draft_graphs[mode].exec = Some(exec),
                     Err(err) => {
                         eprintln!(
@@ -10179,9 +10337,15 @@ impl<'a> DflashGpuState<'a> {
             }
         }
         if !graph_launched {
-            self.launch_draft_kernels(session, target_fitq, topkp)?;
+            self.launch_draft_kernels(session, target_fitq, mode)?;
         }
 
+        if let Some(cfg) = coupled {
+            let rows: Vec<_> = (0..produce).map(|i| (cfg, position as usize + i + 1)).collect();
+            let mut tokens = vec![0; produce];
+            session.sample_batch_at(ptr(layout.hraw), &rows, &mut tokens)?;
+            return Ok(DflashDraftProposal { tokens, confidences: Vec::new(), q_valid: false, tree: None });
+        }
         let id_bytes = produce * 4;
         session.driver.memcpy_d2h_async_at(
             &mut self.pinned_out.as_mut_slice()[..id_bytes],
@@ -10313,7 +10477,7 @@ impl<'a> DflashGpuState<'a> {
     /// BF16 입력을 FITQ FHT 양자화 후 선형 GEMM으로 실행한다(드래프터 공용).
     fn fitq_linear_from_bf16(
         &self,
-        session: &MuseGpuSession<'a>,
+        session: &MuseGpuSession<'_>,
         fb: &FitqProjBinding,
         x_bf16: u64,
         out: u64,
@@ -10384,7 +10548,7 @@ impl<'a> DflashGpuState<'a> {
         &self,
         session: &MuseGpuSession<'a>,
         target_fitq: &FitqVramWeights<'_>,
-        topkp: bool,
+        mode: usize,
     ) -> Result<(), MuseExecError> {
         let fitq = self
             .fitq
@@ -10645,7 +10809,9 @@ impl<'a> DflashGpuState<'a> {
             Self::launch_dflash(session, MuseKernelId::DflashRmsNorm, [rh as u32, 1, 1], [256, 1, 1], &mut w, 7)?;
         }
         // selector.hidden [rh, rank] (FITQ plain8, rot_in=1)을 먼저 실행해 이후 dst(act_i8)를 보존한다.
-        self.fitq_linear_from_bf16(session, &fitq.selector_hidden, ptr(layout.normed_bf16), ptr(layout.sel_f32), rh)?;
+        if mode != 2 {
+            self.fitq_linear_from_bf16(session, &fitq.selector_hidden, ptr(layout.normed_bf16), ptr(layout.sel_f32), rh)?;
+        }
         // Hybrid Core-Exact(ID 0..core_vocab) + Special-Exact(spec_start..vocab) + Tail-SVD Shortlist:
         // Core(16384행=109MB) + Special(2112행=14MB, <|eom|>/<|eot|>/<|start|>/<|message|>)는 원본 lm_head로
         // 100% 정확 계산하고, 나머지 Tail은 SVD 스크리닝 + 행당 768개 후보 원본 __dp4a 정확 재평가.
@@ -10655,7 +10821,7 @@ impl<'a> DflashGpuState<'a> {
                 .lm_head
                 .v2
                 .is_some_and(|v| v.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8 && v.rot_out == 1);
-        let use_svd_head = !topkp
+        let use_svd_head = mode == 0
             && (!target_fitq.is_fitq2 || target_v2_plain8)
             && !fitq.is_fitq2
             && target_fitq.lm_svd.is_some()
@@ -10903,6 +11069,9 @@ impl<'a> DflashGpuState<'a> {
             } else {
                 self.fitq_linear_from_bf16(session, &target_fitq.lm_head, ptr(layout.normed_bf16), ptr(layout.hraw), rh)?;
             }
+            if mode == 2 {
+                return Ok(());
+            }
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.hraw));
             set_i32(&mut w, 1, rh as i32);
@@ -10949,7 +11118,7 @@ impl<'a> DflashGpuState<'a> {
             let compat_gy = if rank <= 512 { (shape.selector_top_k + 1) as u32 } else { 1 };
             Self::launch_dflash(session, MuseKernelId::DflashSelectorCompat, [rh as u32, compat_gy, 1], [256, 1, 1], &mut w, 9)?;
         }
-        if topkp {
+        if mode == 1 {
             let shared_mem_bytes = sample_topkp_bitset_bytes(shape.vocab_size as usize)?;
             let mut w = [MuseArgWord { ptr: 0 }; MAX_KERNEL_ARGS];
             set_ptr(&mut w, 0, ptr(layout.hraw));
@@ -10996,12 +11165,12 @@ impl<'a> DflashGpuState<'a> {
         &self,
         session: &MuseGpuSession<'a>,
         target_fitq: Option<&FitqVramWeights<'_>>,
-        topkp: bool,
+        mode: usize,
     ) -> Result<(), MuseExecError> {
         let tf = target_fitq.ok_or_else(|| {
             MuseExecError::InvalidConfig("FITQ 드래프터 타깃 바인딩 누락".into())
         })?;
-        self.launch_fitq_draft_kernels(session, tf, topkp)
+        self.launch_fitq_draft_kernels(session, tf, mode)
     }
 }
 
@@ -11966,6 +12135,40 @@ mod tests {
         ] {
             assert!(src.contains(needle), "세션 트리 API 누락: {needle}");
         }
+    }
+}
+
+#[cfg(test)]
+mod packed_prefill_tests {
+    use super::*;
+
+    #[test]
+    fn packed_prefill_env_contract() {
+        assert_eq!(muse_packed_prefill_max_from(None), 64);
+        assert_eq!(muse_packed_prefill_max_from(Some("0")), 0);
+        assert_eq!(muse_packed_prefill_max_from(Some(" 32 ")), 32);
+        assert_eq!(muse_packed_prefill_max_from(Some("256")), 64, "커널 상한 64");
+        assert_eq!(muse_packed_prefill_max_from(Some("x")), 64);
+        // M<=16은 기존 m16(AR/검증창), 17..=max만 패킹 직독, max 초과·토글 0은 기존 경로.
+        assert!(!muse_packed_prefill_takes_with(16, 64));
+        assert!(muse_packed_prefill_takes_with(17, 64));
+        assert!(muse_packed_prefill_takes_with(64, 64));
+        assert!(!muse_packed_prefill_takes_with(65, 64));
+        assert!(!muse_packed_prefill_takes_with(48, 0));
+        assert!(!muse_packed_prefill_takes_with(48, 32));
+    }
+
+    #[test]
+    fn packed_prefill_routes_before_cublas_and_keeps_old_paths() {
+        let src = include_str!("muse_gpu_exec.rs");
+        let ok = src.find("fn fitq2_cublas_prefill_ok").unwrap();
+        let body = &src[ok..ok + 600];
+        assert!(body.contains("muse_packed_prefill_takes(rows)"), "per-row A8/cuBLAS 융합 소비자 일괄 비활성");
+        let lin = src.find("fn fitq2_linear(").unwrap();
+        let lin = &src[lin..lin + 6000];
+        let packed = lin.find("if packed {").unwrap();
+        assert!(packed < lin.find("self.fitq2_pf.as_ref()").unwrap(), "언팩 경로보다 먼저");
+        assert!(lin.contains("fitq2_m16_fused_enabled() && rows <= 16"), "기존 m16 블록은 M<=16 그대로");
     }
 }
 

@@ -13,7 +13,7 @@ use crate::driver::{CudaEvent, DeviceBuf, PinnedBuf};
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_dflash::Qwen4Drafter;
 use crate::qwen4_gpu_exec::{
-    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, KV_TOK_BYTES, PLE_DIM, VOCAB,
+    dev_alloc, kargs, KMod, Pend, Qwen4Exec, D, GDN_RING_SLOTS, KV_SCALE_BYTES, PLE_DIM, VOCAB,
     WIDE,
 };
 use crate::qwen4_prefill::PrefillOut;
@@ -193,6 +193,8 @@ pub struct ChunkPrefill<'e, 'd> {
     fq2p: Option<crate::qwen4_fitq2_prefill::Fq2Prefill<'d>>,
     /// 직전 FITQ2 HC가 blk_in을 이 `sign_in`으로 스크래치에 양자화해 두었는가(0 = 없음). 소비자가 `take`한다.
     fq2_pre: Cell<u64>,
+    /// C4-P26-1: 다 읽은 청크 입력(dead scratch) L2 discard(옵트인 `DS_L2_DISCARD=1`일 때만, 아니면·mock이면 `None`).
+    l2: Option<crate::l2_discard::L2Discard<'d>>,
 }
 
 impl<'e, 'd> ChunkPrefill<'e, 'd> {
@@ -223,8 +225,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         // INT8 KV에서는 ks/vs가 실제 KV 스케일 버퍼이므로 절대 별칭하지 않고 전용 할당을 사용한다.
         let na = ex.attn_index.iter().flatten().count();
         let mut pool: Vec<(u64, usize)> = if ex.cfg.kv_fp16 {
-            let bytes = na * ex.cfg.max_ctx * KV_SCALE_BYTES;
-            vec![(ex.b.ks, bytes), (ex.b.vs, bytes)]
+            let bytes = na * ex.slot_layout().near_cap * KV_SCALE_BYTES;
+            vec![(ex.sp().ks, bytes), (ex.sp().vs, bytes)]
         } else {
             Vec::new()
         };
@@ -405,6 +407,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 None
             },
             fq2_pre: Cell::new(0),
+            l2: crate::l2_discard::L2Discard::load(drv),
         })
     }
 
@@ -871,8 +874,8 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             None if !rotated => self.rht_out(b.zbuf, g.in_proj_z.out_signs, b.zbuf, 4096, m)?,
             None => {}
         }
-        let ring = ex.b.gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
-        let sst = ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64;
+        let ring = ex.sp().gdn_ring + (gi * GDN_RING_SLOTS * WIDE * 4) as u64;
+        let sst = ex.sp().gdn_s + (gi * 32 * 16384 * 4) as u64;
         let (qkv, cw, meta, cvb, mi) = (b.qkv, g.conv1d.ptr, b.meta, b.cvb, m as i32);
         let mut p = kargs![qkv, ring, cw, meta, cvb, mi];
         unsafe { self.pf.launch("pf_gdn_conv_norm", [m.div_ceil(64) as u32, 32, 1], 256, 0, st, &mut p)? };
@@ -938,7 +941,6 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         let ex = self.ex;
         let st = &ex.stream;
         let ai = ex.attn_index[l].ok_or("Attn 인덱스")?;
-        let ctx = ex.cfg.max_ctx;
         let pre = self.fq2_pre.take();
         if ex.fq2.is_some() {
             let (kl, vl) = (a.k_proj.quant.as_deref().ok_or("FITQ2 K 누락")?, a.v_proj.quant.as_deref().ok_or("FITQ2 V 누락")?);
@@ -967,12 +969,17 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.tick("attn_proj")?;
         let (qr, qo, kr, vr, qn, kn, meta) = (b.qrot, a.q_proj.out_signs, b.kraw, b.vraw, a.q_norm.ptr, a.k_norm.ptr, b.meta);
         let (qb, gb) = (b.qbuf, b.gbuf);
-        let kvb = if ex.cfg.kv_fp16 { 2 } else { 1 };
         let kvm = if ex.cfg.kv_fp16 { 1i32 } else { 0i32 };
-        let kvo = (ai * ctx * KV_TOK_BYTES * kvb) as u64;
-        let so = (ai * ctx * KV_SCALE_BYTES) as u64;
-        let (kq, ks, vq, vs) = (ex.b.kq + kvo, ex.b.ks + so, ex.b.vq + kvo, ex.b.vs + so);
-        if self.mrope_on.get() {
+        let kv = ex.kv_active(ai);
+        let (kq, ks, vq, vs) = (kv.kq, kv.ks, kv.vq, kv.vs);
+        let (kqf, ksf, vqf, vsf, near) = (kv.kqf, kv.ksf, kv.vqf, kv.vsf, ex.slot_layout().near_cap as i32);
+        let far = ex.far_on();
+        if far {
+            // Far: 1D(mrope_pos·rope_delta = null) 경로는 qwen4_attn_prep_kv_f32와 비트 동일.
+            let (mr, zero_rd) = (if self.mrope_on.get() { b.mrope } else { 0u64 }, 0u64);
+            let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd, kqf, ksf, vqf, vsf, near];
+            unsafe { ex.lay.launch("qwen4_attn_prep_kv_mrope_far_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
+        } else if self.mrope_on.get() {
             let (mr, zero_rd) = (b.mrope, 0u64);
             let mut p = kargs![qr, qo, kr, vr, qn, kn, meta, qb, gb, kq, ks, vq, vs, kvm, mr, zero_rd];
             unsafe { ex.lay.launch("qwen4_attn_prep_kv_mrope_f32", [18, m as u32, 1], 256, 0, st, &mut p)? };
@@ -995,11 +1002,11 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                 b.idx_proj,
                 a.index_q_layernorm.ptr,
                 b.qidx,
-                qs.idxk_ptr() + (ai * QSA_IKC_RING * 128 * 4) as u64,
+                ex.sp().idxk + (ai * QSA_IKC_RING * 128 * 4) as u64,
             );
             let mut p = kargs![ip, iqn, meta, qi, ik];
             unsafe { self.qk.launch("qwen4_qsa_prep_f32", [5, m as u32, 1], 128, 0, st, &mut p)? };
-            let (ikn, bk) = (a.index_k_layernorm.ptr, qs.blkk_ptr() + (ai * qs.stride() * 128 * 2) as u64);
+            let (ikn, bk) = (a.index_k_layernorm.ptr, ex.sp().blkk + (ai * qs.stride() * 128 * 2) as u64);
             let mut p = kargs![ik, ikn, meta, bk];
             unsafe { self.qk.launch("qwen4_qsa_blockkey_f32", [m as u32, 1, 1], 128, 0, st, &mut p)? };
             if pos0 + m > QSA_DENSE_MAX {
@@ -1040,7 +1047,13 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             }
         } else {
             let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out];
-            if self.attn_tc {
+            if far {
+                if !self.attn_tc {
+                    return Err("Far Pinned RAM KV는 TC 프리필 어텐션 필요(PF_ATTN_TC=0 금지)".into());
+                }
+                let mut p = kargs![qi, gi_, kq, ks, vq, vs, meta, sel, out, kqf, ksf, vqf, vsf, near];
+                unsafe { self.pf.launch("pf_attn_tc2_i8_far", [m as u32, 2, 1], 128, 0, st, &mut p)? };
+            } else if self.attn_tc {
                 unsafe { self.pf.launch("pf_attn_tc2_i8", [m as u32, 2, 1], 128, 0, st, &mut p)? };
             } else {
                 unsafe { self.qk.launch("qwen4_attn_qsa_gate_i8_f32", [16, m as u32, 1], 256, 0, st, &mut p)? };
@@ -1221,7 +1234,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             self.gemm_lin(&p.value_proj, b.xh_rot, b.xl_rot, b.sumx_rot, sx, val_rot, m)?;
         }
         let (ko, vo) = (p.key_proj.out_signs, p.value_proj.out_signs);
-        let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.b.ple_hist);
+        let (nk, nq, nc, cw, hist) = (p.norm_key.ptr, p.norm_query.ptr, p.norm_conv.ptr, p.conv1d.ptr, ex.sp().ple_hist);
         let nsb = m.div_ceil(PLE_SUB);
         let meta_base = b.meta + (4 * (2 + self.m.div_ceil(QSA_QB) + 1)) as u64;
         for sb in 0..nsb {
@@ -1317,18 +1330,31 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             fill_inputs(ps[ring].as_mut_slice(), self.m, self.host_threads, &self.ex.w.host, &self.ex.ple_hash, self.ex.ple_rows_per_shard, tokens, pos0, m)?;
         }
         self.host_s.set(self.host_s.get() + t0.elapsed().as_secs_f64());
-        self.h2d_ring(ring)
+        self.h2d_ring(ring, m)
     }
 
-    /// 링 슬롯 `ring`의 채워진 입력을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
-    fn h2d_ring(&self, ring: usize) -> Result<(), String> {
+    /// 링 슬롯 `ring`의 채워진 입력(실제 `m`행)을 입력 버퍼로 비동기 복사하고 이벤트를 남긴다.
+    /// `m < cap_m`이면 emb·ple 각 `m`행 + meta만 3분할 복사한다([`chunk_h2d_segments`], 커널 오프셋 불변).
+    fn h2d_ring(&self, ring: usize, m: usize) -> Result<(), String> {
         let meta_n = 2 + self.m.div_ceil(QSA_QB) + 2 + self.m.div_ceil(PLE_SUB) + 2;
         let bytes = 2 * self.m * D * 4 + meta_n * 4;
         let ps = self.pinned.borrow();
-        self.ex.drv.memcpy_h2d_async_at(self.b.inbuf, &ps[ring].as_slice()[..bytes], &self.ex.stream).map_err(s)?;
+        let host = &ps[ring].as_slice()[..bytes];
+        for (off, len) in chunk_h2d_segments(self.m, m, D, bytes) {
+            self.ex.drv.memcpy_h2d_async_at(self.b.inbuf + off as u64, &host[off..off + len], &self.ex.stream).map_err(s)?;
+        }
         self.pin_ev[ring].record(&self.ex.stream).map_err(s)?;
         self.pin_used[ring].set(true);
         Ok(())
+    }
+
+    /// 마지막 청크 입력(emb·ple 각 `m`행)은 enqueue된 커널이 다 읽었고 다음 청크 H2D가 덮어쓰므로 dead scratch다.
+    /// 같은 스트림 순서로 L2 discard(각 구간 ≥ 8 MiB일 때만, 그 외 no-op).
+    fn discard_inputs(&self, m: usize) -> Result<(), String> {
+        let Some(l2) = &self.l2 else { return Ok(()) };
+        let rows = m * D * 4;
+        l2.discard(&self.ex.stream, self.b.emb_in, rows)?;
+        l2.discard(&self.ex.stream, self.b.ple_in, rows)
     }
 
     // ───────────────────────────── 디버그 ─────────────────────────────
@@ -1352,7 +1378,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     /// 디버그: 층 `l`(GDN)의 상태 S [32][16384].
     pub fn read_gdn_state(&self, l: usize) -> Result<Vec<f32>, String> {
         let gi = self.ex.gdn_index[l].ok_or("GDN 층 아님")?;
-        self.ex.read_f32(self.ex.b.gdn_s + (gi * 32 * 16384 * 4) as u64, 32 * 16384)
+        self.ex.read_f32(self.ex.sp().gdn_s + (gi * 32 * 16384 * 4) as u64, 32 * 16384)
     }
 
     /// 디버그: 중간 버퍼 `[rows][행 길이]`(이름은 `Qwen4Exec::read_buf8`와 같다).
@@ -1442,7 +1468,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                         m,
                     )?;
                 }
-                self.h2d_ring(ring)?;
+                self.h2d_ring(ring, m)?;
                 let mrope_slice = &mrope_pos[pos0..pos0 + m];
                 let mrope_bytes = unsafe {
                     std::slice::from_raw_parts(mrope_slice.as_ptr().cast::<u8>(), mrope_slice.len() * 12)
@@ -1489,6 +1515,28 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         })
     }
 
+    /// C4 스케줄러용 bounded 프리필 1스텝(Basalt #4753): 슬롯 `slot`을 활성화하고 `tokens[start_pos..end]`만 처리한다
+    /// (`end = min(len, start_pos + max_chunk_tokens)`). 활성 디코드가 있으면 호출자가 128~256, 유휴면 큰 값을 준다.
+    /// `start_pos == 0`이면 그 슬롯을 리셋한다. 위치는 선형 전진이라 쪼개 호출해도 상태가 이어진다(Prefix 재개와 같은 경로).
+    /// head(lm_head·argmax)는 `run_head && end == len`일 때만 실행한다(`want_logits`면 마지막 로짓도 돌려준다).
+    /// `dr`을 주면 프롬프트 **전체 길이** 기준 마지막 2,056토큰의 탭으로 드래프터 컨텍스트를 채운다(단독 경로와 같은 창).
+    pub fn prefill_step(
+        &self,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        max_chunk_tokens: usize,
+        run_head: bool,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+    ) -> Result<PrefillStep, String> {
+        let (next_pos, last) = prefill_step_bounds(tokens.len(), start_pos, max_chunk_tokens)?;
+        self.ex.select_slot(slot)?;
+        let head = run_head && last;
+        let out = self.prefill_span(tokens, start_pos, next_pos, dr, want_logits && head, head)?;
+        Ok(PrefillStep { next_pos, done: last, out })
+    }
+
     /// `start_pos == 0`이면 `reset()`, `> 0`이면 기존 상태(Prefix 복원 직후)에서 `start_pos..`만 청크 프리필한다.
     /// `run_head == false`면 마지막 토큰 head(lm_head)를 생략하고 상태만 `tokens.len()`까지 전진시킨다(체크포인트 저장용).
     pub fn prefill_from(
@@ -1499,10 +1547,27 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         want_logits: bool,
         run_head: bool,
     ) -> Result<PrefillOut, String> {
-        let p = tokens.len();
+        self.prefill_span(tokens, start_pos, tokens.len(), dr, want_logits, run_head)
+    }
+
+    /// `tokens[start_pos..end]`만 청크 프리필한다(드래프터 탭 창은 `tokens.len()` 기준). `end == len`이면 [`Self::prefill_from`]과 같다.
+    fn prefill_span(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        end: usize,
+        dr: Option<&Qwen4Drafter<'_, '_>>,
+        want_logits: bool,
+        run_head: bool,
+    ) -> Result<PrefillOut, String> {
+        let p = end;
         let ex = self.ex;
-        if p == 0 || start_pos >= p || p > ex.cfg.max_ctx {
-            return Err(format!("프롬프트 범위 오류: start_pos {start_pos}, len {p}, max_ctx {}", ex.cfg.max_ctx));
+        if p == 0 || start_pos >= p || p > tokens.len() || tokens.len() > ex.cfg.max_ctx {
+            return Err(format!(
+                "프롬프트 범위 오류: start_pos {start_pos}, end {p}, len {}, max_ctx {}",
+                tokens.len(),
+                ex.cfg.max_ctx
+            ));
         }
         if start_pos == 0 {
             ex.reset()?;
@@ -1511,7 +1576,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
         self.host_s.set(0.0);
         let t0 = Instant::now();
         self.prof_last.set(t0);
-        let drafter_from = p.saturating_sub(2048 + 8);
+        let drafter_from = tokens.len().saturating_sub(2048 + 8);
         let rem = p - start_pos;
         let nch = rem.div_ceil(self.m);
         let bufs: Vec<SendBuf> = {
@@ -1555,7 +1620,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
                     m_last = m;
                     rx_ready.recv().map_err(|_| "호스트 입력 생산 스레드 종료".to_string())??;
                     let ring = c % 3;
-                    self.h2d_ring(ring)?;
+                    self.h2d_ring(ring, m)?;
                     if c >= 1 {
                         self.pin_ev[(c - 1) % 3].synchronize().map_err(s)?;
                         let _ = tx_free.send(());
@@ -1586,6 +1651,7 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
             run.map(|ml| (ml, total))
         })?;
         self.host_s.set(host_secs);
+        self.discard_inputs(m_last)?;
         if !run_head {
             ex.synchronize()?;
             return Ok(PrefillOut { next: 0, last_logits: Vec::new(), seconds: t0.elapsed().as_secs_f64(), windows: nch });
@@ -1603,6 +1669,29 @@ impl<'e, 'd> ChunkPrefill<'e, 'd> {
     }
 }
 
+/// [`ChunkPrefill::prefill_step`] 결과.
+#[derive(Debug)]
+pub struct PrefillStep {
+    /// 다음 호출의 `start_pos`(= 이번에 처리한 끝 위치).
+    pub next_pos: usize,
+    /// 프롬프트 끝까지 처리했는가.
+    pub done: bool,
+    /// head를 돌린 마지막 스텝이면 `next`가 첫 생성 토큰(그 외 0).
+    pub out: PrefillOut,
+}
+
+/// bounded 프리필 1스텝의 끝 위치와 마지막 여부(`max_chunk_tokens == 0`·범위 밖이면 오류).
+pub fn prefill_step_bounds(len: usize, start_pos: usize, max_chunk_tokens: usize) -> Result<(usize, bool), String> {
+    if max_chunk_tokens == 0 {
+        return Err("max_chunk_tokens는 1 이상이어야 한다".into());
+    }
+    if start_pos >= len {
+        return Err(format!("프리필 시작 위치 {start_pos} ≥ 프롬프트 길이 {len}"));
+    }
+    let end = len.min(start_pos.saturating_add(max_chunk_tokens));
+    Ok((end, end == len))
+}
+
 /// 핀드 버퍼 포인터(호스트 입력 생산 스레드로 넘기는 용도). 소비(H2D)와 생산은 링 슬롯 수명 규약으로 겹치지 않는다.
 struct SendBuf(*mut u8, usize);
 // SAFETY: 슬롯은 한 시점에 생산 스레드 또는 H2D 소비 중 하나만 접근한다(prefill의 허가 채널 + 이벤트 동기화).
@@ -1614,6 +1703,17 @@ impl SendBuf {
     unsafe fn slice(&self) -> &mut [u8] {
         std::slice::from_raw_parts_mut(self.0, self.1)
     }
+}
+
+/// 입력 버퍼 `[emb cap_m·d·4][ple cap_m·d·4][meta]`(전체 `total_bytes`) 중 실제 `m`행 분량 H2D 구간 `(오프셋, 길이)`.
+/// 호스트·디바이스 레이아웃이 같아 오프셋을 공유한다. `m >= cap_m`이면 기존 단일 연속 복사 1회.
+pub fn chunk_h2d_segments(cap_m: usize, m: usize, d: usize, total_bytes: usize) -> Vec<(usize, usize)> {
+    let half = cap_m * d * 4;
+    if m >= cap_m || 2 * half > total_bytes {
+        return vec![(0, total_bytes)];
+    }
+    let rows = m * d * 4;
+    vec![(0, rows), (half, rows), (2 * half, total_bytes - 2 * half)]
 }
 
 /// 호스트 입력 한 청크(토큰별 임베딩·PLE f32 + 메타 i32)를 핀드 버퍼 `buf`에 채운다. `cap_m`은 버퍼 용량 청크 크기.
@@ -1732,6 +1832,46 @@ mod tests {
         assert_eq!(tier_frac("t3p5"), 0.0);
         for c in ["t4", "t5", "t6"] {
             assert_eq!(tier_frac(c), 0.5);
+        }
+    }
+
+    #[test]
+    fn prefill_step_bounds_split_prompt_into_bounded_chunks() {
+        // 활성 디코드가 있을 때 256 토큰씩 쪼개면 위치가 겹침·누락 없이 끝까지 전진한다.
+        let (len, cap) = (1000usize, 256usize);
+        let (mut pos, mut steps) = (0usize, Vec::new());
+        loop {
+            let (end, last) = prefill_step_bounds(len, pos, cap).unwrap();
+            assert!(end > pos && end - pos <= cap);
+            steps.push((pos, end));
+            pos = end;
+            if last {
+                break;
+            }
+        }
+        assert_eq!(steps, vec![(0, 256), (256, 512), (512, 768), (768, 1000)]);
+        // 유휴 시 큰 청크 한 번.
+        assert_eq!(prefill_step_bounds(len, 0, usize::MAX).unwrap(), (1000, true));
+        assert!(prefill_step_bounds(len, 1000, 256).is_err());
+        assert!(prefill_step_bounds(len, 0, 0).is_err());
+    }
+
+    #[test]
+    fn chunk_h2d_segments_copy_only_live_rows() {
+        let meta_n = 2 + 4096usize.div_ceil(QSA_QB) + 2 + 4096usize.div_ceil(PLE_SUB) + 2;
+        let total = 2 * 4096 * D * 4 + meta_n * 4;
+        assert_eq!(total, 67_109_976, "nsys 실측 H2D 크기와 일치");
+        // m = cap_m: 기존 단일 연속 복사(4096청크 무회귀).
+        assert_eq!(chunk_h2d_segments(4096, 4096, D, total), vec![(0, total)]);
+        // m = 256: emb 2 MiB + ple 2 MiB + meta ~1.1 KB.
+        let seg = chunk_h2d_segments(4096, 256, D, total);
+        let half = 4096 * D * 4;
+        assert_eq!(seg, vec![(0, 2 << 20), (half, 2 << 20), (2 * half, meta_n * 4)]);
+        let sum: usize = seg.iter().map(|(_, l)| l).sum();
+        assert_eq!(sum, (4 << 20) + meta_n * 4);
+        assert!(meta_n * 4 < 1200);
+        for (off, len) in seg {
+            assert!(off + len <= total, "버퍼 밖 복사 금지");
         }
     }
 
