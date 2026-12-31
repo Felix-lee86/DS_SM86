@@ -14,16 +14,15 @@ if not defined DS_DRAFTER_DIR set "DS_DRAFTER_DIR=%~dp0models\Muse-Glimmer-1.5-3
 rem Single listener: 0.0.0.0:8080 serves both 192.168.55.105:8080 and 127.0.0.1:8080
 if not defined BIND set "BIND=0.0.0.0:8080"
 
-rem 1) release binary: prefer the dual-arch build (ds-server-sm89.exe) when present,
-rem    else ds-server.exe; build only if neither exists.
-if exist "target\release\ds-server-sm89.exe" set "SERVER_EXE=target\release\ds-server-sm89.exe"
-if not defined SERVER_EXE if exist "target\release\ds-server.exe" set "SERVER_EXE=target\release\ds-server.exe"
-if not defined SERVER_EXE (
-  echo [serve] no release binary - building dual-arch release...
+rem 1) release binary: always serve with the dual-arch build (ds-server-sm89.exe).
+rem    Build it via build_release_dual.bat if missing (falls back to an alternate
+rem    target dir when ds-server.exe is locked by a running engine).
+set "SERVER_EXE=target\release\ds-server-sm89.exe"
+if not exist "%SERVER_EXE%" (
+  echo [serve] %SERVER_EXE% missing - building dual-arch release...
   call build_release_dual.bat
   if errorlevel 1 (echo [serve] build failed & pause & exit /b 1)
-  if exist "target\release\ds-server-sm89.exe" set "SERVER_EXE=target\release\ds-server-sm89.exe"
-  if not defined SERVER_EXE set "SERVER_EXE=target\release\ds-server.exe"
+  if not exist "%SERVER_EXE%" (echo [serve] %SERVER_EXE% still missing & pause & exit /b 1)
 )
 
 rem 2) model / drafter (download if missing)
