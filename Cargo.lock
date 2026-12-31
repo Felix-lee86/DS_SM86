@@ -208,19 +208,20 @@ dependencies = [
 
 [[package]]
 name = "ds-core"
-version = "3.0.1"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "memmap2",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
 ]
 
 [[package]]
 name = "ds-cuda"
-version = "3.0.1"
+version = "3.3.0"
 dependencies = [
  "ds-core",
  "libloading",
@@ -229,17 +230,18 @@ dependencies = [
 
 [[package]]
 name = "ds-models"
-version = "3.0.1"
+version = "3.3.0"
 dependencies = [
  "ds-core",
  "ds-cuda",
  "image",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "ds-server"
-version = "3.0.1"
+version = "3.3.0"
 dependencies = [
  "axum",
  "ds-core",

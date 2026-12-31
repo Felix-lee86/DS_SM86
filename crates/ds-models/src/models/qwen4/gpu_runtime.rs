@@ -297,6 +297,8 @@ pub struct Qwen4GpuRuntime {
     chunk: Option<&'static ChunkPrefill<'static, 'static>>,
     vision: Option<&'static Qwen4VisionExec<'static>>,
     vision_max_tokens: Option<usize>,
+    /// 이미지 임베딩 캐시(모델 무관, ds-core 공유).
+    image_embed_cache: ds_core::vision_cache::ImageEmbedCache,
     ctx: usize,
     adaptive_spec: bool,
     ko_gate_alpha: f32,
@@ -687,6 +689,13 @@ impl Qwen4GpuRuntime {
             chunk,
             vision,
             vision_max_tokens,
+            image_embed_cache: ds_core::vision_cache::ImageEmbedCache::new(
+                std::env::var("DS_VISION_CACHE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(256 * 1024 * 1024),
+            ),
             ctx,
             adaptive_spec,
             ko_gate_alpha,
@@ -860,14 +869,27 @@ impl Qwen4GpuRuntime {
         let pool = cp.vision_scratch_pool();
 
         let t0 = Instant::now();
-        // 1) 모든 이미지를 Zero-VRAM ViT 스트리밍으로 인코딩
+        // 1) 모든 이미지를 Zero-VRAM ViT 스트리밍으로 인코딩(캐시 히트 시 재인코딩 생략)
         let mut encoded: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(images.len());
         for img in images {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ds_cuda::CANCELLED_ERR.into());
             }
+            let key = ds_core::vision_cache::image_embed_key(
+                &img.raw, img.width, img.height, &img.rgb, Q4V_OUT_DIM,
+            );
+            self.image_embed_cache.pin(&key);
+            if let Some(emb) = self.image_embed_cache.get(&key) {
+                // 그리드 치수는 CPU 패치 추출로 복원(GPU 인코딩 생략)
+                let (_, lh, lw) = ds_cuda::qwen4_vision::qwen4_extract_patches(&img.rgb, img.width, img.height)?;
+                self.image_embed_cache.unpin(&key);
+                encoded.push((lh, lw, emb));
+                continue;
+            }
+            self.image_embed_cache.unpin(&key);
             let (lh, lw, emb) =
                 vis.encode_image(self.exec.stream(), cb, pool, &img.rgb, img.width, img.height)?;
+            self.image_embed_cache.put(key, emb.clone());
             encoded.push((lh, lw, emb));
         }
         // 2) 프롬프트 내 각 QWEN4_IMAGE_TOKEN_ID 1개를 (lh*lw)개로 확장 + 위치별 2048 임베딩 매핑
@@ -3059,7 +3081,8 @@ mod fitq2_tests {
             let image = ds_core::ChatImage {
                 width: 512,
                 height: 512,
-                rgb,
+                rgb: rgb.clone(),
+                raw: vec![],
             };
             let (_, _, n) = rt.begin_request_with_images(&ids, &[image], &cfg, Default::default(), &mut sampler)?;
             assert_eq!(n, ids.len() + 255);
