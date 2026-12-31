@@ -18,3 +18,6 @@ online_collect_shards/
 *.sqlite
 *.tmp
 __pycache__/
+
+# 다운로드된 모델 가중치 (16GB)
+models/
