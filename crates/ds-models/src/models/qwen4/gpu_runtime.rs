@@ -690,11 +690,12 @@ impl Qwen4GpuRuntime {
             vision,
             vision_max_tokens,
             image_embed_cache: ds_core::vision_cache::ImageEmbedCache::new(
-                std::env::var("DS_VISION_CACHE_BYTES")
+                std::env::var("DS_VISION_CACHE_MB")
                     .ok()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or(256 * 1024 * 1024),
+                    .map(|mb| mb * 1024 * 1024)
+                    .unwrap_or(1024 * 1024 * 1024), // 기본 1 GiB(Basalt-Ada와 동일)
             ),
             ctx,
             adaptive_spec,

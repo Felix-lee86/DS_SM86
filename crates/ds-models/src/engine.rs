@@ -1236,7 +1236,7 @@ pub struct InferenceEngine {
     spec_debug_verify_ms: f64,
     /// 직전 정상 완료 요청의 1-슬롯 Prefix 캐시 상태.
     prefix_cache: PrefixCacheSlot,
-    /// 이미지 임베딩 LRU 캐시(`DS_IMAGE_EMBED_CACHE`, 기본 8장).
+    /// 이미지 임베딩 LRU 캐시(`DS_VISION_CACHE_MB`, 기본 1024 MB = 1 GiB).
     image_embed_cache: ImageEmbedCache,
     /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
     prefix_cache_enabled: bool,
@@ -1361,11 +1361,12 @@ impl InferenceEngine {
             prefix_cache: PrefixCacheSlot::default(),
             lego_image_keys: Vec::new(),
             image_embed_cache: ImageEmbedCache::new(
-                std::env::var("DS_VISION_CACHE_BYTES")
+                std::env::var("DS_VISION_CACHE_MB")
                     .ok()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or(256 * 1024 * 1024), // 기본 256 MiB
+                    .map(|mb| mb * 1024 * 1024)
+                    .unwrap_or(1024 * 1024 * 1024), // 기본 1 GiB(Basalt-Ada와 동일)
             ),
             prefix_cache_enabled: prefix_cache_enabled(),
             ram_kv: RamKvCache::from_env(),
