@@ -32,6 +32,7 @@ use ds_core::{
     LegoKvCache, LegoPlan, PackHeader, ReasoningEffort, Result, Sampler as CoreSampler, SamplerConfig,
     SpeculativeVerifier, Tokenizer,
 };
+use ds_core::vision_cache::{image_embed_key, ImageEmbedCache};
 use ds_cuda::{
     dflash_tap_index_for_layer, qgkv_attn_gate_binding, qgkv_projection_bindings, ArenaConfig,
     ArenaRegions, CudaDriver, CudaGraphExec, DeviceBuf, DflashDraftSampling, DflashGpuState,
@@ -1131,6 +1132,11 @@ pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// 이미지 임베딩 캐시: 이미지 바이트 SHA-256 → 비전 인코더 출력(`[n_out, 6656]` FP32).
+///
+/// 같은 이미지는 매 턴 재인코딩하지 않는다(요청당 ~2.85s 절감). 인코딩은
+/// `(rgb, h, w, 고정 가중치)`의 결정론적 순수 함수라 캐시와 재인코딩이 비트 동일하다.
+/// KV 오염과 무관: 프리필은 매 요청 새로 돌고, 캐시된 임베딩을 같은 위치에 주입한다.
 /// 직전 정상 완료 요청이 남긴 1-슬롯 Prefix 캐시 상태.
 ///
 /// `tokens`는 KV/DFlash2에 정확히 커밋된 토큰열(`prompt + 확정 생성 토큰`)이고
@@ -1140,6 +1146,9 @@ struct PrefixCacheSlot {
     valid: bool,
     tokens: Vec<u32>,
     committed_len: u32,
+    /// 커밋 시점 요청의 이미지 SHA-256 키(순서 포함). 현재 요청과 다르면 재사용 거절
+    /// (같은 `<|patch|>` 토큰이 다른 이미지 KV와 오염되는 것을 막는다).
+    image_keys: Vec<[u8; 32]>,
 }
 
 /// 새 요청에서 재사용할 프리픽스 길이를 결정한다.
@@ -1227,12 +1236,16 @@ pub struct InferenceEngine {
     spec_debug_verify_ms: f64,
     /// 직전 정상 완료 요청의 1-슬롯 Prefix 캐시 상태.
     prefix_cache: PrefixCacheSlot,
+    /// 이미지 임베딩 LRU 캐시(`DS_VISION_CACHE_MB`, 기본 1024 MB = 1 GiB).
+    image_embed_cache: ImageEmbedCache,
     /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
     prefix_cache_enabled: bool,
     /// 멀티-세션 512K 전환 TTFT 최소화용 Host RAM LRU KV 캐시(`DS_RAM_KV_CACHE_MIB`).
     ram_kv: RamKvCache,
     /// 문서 재조합 시 Global NoPE 13층 INT8 KV 블록을 memcpy 조립하는 블록 캐시.
     block_kv: BlockKvStore,
+    /// 직전 `lego.store_prompt` 시점의 이미지 키(현재 요청과 다르면 Lego 매칭 거절).
+    lego_image_keys: Vec<[u8; 32]>,
     /// `DS_ADAPTIVE_SPEC` 적응 투기 게이트(기본 OFF, `1`이면 활성).
     adaptive_spec_gate: AdaptiveSpecGate,
     /// 온라인 검증 표본 수집기(env로 활성).
@@ -1346,6 +1359,15 @@ impl InferenceEngine {
             spec_debug_draft_ms: 0.0,
             spec_debug_verify_ms: 0.0,
             prefix_cache: PrefixCacheSlot::default(),
+            lego_image_keys: Vec::new(),
+            image_embed_cache: ImageEmbedCache::new(
+                std::env::var("DS_VISION_CACHE_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .map(|mb| mb * 1024 * 1024)
+                    .unwrap_or(1024 * 1024 * 1024), // 기본 1 GiB(Basalt-Ada와 동일)
+            ),
             prefix_cache_enabled: prefix_cache_enabled(),
             ram_kv: RamKvCache::from_env(),
             block_kv: BlockKvStore::from_env(),
@@ -1962,6 +1984,15 @@ impl InferenceEngine {
                     "이미지가 스크래치 한도를 초과({n_patches} 패치): DS_VISION_MAX_TOKENS를 낮추세요"
                 )));
             }
+            let key = image_embed_key(&img.raw, img.width, img.height, &img.rgb, ds_cuda::vision::VISION_OUT_DIM);
+            self.image_embed_cache.pin(&key);
+            if let Some(cached) = self.image_embed_cache.get(&key) {
+                eprintln!("[vision] 이미지 캐시 히트 ({}x{}, {:.1} MiB)", img.width, img.height, cached.len() as f64 * 4.0 / 1048576.0);
+                out.push(cached);
+                self.image_embed_cache.unpin(&key);
+                continue;
+            }
+            eprintln!("[vision] 이미지 캐시 미스 ({}x{}, rgb {} B, raw {} B)", img.width, img.height, img.rgb.len(), img.raw.len());
             let input = ds_cuda::vision::preprocess_rgb_patches(
                 &img.rgb,
                 h,
@@ -1977,6 +2008,8 @@ impl InferenceEngine {
             if o.projected_norm.len() != input.n_out * ds_cuda::vision::VISION_OUT_DIM {
                 return Err(EngineError::Gpu("비전 출력 크기 불일치".into()));
             }
+            self.image_embed_cache.put(key, o.projected_norm.clone());
+            self.image_embed_cache.unpin(&key);
             out.push(o.projected_norm);
         }
         Ok(out)
@@ -2362,6 +2395,7 @@ impl InferenceEngine {
         // 서로 다른 이미지 간 KV 오염을 막기 위해 모든 Prefix/Block/Lego 캐시를 우회한다.
         let images: Vec<&ChatImage> = messages.iter().flat_map(|m| m.images.iter()).collect();
         let has_images = !images.is_empty();
+        let img_keys: Vec<[u8; 32]> = images.iter().map(|img| image_embed_key(&img.raw, img.width, img.height, &img.rgb, ds_cuda::vision::VISION_OUT_DIM)).collect();
         if let Some(gpu) = self.muse_gpu.as_deref_mut() {
             gpu.image_spans.clear();
         }
@@ -2431,7 +2465,7 @@ impl InferenceEngine {
         self.install_json_masker(json_masker);
 
         // 2) 레고 KV 매칭: Exact/Approx 복원·재계산 계획 수립.
-        let plan = if has_images {
+        let plan = if has_images && self.lego_image_keys != img_keys {
             LegoPlan {
                 mode: CacheRestoreMode::Exact,
                 restored_chunks: Vec::new(),
@@ -2465,19 +2499,25 @@ impl InferenceEngine {
         // VRAM은 직전 대화의 연속 요청에, RAM은 프리필 경계의 복원에 사용한다.
         // 완전 일치하는 greedy 슬롯은 마지막 토큰까지 복원할 수 있다.
         let mut restored_token = None;
-        let vram_lcp = if self.prefix_cache_enabled && !has_images {
-            self.prefix_reuse_len(&prompt_tokens)
+        let vram_lcp = if self.prefix_cache_enabled {
+            self.prefix_reuse_len(&prompt_tokens, &img_keys)
         } else {
             0
         };
-        let ram_match = if self.prefix_cache_enabled && !has_images && self.ram_kv.enabled() {
+        let ram_match = if self.prefix_cache_enabled
+            && self.prefix_cache.image_keys == img_keys
+            && self.ram_kv.enabled()
+        {
             self.ram_kv_best_match(&prompt_tokens)
         } else {
             None
         };
         let ram_lcp = ram_match.map_or(0, |(_, lcp)| lcp);
         let mut block_assembly: Option<(usize, BlockAssemblyPlan)> = None;
-        if self.prefix_cache_enabled && !has_images && self.block_kv.enabled() {
+        if self.prefix_cache_enabled
+            && self.prefix_cache.image_keys == img_keys
+            && self.block_kv.enabled()
+        {
             let usable_end = prompt_tokens.len().saturating_sub(2048);
             if usable_end >= self.block_kv.block_tokens() {
                 let plan = self.block_kv.plan_assembly(&prompt_tokens[..usable_end]);
@@ -2613,7 +2653,10 @@ impl InferenceEngine {
         }
         // SWA·DFlash 링은 첫 디코드에서 덮어쓰므로 프리필 경계에서 보존한다.
         // Global KV의 커밋된 앞부분은 디코드가 끝날 때까지 읽기 전용이다.
-        let archive = if self.prefix_cache_enabled && !has_images && restored_token.is_none() {
+        let archive = if self.prefix_cache_enabled
+            && self.prefix_cache.image_keys == img_keys
+            && restored_token.is_none()
+        {
             self.prepare_ram_archive(&prompt_tokens)
         } else {
             None
@@ -2788,15 +2831,18 @@ impl InferenceEngine {
 
         // 5) 프롬프트를 레고 KV 캐시에 저장한다.
         // Approx 복원 세션 결과는 Exact 풀을 오염시키지 않도록 Approx 풀에만 저장한다.
-        if !has_images {
-            self.lego
-                .store_prompt(&prompt_tokens, store_mode_for_session);
-        }
+        self.lego
+            .store_prompt(&prompt_tokens, store_mode_for_session);
+        self.lego_image_keys = img_keys.clone();
 
         // 6) 정상 완료 + Prefix 캐시 활성일 때만 1-슬롯과 KV/DFlash2 상태를 보존하고
         // 정리 가드를 해제한다. 취소/오류/NaN/CircuitBreaker는 가드가 무조건 정리한다.
-        if !cancelled && !abnormal && self.prefix_cache_enabled && !has_images {
-            self.commit_prefix_cache_after_success(&committed_tokens, prompt_tokens.len())?;
+        if !cancelled && !abnormal && self.prefix_cache_enabled {
+            self.commit_prefix_cache_after_success(
+                &committed_tokens,
+                prompt_tokens.len(),
+                img_keys.clone(),
+            )?;
             if let Some(slot) = archived_slot {
                 self.ram_kv.insert(slot);
             }
@@ -3834,7 +3880,7 @@ impl InferenceEngine {
     }
 
     /// 1-슬롯 Prefix 캐시와 새 프롬프트의 LCP 재사용 길이를 계산한다.
-    fn prefix_reuse_len(&self, prompt_tokens: &[u32]) -> usize {
+    fn prefix_reuse_len(&self, prompt_tokens: &[u32], image_keys: &[[u8; 32]]) -> usize {
         // Near VRAM + Zero-Copy Pinned Far KV 모두 세션 내내 유지되므로 max_context까지 재사용한다.
         let reuse_cap = self.runtime.max_context();
         // 투기 디코드가 꺼져 있으면 DFlash2 링은 디코드 중 갱신되지 않고 쓰이지도
@@ -3849,6 +3895,10 @@ impl InferenceEngine {
                 let (from, end) = df.ring_range();
                 (from, end, df.layout().ring_cells)
             });
+        // 이미지 조합이 직전 커밋과 다르면 KV 오염 방지로 거절한다.
+        if self.prefix_cache.image_keys.as_slice() != image_keys {
+            return 0;
+        }
         let lcp = plan_prefix_reuse(
             self.prefix_cache_enabled,
             self.prefix_cache.valid,
@@ -4101,6 +4151,7 @@ impl InferenceEngine {
         &mut self,
         committed_tokens: &[u32],
         prefill_end_len: usize,
+        image_keys: Vec<[u8; 32]>,
     ) -> Result<()> {
         let committed_len = self.committed_kv_len();
         let layout = self.runtime.kv_layout();
@@ -4185,6 +4236,7 @@ impl InferenceEngine {
             valid: true,
             tokens,
             committed_len,
+            image_keys,
         };
         if let Err(err) = self.store_committed_blocks_to_block_kv(committed_len, &tokens_clone) {
             eprintln!("[block-kv] 블록 저장 실패(요청 결과 유지): {err}");
@@ -8175,14 +8227,15 @@ mod tests {
     }
 
     #[test]
-    fn image_request_bypasses_all_prefix_caches() {
-        // 이미지 포함 요청이 캐시 매칭/저장/레고 저장을 건너뛰는 배선이 유지되는지 소스 계약으로 고정한다.
+    fn image_request_prefix_cache_keyed_by_image_hash() {
+        // 이미지 요청도 Prefix/RAM/Block/Lego 캐시를 이미지 SHA-256 키로 재사용하는 배선을
+        // 소스 계약으로 고정한다(키가 다르면 거절, 같으면 LCP 재사용).
         let src = include_str!("engine.rs");
         for needle in [
-            "self.prefix_cache_enabled && !has_images {",
-            "self.prefix_cache_enabled && !has_images && self.ram_kv.enabled()",
-            "self.prefix_cache_enabled && !has_images && self.block_kv.enabled()",
-            "self.prefix_cache_enabled && !has_images {\n            self.commit_prefix_cache_after_success",
+            "if self.prefix_cache.image_keys.as_slice() != image_keys {",
+            "self.prefix_cache.image_keys == img_keys",
+            "self.lego_image_keys != img_keys",
+            "img_keys.clone(),",
         ] {
             assert!(src.contains(needle) || src.replace("\r\n", "\n").contains(needle), "{needle}");
         }

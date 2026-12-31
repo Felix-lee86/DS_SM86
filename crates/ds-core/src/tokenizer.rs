@@ -1717,6 +1717,8 @@ pub struct ChatImage {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u8>,
+    /// 원본 이미지 바이트(PNG/JPEG 등). Basalt-Ada식 2단계 캐시 키에 사용.
+    pub raw: Vec<u8>,
 }
 
 /// 채팅 템플릿이 렌더링하는 이미지 1장 자리 토큰 텍스트(`image_token_id = 200092`).

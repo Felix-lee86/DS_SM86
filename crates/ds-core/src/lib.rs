@@ -18,6 +18,7 @@ pub mod ordered_json;
 pub mod paths;
 pub mod qwen4_chat;
 pub mod sampler;
+pub mod vision_cache;
 pub mod tokenizer;
 pub mod types;
 

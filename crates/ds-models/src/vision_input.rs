@@ -78,6 +78,7 @@ fn decode_and_resize_inner(bytes: &[u8], max_tokens: usize, is_qwen4: bool) -> R
         width: tw,
         height: th,
         rgb: rgb.into_raw(),
+        raw: bytes.to_vec(),
     })
 }
 
