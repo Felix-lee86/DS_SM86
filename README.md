@@ -198,7 +198,7 @@
 
 ### v2.1.1 패치 요약
 
-- **FA2 스파스 프리필 바늘 누락 버그픽스**: `DS_FA2_SPARSE_TOPK=64` 장문 프리필 스크리닝의 4대 결함(`rad_alpha` 분리 누산, 워프별 Top-16 단일 패스 혼합 합집합, 패딩 행 `-inf` 가드, 꼬리 정렬 샘플링)을 수정했습니다. 고난도 3바늘 36문항(`sp3`) **`13/36 (36.1%) → 25/36 (69.4%)`** (Dense `27/36`의 92.6%), `s2-100k-sp3` **`0/3 → 3/3`**, SMEM `-15 KiB`, `spill 0 B` 유지. 상세: [`docs/FA2_SPARSE_SCREEN_FIX_2026-12-24.md`](docs/FA2_SPARSE_SCREEN_FIX_2026-12-24.md)
+- **FA2 스파스 프리필 바늘 누락 버그픽스**: `DS_FA2_SPARSE_TOPK=64` 장문 프리필 스크리닝의 4대 결함(`rad_alpha` 분리 누산, 워프별 Top-16 단일 패스 혼합 합집합, 패딩 행 `-inf` 가드, 꼬리 정렬 샘플링)을 수정했습니다. 고난도 3바늘 36문항(`sp3`) **`13/36 (36.1%) → 25/36 (69.4%)`** (Dense `27/36`의 92.6%), `s2-100k-sp3` **`0/3 → 3/3`**, SMEM `-15 KiB`, `spill 0 B` 유지.
 
 ### v2.1.0 주요 업데이트
 
@@ -389,7 +389,7 @@
 | `kernels/sm86` | `sm_86` CUDA/PTX 커널 **14종** (`Muse` 9종 + `Qwen4` 5종: `qwen4_fitq_sm86`, `qwen4_layers_sm86`, `qwen4_prefill_sm86`, `qwen4_dflash2_sm86`, `qwen4_qsa_sm86` — 384함수 전원 `spill 0 B`) |
 | `scripts` | cubin 빌드(`build_sm86_cubins.sh`), 6대 축·SpeedBench 종합 평가 스위트(`scripts/eval/`), 벤치·변환 보조 스크립트 |
 | `scripts/download_models.py` | 모델·드래프터·SVD 헤드·비전 원클릭 다운로더 (표준 라이브러리만 사용) |
-| `docs` | 벤치마크 보고서(`.md`/`.html`), 초기 설계안(`DESIGN_SPEC.md`, 이력 문서), FITQ 설계 노트, 사용자 케이스별 기동 가이드(`USER_CASES.md`) |
+| `docs` | 벤치마크 보고서(`.md`/`.html`/`.png`), 릴리즈 Q&A, 사용자 케이스별 기동 가이드(`USER_CASES.md`, `CONCURRENCY_GUIDE.md`) |
 | `ui` | 내장 한국어 웹 UI |
 | `vision.rs` · `vision_input.rs` · `vision_sm86.cu` | Zero-VRAM 비전: Host RAM 가중치 스트리밍 실행기 · 이미지 디코드/Lanczos3 전처리 · `sm_86` 비전 10커널(`vision_sm86.cubin`) |
 

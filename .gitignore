@@ -21,3 +21,13 @@ __pycache__/
 
 # 다운로드된 모델 가중치 (16GB)
 models/
+
+# 내부 개발 문서 (공개 레포 커밋 금지)
+HANDOFF.md
+docs/DEVLOG_*.md
+docs/POSTMORTEM.md
+docs/DESIGN_*.md
+docs/FA2_*.md
+docs/FITQ_T4_*.md
+docs/INFRA_BACKPORT_TODO.md
+reports/
