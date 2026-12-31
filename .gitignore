@@ -19,6 +19,7 @@ online_collect_shards/
 *.tmp
 __pycache__/
 
+<<<<<<< HEAD
 # 내부 개발 문서 (공개 레포 커밋 금지)
 HANDOFF.md
 docs/DEVLOG_*.md
@@ -28,3 +29,7 @@ docs/FA2_*.md
 docs/FITQ_T4_*.md
 docs/INFRA_BACKPORT_TODO.md
 reports/
+=======
+# 다운로드된 모델 가중치 (16GB)
+models/
+>>>>>>> c74c919 (feat(cuda): DS_CUDA_ARCH로 sm_89 빌드 지원 + Windows UTF-8 소스 파싱)
