@@ -2,7 +2,7 @@
 //! 위치는 층별로 연속이어야 한다. 새 시퀀스는 각 층의 pos=0부터 시작한다.
 //! Phase 1에서는 Engram과 라우팅된 전문가 합산을 호출자에게 남긴다.
 
-use crate::cubin_registry::{embedded_cubin, KernelId, KernelId::*};
+use crate::cubin_registry::{load_stem_module, KernelId, KernelId::*};
 use crate::driver::{CudaDriver, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, StreamCaptureMode};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::driver::PinnedBuf;
@@ -407,8 +407,7 @@ impl Fp32Gemv {
 }
 
 fn module<'d>(driver: &'d CudaDriver, stem: &str) -> Result<CudaModule<'d>> {
-    let image = embedded_cubin(stem).ok_or_else(|| format!("{stem} 내장 cubin 누락"))?;
-    driver.module_load_data(image).map_err(err)
+    load_stem_module(driver, stem)
 }
 // cuLaunchKernel은 호출 중 인자 값을 복사한다. 참조한 임시 값은 호출문 끝까지 생존한다.
 macro_rules! args{
@@ -501,7 +500,7 @@ impl<'d> Kernels<'d> {
         let blas = crate::cublas_bf16::CublasBf16::load().map_err(|e| format!("Hy41 cuBLAS 누락: {e}"))?;
         let fp = Fp32Gemv::shared(&blas, &st)?;
         Ok(Self {
-            mla: module(d, Hy41IhcPre.artifact_stem())?,
+            mla: module(d, "hy41_mla_sm86")?, // 분할 그룹(decode·prefill·sparse) 전체
             idx: module(d, Hy41IdxPoolKey.artifact_stem())?,
             moe: module(d, Hy41MoeFinish.artifact_stem())?,
             bf: module(d, crate::qwen4_fitq_gpu::QWEN4_CUBIN_STEM)?,

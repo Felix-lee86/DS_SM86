@@ -8,6 +8,8 @@
 //! [`CudaEvent`], [`CudaModule`], [`CudaFunc`], [`CudaGraph`],
 //! [`CudaGraphExec`])로 감싸 드롭 시 해당 Driver API로 반납한다.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString, OsStr};
 use std::fmt;
 use std::marker::PhantomData;
@@ -975,7 +977,37 @@ impl CudaDriver {
         Ok(CudaModule {
             driver: self,
             handle,
+            extra: Vec::new(),
+            routes: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// 분할된 cubin 그룹(`cubin_registry::SPLIT_GROUPS`)을 한 [`CudaModule`]로 로드한다.
+    ///
+    /// 첫 이미지가 기본 모듈이고 나머지는 형제 모듈이다. [`CudaModule::function`]이 커널 이름으로
+    /// 소속 모듈을 자동 라우팅하므로 호출부는 단일 모듈과 같은 방식으로 쓴다.
+    /// 이미지가 1개면 [`Self::module_load_data`]와 동일하다.
+    pub fn module_load_group(&self, images: &[&[u8]]) -> CudaResult<CudaModule<'_>> {
+        let Some((first, rest)) = images.split_first() else {
+            return Err(CudaError::InvalidArgument(
+                "module_load_group 이미지 목록이 비어 있음".into(),
+            ));
+        };
+        let mut module = self.module_load_data(first)?;
+        for image in rest {
+            // 중간 실패 시 `module`의 Drop이 이미 로드한 핸들을 모두 해제한다.
+            if image.is_empty() {
+                return Err(CudaError::InvalidArgument(
+                    "module_load_group 이미지가 비어 있음".into(),
+                ));
+            }
+            let mut handle: CUmodule = ptr::null_mut();
+            check("cuModuleLoadData", unsafe {
+                (self.symbols.cu_module_load_data)(&mut handle, image.as_ptr().cast::<c_void>())
+            })?;
+            module.extra.push(handle);
+        }
+        Ok(module)
     }
 
     /// `cuStreamBeginCapture_v2` — 스트림 그래프 캡처 시작.
@@ -1330,10 +1362,41 @@ impl Drop for CudaEvent<'_> {
     }
 }
 
+/// 분할 그룹의 커널 이름 라우팅: 캐시된 모듈을 먼저 조회하고, 없으면 모듈 0..count를 차례로 조회해
+/// 처음 성공한 모듈 번호를 기억한다. 전부 실패하면 첫 모듈의 오류를 돌려준다.
+fn resolve_route<T>(
+    routes: &RefCell<HashMap<String, usize>>,
+    name: &str,
+    count: usize,
+    mut probe: impl FnMut(usize) -> CudaResult<T>,
+) -> CudaResult<T> {
+    let cached = routes.borrow().get(name).copied();
+    if let Some(index) = cached {
+        return probe(index);
+    }
+    let mut first_err = None;
+    for index in 0..count {
+        match probe(index) {
+            Ok(found) => {
+                routes.borrow_mut().insert(name.to_owned(), index);
+                return Ok(found);
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    Err(first_err.expect("모듈이 최소 1개 있음"))
+}
+
 /// CUDA 모듈 RAII 래퍼(`cuModuleLoadData` / `cuModuleUnload`).
 pub struct CudaModule<'a> {
     driver: &'a CudaDriver,
     handle: CUmodule,
+    /// 같은 그룹의 나머지 분할 모듈 핸들(단일 모듈이면 빈 벡터).
+    extra: Vec<CUmodule>,
+    /// 커널 이름 → 모듈 번호(0=`handle`, n=`extra[n-1]`). 분할 그룹에서만 사용하는 첫 조회 캐시.
+    routes: RefCell<HashMap<String, usize>>,
 }
 
 impl<'a> CudaModule<'a> {
@@ -1352,28 +1415,42 @@ impl<'a> CudaModule<'a> {
         let c_name = CString::new(name).map_err(|_| {
             CudaError::InvalidArgument(format!("커널 함수 이름에 NUL 포함: {name:?}"))
         })?;
-        let mut handle: CUfunction = ptr::null_mut();
-        check(
-            "cuModuleGetFunction",
-            unsafe {
-                (self.driver.symbols.cu_module_get_function)(
-                    &mut handle,
-                    self.handle,
-                    c_name.as_ptr(),
-                )
-            },
-        )?;
-        Ok(CudaFunc {
-            module: self,
-            handle,
-        })
+        let get = |module: CUmodule| -> CudaResult<CUfunction> {
+            let mut handle: CUfunction = ptr::null_mut();
+            check("cuModuleGetFunction", unsafe {
+                (self.driver.symbols.cu_module_get_function)(&mut handle, module, c_name.as_ptr())
+            })?;
+            Ok(handle)
+        };
+        let handle = if self.extra.is_empty() {
+            get(self.handle)?
+        } else {
+            resolve_route(&self.routes, name, self.module_count(), |index| get(self.nth_module(index)))?
+        };
+        Ok(CudaFunc { module: self, handle })
+    }
+
+    fn nth_module(&self, index: usize) -> CUmodule {
+        if index == 0 {
+            self.handle
+        } else {
+            self.extra[index - 1]
+        }
+    }
+
+    /// 이 모듈이 묶은 cubin 수(분할 그룹이면 2 이상).
+    pub fn module_count(&self) -> usize {
+        1 + self.extra.len()
     }
 }
 
 impl Drop for CudaModule<'_> {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            let _ = unsafe { (self.driver.symbols.cu_module_unload)(self.handle) };
+        for index in 0..=self.extra.len() {
+            let handle = self.nth_module(index);
+            if !handle.is_null() {
+                let _ = unsafe { (self.driver.symbols.cu_module_unload)(handle) };
+            }
         }
     }
 }
@@ -1502,6 +1579,42 @@ impl Drop for CudaGraphExec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 분할 그룹 라우팅: 첫 조회는 모듈을 차례로 탐색해 기억하고, 이후엔 기억한 모듈만 조회한다.
+    #[test]
+    fn module_group_routing_probes_in_order_then_caches() {
+        // 모듈 0: {a}, 모듈 1: {b, c}, 모듈 2: {d}
+        let owner = |index: usize, name: &str| -> CudaResult<usize> {
+            let syms: [&[&str]; 3] = [&["a"], &["b", "c"], &["d"]];
+            if syms[index].contains(&name) {
+                Ok(index * 100)
+            } else {
+                Err(CudaError::InvalidArgument(format!("{name} 없음(모듈 {index})")))
+            }
+        };
+        let routes = RefCell::new(HashMap::new());
+        let mut probes = Vec::new();
+        let found = resolve_route(&routes, "d", 3, |i| {
+            probes.push(i);
+            owner(i, "d")
+        });
+        assert_eq!(found.unwrap(), 200);
+        assert_eq!(probes, vec![0, 1, 2], "첫 조회는 모듈을 순서대로 탐색");
+        let mut probes = Vec::new();
+        let again = resolve_route(&routes, "d", 3, |i| {
+            probes.push(i);
+            owner(i, "d")
+        });
+        assert_eq!(again.unwrap(), 200);
+        assert_eq!(probes, vec![2], "두 번째 조회는 캐시된 모듈만");
+        assert_eq!(resolve_route(&routes, "a", 3, |i| owner(i, "a")).unwrap(), 0);
+        assert_eq!(resolve_route(&routes, "c", 3, |i| owner(i, "c")).unwrap(), 100);
+        // 어느 모듈에도 없으면 첫 모듈의 오류, 캐시 오염 없음.
+        let err = resolve_route(&routes, "zzz", 3, |i| owner(i, "zzz")).unwrap_err();
+        assert!(matches!(err, CudaError::InvalidArgument(m) if m.contains("모듈 0")));
+        assert!(!routes.borrow().contains_key("zzz"));
+        assert_eq!(routes.borrow().len(), 3);
+    }
 
     #[test]
     fn missing_driver_returns_driver_unavailable() {

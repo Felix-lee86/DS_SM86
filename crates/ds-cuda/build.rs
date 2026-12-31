@@ -3,7 +3,7 @@
 //! `kernels/sm86/*.cu`에 대응하는 cubin을 다음 순서로 준비한다.
 //! 1. `DS_CUBIN_DIR`가 설정되면 NVCC 없이 해당 디렉터리의 `<stem>.cubin`을 사용한다
 //!    (하나라도 누락/빈 파일이면 목록을 출력하며 빌드 실패).
-//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
+//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다(`.cu`별 병렬, 코어 수·최대 12).
 //! 3. 둘 다 불가하면 경고 후 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
 //!    (로컬 개발 PC `cargo check`/`cargo test` 허용).
 //!
@@ -49,6 +49,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
+    println!("cargo:rerun-if-env-changed=DS_NVCC_JOBS");
 
     let cu_files = collect_cu_files(&kernel_dir);
     if cu_files.is_empty() {
@@ -60,7 +61,7 @@ fn main() {
         return;
     }
     // 전체 .cu 자동 수집을 유지하되, 부분 복사로 Hy41 모듈이 빠지면 빌드 단계에서 알린다.
-    for source in ["hy41_mla_sm86.cu", "hy41_indexer_sm86.cu", "hy41_moe_sm86.cu"] {
+    for source in ["hy41_mla_decode_sm86.cu", "hy41_indexer_sm86.cu", "hy41_moe_sm86.cu"] {
         assert!(cu_files.contains(&kernel_dir.join(source)), "필수 커널 누락: {source}");
     }
     let stems: Vec<String> = cu_files
@@ -147,31 +148,58 @@ fn prebuilt_from_dir(dir: &Path, stems: &[String], out_dir: &Path) -> Vec<(Strin
         .collect()
 }
 
+/// 모든 `.cu`를 병렬 `nvcc`로 컴파일한다(`std::thread::scope`, 동시 작업 수 = 코어 수·최대 12,
+/// `DS_NVCC_JOBS`로 재정의). 결과 순서는 입력(정렬된 파일명) 순서를 유지한다.
 fn compile_with_nvcc(
     nvcc: &str,
     kernel_dir: &Path,
     cu_files: &[PathBuf],
     out_dir: &Path,
 ) -> Vec<(String, PathBuf)> {
-    let mut built = Vec::new();
+    let jobs = std::env::var("DS_NVCC_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(12)
+        })
+        .min(cu_files.len().max(1));
     for cu in cu_files {
         println!("cargo:rerun-if-changed={}", cu.display());
-        let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
-        let cubin = out_dir.join(format!("{stem}.cubin"));
-        let status = Command::new(nvcc)
-            .args(["-O3", "-arch=sm_86", "-cubin"])
-            .arg(format!("-I{}", kernel_dir.display()))
-            .arg(cu)
-            .arg("-o")
-            .arg(&cubin)
-            .status();
-        match status {
-            Ok(s) if s.success() => built.push((stem, cubin)),
-            Ok(s) => panic!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
-            Err(e) => panic!("nvcc 실행 실패({}): {e}", cu.display()),
-        }
     }
-    built
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<(String, PathBuf)>>> =
+        std::sync::Mutex::new(vec![None; cu_files.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(cu) = cu_files.get(idx) else { break };
+                let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
+                let cubin = out_dir.join(format!("{stem}.cubin"));
+                let status = Command::new(nvcc)
+                    .args(["-O3", "-arch=sm_86", "-cubin"])
+                    .arg(format!("-I{}", kernel_dir.display()))
+                    .arg(cu)
+                    .arg("-o")
+                    .arg(&cubin)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {
+                        results.lock().unwrap()[idx] = Some((stem, cubin));
+                    }
+                    Ok(s) => panic!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
+                    Err(e) => panic!("nvcc 실행 실패({}): {e}", cu.display()),
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("모든 .cu가 컴파일되어야 함"))
+        .collect()
 }
 
 fn collect_cu_files(dir: &Path) -> Vec<PathBuf> {

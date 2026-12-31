@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use crate::cubin_registry::{embedded_cubin, parse_build_manifest, validate_cubin};
+use crate::cubin_registry::{load_stem_module, stem_images, validate_cubin};
 use crate::driver::{CudaDriver, CudaModule, CudaStream};
 use crate::fitq2_weights::{Fitq2ProjBinding, FITQ2_GPU_ALIGN};
 
@@ -371,25 +371,6 @@ pub fn fitq2_moe_gemv_launch(
     }
 }
 
-fn load_fitq2_cubin_bytes() -> Result<Vec<u8>, String> {
-    if let Some(bytes) = embedded_cubin(FITQ2_CUBIN_STEM) {
-        return Ok(bytes.to_vec());
-    }
-    let runtime_manifest = std::env::var("DS_SM86_CUBIN_MANIFEST").ok();
-    for manifest in [runtime_manifest.as_deref(), Some(crate::BUILD_MANIFEST)]
-        .into_iter()
-        .flatten()
-    {
-        for (stem, path) in parse_build_manifest(manifest) {
-            if stem == FITQ2_CUBIN_STEM {
-                return std::fs::read(path)
-                    .map_err(|e| format!("fitq2_sm86 cubin 파일 읽기 실패({path}): {e}"));
-            }
-        }
-    }
-    Err("fitq2_sm86.cubin 내장 이미지/매니페스트를 찾을 수 없음".into())
-}
-
 /// 임베디드 `fitq2_sm86.cubin` 모듈과 7개 커널 안전 디스패치를 제공하는 공용 실행기.
 /// `fitq2_prefill_sm86` 청크 프리필 Dense GEMM(`M > 16`): 언팩된 INT8 가중치 × A8(b128) → FP32(+역 FHT).
 /// Qwen4 트랙 G에서 검증된 `fitq2_pf_dense_kernel`을 그대로 쓴다(64행 타일, cp.async 2단).
@@ -425,11 +406,7 @@ impl<'d> Fitq2PrefillKernels<'d> {
     }
 
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
-        let image = embedded_cubin("fitq2_prefill_sm86")
-            .ok_or_else(|| "내장 cubin `fitq2_prefill_sm86` 없음".to_string())?;
-        let module = driver
-            .module_load_data(image)
-            .map_err(|e| format!("fitq2_prefill_sm86 모듈 로드 실패: {e}"))?;
+        let module = load_stem_module(driver, "fitq2_prefill_sm86")?;
         for sym in [Self::DENSE, Self::DENSE_PACKED] {
             module
                 .function(sym)
@@ -566,18 +543,30 @@ pub struct Fitq2Kernels<'d> {
 }
 
 impl<'d> Fitq2Kernels<'d> {
-    /// 임베디드(또는 매니페스트) `"fitq2_sm86"` cubin을 로드하고 7개 심볼을 선검증한다.
+    /// 임베디드(또는 매니페스트·`DS_RUNTIME_CUBIN_DIR`) `"fitq2_sm86"` 분할 그룹 cubin 전체를 로드하고
+    /// 7개 심볼을 선검증한다. 커널 이름은 소속 모듈로 자동 라우팅된다.
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
-        let bytes = load_fitq2_cubin_bytes()?;
-        Self::load_from_bytes(driver, &bytes)
+        let images = stem_images(FITQ2_CUBIN_STEM)?;
+        for image in &images {
+            validate_cubin(image).map_err(|e| format!("fitq2_sm86 cubin ELF 검증 실패: {e}"))?;
+        }
+        let refs: Vec<&[u8]> = images.iter().map(|b| &**b).collect();
+        let module = driver
+            .module_load_group(&refs)
+            .map_err(|e| format!("fitq2_sm86 모듈 로드 실패: {e}"))?;
+        Self::from_module(module)
     }
 
-    /// 명시 cubin 바이트로 `Fitq2Kernels`를 로드하고 7개 심볼 존재를 선검증한다.
+    /// 명시 cubin 바이트(분할 전 단일 이미지 또는 모든 심볼을 담은 단일 cubin)로 로드하고 7개 심볼 존재를 선검증한다.
     pub fn load_from_bytes(driver: &'d CudaDriver, cubin: &[u8]) -> Result<Self, String> {
         validate_cubin(cubin).map_err(|e| format!("fitq2_sm86 cubin ELF 검증 실패: {e}"))?;
         let module = driver
             .module_load_data(cubin)
             .map_err(|e| format!("fitq2_sm86 모듈 로드 실패: {e}"))?;
+        Self::from_module(module)
+    }
+
+    fn from_module(module: CudaModule<'d>) -> Result<Self, String> {
         for sym in FITQ2_KERNEL_SYMBOLS {
             module
                 .function(sym)
@@ -1703,7 +1692,15 @@ mod tests {
         let split = |m: u32| -> Vec<u32> { (0..m).step_by(32).map(|r0| (m - r0).min(32)).collect() };
         assert_eq!((split(64), split(48), split(20)), (vec![32, 32], vec![32, 16], vec![20]));
         // 커널 소스: m32만 생성, spill 나는 m64(MT=4)는 없음.
-        let cu = include_str!("../../../kernels/sm86/fitq2_sm86.cu");
+        let cu = [
+            include_str!("../../../kernels/sm86/fitq2_common.cuh"),
+            include_str!("../../../kernels/sm86/fitq2_mma16_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq2_mma32_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq2_q4d_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq2_moe_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq2_misc_sm86.cu"),
+        ]
+        .join("\n");
         assert!(cu.contains("FQ2_MX_FUSED_KERNELS(m32, 2)") && !cu.contains("FQ2_MX_FUSED_KERNELS(m64"));
         assert!(cu.contains("fitq2_mma_##NAME##_fused_kernel") && cu.contains("fitq2_mma_##NAME##_fused_group_kernel"));
     }

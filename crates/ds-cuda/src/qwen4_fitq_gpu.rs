@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 
-use crate::cubin_registry::embedded_cubin;
+use crate::cubin_registry::load_stem_module;
 use crate::driver::{CudaDriver, CudaModule, CudaStream};
 use crate::qwen4_fitq_ref::FitqTier;
 
@@ -60,12 +60,7 @@ pub fn packed_nw(n: usize, k: usize) -> usize {
 impl<'d> Qwen4Kernels<'d> {
     /// 내장 cubin(빌드 시 `nvcc`로 컴파일·임베드)을 로드한다. mock 빌드(nvcc 없음)면 오류.
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
-        let image = embedded_cubin(QWEN4_CUBIN_STEM).ok_or_else(|| {
-            format!("내장 cubin `{QWEN4_CUBIN_STEM}`이 없다(mock 빌드: nvcc 필요 또는 DS_CUBIN_DIR 지정)")
-        })?;
-        let module = driver
-            .module_load_data(image)
-            .map_err(|e| format!("cubin 모듈 로드 실패: {e}"))?;
+        let module = load_stem_module(driver, QWEN4_CUBIN_STEM)?;
         Ok(Self { module })
     }
 

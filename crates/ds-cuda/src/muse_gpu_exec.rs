@@ -953,7 +953,7 @@ impl MuseKernelId {
             Self::SwiGluI8Dequant
             | Self::SwiGluI8DequantRowwise
             | Self::SwiGluBf16
-            | Self::AttnGateBf16 => &["fitq_sm86"],
+            | Self::AttnGateBf16 => &["fitq_base_sm86"],
             Self::DflashRmsNorm
             | Self::DflashF32ToBf16
             | Self::DflashAddF32
@@ -3041,10 +3041,14 @@ fn load_manifest_module<'a>(
     driver: &'a CudaDriver,
     stem: &str,
 ) -> Result<CudaModule<'a>, MuseExecError> {
-    let bytes = manifest_image(&[stem])
-        .ok_or_else(|| MuseExecError::MissingCubinImage(stem.to_string()))?;
-    validate_cubin(&bytes)?;
-    Ok(driver.module_load_data(&bytes)?)
+    // 분할 그룹(`SPLIT_GROUPS`)이면 모듈 전체를 한 CudaModule로 묶어 커널 이름 자동 라우팅.
+    let images = crate::cubin_registry::stem_images(stem)
+        .map_err(|_| MuseExecError::MissingCubinImage(stem.to_string()))?;
+    for image in &images {
+        validate_cubin(image)?;
+    }
+    let refs: Vec<&[u8]> = images.iter().map(|b| &**b).collect();
+    Ok(driver.module_load_group(&refs)?)
 }
 
 fn load_module<'a>(
@@ -11353,7 +11357,13 @@ mod tests {
         assert_eq!(fitq_group_splits(&[(FitqProjBinding::default(), 1); 2]), 1);
         assert!(fitq_group_of(MuseStepTag::OProj).is_none());
         assert!(fitq_group_of(MuseStepTag::DownProj).is_none());
-        let cu = include_str!("../../../kernels/sm86/fitq_sm86.cu");
+        let cu = [
+            include_str!("../../../kernels/sm86/fitq_common.cuh"),
+            include_str!("../../../kernels/sm86/fitq_mma_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq_fast_sm86.cu"),
+            include_str!("../../../kernels/sm86/fitq_base_sm86.cu"),
+        ]
+        .join("\n");
         assert!(cu.contains("fitq_packed_t4_group_kernel(const FitqGroupArgs p)"));
         assert!(cu.contains("fitq_packed_t4_group_splitws_kernel(const FitqGroupArgs p)"));
         assert!(cu.contains("extern \"C\" __global__ void fitq_plain8_mma_splitws_kernel("));

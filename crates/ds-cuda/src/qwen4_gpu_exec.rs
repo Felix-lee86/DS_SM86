@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crate::cubin_registry::embedded_cubin;
+use crate::cubin_registry::load_stem_module;
 use crate::driver::{
     CudaDriver, CudaEvent, CudaFunc, CudaGraphExec, CudaModule, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureMode,
     CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING,
@@ -71,9 +71,7 @@ pub(crate) struct KMod<'d> {
 
 impl<'d> KMod<'d> {
     pub(crate) fn load(driver: &'d CudaDriver, stem: &str) -> Result<Self, String> {
-        let image = embedded_cubin(stem)
-            .ok_or_else(|| format!("내장 cubin `{stem}`이 없다(mock 빌드: nvcc 필요 또는 DS_CUBIN_DIR 지정)"))?;
-        let module = driver.module_load_data(image).map_err(|e| format!("cubin {stem} 로드 실패: {e}"))?;
+        let module = load_stem_module(driver, stem)?;
         let module: &'d CudaModule<'d> = Box::leak(Box::new(module));
         Ok(Self { module, funcs: RefCell::new(HashMap::new()) })
     }
