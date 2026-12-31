@@ -3,7 +3,10 @@
 //! `kernels/sm86/*.cu`에 대응하는 cubin을 다음 순서로 준비한다.
 //! 1. `DS_CUBIN_DIR`가 설정되면 NVCC 없이 해당 디렉터리의 `<stem>.cubin`을 사용한다
 //!    (하나라도 누락/빈 파일이면 목록을 출력하며 빌드 실패).
-//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
+//! 2. 아니면 `nvcc -O3 -arch=<DS_CUDA_ARCH> -cubin`으로 컴파일한다
+//!    (`DS_CUDA_ARCH` 미설정 시 기본 `sm_86`, 예: `DS_CUDA_ARCH=sm_89`).
+//!    Windows에서는 커널의 UTF-8 한글 주석이 코드페이지(949)에서 깨져
+//!    식별자 undefined 오류가 나므로 `-Xcompiler /utf-8`를 함께 넘긴다.
 //! 3. 둘 다 불가하면 경고 후 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
 //!    (로컬 개발 PC `cargo check`/`cargo test` 허용).
 //!
@@ -49,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
+    println!("cargo:rerun-if-env-changed=DS_CUDA_ARCH");
 
     let cu_files = collect_cu_files(&kernel_dir);
     if cu_files.is_empty() {
@@ -82,7 +86,8 @@ fn main() {
             finish_mock(&out_dir);
             return;
         }
-        compile_with_nvcc(&nvcc, &kernel_dir, &cu_files, &out_dir)
+        let arch = std::env::var("DS_CUDA_ARCH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm_86".to_string());
+        compile_with_nvcc(&nvcc, &arch, &kernel_dir, &cu_files, &out_dir)
     };
 
     let mut manifest = String::new();
@@ -149,6 +154,7 @@ fn prebuilt_from_dir(dir: &Path, stems: &[String], out_dir: &Path) -> Vec<(Strin
 
 fn compile_with_nvcc(
     nvcc: &str,
+    arch: &str,
     kernel_dir: &Path,
     cu_files: &[PathBuf],
     out_dir: &Path,
@@ -158,8 +164,13 @@ fn compile_with_nvcc(
         println!("cargo:rerun-if-changed={}", cu.display());
         let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
         let cubin = out_dir.join(format!("{stem}.cubin"));
-        let status = Command::new(nvcc)
-            .args(["-O3", "-arch=sm_86", "-cubin"])
+        let mut cmd = Command::new(nvcc);
+        cmd.args(["-O3", &format!("-arch={arch}"), "-cubin"]);
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+            // UTF-8 소스(한글 주석)를 MSVC 코드페이지(949) 대신 UTF-8로 파싱.
+            cmd.args(["-Xcompiler", "/utf-8"]);
+        }
+        let status = cmd
             .arg(format!("-I{}", kernel_dir.display()))
             .arg(cu)
             .arg("-o")
