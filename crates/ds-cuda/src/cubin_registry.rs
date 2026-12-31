@@ -28,12 +28,42 @@ pub const BUILD_MANIFEST: &str = env!("DS_SM86_CUBIN_MANIFEST");
 // `build.rs`가 생성한 내장 cubin 테이블(`EMBEDDED_CUBINS`, mock 빌드는 빈 배열).
 include!(concat!(env!("OUT_DIR"), "/embedded_cubins.rs"));
 
-/// 빌드 시 바이너리에 내장된 cubin 바이트(stem 기준). 외부 경로 없이 로드 가능하다.
-pub fn embedded_cubin(stem: &str) -> Option<&'static [u8]> {
+/// 컴퓨트 능력 (major, minor)에 대응하는 cubin 아키텍처 태그.
+/// sm_89(8.9) 디바이스에서만 sm_89 전용 cubin을 쓰고, 그 외에는 sm_86으로 폴백한다.
+pub fn arch_for_compute_capability(major: i32, minor: i32) -> &'static str {
+    if (major, minor) == (8, 9) {
+        "sm_89"
+    } else {
+        "sm_86"
+    }
+}
+
+/// 기동 시 감지된 디바이스의 아키텍처 태그(미설정 시 `sm_86`).
+static ACTIVE_ARCH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// 감지된 디바이스 아키텍처를 고정한다(기동 초기 1회). 이후 `embedded_cubin`이 우선 조회한다.
+pub fn set_active_arch(arch: &'static str) {
+    let _ = ACTIVE_ARCH.set(arch);
+}
+
+/// 현재 활성 아키텍처 태그(미설정 시 `sm_86`).
+pub fn active_arch() -> &'static str {
+    ACTIVE_ARCH.get().copied().unwrap_or("sm_86")
+}
+
+/// 아키텍처 태그 + stem으로 내장 cubin 바이트를 조회한다(키 형식 `"<arch>:<stem>"`).
+pub fn embedded_cubin_for(arch: &str, stem: &str) -> Option<&'static [u8]> {
+    let key = format!("{arch}:{stem}");
     EMBEDDED_CUBINS
         .iter()
-        .find(|(s, _)| *s == stem)
+        .find(|(k, _)| *k == key)
         .map(|(_, bytes)| *bytes)
+}
+
+/// 빌드 시 바이너리에 내장된 cubin 바이트(stem 기준). 외부 경로 없이 로드 가능하다.
+/// 활성 아키텍처(sm_89 등)를 먼저 조회하고, 없으면 sm_86으로 폴백한다.
+pub fn embedded_cubin(stem: &str) -> Option<&'static [u8]> {
+    embedded_cubin_for(active_arch(), stem).or_else(|| embedded_cubin_for("sm_86", stem))
 }
 
 /// 레지스트리에 등록되는 sm_86 커널 식별자.

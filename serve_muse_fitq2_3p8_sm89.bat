@@ -14,12 +14,16 @@ if not defined DS_DRAFTER_DIR set "DS_DRAFTER_DIR=%~dp0models\Muse-Glimmer-1.5-3
 rem Single listener: 0.0.0.0:8080 serves both 192.168.55.105:8080 and 127.0.0.1:8080
 if not defined BIND set "BIND=0.0.0.0:8080"
 
-rem 1) sm_89 release binary (build if missing)
-if not exist "target\release\ds-server.exe" (
-  echo [serve] target\release\ds-server.exe missing - building sm_89 release...
-  set DS_CUDA_ARCH=sm_89
-  cargo build --release -p ds-server
+rem 1) release binary: prefer the dual-arch build (ds-server-sm89.exe) when present,
+rem    else ds-server.exe; build only if neither exists.
+if exist "target\release\ds-server-sm89.exe" set "SERVER_EXE=target\release\ds-server-sm89.exe"
+if not defined SERVER_EXE if exist "target\release\ds-server.exe" set "SERVER_EXE=target\release\ds-server.exe"
+if not defined SERVER_EXE (
+  echo [serve] no release binary - building dual-arch release...
+  call build_release_dual.bat
   if errorlevel 1 (echo [serve] build failed & pause & exit /b 1)
+  if exist "target\release\ds-server-sm89.exe" set "SERVER_EXE=target\release\ds-server-sm89.exe"
+  if not defined SERVER_EXE set "SERVER_EXE=target\release\ds-server.exe"
 )
 
 rem 2) model / drafter (download if missing)
@@ -50,8 +54,8 @@ set DS_MAX_PROMPT_TOKENS=131072
 set DS_MAX_BODY_MIB=64
 
 echo [serve] bind=%BIND% model=%DS_MODEL_DIR% drafter=%DS_DRAFTER_DIR%
-echo [serve] starting: target\release\ds-server.exe --require-gpu --bind %BIND% --model-path "%DS_MODEL_DIR%" --drafter-path "%DS_DRAFTER_DIR%"
-target\release\ds-server.exe --require-gpu --bind %BIND% --model-path "%DS_MODEL_DIR%" --drafter-path "%DS_DRAFTER_DIR%"
+echo [serve] starting: %SERVER_EXE% --require-gpu --bind %BIND% --model-path "%DS_MODEL_DIR%" --drafter-path "%DS_DRAFTER_DIR%"
+%SERVER_EXE% --require-gpu --bind %BIND% --model-path "%DS_MODEL_DIR%" --drafter-path "%DS_DRAFTER_DIR%"
 echo [serve] exited with code %ERRORLEVEL%
 pause
 endlocal

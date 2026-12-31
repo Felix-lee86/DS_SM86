@@ -246,6 +246,12 @@ pub fn apply_from_env() -> Option<GpuProfile> {
         let dev = driver.device(0).ok()?;
         let total = driver.device_total_mem_mib(dev).ok()?;
         let sm = driver.device_sm_count(dev).ok()?;
+        // sm_89 디바이스면 sm_89 cubin을 우선 로드하도록 활성 아키텍처를 고정한다.
+        if let Ok((major, minor)) = driver.device_compute_capability(dev) {
+            crate::cubin_registry::set_active_arch(
+                crate::cubin_registry::arch_for_compute_capability(major, minor),
+            );
+        }
         // cuMemGetInfo_v2는 현재 컨텍스트가 필요하므로 Primary Context를 잠시 빌려 조회한다.
         let free_mib = driver
             .primary_ctx_retain(dev)

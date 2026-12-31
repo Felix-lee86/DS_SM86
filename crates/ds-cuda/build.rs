@@ -86,25 +86,34 @@ fn main() {
             finish_mock(&out_dir);
             return;
         }
-        let arch = std::env::var("DS_CUDA_ARCH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm_86".to_string());
-        compile_with_nvcc(&nvcc, &arch, &kernel_dir, &cu_files, &out_dir)
+        match std::env::var("DS_CUDA_ARCH").ok().filter(|s| !s.trim().is_empty()) {
+            Some(arch) => compile_with_nvcc(&nvcc, &arch, &kernel_dir, &cu_files, &out_dir),
+            // 미설정 시 sm_86 + sm_89 양쪽을 내장하고, 런타임 CC 감지로 선택한다.
+            None => {
+                let mut built = compile_with_nvcc(&nvcc, "sm_86", &kernel_dir, &cu_files, &out_dir);
+                built.extend(compile_with_nvcc(&nvcc, "sm_89", &kernel_dir, &cu_files, &out_dir));
+                built
+            }
+        }
     };
 
     let mut manifest = String::new();
     let mut embedded = String::from("pub static EMBEDDED_CUBINS: &[(&str, &[u8])] = &[\n");
-    for (stem, cubin) in &built {
-        println!(
-            "cargo:rustc-env=DS_SM86_CUBIN_{}={}",
-            stem.to_uppercase(),
-            cubin.display()
-        );
-        if !manifest.is_empty() {
-            manifest.push(';');
+    for (key, cubin) in &built {
+        if let Some(stem) = key.strip_prefix("sm_86:") {
+            println!(
+                "cargo:rustc-env=DS_SM86_CUBIN_{}={}",
+                stem.to_uppercase(),
+                cubin.display()
+            );
+            if !manifest.is_empty() {
+                manifest.push(';');
+            }
+            manifest.push_str(&format!("{}={}", stem, cubin.display()));
         }
-        manifest.push_str(&format!("{}={}", stem, cubin.display()));
         embedded.push_str(&format!(
             "    ({:?}, include_bytes!({:?})),\n",
-            stem,
+            key,
             cubin.to_string_lossy()
         ));
     }
@@ -147,7 +156,7 @@ fn prebuilt_from_dir(dir: &Path, stems: &[String], out_dir: &Path) -> Vec<(Strin
             let dst = out_dir.join(format!("{stem}.cubin"));
             std::fs::copy(&src, &dst)
                 .unwrap_or_else(|e| panic!("cubin 복사 실패({}): {e}", src.display()));
-            (stem.clone(), dst)
+            (format!("sm_86:{stem}"), dst)
         })
         .collect()
 }
@@ -163,7 +172,11 @@ fn compile_with_nvcc(
     for cu in cu_files {
         println!("cargo:rerun-if-changed={}", cu.display());
         let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
-        let cubin = out_dir.join(format!("{stem}.cubin"));
+        let cubin = if arch == "sm_86" {
+            out_dir.join(format!("{stem}.cubin"))
+        } else {
+            out_dir.join(format!("{stem}_{arch}.cubin"))
+        };
         let mut cmd = Command::new(nvcc);
         cmd.args(["-O3", &format!("-arch={arch}"), "-cubin"]);
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -177,7 +190,7 @@ fn compile_with_nvcc(
             .arg(&cubin)
             .status();
         match status {
-            Ok(s) if s.success() => built.push((stem, cubin)),
+            Ok(s) if s.success() => built.push((format!("{arch}:{stem}"), cubin)),
             Ok(s) => panic!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
             Err(e) => panic!("nvcc 실행 실패({}): {e}", cu.display()),
         }

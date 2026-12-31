@@ -658,6 +658,22 @@ impl CudaDriver {
         Ok(value.max(0) as u32)
     }
 
+    /// `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR=75 /
+    /// MINOR=76)` — (major, minor) 컴퓨트 능력. sm_89 판정 등 아키텍처 선택에 쓴다.
+    pub fn device_compute_capability(&self, device: CUdevice) -> CudaResult<(i32, i32)> {
+        let mut major: c_int = 0;
+        check(
+            "cuDeviceGetAttribute",
+            unsafe { (self.symbols.cu_device_get_attribute)(&mut major, 75, device) },
+        )?;
+        let mut minor: c_int = 0;
+        check(
+            "cuDeviceGetAttribute",
+            unsafe { (self.symbols.cu_device_get_attribute)(&mut minor, 76, device) },
+        )?;
+        Ok((major, minor))
+    }
+
     /// `cuDeviceGetUuid` — 디바이스 UUID 16바이트.
     pub fn device_uuid(&self, device: CUdevice) -> CudaResult<[u8; 16]> {
         let mut uuid = CuUuid::default();
